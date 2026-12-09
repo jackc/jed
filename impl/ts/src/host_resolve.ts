@@ -20,10 +20,12 @@ import {
   Engine,
   familyMatches,
   type AggCtx,
+  type FuncCallArgs,
   type RExpr,
   type ResolvedType,
   resolveCoercedHostCall,
   resolveHostLiteralCall,
+  resolveFuncCall,
   resolvedToScalar,
   rexprIsConstant,
 } from "./executor.ts";
@@ -49,7 +51,12 @@ import {
 } from "./host_type.ts";
 import { hostTypmodIn, hostTypmodNode } from "./host_typmod.ts";
 import { castsHostToBuiltin, isHostRegistered, probeHostArg } from "./host_unify.ts";
-import { OPERATORS, type OperatorDesc } from "./operators.ts";
+import {
+  HAND_RESOLVED_FUNCTIONS,
+  OPERATORS,
+  SET_RETURNING,
+  type OperatorDesc,
+} from "./operators.ts";
 import { isAdaptableOperand, resolveParamNode } from "./kernels.ts";
 import {
   adoptUnknownArg,
@@ -369,7 +376,7 @@ function resolveBuiltinBinaryStep(
     scope,
     key,
     [lhs, rhs],
-    (o) => o.kind !== "function" && o.arity === 2 && o.symbol === sym,
+    rowFamilies((o) => o.kind !== "function" && o.arity === 2 && o.symbol === sym),
     (ops) =>
       ops === null
         ? resolveBuiltinBinary(scope, op, lhs, rhs, ag, params)
@@ -381,26 +388,27 @@ function resolveBuiltinBinaryStep(
 
 // hostOperandStep resolves a built-in operator by resolveWith(null), its operands as written, then,
 // when that declines them (operandsDecline), by extensibility.md §4.2.2's step 3
-// (retryWithHostOperands), raising the first error when that fails too. rows selects the operator's
-// catalog rows. key is the operator's AST node: its outcome is memoized per scope
-// (scope.hostOperandSteps), so a later resolution of the node takes the path the first took without
-// resolving its operands for the other — nesting stays quadratic, not exponential. A null key (a
-// synthesized node) is not memoized.
-export function hostOperandStep(
+// (retryWithHostOperands), raising the first error when that fails too. families is the family of
+// each operand position (rowFamilies over the operator's catalog rows). key is the operator's AST
+// node: its outcome is memoized per scope (scope.hostOperandSteps), so a later resolution of the
+// node takes the path the first took without resolving its operands for the other — nesting stays
+// quadratic, not exponential. A null key (a synthesized node) is not memoized. T is what resolveWith
+// produces: a resolved expression, or a set-returning function's relation (resolveSRF).
+export function hostOperandStep<T>(
   scope: Scope,
   key: object | null,
   operands: Expr[],
-  rows: (o: OperatorDesc) => boolean,
-  resolveWith: (ops: Expr[] | null) => { node: RExpr; type: ResolvedType },
+  families: SlotFamilies,
+  resolveWith: (ops: Expr[] | null) => T,
   ag: AggCtx,
   params: ParamTypes,
-): { node: RExpr; type: ResolvedType } {
+): T {
   if (!castsHostToBuiltin(hostRegistryOf(scope))) return resolveWith(null);
   const seen = key === null ? undefined : scope.hostOperandSteps?.get(key);
   if (seen === false) return resolveWith(null);
   if (seen === true) {
     // The operands as written declined before: step 3 directly.
-    const r = retryWithHostOperands(scope, operands, rows, resolveWith, ag, params);
+    const r = retryWithHostOperands(scope, operands, families, resolveWith, ag, params);
     if (r !== null) return r;
     return resolveWith(null);
   }
@@ -413,7 +421,7 @@ export function hostOperandStep(
     firstErr = err;
   }
   rewindProbe(ag, params, m);
-  const r = retryWithHostOperands(scope, operands, rows, resolveWith, ag, params);
+  const r = retryWithHostOperands(scope, operands, families, resolveWith, ag, params);
   if (key !== null) {
     scope.hostOperandSteps ??= new Map();
     scope.hostOperandSteps.set(key, r !== null);
@@ -436,17 +444,17 @@ function operandsDecline(err: unknown, operands: Expr[]): boolean {
 // retryWithHostOperands runs a built-in operator's resolution once more (resolveWith) over its
 // operands, each operand of a host-registered type written as a CAST through the registered
 // implicit cast into its family (host-types.md §5.2 "A built-in operator's operand"):
-// extensibility.md §4.2.2 step 3. rows selects the operator's catalog rows, whose slots at an
-// operand's position are its family. null when no operand converts or the resolution still fails,
-// with what the attempt collected dropped: the caller raises its step-1 error.
-function retryWithHostOperands(
+// extensibility.md §4.2.2 step 3. families(pos) is the family of the operand at pos. null when no
+// operand converts or the resolution still fails, with what the attempt collected dropped: the
+// caller raises its step-1 error.
+function retryWithHostOperands<T>(
   scope: Scope,
   operands: Expr[],
-  rows: (o: OperatorDesc) => boolean,
-  resolveWith: (ops: Expr[] | null) => { node: RExpr; type: ResolvedType },
+  families: SlotFamilies,
+  resolveWith: (ops: Expr[] | null) => T,
   ag: AggCtx,
   params: ParamTypes,
-): { node: RExpr; type: ResolvedType } | null {
+): T | null {
   const reg = hostRegistryOf(scope);
   if (reg === null || !castsHostToBuiltin(reg)) return null;
   const ops = operands.slice();
@@ -457,7 +465,7 @@ function retryWithHostOperands(
     const pr = probeHostArg(scope, a, ag, params);
     // The operand itself fails to resolve: so would the retry.
     if (!pr.ok) return null;
-    const { fams, known } = operatorFamilies(rows, i);
+    const { fams, known } = families(i);
     const c = hostFamiliesCast(reg, pr.t, fams, known);
     if (c === null) continue;
     const loc = (a as { loc?: number }).loc;
@@ -480,6 +488,67 @@ function retryWithHostOperands(
     rewindProbe(ag, params, m);
     return null;
   }
+}
+
+// SlotFamilies is the family of a built-in operator's operand or a resolver-routed function's
+// argument at a position (host-types.md §5.2): the built-in families a host value there may convert
+// into, or known=false for every built-in type.
+export type SlotFamilies = (pos: number) => { fams: string[]; known: boolean };
+
+// rowFamilies is the slot family read from the catalog rows rows selects (operatorFamilies).
+export function rowFamilies(rows: (o: OperatorDesc) => boolean): SlotFamilies {
+  return (pos) => operatorFamilies(rows, pos);
+}
+
+// isHandResolvedName reports a name catalog.toml lists in hand_resolved_functions.
+export function isHandResolvedName(name: string): boolean {
+  return HAND_RESOLVED_FUNCTIONS.includes(name);
+}
+
+// resolveHandRoutedCall resolves a call of a resolver-routed built-in function (e, after
+// hostSlotArgs; key is the call as parsed, the memo key) by its dedicated resolver over the
+// arguments as written, then, when that declines them, once more with each host argument converted
+// through its one implicit cast into a built-in type: host-types.md §5.2 "A resolver-routed
+// function's argument". Such a function has no catalog rows to name a family, so every built-in
+// type is one; the first error stands when the retry fails too.
+export function resolveHandRoutedCall(
+  scope: Scope,
+  key: object,
+  e: FuncCallArgs,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  return hostOperandStep(
+    scope,
+    key,
+    e.args,
+    anyBuiltinFamily,
+    (ops) => resolveFuncCall(scope, ops === null ? e : { ...e, args: ops }, ag, params, true),
+    ag,
+    params,
+  );
+}
+
+// anyBuiltinFamily is the slot family of a resolver-routed function's argument: every built-in type.
+function anyBuiltinFamily(): { fams: string[]; known: boolean } {
+  return { fams: [], known: false };
+}
+
+// setReturningFamilies is the slot family of a set-returning function's argument: the families of
+// its [[set_returning]] rows at the position (a polymorphic slot taking none), or every built-in
+// type when no row covers it.
+export function setReturningFamilies(name: string): SlotFamilies {
+  return (pos) => {
+    const fams: string[] = [];
+    let known = false;
+    for (const r of SET_RETURNING) {
+      if (r.name !== name || pos >= r.argFamilies.length) continue;
+      known = true;
+      const f = r.argFamilies[pos]!;
+      if (!polymorphicFamily(f) && !fams.includes(f)) fams.push(f);
+    }
+    return { fams, known };
+  };
 }
 
 // operatorFamilies is the family of an operator's operand at position pos (host-types.md §5.2): the

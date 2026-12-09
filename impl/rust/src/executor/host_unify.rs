@@ -18,12 +18,13 @@ pub(crate) struct HostProbes {
     /// The type of each built-in call's argument or built-in operator's operand probed
     /// ([`probe_host_arg`]), `None` when it did not resolve.
     pub(crate) args: std::collections::BTreeMap<u32, Vec<(Expr, Option<ResolvedType>)>>,
-    /// Each built-in operator node resolved through `host_operand_step` whose operands as written
-    /// declined: whether extensibility.md §4.2.2's step 3 then resolved it. Keyed by the left
-    /// operand's location; an entry is the operator's form and its two operands.
+    /// Each built-in operator node or resolver-routed function call resolved through
+    /// `host_operand_step` whose operands as written declined: whether extensibility.md §4.2.2's
+    /// step 3 then resolved it. Keyed by the first operand's location; an entry is the node's form
+    /// and its operands.
     pub(crate) operand_steps: std::collections::BTreeMap<
         u32,
-        Vec<(super::host_resolve::OperandStepForm, Expr, Expr, bool)>,
+        Vec<(super::host_resolve::OperandStepForm, Vec<Expr>, bool)>,
     >,
 }
 

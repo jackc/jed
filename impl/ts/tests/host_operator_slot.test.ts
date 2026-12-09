@@ -76,6 +76,25 @@ test("host operand conversion", () => {
       { sql: "SELECT w LIKE '1%' FROM m", state: "22P02" },
       // A comparison keeps its own rule: amt and i64 reconcile through amt → i64.
       { sql: "SELECT a = 5 FROM m WHERE id = 1", want: "true" },
+      // A resolver-routed function (host-types.md §5.2 "A resolver-routed function's argument")
+      // retries with amt → i64 once the call as written declines.
+      {
+        sql: "SELECT gcd(a, 15), lcm(a, 3), div(a, 2), mod(a, 3), width_bucket(a, 0, 10, 5) FROM m WHERE id = 1",
+        want: "5|15|2|2|3",
+      },
+      { sql: "SELECT gcd(a, 15) FROM m WHERE id = 2", want: "NULL" },
+      {
+        sql: "SELECT count(*) FROM m, LATERAL generate_series(1, m.a) g WHERE m.id = 1",
+        want: "5",
+      },
+      // With no catalog rows every built-in type is gcd's family, so dual's two casts admit
+      // neither; generate_series's rows name the integer family, which only dual → i64 reaches.
+      { sql: "SELECT gcd(d, 14) FROM m", state: "42883" },
+      {
+        sql: "SELECT count(*) FROM m, LATERAL generate_series(1, m.d) g WHERE m.id = 1",
+        want: "7",
+      },
+      { sql: "SELECT gcd(w, 3) FROM m", state: "42883" },
     ];
     for (const c of cases) {
       let got: string | null = null;

@@ -224,7 +224,7 @@ func resolveBuiltinBinaryStep(s *scope, b *binaryExpr, ag *aggCtx, params *param
 	}
 	sym := binaryOpSymbol(b.Op)
 	return hostOperandStep(s, b, []*exprNode{&b.Lhs, &b.Rhs},
-		func(o *operatorDesc) bool { return o.Kind != "function" && o.Arity == 2 && o.Symbol == sym },
+		rowFamilies(func(o *operatorDesc) bool { return o.Kind != "function" && o.Arity == 2 && o.Symbol == sym }),
 		func(ops []exprNode) (*rExpr, resolvedType, error) {
 			if ops == nil {
 				return resolveBuiltinBinary(s, b, ag, params)
@@ -235,11 +235,11 @@ func resolveBuiltinBinaryStep(s *scope, b *binaryExpr, ag *aggCtx, params *param
 
 // hostOperandStep resolves a built-in operator by resolveWith(nil), its operands as written, then,
 // when that declines them (operandsDecline), by extensibility.md §4.2.2's step 3
-// (retryWithHostOperands), raising the first error when that fails too. rows selects the operator's
-// catalog rows. key is the operator's AST node: its outcome is memoized per scope
+// (retryWithHostOperands), raising the first error when that fails too. families is the family of
+// each operand position (rowFamilies over the operator's catalog rows). key is the operator's AST node: its outcome is memoized per scope
 // (s.hostOperandSteps), so a later resolution of the node takes the path the first took without
 // resolving its operands for the other — nesting stays quadratic, not exponential.
-func hostOperandStep(s *scope, key any, operands []*exprNode, rows func(*operatorDesc) bool, resolveWith func(ops []exprNode) (*rExpr, resolvedType, error), ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+func hostOperandStep(s *scope, key any, operands []*exprNode, families slotFamilies, resolveWith func(ops []exprNode) (*rExpr, resolvedType, error), ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	if !hostRegistryOf(s).castsHostToBuiltin() {
 		return resolveWith(nil)
 	}
@@ -249,7 +249,7 @@ func hostOperandStep(s *scope, key any, operands []*exprNode, rows func(*operato
 	}
 	if seen {
 		// The operands as written declined before: step 3 directly.
-		if r, t, ok := retryWithHostOperands(s, operands, rows, resolveWith, ag, params); ok {
+		if r, t, ok := retryWithHostOperands(s, operands, families, resolveWith, ag, params); ok {
 			return r, t, nil
 		}
 		return resolveWith(nil)
@@ -260,7 +260,7 @@ func hostOperandStep(s *scope, key any, operands []*exprNode, rows func(*operato
 		return r, t, err
 	}
 	rewindProbe(ag, params, m)
-	r, t, ok := retryWithHostOperands(s, operands, rows, resolveWith, ag, params)
+	r, t, ok := retryWithHostOperands(s, operands, families, resolveWith, ag, params)
 	if s.hostOperandSteps == nil {
 		s.hostOperandSteps = map[any]bool{}
 	}
@@ -295,10 +295,9 @@ func operandsDecline(err error, operands []*exprNode) bool {
 // retryWithHostOperands runs a built-in operator's resolution once more (resolveWith) over its
 // operands, each operand of a host-registered type written as a CAST through the registered
 // implicit cast into its family (host-types.md §5.2 "A built-in operator's operand"):
-// extensibility.md §4.2.2 step 3. rows selects the operator's catalog rows, whose slots at an
-// operand's position are its family. ok=false when no operand converts or the resolution still
+// extensibility.md §4.2.2 step 3. families(pos) is the family of the operand at pos. ok=false when no operand converts or the resolution still
 // fails, with what the attempt collected dropped: the caller raises its step-1 error.
-func retryWithHostOperands(s *scope, operands []*exprNode, rows func(*operatorDesc) bool, resolveWith func(ops []exprNode) (*rExpr, resolvedType, error), ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool) {
+func retryWithHostOperands(s *scope, operands []*exprNode, families slotFamilies, resolveWith func(ops []exprNode) (*rExpr, resolvedType, error), ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool) {
 	reg := hostRegistryOf(s)
 	if !reg.castsHostToBuiltin() {
 		return nil, resolvedType{}, false
@@ -315,7 +314,7 @@ func retryWithHostOperands(s *scope, operands []*exprNode, rows func(*operatorDe
 			// The operand itself fails to resolve: so would the retry.
 			return nil, resolvedType{}, false
 		}
-		fams, known := operatorFamilies(rows, i)
+		fams, known := families(i)
 		c := hostFamiliesCast(reg, pr.t, fams, known)
 		if c == nil {
 			continue
@@ -333,6 +332,65 @@ func retryWithHostOperands(s *scope, operands []*exprNode, rows func(*operatorDe
 		return nil, resolvedType{}, false
 	}
 	return r, t, true
+}
+
+// slotFamilies is the family of a built-in operator's operand or a resolver-routed function's
+// argument at a position (host-types.md §5.2): the built-in families a host value there may
+// convert into, or known=false for every built-in type.
+type slotFamilies func(pos int) (fams []string, known bool)
+
+// rowFamilies is the slot family read from the catalog rows rows selects (operatorFamilies).
+func rowFamilies(rows func(*operatorDesc) bool) slotFamilies {
+	return func(pos int) ([]string, bool) { return operatorFamilies(rows, pos) }
+}
+
+// isHandResolvedName reports a name catalog.toml lists in hand_resolved_functions.
+func isHandResolvedName(name string) bool {
+	_, ok := slices.BinarySearch(handResolvedFunctions, name)
+	return ok
+}
+
+// resolveHandRoutedCall resolves a call of a resolver-routed built-in function (fc, after
+// hostSlotArgs; orig is the call as parsed, the memo key) by its dedicated resolver over the
+// arguments as written, then, when that declines them, once more with each host argument converted
+// through its one implicit cast into a built-in type: host-types.md §5.2 "A resolver-routed
+// function's argument". Such a function has no catalog rows to name a family, so every built-in
+// type is one; the first error stands when the retry fails too.
+func resolveHandRoutedCall(s *scope, orig, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	return hostOperandStep(s, orig, fc.Args, anyBuiltinFamily,
+		func(ops []exprNode) (*rExpr, resolvedType, error) {
+			if ops == nil {
+				return resolveFuncCallDispatch(s, fc, false, ag, params)
+			}
+			cp := *fc
+			cp.Args = make([]*exprNode, len(ops))
+			for i := range ops {
+				cp.Args[i] = &ops[i]
+			}
+			return resolveFuncCallDispatch(s, &cp, false, ag, params)
+		}, ag, params)
+}
+
+// anyBuiltinFamily is the slot family of a resolver-routed function's argument: every built-in type.
+func anyBuiltinFamily(int) ([]string, bool) { return nil, false }
+
+// setReturningFamilies is the slot family of a set-returning function's argument: the families of
+// its [[set_returning]] rows at the position (a polymorphic slot taking none), or every built-in
+// type when no row covers it.
+func setReturningFamilies(name string) slotFamilies {
+	return func(pos int) (fams []string, known bool) {
+		for i := range setReturning {
+			r := &setReturning[i]
+			if r.Name != name || pos >= len(r.ArgFamilies) {
+				continue
+			}
+			known = true
+			if f := r.ArgFamilies[pos]; !polymorphicFamily(f) && !slices.Contains(fams, f) {
+				fams = append(fams, f)
+			}
+		}
+		return fams, known
+	}
 }
 
 // operatorFamilies is the family of an operator's operand at position pos (host-types.md §5.2): the

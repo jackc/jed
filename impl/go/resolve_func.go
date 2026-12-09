@@ -3788,8 +3788,21 @@ func resolveFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 	// A host-registered argument reaches a built-in function's slot through a registered implicit
 	// cast (host-types.md §5.2).
 	if !isAgg {
+		orig := fc
 		fc = hostSlotArgs(s, fc, ag, params)
+		// A resolver-routed function converts a host argument by a retry once its resolution as
+		// written declines (host-types.md §5.2 "A resolver-routed function's argument").
+		if isHandResolvedName(name) {
+			return resolveHandRoutedCall(s, orig, fc, ag, params)
+		}
 	}
+	return resolveFuncCallDispatch(s, fc, isAgg, ag, params)
+}
+
+// resolveFuncCallDispatch is resolveFuncCall past its aggregate-only modifier checks and the host
+// slot conversion: the per-name dispatch.
+func resolveFuncCallDispatch(s *scope, fc *funcCallExpr, isAgg bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	name := fc.Name
 	// merge_action() reads the action slot of a MERGE's RETURNING scope — here, or an enclosing level
 	// for a sublink in the list (spec/design/merge.md §7); anywhere else it is 42601.
 	if name == "merge_action" && len(fc.Args) == 0 && !fc.Star {

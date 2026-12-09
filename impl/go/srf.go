@@ -24,6 +24,35 @@ import (
 // single-column function-alias rule (srfColumnName): a named OUT parameter, else the table alias
 // when one is given (generate_series(1,5) AS g ⇒ column g), else the function name.
 func (db *engine) resolveSRF(name string, args []*exprNode, argNames []*string, alias *string, columnDefs []typeFieldDef, parent *scope, ctes []*cteBinding, ptypes *paramTypes) (*catTable, *srfPlan, error) {
+	// A host argument converts by a retry once the resolution as written declines it, into the
+	// family of the function's [[set_returning]] rows (host-types.md §5.2 "A resolver-routed
+	// function's argument"). The probe scope is the arguments' own, fresh per call.
+	probe := &scope{rels: nil, parent: parent, catalog: db, allowSubquery: true, ctes: ctes, hints: scopeHints{lateralActive: true}}
+	var tbl *catTable
+	var sp *srfPlan
+	_, _, err := hostOperandStep(probe, name, args, setReturningFamilies(name),
+		func(ops []exprNode) (*rExpr, resolvedType, error) {
+			a := args
+			if ops != nil {
+				a = make([]*exprNode, len(ops))
+				for i := range ops {
+					a[i] = &ops[i]
+				}
+			}
+			t, p, err := db.resolveSRFAsWritten(name, a, argNames, alias, columnDefs, parent, ctes, ptypes)
+			if err == nil {
+				tbl, sp = t, p
+			}
+			return nil, resolvedType{}, err
+		}, &aggCtx{}, ptypes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return tbl, sp, nil
+}
+
+// resolveSRFAsWritten is resolveSRF over the arguments as given.
+func (db *engine) resolveSRFAsWritten(name string, args []*exprNode, argNames []*string, alias *string, columnDefs []typeFieldDef, parent *scope, ctes []*cteBinding, ptypes *paramTypes) (*catTable, *srfPlan, error) {
 	// The args see only params/outer — never sibling FROM tables (non-LATERAL); CTE bindings are
 	// inherited so an arg subquery can reference a CTE (cte.md §2). Arguments are resolved with
 	// PostgreSQL's p_lateral_active set, so a hint never suggests LATERAL from here (error-fields.md

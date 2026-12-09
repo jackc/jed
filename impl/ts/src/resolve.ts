@@ -120,6 +120,7 @@ import {
   hostOperandCandidate,
   hostOperandStep,
   operatorFamilies,
+  rowFamilies,
   sigResolved,
   hostLiteralConst,
   hostRegistryOf,
@@ -3427,7 +3428,7 @@ function resolveLikeStep(
     scope,
     e,
     [e.lhs, e.rhs],
-    (o) => o.kind === "comparison" && o.name === name,
+    rowFamilies((o) => o.kind === "comparison" && o.name === name),
     (ops) =>
       resolveLikeExpr(scope, ops === null ? e : { ...e, lhs: ops[0]!, rhs: ops[1]! }, ag, params),
     ag,
@@ -3448,7 +3449,7 @@ function resolveRegexStep(
     scope,
     e,
     [e.lhs, e.rhs],
-    (o) => o.kind === "comparison" && o.symbol === sym,
+    rowFamilies((o) => o.kind === "comparison" && o.symbol === sym),
     (ops) =>
       resolveRegexExpr(scope, ops === null ? e : { ...e, lhs: ops[0]!, rhs: ops[1]! }, ag, params),
     ag,

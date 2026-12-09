@@ -493,8 +493,12 @@ import {
   hostExactSigMatch,
   hostFamiliesCast,
   hostLiteralConst,
+  hostOperandStep,
   hostRegistryOf,
+  isHandResolvedName,
   polymorphicFamily,
+  resolveHandRoutedCall,
+  setReturningFamilies,
   sigColType,
   sigOfResolved,
   sigResolved,
@@ -26460,6 +26464,44 @@ export class Engine {
   // PostgreSQL's single-column function-alias rule (srfColumnName): a named OUT parameter, else the
   // table alias when one is given (generate_series(1,5) AS g ⇒ column g), else the function name.
   private resolveSRF(
+    name: string,
+    args: Expr[],
+    argNames: (string | null)[],
+    alias: string | null,
+    columnDefs: TypeFieldDef[] | null,
+    parent: Scope | null,
+    ctes: CteBinding[],
+    ptypes: ParamTypes,
+  ): { table: Table; srf: SrfPlan } {
+    // A host argument converts by a retry once the resolution as written declines it, into the
+    // family of the function's [[set_returning]] rows (host-types.md §5.2 "A resolver-routed
+    // function's argument"). The probe scope is the arguments' own, fresh per call.
+    const probe = new Scope([], this, parent, true, ctes);
+    probe.hints = { unseen: [], onClause: false, lateralActive: true };
+    const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
+    return hostOperandStep(
+      probe,
+      null,
+      args,
+      setReturningFamilies(name),
+      (ops) =>
+        this.resolveSRFAsWritten(
+          name,
+          ops ?? args,
+          argNames,
+          alias,
+          columnDefs,
+          parent,
+          ctes,
+          ptypes,
+        ),
+      forbidden,
+      ptypes,
+    );
+  }
+
+  // resolveSRFAsWritten is resolveSRF over the arguments as given.
+  private resolveSRFAsWritten(
     name: string,
     args: Expr[],
     argNames: (string | null)[],
@@ -53042,64 +53084,79 @@ export function aggregatePlan(
 // NULL-valued row), threaded onto the AggSpec / WindowSpec so newAcc can build the matching Acc.
 export type JsonAggFlags = { asJson: boolean; strict: boolean };
 
+// FuncCallArgs is the part of a function call resolveFuncCall reads.
+export type FuncCallArgs = {
+  name: string;
+  args: Expr[];
+  argNames: (string | null)[];
+  star: boolean;
+  distinct: boolean;
+  filter?: Expr | null;
+  aggOrder?: OrderKey[] | null;
+  variadic: boolean;
+};
+
 // resolveFuncCall resolves a function call: an aggregate (COUNT/SUM/MIN/MAX/AVG), a scalar
 // function (abs/round/…, spec/design/functions.md §9), the named/defaulted make_interval (§11), or
 // 42883 for any other name. Aggregates and scalar functions share the call syntax (grammar.md §17);
 // they are distinguished here. Named notation (name => value) is valid only for a function that
-// declares parameter names (make_interval); on every other function it is 42883.
+// declares parameter names (make_interval); on every other function it is 42883. routed is a
+// resolver-routed call's resolution by resolveHandRoutedCall, past the aggregate-only modifier
+// checks and the host slot conversion: the per-name dispatch alone. (One function rather than a
+// prelude and a dispatch, so an ordinary call adds no stack frame per nesting level: the depth
+// limit's stack budget, depth_limit.test.ts.)
 export function resolveFuncCall(
   scope: Scope,
-  e: {
-    name: string;
-    args: Expr[];
-    argNames: (string | null)[];
-    star: boolean;
-    distinct: boolean;
-    filter?: Expr | null;
-    aggOrder?: OrderKey[] | null;
-    variadic: boolean;
-  },
+  e: FuncCallArgs,
   ag: AggCtx,
   params: ParamTypes,
+  routed = false,
 ): { node: RExpr; type: ResolvedType } {
   const lname = e.name;
   // A host aggregate's name is an aggregate's here too (extensibility.md §4.2.3).
-  const isAgg = isAggregateCall(lname, hostRegistryOf(scope));
-  // DISTINCT is an aggregate-only modifier: `abs(DISTINCT x)` is 42809 (PG's wrong_object_type,
-  // "DISTINCT specified, but <fn> is not an aggregate function" — aggregates.md §5). Checked before
-  // the per-kind dispatch so it covers every non-aggregate path (scalar, array, …).
-  if (e.distinct && !isAgg) {
-    throw engineError(
-      "wrong_object_type",
-      `DISTINCT specified, but ${lname} is not an aggregate function`,
-    );
-  }
-  // An in-aggregate ORDER BY is aggregate-only too: `abs(x ORDER BY x)` is 42809 (PG's
-  // wrong_object_type, "ORDER BY specified, but <fn> is not an aggregate function" — aggregates.md
-  // §22). PG checks it between DISTINCT and FILTER.
-  if (e.aggOrder !== undefined && e.aggOrder !== null && !isAgg) {
-    throw engineError(
-      "wrong_object_type",
-      `ORDER BY specified, but ${lname} is not an aggregate function`,
-    );
-  }
-  // FILTER is likewise aggregate-only: `abs(x) FILTER (WHERE …)` is 42809 (PG's wrong_object_type,
-  // "FILTER specified, but <fn> is not an aggregate function" — aggregates.md §11). Same placement
-  // as DISTINCT, so it covers every non-aggregate path before the per-kind dispatch.
-  if (e.filter !== undefined && e.filter !== null && !isAgg) {
-    throw engineError(
-      "wrong_object_type",
-      `FILTER specified, but ${lname} is not an aggregate function`,
-    );
-  }
-  // The VARIADIC keyword is valid only on a VARIADIC function (array-functions.md §12); on any
-  // other (non-variadic) name it is 42883 (no such overload). Caught before the per-kind dispatch.
-  if (e.variadic && !isVariadicFuncName(lname)) throw noFuncOverload(lname);
-  // A host-registered argument reaches a built-in function's slot through a registered implicit
-  // cast (host-types.md §5.2).
-  if (!isAgg) {
-    const args = hostSlotArgs(scope, lname, e.args, e.star, ag, params);
-    if (args !== e.args) e = { ...e, args };
+  const isAgg = !routed && isAggregateCall(lname, hostRegistryOf(scope));
+  if (!routed) {
+    // DISTINCT is an aggregate-only modifier: `abs(DISTINCT x)` is 42809 (PG's wrong_object_type,
+    // "DISTINCT specified, but <fn> is not an aggregate function" — aggregates.md §5). Checked
+    // before the per-kind dispatch so it covers every non-aggregate path (scalar, array, …).
+    if (e.distinct && !isAgg) {
+      throw engineError(
+        "wrong_object_type",
+        `DISTINCT specified, but ${lname} is not an aggregate function`,
+      );
+    }
+    // An in-aggregate ORDER BY is aggregate-only too: `abs(x ORDER BY x)` is 42809 (PG's
+    // wrong_object_type, "ORDER BY specified, but <fn> is not an aggregate function" —
+    // aggregates.md §22). PG checks it between DISTINCT and FILTER.
+    if (e.aggOrder !== undefined && e.aggOrder !== null && !isAgg) {
+      throw engineError(
+        "wrong_object_type",
+        `ORDER BY specified, but ${lname} is not an aggregate function`,
+      );
+    }
+    // FILTER is likewise aggregate-only: `abs(x) FILTER (WHERE …)` is 42809 (PG's
+    // wrong_object_type, "FILTER specified, but <fn> is not an aggregate function" — aggregates.md
+    // §11). Same placement as DISTINCT, so it covers every non-aggregate path before the per-kind
+    // dispatch.
+    if (e.filter !== undefined && e.filter !== null && !isAgg) {
+      throw engineError(
+        "wrong_object_type",
+        `FILTER specified, but ${lname} is not an aggregate function`,
+      );
+    }
+    // The VARIADIC keyword is valid only on a VARIADIC function (array-functions.md §12); on any
+    // other (non-variadic) name it is 42883 (no such overload). Caught before the per-kind dispatch.
+    if (e.variadic && !isVariadicFuncName(lname)) throw noFuncOverload(lname);
+    // A host-registered argument reaches a built-in function's slot through a registered implicit
+    // cast (host-types.md §5.2).
+    if (!isAgg) {
+      const orig = e;
+      const args = hostSlotArgs(scope, lname, e.args, e.star, ag, params);
+      if (args !== e.args) e = { ...e, args };
+      // A resolver-routed function converts a host argument by a retry once its resolution as
+      // written declines (host-types.md §5.2 "A resolver-routed function's argument").
+      if (isHandResolvedName(lname)) return resolveHandRoutedCall(scope, orig, e, ag, params);
+    }
   }
   // merge_action() reads the action slot of a MERGE's RETURNING scope — here, or an enclosing level
   // for a sublink in the list (spec/design/merge.md §7); anywhere else it is 42601.

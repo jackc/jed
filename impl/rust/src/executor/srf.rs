@@ -54,6 +54,47 @@ impl Engine {
                 ..Default::default()
             },
         };
+        // A host argument converts by a retry once the resolution as written declines it, into the
+        // family of the function's [[set_returning]] rows (host-types.md §5.2 "A resolver-routed
+        // function's argument"). The arguments' scope is fresh per call, so is its memo.
+        let operands: Vec<&Expr> = args.iter().collect();
+        let out = std::cell::RefCell::new(None);
+        host_operand_step(
+            &arg_scope,
+            OperandStepForm::Call(name.to_string()),
+            &operands,
+            &set_returning_families(name),
+            &|ops, _, params| {
+                let r = self.resolve_srf_as_written(
+                    name,
+                    ops.unwrap_or(args),
+                    arg_names,
+                    alias,
+                    column_defs,
+                    &arg_scope,
+                    params,
+                )?;
+                *out.borrow_mut() = Some(r);
+                Ok((RExpr::ConstNull, ResolvedType::Null))
+            },
+            &mut AggCtx::Forbidden,
+            ptypes,
+        )?;
+        Ok(out.into_inner().expect("a resolved set-returning function"))
+    }
+
+    /// [`Engine::resolve_srf`] over the arguments as given, resolved in `arg_scope`.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_srf_as_written<'a>(
+        &'a self,
+        name: &str,
+        args: &[Expr],
+        arg_names: Option<&[Option<String>]>,
+        alias: Option<&str>,
+        column_defs: Option<&[TypeFieldDef]>,
+        arg_scope: &Scope<'a>,
+        ptypes: &mut ParamTypes,
+    ) -> Result<(Box<Table>, Vec<RExpr>, SrfKind)> {
         // Named notation (`name => value`) is accepted only by `jsonb_path_query[_tz]`, whose
         // parameters PostgreSQL names; it is the only table function here with optional arguments.
         let path_query = matches!(name, "jsonb_path_query" | "jsonb_path_query_tz");
@@ -77,14 +118,14 @@ impl Engine {
                 args,
                 alias,
                 column_defs,
-                &arg_scope,
+                arg_scope,
                 ptypes,
             );
         }
         // `unnest` takes a column-definition list exactly when its array's element is an anonymous
         // record (composite.md §13), so it resolves its argument before applying the guard below.
         if name == "unnest" {
-            return self.resolve_unnest(args, alias, column_defs, &arg_scope, ptypes);
+            return self.resolve_unnest(args, alias, column_defs, arg_scope, ptypes);
         }
         // A column-definition list is valid ONLY on a record-returning function (PG).
         if column_defs.is_some() {
@@ -96,10 +137,10 @@ impl Engine {
             ));
         }
         if name == "generate_series" {
-            return self.resolve_generate_series(args, alias, &arg_scope, ptypes);
+            return self.resolve_generate_series(args, alias, arg_scope, ptypes);
         }
         if name == "regexp_matches" || name == "regexp_split_to_table" {
-            return self.resolve_regex_srf(name, args, alias, &arg_scope, ptypes);
+            return self.resolve_regex_srf(name, args, alias, arg_scope, ptypes);
         }
         // json/jsonb two-column SRFs (B3, json-sql-functions.md §3): json[b]_each → (key text, value
         // json[b]), json[b]_each_text → (key text, value text). The json variants return each
@@ -114,7 +155,7 @@ impl Engine {
                     true,
                     args,
                     alias,
-                    &arg_scope,
+                    arg_scope,
                     ptypes,
                 );
             }
@@ -126,7 +167,7 @@ impl Engine {
                     true,
                     args,
                     alias,
-                    &arg_scope,
+                    arg_scope,
                     ptypes,
                 );
             }
@@ -138,7 +179,7 @@ impl Engine {
                     false,
                     args,
                     alias,
-                    &arg_scope,
+                    arg_scope,
                     ptypes,
                 );
             }
@@ -150,7 +191,7 @@ impl Engine {
                     false,
                     args,
                     alias,
-                    &arg_scope,
+                    arg_scope,
                     ptypes,
                 );
             }
@@ -158,7 +199,7 @@ impl Engine {
             // time zone, since jed has no datetime items (§3.1).
             "jsonb_path_query" | "jsonb_path_query_tz" => {
                 let rargs = resolve_jsonpath_args(
-                    &arg_scope,
+                    arg_scope,
                     &lname,
                     args,
                     arg_names,
@@ -180,7 +221,7 @@ impl Engine {
                 let jsonb = lname.starts_with("jsonb");
                 let set = lname.ends_with("set");
                 return self
-                    .resolve_json_populate(&lname, jsonb, set, args, alias, &arg_scope, ptypes);
+                    .resolve_json_populate(&lname, jsonb, set, args, alias, arg_scope, ptypes);
             }
             _ => {}
         }
@@ -220,7 +261,7 @@ impl Engine {
             _ => None,
         } {
             return self
-                .resolve_json_srf(&lname, kind, col_ty, jsonb, args, alias, &arg_scope, ptypes);
+                .resolve_json_srf(&lname, kind, col_ty, jsonb, args, alias, arg_scope, ptypes);
         }
         Err(EngineError::new(
             SqlState::UndefinedFunction,

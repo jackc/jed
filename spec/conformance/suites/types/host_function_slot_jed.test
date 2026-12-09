@@ -1,0 +1,153 @@
+# A host argument of a resolver-routed built-in function (spec/design/host-types.md §5.2 "A
+# resolver-routed function's argument"), through the `layouts` test extension's `label`
+# (host-types.md §11.1): a varbytes type of the string category S with the implicit cast
+# label → text (label_text). A function typed by a dedicated resolver instead of a catalog row
+# (date_trunc, timezone and AT TIME ZONE, the set-returning functions in FROM) resolves its
+# arguments as written first; when that declines them, each host argument converts through its one
+# implicit cast — into the family of the function's [[set_returning]] rows when it has some, into
+# any built-in type otherwise — and the resolver runs again. A call that still fails raises its
+# original error. jed-only (the extension has no PostgreSQL counterpart); cross-core-checked. The
+# integer-class conversions (gcd, lcm, div, width_bucket, generate_series) are per-core unit tests
+# (host_operator_slot), since the extension has no integer type with an implicit cast.
+# requires: host.types, session.timezone, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.where_eq, query.lateral, query.set_returning, expr.date_trunc, expr.at_time_zone, func.regexp_split_to_table, func.regexp_matches, func.json_srf, func.unnest, types.i32, types.text, types.timestamp, types.timestamptz, resource.cost_metering
+# load-extension: layouts
+# load-timezone: Asia/Kolkata
+
+statement ok
+CREATE TABLE ut (id i32 PRIMARY KEY, u label, z label, s label, t text)
+
+statement ok
+INSERT INTO ut VALUES (1, 'day', 'UTC', 'a,b', 'day'), (2, NULL, NULL, NULL, NULL), (3, 'hour', 'Asia/Kolkata', 'c', 'hour')
+
+# ---- date_trunc and timezone -------------------------------------------------------------------------
+
+# The unit, a label, is read as its text; a NULL label is NULL.
+query IT nosort
+SELECT id, date_trunc(u, timestamp '2024-05-06 07:08:09') FROM ut ORDER BY id
+----
+1
+2024-05-06 00:00:00
+2
+NULL
+3
+2024-05-06 07:00:00
+
+# The zone of date_trunc's three-argument form.
+query IT nosort
+SELECT id, date_trunc('day', timestamptz '2024-05-06 20:08:09+00', z) FROM ut ORDER BY id
+----
+1
+2024-05-06 00:00:00+00
+2
+NULL
+3
+2024-05-06 18:30:00+00
+
+# timezone(zone, value) and its AT TIME ZONE spelling.
+query ITT nosort
+SELECT id, timezone(z, timestamptz '2024-05-06 07:08:09+00'), timestamptz '2024-05-06 07:08:09+00' AT TIME ZONE z FROM ut ORDER BY id
+----
+1
+2024-05-06 07:08:09
+2024-05-06 07:08:09
+2
+NULL
+NULL
+3
+2024-05-06 12:38:09
+2024-05-06 12:38:09
+
+# A label the function rejects raises the function's own error, as the same text does.
+statement error 22023
+SELECT date_trunc(s, timestamp '2024-05-06 07:08:09') FROM ut WHERE id = 1
+
+statement error 22023
+SELECT date_trunc(t || 'x', timestamp '2024-05-06 07:08:09') FROM ut WHERE id = 1
+
+# ---- set-returning functions in FROM -------------------------------------------------------------------
+
+# regexp_split_to_table's and regexp_matches's rows name the text family, which label → text reaches.
+query IT nosort
+SELECT ut.id, x FROM ut, LATERAL regexp_split_to_table(s, ',') x ORDER BY ut.id, x
+----
+1
+a
+1
+b
+3
+c
+
+query IT nosort
+SELECT ut.id, m FROM ut, LATERAL regexp_matches(s, '[a-z]', 'g') m ORDER BY ut.id, m
+----
+1
+{a}
+1
+{b}
+3
+{c}
+
+# The pattern converts too.
+query T nosort
+SELECT x FROM ut, LATERAL regexp_split_to_table('xcy', ut.s) x WHERE ut.id = 3 ORDER BY x
+----
+x
+y
+
+# ---- the first error stands ------------------------------------------------------------------------------
+
+# label → text reaches no slot of these, so the call as written fails as before.
+statement error 42883
+SELECT gcd(u, 1) FROM ut
+
+statement error 42883
+SELECT x FROM ut, LATERAL generate_series(ut.u, 3) x
+
+statement error 42883
+SELECT x FROM ut, LATERAL jsonb_each(ut.s) x
+
+statement error 42883
+SELECT u AT TIME ZONE 'UTC' FROM ut
+
+# unnest's slot is polymorphic (anyarray): no conversion.
+statement error 42883
+SELECT x FROM ut, LATERAL unnest(ut.s) x
+
+# ---- cost ------------------------------------------------------------------------------------------
+
+# The conversion is charged as a call where it is evaluated: label_text (cost 1) per evaluation.
+# cost: 5
+query T nosort
+SELECT date_trunc(t, timestamp '2024-05-06 07:08:09') FROM ut WHERE id = 1
+----
+2024-05-06 00:00:00
+
+# cost: 6
+query T nosort
+SELECT date_trunc(u, timestamp '2024-05-06 07:08:09') FROM ut WHERE id = 1
+----
+2024-05-06 00:00:00
+
+# cost: 40
+query T nosort
+SELECT x FROM ut, LATERAL regexp_split_to_table(ut.t, 'a') x WHERE ut.id = 1
+----
+d
+y
+
+# cost: 41
+query T nosort
+SELECT x FROM ut, LATERAL regexp_split_to_table(ut.u, 'a') x WHERE ut.id = 1
+----
+d
+y
+
+# ---- nesting -----------------------------------------------------------------------------------------
+
+# Each call's outcome is kept per statement, so a later resolution of the same call does not
+# resolve its arguments for both the as-written attempt and the conversion: deep nesting stays
+# cheap.
+query T nosort
+SELECT date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, date_trunc(u, timestamp '2024-05-06 07:08:09')))))))))))))))))))))))) FROM ut WHERE id = 1
+----
+2024-05-06 00:00:00

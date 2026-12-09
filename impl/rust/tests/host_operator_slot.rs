@@ -119,6 +119,25 @@ fn host_operand_conversion() {
         ("SELECT w LIKE '1%' FROM m", Err("22P02")),
         // A comparison keeps its own rule: amt and i64 reconcile through amt → i64.
         ("SELECT a = 5 FROM m WHERE id = 1", Ok("true")),
+        // A resolver-routed function (host-types.md §5.2 "A resolver-routed function's argument")
+        // retries with amt → i64 once the call as written declines.
+        (
+            "SELECT gcd(a, 15), lcm(a, 3), div(a, 2), mod(a, 3), width_bucket(a, 0, 10, 5) FROM m WHERE id = 1",
+            Ok("5|15|2|2|3"),
+        ),
+        ("SELECT gcd(a, 15) FROM m WHERE id = 2", Ok("NULL")),
+        (
+            "SELECT count(*) FROM m, LATERAL generate_series(1, m.a) g WHERE m.id = 1",
+            Ok("5"),
+        ),
+        // With no catalog rows every built-in type is gcd's family, so dual's two casts admit
+        // neither; generate_series's rows name the integer family, which only dual → i64 reaches.
+        ("SELECT gcd(d, 14) FROM m", Err("42883")),
+        (
+            "SELECT count(*) FROM m, LATERAL generate_series(1, m.d) g WHERE m.id = 1",
+            Ok("7"),
+        ),
+        ("SELECT gcd(w, 3) FROM m", Err("42883")),
     ];
     for (sql, want) in cases {
         let got = db.query_outcome(sql, &[]);

@@ -395,7 +395,9 @@ hand-written resolver in each core, because their typing does not fit one row pe
 (its name belongs to the `/` operator's rows), `gcd`/`lcm` (the result takes the wider width of
 *both* arguments), `width_bucket` (three operands reconciled together), `make_*` (named arguments
 and defaults), and the regex, range, array, JSON and VARIADIC functions. The pass does not touch
-them, and nothing about their behavior changes.
+them, and nothing about their behavior changes. A host argument reaches a resolver-routed
+function's slot by a retry after the resolution as written declines it
+([host-types.md §5.2](host-types.md) "A resolver-routed function's argument"), not by the pass.
 
 `div`, `gcd`/`lcm` and `width_bucket` follow the same numeric rules as §3's table:
 integer promotes to `decimal`, and a numeric literal adapts to a float operand. They now read

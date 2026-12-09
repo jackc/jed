@@ -328,50 +328,72 @@ fn resolve_builtin_binary_converting(
     host_operand_step(
         scope,
         OperandStepForm::Binary(op),
-        lhs,
-        rhs,
-        &|o| o.kind != "function" && o.arity == 2 && o.symbol == Some(sym),
-        &|l, r, agg, params| resolve_builtin_binary(scope, op, l, r, agg, params),
+        &[lhs, rhs],
+        &row_families(&|o| o.kind != "function" && o.arity == 2 && o.symbol == Some(sym)),
+        &|ops, agg, params| match ops {
+            None => resolve_builtin_binary(scope, op, lhs, rhs, agg, params),
+            Some(o) => resolve_builtin_binary(scope, op, &o[0], &o[1], agg, params),
+        },
         agg,
         params,
     )
 }
 
-/// The form of a built-in operator node whose outcome [`host_operand_step`] memoizes
-/// (`HostProbes::operand_steps`), with its two operands.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// The form of a built-in operator node, or resolver-routed function call, whose outcome
+/// [`host_operand_step`] memoizes (`HostProbes::operand_steps`), with its operands.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum OperandStepForm {
     Binary(BinaryOp),
-    Like { insensitive: bool },
-    Regex { insensitive: bool, similar: bool },
+    Like {
+        insensitive: bool,
+    },
+    Regex {
+        insensitive: bool,
+        similar: bool,
+    },
+    /// A call of a resolver-routed built-in function (a scalar one, or a set-returning one in FROM)
+    /// of this name.
+    Call(String),
 }
 
-/// A built-in operator's resolution over its two operands (as written, or converted).
+/// A built-in operator's (or resolver-routed function's) resolution over its operands: as written
+/// (`None`), or the given operands, some converted.
 pub(crate) type OperandResolver<'a> =
-    dyn Fn(&Expr, &Expr, &mut AggCtx, &mut ParamTypes) -> Result<(RExpr, ResolvedType)> + 'a;
+    dyn Fn(Option<&[Expr]>, &mut AggCtx, &mut ParamTypes) -> Result<(RExpr, ResolvedType)> + 'a;
+
+/// The family of a built-in operator's operand or a resolver-routed function's argument at a
+/// position (host-types.md §5.2): the built-in families a host value there may convert into, or
+/// `known` false for every built-in type.
+pub(crate) type SlotFamilies<'a> = dyn Fn(usize) -> (Vec<&'static str>, bool) + 'a;
+
+/// The slot family read from the catalog rows `rows` selects ([`operator_families`]).
+pub(crate) fn row_families<'a>(
+    rows: &'a dyn Fn(&OperatorDesc) -> bool,
+) -> impl Fn(usize) -> (Vec<&'static str>, bool) + 'a {
+    move |pos| operator_families(rows, pos)
+}
 
 /// Resolve a built-in operator by `resolve_with` over its operands as written, then, when that
 /// declines them ([`operands_decline`]), by extensibility.md §4.2.2's step 3
-/// ([`retry_with_host_operands`]), raising the first error when that fails too. `rows` selects the
-/// operator's catalog rows. The operator node's outcome is memoized per scope
-/// (`HostProbes::operand_steps`, keyed by `form` and the operands), so a later resolution of the
-/// node takes the path the first took without resolving its operands for the other — nesting stays
-/// quadratic, not exponential.
+/// ([`retry_with_host_operands`]), raising the first error when that fails too. `families` is the
+/// family of each operand position ([`row_families`] over the operator's catalog rows). The
+/// operator node's outcome is memoized per scope (`HostProbes::operand_steps`, keyed by `form` and
+/// the operands), so a later resolution of the node takes the path the first took without resolving
+/// its operands for the other — nesting stays quadratic, not exponential.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn host_operand_step(
     scope: &Scope,
     form: OperandStepForm,
-    lhs: &Expr,
-    rhs: &Expr,
-    rows: &dyn Fn(&OperatorDesc) -> bool,
+    operands: &[&Expr],
+    families: &SlotFamilies,
     resolve_with: &OperandResolver,
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
-    if !casts_host_to_builtin(host_registry(scope)) {
-        return resolve_with(lhs, rhs, agg, params);
+    if !casts_host_to_builtin(host_registry(scope)) || operands.is_empty() {
+        return resolve_with(None, agg, params);
     }
-    let key = lhs.location().0;
+    let key = operands[0].location().0;
     let seen = scope
         .host_probes
         .borrow()
@@ -380,36 +402,44 @@ pub(crate) fn host_operand_step(
         .and_then(|bucket| {
             bucket
                 .iter()
-                .find(|(f, l, r, _)| *f == form && l == lhs && r == rhs)
-                .map(|e| e.3)
+                .find(|(f, ops, _)| {
+                    *f == form
+                        && ops.len() == operands.len()
+                        && ops.iter().zip(operands).all(|(a, b)| a == *b)
+                })
+                .map(|e| e.2)
         });
     match seen {
-        Some(false) => return resolve_with(lhs, rhs, agg, params),
+        Some(false) => return resolve_with(None, agg, params),
         Some(true) => {
             // The operands as written declined before: step 3 directly.
             if let Some(r) =
-                retry_with_host_operands(scope, lhs, rhs, rows, resolve_with, agg, params)
+                retry_with_host_operands(scope, operands, families, resolve_with, agg, params)
             {
                 return Ok(r);
             }
-            return resolve_with(lhs, rhs, agg, params);
+            return resolve_with(None, agg, params);
         }
         None => {}
     }
     let m = mark_probe(agg, params);
-    let err = match resolve_with(lhs, rhs, agg, params) {
-        Err(err) if operands_decline(&err, lhs, rhs) => err,
+    let err = match resolve_with(None, agg, params) {
+        Err(err) if operands_decline(&err, operands) => err,
         r => return r,
     };
     rewind_probe(agg, params, &m);
-    let r = retry_with_host_operands(scope, lhs, rhs, rows, resolve_with, agg, params);
+    let r = retry_with_host_operands(scope, operands, families, resolve_with, agg, params);
     scope
         .host_probes
         .borrow_mut()
         .operand_steps
         .entry(key)
         .or_default()
-        .push((form, lhs.clone(), rhs.clone(), r.is_some()));
+        .push((
+            form,
+            operands.iter().map(|e| (*e).clone()).collect(),
+            r.is_some(),
+        ));
     r.ok_or(err)
 }
 
@@ -418,12 +448,12 @@ pub(crate) fn host_operand_step(
 /// other operand's type does not read (22P02) — the literal is the other operand's type only as
 /// written, and is read as the converted type's when step 3 converts it, as PostgreSQL reads an
 /// unknown literal as the operator's chosen type (host-types.md §5.2).
-fn operands_decline(err: &EngineError, lhs: &Expr, rhs: &Expr) -> bool {
+fn operands_decline(err: &EngineError, operands: &[&Expr]) -> bool {
     if is_operator_mismatch(err) {
         return true;
     }
     err.state == SqlState::InvalidTextRepresentation
-        && [lhs, rhs]
+        && operands
             .iter()
             .any(|a| matches!(a, Expr::Literal(Literal::Text(_), _)))
 }
@@ -431,27 +461,26 @@ fn operands_decline(err: &EngineError, lhs: &Expr, rhs: &Expr) -> bool {
 /// Run a built-in operator's resolution once more (`resolve_with`) over its operands, each operand
 /// of a host-registered type written as a `CAST` through the registered implicit cast into its
 /// family (host-types.md §5.2 "A built-in operator's operand"): extensibility.md §4.2.2 step 3.
-/// `rows` selects the operator's catalog rows, whose slots at an operand's position are its family.
-/// `None` when no operand converts or the resolution still fails, with what the attempt collected
-/// dropped: the caller raises its step-1 error.
+/// `families(pos)` is the family of the operand at `pos`. `None` when no operand converts or the
+/// resolution still fails, with what the attempt collected dropped: the caller raises its step-1
+/// error.
 fn retry_with_host_operands(
     scope: &Scope,
-    lhs: &Expr,
-    rhs: &Expr,
-    rows: &dyn Fn(&OperatorDesc) -> bool,
+    operands: &[&Expr],
+    families: &SlotFamilies,
     resolve_with: &OperandResolver,
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Option<(RExpr, ResolvedType)> {
     let registry = host_registry(scope);
-    let mut ops: [Option<Expr>; 2] = [None, None];
-    for (i, a) in [lhs, rhs].into_iter().enumerate() {
+    let mut ops: Vec<Option<Expr>> = vec![None; operands.len()];
+    for (i, a) in operands.iter().enumerate() {
         if is_adaptable_operand(a) || matches!(a, Expr::Literal(Literal::Null, _)) {
             continue;
         }
         // The operand itself fails to resolve: so would the retry.
         let t = super::host_unify::probe_host_arg(scope, a, agg, params)?;
-        let (fams, known) = operator_families(rows, i);
+        let (fams, known) = families(i);
         let Some(c) = host_families_cast(registry, &t, &fams, known) else {
             continue;
         };
@@ -460,15 +489,81 @@ fn retry_with_host_operands(
     if ops.iter().all(Option::is_none) {
         return None;
     }
-    let l = ops[0].as_ref().unwrap_or(lhs);
-    let r = ops[1].as_ref().unwrap_or(rhs);
+    let converted: Vec<Expr> = ops
+        .into_iter()
+        .zip(operands)
+        .map(|(c, a)| c.unwrap_or_else(|| (*a).clone()))
+        .collect();
     let m = mark_probe(agg, params);
-    match resolve_with(l, r, agg, params) {
+    match resolve_with(Some(&converted), agg, params) {
         Ok(r) => Some(r),
         Err(_) => {
             rewind_probe(agg, params, &m);
             None
         }
+    }
+}
+
+/// Whether `name` is one catalog.toml lists in `hand_resolved_functions`.
+pub(crate) fn is_hand_resolved_name(name: &str) -> bool {
+    crate::operators::HAND_RESOLVED_FUNCTIONS
+        .binary_search(&name)
+        .is_ok()
+}
+
+/// Resolve a call of a resolver-routed built-in function (`args` after `host_slot_args`) by
+/// `dispatch`, its dedicated resolver, over the arguments as written, then, when that declines them,
+/// once more with each host argument converted through its one implicit cast into a built-in type:
+/// host-types.md §5.2 "A resolver-routed function's argument". Such a function has no catalog rows
+/// to name a family, so every built-in type is one; the first error stands when the retry fails
+/// too. Its own never-inlined frame, off the recursive path of a call without host casts
+/// registered (spec/design/cost.md §7.1).
+#[inline(never)]
+pub(crate) fn resolve_hand_routed_call(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    dispatch: &dyn Fn(&[Expr], &mut AggCtx, &mut ParamTypes) -> Result<(RExpr, ResolvedType)>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let operands: Vec<&Expr> = args.iter().collect();
+    host_operand_step(
+        scope,
+        OperandStepForm::Call(name.to_string()),
+        &operands,
+        &any_builtin_family,
+        &|ops, agg, params| dispatch(ops.unwrap_or(args), agg, params),
+        agg,
+        params,
+    )
+}
+
+/// The slot family of a resolver-routed function's argument: every built-in type.
+pub(crate) fn any_builtin_family(_: usize) -> (Vec<&'static str>, bool) {
+    (Vec::new(), false)
+}
+
+/// The slot family of a set-returning function's argument: the families of its `[[set_returning]]`
+/// rows at the position (a polymorphic slot taking none), or every built-in type when no row covers
+/// it.
+pub(crate) fn set_returning_families(
+    name: &str,
+) -> impl Fn(usize) -> (Vec<&'static str>, bool) + '_ {
+    move |pos| {
+        let mut fams = Vec::new();
+        let mut known = false;
+        for r in SET_RETURNING {
+            if r.name != name || pos >= r.arg_families.len() {
+                continue;
+            }
+            known = true;
+            let f = r.arg_families[pos];
+            if !polymorphic_family(f) && !fams.contains(&f) {
+                fams.push(f);
+            }
+        }
+        (fams, known)
     }
 }
 

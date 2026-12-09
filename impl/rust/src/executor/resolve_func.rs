@@ -69,6 +69,47 @@ pub(crate) fn resolve_func_call(
         host_slot_args(scope, &lname, args, star, agg, params)
     };
     let args = slot_args.as_deref().unwrap_or(args);
+    // A resolver-routed function converts a host argument by a retry once its resolution as
+    // written declines (host-types.md §5.2 "A resolver-routed function's argument").
+    if !is_agg && is_hand_resolved_name(&lname) && casts_host_to_builtin(host_registry(scope)) {
+        return resolve_hand_routed_call(
+            scope,
+            &lname,
+            args,
+            &|a, agg, params| {
+                resolve_func_call_dispatch(
+                    scope, name, a, arg_names, star, distinct, filter, agg_order, variadic, is_agg,
+                    agg, params,
+                )
+            },
+            agg,
+            params,
+        );
+    }
+    resolve_func_call_dispatch(
+        scope, name, args, arg_names, star, distinct, filter, agg_order, variadic, is_agg, agg,
+        params,
+    )
+}
+
+/// [`resolve_func_call`] past its aggregate-only modifier checks and the host slot conversion: the
+/// per-name dispatch.
+#[allow(clippy::too_many_arguments)]
+fn resolve_func_call_dispatch(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    arg_names: Option<&[Option<String>]>,
+    star: bool,
+    distinct: bool,
+    filter: Option<&Expr>,
+    agg_order: Option<&[OrderKey]>,
+    variadic: bool,
+    is_agg: bool,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let lname = name.to_string();
     // `merge_action()` reads the action slot of a MERGE's RETURNING scope — here, or an enclosing
     // level for a sublink in the list (spec/design/merge.md §7); anywhere else it is 42601.
     if lname == "merge_action" && args.is_empty() && !star {
@@ -8328,10 +8369,14 @@ fn resolve_node(
                 OperandStepForm::Like {
                     insensitive: *insensitive,
                 },
-                lhs,
-                rhs,
-                &|o| o.kind == "comparison" && o.name == name,
-                &|l, r, agg, params| resolve_like(scope, l, r, *negated, *insensitive, agg, params),
+                &[lhs, rhs],
+                &row_families(&|o| o.kind == "comparison" && o.name == name),
+                &|ops, agg, params| match ops {
+                    None => resolve_like(scope, lhs, rhs, *negated, *insensitive, agg, params),
+                    Some(o) => {
+                        resolve_like(scope, &o[0], &o[1], *negated, *insensitive, agg, params)
+                    }
+                },
                 agg,
                 params,
             )
@@ -8359,10 +8404,12 @@ fn resolve_node(
                     insensitive: *insensitive,
                     similar: *similar,
                 },
-                lhs,
-                rhs,
-                &|o| o.kind == "comparison" && o.symbol == Some(sym),
-                &rx,
+                &[lhs, rhs],
+                &row_families(&|o| o.kind == "comparison" && o.symbol == Some(sym)),
+                &|ops, agg, params| match ops {
+                    None => rx(lhs, rhs, agg, params),
+                    Some(o) => rx(&o[0], &o[1], agg, params),
+                },
                 agg,
                 params,
             )

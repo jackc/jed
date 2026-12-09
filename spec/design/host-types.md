@@ -670,6 +670,23 @@ other operand); with it, `label_col || label_col`, `label_col LIKE 'L%'` and `t 
 `text` operations. The cast is charged as a call where it is evaluated. A comparison (§3, above)
 keeps its own rule.
 
+**A resolver-routed function's argument.** A built-in function typed by a dedicated resolver
+instead of a catalog row (the names [catalog.toml](../functions/catalog.toml) lists in
+`hand_resolved_functions` that are not aggregates or window functions: `gcd`, `lcm`, `div`,
+`width_bucket`, `date_trunc`, `timezone`, `jsonb_set` and the jsonpath functions, and the
+set-returning functions in `FROM`) takes a host argument as a built-in operator takes a host
+operand. When the resolution of the arguments as written declines them (`42883`, `42804`, `42725`,
+or `22P02` from a bare string literal argument), each argument of a host type `S` converts through
+a registered implicit cast `S → B` and the resolver runs again over the converted arguments. `B` is
+the one type of the argument's family the casts from `S` reach: the family is that of the name's
+`[[set_returning]]` rows at the argument's position when it has some (`regexp_split_to_table`:
+`text`; `jsonb_each`: `jsonb`), a polymorphic slot (`unnest`'s `anyarray`) taking no conversion,
+and otherwise every built-in type (`gcd(amt_col, 6)` through `amt → i64`,
+`date_trunc(label_col, ts)` through `label → text`). An argument that fails to resolve, no argument
+that converts, or a second resolution that fails too leaves the first error. The cast is charged as
+a call where it is evaluated. `mod(a, b)` is the `%` operator's resolution, so it converts as an
+operand does.
+
 **Registration errors**, checked in this order:
 
 | Case | SQLSTATE |
@@ -1187,8 +1204,6 @@ type. This doc describes what is built and is edited as each step of that design
   needs one.
 - §5.3's unification of two different composite or range types containing host types keeps the
   built-in rule (PostgreSQL has no implicit cast between two composite or range types either).
-- A host argument in the slot of a built-in function that is not a catalog row (resolver-routed:
-  `gcd`, `lcm`, `div`, `width_bucket`, …) takes no conversion (§5.2).
 - An unknown argument beside a typed argument that needs a coercion into a host function's slot:
   `set_masklen('10.0.0.0/8', 16)` (an `i64` constant for the `i32` slot) is `42883`, where
   PostgreSQL selects `set_masklen(inet, integer)`.

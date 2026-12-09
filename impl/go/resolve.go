@@ -4328,7 +4328,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			name = "ilike"
 		}
 		return hostOperandStep(s, e.Like, []*exprNode{&e.Like.Lhs, &e.Like.Rhs},
-			func(o *operatorDesc) bool { return o.Kind == "comparison" && o.Name == name },
+			rowFamilies(func(o *operatorDesc) bool { return o.Kind == "comparison" && o.Name == name }),
 			func(ops []exprNode) (*rExpr, resolvedType, error) {
 				if ops == nil {
 					return resolveLike(s, e.Like, ag, params)
@@ -4345,7 +4345,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			sym = "~*"
 		}
 		return hostOperandStep(s, e.Regex, []*exprNode{&e.Regex.Lhs, &e.Regex.Rhs},
-			func(o *operatorDesc) bool { return o.Kind == "comparison" && o.Symbol == sym },
+			rowFamilies(func(o *operatorDesc) bool { return o.Kind == "comparison" && o.Symbol == sym }),
 			func(ops []exprNode) (*rExpr, resolvedType, error) {
 				if ops == nil {
 					return resolveRegex(s, e.Regex, ag, params)

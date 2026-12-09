@@ -181,9 +181,11 @@ A registered **implicit** cast from a host type to a built-in type also lets a v
 type fill a built-in function's or aggregate's argument of that type, and an operand of a built-in
 operator. A type of category `S` with an implicit cast to `text` then behaves like PostgreSQL's
 `varchar`: `COALESCE(slug_col, text_col)` is `text`, and `length(slug_col)`,
-`string_agg(slug_col, ',')`, `slug_col LIKE 'a%'`, `slug_col ~ '^x'` and `slug_col || slug_col` work,
-as does the comparison `slug_col = text_col`. An operator converts its operands only when it takes
-them in no other way and no host operator of the symbol matches them.
+`string_agg(slug_col, ',')`, `slug_col LIKE 'a%'`, `slug_col ~ '^x'`, `slug_col || slug_col`,
+`date_trunc(slug_col, ts)` and `regexp_split_to_table(slug_col, ',')` work, as does the comparison
+`slug_col = text_col`. An operator, or a function with its own argument rules (`date_trunc`, `gcd`,
+the set-returning functions), converts its operands only when it takes them in no other way and no
+host operator of the symbol matches them.
 
 <CodeTabs topic="host-type-categories" />
 
