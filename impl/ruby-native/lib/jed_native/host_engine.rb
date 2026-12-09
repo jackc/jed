@@ -152,7 +152,21 @@ module JedNative
       super(type, value, collation)
     end
 
-    def scalar_ref(type, m = {}) = super(host_codec_type(type), m)
+    def scalar_ref(type, m = {})
+      typmod = m.is_a?(Hash) ? m[:host] : nil
+      if typmod.is_a?(Integer) && type.is_a?(String) && !type.is_a?(HostStandIn) && (stand_in = HostRegistry.current.stand_in(String.new(type), typmod))
+        return super(stand_in, m)
+      end
+      super(host_codec_type(type), m)
+    end
+
+    # A composite's fields encode in the class of each field's use (its typmod's, for a class rule).
+    def composite_fields(type)
+      fields = super
+      return fields if fields.nil? || HostRegistry.current.types.empty?
+      mapped = fields.map { |field| host_codec_column(field) }
+      mapped.each_with_index.any? { |field, i| !field.equal?(fields[i]) } ? mapped : fields
+    end
 
     # A host-typed key element skips as its storage class's key (indexes.md §5.1).
     def skip_key_body(type, bytes, offset = 0, collation = nil, inverted = false)
@@ -194,6 +208,17 @@ module JedNative
       return super if registry.empty? && HostRegistry.current.equal?(registry)
       HostRegistry.with_current(registry) { super }
     end
+
+    # Storage work outside a statement (a commit's persist, an image) encodes host values through
+    # this environment's registry.
+    def with_host_registry(&block)
+      registry = host_registry
+      return yield if HostRegistry.current.equal?(registry)
+      HostRegistry.with_current(registry, &block)
+    end
+
+    def persist = with_host_registry { super }
+    def to_image = with_host_registry { super }
 
     def validate_type(type, modifier = nil)
       base = type.is_a?(String) ? type.sub(/(\[\])+\z/, '') : type
@@ -1274,9 +1299,71 @@ module JedNative
       host = host_type(array ? type.delete_suffix('[]') : type)
       return super unless host
       stand_in = HostStandIn.for_type(host, host_typmod_of(column), array: array)
-      result = super(column.merge(type: stand_in, type_mod: nil, typmod: nil), composite: composite)
+      constant = !array && !composite && !column[:generated] && !column[:identity] && host_constant_default(column)
+      exported = constant ? column.merge(default: nil) : column
+      result = super(exported.merge(type: stand_in, type_mod: nil, typmod: nil), composite: composite)
       result[:type] = stand_in
       result[:host] = stand_in.host
+      if constant
+        # A constant default is written in its class's value codec (format.md v70, host-types.md §8).
+        value = constant[0]
+        result[:default] = value.nil? ? nil : HostStandIn.to_storage(stand_in, value)
+        result[:default_expr] = nil
+      end
+      result
+    end
+
+    # [value] of a host column's constant default (a literal, or a literal cast to the column's type),
+    # or nil when the default is an expression.
+    def host_constant_default(column)
+      node = column[:default]
+      return nil unless node.is_a?(Hash)
+      literal = node
+      literal = node[:expr] if node[:kind] == :cast && node[:expr].is_a?(Hash) &&
+                               Types.normalize(node[:type]).to_s.sub(/\(.*\)\z/, '') == column[:type].to_s
+      return nil unless literal[:kind] == :literal || literal[:kind] == :null
+      return [nil] if literal[:value].nil?
+      return nil unless literal[:value].is_a?(String) || literal[:value].is_a?(HostValue)
+      value = literal[:value].is_a?(HostValue) ? literal[:value] : cast_value(literal[:value], column[:type], source_type: 'text')
+      # A typmod'd use keeps its default as text: typmod_apply runs at the store, not here.
+      return nil if host_column_typmod(column)
+      [value]
+    rescue Error
+      nil
+    end
+
+    # A domain over a host type persists its base as the host type's reference, with the base's typmod
+    # (format.md type directory, host-types.md §8).
+    def domain_storage_list
+      entries = super
+      return entries if host_registry.types.empty?
+      entries.map do |entry|
+        base = entry[:base].to_s
+        array = base.end_with?('[]')
+        host = host_type(array ? base[0...-2] : base)
+        next entry unless host
+        mod = @domains[entry[:name]]&.dig(:base_mod)
+        typmod = mod.is_a?(Hash) ? mod[:host] : nil
+        entry.merge(base: HostStandIn.for_type(host, typmod, array: array))
+      end
+    end
+
+    def import_domains(entries)
+      typmods = {}
+      mapped = entries.map do |entry|
+        base = entry[:base]
+        next entry unless base.is_a?(HostStandIn)
+        name = base.end_with?('[]') ? "#{base.host[:name]}[]" : base.host[:name]
+        typmods[entry[:name]] = base.host[:typmod]
+        entry.merge(base: name)
+      end
+      result = super(mapped)
+      typmods.each do |name, typmod|
+        next unless typmod && (domain = @domains[name])
+        mod = { precision: nil, scale: nil, host: typmod }
+        domain[:base_mod] = mod
+        domain[:type_mod] = mod if domain[:base] == domain[:type]
+      end
       result
     end
 

@@ -250,6 +250,11 @@ module JedNative
     private
 
     def image_from_engine(engine, page_size, txid)
+      return engine.with_host_registry { image_from_engine_body(engine, page_size, txid) } if engine.respond_to?(:with_host_registry)
+      image_from_engine_body(engine, page_size, txid)
+    end
+
+    def image_from_engine_body(engine, page_size, txid)
       codec = engine.send(:statistics_codec)
       raise Error.new('0A000', 'invalid page size') unless codec.valid_page_size?(page_size)
       unless txid.is_a?(Integer) && txid.between?(0, 0xFFFF_FFFF_FFFF_FFFF)

@@ -1341,7 +1341,7 @@ module JedNative
           # A range-typed field (v41, composite.md §3): code 17 + the element's reference, before the
           # flags byte. A range takes no typmod.
           out << [17].pack("C") << scalar_ref(relem)
-        elsif TypeDirectory.preloaded?(f[:type])
+        elsif f[:type].is_a?(HostStandIn) || TypeDirectory.preloaded?(f[:type])
           out << scalar_ref(f[:type], f) # the field's reference carries its typmod (v74)
         elsif enum_labels(f[:type])
           out << [21].pack("C") << length16(f[:type]) << f[:type].b # an enum field (v57), by name
@@ -4864,7 +4864,7 @@ module JedNative
       fields = types.flat_map { |type| type[:fields] || [] } + tables.flat_map { |table| table[:columns] }
       fields.each do |field|
         type = array_elem(field[:type]) || field[:type]
-        raise "missing composite type #{type}" unless TypeDirectory.preloaded?(type) || range_elem(type) || @ctypes.key?(type) || enum_labels(type)
+        raise "missing composite type #{type}" unless field[:type].is_a?(HostStandIn) || TypeDirectory.preloaded?(type) || range_elem(type) || @ctypes.key?(type) || enum_labels(type)
       end
       tables.each do |table|
         width = table[:columns].length
