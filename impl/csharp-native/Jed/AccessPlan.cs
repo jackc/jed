@@ -60,6 +60,15 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
         }
         if (selected.Kind is AccessKind.Primary or AccessKind.Full)
             return selected with { Scan = TableAccess.Bounds(filter, table) };
+        if (selected.Kind == AccessKind.Gin && filter is not null)
+        {
+            // gin.md §6: a correlated operand is evaluated at scan open; one that raises raises here.
+            using (meter.SuppressCost())
+                foreach (var conjunct in PredicatePlan.Conjuncts(filter))
+                    foreach (var operand in conjunct.Args)
+                        if (operand.Op != "constant" && Evaluate.Constant(operand)) _ = Evaluate.Expr(operand, meter);
+            return new(AccessKind.Full, table.RowCount, tree.NodeCount, 0, ScanCost(table.RowCount, tree.NodeCount, filter), Scan: new());
+        }
         throw new InvalidOperationException("selected access path disappeared during value binding");
     }
 
@@ -77,15 +86,28 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
                 access.Predicate, access.Index, access.Scan, Btree: access);
         foreach (var access in GistAccess.Candidates(table, filter, storage, meter))
         {
-            var unknown = access.Predicate.Args.Any(arg => arg.ParameterUnbound);
-            var rows = !unknown && (access.Query.IsNull || access.Strategy == 0 && access.Query.Type.Kind == SqlKind.Range && access.Query.AsRange().IsEmpty)
-                ? 0 : Estimate.Fraction(table.RowCount, access.Strategy != 1 ? "matching" : "equality");
+            var unknown = access.Terms.Any(term => term.Args.Any(arg => arg.ParameterUnbound));
             // estimator.md §7: scalar GiST = is the structural equality class, range strategies
-            // matching; the shared structural estimator uses table shape for GiST;
-            // resident opclass nodes are execution facts, not planning inputs.
+            // matching, a multi-column bound the AND of its components' classes in key order; a
+            // partial index then ANDs each predicate conjunct that reads no key column. The shared
+            // structural estimator uses table shape for GiST; resident opclass nodes are execution
+            // facts, not planning inputs.
+            long Scan(long population)
+            {
+                var count = population;
+                foreach (var strategy in access.Strategies) count = Estimate.Fraction(count, strategy != 1 ? "matching" : "equality");
+                if (access.Partial is { } partial)
+                {
+                    var keyColumns = access.Index.Keys.Select(key => key.Column).ToHashSet();
+                    foreach (var conjunct in PredicatePlan.Conjuncts(partial))
+                        if (!PredicatePlan.Slots(conjunct).Overlaps(keyColumns)) count = Estimate.Rows(table, storage.Catalog, conjunct, count);
+                }
+                return count;
+            }
+            var rows = !unknown && access.Nothing ? 0 : Scan(table.RowCount);
             var height = tree.Height;
             var nodeCount = tree.NodeCount;
-            var pages = rows == 0 ? 0 : Math.Clamp(Estimate.Fraction(nodeCount, access.Strategy != 1 ? "matching" : "equality"), height, nodeCount);
+            var pages = rows == 0 ? 0 : Math.Clamp(Scan(nodeCount), height, nodeCount);
             var descents = pages;
             var cost = Estimate.Add(Estimate.Add(pages, descents), Estimate.Multiply(rows, Estimate.Add(tree.Height + 1L + Costs.IndexFetch, filter is null ? 0 : PredicatePlan.Nodes(filter))));
             yield return new(AccessKind.Gist, rows, pages, descents, cost, access.Predicate, access.Index, Gist: access);
@@ -129,16 +151,12 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
         else if (Gin is not null)
         {
             if (Gin.Fallback) await ChargeRange(tree, new(), meter, touched, token).ConfigureAwait(false);
-            else foreach (var arm in Gin.Arms) _ = await GinGather.Run(Gin.Tree, arm, meter, token).ConfigureAwait(false);
+            else for (var i = 0; i < Gin.Arms.Length; i++) _ = await GinGather.Run(Gin.ArmTrees?[i] ?? Gin.Tree, Gin.Arms[i], meter, token).ConfigureAwait(false);
         }
         else if (Gist is not null)
         {
             if (Gist.Fallback) await ChargeRange(tree, new(), meter, touched, token).ConfigureAwait(false);
-            else if (!Gist.Query.IsNull)
-            {
-                var gist = await storage.Database.GistAsync(table, Gist.Index, storage.Pending, storage.Snapshot, token).ConfigureAwait(false);
-                _ = gist.Probe([Gist.Query], [Gist.Strategy], meter);
-            }
+            else _ = await Gist.Probe(table, meter, token).ConfigureAwait(false);
         }
         else
         {

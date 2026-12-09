@@ -134,7 +134,6 @@ internal static partial class StatementExecution
             if (statement is InsertSyntax { Conflict: not null }) throw Errors.Unsupported("ON CONFLICT on attached databases");
             if (statement is CreateViewSyntax or AlterViewSyntax or DropViewSyntax) throw Errors.Unsupported("views in attached databases");
         }
-        if (domain.Name == "temp" && statement is CreateIndexSyntax { Method: "gist" }) throw Errors.Unsupported("GiST index on temporary table");
         var local = DomainExecution.Local(statement, domain.Name, domains);
         if (DomainExecution.Creation(statement) && domain.Name is "main" or "temp")
         {

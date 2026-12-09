@@ -216,7 +216,11 @@ internal static partial class Evaluate
         !(expression.Op == "call" && expression.Text is "now" or "clock_timestamp" or "current_date" or "localtime" or "localtimestamp" or "nextval" or "currval" or "setval" or "lastval" or "uuidv4" or "gen_random_uuid" or "uuidv7" or "current_setting") && expression.Args.All(Constant);
     internal static void Growth(Resolved[] operands, SqlValue result, Meter meter)
     {
-        if (result.IsNull || operands.All(Constant)) return;
+        // cost.md growth kernels: an outer or sibling column bound in as a value is still not constant.
+        // An uncorrelated subquery is one value per statement (an IN / quantified one when its left operand is).
+        static bool Fixed(Resolved operand) => operand.Op == "initplan" || operand.Op is "in_init" or "quantified_init" && operand.Args.All(Fixed) ||
+            !operand.BoundSource && Constant(operand with { Args = [] }) && operand.Args.All(Fixed);
+        if (result.IsNull || operands.All(Fixed)) return;
         meter.Charge(OpenValue.PayloadBytes(result) * Costs.ScalarByte); meter.Guard();
     }
 

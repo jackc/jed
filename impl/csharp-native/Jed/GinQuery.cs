@@ -3,6 +3,9 @@ namespace Jed;
 // WithEmpty (gin.md §2, format v64): the element terms plus the array_ops empty item, mode ANY; it has no term estimate.
 internal sealed record GinQueryNode(bool All, byte[][] Terms, GinQueryNode[] Children, bool Unbound = false, bool Fallback = false, bool WithEmpty = false)
 {
+    // statistics.md §6.1: priced from term facts only when the operand is a plan-time value (a
+    // constant, or an ARRAY[…] of constants); a ROW() constructor keeps the structural default.
+    internal bool Priced { get; init; } = true;
     internal static GinQueryNode Empty { get; } = new(false, [], []);
     internal static GinQueryNode Make(bool all, IEnumerable<byte[]> terms, IEnumerable<GinQueryNode>? children = null)
     {
@@ -43,7 +46,37 @@ internal static class GinQuery
         }
         return null;
     }
-    private static IEnumerable<Resolved>? Disjunction(Resolved expression)
+    // gin.md §4.4: a column's first accelerable conjunct of the AND-chain, or null.
+    internal static GinQueryNode? FirstSingle(Resolved filter, int column, SqlType type, Meter? meter = null)
+    {
+        foreach (var term in PredicatePlan.Conjuncts(filter)) if (Single(term, column, type, meter, out var matched)) return matched;
+        return null;
+    }
+    // gin.md §6.3: the arms of the first OR conjunct whose every disjunct holds an accelerable conjunct on the column.
+    internal static GinQueryNode[]? FirstDisjunction(Resolved filter, int column, SqlType type, Meter? meter = null)
+    {
+        foreach (var term in PredicatePlan.Conjuncts(filter))
+        {
+            var arms = Disjunction(term); if (arms is null) continue;
+            var matches = new List<GinQueryNode>(); var valid = true;
+            foreach (var arm in arms)
+            {
+                var match = ArmMatch(arm, column, type, meter);
+                if (match is null) { valid = false; break; }
+                matches.Add(match);
+            }
+            if (valid) return matches.ToArray();
+        }
+        return null;
+    }
+    // One disjunct's accelerable conjunct on a column (a disjunct may be an AND that contains one).
+    internal static GinQueryNode? ArmMatch(Resolved arm, int column, SqlType type, Meter? meter = null)
+    {
+        foreach (var part in PredicatePlan.Conjuncts(arm))
+            if (Single(part, column, type, meter, out var match)) return match;
+        return null;
+    }
+    internal static IEnumerable<Resolved>? Disjunction(Resolved expression)
     {
         if (expression.Op == "in_list") return expression.Args.Skip(1).Select(value => new Resolved("=", SqlType.Boolean, default, [expression.Args[0], value]));
         if (expression.Op != "or") return null;
@@ -69,8 +102,9 @@ internal static class GinQuery
         operand = Column(operand);
         if (operand.Op != "column" || operand.Slot != column) return false;
         // A plan-time shape over an unknown value (a parameter or a marked subquery slot) is unbound.
+        // gin.md §6: a correlated operand (outer columns, planned as unbound values) under pure operations.
         static bool Unknown(Resolved value) => value.ParameterUnbound ||
-            value.Op is "array" or "cast" or "promote" && value.Args.Any(Unknown) && value.Args.All(arg => arg.Op == "constant" || Unknown(arg));
+            value.Args.Any(Unknown) && Evaluate.Constant(value with { Args = [] }) && value.Args.All(arg => Unknown(arg) || Evaluate.Constant(arg));
         if (Unknown(query))
         {
             if (type.Kind == SqlKind.Array && operation is "@>" or "<@" or "&&" or "=" or "member" || type == SqlType.Jsonb && operation is "@>" or "?" or "?|" or "?&" or "@?" or "@@")
@@ -78,6 +112,15 @@ internal static class GinQuery
             return false;
         }
         if (!Value(query, out var value, meter)) return false;
+        static bool Planned(Resolved node) => node.Op == "constant" || node.Op is "cast" or "promote" && Planned(node.Args[0]);
+        var priced = Planned(query) || query.Op == "array" && query.Text != "nested" && query.Args.All(Planned);
+        var matched = SingleValue(operation, value, type, out result);
+        if (result is not null && !priced) result = result with { Priced = false };
+        return matched;
+    }
+    private static bool SingleValue(string operation, SqlValue value, SqlType type, out GinQueryNode? result)
+    {
+        result = null;
         if (type.Kind == SqlKind.Array)
         {
             if (operation is not ("@>" or "<@" or "&&" or "=" or "member")) return false;

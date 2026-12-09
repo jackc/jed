@@ -37,17 +37,19 @@ internal sealed record IndexNestedLoop(BaseRelationAccess Source, Resolved[] Bou
             terms.Add(term);
             sibling |= b.Op == "column" && (source.Table.PrimaryKey.Length != 0 && a.Slot - outerWidth == source.Table.PrimaryKey[0] || (source.Table.Indexes ?? []).Any(index => StatementExecution.IndexDependenciesUsable(index, source.Storage.Catalog) && index.Kind is 0 or 2 && index.Keys.Length != 0 && index.Keys[0].Expression is null && index.Keys[0].Column == a.Slot - outerWidth));
         }
+        var genericProbe = new IndexNestedLoop(source, [], outerWidth);
+        Resolved probeGeneric(Resolved value) => genericProbe.Generic(value);
         foreach (var term in PredicatePlan.Conjuncts(predicate))
         {
             if (term.Args.Length != 2) continue;
             for (var side = 0; side < 2; side++)
             {
                 var indexed = term.Args[side]; var query = term.Args[1 - side];
-                if (indexed.Op != "column" || indexed.Slot < outerWidth || query.Op != "column" || query.Slot >= outerWidth) continue;
+                if (indexed.Op != "column" || indexed.Slot < outerWidth || !SiblingOperand(query, outerWidth)) continue;
                 var column = indexed.Slot - outerWidth;
                 if (!(source.Table.Indexes ?? []).Any(index => StatementExecution.IndexDependenciesUsable(index, source.Storage.Catalog) && index.Kind == 1 && index.Keys.Any(key => key.Column == column))) continue;
                 var args = term.Args.ToArray(); args[side] = indexed with { Slot = column };
-                args[1 - side] = new("constant", query.Type, SqlValue.Null(query.Type), []);
+                args[1 - side] = query.Op == "column" ? new("constant", query.Type, SqlValue.Null(query.Type), []) : probeGeneric(query);
                 if (GinQuery.Match(term with { Args = args }, column, indexed.Type) is null) continue;
                 if (!terms.Contains(term)) terms.Add(term);
                 sibling = true; break;
@@ -67,6 +69,17 @@ internal sealed record IndexNestedLoop(BaseRelationAccess Source, Resolved[] Bou
         return sibling ? new(source, terms.ToArray(), outerWidth) : null;
     }
 
+    // gin.md §6.1: a bare earlier-sibling column or, with query.gin_sibling_expression, a pure
+    // expression over earlier-sibling columns (reading at least one), outer columns, literals and $N.
+    private static bool SiblingOperand(Resolved query, int outerWidth)
+    {
+        var slots = PredicatePlan.Slots(query).ToArray();
+        if (slots.Length == 0 || slots.Any(slot => slot >= outerWidth)) return false;
+        static Resolved Fixed(Resolved value) => value.Op is "column" or "outer"
+            ? new("constant", value.Type, SqlValue.Null(value.Type), [])
+            : value with { Args = value.Args.Select(Fixed).ToArray() };
+        return Evaluate.Constant(Fixed(query));
+    }
     internal long EstimateWork(long outerRows, Resolved? residual, Meter meter)
     {
         var nodes = residual is null ? 0 : PredicatePlan.Nodes(residual);

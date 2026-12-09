@@ -78,6 +78,8 @@ public sealed class HostType
     internal HostBoolOutput? BoolOutput { get; private init; }
     /// <summary>The registry of the environment that registered this type (its casts).</summary>
     internal HostRegistry? Registry { get; set; }
+    // host-types.md §7: the type's default GiST operator class, set at registration.
+    internal HostGistOpclass? GistOpclass { get; set; }
     internal char Category { get; private set; } = 'U';
     internal bool IsPreferred { get; private set; }
     internal HostTypeKey? CustomKey { get; private set; }

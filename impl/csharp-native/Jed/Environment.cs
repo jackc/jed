@@ -112,7 +112,7 @@ public sealed class DatabaseEnvironmentBuilder
         foreach (var (symbol, right) in opclass.Operators)
             if (!operators.Any(op => op.Symbol == symbol && op.Left == type.Type && op.Right == right))
                 throw new SqlException(SqlStates.UndefinedFunction, $"operator {symbol}({type.Name}, {right.Name()}) is not a registered host operator");
-        gist[type.Name] = opclass; return this;
+        gist[type.Name] = opclass; type.GistOpclass = opclass; return this;
     }
     /// <summary>Registers a host aggregate (extensibility.md §4.2.3).</summary>
     public DatabaseEnvironmentBuilder RegisterAggregate(HostAggregate aggregate)

@@ -47,6 +47,11 @@ internal static class OpenOperators
         if (array.Type.Kind != SqlKind.Array) throw new SqlException("42809", "ANY/ALL requires an array");
         var operand = Resolve.Expr(expression.Args[0], array.Type.Element);
         SqlType common;
+        // gin.md §4.6: an anonymous record against a composite element compares field by field.
+        if (operand.Type.Kind == SqlKind.Composite && operand.Type.Identity == "record" && array.Type.Element is { Kind: SqlKind.Composite } element &&
+            element.Identity != "record" && element.Fields.Count == operand.Type.Fields.Count &&
+            operand.Type.Fields.Select((field, index) => (field.Type, element.Fields[index].Type)).All(pair => Comparable(pair.Item1, pair.Item2)))
+            return new("quantified", SqlType.Boolean, default, [operand, array], expression.Text);
         try { common = Resolve.Common(operand.Type, array.Type.Element!); }
         catch (SqlException error) when (error.SqlState == SqlStates.DatatypeMismatch) { throw new SqlException(SqlStates.UndefinedFunction, "quantified operands are not comparable"); }
         // host-types.md §5.2: the array's elements convert to the left operand's type, element-wise.
@@ -56,6 +61,11 @@ internal static class OpenOperators
             if (array.Type.Element != common) array = new("host_array_cast", SqlType.Array(common), default, [array]);
         }
         return new("quantified", SqlType.Boolean, default, [operand, array], expression.Text);
+    }
+    private static bool Comparable(SqlType left, SqlType right)
+    {
+        try { _ = Resolve.Common(left, right); return true; }
+        catch (SqlException) { return false; }
     }
     internal static SqlValue QuantifiedValue(string text, SqlValue left, SqlValue right, Meter meter, CollationDerivation? collation = null)
     {

@@ -281,7 +281,6 @@ internal static partial class StatementExecution
         {
             if (definition.Exclusion is { } excluded)
             {
-                if (catalog.TypeParent is not null) throw Errors.Unsupported("exclusion constraint on temporary table");
                 if (excluded.Method == "gin") throw Errors.Unsupported("GIN does not support exclusion constraints");
                 if (excluded.Method is not ("btree" or "gist")) throw new SqlException(SqlStates.UndefinedObject, "unknown exclusion access method");
                 if (excluded.Elements.Any(element => element.Op != "name" || element.Text.Contains('.'))) throw Errors.Unsupported("exclusion elements must be bare columns");
@@ -327,6 +326,8 @@ internal static partial class StatementExecution
                         }
                         else
                         {
+                            // host-types.md §4: EXCLUDE over a host opclass is a follow-on.
+                            if (type.Host?.GistOpclass is not null) throw Errors.Unsupported("EXCLUDE over a host GiST operator class");
                             if (op is not ("=" or "&&")) throw Errors.Unsupported("GiST exclusion operator");
                             if (op == "&&" && type.Kind != SqlKind.Range) throw new SqlException(SqlStates.UndefinedObject, "no overlap operator class for exclusion column");
                             if (op == "=" && type.Kind == SqlKind.Range) throw new SqlException(SqlStates.UndefinedObject, "no scalar equality operator class for exclusion range");

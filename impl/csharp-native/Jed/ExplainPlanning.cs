@@ -153,7 +153,7 @@ internal static class ExplainPlanning
                     AccessKind.Primary => "PK bound: " + Bound(access.Predicate, inl.Source.Table),
                     AccessKind.Btree => "Index bound: using " + access.Index!.Name,
                     AccessKind.Gist => "GiST bound: using " + access.Index!.Name,
-                    AccessKind.Gin => "GIN bound: using " + access.Index!.Name,
+                    AccessKind.Gin => "GIN bound: using " + (access.Gin?.Name ?? access.Index!.Name),
                     AccessKind.PrimaryIntervals => SetDetail(access, inl.Source.Table, generic, inl.Source.Storage.Catalog),
                     AccessKind.IndexIntervals => SetDetail(access, inl.Source.Table, generic, inl.Source.Storage.Catalog),
                     _ => "Full scan"
@@ -222,7 +222,7 @@ internal static class ExplainPlanning
             AccessKind.PrimaryIntervals => SetDetail(access, table, filter, catalog),
             AccessKind.Btree => access.Predicate is null ? access.Ordered && access.Index!.Predicate is null ? "Full scan" : "Index scan: using " + access.Index!.Name : "Index bound: using " + access.Index!.Name,
             AccessKind.IndexIntervals => SetDetail(access, table, filter, catalog),
-            AccessKind.Gin => "GIN bound: using " + access.Index!.Name,
+            AccessKind.Gin => "GIN bound: using " + (access.Gin?.Name ?? access.Index!.Name),
             AccessKind.Gist => "GiST bound: using " + access.Index!.Name,
             _ => "Full scan"
         };

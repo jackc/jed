@@ -147,7 +147,7 @@ internal static class ConstantFold
         !expression.ParameterUnbound && !expression.BoundSource && !expression.SessionDependent && (expression.Constant.IsNull || InDomain(expression.Constant));
 
     private static bool Scalar(SqlType type) => type.Kind is SqlKind.Unknown or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Boolean or
-        SqlKind.Text or SqlKind.Bpchar or SqlKind.Decimal or SqlKind.Bytea or SqlKind.Uuid or SqlKind.F32 or SqlKind.F64 or
+        SqlKind.Text or SqlKind.Decimal or SqlKind.Bytea or SqlKind.Uuid or SqlKind.F32 or SqlKind.F64 or
         SqlKind.Date or SqlKind.Timestamp or SqlKind.Interval;
 
     private static bool InDomain(SqlValue value)

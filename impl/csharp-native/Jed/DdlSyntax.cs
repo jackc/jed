@@ -17,7 +17,11 @@ internal sealed record AlterEnumSyntax(string Name, string Label, bool IfNotExis
 internal sealed record ConstraintSyntax(string Kind, string? Name, string[] Columns, Expression? Expression = null,
     string? Text = null, string? Parent = null, string[]? ParentColumns = null, byte OnDelete = 0, byte OnUpdate = 0, bool MatchFull = false, ExclusionSyntax? Exclusion = null);
 internal sealed record ExclusionSyntax(string Method, Expression[] Elements, string[] Operators, Expression? Predicate, string? PredicateText);
-internal sealed record IndexKeySyntax(Expression Expression, string Text, byte Options, bool Ordered = false);
+internal sealed record IndexKeySyntax(Expression Expression, string Text, byte Options, bool Ordered = false)
+{
+    // host-types.md §7.3: an optional operator-class name after the key.
+    internal string? Opclass { get; init; }
+}
 internal sealed record CreateIndexSyntax(string? Name, string Table, IndexKeySyntax[] Keys, bool Unique, bool IfNotExists,
     string Method, Expression? Predicate = null, string? PredicateText = null) : StatementSyntax
 {
@@ -117,10 +121,12 @@ internal sealed partial class Parser
             {
                 var parenthesized = Is("("); var (expression, text) = CapturedExpression();
                 if (!parenthesized && expression.Op is not ("name" or "call" or "collate")) throw Errors.Syntax("index expression requires parentheses");
+                string? opclass = null;
+                if (token.Kind is TokenKind.Word or TokenKind.QuotedName && !(token.Kind == TokenKind.Word && token.Text is "asc" or "desc" or "nulls")) opclass = Name();
                 var descending = Eat("desc"); var ordered = descending || Eat("asc");
                 var first = descending;
                 if (Eat("nulls")) { ordered = true; if (Eat("first")) first = true; else { Expect("last"); first = false; } }
-                keys.Add(new(expression, text, (byte)((descending ? 1 : 0) | (first ? 2 : 0)), ordered));
+                keys.Add(new(expression, text, (byte)((descending ? 1 : 0) | (first ? 2 : 0)), ordered) { Opclass = opclass });
             } while (Eat(","));
             Expect(")"); Expression? predicate = null; string? predicateText = null;
             if (Eat("where")) (predicate, predicateText) = CapturedExpression();

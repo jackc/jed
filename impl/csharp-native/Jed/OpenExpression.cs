@@ -43,10 +43,17 @@ internal static class OpenExpression
                 var target = hint.Kind == SqlKind.Composite ? hint.Fields[index].Type : null;
                 if (arg.Op == "text" && target?.Kind == SqlKind.Composite)
                     return Jed.Resolve.LiteralConstant(arg.Text, target, arg.Context);
+                // gin.md §4.6: an integer literal that does not fit its hinted field keeps its own type.
+                if (!explicitCast && arg.Op == "integer" && target is not null && target.IsInteger() &&
+                    long.TryParse(arg.Text, System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out var literal) && !SqlTypes.Fits(literal, target))
+                    return Jed.Resolve.Expr(arg);
                 return explicitCast && target is not null && arg.Op is "row" or "array"
                     ? Resolve(arg, target, explicitCast: true) : Jed.Resolve.Expr(arg, target);
             }).ToArray();
-            var type = hint.Kind == SqlKind.Composite ? hint : SqlType.Record(fields.Select((field, index) => new SqlField($"f{index + 1}", field.Type)));
+            // gin.md §4.6: an integer literal that does not fit its hinted field keeps the ROW an anonymous record.
+            var overflow = !explicitCast && hint.Kind == SqlKind.Composite && fields.Select((field, index) => field.Op == "constant" && field.Type.IsInteger() &&
+                hint.Fields[index].Type.IsInteger() && field.Type != hint.Fields[index].Type).Any(item => item);
+            var type = hint.Kind == SqlKind.Composite && !overflow ? hint : SqlType.Record(fields.Select((field, index) => new SqlField($"f{index + 1}", field.Type)));
             for (var i = 0; i < fields.Length; i++)
                 if (fields[i].Type != type.Fields[i].Type)
                 {

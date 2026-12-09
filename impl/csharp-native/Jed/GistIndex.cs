@@ -29,11 +29,26 @@ internal static partial class StatementExecution
             if (key.Ordered || key.Options != 0) throw Errors.Unsupported("GiST ordering options");
             keys.Add(new(resolved.Slot));
         }
-        if (create.Unique || keys.Count != 1 || create.Predicate is not null) throw Errors.Unsupported("GiST unique, multi-column or partial CREATE INDEX");
+        // gist.md §5.1/§5.2: no uniqueness; up to 32 key columns (54011); an optional partial predicate.
+        if (create.Unique) throw new SqlException(SqlStates.FeatureNotSupported, "access method gist does not support unique indexes");
+        if (keys.Count > 32) throw new SqlException(SqlStates.TooManyColumns, "cannot use more than 32 columns in an index");
+        var dependencies = new List<Resolved>();
+        if (create.Predicate is { } predicate)
+        {
+            ValidateStoredExpression(predicate, immutable: true); var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(predicate, pending.Catalog, meter.Temporal), Columns(table)));
+            if (!resolved.Type.IsBooleanContext()) throw Errors.Type("index predicate requires boolean");
+            ValidateIndexDependencies(resolved); PinExpressionCollations(pending, resolved, meter); dependencies.Add(resolved);
+        }
         if (create.Name is { } explicitName && (create.Attached ? RelationExists(pending.Catalog, explicitName) : RelationExistsAnywhere(pending.Catalog, explicitName)))
         { if (create.IfNotExists) return new([], []); throw new SqlException(SqlStates.DuplicateTable, "relation already exists"); }
-        var name = create.Name ?? GeneratedName(table.Name, table.Columns[keys[0].Column].Name, "idx", candidate => RelationExists(pending.Catalog, candidate));
-        var index = new CatalogIndex(name, keys.ToArray(), Kind: 2);
+        var parts = keys.Select(key => table.Columns[key.Column].Name).ToList(); var used = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < parts.Count; i++)
+        {
+            var original = parts[i]; var suffix = 0;
+            while (!used.Add(parts[i])) parts[i] = original + (++suffix).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        var name = create.Name ?? GeneratedName(table.Name, string.Join('_', parts), "idx", candidate => RelationExists(pending.Catalog, candidate));
+        var index = PinIndexDependencies(new CatalogIndex(name, keys.ToArray(), Kind: 2, Predicate: create.PredicateText), dependencies, meter);
         await BuildIndex(database, pending, table, index, meter, token).ConfigureAwait(false);
         Put(pending, table with { Indexes = (table.Indexes ?? []).Append(index).OrderBy(item => item.Name, Utf8NameComparer.Instance).ToArray() });
         return new([], []);

@@ -242,6 +242,7 @@ public static class SqlTypes
         throw Errors.Unsupported("modifier for this type");
     }
 
+    internal static bool Fits(long value, SqlType type) { var fact = Fact(type); return value >= fact.Min && value <= fact.Max; }
     internal static long Check(long value, SqlType type)
     {
         var fact = Fact(type);

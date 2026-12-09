@@ -221,7 +221,8 @@ internal static partial class Estimate
             SqlKind.Date => item.AsDate(),
             SqlKind.Timestamp or SqlKind.Timestamptz => item.AsTimestamp(),
             SqlKind.Time => item.AsTime(),
-            _ => item.AsInteger()
+            // statistics.md §6.2: an integer-class host value interpolates as its carrier.
+            _ => item.Type.IsHost ? item.RawInteger : item.AsInteger()
         };
         long l = Position(low), v = Position(value), h = Position(high);
         if (h <= l || v < l || v >= h) return null;

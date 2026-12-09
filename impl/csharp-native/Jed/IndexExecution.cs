@@ -205,6 +205,7 @@ internal static partial class StatementExecution
         WritableCollations(table, pending.Catalog);
         if (UsesVirtual(table, [], [.. create.Keys.Select(key => key.Expression), create.Predicate]))
             throw new SqlException(SqlStates.FeatureNotSupported, "indexes on virtual generated columns are not supported");
+        foreach (var key in create.Keys) CheckOpclass(key, table, create.Method, pending.Catalog);
         if (create.Method == "gin") return await CreateGin(database, pending, table, create, meter, token).ConfigureAwait(false);
         if (create.Method == "gist") return await CreateGist(database, pending, table, create, meter, token).ConfigureAwait(false);
         var keys = new List<CatalogIndexKey>(); var parts = new List<string>(); var dependencies = new List<Resolved>();
@@ -238,6 +239,16 @@ internal static partial class StatementExecution
         await BuildIndex(database, pending, table, index, meter, token).ConfigureAwait(false);
         Put(pending, table with { Indexes = (table.Indexes ?? []).Append(index).OrderBy(i => i.Name, Utf8NameComparer.Instance).ToArray() });
         return new([], []);
+    }
+    // host-types.md §7.3: an opclass name is accepted only when it names the key's default opclass —
+    // a host type's registered GiST opclass; any other is 42704 (a missing column is 42703 later).
+    private static void CheckOpclass(IndexKeySyntax key, CatalogTable table, string method, Catalog catalog)
+    {
+        if (key.Opclass is not { } opclass) return;
+        var column = key.Expression.Op == "name" ? Array.FindIndex(table.Columns, item => item.Name == key.Expression.Text) : -1;
+        if (key.Expression.Op == "name" && column < 0) return;
+        if (method == "gist" && column >= 0 && table.Columns[column].Type.Type.Host is { } host && catalog.BoundEnvironment?.Gist(host)?.Name == opclass) return;
+        throw new SqlException(SqlStates.UndefinedObject, $"operator class \"{opclass}\" does not exist for access method \"{method}\"");
     }
     private static async ValueTask<StatementResult> DropIndex(Database database, PendingDatabase pending, DropIndexSyntax drop, CancellationToken token, bool constraint = false)
     {

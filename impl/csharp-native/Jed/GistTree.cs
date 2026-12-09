@@ -33,7 +33,8 @@ internal sealed record GistTree(StorageTree Leaves, GistNode? Root, uint[] Pages
         {
             token.ThrowIfCancellationRequested();
             var split = root is null ? new[] { new GistNode([entry]) } : Insert(root, entry);
-            root = split.Length == 1 ? split[0] : new(split.Select(child => new GistEntry(child.Bound, [], child)).ToArray());
+            root = split.Length == 1 ? split[0] : new(split.Select(child => new GistEntry(child.Bound, [], child))
+                .OrderBy(item => item.Bound, Comparer<GistBounds>.Create((a, b) => a.CompareTo(b))).ThenBy(item => MinKey(item.Child!), Comparer<byte[]>.Create((a, b) => a.AsSpan().SequenceCompareTo(b))).ToArray());
         }
         var result = new GistTree(leaves, root, []); return Cache.GetValue(leaves, _ => result);
     }
@@ -53,23 +54,29 @@ internal sealed record GistTree(StorageTree Leaves, GistNode? Root, uint[] Pages
             entries.RemoveAt(selected);
             entries.InsertRange(selected, children.Select(child => new GistEntry(child.Bound, [], child)));
         }
-        // Stable ties preserve child order before deterministic page allocation.
-        var sorted = entries.Select((item, slot) => (item, slot)).OrderBy(pair => pair.item, Comparer<GistEntry>.Create(CompareEntries)).ThenBy(pair => pair.slot).Select(pair => pair.item).ToArray();
+        // gist.md §4.1: leaves tie by storage key, interiors by the smallest storage key in the child's subtree.
+        var sorted = node.Leaf ? entries.OrderBy(item => item, Comparer<GistEntry>.Create(CompareEntries)).ToArray()
+            : entries.OrderBy(item => item.Bound, Comparer<GistBounds>.Create((a, b) => a.CompareTo(b))).ThenBy(item => MinKey(item.Child!), Comparer<byte[]>.Create((a, b) => a.AsSpan().SequenceCompareTo(b))).ToArray();
         return sorted.Length <= 4 ? [new(sorted)] : [new(sorted[..3]), new(sorted[3..])];
+    }
+    private static byte[] MinKey(GistNode node)
+    {
+        if (node.Leaf) return node.Entries.Select(entry => entry.Key).Min(Comparer<byte[]>.Create((a, b) => a.AsSpan().SequenceCompareTo(b)))!;
+        return node.Entries.Select(entry => MinKey(entry.Child!)).Min(Comparer<byte[]>.Create((a, b) => a.AsSpan().SequenceCompareTo(b)))!;
     }
     private static int CompareEntries(GistEntry a, GistEntry b)
     {
         var order = a.Bound.CompareTo(b.Bound); return order != 0 ? order : a.Key.AsSpan().SequenceCompareTo(b.Key);
     }
-    internal byte[][] Probe(SqlValue[] queries, byte[] strategies, Meter? meter = null)
+    internal byte[][] Probe(SqlValue[] queries, byte[] strategies, Meter? meter = null, string?[]? symbols = null)
     {
-        if (Root is null || queries.Any(query => query.IsNull)) return [];
+        if (Root is null || queries.Where((query, i) => strategies[i] != 3).Any(query => query.IsNull)) return [];
         var keys = new List<byte[]>();
         void Visit(GistNode node)
         {
             meter?.Charge(Costs.PageRead + (node.Leaf ? 0 : Costs.GistDescent)); meter?.Checkpoint();
             foreach (var entry in node.Entries)
-                if (entry.Bound.Matches(queries, strategies, node.Leaf))
+                if (entry.Bound.Matches(queries, strategies, node.Leaf, symbols))
                 {
                     if (entry.Child is { } child) Visit(child); else keys.Add(entry.Key);
                 }
