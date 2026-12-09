@@ -1325,7 +1325,9 @@ binaryWritten r op a b filterCtx = do
                           "/" -> decDiv dx dy
                           _ -> decMod dx dy
                         pure (vDec d)
-      foldWith r e {exNode = NAdmitted "arith" [x, y], exSpell = Just (spellBinary op x y)}
+      -- integer / and % keep their operator: the safe gate proves a literal divisor (planner.md §3.5)
+      let kind = if op `elem` ["/", "%"] && isInteger rt then "arith" ++ op else "arith"
+      foldWith r e {exNode = NAdmitted kind [x, y], exSpell = Just (spellBinary op x y)}
 
 envCollationM :: Meter -> String -> Result (Maybe Collation)
 envCollationM _ "C" = Right Nothing

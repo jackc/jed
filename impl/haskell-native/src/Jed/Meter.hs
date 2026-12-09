@@ -47,6 +47,7 @@ module Jed.Meter
   , profiling
   , staged
   , atStage
+  , withFrozen
   , profiledMeter
   , firstRun
   , traceBinding
@@ -298,6 +299,12 @@ firstRun ran src m sink = do
             r <- sink row
             modifyIORef' (mFrozen m) (+ 1)
             pure r) `finally` modifyIORef' (mFrozen m) (subtract 1)
+
+-- | Run with stage switches ignored: every charge lands on the current stage.
+withFrozen :: Meter -> IO a -> IO a
+withFrozen m act = do
+  modifyIORef' (mFrozen m) (+ 1)
+  act `finally` modifyIORef' (mFrozen m) (subtract 1)
 
 -- | Record one name binding while a view is re-planned for re-validation.
 traceBinding :: Meter -> String -> IO ()

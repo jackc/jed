@@ -296,7 +296,7 @@ runRecord h r = do
             width = max 1 (length tags)
             actual = sortCells sortMode width cells
             expected = sortCells sortMode width (recExpected r)
-        unless (length expected == length actual) $ failH ("value count: expected " ++ show (length expected) ++ ", got " ++ show (length actual) ++ "\n    got: " ++ take 300 (show (take 12 actual)))
+        unless (length expected == length actual) $ failH ("value count: expected " ++ show (length expected) ++ ", got " ++ show (length actual) ++ "\n    got: " ++ unwords actual)
         forM_ (zip3 [0 :: Int ..] expected actual) $ \(i, e, a) ->
           unless (e == a || (tags !! (i `mod` width) == 'R' && realEqual e a)) $
             failH ("cell " ++ show i ++ ": expected " ++ e ++ ", got " ++ a ++ "\n    got: " ++ unwords actual)

@@ -237,8 +237,9 @@ patternBinary r op a b
           slot <- patSlot mode ci Right y
           pure . Just . node . mkExpr tBool $ \m -> do
             operation m
-            mp <- slotProgram m mode ci Right slot
+            -- NULL propagates before the matcher: a NULL subject compiles nothing (regex.md §1, §5)
             sv <- exRun x m
+            mp <- if isNull sv then Nothing <$ exRun (psExpr slot) m else slotProgram m mode ci Right slot
             case mp of
               Nothing -> pure (nullOf tBool)
               Just p ->

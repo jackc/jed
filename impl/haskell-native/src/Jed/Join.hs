@@ -37,6 +37,7 @@ import Jed.Casts (kindId, throwR)
 import Jed.Catalog
 import Jed.Encoding (encodeKey, fixedWidth)
 import Jed.Estimate
+import Jed.Regex (compileRegex, defaultMode)
 import Jed.Expr hiding (cName)
 import Jed.Gen.Costs
 import Jed.Gen.Functions (FunctionFact (..), functionFacts)
@@ -122,8 +123,11 @@ valueSafe e = case (exFolded e, exNode e) of
   (_, NConst) -> True
   (_, NCall n os) -> n `elem` nonTrappingFunctions && all valueSafe os
   (_, NAdmitted "cast" [x]) -> castSafe (exType x) (exType e) && valueSafe x
+  -- an integer / or % by a plan-time literal that is NULL or outside {0, -1} (planner.md §3.5)
+  (_, NAdmitted k [x, d]) | k `elem` ["arith/", "arith%"] -> valueSafe x && maybe False divisorOk (planLiteral d)
   _ -> False
   where
+    divisorOk v = isNull v || (let i = toInteger (intOf v) in i /= 0 && i /= -1)
     -- only a cast pair the catalog classifies traps = false (functions.md §15); an identity cast
     -- has no row
     castSafe from to = any (\(f, t, _, traps, _) -> not traps && f == kindId (tKind from) && t == kindId (tKind to)) castFacts
@@ -143,8 +147,16 @@ pushSafe e = case exFolded e of
     -- a proven LIKE (planner.md §3.5): a plan-time literal pattern that is NULL or has no unpaired
     -- trailing escape; an unbound parameter is never proven
     NCall op [x, p] | op `elem` ["like", "not like", "ilike", "not ilike"] -> valueSafe x && provenPattern p
+    -- a regular expression whose pattern compiles at plan time: a constant compiled at resolve, or
+    -- a bound case-sensitive parameter that is NULL or compiles (planner.md §3.5)
+    NCall op [x, p] | op `elem` ["~", "!~", "~*", "!~*", "similar", "not similar"] -> valueSafe x && provenRegex op p
     _ -> tKind (exType e) == KBool && valueSafe e
   where
+    provenRegex op p = case (exFolded p, exNode p) of
+      (Just _, _) -> True
+      (_, NParam _ v) | op `elem` ["~", "!~"], not (isUnboundParam v) ->
+        isNull v || either (const False) (const True) (compileRegex defaultMode (textOf v))
+      _ -> False
     provenPattern p = case (exFolded p, exNode p) of
       (Just v, _) -> patternOk v
       (_, NParam _ v) | not (isUnboundParam v) -> patternOk v
@@ -159,6 +171,13 @@ pushSafe e = case exFolded e of
       ('\\' : _ : rest) -> pairs rest
       ['\\'] -> False
       (_ : rest) -> pairs rest
+
+-- | A plan-time literal's value: a folded constant or a bound parameter of the custom plan.
+planLiteral :: Expression -> Maybe Value
+planLiteral d = case (exFolded d, exNode d) of
+  (Just v, _) -> Just v
+  (_, NParam _ v) | not (isUnboundParam v) -> Just v
+  _ -> Nothing
 
 -- | Global column slots an expression reads (Nothing when it has an outer reference or subquery).
 columnSlots :: Expression -> Maybe [Int]
@@ -346,7 +365,15 @@ hashSafeConjunct c = case exNode c of
 
 -- | Hash keys for appending `inner` after the physical left `outers` over the given ON edges.
 hashKeys :: Env -> [Int] -> Int -> [Int] -> Maybe [(Int, Int, SqlType)]
-hashKeys env outers inner onIdx
+hashKeys = hashKeysWith pushSafe
+
+-- | The staged hash rule (planner.md §5 rule 3) keeps the leaf gate: every non-key ON conjunct an
+-- `=` or `<>` between columns or literals; the costed candidates admit what the safe gate admits.
+hashKeysStaged :: Env -> [Int] -> Int -> [Int] -> Maybe [(Int, Int, SqlType)]
+hashKeysStaged = hashKeysWith hashSafeConjunct
+
+hashKeysWith :: (Expression -> Bool) -> Env -> [Int] -> Int -> [Int] -> Maybe [(Int, Int, SqlType)]
+hashKeysWith leafSafe env outers inner onIdx
   | null onIdx = Nothing
   | any (\k -> isNothing (eiOn (evEdges env !! k))) onIdx = Nothing
   | any (\k -> eiHashBlocked (evEdges env !! k)) onIdx = Nothing
@@ -355,7 +382,6 @@ hashKeys env outers inner onIdx
           leaves = evLeaves env
           inRange o i = let l = leaves !! o in i >= lOff l && i < lOff l + lWidth l
           isOuter i = any (`inRange` i) outers
-          leafSafe = hashSafeConjunct
           keyOf c = case exNode c of
             NCompare "=" x y | NColumn a <- exNode x, NColumn b <- exNode y, isNothing (exFolded x), isNothing (exFolded y) ->
               let (lft, rgt) = if inRange inner a && isOuter b then (b, a) else (a, b)
@@ -680,7 +706,7 @@ choose env sh orderKeys tch =
       -- the fixed authored-order plan
       fixedSteps =
         [ let acc = legacyAccess o
-              hk = if n == 2 && eiKind (evEdges env !! 0) `elem` ["inner", "left"] && isJust (eiOn (evEdges env !! 0)) && not (acINL acc) && not (any (liLateral . lIn) ls) then hashKeys env [0] 1 [0] else Nothing
+              hk = if n == 2 && eiKind (evEdges env !! 0) `elem` ["inner", "left"] && isJust (eiOn (evEdges env !! 0)) && not (acINL acc) && not (any (liLateral . lIn) ls) then hashKeysStaged env [0] 1 [0] else Nothing
            in Step (if acINL acc then AlgINL else maybe AlgNested (const AlgHash) hk) [o - 1 | isJust (eiOn (evEdges env !! (o - 1)))] (fromMaybe [] hk)
         | o <- [1 .. n - 1]
         ]

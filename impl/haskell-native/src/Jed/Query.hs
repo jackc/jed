@@ -313,7 +313,10 @@ addCte :: Bool -> QCtx -> Cte -> Int -> IO QCtx
 addCte recursive ctx cte refs
   | recursive && refsInStatement (cteName cte) (cteBody cte) > 0 = addRecursiveCte ctx cte
   | otherwise = do
-      p <- planStatement ctx {qcNested = True} (cteBody cte)
+      -- the body's key-bound sources set up with the statement, unless the body is inlined: its
+      -- reference plans it again (and registers its own)
+      inits <- newIORef []
+      p <- planStatement ctx {qcNested = True, qcInits = inits} (cteBody cte)
       let names = if null (cteColumns cte) then plNames p else cteColumns cte ++ drop (length (cteColumns cte)) (plNames p)
       when (length (cteColumns cte) > length (plNames p)) $ throwIO (sqlError "42P10" ("WITH query \"" ++ cteName cte ++ "\" has " ++ show (length (plNames p)) ++ " columns available but " ++ show (length (cteColumns cte)) ++ " columns specified"))
       when (isJust (cteSearch cte) || isJust (cteCycle cte)) $ throwIO (syntaxError ("WITH query \"" ++ cteName cte ++ "\" is not recursive"))
@@ -327,6 +330,7 @@ addCte recursive ctx cte refs
             if refs == 1 && not materialized && refsInStatement (cteName cte) (cteBody cte) == 0 && selectLike (cteBody cte)
               then Just (cteBody cte, [(n, cdRows d) | (n, d) <- M.toList (qcCtes ctx)])
               else Nothing
+      when (isNothing inline) $ readIORef inits >>= \is -> modifyIORef' (qcInits ctx) (++ is)
       pure ctx {qcCtes = M.insert (cteName cte) (CteDef names (plTypes p) (plColls p) rows p refs materialized inline 0) (qcCtes ctx)}
 
 -- | A recursive CTE (recursive-cte.md): anchor UNION [ALL] recursive term, materialized by the
@@ -2783,7 +2787,8 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
          in null (wsPart sp) && bare && not (null keys) && pkOrder t keys == Just rev && backward
       run m out = do
         -- a body block's key-bound sources run at its first setup, attributed to its WHERE (cost.md §3)
-        atStage m (Just (prFilter probes)) (runInits ctx m)
+        -- (the sources' own plan nodes are not rendered: their whole cost is the WHERE's)
+        atStage m (Just (prFilter probes)) (withFrozen m (runInits ctx m))
         limitN <- evalBound m lim maxBound "2201W"
         skipN <- evalBound m off 0 "2201X"
         writeIORef topNCap (if windowTopN then (if skipN > maxBound - limitN then maxBound else skipN + limitN) else maxBound)
@@ -6063,7 +6068,7 @@ discardSafe e
           && all (\x -> scalarType (exType x) && discardSafe x) xs
       _ -> False
   where
-    safeAdmitted = ["cast", "neg", "not", "arith", "isnull", "isnotnull", "distinct", "notdistinct", "case", "coalesce", "greatest", "nullif", "like", "notlike"]
+    safeAdmitted = ["cast", "neg", "not", "arith", "arith/", "arith%", "isnull", "isnotnull", "distinct", "notdistinct", "case", "coalesce", "greatest", "nullif", "like", "notlike"]
     unsafeCalls = ["uuidv4", "gen_random_uuid", "uuidv7", "clock_timestamp", "nextval", "currval", "setval", "lastval", "similar", "not similar", "substring", "regexp_replace", "regexp_match", "regexp_matches", "regexp_split_to_array", "regexp_split_to_table", "regexp_count", "regexp_instr", "regexp_like", "regexp_substr"]
     samePointType et st = tKind et == tKind st || (isInteger et && isInteger st)
     scalarType t = tKind t `elem` [KBool, KI16, KI32, KI64, KF32, KF64, KText, KDecimal, KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval, KUnknown]
