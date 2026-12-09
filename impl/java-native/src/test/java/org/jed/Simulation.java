@@ -45,6 +45,7 @@ public final class Simulation {
         first.execute(); second.execute(); require(first.transcript.equals(second.transcript), "transcript is not self-deterministic"); require(first.fs.operations.equals(second.fs.operations), "byte-device operations are not self-deterministic");
         for (String line : first.transcript) System.out.println(line);
     }
+    private int staleReopen = -1;
     private FileOptions options() {
         long entropySeed = SimulationFileSystem.decide(trace.seed(), 14, openings++, selectedProcess, 0);
         
@@ -136,8 +137,16 @@ public final class Simulation {
                 case "open" -> {
                     String sid = args.getFirst(); boolean write = args.get(1).equals("write"); require(write || args.get(1).equals("read"), "invalid session mode");
                     require(!sessions.containsKey(sid) && (!write || sessions.values().stream().noneMatch(Handle::write)), "duplicate session/second writer");
-                    random = new SeededRandom(SimulationFileSystem.decide(trace.seed(), 8, step.index(), 0, 0)); Session session = write ? database.session() : database.read(); configure(session); if (write) session.execute("BEGIN");
-                    observe();
+                    random = new SeededRandom(SimulationFileSystem.decide(trace.seed(), 8, step.index(), 0, 0)); Session session = null;
+                    try { session = write ? database.session() : database.read(); configure(session); if (write) session.execute("BEGIN"); observe(); }
+                    catch (SqlException failure) {
+                        // A page client whose data key is stale (rekeyed, decrypted or encrypted since it opened) fails
+                        // to open 28P04, or 28P02 holding no key (encrypted.md §14); the host reopens the process with
+                        // the database's current key (simulation-testing.md S13).
+                        if (session != null) session.close();
+                        if (trace.service() && trace.encrypted() && Set.of("28P04", "28P02").contains(failure.sqlState())) staleReopen = selectedProcess;
+                        throw failure;
+                    }
                     sessions.put(sid, new Handle(session, write, database.processTxid(), domains.versions(), random, selectedProcess)); event.put("version", database.processTxid()); domainVersions(event);
                 }
                 case "attach" -> { require(sessions.values().stream().noneMatch(Handle::write), "attachment opened while a writer is held"); String name = args.getFirst(); event.put("db", name).put("version", domains.attach(database, name, this::options, processOptions)); if (trace.service()) for (var process : processes.values()) domains.bindExisting(process.database, process.options); }
@@ -149,7 +158,8 @@ public final class Simulation {
                         try { if (handle.write) { pending = SimulationRows.digest(handle.session, fs); domains.pending(handle.session); } } catch (SqlException failure) { if (failure.sqlState().equals("XX001")) throw failure; }
                         long before = database.publishedVersionForTesting(); var beforeStorage = trace.service() ? null : inspection();
                         try { if (handle.write) handle.session.execute("COMMIT"); } catch (RuntimeException failure) { require(database.publishedVersionForTesting() == before, "failed commit published a generation"); require(domains.versions().equals(domainStarts), "failed commit published an attachment"); throw failure; }
-                        acknowledged = true; version = database.publishedVersionForTesting();
+                        acknowledged = true; version = database.publishedVersionForTesting(); long reported = version;
+                        // The transcript reports the version the client reconnected at; the oracle checks its own commit at start + 1.
                         if (resolvedPastMaintenance(start)) version = start + 1;
                         require(version == start || version == start + 1, "invalid commit generation transition");
                         String result = version == start ? committed : pending; require(result != null, "published commit missing in-flight digest");
@@ -161,7 +171,7 @@ public final class Simulation {
                             }
                         }
                         committed = result; remember(version, result); if (version != start && fs.entryDurable("sim.jed")) floor = Math.max(floor, storageDatabase().durableGenerationForTesting());
-                        if (!fs.dead && !oracleUnavailable) { oracle(); if (version != start && !trace.service()) growth.committed(storageDatabase(), beforeStorage, active == null && sessions.isEmpty()); } event.put("version", version); domains.committed(database, active == null && sessions.isEmpty(), !trace.service(), !oracleUnavailable); domainVersions(event); if (trace.service()) event.put("role", database.cachedRoleForTesting());
+                        if (!fs.dead && !oracleUnavailable) { oracle(); if (version != start && !trace.service()) growth.committed(storageDatabase(), beforeStorage, active == null && sessions.isEmpty()); } event.put("version", reported); domains.committed(database, active == null && sessions.isEmpty(), !trace.service(), !oracleUnavailable); domainVersions(event); if (trace.service()) event.put("role", database.cachedRoleForTesting());
                     } finally { handle.session.close(); }
                 }
                 case "rollback", "close" -> {
@@ -202,6 +212,7 @@ public final class Simulation {
         }
         if (trace.service()) network.settle();
         emit(event);
+        if (staleReopen >= 0) { int pid = staleReopen; staleReopen = -1; endProcess(pid, false); selectedProcess = pid; processOptions = options(); database = track(Database.open(Path.of("sim.jed"), processOptions)); processes.put(pid, new Process(database, processOptions)); domains.bindExisting(database, processOptions); network.settle(); emit(new Event(step.index(), "reopened").put("pid", pid)); }
         if (trace.service() && operation.equals("commit") && acknowledged && !fs.dead && !oracleUnavailable) {
             Database owner = storageDatabase(); long current = owner.processTxid();
             if (current > version) {
