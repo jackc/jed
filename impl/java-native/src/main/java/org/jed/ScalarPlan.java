@@ -1098,7 +1098,16 @@ final class ScalarPlan implements QueryPlan {
         if (a.equals(b)) return a;
         if (a.kind() == SqlType.Kind.RANGE || b.kind() == SqlType.Kind.RANGE) throw SqlException.typeMismatch("different range types");
         if (a.isComposite() || b.isComposite()) return CompositeExpressions.common(a, b);
-        if (a.kind() == SqlType.Kind.ARRAY && b.kind() == SqlType.Kind.ARRAY) { compatible(a, b); return SqlType.array(common(a.element(), b.element())); }
+        if (a.kind() == SqlType.Kind.ARRAY && b.kind() == SqlType.Kind.ARRAY) {
+            // Arrays of anonymous records keep the record rule; any other two arrays unify by their
+            // element types, each input converted element-wise, or are 42846 (types.md §4).
+            if (a.element().kind() == SqlType.Kind.RECORD || b.element().kind() == SqlType.Kind.RECORD) { compatible(a, b); return SqlType.array(common(a.element(), b.element())); }
+            try { return SqlType.array(common(a.element(), b.element())); }
+            catch (SqlException failure) {
+                if (!failure.sqlState().equals("42804")) throw failure;
+                throw new SqlException("42846", "could not convert type " + b + " to " + a);
+            }
+        }
         if (a.kind() == b.kind()) return switch (a.kind()) {
             case TEXT -> SqlType.TEXT; case DECIMAL -> SqlType.DECIMAL;
             case TIMESTAMP -> SqlType.TIMESTAMP; case TIMESTAMPTZ -> SqlType.TIMESTAMPTZ;

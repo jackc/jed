@@ -17,7 +17,7 @@ final class ArrayExpressions {
         List<ScalarPlan.Expression> args = new ArrayList<>(); Boolean nested = null;
         for (SqlParser.Expr item : syntax.values()) {
             boolean bareNull = item instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null");
-            ScalarPlan.Expression arg = resolver.resolve(item, bareNull ? null : item instanceof SqlParser.ArrayConstructor ? context : hint);
+            ScalarPlan.Expression arg = resolver.resolve(item, bareNull ? null : item instanceof SqlParser.ArrayConstructor || item instanceof SqlParser.StoredValue folded && folded.value().type().kind() == SqlType.Kind.ARRAY ? context : hint);
             boolean isArray = arg.type().kind() == SqlType.Kind.ARRAY;
             if (arg.type() != SqlType.UNKNOWN) {
                 if (nested != null && nested != isArray) throw SqlException.typeMismatch("mixed array and scalar constructor elements");

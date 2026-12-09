@@ -32,7 +32,7 @@ final class SetPlan implements QueryPlan {
             if (a.kind() == SqlType.Kind.TEXT && b.kind() == SqlType.Kind.BPCHAR && c < leftLiterals.size() && leftLiterals.get(c)) a = SqlType.BPCHAR;
             if (b.kind() == SqlType.Kind.TEXT && a.kind() == SqlType.Kind.BPCHAR && c < rightLiterals.size() && rightLiterals.get(c)) b = SqlType.BPCHAR;
             try { types.add(ScalarPlan.common(a, b)); }
-            catch (SqlException error) { throw SqlException.typeMismatch("incompatible set operand types"); }
+            catch (SqlException error) { if (error.sqlState().equals("42846")) throw error; throw SqlException.typeMismatch("incompatible set operand types"); }
             if (!all || !operation.equals("union")) ScalarPlan.requireComparable(types.getLast());
         }
     }
