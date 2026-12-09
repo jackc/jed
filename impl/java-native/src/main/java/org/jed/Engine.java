@@ -1944,6 +1944,8 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                         Column column = table.columns.get(targets[c]); boolean generated = column.identity() != 0 && "user".equals(command.overriding());
                         if (column.identity() == 2 && !generated && !"system".equals(command.overriding())) throw new SqlException("428C9", "cannot insert explicit value in GENERATED ALWAYS column");
                         SqlParser.Literal literal = generated ? null : AssignmentSources.stringLiteral(command.query(), c);
+                        // A bare string literal reads by a host column's input as the statement is analyzed (22P02 over no rows).
+                        if (literal != null && column.type().kind() == SqlType.Kind.HOST) HostTypes.input(literal.text(), column.type().hostBase(), false);
                         projection.set(targets[c], generated ? assignment(resolver, defaultOf(column, environment), column.declaredType())
                             : literal != null && AssignmentSources.stringNative(column.type()) ? ScalarPlan.constant(SqlCasts.literal(literal.text(), column.type(), meter))
                             : assignment(sourceResolver, new SqlParser.Name(List.of("column" + c)), column.declaredType()));

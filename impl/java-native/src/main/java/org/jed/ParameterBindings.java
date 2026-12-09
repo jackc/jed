@@ -194,6 +194,8 @@ final class ParameterBindings {
         if (expression instanceof SqlParser.Binary binary) {
             if (List.of("and", "or").contains(binary.op())) { expr(binary.left(), scope, SqlType.BOOLEAN); expr(binary.right(), scope, SqlType.BOOLEAN); return SqlType.BOOLEAN; }
             if (List.of("like", "not like", "ilike", "not ilike", "~", "~*", "!~", "!~*").contains(binary.op())) { expr(binary.left(), scope, SqlType.TEXT); expr(binary.right(), scope, SqlType.TEXT); return SqlType.BOOLEAN; }
+            // jsonb @? / @@ jsonpath: a parameter takes its operand's type (json.md).
+            if (List.of("@?", "@@").contains(binary.op())) { expr(binary.left(), scope, SqlType.JSONB); expr(binary.right(), scope, SqlType.JSONPATH); return SqlType.BOOLEAN; }
             SqlType a = expr(binary.left(), scope, null), b = expr(binary.right(), scope, null);
             if (List.of("@>", "<@", "&&", "||", "=", "<>", "!=").contains(binary.op())) {
                 if (a.kind() == SqlType.Kind.ARRAY && binary.right() instanceof SqlParser.ArrayConstructor) b = expr(binary.right(), scope, a);

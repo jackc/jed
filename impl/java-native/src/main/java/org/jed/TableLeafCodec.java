@@ -465,7 +465,7 @@ final class TableLeafCodec implements LeafCodec {
                 if (i >= count) { if (set) throw Encoding.corrupt("a set value bit in the bit region's padding"); continue; }
                 boolean isNull = (nulls[i / 8] & (128 >>> (i % 8))) != 0;
                 if (isNull && set) throw Encoding.corrupt("a set value bit under a NULL");
-                rows[i][column] = StoredRow.Cell.plain(isNull ? SqlValue.nullValue(type) : SqlValue.ofBoolean(set));
+                rows[i][column] = StoredRow.Cell.plain(isNull ? SqlValue.nullValue(type) : (type.kind() == SqlType.Kind.HOST ? SqlValue.ofHostBool(type, set) : SqlValue.ofBoolean(set)));
             }
             in.end(); return;
         }

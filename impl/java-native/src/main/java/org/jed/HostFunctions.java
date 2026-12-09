@@ -14,14 +14,14 @@ final class HostFunctions {
         for (SqlParser.Expr arg : syntax.args()) { if (arg instanceof SqlParser.NamedArgument) return null; arguments.add(resolver.resolve(arg, null)); }
         HostRegistry registry = HostCasts.registry(resolver);
         boolean[] unknown = new boolean[arguments.size()];
-        for (int i = 0; i < arguments.size(); i++) unknown[i] = unknownArgument(syntax.args().get(i));
+        for (int i = 0; i < arguments.size(); i++) unknown[i] = unknownSlot(syntax.args().get(i));
         int best = Integer.MAX_VALUE; List<HostFunction> tied = new ArrayList<>();
         for (HostFunction candidate : resolver.hostFunctions()) {
             if (!candidate.name().equals(syntax.name()) || candidate.arguments().size() != arguments.size()) continue;
             int score = 0;
             for (int i = 0; i < arguments.size(); i++) {
                 SqlType slot = candidate.arguments().get(i);
-                int cost = unknown[i] && slot.kind() == SqlType.Kind.HOST ? 0 : conversion(arguments.get(i).type(), slot, origin(syntax.args().get(i)), registry);
+                int cost = unknown[i] ? 0 : conversion(arguments.get(i).type(), slot, origin(syntax.args().get(i)), registry);
                 if (cost == Integer.MAX_VALUE) { score = cost; break; } score += cost;
             }
             if (score == Integer.MAX_VALUE) continue;
@@ -34,7 +34,7 @@ final class HostFunctions {
         HostFunction selected = tied.getFirst();
         for (int i = 0; i < arguments.size(); i++) {
             SqlType slot = selected.arguments().get(i), from = arguments.get(i).type();
-            if (slot.kind() == SqlType.Kind.HOST && unknown[i]) arguments.set(i, resolver.resolve(syntax.args().get(i), slot));
+            if (unknown[i]) arguments.set(i, resolver.resolve(syntax.args().get(i), slot));
             else if (!HostCasts.base(from).equals(HostCasts.base(slot)) && (from.kind() == SqlType.Kind.HOST || slot.kind() == SqlType.Kind.HOST)) {
                 HostRegistry.Cast cast = HostCasts.find(registry, from, slot, HostRegistry.CastContext.IMPLICIT);
                 if (cast != null) arguments.set(i, HostCasts.call(arguments.get(i), cast, slot, false));
@@ -109,6 +109,10 @@ final class HostFunctions {
         return best;
     }
     /** A bare string literal or NULL argument: PostgreSQL's unknown type (functions.md section 9.1). */
+    /** An argument PostgreSQL types as unknown, which adopts any slot: a bare string literal, NULL or $N (host-types.md §6.2). */
+    static boolean unknownSlot(SqlParser.Expr syntax) {
+        return unknownArgument(syntax) || syntax instanceof SqlParser.Parameter || syntax instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null");
+    }
     static boolean unknownArgument(SqlParser.Expr syntax) {
         return syntax instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING;
     }

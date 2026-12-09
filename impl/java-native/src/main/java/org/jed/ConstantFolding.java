@@ -511,6 +511,8 @@ final class ConstantFolding {
             }
             ScalarPlan.Expression resolved = base.unmetered(() -> environment.resolver().resolve(expression, null));
             if (resolved.eval() instanceof HostFunctions.Call host && host.function.volatility() != HostFunction.Volatility.IMMUTABLE) return null;
+            // Every operand must be a constant in the fold value domain (a json or jsonpath one is not).
+            if (resolved.eval() instanceof HostFunctions.Call host && host.arguments.stream().anyMatch(a -> !(a.type().kind() == SqlType.Kind.ARRAY ? scalar(a.type().element()) : scalar(a.type())))) return null;
             if (resolved.eval() instanceof HostCasts.CastEval cast && cast.cast().function().volatility() != HostFunction.Volatility.IMMUTABLE) return null;
             // Array casts never fold: to an array type, or from one.
             if (expression instanceof SqlParser.Cast cast && (resolved.type().kind() == SqlType.Kind.ARRAY
@@ -584,10 +586,15 @@ final class ConstantFolding {
     private static SqlParser.Expr connective(SqlParser.Expr expression) {
         if (!(expression instanceof SqlParser.Binary binary) || !binary.op().equals("and") && !binary.op().equals("or")) return expression;
         boolean decides = binary.op().equals("or");
+        // A constant of another type (a bool-class host value among them) is not boolean: resolution refuses it (42804).
+        if (nonBoolean(binary.left()) || nonBoolean(binary.right())) return expression;
         Boolean left = bool(binary.left()), right = bool(binary.right());
         if (left != null) return left == decides ? new SqlParser.StoredValue(SqlValue.ofBoolean(decides)) : binary.right();
         if (right != null && right != decides) return binary.left();
         return expression;
+    }
+    private static boolean nonBoolean(SqlParser.Expr expression) {
+        return expression instanceof SqlParser.StoredValue stored && stored.value().type() != SqlType.BOOLEAN && stored.value().type().kind() != SqlType.Kind.UNKNOWN;
     }
     private static Boolean bool(SqlParser.Expr expression) {
         SqlValue value = null;

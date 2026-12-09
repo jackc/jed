@@ -688,6 +688,8 @@ final class ScalarPlan implements QueryPlan {
             }
             if ((target.kind() == SqlType.Kind.RANGE || target.kind() == SqlType.Kind.ARRAY) && operand.type.equals(target)) return operand;
             if (operand.type.kind() == SqlType.Kind.RECORD && target.kind() == SqlType.Kind.COMPOSITE || !SqlCasts.allowed(operand.type, target) && (operand.type.isComposite() || target.isComposite())) throw CompositeValues.cannotCast();
+            // bytea and uuid are preloaded host types: casting from one to a number is 0A000 (layout-classes.md §13.1).
+            if (!SqlCasts.allowed(operand.type, target) && (operand.type.kind() == SqlType.Kind.UUID || operand.type.kind() == SqlType.Kind.BYTEA) && target.isNumeric()) throw new SqlException("0A000", "casting from " + operand.type + " is not supported yet");
             if (!SqlCasts.allowed(operand.type, target)) throw new SqlException(SqlCasts.coercionError(operand.type, target) ? "42846" : "42804", "cannot cast " + operand.type + " to " + target);
             if (cast.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) {
                 SqlValue parsed = SqlCasts.literal(literal.text(), target, environment == null ? null : environment.meter());
