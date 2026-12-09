@@ -628,7 +628,7 @@ module JedNative
       when :host_typmod
         host_apply_typmod(evaluate(expression.args[0], row, group), expression.value, expression.extra[:typmod], true)
       when :cast
-        return super unless expression.extra[:host_output]
+        return super unless expression.extra.is_a?(Hash) && expression.extra[:host_output]
         # anynonarray || text renders the host value through its output, not a registered cast.
         value = evaluate(expression.args[0], row, group)
         value.is_a?(HostValue) ? value.to_s : super
