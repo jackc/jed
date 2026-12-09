@@ -1,6 +1,6 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: proposed (2026-12-09); D3 revised, D4 and D5 decided 2026-12-09, the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
+> **Status: proposed (2026-12-09); D3 revised, D4–D6 decided 2026-12-09, the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
 > Nothing here is built. The contract docs describe what the cores do today; §7's steps would
 > change them, each in the same change as its code.
 >
@@ -276,6 +276,14 @@ so.
    rejected for host functions now (`WithComponentID("")` is accepted today). S.
 4. **Collatable host types** (a `citext`): a `collatable` property of the `varbytes` class with its
    key image. M, possibly a format change.
+5. **Retire the non-role `scalarType` members** (D6). About 22 members today (`types.go`); only the
+   role types keep one. Each switch on the enum for `uuid`, `date`, `json`, `jsonb`, `jsonpath`,
+   `bytea`, `time`, `timestamp`, `timestamptz`, `interval`, `float4` and the rest dispatches on the
+   layout class or the entry's named kernels instead, as `inet` does; where a member doubles as a
+   class's storage carrier (`scalarUuid` for `bytes(n)`), the class takes that job. On-disk type
+   codes are unchanged: they belong to the registered entry, not the enum. Mechanical but wide:
+   every core. The role types' hot paths are untouched; the json, jsonb and datetime paths are what the
+   benches watch. L.
 
 ### 3.7 Persistence
 
@@ -340,10 +348,23 @@ marked; D4 is decided, the rest are not.
   ([compatibility.md §6–§7](compatibility.md)), the only policy under which they would
   let a file outlive a built-in's change; they would also need versions for the engine kernels of
   D3.
-- **D6. Role types.** *Recommended: preloaded by role.* The types the grammar and engine name
-  (`boolean` for `WHERE`, the integer of `LIMIT`, `text`, the literal types) are registered by
-  `registerBuiltins` like any other, but no host registration may stand in for one
-  (layout-classes §12 item 1). This is the bootstrap core of §5.
+- **D6. Role types — decided 2026-12-09: a narrow role set.** A *role type* is one the engine's
+  own semantics picks, not a catalog row: `boolean` for `WHERE`, `CHECK`, the connectives and `CASE`
+  conditions; the integers integer literals take, and those of `LIMIT`, `OFFSET` and subscripts;
+  `numeric` for decimal literals; `text` and the `unknown` resolution of a string literal (its
+  `bpchar` case included). Whether `float8` or a datetime type is one turns on whether a literal or
+  grammar form produces it directly (the `INTERVAL '1' DAY` field syntax); the list is settled in
+  shared data (`spec/types/scalars.toml` gains a `role` field), not in prose. A catalog row naming a
+  type (`count` → `int8`, `now()` → `timestamptz`) does not make it a role, nor does a multi-word
+  grammar spelling (`DOUBLE PRECISION`), which is an alias resolved to a registered name.
+  `registerBuiltins` registers the role types first, through `RegisterType`, and the engine binds
+  each role to that entry's fixed id; no host registration can rebind a role (layout-classes §12
+  item 1), and a host type reusing a role type's name is `42710` like any duplicate. Every other
+  built-in type is an ordinary registration, as `inet` and `cidr` already are: its `scalarType`
+  member is retired and its codec becomes a named engine kernel (§3.6 items 1 and 5). Rejected: roles
+  a host may bind (literal typing and plans would differ per environment; PostgreSQL fixes the same
+  handful), and keeping the whole `scalarType` enum as the bootstrap core (about a dozen non-role
+  types would keep a built-in-only shape for good).
 - **D7. One fold rule.** *Recommended: immutable and `traps = false`.* It changes host folding
   (an immutable host call that may raise stops folding, a cost-observable change for host
   functions only) and leaves every built-in's cost unchanged.
@@ -363,8 +384,9 @@ marked; D4 is decided, the rest are not.
 
 ## 5. What stays different by nature
 
-1. **The bootstrap core** (D6): the role types, and the scalarType enum the parser and literal
-   typing produce, exist before any registration runs.
+1. **The bootstrap core** (D6): the role types, listed in shared data and bound by role to fixed
+   ids. They are registered through the public API, first, but no registration may rebind them.
+   The rest of today's `scalarType` enum is not part of it.
 2. **Grammar forms** (§3.1 item 6) and the parameterized-type machinery of arrays, ranges and
    composites, as the maintainer's goal allows.
 3. **Where kernels come from**, not who may use them (D3): engine kernels are compiled into the
@@ -401,8 +423,10 @@ cost unless it says so. Benchmarks per layout-classes' bar.
 3. **Signature language** (§3.1 items 1–5; §3.2 items 3–4): family, polymorphic and container
    slots, result rules, named parameters, defaults, `VARIADIC`, prepare hooks.
 4. **Kinds** (§3.4 items 1–5), each its own sub-step.
-5. **Casts and types** (§3.5, §3.6 items 1–3): preloaded types and casts through `RegisterType`
-   and `RegisterCast` naming engine kernels; one registry seeded by `registerBuiltins`; D9.
+5. **Casts and types** (§3.5, §3.6 items 1–3 and 5): the role list in `scalars.toml` (D6);
+   preloaded types and casts through `RegisterType` and `RegisterCast` naming engine kernels, role
+   types first; one registry seeded by `registerBuiltins`; the non-role `scalarType` members
+   retired one type at a time; D9.
 6. **Functions and operators through the registry**: catalog.toml codegen emits `registerBuiltins`
    calls instead of resolver tables; resolution reads only the registry (D1); dedicated resolvers
    become resolver hooks (§3.1 item 7), then retire one by one as step 3's language covers them.
