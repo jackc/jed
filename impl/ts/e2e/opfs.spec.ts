@@ -13,6 +13,11 @@ import { fileURLToPath } from "node:url";
 
 import { expect, test } from "@playwright/test";
 
+// The demo's initial OPFS write/read runs on page load; on a fresh dev server that includes Vite's
+// on-demand module transforms, which outlast expect's 5 s default when the machine is busy (seen
+// under a parallel `mise run ci`). A wall-clock budget only: the scenario's results are unchanged.
+const DEMO_READY_MS = 30_000;
+
 const EXPECTED = [
   ["1", "one"],
   ["2", "two"],
@@ -54,7 +59,7 @@ test("commit, recovery and maintenance await an asynchronous page codec over rea
 }) => {
   await page.goto("/");
   // The demo owns a worker during its initial OPFS write/read; let it release its handle first.
-  await expect(page.locator("#out")).toContainText("read back");
+  await expect(page.locator("#out")).toContainText("read back", { timeout: DEMO_READY_MS });
   const result = await page.evaluate(() => window.jed.asyncCodecScenario());
   expect(result).toEqual({
     rows: 30,
@@ -70,7 +75,7 @@ test("an encrypted database seals its pages through WebCrypto, compacts, rekeys 
   page,
 }) => {
   await page.goto("/");
-  await expect(page.locator("#out")).toContainText("read back");
+  await expect(page.locator("#out")).toContainText("read back", { timeout: DEMO_READY_MS });
   const result = await page.evaluate((n) => window.jed.encryptedScenario(n), "enc1.jed");
   expect(result).toEqual({
     written: EXPECTED,
@@ -90,7 +95,7 @@ test("compaction shrinks an OPFS database through its journal (hosts.md §5.1)",
   page,
 }) => {
   await page.goto("/");
-  await expect(page.locator("#out")).toContainText("read back");
+  await expect(page.locator("#out")).toContainText("read back", { timeout: DEMO_READY_MS });
   const result = await page.evaluate((n) => window.jed.compactScenario(n), "compact1.jed");
   expect(result).toEqual({ shrank: true, journal: null, rows: 3 });
 });
@@ -103,7 +108,7 @@ test("WebCrypto writes the Node host's bytes, and its per-page cost", async ({ p
     execFileSync(process.execPath, [script], { maxBuffer: 64 << 20 }).toString(),
   );
   await page.goto("/");
-  await expect(page.locator("#out")).toContainText("read back");
+  await expect(page.locator("#out")).toContainText("read back", { timeout: DEMO_READY_MS });
   const result = (await page.evaluate((r) => window.jed.encryptionScenario(r), request)) as {
     error?: string;
     goldens: Record<string, boolean>;
