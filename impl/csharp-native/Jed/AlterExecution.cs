@@ -359,7 +359,7 @@ internal static partial class StatementExecution
         foreach (var ordinal in table.PrimaryKey) Keyable(table.Columns[ordinal].Type.Type);
         foreach (var index in table.Indexes ?? [])
             foreach (var key in index.Keys.Where(key => key.Expression is null))
-                if (index.Kind == 1) GinIndex.ValidateType(table.Columns[key.Column].Type.Type); else if (index.Kind == 2) GistBounds.ValidateType(table.Columns[key.Column].Type.Type); else Keyable(table.Columns[key.Column].Type.Type);
+                if (index.Kind == 1) GinIndex.ValidateType(table.Columns[key.Column].Type.Type); else if (index.Kind == 2) GistBounds.ValidateType(table.Columns[key.Column].Type.Type, table.Columns[key.Column].Type); else Keyable(table.Columns[key.Column].Type.Type);
         var finalTables = pending.Catalog.Tables.Where(item => item.Name != original.Name && item.Name != table.Name).Append(table).ToArray();
         foreach (var child in finalTables)
             foreach (var foreign in child.ForeignKeys ?? [])

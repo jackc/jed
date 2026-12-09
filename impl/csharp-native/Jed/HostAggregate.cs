@@ -60,3 +60,46 @@ internal static class HostAggregateRegistration
             throw new SqlException("42723", $"function {aggregate.Name} already exists");
     }
 }
+
+/// <summary>A host aggregate's fold (extensibility.md §4.2.3): strict transition, first-row adoption
+/// without an initial state, a NULL state that sticks, the declared cost charged before each step.</summary>
+internal static class HostAggregateExecution
+{
+    internal static (SqlValue State, bool Started) Begin(HostAggregate aggregate) =>
+        aggregate.Initial is { } initial ? (initial, true) : (SqlValue.Null(aggregate.State), false);
+
+    internal static (SqlValue State, bool Started) Add(HostAggregate aggregate, SqlValue state, bool started, IReadOnlyList<SqlValue> arguments, Meter meter)
+    {
+        foreach (var argument in arguments) if (argument.IsNull) return (state, started);
+        if (!started) return (Check(aggregate.State, arguments[0]), true);
+        if (state.IsNull) return (state, started);
+        meter.Charge(aggregate.Cost); meter.Guard();
+        SqlValue next;
+        try
+        {
+            next = aggregate.Step is { } step ? step(state, arguments)
+                : aggregate.LaneStep!(state, arguments.Select((value, index) => HostLanes.Build(aggregate.Arguments[index], [value])).ToArray());
+        }
+        catch (HostLaneException error) { throw HostFunctionExecution.NormalizeError(error.Error); }
+        catch (Exception error) when (error is not SqlException) { throw HostFunctionExecution.NormalizeError(error); }
+        return (next.IsNull ? SqlValue.Null(aggregate.State) : Check(aggregate.State, next), true);
+    }
+
+    internal static SqlValue Finish(HostAggregate aggregate, SqlValue state)
+    {
+        if (state.IsNull) return SqlValue.Null(aggregate.Result);
+        if (aggregate.Final is not { } final) return state;
+        SqlValue result;
+        try { result = final(state); }
+        catch (Exception error) when (error is not SqlException) { throw HostFunctionExecution.NormalizeError(error); }
+        return result.IsNull ? SqlValue.Null(aggregate.Result) : Check(aggregate.Result, result);
+    }
+
+    private static SqlValue Check(SqlType type, SqlValue value)
+    {
+        if (type.Host is { } host) return HostValues.Check(host, value);
+        if (type.IsInteger() && value.Type.IsInteger()) return Resolve.Cast(value, type);
+        if (value.Type != type) throw new SqlException(SqlStates.DataException, "host aggregate returned the wrong type");
+        return value;
+    }
+}

@@ -327,7 +327,7 @@ public sealed partial class Database : IAsyncDisposable
                     // R-tree on every commit, including an unchanged index.
                     var gist = indexTree is null && index.Gist is { } existing ? existing :
                         await GistTree.BuildAsync(indexTree ?? IndexTree(index, pending, pending.Before),
-                            index.Keys.Select(key => table.Columns[key.Column].Type.Type).ToArray(), cancellationToken).ConfigureAwait(false);
+                            index.Keys.Select(key => table.Columns[key.Column].Type).ToArray(), cancellationToken).ConfigureAwait(false);
                     var oldPages = index.Gist?.Pages ?? [];
                     foreach (var page in oldPages) if (!pending.RetiredPages.Contains(page)) { allocation.ReclaimWholesale(page); delta--; }
                     var serialized = gist.Serialize(allocation); delta += serialized.Pages.Length;

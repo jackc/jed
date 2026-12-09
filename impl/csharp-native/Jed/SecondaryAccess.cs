@@ -82,10 +82,18 @@ internal sealed record SecondaryAccess(CatalogIndex Index, StorageTree Tree, Tab
                         if (!AccessConstant.Point(value.Constant, key.Type, out var point) || point is null)
                         { if (op == "=") return (new(Empty: true), term, equalities); continue; }
                         converted = point.Value;
+                        // layout-classes.md §13.7 7i item 6: a probe moves into the use's class.
+                        if (Use(key) is { } use && AccessConstant.HostProbe(converted, use, op) is { } probe)
+                        {
+                            if (probe.Empty) return (new(Empty: true), term, equalities);
+                            if (probe.Drop) { matched = true; consumed.Add(term); continue; }
+                            converted = probe.Key!.Value;
+                            if (op != "=") op = op is ">" or ">=" ? probe.Inclusive ? ">=" : ">" : probe.Inclusive ? "<=" : "<";
+                        }
                     }
                 }
                 catch (SqlException) { continue; }
-                var encoded = Slot(converted, definition, key.Collation?.Table);
+                var encoded = Slot(converted, definition, key.Collation?.Table, Use(key));
                 matched = true; consumed.Add(term);
                 if (op is "=" or "is_null")
                 {
@@ -117,10 +125,11 @@ internal sealed record SecondaryAccess(CatalogIndex Index, StorageTree Tree, Tab
         return (new(prefix, true, Successor(prefix), false), PredicatePlan.Combine(consumed), equalities);
     }
     private static string Reverse(string op) => op switch { "<" => ">", "<=" => ">=", ">" => "<", ">=" => "<=", _ => op };
-    private static byte[] Slot(SqlValue value, CatalogIndexKey definition, Collation? collation)
+    private static TypeSpec? Use(Resolved key) => key.Type.IsHost ? new TypeSpec(key.Type) { Typmod = key.HostTypmod } : null;
+    private static byte[] Slot(SqlValue value, CatalogIndexKey definition, Collation? collation, TypeSpec? use = null)
     {
         var descending = (definition.Options & 1) != 0;
-        var bytes = KeyEncoding.Encode(value, true, descending, collation: collation);
+        var bytes = KeyEncoding.Encode(value, true, descending, collation: collation, use: use);
         if (((definition.Options & 2) != 0) != descending) bytes[0] ^= 1;
         return bytes;
     }
@@ -202,7 +211,7 @@ internal static partial class StatementExecution
 {
     internal static Resolved[] ResolveIndexKeys(CatalogTable table, CatalogIndex index, Catalog catalog) => index.Keys.Select(key => key.Expression is { } sql
         ? ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(sql), catalog, new TemporalContext(static () => throw new InvalidOperationException("index key reads clock"), "UTC", data: catalog.BoundTimeZones, unicode: catalog.BoundUnicode, environment: catalog.BoundEnvironment)), Columns(table))))!
-        : new Resolved("column", table.Columns[key.Column].Type.Type, default, [], Slot: key.Column, Collation: CollationRules.Collatable(table.Columns[key.Column].Type.Type) ? new(table.Columns[key.Column].Collation ?? "C", Table: table.Columns[key.Column].CollationData) : null)).ToArray();
+        : new Resolved("column", table.Columns[key.Column].Type.Type, default, [], Slot: key.Column, Collation: CollationRules.Collatable(table.Columns[key.Column].Type.Type) ? new(table.Columns[key.Column].Collation ?? "C", Table: table.Columns[key.Column].CollationData) : null) { HostTypmod = table.Columns[key.Column].Type.Typmod }).ToArray();
     internal static Resolved? ResolveIndexPredicate(CatalogTable table, CatalogIndex index, Catalog catalog) => index.Predicate is { } sql
         ? ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(sql), catalog, new TemporalContext(static () => throw new InvalidOperationException("index predicate reads clock"), "UTC", data: catalog.BoundTimeZones, unicode: catalog.BoundUnicode, environment: catalog.BoundEnvironment)), Columns(table)))) : null;
 }

@@ -257,12 +257,13 @@ internal static class KeyEncoding
         8 => unchecked((long)(BinaryPrimitives.ReadUInt64BigEndian(bytes) ^ 0x8000000000000000UL)),
         _ => throw StorageFormat.Corrupt("invalid fixed integer width")
     };
-    internal static byte[] Encode(SqlValue value, bool nullable = false, bool descending = false, Collation? collation = null)
+    internal static byte[] Encode(SqlValue value, bool nullable = false, bool descending = false, Collation? collation = null, TypeSpec? use = null)
     {
-        // host-types.md §2.3, §8: a host key is its class's key image; a custom key is the key
-        // under the bytea framing.
+        // host-types.md §2.3, §8: a host key is its use's class key image (rule(typmod) at a use
+        // with a class rule); a custom key is the key under the bytea framing.
         if (!value.IsNull && value.Type.Host is { } host)
-            value = host.CustomKey is { } key ? SqlValue.OwnedBytes(key(value.ByteSpan.ToArray())) : HostCarrier.Of(value);
+            value = host.CustomKey is { } key ? SqlValue.OwnedBytes(key(value.ByteSpan.ToArray()))
+                : use is { Type.Host: not null } ? HostCarrier.Of(value, HostCarrier.UseClass(use)) : HostCarrier.Of(value);
         if (!nullable && !descending && !value.IsNull && value.Type.IsInteger())
             return Integer(value.AsInteger(), StoredValues.ScalarWidth(value.Type));
         var writer = new WireWriter();

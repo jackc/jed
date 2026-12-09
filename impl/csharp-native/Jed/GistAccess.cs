@@ -50,7 +50,10 @@ internal sealed record GistAccess(CatalogIndex Index, SqlValue Query, byte Strat
         }
         if (Query.IsNull || Strategy == 0 && Query.Type.Kind == SqlKind.Range && Query.AsRange().IsEmpty) yield break;
         var gist = await Storage.Database.GistAsync(table, Index, Storage.Pending, Storage.Snapshot, token).ConfigureAwait(false);
-        var keys = gist.Probe([Query], [Strategy], meter);
+        // host-types.md §13: a probe the use's class cannot hold matches nothing.
+        var use = table.Columns[Index.Keys[0].Column].Type;
+        if (!AccessConstant.Fits(Query, use)) yield break;
+        var keys = gist.Probe([GistBounds.Carrier(Query, use)], [Strategy], meter);
         foreach (var key in reverse ? keys.Reverse() : keys)
         {
             meter.Charge(primary.Height + Costs.IndexFetch); meter.Checkpoint(token);

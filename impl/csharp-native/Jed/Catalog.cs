@@ -80,7 +80,7 @@ internal sealed record CatalogTable(string Name, CatalogColumn[] Columns, int[] 
         if (values.Count != Columns.Length) throw new ArgumentException("row width differs from schema");
         var writer = new WireWriter();
         if (PrimaryKey.Length == 0) writer.Bytes(KeyEncoding.Integer(rowid, 8));
-        else foreach (var ordinal in PrimaryKey) writer.Bytes(KeyEncoding.Encode(values[ordinal], collation: Columns[ordinal].CollationData));
+        else foreach (var ordinal in PrimaryKey) writer.Bytes(KeyEncoding.Encode(values[ordinal], collation: Columns[ordinal].CollationData, use: Columns[ordinal].Type));
         var cells = new byte[]?[values.Count];
         for (var i = 0; i < cells.Length; i++) cells[i] = StoredValues.Leaf(values[i], Columns[i].Type);
         return new(writer.ToArray(), cells);
@@ -115,7 +115,8 @@ internal sealed partial record Catalog(CatalogTable[] Tables, CatalogComposite[]
     internal CatalogDomain? FindDomain(string name) => (Domains ?? []).FirstOrDefault(item => item.Name == name) ?? TypeParent?.FindDomain(name);
     // A domain name read as its erased base spec (no use recorded); null for any other name.
     internal TypeSpec? DomainSpec(string name) => FindDomain(name) is { } domain ? domain.Base with { Domain = null, Plan = null } : null;
-    internal TypeSpec ParseType(string text) => SqlTypes.ParseSpec(text, NamedType, name => DomainSpec(name) ??
+    internal TypeSpec ParseType(string text) => SqlTypes.ParseSpec(text, name => NamedType(name) ??
+        (AttachedMain?.NamedType(name) is not null ? throw Errors.Unsupported("a user-defined type in an attached database") : null), name => DomainSpec(name) ??
         (AttachedMain?.FindDomain(name) is not null ? throw Errors.Unsupported("a domain in an attached database") : null), FindHostType);
     // host-types.md §2: a host type is found after the built-in types, before the database's own.
     internal HostType? FindHostType(string name) => BoundEnvironment?.Hosts.Find(name);

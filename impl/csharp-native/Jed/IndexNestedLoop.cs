@@ -110,7 +110,7 @@ internal sealed record IndexNestedLoop(BaseRelationAccess Source, Resolved[] Bou
         {
             try
             {
-                var key = KeyEncoding.Encode(value, collation: Source.Table.Columns[keyColumn].CollationData);
+                var key = KeyEncoding.Encode(value, collation: Source.Table.Columns[keyColumn].CollationData, use: Source.Table.Columns[keyColumn].Type);
                 scan = new(key, true, key, true);
             }
             catch (SqlException) { } // Bounds drops an unencodable constraint; preserve its generic fallback.

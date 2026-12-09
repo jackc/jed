@@ -53,7 +53,14 @@ internal static class TableAccess
                 {
                     if (!AccessConstant.Point(constant.Constant, type, out var point) || point is null)
                     { if (op == "=") return new(Empty: true); continue; }
-                    key = KeyEncoding.Encode(point.Value, collation: table.Columns[slot].CollationData);
+                    if (AccessConstant.HostProbe(point.Value, table.Columns[slot].Type, op) is { } probe)
+                    {
+                        if (probe.Empty) return new(Empty: true);
+                        if (probe.Drop) continue;
+                        key = KeyEncoding.Encode(probe.Key!.Value, use: table.Columns[slot].Type);
+                        if (op != "=") op = op is ">" or ">=" ? probe.Inclusive ? ">=" : ">" : probe.Inclusive ? "<=" : "<";
+                    }
+                    else key = KeyEncoding.Encode(point.Value, collation: table.Columns[slot].CollationData, use: table.Columns[slot].Type);
                 }
                 catch (SqlException) { continue; }
                 if (op == "=")

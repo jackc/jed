@@ -1,6 +1,10 @@
 namespace Jed;
 
-internal sealed record AggregatePlan(string Name, Resolved? Argument, SqlType Type, bool Distinct, Resolved? Filter, Resolved[]? Extra = null, SortPlan[]? Order = null, SortPlan[]? WithinOrder = null, Resolved[]? Direct = null, CollationDerivation? Collation = null);
+internal sealed record AggregatePlan(string Name, Resolved? Argument, SqlType Type, bool Distinct, Resolved? Filter, Resolved[]? Extra = null, SortPlan[]? Order = null, SortPlan[]? WithinOrder = null, Resolved[]? Direct = null, CollationDerivation? Collation = null)
+{
+    // extensibility.md §4.2.3: the host aggregate this call resolved to.
+    internal HostAggregate? Host { get; init; }
+}
 internal sealed record GroupPlan(Resolved[] Keys, AggregatePlan[] Aggregates, Resolved? Having, int[][]? Sets = null, int[][]? GroupingColumns = null);
 
 internal static class AggregateResolve
@@ -133,6 +137,21 @@ internal static class AggregateResolve
                     var orderedCollation = CollationRules.Collatable(resultType) ? within[0].Expression.Collation : null;
                     aggregates.Add(new(orderedName, null, resultType, false, orderedFilter, WithinOrder: within, Direct: direct, Collation: orderedCollation));
                     return new("bound", orderedName, [], Binding: new("column", resultType, default, [], Slot: orderedSlot, Collation: orderedCollation));
+                }
+                // extensibility.md §4.2.3: a host aggregate, after the built-in aggregates are tried.
+                if (HostAggregateResolve.Resolve(expression) is { } hostCall)
+                {
+                    if (expression.Args.Any(WindowResolve.Contains) || (expression.AggregateOrder ?? []).Any(key => WindowResolve.Contains(key.Expression))) throw new SqlException(SqlStates.GroupingError, "window inside aggregate");
+                    var hostOrder = (expression.AggregateOrder ?? []).Select(key => new SortPlan(Resolve.Expr(key.Expression), key.Descending, key.NullsFirst ?? key.Descending)).ToArray();
+                    foreach (var key in hostOrder) { Resolve.RequireOrderable(key.Expression.Type); CollationRules.Require(key.Expression, true); }
+                    if (expression.Op == "call_distinct") foreach (var arg in hostCall.Arguments) Resolve.RequireOrderable(arg.Type);
+                    if (expression.Op == "call_distinct" && hostOrder.Any(key => !hostCall.Arguments.Any(arg => Resolve.Equivalent(arg, key.Expression))))
+                        throw new SqlException(SqlStates.InvalidColumnReference, "DISTINCT aggregate order key must be an argument");
+                    var hostFilter = expression.Predicate is null ? null : Resolve.Expr(expression.Predicate);
+                    if (hostFilter is not null && !hostFilter.Type.IsBooleanContext()) throw Errors.Type("aggregate FILTER requires boolean");
+                    var hostSlot = keys.Length + groupingCalls.Count + aggregates.Count;
+                    aggregates.Add(new AggregatePlan(expression.Text, hostCall.Arguments[0], hostCall.Aggregate.Result, expression.Op == "call_distinct", hostFilter, hostCall.Arguments[1..], hostOrder) { Host = hostCall.Aggregate });
+                    return new("bound", expression.Text, [], Binding: new("column", hostCall.Aggregate.Result, default, [], Slot: hostSlot));
                 }
                 if (expression.Args.Length != (expression.Text == "string_agg" || AggregateMoments.Pair(expression.Text) || AggregateJson.Object(expression.Text) ? 2 : 1)) throw new SqlException(SqlStates.UndefinedFunction, "aggregate requires one argument");
                 if (expression.Args.Any(WindowResolve.Contains) || (expression.AggregateOrder ?? []).Any(key => WindowResolve.Contains(key.Expression))) throw new SqlException(SqlStates.GroupingError, "window inside aggregate");

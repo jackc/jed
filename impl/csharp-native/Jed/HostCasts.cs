@@ -14,6 +14,9 @@ internal static class HostCasts
     internal static Resolved Reconcile(Resolved value, SqlType target) =>
         value.Type == target || value.Type == SqlType.Unknown ? value
         : HostRegistry.Find(value.Type, target, HostCastContext.Implicit) is { } cast ? Node(cast, value)
+        // §5.3: an array of a host type converts element-wise, each element charged its cast.
+        : value.Type.Kind == SqlKind.Array && target.Kind == SqlKind.Array && HostRegistry.Find(value.Type.Element!, target.Element!, HostCastContext.Implicit) is not null
+            ? new Resolved("host_array_cast", target, default, [value])
         : new Resolved("promote", target, default, [value]);
     /// <summary>The charge for converting <paramref name="value"/> to <paramref name="target"/> through
     /// registered casts (host-types.md §5.3): the cast's cost per non-NULL value or element.</summary>
@@ -40,4 +43,5 @@ internal static class HostCasts
         }
         return SqlValue.Array(new SqlArray(target.Element!, elements, array.Dimensions, array.LowerBounds));
     }
+    internal static bool Hosted(SqlType type) => type.IsHost || type.Element is { } element && Hosted(element);
 }

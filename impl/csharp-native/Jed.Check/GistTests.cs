@@ -14,7 +14,7 @@ internal static class GistTests
                 foreach (var index in (table.Indexes ?? []).Where(index => index.Kind == 2))
                 {
                     var persisted = index.Gist ?? throw new InvalidDataException("GiST was not loaded");
-                    var types = index.Keys.Select(key => table.Columns[key.Column].Type.Type).ToArray();
+                    var types = index.Keys.Select(key => table.Columns[key.Column].Type).ToArray();
                     var loaded = new List<StorageRecord>();
                     await foreach (var entry in persisted.Leaves.ScanAsync()) loaded.Add(entry);
                     // Recreate the canonical leaf set in reverse order and rebuild.
@@ -32,7 +32,7 @@ internal static class GistTests
                     {
                         var values = table.DecodeRow(await primary.MaterializeRecordAsync(record));
                         if (StatementExecution.ResolveIndexPredicate(table, index, pin.Snapshot.Catalog) is { } predicate && !QueryExecution.Keeps(predicate, values, meter)) continue;
-                        var bound = GistBounds.FromValues(index.Keys.Select(key => values[key.Column]).ToArray());
+                        var bound = GistBounds.FromValues(index.Keys.Select(key => values[key.Column]).ToArray(), types);
                         if (bound is not null) expected.Add(Convert.ToHexString(GistTree.LeafKey(bound, record.Key)));
                         rows++;
                     }

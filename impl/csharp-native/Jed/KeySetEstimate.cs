@@ -87,6 +87,38 @@ internal static class AccessConstant
     internal static bool NumericFamilies(SqlType left, SqlType right) =>
         (left.IsInteger() || left == SqlType.Decimal) && (right.IsInteger() || right == SqlType.Decimal);
     internal static bool Compatible(Resolved value, SqlType key) => value.Type == key || value.Type.IsInteger() && key.IsInteger() || value.BoundSource && NumericFamilies(value.Type, key);
+    // host-types.md §13 (layout-classes.md §13.7 7i item 6): whether a use's class holds a probe
+    // value; an equality the use cannot hold matches nothing.
+    internal static bool Fits(SqlValue value, TypeSpec spec) => HostProbe(value, spec, "=") is not { Empty: true };
+    /// <summary>layout-classes.md §13.7 7i item 6: a host probe `col op v` in a use whose class differs
+    /// from the type's own. Null when the use is the type's own class (no adjustment). Otherwise
+    /// Key is v's key in the use's class and Inclusive the term's inclusivity there; Empty reports a
+    /// term no value of the class satisfies, Drop one every value satisfies.</summary>
+    internal static (SqlValue? Key, bool Inclusive, bool Empty, bool Drop)? HostProbe(SqlValue value, TypeSpec spec, string op)
+    {
+        if (value.IsNull || spec.Type.Host is not { } host || value.Type.Host != host || host.CustomKey is not null) return null;
+        var use = HostCarrier.UseClass(spec);
+        if (use == host.Class) return null;
+        var inclusive = op is "=" or ">=" or "<=";
+        var lower = op is ">" or ">=";
+        if (use.Kind is HostClassKind.Int16 or HostClassKind.Int32 or HostClassKind.Int64)
+        {
+            var n = value.RawInteger;
+            var (min, max) = use.Kind switch { HostClassKind.Int16 => (short.MinValue, (long)short.MaxValue), HostClassKind.Int32 => (int.MinValue, (long)int.MaxValue), _ => (long.MinValue, long.MaxValue) };
+            if (n >= min && n <= max) return (value, inclusive, false, false);
+            var above = n > 0;
+            return op == "=" ? (null, inclusive, true, false) : lower ? (null, inclusive, above, !above) : (null, inclusive, !above, above);
+        }
+        if (use.Kind == HostClassKind.Bytes)
+        {
+            var bytes = value.ByteSpan.ToArray();
+            if (bytes.Length == use.Width) return (value, inclusive, false, false);
+            if (op == "=") return (null, inclusive, true, false);
+            if (bytes.Length < use.Width) { var key = new byte[use.Width]; bytes.CopyTo(key, 0); return (SqlValue.OwnedBytes(key, value.Type), lower, false, false); }
+            return (SqlValue.OwnedBytes(bytes[..use.Width], value.Type), !lower, false, false);
+        }
+        return null;
+    }
     internal static bool Point(SqlValue value, SqlType type, out SqlValue? point, bool floatPair = false)
     {
         point = null;

@@ -17,13 +17,13 @@ internal sealed record GistTree(StorageTree Leaves, GistNode? Root, uint[] Pages
     {
         var bytes = bound.Encode(); var writer = new WireWriter(); writer.U16(checked((ushort)bytes.Length)); writer.Bytes(bytes); writer.Bytes(key); return writer.ToArray();
     }
-    internal static GistEntry LeafEntry(byte[] bytes, SqlType[] types)
+    internal static GistEntry LeafEntry(byte[] bytes, TypeSpec[] types)
     {
         var reader = new WireReader(bytes); var bound = GistBounds.Decode(reader.Bytes(reader.U16()), types); var key = reader.Bytes(reader.Remaining).ToArray();
         if (key.Length == 0) throw StorageFormat.Corrupt("empty GiST row key");
         return new(bound, key);
     }
-    internal static async ValueTask<GistTree> BuildAsync(StorageTree leaves, SqlType[] types, CancellationToken token)
+    internal static async ValueTask<GistTree> BuildAsync(StorageTree leaves, TypeSpec[] types, CancellationToken token)
     {
         if (Cache.TryGetValue(leaves, out var cached)) return cached;
         var entries = new List<GistEntry>();
@@ -123,7 +123,7 @@ internal sealed record GistTree(StorageTree Leaves, GistNode? Root, uint[] Pages
     }
     internal static async ValueTask<GistTree> LoadAsync(StoragePager pager, CatalogTable table, CatalogIndex index, StorageMeta meta, CancellationToken token)
     {
-        var types = index.Keys.Select(key => table.Columns[key.Column].Type.Type).ToArray();
+        var types = index.Keys.Select(key => table.Columns[key.Column].Type).ToArray();
         var seen = new HashSet<uint>(); var leaves = new StorageTree(pager, new([]));
         async ValueTask<GistNode> Read(StoragePageReference reference, int depth)
         {
@@ -150,7 +150,7 @@ internal sealed record GistTree(StorageTree Leaves, GistNode? Root, uint[] Pages
         leaves = leaves.CommittedResidentCopy();
         var result = new GistTree(leaves, root, seen.Order().ToArray()); Cache.Add(leaves, result); return result;
     }
-    private static GistEntry[] DecodePage(ReadOnlySpan<byte> bytes, StorageGistPage page, SqlType[] types, bool encrypted)
+    private static GistEntry[] DecodePage(ReadOnlySpan<byte> bytes, StorageGistPage page, TypeSpec[] types, bool encrypted)
     {
         var reader = new WireReader(bytes.Slice(16, page.Used)); var entries = new GistEntry[page.Header.Count];
         for (var i = 0; i < entries.Length; i++)

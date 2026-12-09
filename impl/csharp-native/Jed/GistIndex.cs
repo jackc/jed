@@ -5,7 +5,7 @@ public sealed partial class Database
     internal ValueTask<GistTree> GistAsync(CatalogTable table, CatalogIndex index, PendingDatabase? pending, DatabaseSnapshot snapshot, CancellationToken token)
     {
         if (index.Domain is { } domain) return domain.Database.GistAsync(table with { Domain = null }, index with { Domain = null }, domain.Pending, domain.Snapshot, token);
-        return GistTree.BuildAsync(IndexTree(index, pending, snapshot), index.Keys.Select(key => table.Columns[key.Column].Type.Type).ToArray(), token);
+        return GistTree.BuildAsync(IndexTree(index, pending, snapshot), index.Keys.Select(key => table.Columns[key.Column].Type).ToArray(), token);
     }
 }
 internal static partial class StatementExecution
@@ -14,7 +14,7 @@ internal static partial class StatementExecution
     {
         using var unmetered = meter.SuppressCost();
         if (ResolveIndexPredicate(table, index, catalog) is { } predicate && !QueryExecution.Keeps(predicate, values, meter)) return null;
-        var bound = GistBounds.FromValues(index.Keys.Select(key => values[key.Column]).ToArray());
+        var bound = GistBounds.FromValues(index.Keys.Select(key => values[key.Column]).ToArray(), index.Keys.Select(key => table.Columns[key.Column].Type).ToArray());
         return bound is null ? null : new(new(GistTree.LeafKey(bound, record.Key), []), [], false);
     }
     private static async ValueTask<StatementResult> CreateGist(Database database, PendingDatabase pending, CatalogTable table,
@@ -25,7 +25,7 @@ internal static partial class StatementExecution
         {
             var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(key.Expression, pending.Catalog, meter.Temporal), Columns(table)));
             if (resolved.Op != "column") throw Errors.Unsupported("GiST expression index");
-            GistBounds.ValidateType(resolved.Type);
+            GistBounds.ValidateType(resolved.Type, table.Columns[resolved.Slot].Type);
             if (key.Ordered || key.Options != 0) throw Errors.Unsupported("GiST ordering options");
             keys.Add(new(resolved.Slot));
         }

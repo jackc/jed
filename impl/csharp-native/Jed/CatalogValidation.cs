@@ -130,7 +130,7 @@ internal static class CatalogValidation
                     {
                         var reader = new WireReader(item.Value); var value = StoredValues.Decode(ref reader, type); reader.Finish();
                         if (value.IsNull || !StoredValues.Encode(value).AsSpan().SequenceEqual(item.Value)) throw StorageFormat.Corrupt("noncanonical statistic value");
-                        key = KeyEncoding.Encode(value, collation: table.Columns[group.Key.Column].CollationData);
+                        key = KeyEncoding.Encode(value, collation: table.Columns[group.Key.Column].CollationData, use: table.Columns[group.Key.Column].Type);
                         if (orderAvailable && key.Length > 128 || kind == 1 && (item.SampleFrequency == 0 || item.SampleFrequency > summary.SampleNonnullRows))
                             throw StorageFormat.Corrupt("invalid statistic distribution value");
                     }

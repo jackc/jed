@@ -24,7 +24,9 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
         var rows = scan.Empty ? 0 : catalog is null ? Estimate.Rows(table.RowCount, facts.Predicate) : Estimate.Rows(table, catalog, facts.Predicate);
         if (facts.Unique) rows = Math.Min(1, rows);
         var pages = rows == 0 ? 0 : facts.Unique ? tree.Height : Math.Clamp(catalog is null ? Estimate.Rows(tree.NodeCount, facts.Predicate) : Estimate.Rows(table, catalog, facts.Predicate, tree.NodeCount), tree.Height, tree.NodeCount);
-        var fetches = facts.Unique && !scan.Empty && KeyIntervals.Point(scan) && tree.Height >= 2 ? 1 : 0;
+        // cost.md §3 "index_fetch": a whole-key equality is one point descent, its value known or a
+        // join's probe (estimator.md §8.1).
+        var fetches = facts.Unique && !scan.Empty && tree.Height >= 2 ? 1 : 0;
         return new(bounded ? AccessKind.Primary : AccessKind.Full, rows, pages, 0,
             Estimate.Add(ScanCost(rows, pages, filter), Estimate.Multiply(fetches, Costs.IndexFetch)), facts.Predicate, Scan: scan) { Fetches = fetches, ProvablyEmpty = scan.Empty };
     }

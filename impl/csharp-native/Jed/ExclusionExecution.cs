@@ -25,8 +25,9 @@ internal static partial class StatementExecution
         if (!ExclusionParticipates(table, index, exclusion, a, meter, catalog) || !ExclusionParticipates(table, index, exclusion, b, meter, catalog)) return false;
         if (index.Kind == 0) return IndexRecord(table, index, left, a, meter, catalog)!.Prefix.AsSpan()
             .SequenceEqual(IndexRecord(table, index, right, b, meter, catalog)!.Prefix);
-        return GistBounds.FromValues(exclusion.Columns.Select(column => a[column]).ToArray())!
-            .Matches(exclusion.Columns.Select(column => b[column]).ToArray(), exclusion.Operators, leaf: true);
+        var uses = exclusion.Columns.Select(column => table.Columns[column].Type).ToArray();
+        return GistBounds.FromValues(exclusion.Columns.Select(column => a[column]).ToArray(), uses)!
+            .Matches(exclusion.Columns.Select(column => GistBounds.Carrier(b[column], table.Columns[column].Type)).ToArray(), exclusion.Operators, leaf: true);
     }
     private static async ValueTask<byte[]?> ExclusionConflict(Database database, PendingDatabase pending, CatalogTable table,
         CatalogExclusion exclusion, StorageRecord record, SqlValue[] values, ISet<string> ignored, Meter meter, CancellationToken token)
@@ -36,7 +37,7 @@ internal static partial class StatementExecution
         if (index.Kind == 2)
         {
             var tree = await database.GistAsync(table, index, pending, pending.Before, token).ConfigureAwait(false);
-            return tree.Probe(exclusion.Columns.Select(column => values[column]).ToArray(), exclusion.Operators)
+            return tree.Probe(exclusion.Columns.Select(column => GistBounds.Carrier(values[column], table.Columns[column].Type)).ToArray(), exclusion.Operators)
                 .FirstOrDefault(key => !ignored.Contains(Convert.ToHexString(key)));
         }
         var entry = IndexRecord(table, index, record, values, meter, pending.Catalog)!;

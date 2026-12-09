@@ -227,7 +227,9 @@ internal static class SubqueryExecution
         return matched ? SqlValue.Boolean(true) : unknown ? SqlValue.Null(SqlType.Boolean) : SqlValue.Boolean(false);
     }
     private static SqlValue Equal(SqlValue left, SqlValue right, Meter meter) => left.IsNull || right.IsNull ? SqlValue.Null(SqlType.Boolean) :
-        left.Type.Kind == SqlKind.Composite ? OpenExpression.Compare("=", left, right) : SqlValue.Boolean(Evaluate.Compare(left, right, meter) == 0);
+        left.Type.Kind == SqlKind.Composite ? OpenExpression.Compare("=", left, right)
+        // cost.md "varlen_compare": the per-element walk charges decimal_work, never varlen_compare.
+        : SqlValue.Boolean(Evaluate.Compare(left, right, left.Type == SqlType.Decimal || right.Type == SqlType.Decimal ? meter : null) == 0);
 }
 
 // One binder per expression input shape. The statement driver initializes independent

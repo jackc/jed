@@ -555,7 +555,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         common = values.Aggregate(common, (type, value) => UnifyCommon(type, value.Type));
         if (common == SqlType.Unknown) common = SqlType.Text;
         for (var i = 0; i < values.Length; i++) if (expressions[i].Op == "parameter" && common != SqlType.Unknown) values[i] = Expr(expressions[i], common);
-        return values.Select(v => v.Type == common ? v : (v.Type.IsHost || common.IsHost) && v.Type != SqlType.Unknown ? HostCasts.Reconcile(v, common) : v.Type.Kind is SqlKind.Text or SqlKind.Bpchar && common.Kind is SqlKind.Text or SqlKind.Bpchar
+        return values.Select(v => v.Type == common ? v : (HostCasts.Hosted(v.Type) || HostCasts.Hosted(common)) && v.Type != SqlType.Unknown ? HostCasts.Reconcile(v, common) : v.Type.Kind is SqlKind.Text or SqlKind.Bpchar && common.Kind is SqlKind.Text or SqlKind.Bpchar
             ? CollationRules.Derive(new Resolved("cast", common, default, [v], Target: new(common)))
             : Node(v.Type == SqlType.F32 && common == SqlType.F64 ? "float_widen" : "promote", common, v)).ToArray();
     }

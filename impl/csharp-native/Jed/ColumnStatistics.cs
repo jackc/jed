@@ -36,7 +36,7 @@ internal sealed class ColumnStatistics(CatalogTable table, int column, Meter met
         byte[]? key = null, body = null; long valueWidth = 0;
         if (!value.IsNull)
         {
-            if (distribution) { key = KeyEncoding.Encode(value, collation: table.Columns[column].CollationData); valueWidth = key.Length; }
+            if (distribution) { key = KeyEncoding.Encode(value, collation: table.Columns[column].CollationData, use: table.Columns[column].Type); valueWidth = key.Length; }
             else valueWidth = BodyWidth(value);
         }
         meter.Charge(Estimate.Multiply(Costs.StatisticsValue, Math.Max(1, valueWidth))); meter.Checkpoint();

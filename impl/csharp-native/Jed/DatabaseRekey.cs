@@ -63,7 +63,7 @@ public sealed partial class Database
             var indexes = new List<CatalogIndex>();
             foreach (var index in (table.Indexes ?? []).OrderBy(item => item.Name, Utf8NameComparer.Instance))
             {
-                var types = index.Kind == 2 ? index.Keys.Select(key => table.Columns[key.Column].Type.Type).ToArray() : null;
+                var types = index.Kind == 2 ? index.Keys.Select(key => table.Columns[key.Column].Type).ToArray() : null;
                 var copied = await IndexTree(index, null, snapshot).RebuildImageAsync(output, ScratchHost!, fileState.Options.ScratchEntropy,
                     fileState.Options.CacheBytes, types, token).ConfigureAwait(false);
                 indexes.Add(index with { Root = copied.Page, RootTag = copied.Tag, Shape = null, Gist = null });

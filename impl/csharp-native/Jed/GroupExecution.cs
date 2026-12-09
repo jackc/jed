@@ -11,6 +11,9 @@ internal static class GroupExecution
         internal readonly AggregateJson? Json = AggregateJson.IsJson(plan.Name) ? new() : null;
         internal readonly AggregateOrdered? Ordered = plan.WithinOrder is null ? null : new();
         internal readonly AggregateFloat? Floating = plan.Name is "sum" or "avg" && plan.Type.IsFloat() ? new() : null;
+        // extensibility.md §4.2.3: a host aggregate's packed state [state or NULL, started].
+        internal SqlValue HostState = plan.Host is { } host ? HostAggregateExecution.Begin(host).State : default;
+        internal bool HostStarted = plan.Host is { } started && HostAggregateExecution.Begin(started).Started;
         private List<Input>? buffered;
         private List<SqlValue>? collected;
         private System.Text.StringBuilder? text;
@@ -224,6 +227,11 @@ internal static class GroupExecution
     }
     internal static void Accumulate(AggregatePlan aggregate, Fold fold, SqlValue value, Meter meter, SqlValue[]? extra = null)
     {
+        if (aggregate.Host is { } host)
+        {
+            (fold.HostState, fold.HostStarted) = HostAggregateExecution.Add(host, fold.HostState, fold.HostStarted, [value, .. extra ?? []], meter);
+            return;
+        }
         if (fold.Moments is { } moments) { moments.Add(aggregate, value, extra ?? [], meter); return; }
         if (fold.Json is { } json)
         {
@@ -303,6 +311,7 @@ internal static class GroupExecution
     }
     internal static SqlValue Finalize(AggregatePlan aggregate, Fold fold)
     {
+        if (aggregate.Host is { } host) return HostAggregateExecution.Finish(host, fold.HostState);
         if (fold.Moments is { } moments) return moments.Result(aggregate);
         if (fold.Json is { } json) return json.Result(aggregate);
         if (fold.Floating is { } floating) return floating.Result(aggregate, fold.Count);

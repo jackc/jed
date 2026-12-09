@@ -89,7 +89,8 @@ internal static partial class Evaluate
         }
         if (expression.Op is "distinct" or "not_distinct")
         {
-            var equal = left.IsNull || right.IsNull ? left.IsNull == right.IsNull : Compare(left, right, meter) == 0;
+            // cost.md: IS [NOT] DISTINCT FROM charges no varlen_compare for bytea or a host type.
+            var equal = left.IsNull || right.IsNull ? left.IsNull == right.IsNull : Compare(left, right, left.Type.IsHost || left.Type == SqlType.Bytea ? null : meter) == 0;
             return SqlValue.Boolean(expression.Op == "not_distinct" ? equal : !equal);
         }
         if (expression.Op == "at_time_zone") return TemporalFunctions.AtTimeZone(left, right, meter);

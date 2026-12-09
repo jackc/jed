@@ -69,6 +69,9 @@ internal static partial class StatementExecution
             if (presence != 0) throw StorageFormat.Corrupt("invalid secondary key presence tag");
             var resolved = key.Expression is { } expression ? Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(expression), catalog, new TemporalContext(static () => throw new InvalidOperationException("stored index cannot read clock"), "UTC", data: catalog.BoundTimeZones, unicode: catalog.BoundUnicode, environment: catalog.BoundEnvironment)), Columns(table))) : null;
             var type = resolved?.Type ?? table.Columns[key.Column].Type.Type;
+            // host-types.md §8: a column key is in its use's class (rule(typmod)).
+            if (resolved is null && type.Host is { CustomKey: null } && HostCarrier.UseClass(table.Columns[key.Column].Type) is var use && use != type.Host.Class)
+            { position += use.Kind == HostClassKind.Bytes ? use.Width : StoredValues.ScalarWidth(HostCarrier.Type(use)); continue; }
             position += KeyEncoding.KeyLength(entry[position..], type, descending: descending, collation: resolved?.Collation?.Table ?? key.CollationData ?? (key.Expression is null ? table.Columns[key.Column].CollationData : null));
         }
         if (position >= entry.Length) throw StorageFormat.Corrupt("missing secondary row key");
@@ -87,7 +90,7 @@ internal static partial class StatementExecution
             var value = resolved is null ? values[key.Column] : Evaluate.Expr(resolved, meter, row: values);
             var collation = resolved?.Collation?.Table ?? (key.Expression is null ? table.Columns[key.Column].CollationData : key.CollationData);
             var descending = (key.Options & 1) != 0; var nullsFirst = (key.Options & 2) != 0;
-            var encoded = KeyEncoding.Encode(value, nullable: true, descending: descending, collation: collation);
+            var encoded = KeyEncoding.Encode(value, nullable: true, descending: descending, collation: collation, use: key.Expression is null ? table.Columns[key.Column].Type : null);
             if (nullsFirst != descending) encoded[0] ^= 1;
             writer.Bytes(encoded); hasNull |= value.IsNull;
         }
@@ -268,11 +271,13 @@ internal static partial class StatementExecution
         for (var i = 0; i < columns.Length; i++)
         {
             if (EqualCast(values[valueColumns[i]], parent.Columns[columns[i]].Type.Type) is not { } value) return false;
+            // host-types.md §13: a value the parent use's class cannot hold matches nothing.
+            if (!AccessConstant.Fits(value, parent.Columns[columns[i]].Type)) return false;
             converted.Add(columns[i], value);
         }
         if (SameColumns(columns, parent.PrimaryKey))
         {
-            var writer = new WireWriter(); foreach (var column in parent.PrimaryKey) writer.Bytes(KeyEncoding.Encode(converted[column]));
+            var writer = new WireWriter(); foreach (var column in parent.PrimaryKey) writer.Bytes(KeyEncoding.Encode(converted[column], use: parent.Columns[column].Type));
             var key = writer.ToArray();
             return !(ignored?.Contains(Convert.ToHexString(key)) ?? false) && await database.Tree(parent, pending, pending.Before).FindAsync(key, token).ConfigureAwait(false) is not null;
         }
@@ -281,7 +286,7 @@ internal static partial class StatementExecution
         var prefix = new WireWriter();
         foreach (var key in index.Keys)
         {
-            var descending = (key.Options & 1) != 0; var encoded = KeyEncoding.Encode(converted[key.Column], true, descending);
+            var descending = (key.Options & 1) != 0; var encoded = KeyEncoding.Encode(converted[key.Column], true, descending, use: parent.Columns[key.Column].Type);
             if (((key.Options & 2) != 0) != descending) encoded[0] ^= 1;
             prefix.Bytes(encoded);
         }
