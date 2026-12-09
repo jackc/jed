@@ -66,7 +66,7 @@ shortText t = tKind t `elem` [KText, KBpchar, KBytea, KJson, KJsonpath] || varby
 
 -- | A host type of the varbytes class stores as bytea does (layout-classes.md §10).
 varbytesHost :: SqlType -> Bool
-varbytesHost t = maybe False ((== HcVarbytes) . hiClass) (hostInfo t)
+varbytesHost t = hostUseClass t == Just HcVarbytes
 
 cellExternal, cellCompressed :: Cell -> Bool
 cellExternal c = cTag c == 2 || cTag c == 4
@@ -266,7 +266,7 @@ elidedColumns :: [SqlType] -> [Int] -> [Bool]
 elidedColumns types pk = [c `elem` run | c <- [0 .. length types - 1]]
   where
     run = takeWhile (\c -> derivable (types !! c)) pk
-    derivable t = layoutKind t `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime] || isFixedBytesHost t
+    derivable t = useLayoutKind t `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime] || isFixedBytesUse t
 
 data ReadCost = ReadCost {rcPages :: Int64, rcDecompressions :: Int64}
 

@@ -45,6 +45,13 @@ regressions. Added:
 - **GiST.** Host opclasses (`inet_ops`), and the scalar `=` opclass over fixed-width classes.
 - **Aggregates.** PostgreSQL's strict-transition folding, `FILTER`, `DISTINCT`, in-aggregate
   `ORDER BY` and window use.
+- **Type modifiers.** `typmod_in`/`typmod_out`/`typmod_apply` at every use (columns, composite
+  fields, array elements, domain bases), applied at stores (explicit false, also defaults, generated
+  and virtual columns) and casts (explicit true, skipped at the operand's own typmod), one
+  `operator_eval` a call. Set operations keep a typmod their inputs agree on.
+- **Class rules.** A use with a typmod stores, keys and indexes in its rule's class while the value
+  keeps the registered class's form and charges. Index probes and foreign-key lookups by a value the
+  use's class cannot hold match nothing on equality and move a range bound.
 - **Statistics and plans.** Histogram interpolation by layout class. The partial-index prover
   reads class-ordered host constants.
 - **Built-in fixes found on the way.**
@@ -53,18 +60,17 @@ regressions. Added:
   - A `UNIQUE` over json was accepted.
   - `uuid`/`bytea` → number answered 42804, not 0A000 (FINDINGS 66).
 
-**Not yet done** (each a failing corpus file):
-- Host type modifiers and class rules: `types/host_typmod_jed`, `types/host_attached_jed` and
-  `types/host_class_rule` (`bounded`, `step64`, `tag`, `scaled`).
-- Three files outside this pass, failing before it:
-  - one LATERAL key-set cost (FINDINGS 60, left for the spec decision),
-    `subquery/fold_bodies.test`;
-  - `query/in_list_flat_explain.test`;
-  - one outer-join virtual-column cost, `expr/generated_column_virtual_cost.test`.
+- **A built-in fix outside host types.** An integer literal in `COALESCE` is a no-context `i64`
+  (grammar.md §51, types.md §6), so a virtual column over one carries its coercion node
+  (`expr/generated_column_virtual_cost.test`, FINDINGS 55 resolved).
+
+**Not yet done** (each a failing corpus file), both failing before this pass:
+- One LATERAL key-set cost (FINDINGS 60, left for the spec decision), `subquery/fold_bodies.test`.
+- `query/in_list_flat_explain.test`.
 
 New findings: 62–66.
 
-Result at branch tip: 898 of 904 applicable corpus files pass in memory mode (913 files, 9 inapplicable; 27,108 of 27,337 records), up from 884 at the second pass.
+Result at branch tip: 902 of 904 applicable corpus files pass in memory mode (913 files, 9 inapplicable; 27,335 of 27,337 records), up from 884 at the second pass.
 
 ### Refresh toward `6788ec9b6`, 2026-12-08 (second pass)
 

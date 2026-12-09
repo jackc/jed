@@ -191,8 +191,15 @@ fkEqual v ty = case vDatum v of
         let n = realToFrac (realToFrac f :: Float) :: Double
          in if n == f || isNaN f then Just (Value ty (DFloat n)) else Nothing
     | tKind ty == KF64 -> Just (Value ty (DFloat f))
+  -- a class-rule use holds only its class's values (host-types.md §8): another one matches nothing
+  DInt i | Just c <- hostUseClass ty -> if classIn c (toInteger i) then Just (Value ty (DInt i)) else Nothing
+  DBytes b | Just (HcBytes w) <- hostUseClass ty, B.length b /= w -> Nothing
   _ -> Just v {vType = ty}
   where
+    classIn c n = case c of
+      HcInt16 -> n >= -32768 && n <= 32767
+      HcInt32 -> n >= -2147483648 && n <= 2147483647
+      _ -> True
     inRange n = case tKind ty of
       KI16 -> n >= -32768 && n <= 32767
       KI32 -> n >= -2147483648 && n <= 2147483647

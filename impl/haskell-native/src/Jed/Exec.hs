@@ -911,7 +911,8 @@ columnDefault r syntax t = do
   case literalOf syntax of
     Just lit@(Lit k txt) -> do
       when (k == LString && (isInteger t || tKind t == KDecimal || tKind t == KBool)) $ throwIO (typeMismatch ("column is of type " ++ typeName t ++ " but default expression is of type text"))
-      e <- resolveAssignment r lit t
+      -- a host typmod is applied when the default is, not here (host-types.md §2.5)
+      e <- resolveAssignment r lit (stripHostTypmods t)
       m <- maybe (throwIO (sqlError "XX000" "no meter")) pure (rMeter r)
       if k == LString && tKind t == KDate && txt `elem` ["now", "today", "tomorrow", "yesterday"]
         then pure (DefExpr (exprText syntax) (unwrap syntax))
@@ -1202,7 +1203,7 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
           -- a stored column a foreign key references would need its children re-checked (§12)
           when (not virtual && any (\fk -> fkParent fk == tblName t && i `elem` fkReferenced fk) (concatMap tblForeignKeys (M.elems (snTables snap)))) $
             throwIO (featureNotSupported "ALTER TABLE / SET EXPRESSION on a column a foreign key references is not supported")
-          let d = ColumnDef (colName c) (TypeName "" (-1) (-1) 0 0) [] Nothing Nothing (Just (Generated (fromMaybe Default (aaExpr a)) (Just (not virtual))))
+          let d = ColumnDef (colName c) (TypeName "" (-1) (-1) 0 0 []) [] Nothing Nothing (Just (Generated (fromMaybe Default (aaExpr a)) (Just (not virtual))))
               plain = [cc {colGenerated = if j == i then Nothing else colGenerated cc, colVirtual = j /= i && colVirtual cc} | (j, cc) <- zip [0 ..] cols]
           nc <- generatedColumn ctx tname [colName cc | cc <- cols, isJust (colGenerated cc)] plain (d, c {colGenerated = Nothing, colVirtual = False})
           let cols' = [if j == i then nc else cc | (j, cc) <- zip [0 ..] cols]
@@ -1494,10 +1495,11 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
           conv <- case aaExpr a of
             Just e -> do
               x <- resolve r e Nothing
-              pure (\vs -> setFrame frame vs >> exRun x m >>= \v -> castValue (Just m) v newT)
+              pure (\vs -> setFrame frame vs >> exRun x m >>= \v -> castValue (Just m) v newT >>= applyTypmods (Just m) False newT)
             Nothing -> do
               unless (castAllowed (colType (cols !! i)) newT) $ throwIO (sqlError "42804" ("column \"" ++ n ++ "\" cannot be cast automatically to type " ++ typeName newT))
-              pure (\vs -> castValue (Just m) (vs !! i) newT)
+              -- without USING a host typmod applies explicitly (host-types.md §2.5)
+              pure (\vs -> castValue (Just m) (vs !! i) newT >>= applyTypmods (Just m) True newT)
           -- a default that does not take the new type as it is becomes `cast ( old as type )` (alter.md §2.4)
           newDefault <- case colDefault (cols !! i) of
             Just (DefExpr txt e) | colIdentity (cols !! i) == 0 -> do
@@ -2281,7 +2283,9 @@ defaultExpr r c = case colDefault c of
     Nothing -> pure (constExpr (nullOf (colType c)))
   Just (DefConst v) -> do
     v' <- castValue Nothing v (colType c)
-    pure (constExpr v')
+    if hasHostTypmod (colType c)
+      then pure (mkExpr (colType c) (\m -> applyTypmods (Just m) False (colType c) v'))
+      else pure (constExpr v')
   Just (DefExpr _ e) -> resolveAssignmentFolded r e (colType c)
 
 insert :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
@@ -3068,7 +3072,7 @@ gistOpclass t
   | tKind t == KRange = pure ()
   | Just _ <- hostInfo t >>= hiGist = pure ()
   -- a fixed-width host class takes the scalar `=` opclass (host-types.md §4)
-  | Just h <- hostInfo t, hiClass h /= HcVarbytes = pure ()
+  | Just c <- hostUseClass t, c /= HcVarbytes = pure ()
   | tKind t `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KF32, KF64, KInterval] = pure ()
   | tKind t `elem` [KText, KBytea, KDecimal] = throwIO (featureNotSupported ("a gist index on type " ++ typeName t ++ " is not supported yet"))
   | otherwise = throwIO (sqlError "42704" ("data type " ++ typeName t ++ " has no default operator class for access method \"gist\""))
@@ -4267,7 +4271,7 @@ mergeRun explainOnly ctx0 snap st = do
       keyable ty = tKind ty `notElem` [KComposite, KRecord, KJson, KJsonb, KJsonpath] && (tKind ty `notElem` [KArray, KRange] || maybe False (\e -> tKind e `notElem` [KComposite, KRecord, KJson, KJsonb, KJsonpath, KArray]) (tElement ty))
       hashKeys = [k | Just k <- map keyOf conj]
       hashEligible = cKind probe == AkFull && all leafSafe conj && not (null hashKeys)
-      keyWidth (_, _, ty, stats) = let w = hashWidth ty in if fixedWidth ty > 0 && tKind ty `notElem` [KText, KBytea, KDecimal] then w else maybe w id (stats >>= stWidth)
+      keyWidth (_, _, ty, stats) = let w = hashWidth ty in if valueWidth ty > 0 && tKind ty `notElem` [KText, KBytea, KDecimal] then w else maybe w id (stats >>= stWidth)
       probeEstOf sEst' =
         let rs = eRows sEst'
             repeatE e = Est (satMulE (eRows e) rs) (satMulE (eLogical e) rs) (repeatUnits rs (eUnits e))
@@ -4668,7 +4672,7 @@ adaptInsertItems targets st = case st of
 typeNameFor :: SqlType -> TypeName
 typeNameFor t = case (tKind t, tElement t) of
   (KArray, Just et) -> (typeNameFor et) {tnDims = 1}
-  _ -> TypeName (typeName t) (-1) (-1) 0 0
+  _ -> TypeName (typeName t) (-1) (-1) 0 0 []
 
 -- Domains (domain.md) -----------------------------------------------------------------------------
 

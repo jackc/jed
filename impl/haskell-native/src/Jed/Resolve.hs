@@ -320,9 +320,29 @@ resolveType' _ tn base = do
             KTimestamp -> pure (tTimestampP False (tnPrecision tn))
             KTimestamptz -> pure (tTimestampP True (tnPrecision tn))
             KTime -> pure (tTimeP (tnPrecision tn))
+            KHost | Just ht <- tHost base >>= hiTypmod -> hostTypmodIn base ht (tnMods tn)
             _ -> throwIO (featureNotSupported ("type modifier is not allowed for type \"" ++ tnName tn ++ "\""))
           else pure base
   pure (if tnDims tn /= 0 then tArray t1 else t1)
+
+-- | A host type's modifiers through its typmod_in (host-types.md §2.5): its error as is, a negative
+-- typmod 22023; a class rule's result must be a class of the registered lane value.
+hostTypmodIn :: SqlType -> HostTypmod -> [Int] -> IO SqlType
+hostTypmodIn base ht mods = do
+  let name = typeName base
+  m <- either (\(c, msg) -> throwIO (sqlError c msg)) pure (htIn ht (map toInteger mods))
+  when (m < 0) $ throwIO (sqlError "22023" ("typmod_in for type " ++ name ++ " returned a negative typmod"))
+  case (htClassRule ht, hiClass <$> tHost base) of
+    (Just rule, Just reg) -> do
+      let c = rule m
+          intClass x = x `elem` [HcInt16, HcInt32, HcInt64]
+          ok = case c of
+            HcBytes n -> reg `notElem` [HcInt16, HcInt32, HcInt64, HcBool] && n >= 1 && n <= 255
+            HcVarbytes -> reg `notElem` [HcInt16, HcInt32, HcInt64, HcBool]
+            _ -> intClass c && intClass reg
+      unless ok $ throwIO (sqlError "22023" ("class rule for type " ++ name ++ " returned class " ++ show c))
+    _ -> pure ()
+  pure base {tMaxLength = m}
 
 resolveInner :: Resolver -> Expr -> Maybe SqlType -> IO Expression
 resolveInner r syntax context = case syntax of
@@ -377,7 +397,7 @@ resolveInner r syntax context = case syntax of
           Param _ -> pure c
           _ -> do
             e <- resolve r c Nothing
-            pure (if tKind (exType e) == KText then Cast c (TypeName "bpchar" (-1) (-1) 0 0) else c)
+            pure (if tKind (exType e) == KText then Cast c (TypeName "bpchar" (-1) (-1) 0 0 []) else c)
     comps0 <- mapM (\c -> binary r "=" s c False) vs
     -- the list folds as its left-deep OR chain bottom-up (cost.md §7f, planner.md §3.7): while the
     -- folded prefix is one operand, `prefix OR o` folds as an OR does; once it is a chain, only a
@@ -758,7 +778,8 @@ expandVirtual r i b gi = do
                     let (keep, rest) = splitAt (tMaxLength ty) str
                     unless (all (== ' ') rest) $ throwIO (sqlError "22001" ("value too long for type character varying(" ++ show (tMaxLength ty) ++ ")"))
                     pure (Value ty (DText keep))
-                  _ -> castValue (Just m) v ty)
+                  -- a host typmod applies here, explicit false (host-types.md §2.5): the node is its call
+                  _ -> castValue (Just m) v ty >>= applyTypmods Nothing False ty)
               {exNode = NAdmitted "cast" [src], exColl = bColl b}
   if not (bWholeNullable b) || nullPropagating body
     then pure coerced
@@ -881,6 +902,26 @@ castTo' r value target =
             | tKind target == KBool && isIntegerLit value = Just tI32
             | otherwise = Nothing
       operand <- resolve r value inputContext
+      if hasHostTypmod target then hostTypmodCast r value operand target else castFrom r value operand target
+
+-- | A cast to a host type written with a typmod (host-types.md §2.5): the operand converted to the
+-- type, then typmod_apply with explicit true, one operator_eval per call. A cast to the typmod the
+-- operand already has is the operand.
+hostTypmodCast :: Resolver -> Expr -> Expression -> SqlType -> IO Expression
+hostTypmodCast r value operand target
+  | exType operand == target = pure operand
+  | otherwise = do
+      let plain = stripHostTypmods target
+      e <- if withoutModifiers (exType operand) == withoutModifiers plain then pure operand else castFrom r value operand plain
+      foldWith r (mkExpr target (\m -> exRun e m >>= applyTypmods (Just m) True target))
+        { exConstant = exConstant e
+        , exNode = NAdmitted "cast" [e]
+        , exSpell = Just ("cast(" ++ spell operand ++ " as " ++ typeName target ++ ")")
+        }
+
+-- | The rest of 'castTo'': the resolved operand to the target.
+castFrom :: Resolver -> Expr -> Expression -> SqlType -> IO Expression
+castFrom r value operand target =
       if isHost target || isHost (exType operand) then hostCastExpr r value operand target else if isNullLit value
         then do
           let v = nullOf target
@@ -1576,6 +1617,8 @@ common a b
   | tKind a == KUnknown = Right b
   | tKind b == KUnknown = Right a
   | a == b = Right a
+  -- two typmods of one host type: the type without one (host-types.md §2.5)
+  | isHost a && isHost b && withoutModifiers a == withoutModifiers b = Right (withoutModifiers a)
   | tKind a == KRange || tKind b == KRange = Left (typeMismatch "different range types")
   | isComposite a || isComposite b = compositeCommon a b
   -- a host type among the inputs: PostgreSQL's select_common_type over the implicit casts (host-types.md §5.3)

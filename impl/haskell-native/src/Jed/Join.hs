@@ -35,7 +35,7 @@ import Jed.Ast (Name)
 import qualified Jed.Ast as A
 import Jed.Casts (kindId, throwR)
 import Jed.Catalog
-import Jed.Encoding (encodeKey, fixedWidth)
+import Jed.Encoding (encodeKey, fixedWidth, valueWidth)
 import Jed.Estimate
 import Jed.Regex (compileRegex, defaultMode)
 import Jed.Expr hiding (cName)
@@ -448,7 +448,7 @@ relationNode env tch l acc est =
     _ = env
 
 hashWidth :: SqlType -> Int64
-hashWidth t = let w = fixedWidth t in if w > 0 && tKind t `notElem` [KText, KBytea, KDecimal] then fromIntegral w else defaultVariableKeyBytes
+hashWidth t = let w = valueWidth t in if w > 0 && tKind t `notElem` [KText, KBytea, KDecimal] then fromIntegral w else defaultVariableKeyBytes
 
 -- | The left-deep join tree's estimate in physical order (Go estimateNWayJoinTree), with the final
 -- step's ordered-LIMIT discount when the driver order serves the query.

@@ -44,7 +44,7 @@ tableCodec types pk =
   let go [] _ _ offs fixed width = (offs, fixed, width)
       go (o : os) eliding _ offs fixed width =
         let t = types !! o
-            derivable = layoutKind t `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime] || isFixedBytesHost t
+            derivable = useLayoutKind t `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime] || isFixedBytesUse t
             w = if tKind t == KDecimal then 0 else keyWidth t
             offs' = if eliding && derivable then setAt o width offs else offs
          in go os (eliding && derivable) () offs' (fixed && w /= 0) (width + w)
@@ -52,7 +52,7 @@ tableCodec types pk =
    in LeafCodec types offsets (if fixed && width <= 65535 then width else 0)
   where
     setAt i x xs = take i xs ++ [x] ++ drop (i + 1) xs
-    keyWidth t = case layoutKind t of
+    keyWidth t = case useLayoutKind t of
       KHost -> fixedWidth t
       KBool -> 1
       KI16 -> 2
@@ -105,7 +105,7 @@ layout lc entries sizing = do
         let t = lcTypes lc !! c
             w = fixedWidth t
         pure
-          ( if layoutKind t == KBool && n >= 2
+          ( if useLayoutKind t == KBool && n >= 2
               then bitsRegion cells sizing
               else if w > 0 then fixedRegion t cells w sizing else variableRegion t cells sizing
           )
@@ -148,7 +148,7 @@ layout lc entries sizing = do
 -- | Kinds 1 and 6 take an integer-bodied slot of at most 8 bytes; a 16-byte decimal slot is always
 -- kind 0 (format.md "Fixed-width column slot", v61).
 offsettable :: SqlType -> Bool
-offsettable t = layoutKind t `elem` [KI16, KI32, KI64, KDate, KTime, KTimestamp, KTimestamptz, KDecimal] && fixedWidth t <= 8
+offsettable t = useLayoutKind t `elem` [KI16, KI32, KI64, KDate, KTime, KTimestamp, KTimestamptz, KDecimal] && fixedWidth t <= 8
 
 -- | Kind 7 (v72): a bool-class column of a leaf of two or more records, a null bitmap then a value
 -- bitmap, both MSB-first.
@@ -164,7 +164,7 @@ bitsRegion cells sizing =
 
 -- | An array whose element has an integer layout class packs as kind 4 (format.md "Leaf node", v68).
 packableElement :: SqlType -> Bool
-packableElement e = layoutKind e `elem` [KI16, KI32, KI64, KDate, KTime, KTimestamp, KTimestamptz]
+packableElement e = useLayoutKind e `elem` [KI16, KI32, KI64, KDate, KTime, KTimestamp, KTimestamptz]
 
 -- | Narrowest of 0, 1, 2, 4 holding the span (or 8 when none does).
 forWidth :: Integer -> Int
@@ -406,7 +406,7 @@ decodeRegion t tagBytes region n = do
       let bm = B.take bitmapLen body
           rest = B.drop bitmapLen body
       case kind of
-        7 | layoutKind t == KBool -> do
+        7 | useLayoutKind t == KBool -> do
           unless (B.length body == 2 * bitmapLen) $ Left (corrupt "bits region extent")
           let valueBit i = isNullAt rest i
               pad = [i | i <- [n .. bitmapLen * 8 - 1], valueBit i]

@@ -2,6 +2,9 @@
 -- through the target type's own parse; a runtime cast runs the same parse per row.
 module Jed.Casts
   ( castValue
+  , applyTypmods
+  , hasHostTypmod
+  , stripHostTypmods
   , castUnify
   , castPure
   , explicitBpchar
@@ -35,7 +38,7 @@ import qualified Data.ByteString as B
 import Data.Char (chr, digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, ord, toLower)
 import Data.Int (Int64)
 import Data.List (elemIndex, isPrefixOf)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word64, Word8)
 import GHC.Float (double2Float, float2Double)
 import Jed.Compare
@@ -204,6 +207,9 @@ hostCastValue :: Maybe Meter -> Value -> SqlType -> IO Value
 hostCastValue meter source target
   | isNull source = pure (nullOf target)
   | from == target = pure source
+  -- another typmod of the same type: the value is the same (host-types.md §2.5: the I/O casts and
+  -- conversions ignore the typmod; 'applyTypmods' applies it)
+  | withoutModifiers from == withoutModifiers target = pure source {vType = target}
   -- text takes the output function: concatenation and containers render by it (host-types.md §5.1)
   | Just m <- meter, Just c <- hostCastBetween (envHost (mEnv m)) from target, tKind target `notElem` [KText, KBpchar] || hcContext c == CcImplicit = do
       -- the cast function's declared cost, per converted non-NULL value (host-types.md §5.3)
@@ -219,6 +225,44 @@ hostCastValue meter source target
   | otherwise = throwIO (typeMismatch ("cannot cast type " ++ typeName from ++ " to " ++ typeName target))
   where
     from = vType source
+
+-- | Does a type carry a host typmod anywhere a store applies one (host-types.md §2.5): the type, an
+-- array's element, a composite's field.
+hasHostTypmod :: SqlType -> Bool
+hasHostTypmod t = case tKind t of
+  KHost -> isJust (hostTypmod t) && isJust (tHost t >>= hiTypmod)
+  KArray -> maybe False hasHostTypmod (tElement t)
+  KComposite -> any (hasHostTypmod . fieldType) (tFields t)
+  _ -> False
+
+-- | A type without its host typmods (a cast's conversion step before the apply).
+stripHostTypmods :: SqlType -> SqlType
+stripHostTypmods t = case tKind t of
+  KHost -> t {tMaxLength = -1}
+  KArray -> t {tElement = stripHostTypmods <$> tElement t}
+  _ -> t
+
+-- | typmod_apply over every host typmod a type carries (host-types.md §2.5): the value, each non-NULL
+-- array element, each composite field. Each call charges one operator_eval when metered; the result
+-- is checked against the use's class (22003 / 22000) and takes the target type.
+applyTypmods :: Maybe Meter -> Bool -> SqlType -> Value -> IO Value
+applyTypmods meter explicit t v
+  | isNull v = pure (nullOf t)
+  | not (hasHostTypmod t) = pure v
+  | otherwise = case (tKind t, vDatum v) of
+      (KHost, _) | Just m <- hostTypmod t, Just ht <- tHost t >>= hiTypmod, Just h <- tHost t -> do
+        mapM_ operation meter
+        lane <- either (\(c, msg) -> throwIO (sqlError c msg)) pure (htApply ht (hostValueLane v) m explicit)
+        let cls = fromMaybe (hiClass h) (hostUseClass t)
+        r <- either (\(c, msg) -> throwIO (sqlError c msg)) pure (hostLaneValue t {tHost = Just h {hiClass = cls}} lane)
+        pure r {vType = t}
+      (KArray, DArray a) | Just et <- tElement t -> do
+        es <- mapM (applyTypmods meter explicit et) (arrElems a)
+        pure (Value t (DArray a {arrElems = es}))
+      (KComposite, DRow fs) | length fs == length (tFields t) -> do
+        fs' <- mapM (\(f, x) -> applyTypmods meter explicit (fieldType f) x) (zip (tFields t) fs)
+        pure (Value t (DRow fs'))
+      _ -> pure v
 
 -- | A conversion to a unified type (host-types.md §5.3): a host conversion is metered, as its cast
 -- function's declared cost per non-NULL element; every other one is the unmetered castValue.

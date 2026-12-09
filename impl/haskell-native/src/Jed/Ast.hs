@@ -16,11 +16,12 @@ data TypeName = TypeName
   , tnScale :: Int -- ^ -1 when absent
   , tnDims :: Int -- ^ trailing [] dimensions
   , tnInterval :: Int -- ^ interval qualifier code (0 = none)
+  , tnMods :: [Int] -- ^ the modifiers as written (a host type's typmod_in reads them)
   }
   deriving (Eq, Show)
 
 plainType :: Name -> TypeName
-plainType n = TypeName n (-1) (-1) 0 0
+plainType n = TypeName n (-1) (-1) 0 0 []
 
 data Expr
   = Lit LitKind String -- ^ integer magnitude / decimal text / string body / true|false|null

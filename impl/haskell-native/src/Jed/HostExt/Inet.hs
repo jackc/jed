@@ -263,8 +263,8 @@ cidrNtop a
 -- Functions ---------------------------------------------------------------------------------------
 
 inetInfo, cidrInfo :: HostInfo
-inetInfo = HostInfo HcVarbytes 'I' True 0 "jed.example/inet" 0 (fmap (LBytes . toBody) . parseAddr False) (ntop . fromBody . laneBytes) Nothing [] (Just inetGistRoutines)
-cidrInfo = HostInfo HcVarbytes 'I' False 0 "jed.example/inet" 0 (fmap (LBytes . toBody) . parseAddr True) (\l -> let a = fromBody (laneBytes l) in addrText a ++ "/" ++ show (aBits a)) Nothing [("inet", id)] (Just inetGistRoutines) -- the bodies share one form
+inetInfo = HostInfo HcVarbytes 'I' True 0 "jed.example/inet" 0 (fmap (LBytes . toBody) . parseAddr False) (ntop . fromBody . laneBytes) Nothing [] (Just inetGistRoutines) Nothing
+cidrInfo = HostInfo HcVarbytes 'I' False 0 "jed.example/inet" 0 (fmap (LBytes . toBody) . parseAddr True) (\l -> let a = fromBody (laneBytes l) in addrText a ++ "/" ++ show (aBits a)) Nothing [("inet", id)] (Just inetGistRoutines) Nothing -- the bodies share one form
 
 -- | inet_ops as the tree reads it (host-types.md §7, §11).
 inetGistRoutines :: GistRoutines

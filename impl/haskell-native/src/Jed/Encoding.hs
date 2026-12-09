@@ -10,6 +10,7 @@ module Jed.Encoding
   , decodeValue
   , decodeBody
   , fixedWidth
+  , valueWidth
   , terminated
   , Reader
   , runReader
@@ -68,9 +69,16 @@ beUnsigned bs
 beSigned :: B.ByteString -> Integer
 beSigned b = beUnsigned b - 2 ^ (8 * B.length b - 1)
 
+-- | A value's width by its type's registered class (host-types.md §2.5: a value keeps its registered
+-- class's memory and compare charges whatever use it came from); 'fixedWidth' otherwise.
+valueWidth :: SqlType -> Int
+valueWidth t = case tHost t of
+  Just h | tKind t == KHost -> hostClassWidth (hiClass h)
+  _ -> fixedWidth t
+
 fixedWidth :: SqlType -> Int
 fixedWidth t = case tKind t of
-  KHost -> maybe 0 (hostClassWidth . hiClass) (tHost t)
+  KHost -> maybe 0 hostClassWidth (hostUseClass t)
   KBool -> 1
   KI16 -> 2
   KI32 -> 4
@@ -362,7 +370,7 @@ liftR = either failR pure
 decodeBody :: SqlType -> Reader Value
 decodeBody t = case tKind t of
   -- a host body by its class (host-types.md §8)
-  KHost -> case maybe HcVarbytes hiClass (tHost t) of
+  KHost -> case maybe HcVarbytes id (hostUseClass t) of
     HcVarbytes -> Value t . DBytes <$> (rU16 >>= rRaw)
     HcBytes n -> Value t . DBytes <$> rRaw n
     HcBool -> do

@@ -21,7 +21,7 @@ component :: String
 component = "jed.example/layouts"
 
 info :: HostClass -> (String -> Either (String, String) HostLane) -> (HostLane -> String) -> HostInfo
-info cls input output = HostInfo cls 'U' False 0 component 0 input output Nothing [] Nothing
+info cls input output = HostInfo cls 'U' False 0 component 0 input output Nothing [] Nothing Nothing
 
 -- Text forms ---------------------------------------------------------------------------------------
 
@@ -99,6 +99,69 @@ tFlag = tHostType "flag" (info HcBool flagIn flagOut)
 tLabel = tHostType "label" ((info HcVarbytes textIn textOut) {hiCategory = 'S', hiImplicitTo = [("text", id)]})
 tIcase = tHostType "icase" ((info HcVarbytes textIn textOut) {hiComparable = 1, hiKey = Just icaseKey})
 tOpaque = tHostType "opaque" ((info HcVarbytes textIn textOut) {hiComparable = 2})
+
+-- The typmod types (host-types.md §11.1) --------------------------------------------------------
+
+tBounded, tStep64, tTag, tScaled :: SqlType
+tBounded = tHostType "bounded" ((info HcVarbytes textIn textOut) {hiTypmod = Just (HostTypmod (oneMod "bounded" "length" 1 1000) parens boundedApply Nothing)})
+tStep64 = tHostType "step64" ((info HcInt64 (ordIn "step64") ordOut) {hiTypmod = Just (HostTypmod (oneMod "step64" "step" 1 1000000) parens stepApply Nothing)})
+tTag = tHostType "tag" ((info HcVarbytes tagIn textOut) {hiTypmod = Just (HostTypmod (oneMod "tag" "length" 1 255) parens tagApply (Just HcBytes))})
+tScaled = tHostType "scaled" ((info HcInt64 (ordIn "scaled") ordOut) {hiTypmod = Just (HostTypmod (oneMod "scaled" "precision" 1 18) parens scaledApply (Just scaledClass))})
+
+-- | One modifier in lo … hi, else the type's own 22023.
+oneMod :: String -> String -> Integer -> Integer -> [Integer] -> Either (String, String) Int
+oneMod name what lo hi mods = case mods of
+  [n] | n >= lo && n <= hi -> Right (fromInteger n)
+  _ -> Left ("22023", what ++ " for type " ++ name ++ " must be between " ++ show lo ++ " and " ++ show hi)
+
+parens :: Int -> String
+parens n = "(" ++ show n ++ ")"
+
+-- | bounded(n): longer than n characters is cut when explicit, else 22001.
+boundedApply :: HostLane -> Int -> Bool -> Either (String, String) HostLane
+boundedApply l n explicit = case l of
+  LBytes b
+    | length cs <= n -> Right l
+    | explicit -> Right (LBytes (U.encode (take n cs)))
+    | otherwise -> Left ("22001", "value too long for type bounded(" ++ show n ++ ")")
+    where
+      cs = U.decode b
+  _ -> Right l
+
+-- | step64(n): rounded toward zero to a multiple of n, in every context.
+stepApply :: HostLane -> Int -> Bool -> Either (String, String) HostLane
+stepApply l n _ = case l of
+  LInt v -> Right (LInt (v - v `rem` toInteger n))
+  _ -> Right l
+
+-- | tag: printable ASCII, kept as written.
+tagIn :: String -> Either (String, String) HostLane
+tagIn text
+  | all (\c -> c >= ' ' && c <= '~') text = Right (LBytes (U.encode text))
+  | otherwise = bad "tag" text
+
+-- | tag(n): padded with spaces to n bytes; a longer value is cut when explicit or when the extra
+-- bytes are spaces, else 22001 (as char(n)).
+tagApply :: HostLane -> Int -> Bool -> Either (String, String) HostLane
+tagApply l n explicit = case l of
+  LBytes b
+    | B.length b <= n -> Right (LBytes (b <> B.replicate (n - B.length b) 32))
+    | explicit || B.all (== 32) (B.drop n b) -> Right (LBytes (B.take n b))
+    | otherwise -> Left ("22001", "value too long for type tag(" ++ show n ++ ")")
+  _ -> Right l
+
+-- | scaled(p): 22003 when |v| ≥ 10^p, unchanged otherwise.
+scaledApply :: HostLane -> Int -> Bool -> Either (String, String) HostLane
+scaledApply l p _ = case l of
+  LInt v
+    | abs v >= 10 ^ p -> Left ("22003", "value out of range for type scaled(" ++ show p ++ ")")
+  _ -> Right l
+
+scaledClass :: Int -> HostClass
+scaledClass p
+  | p <= 4 = HcInt16
+  | p <= 9 = HcInt32
+  | otherwise = HcInt64
 
 -- Functions ----------------------------------------------------------------------------------------
 
@@ -181,6 +244,8 @@ functions =
   , fn "lane_flag_not" [tFlag] tFlag (one (\v -> Right (Value tFlag (DBool (not (boolOfV v))))))
   , fn "lane_ratio" [tF32, tF64] tF64 (two (\a b -> let y = floatOfV b in if y == 0 then Left ("22012", "division by zero") else Right (Value tF64 (DFloat (floatOfV a / y)))))
   , fn "label_text" [tLabel] tText (one (\v -> Right (vText (U.decode (bytesOfV v)))))
+  , fn "step64" [tI64] tStep64 (one (\v -> Right (asInt tStep64 (intOfV v))))
+  , fn "step_value" [tStep64] tI64 (one (\v -> Right (Value tI64 (DInt (fromInteger (intOfV v))))))
   ]
   where
     -- an i64 the kernel passes through unchecked; a value wider than Int64 cannot arise from an i64
@@ -197,6 +262,8 @@ casts =
   , HostCast tBool tDecimal (pick "bool_to_decimal" [tBool]) CcExplicit
   , HostCast tI16 tBool (pick "i16_to_bool" [tI16]) CcAssignment
   , HostCast tLabel tText (pick "label_text" [tLabel]) CcImplicit
+  , HostCast tI64 tStep64 (pick "step64" [tI64]) CcAssignment
+  , HostCast tStep64 tI64 (pick "step_value" [tStep64]) CcExplicit
   ]
 
 operators :: [HostOp]
@@ -228,7 +295,7 @@ aggregates =
 layoutsRegistry :: HostRegistry
 layoutsRegistry =
   HostRegistry
-    { hrTypes = [tOrd16, tOrd32, tOrd64, tHex3, tHex8, tHex16, tFlag, tIcase, tOpaque, tLabel]
+    { hrTypes = [tOrd16, tOrd32, tOrd64, tHex3, tHex8, tHex16, tFlag, tIcase, tOpaque, tLabel, tBounded, tStep64, tTag, tScaled]
     , hrFuncs = functions
     , hrCasts = casts
     , hrOps = operators

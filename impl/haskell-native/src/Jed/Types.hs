@@ -52,6 +52,11 @@ module Jed.Types
   , rangeElementOk
   , HostClass (..)
   , HostInfo (..)
+  , HostTypmod (..)
+  , hostTypmod
+  , hostUseClass
+  , useLayoutKind
+  , isFixedBytesUse
   , GistRoutines (..)
   , HostLane (..)
   , hostClassWidth
@@ -117,6 +122,17 @@ data HostInfo = HostInfo
   , hiKey :: Maybe (B.ByteString -> B.ByteString)
   , hiImplicitTo :: [(String, B.ByteString -> B.ByteString)] -- ^ host types a registered implicit cast reaches, with its body conversion (host-types.md §5.3)
   , hiGist :: Maybe GistRoutines -- ^ the type's GiST operator class (host-types.md §7)
+  , hiTypmod :: Maybe HostTypmod -- ^ the type's modifier functions (host-types.md §2.5)
+  }
+
+-- | A host type's typmod registration (host-types.md §2.5): typmod_in over the written modifiers,
+-- typmod_out, typmod_apply over the lane value (with whether the context is explicit), and an
+-- optional class rule from a typmod to the use's layout class.
+data HostTypmod = HostTypmod
+  { htIn :: [Integer] -> Either (String, String) Int
+  , htOut :: Int -> String
+  , htApply :: HostLane -> Int -> Bool -> Either (String, String) HostLane
+  , htClassRule :: Maybe (Int -> HostClass)
   }
 
 -- | A host value as host code sees it (host-types.md §2.1): bytes for varbytes and bytes(n), an
@@ -297,6 +313,36 @@ hostKeyBody t b = case tHost t >>= hiKey of
   Just k | tKind t == KHost -> k b
   _ -> b
 
+-- | A host type use's typmod (host-types.md §2.5), when it is written with one.
+hostTypmod :: SqlType -> Maybe Int
+hostTypmod t
+  | tKind t == KHost && tMaxLength t >= 0 = Just (tMaxLength t)
+  | otherwise = Nothing
+
+-- | The layout class a host type's use stores, keys and indexes in (host-types.md §2.5, §8): the
+-- class rule's at a use with a typmod, the registered class otherwise.
+hostUseClass :: SqlType -> Maybe HostClass
+hostUseClass t = case tHost t of
+  Just h | tKind t == KHost -> Just $ case (hostTypmod t, hiTypmod h >>= htClassRule) of
+    (Just m, Just rule) -> rule m
+    _ -> hiClass h
+  _ -> Nothing
+
+-- | 'layoutKind' by the use's class: the storage and key paths.
+useLayoutKind :: SqlType -> Kind
+useLayoutKind t = case (tKind t, hostUseClass t) of
+  (KHost, Just HcInt16) -> KI16
+  (KHost, Just HcInt32) -> KI32
+  (KHost, Just HcInt64) -> KI64
+  (KHost, Just HcBool) -> KBool
+  (k, _) -> k
+
+-- | 'isFixedBytesHost' by the use's class.
+isFixedBytesUse :: SqlType -> Bool
+isFixedBytesUse t = case hostUseClass t of
+  Just (HcBytes _) -> True
+  _ -> False
+
 -- | A bytes(n) host type (its key bytes are its body bytes).
 isFixedBytesHost :: SqlType -> Bool
 isFixedBytesHost t = case fmap hiClass (tHost t) of
@@ -393,7 +439,7 @@ typeName t = case tKind t of
     _ -> "range"
   KComposite -> maybe "record" id (tName t)
   KEnum -> maybe "enum" id (tName t)
-  KHost -> maybe "host" id (tName t)
+  KHost -> maybe "host" id (tName t) ++ maybe "" (\m -> maybe "" (\ht -> htOut ht m) (tHost t >>= hiTypmod)) (hostTypmod t)
   k -> kindName k
   where
     prec = if tPrecision t < 0 then "" else "(" ++ show (tPrecision t) ++ ")"
@@ -429,4 +475,5 @@ withoutModifiers t = case tKind t of
   KTime -> tTime
   KInterval -> tInterval
   KArray -> tArray (maybe tUnknown withoutModifiers (tElement t))
+  KHost -> t {tMaxLength = -1}
   _ -> t

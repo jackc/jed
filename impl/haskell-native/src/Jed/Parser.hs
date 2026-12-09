@@ -2772,7 +2772,7 @@ nameOrCall t = do
             else pure n
         s <- advance
         let n = n'
-            ty0 = (plainType n) {tnPrecision = a1, tnScale = maybe (if n `elem` ["timestamp", "timestamptz", "interval"] then -1 else 0) id a2}
+            ty0 = (plainType n) {tnPrecision = a1, tnMods = a1 : maybe [] pure a2, tnScale = maybe (if n `elem` ["timestamp", "timestamptz", "interval"] then -1 else 0) id a2}
         when (n `elem` ["timestamp", "timestamptz", "interval"] && isJust a2) $ syntax "syntax error: temporal type accepts only one precision modifier"
         iq <- isAny ["year", "month", "day", "hour", "minute", "second"]
         when (n == "interval" && iq) $ syntax "syntax error at or near interval qualifier"
@@ -2975,10 +2975,10 @@ typeName = do
             v <- take' "varying"
             pure (if v then "character varying" else "$char")
           else pure n0
-  (prec, scale) <- do
+  (prec, scale, mods) <- do
     p <- take' "("
     if not p
-      then pure (-1, -1)
+      then pure (-1, -1, [])
       else do
         pr <- typeNumber
         when (pr < 0 && n1 `elem` ["timestamp", "timestamptz", "interval", "time"]) $ syntax "syntax error: temporal precision must be non-negative"
@@ -2987,7 +2987,7 @@ typeName = do
         when (second && n1 `elem` ["timestamp", "timestamptz", "interval", "time"]) $ syntax "syntax error: temporal type accepts only one precision modifier"
         sc <- if second then typeNumber else pure 0
         expect ")"
-        pure (pr, sc)
+        pure (pr, sc, pr : [sc | second])
   n2 <- do
     tz <- isAny ["with", "without"]
     t1 <- ahead 1 "time"
@@ -2999,7 +2999,7 @@ typeName = do
         expect "zone"
         pure (if n1 == "time" then (if w then "timetz" else "time") else if w then "timestamptz" else "timestamp")
       else pure n1
-  let ty0 = if n2 == "$char" then TypeName "bpchar" (if prec == -1 then 1 else prec) scale 0 0 else TypeName n2 prec scale 0 0
+  let ty0 = if n2 == "$char" then TypeName "bpchar" (if prec == -1 then 1 else prec) scale 0 0 mods else TypeName n2 prec scale 0 0 mods
   ty1 <- if n2 == "interval" then intervalQualifier ty0 else pure ty0
   let dims acc = do
         b <- take' "["
@@ -3301,7 +3301,7 @@ clockPrecision base ty = do
           _ <- advance
           expect ")"
           let n = read (tText t) :: Integer
-          pure (Cast base (TypeName ty (fromInteger (min 6 n)) (-1) 0 0))
+          pure (Cast base (TypeName ty (fromInteger (min 6 n)) (-1) 0 0 []))
 
 -- | `timestamp`/`time` WITH or WITHOUT TIME ZONE as a type name (timetz is 0A000 at resolve).
 zoneName :: String -> Bool -> String

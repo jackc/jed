@@ -1161,7 +1161,9 @@ successor p = case B.findIndexEnd (/= 255) p of
   Nothing -> Nothing
   Just i -> Just (B.snoc (B.take i p) (B.index p i + 1))
 
-data KeyVal = KNull | KOut Ordering | KNoMatch | KBytes B.ByteString
+-- | A probe in a member's key space. KMoved is a value of another bytes(n) width (host-types.md §8):
+-- the key just above it (False: the value sorts just below the key) or just below it (True).
+data KeyVal = KNull | KOut Ordering | KNoMatch | KBytes B.ByteString | KMoved Bool B.ByteString
 
 -- | Encode a source value in the member's key space.
 keyOf :: Member -> Value -> IO (Maybe KeyVal)
@@ -1186,9 +1188,25 @@ keyOf m v
       let d = floatOf v
           f = realToFrac d :: Float
        in if isNaN d || realToFrac f == d then enc (vFloat (mType m) (if isNaN d then d else realToFrac f)) else pure (Just KNoMatch)
+  -- a class-rule use holds fewer values than its type (host-types.md §8, layout-classes.md §13.7
+  -- 7i item 6): an integer beyond the use's class is out of range, a body of another width moves
+  | Just c <- hostUseClass (mType m), c `elem` [HcInt16, HcInt32, HcInt64], DInt n <- vDatum v =
+      let (lo, hi) = classRange c
+       in if toInteger n < lo then pure (Just (KOut LT)) else if toInteger n > hi then pure (Just (KOut GT)) else enc v {vType = mType m}
+  | Just (HcBytes w) <- hostUseClass (mType m), DBytes b <- vDatum v, B.length b /= w = do
+      let above = B.length b > w
+          body = if above then B.take w b else b <> B.replicate (w - B.length b) 0
+      k <- enc (Value (mType m) (DBytes body))
+      pure $ case k of
+        Just (KBytes bs) -> Just (KMoved above bs)
+        other -> other
   | tKind (mType m) == tKind (vType v) = enc v {vType = mType m}
   | otherwise = pure Nothing
   where
+    classRange c = case c of
+      HcInt16 -> (-32768, 32767)
+      HcInt32 -> (-2147483648, 2147483647)
+      _ -> (-9223372036854775808, 9223372036854775807)
     enc x0 = do
       x <- throwR (collateKey (mColl m) x0)
       bytes <- throwR (if mSlot m then encodeOrderedSlot x (mDesc m) (mNullsFirst m) else encodeKey x)
@@ -1260,6 +1278,10 @@ applyTerms m mem p ts iv0 = foldM step (Just iv0) ts
         Just (KOut LT) -> if op `elem` ["=", "<", "<="] then Nothing else Just iv
         Just (KOut _) -> if op `elem` ["=", ">", ">="] then Nothing else Just iv
         Just (KBytes k) -> applyTerm mem op (p <> k) iv
+        Just (KMoved above k)
+          | op `elem` [">", ">="] -> applyTerm mem (if above then ">" else ">=") (p <> k) iv
+          | op `elem` ["<", "<="] -> applyTerm mem (if above then "<=" else "<") (p <> k) iv
+          | otherwise -> Nothing
 
 -- | The equality prefix bytes, or Nothing when provably empty.
 eqPrefix :: Meter -> [Member] -> IO (Maybe B.ByteString)

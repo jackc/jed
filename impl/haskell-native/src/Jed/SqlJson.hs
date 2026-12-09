@@ -285,7 +285,7 @@ resolveBehavior r clause fallback rt rtName = case clause of
           if tKind t == KBool && tKind rt /= KI32
             then pure (mkExpr tJsonb (\m -> exRun e m >>= \v -> if isNull v then pure (nullOf tJsonb) else Value tJsonb . DJsonb <$> jsonbImage m v)) {exConstant = exConstant e}
             else
-              resolve r (Cast ex (fromMaybe (TypeName (typeName rt) (-1) (-1) 0 0) rtName)) Nothing `catch` \er ->
+              resolve r (Cast ex (fromMaybe (TypeName (typeName rt) (-1) (-1) 0 0 []) rtName)) Nothing `catch` \er ->
                 if errCode er `elem` ["42804", "0A000", "42846"]
                   then throwIO (sqlError "42846" ("cannot cast behavior expression of type " ++ typeName t ++ " to " ++ typeName rt))
                   else throwIO er

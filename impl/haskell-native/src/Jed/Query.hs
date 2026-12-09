@@ -536,7 +536,7 @@ cycleMark ctx v0 d0 = do
   r <- newResolver (qcArgs ctx) [] frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
   let typeOf e = exType <$> resolve r e Nothing
       adapt e other = case e of
-        Lit LString _ | tKind other `notElem` [KText, KUnknown] -> Cast e (TypeName (typeName other) (-1) (-1) 0 0)
+        Lit LString _ | tKind other `notElem` [KText, KUnknown] -> Cast e (TypeName (typeName other) (-1) (-1) 0 0 [])
         _ -> e
   vt0 <- typeOf v0
   dt0 <- typeOf d0
@@ -587,7 +587,7 @@ planSearchCycle ctx cte names types mark = do
       pathK = markK + 1
       cyclePart = case (cteCycle cte, cycleCols, mark) of
         (Just (_, markCol, _, _, pathCol), Just cols, Just (v, d, ty, dt)) ->
-          let anchorDef = if dt /= ty && tKind dt /= KUnknown then Cast d (TypeName (typeName ty) (-1) (-1) 0 0) else d
+          let anchorDef = if dt /= ty && tKind dt /= KUnknown then Cast d (TypeName (typeName ty) (-1) (-1) 0 0 []) else d
               recMark = Conditional Nothing [(Quantified "=" (rowOf cols) "any" (Just (addedCol pathK)) Nothing, v)] d
            in [(markCol, anchorDef, recMark), (pathCol, arrayOf (rowOf cols), Binary "||" (addedCol pathK) (arrayOf (rowOf cols)))]
         _ -> []
@@ -1221,7 +1221,16 @@ resolveAssignmentFolded r syntax target = do
   pure x
 
 resolveAssignment :: Resolver -> Expr -> SqlType -> IO Expression
-resolveAssignment r syntax target = do
+resolveAssignment r syntax target
+  | hasHostTypmod target = do
+      -- a store applies the host typmods it writes to (host-types.md §2.5): explicit false, one
+      -- operator_eval per call, whatever the value came from
+      e <- resolveAssignment' r syntax (stripHostTypmods target)
+      pure (mkExpr target (\m -> exRun e m >>= applyTypmods (Just m) False target)) {exNode = exNode e, exSpell = exSpell e}
+  | otherwise = resolveAssignment' r syntax target
+
+resolveAssignment' :: Resolver -> Expr -> SqlType -> IO Expression
+resolveAssignment' r syntax target = do
   let unwrapped = unwrap syntax
       -- an array whose elements are length-limited text reads its input unbounded, then applies
       -- the assignment length rule per element (array.md §13)
@@ -3508,7 +3517,7 @@ accumulate' m spec st v extra firstFold = case agName spec of
           when (tKind (vType v) `elem` [KText, KBpchar]) $ chargeN m (fromIntegral (length (cmpText v) + length (cmpText acc)) * costCollate)
           compareValues <$> decorateKey c v <*> decorateKey c acc
         Nothing
-          | tKind (vType v) `elem` [KText, KBpchar, KBytea] || (isHost (vType v) && fixedWidth (vType v) == 0) -> compareM m v acc
+          | tKind (vType v) `elem` [KText, KBpchar, KBytea] || (isHost (vType v) && maybe False ((== HcVarbytes) . hiClass) (tHost (vType v))) -> compareM m v acc
           | otherwise -> pure (compareValues v acc)
       pure st {asValue = Just (if (n == "min" && o == LT) || (n == "max" && o == GT) then v else acc)}
   n | n `elem` ["bool_and", "every"] -> pure st {asValue = Just (vBool (boolOf v && maybe True boolOf (asValue st)))}
@@ -5769,8 +5778,8 @@ pushIntoBodies0 ctx sel = case selWhere sel of
                 mapLiterals ot e
           _ -> e
         mapLiterals ot e = case e of
-          Lit LInteger _ -> Cast e (TypeName (typeName ot) (-1) (-1) 0 0)
-          Unary "-" (Lit LInteger _) -> Cast e (TypeName (typeName ot) (-1) (-1) 0 0)
+          Lit LInteger _ -> Cast e (TypeName (typeName ot) (-1) (-1) 0 0 [])
+          Unary "-" (Lit LInteger _) -> Cast e (TypeName (typeName ot) (-1) (-1) 0 0 [])
           Binary op a b -> Binary op (mapLiterals ot a) (mapLiterals ot b)
           Unary op a -> Unary op (mapLiterals ot a)
           Paren a -> Paren (mapLiterals ot a)
@@ -5783,7 +5792,7 @@ pushIntoBodies0 ctx sel = case selWhere sel of
                 let at = arms !! k !! j
                     ot = outs !! j
                  in if (isInteger at && tKind ot == KDecimal) || (tKind at == KF32 && tKind ot == KF64)
-                      then Cast e (TypeName (typeName (withoutModifiers ot)) (-1) (-1) 0 0)
+                      then Cast e (TypeName (typeName (withoutModifiers ot)) (-1) (-1) 0 0 [])
                       else e
           _ -> e
 
