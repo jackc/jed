@@ -169,6 +169,8 @@ module JedNative
         # remain private, while unchanged descriptors retain plan identity.
         @engine.instance_variable_set(name, name == :@sequences ? values.transform_values(&:dup) : values.dup)
       end
+      # A cursor opened in a block shares the block's transaction clock.
+      @engine.instance_variable_set(:@native_cursor_tx_clock, session.engine.transaction_open?)
       @engine.instance_variable_set(:@transaction, nil)
       @engine.instance_variable_set(:@savepoints, [])
       @engine.instance_variable_set(:@dirty, false)

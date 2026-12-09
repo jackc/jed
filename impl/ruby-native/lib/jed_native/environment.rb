@@ -87,27 +87,51 @@ module JedNative
   end
 
   module HostInputs
-    def select(statement)
-      previous_clock, previous_counter = @statement_clock, @uuid_counter
-      @statement_clock, @uuid_counter = nil, 0
+    # The transaction clock cell (entropy.md §1): resolved by the
+    # transaction's first clock read and shared by its every statement.
+    TransactionClock = Struct.new(:instant)
+
+    # One StmtRng per statement (entropy.md §5): Engine#run resets the
+    # statement clock and uuidv7 counter; a transaction keeps its clock cell.
+    def run(statement, params = [])
+      unless @native_cursor_tx_clock || (@transaction && @native_tx_clock_owner.equal?(@transaction) && @native_tx_clock)
+        @native_tx_clock = TransactionClock.new
+        @native_tx_clock_owner = @transaction
+      end
+      @native_cursor_tx_clock = false
       super
-    ensure
-      @statement_clock, @uuid_counter = previous_clock, previous_counter
     end
 
     def clock_value(name)
       @environment ||= Environment.new
-      if name == 'clock_timestamp'
-        TimestampValue.new(@environment.clock.now_micros, zoned: true)
+      @native_tx_clock ||= TransactionClock.new
+      case name
+      when 'clock_timestamp'
+        instant = clock_read
+        @native_tx_clock.instant ||= instant
+        instant
+      when 'statement'
+        # uuidv7 reads the statement clock, resolving the transaction clock too.
+        @statement_clock ||= begin
+          instant = clock_read
+          @native_tx_clock.instant ||= instant
+          instant
+        end
       else
-        @statement_clock ||= TimestampValue.new(@environment.clock.now_micros, zoned: true)
+        @native_tx_clock.instant ||= begin
+          instant = clock_read
+          @statement_clock ||= instant
+          instant
+        end
       end
     end
+
+    def clock_read = TimestampValue.new(@environment.clock.now_micros, zoned: true)
 
     def uuid_value(name, shift = nil)
       @environment ||= Environment.new
       if name == 'uuidv7'
-        instant = clock_value('now')
+        instant = clock_value('statement')
         instant = shift_zoned_timestamp(instant, shift) if shift
         milliseconds = instant.micros.div(1000)
         raise Error.new('22008', 'UUID timestamp outside its supported range') unless milliseconds.between?(0, (1 << 48) - 1)
