@@ -1703,7 +1703,13 @@ callExpr r f = do
                     e <- resolve r a t
                     t' <- if isNullLit a then pure t else Just <$> maybe (pure (exType e)) (\x -> throwR (common x (exType e))) t
                     loop rest t' (Just e : acc)
-          (pre, tPre) <- loop (fArgs f) Nothing []
+          -- categories are checked before any conversion: an array beside a non-array is 42804
+          (pre, tPre) <- loop (fArgs f) Nothing [] `catch` \(err :: SqlError) ->
+            if errCode err /= "42846" then throwIO err else do
+              ts <- forM [a | a <- fArgs f, not (isNullLit a), not (isBareString a)] $ \a -> exType <$> resolve r a Nothing
+              when (any ((== KArray) . tKind) ts && any ((`notElem` [KArray, KUnknown]) . tKind) ts) $
+                throwIO (typeMismatch "COALESCE types cannot be matched")
+              throwIO err
           let fill [] t acc = pure (reverse acc, t)
               fill ((a, me) : rest) t acc = case me of
                 Just e -> fill rest t (e : acc)
@@ -1711,8 +1717,10 @@ callExpr r f = do
                   e <- resolve r a (case t of Just h | literalAdapts h -> Just h; _ -> Nothing)
                   t' <- Just <$> maybe (pure (exType e)) (\x -> throwR (common x (exType e))) t
                   fill rest t' (e : acc)
-          (args0, t) <- fill (zip (fArgs f) pre) tPre []
+          (args00, t) <- fill (zip (fArgs f) pre) tPre []
           let rt = fromMaybe tText t
+          -- a mixed-width float argument is an ordinary f32 -> f64 cast (cost.md "Mixed-width floats")
+          args0 <- forM args00 $ \e -> if tKind rt == KF64 && tKind (exType e) == KF32 then widenFloat r e else pure e
           prune <- (&& tKind rt /= KDecimal) <$> readIORef (rFold r)
           let args = if prune then pruneCoalesce args0 else args0
           if prune && length args <= 1

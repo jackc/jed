@@ -414,6 +414,10 @@ addRecursiveCte ctx cte = do
     -- a bare literal term converts at plan time in the type the other term chooses (types.md §5)
     when (bareStrCol (i - 1) recSt' && literalAdapts at) $ forM_ (bareStrTexts (i - 1) recSt') $ \txt -> literalValue (Just (qcMeter ctx)) txt at
     when (bareStrCol (i - 1) anchorSt && literalAdapts rt && tKind at == KText) $ forM_ (bareStrTexts (i - 1) anchorSt) $ \txt -> literalValue (Just (qcMeter ctx)) txt rt
+    -- two array types that do not unify are 42846, as at any common-type site (types.md §4)
+    case common at rt of
+      Left e | tKind at == KArray && tKind rt == KArray && errCode e == "42846" -> throwIO e
+      _ -> pure ()
     unless same $ throwIO (typeMismatch ("recursive query \"" ++ name ++ "\" column " ++ show i ++ " has type " ++ typeName at ++ " in non-recursive term but type " ++ maybe (typeName rt) typeName unified ++ " overall"))
   rows <- newIORef Nothing
   let run m sink = do

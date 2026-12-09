@@ -93,6 +93,8 @@ arrayCtor r elems ctx = do
       if tKind et == KArray
         then pure (stackArrays et parts)
         else do
+          -- an f32 element of an f64[] is an ordinary widening cast (cost.md "Mixed-width floats")
+          parts <- forM parts $ \p -> if tKind et == KF64 && tKind (exType p) == KF32 then widenFloat r p else pure p
           let t = tArray et
           foldWith r . (\x -> x {exConstant = all exConstant parts, exNode = NAdmitted "array" parts}) . mkExpr t $ \m -> do
             operation m
@@ -114,7 +116,7 @@ stackArrays t subs =
             unless (length nonEmpty == length vs && all ((== d0) . arrDims) nonEmpty) $
               throwIO (sqlError "2202E" "multidimensional arrays must have array expressions with matching dimensions")
             elemsCast <- mapM (\x -> castValue Nothing x (fromMaybe tUnknown (tElement t))) (concatMap arrElems nonEmpty)
-            pure (vArray t (SqlArr (length vs : d0) (1 : arrLower (head nonEmpty)) elemsCast))
+            growthCharge m (all exConstant subs) (vArray t (SqlArr (length vs : d0) (1 : arrLower (head nonEmpty)) elemsCast))
 
 -- | An element written with an explicit type (a cast), which a context hint does not override.
 isExplicit :: Expr -> Bool
