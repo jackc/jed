@@ -42,7 +42,7 @@ internal enum AlterRowRewrite {
     /// and final CHECK/index/FK/exclusion validation. Validation reuses these
     /// rows without charging another read of the rewritten table.
     static func materialize(table: CatalogTable, steps: [AlterRowStep], original: TableStore,
-                            rekey: Bool, snapshot: DomainSnapshot, context: ExpressionContext) throws -> (rows: [Row], nextID: Int64) {
+                            originalPrimaryKey: [Int], rekey: Bool, snapshot: DomainSnapshot, context: ExpressionContext) throws -> (rows: [Row], nextID: Int64) {
         let types = try table.columns.map { try $0.type.resolve(snapshot.types) }
         var allocation = TableStore(tree: BPlusTree(codec: original.tree.codec, types: types, pool: original.tree.pool, layout: .table(types: types, primaryKey: table.primaryKey)),
                                     nextRowID: rekey && table.primaryKey.isEmpty ? 0 : original.nextRowID)
@@ -103,7 +103,9 @@ internal enum AlterRowRewrite {
             // A copied value of a column outside the new primary key, of an
             // unchanged stored type, is settled as an UPDATE's carried value is.
             let inputs = values.indices.map { index -> RecordInput in
-                if let origin = origins[index], !table.primaryKey.contains(index), types[index] == original.tree.types[origin] {
+                // A former key column has no stored cell to carry.
+                if let origin = origins[index], !table.primaryKey.contains(index), !originalPrimaryKey.contains(origin),
+                   types[index] == original.tree.types[origin] {
                     return .kept(record.cells[origin], pending: record.overflows[origin])
                 }
                 return .value(values[index])

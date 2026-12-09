@@ -344,7 +344,15 @@ extension CatalogDDL {
             guard case .original(let old) = sources[ordinal] else { return true }
             return old != original.primaryKey[position] || changedTypes.contains(ordinal)
         }
-        let rewriting = rekey || !steps.isEmpty
+        // A virtual column's NOT NULL re-check changes no stored cell: its rows
+        // are scanned and checked, the table is not rewritten (generated-columns.md).
+        let checkOnly = !rekey && !steps.isEmpty && steps.allSatisfy { step in
+            guard case .convert(let ordinal, let value) = step, table.columns.indices.contains(ordinal),
+                  table.columns[ordinal].generatedVirtual,
+                  !changedTypes.contains(ordinal), case .constant(.null) = value.node else { return false }
+            return true
+        }
+        let rewriting = (rekey || !steps.isEmpty) && !checkOnly
         // Frozen cores charge each saved-default conversion to a session meter,
         // then transfer its cost after action/end-state validation. This also
         // preserves their current lifetime double accrual for that preparation.
@@ -356,9 +364,15 @@ extension CatalogDDL {
         try actionSnapshot.updateCatalog(image, schemaChanged: false)
         let rewritten: (rows: [AlterRowRewrite.Row], nextID: Int64)?
         if rewriting {
-            rewritten = try AlterRowRewrite.materialize(table: table, steps: steps, original: originalStore,
+            rewritten = try AlterRowRewrite.materialize(table: table, steps: steps, original: originalStore, originalPrimaryKey: original.primaryKey,
                 rekey: rekey, snapshot: actionSnapshot, context: context)
-        } else { rewritten = nil }
+        } else {
+            if checkOnly {
+                _ = try AlterRowRewrite.materialize(table: table, steps: steps, original: originalStore, originalPrimaryKey: original.primaryKey,
+                    rekey: false, snapshot: actionSnapshot, context: context)
+            }
+            rewritten = nil
+        }
         // The frozen contract validates newly NOT NULL original columns with a
         // second original-row scan even if a preceding rewrite checked its rows.
         let notNull = table.columns.indices.compactMap { index -> (Int, SQLText)? in

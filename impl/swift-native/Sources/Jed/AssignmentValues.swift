@@ -44,8 +44,12 @@ internal enum AssignmentValues {
             switch target.type {
             case .composite, .array, .range:
                 do {
-                    let value = try ContainerText.input(text, to: target, explicit: false, context: resolver.scalar)
-                    var expression = LiteralExpression.make(value, type: target, position: syntax.position)
+                    // Element modifiers apply when the row is stored, as for
+                    // any assigned value: a too-long element fails at run time.
+                    var parsed = target
+                    if target.domain == nil, case .array = target.type { parsed = TypeDescriptor(target.type) }
+                    let value = try ContainerText.input(text, to: parsed, explicit: false, context: resolver.scalar)
+                    var expression = LiteralExpression.make(value, type: parsed, position: syntax.position)
                     expression.location = syntax.expressionLocation
                     return expression
                 } catch let error as JedError { throw error.at(syntax.position) }
