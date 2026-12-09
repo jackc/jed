@@ -1,10 +1,10 @@
 # Java experiment scope and host matrix
 
 This matrix describes the authorized experiment, not supported-core promotion.
-Its baseline is `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, format v75 (refreshed
+Its baseline is `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, format v75 (refreshed
 2026-12-01 and 2026-12-08 from `3e5962f9affc06c768df1688765162a65a893848`, format v53). The
 acceptance column records the refreshed stable variant, with all 14 gates run on one
-`c7d5df45b` source. The JDK 28 rows and the performance row are from the `3e5962f9a`
+`c7d5df45b` source (the follow-up pin `6788ec9b6` reran the three SQL inventories). The JDK 28 rows and the performance row are from the `3e5962f9a`
 experiment unless stated.
 The [charter](java-native-experiment.md) controls scope; immutable run identities
 and limits belong in [VERIFICATION.md](../../impl/java-native/VERIFICATION.md).
@@ -12,7 +12,7 @@ and limits belong in [VERIFICATION.md](../../impl/java-native/VERIFICATION.md).
 | Area | Required scope | Current acceptance |
 | --- | --- | --- |
 | SQL, types, built-ins, errors, costs, plans | Entire frozen implemented surface | All nine complete SQL inventories pass on one frozen source |
-| SQL inventory | All 922 files, with canonical mode exclusions | Stable at `c7d5df45b`: 920 memory, 812 plain and 811 encrypted applicable files pass; JDK 28 and value-class variants: memory inventory, see VERIFICATION.md |
+| SQL inventory | All 922 files, with canonical mode exclusions | Stable at `6788ec9b6`: 920 memory, 812 plain and 811 encrypted applicable files pass; JDK 28 and value-class variants: memory inventory, see VERIFICATION.md |
 | Persisted storage | Exact v75 pages (type directory, catalog tree, kind 6/7 regions, enum/domain/matview/host-type entries), validated COW, reclamation, encryption | Stable: all 100 shared golden images, interchange, process and recovery gates pass; JDK 28/value-class storage gates last ran at `6b2ffb613` |
 | Shared processes | Protocol-v2 ownership, clients, reader pins, transport, commit notices | Stable: all 34 scenarios across 16 Java/Go/Rust/TypeScript pairings pass (544 cases) |
 | Concurrency | Shared ordered schedules and unordered threaded invariants | Seven schedules pass sequential/threaded; per variant, 12,000 Java snapshot checks plus 4,000 Go checks pass |

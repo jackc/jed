@@ -51,6 +51,9 @@ final class ArrayExpressions {
             args.set(i, arg);
         }
         if (element == null || element == SqlType.UNKNOWN) element = hint == null ? SqlType.TEXT : hint;
+        // A flat f32 element beside an f64 one is widened by the ordinary cast, charged when it evaluates (cost.md).
+        if (element == SqlType.F64 && !Boolean.TRUE.equals(nested))
+            for (int i = 0; i < args.size(); i++) if (args.get(i).type() == SqlType.F32) args.set(i, ScalarPlan.widenFloat(args.get(i)));
         SqlType type = SqlType.array(element); boolean stack = Boolean.TRUE.equals(nested); boolean constant = args.stream().allMatch(ScalarPlan.Expression::constant);
         return new ScalarPlan.Expression(type, meter -> {
             meter.operation();

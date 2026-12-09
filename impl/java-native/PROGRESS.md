@@ -1,5 +1,22 @@
 # Java experiment progress
 
+## 2026-12-08 — follow-up refresh to master `6788ec9b6`
+
+The pin moved to `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f` (format v75 unchanged), two commits past `c7d5df45b`. Only 756a8a587 changes
+behavior: flat `ARRAY[…]` elements unify by COALESCE's rule (array.md §1), and an f32 element of an
+f64 array pays the ordinary f32 → f64 cast, one operator_eval per evaluation (cost.md). The Java
+constructor already unified by the common-type rule, so the only gap was cost:
+`types/array_unify_cost_jed.test` failed on `ARRAY[f, g]` (250, expected 253) and `COALESCE(f, g)`
+(10, expected 13). Both the constructor and COALESCE now wrap an f32 operand in the widening cast; a
+folded constant stays free.
+
+- Memory: 920 of 920 applicable files (27,415 records).
+- Plain files: 812 of 812 (24,895 records).
+- Encrypted: 811 of 811 (24,860 records).
+- `java-native:codegen --check` passes.
+
+The acceptance gates (host, process, simulation, stress) were not rerun for this two-commit step.
+
 ## 2026-12-08 — refresh to master `c7d5df45b` (format v75)
 
 At the maintainer's request the frozen core was brought from `637bd3e7a` (format v56) to master

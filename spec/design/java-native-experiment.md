@@ -45,10 +45,13 @@ The Java core still has no integrity check (integrity-check.md); it is out of th
 verified surface. Counts are in `impl/java-native/PROGRESS.md` and `VERIFICATION.md`.
 Benchmarks were not rerun. The experiment stays frozen and opt-in.
 
+A follow-up refresh to `6788ec9b6` (two commits) ported 756a8a587: flat `ARRAY[…]` elements unify by COALESCE's rule, and an f32 element or COALESCE argument beside an f64 pays the ordinary widening cast. The three SQL inventories pass
+again at that pin; the acceptance gates last ran at `c7d5df45b`.
+
 ## Baseline and lifecycle
 
 `impl/java-native` is an independent handwritten Java engine targeting the
-supported-core specification at `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, format
+supported-core specification at `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, format
 v75 (originally `3e5962f9affc06c768df1688765162a65a893848`, format v53, refreshed
 2026-12-01 and 2026-12-08). The language-neutral specification and corpus are canonical; existing
 cores provide implementation patterns, not authority. The target is full

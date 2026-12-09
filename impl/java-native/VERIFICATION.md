@@ -1,5 +1,17 @@
 # Java experiment verification
 
+## Follow-up refresh to master 6788ec9b6 (2026-12-08)
+
+The core is pinned to `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, format v75. Stable variant (Temurin 25.0.5+8), 922 SQL files:
+
+| Mode | Before (pin moved only) | After |
+| --- | --- | --- |
+| Memory | 919 passed, 1 failed (`types/array_unify_cost_jed.test` cost), 2 inapplicable | 920 passed, 0 failed, 2 inapplicable; 27,415 records |
+| Plain file | not run | 812 passed, 0 failed, 110 inapplicable; 24,895 records |
+| Encrypted file | not run | 811 passed, 0 failed, 111 inapplicable; 24,860 records |
+
+`java-native:codegen --check` passes. The 14-gate acceptance below was not rerun for this step.
+
 ## Refresh to master c7d5df45b (2026-12-08)
 
 The core is pinned to `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, format v75, with an empty

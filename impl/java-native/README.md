@@ -1,7 +1,7 @@
 # Native Java experiment
 
 An independent, handwritten Java core targeting the supported-core specification
-at `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, format v75 (refreshed 2026-12-01 and 2026-12-08
+at `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, format v75 (refreshed 2026-12-01 and 2026-12-08
 from `3e5962f9a`, format v53; see [PROGRESS.md](PROGRESS.md)). The stable SQL
 inventories and all 14 acceptance gates pass at that revision on one source. It remains opt-in;
 promotion and production packaging require separate

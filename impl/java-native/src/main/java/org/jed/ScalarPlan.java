@@ -1197,6 +1197,8 @@ final class ScalarPlan implements QueryPlan {
                 }
                 for (int i = 0; i < args.size(); i++) if (args.get(i) == null) args.set(i, resolve(syntax.args().get(i), type));
                 SqlType resultType = type == null ? SqlType.TEXT : type;
+                // An f32 argument beside an f64 pays the ordinary widening cast when it evaluates (cost.md "Mixed-width floats").
+                if (resultType == SqlType.F64) for (int i = 0; i < args.size(); i++) if (args.get(i).type == SqlType.F32) args.set(i, widenFloat(args.get(i)));
                 // Argument pruning (planner.md §3.7): a constant NULL drops out, the first non-NULL
                 // constant ends the list; one argument left is that argument, none is NULL.
                 if (resultType.kind() != SqlType.Kind.DECIMAL && meter() != null) {
@@ -1352,7 +1354,7 @@ final class ScalarPlan implements QueryPlan {
         if (type.kind() == SqlType.Kind.ARRAY) requireComparable(type.element());
         if (type.isComposite()) for (SqlType.Field field : type.fields()) requireComparable(field.type());
     }
-    private static Expression widenFloat(Expression source) {
+    static Expression widenFloat(Expression source) {
         if (source.folded()) return ConstantFolding.coerced(source, SqlType.F64);
         return new Expression(SqlType.F64, meter -> { meter.operation(); return SqlCasts.cast(source.run(meter), SqlType.F64); }, source.constant());
     }
