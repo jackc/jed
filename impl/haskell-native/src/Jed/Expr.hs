@@ -16,6 +16,7 @@ module Jed.Expr
   , collAsColumn
   , collatable
   , Binding (..)
+  , GenInfo (..)
   , binding
   , Frame
   , newFrame
@@ -173,11 +174,25 @@ data Binding = Binding
   , bWholeAllowed :: Bool
   , bStats :: Maybe ColStat
   , bStarHidden :: Bool -- ^ skipped by `*` / `rel.*` (a recursive CTE's SEARCH / CYCLE columns in its own term)
+  , bGen :: Maybe GenInfo -- ^ a virtual generated column: a reference reads its expression (generated-columns.md §5)
+  }
+  deriving (Show)
+
+-- | A virtual generated column's expansion: its table's catalog column names (the relation's columns
+-- are contiguous in the frame, in catalog order), its ordinal, type, expression and the first
+-- NOT NULL stored column (the NULL-extension guard, §5.3).
+data GenInfo = GenInfo
+  { giNames :: [Name]
+  , giTable :: Name
+  , giOrd :: Int
+  , giType :: SqlType
+  , giExpr :: Expr
+  , giGuard :: Maybe Int
   }
   deriving (Show)
 
 binding :: [Name] -> Name -> SqlType -> Binding
-binding q n t = Binding q n t False False collNone n False False True Nothing False
+binding q n t = Binding q n t False False collNone n False False True Nothing False Nothing
 
 type Frame = IORef (Array Int Value)
 

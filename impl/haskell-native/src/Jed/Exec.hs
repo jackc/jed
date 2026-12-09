@@ -641,7 +641,7 @@ createTableAs ctx snap st = do
         when (tKind t == KArray && fmap tKind (tElement t) == Just KRecord) $ throwIO (sqlError "42P16" ("column \"" ++ n ++ "\" has pseudo-type record[]"))
         storable t
         when (tKind t == KJsonpath || (tKind t == KArray && fmap tKind (tElement t) `elem` [Just KArray, Just KRange])) $ throwIO (featureNotSupported ("column type " ++ typeName t ++ " is not supported"))
-        pure (Column n t False Nothing 0 (fromMaybe "C" (cName c)) Nothing)
+        pure (Column n t False Nothing 0 (fromMaybe "C" (cName c)) Nothing False)
       isTemp <- createsTemp st
       let t = Table key cols [] [] (emptyTree pageSizeDefault (tableCodec (map colType cols) [])) 0 [] [] [] M.empty isTemp (onCommitCode st) 0 M.empty
       let snap1 = putTable t (maybe snap snd preRun)
@@ -700,7 +700,7 @@ createTable ctx snap st = do
             dflt <- case defaults of
               [e] -> Just <$> columnDefault r e t
               _ -> pure Nothing
-            pure (Column (cdName d) t notNull0 dflt 0 coll Nothing)
+            pure (Column (cdName d) t notNull0 dflt 0 coll Nothing False)
           _ -> do
             when (not (null defaults) || (isJust serial && isJust (cdIdentity d))) $ throwIO (syntaxError ("multiple default values specified for column \"" ++ cdName d ++ "\" of table \"" ++ name ++ "\""))
             unless (isInteger t) $ throwIO (sqlError "22023" "identity column type must be smallint, integer, or bigint")
@@ -716,7 +716,7 @@ createTable ctx snap st = do
             seqInstall (qcSeq ctx) sq
             let (txt, ex) = defaultNextval seqN
                 ident = maybe 0 (\i -> if idAlways i then 2 else 1) (cdIdentity d)
-            pure (Column (cdName d) t True (Just (DefExpr txt ex)) ident coll Nothing)
+            pure (Column (cdName d) t True (Just (DefExpr txt ex)) ident coll Nothing False)
       snap1 <- readIORef snapRef
       cols <- generatedColumns ctx name defs cols
       let tableCons = ctConstraints st ++ concat [[c {conColumns = [cdName d]} | c <- cdConstraints d, conKind c `elem` ["primary_key", "unique", "check"]] | d <- defs]
@@ -729,7 +729,8 @@ createTable ctx snap st = do
       -- an index-backed constraint names a relation, so jed_ names are reserved
       forM_ [n | (n, k) <- namedCons, indexBacked k, take 4 n == "jed_"] $ \n ->
         throwIO (sqlError "42939" ("relation name \"" ++ n ++ "\" is reserved"))
-      let _ = ()
+      let fkCons = ctConstraints st ++ concat [[c {conColumns = [cdName d]} | c <- cdConstraints d, conKind c == "foreign_key"] | d <- defs]
+      mapM_ (virtualConstraintGuard cols) (tableCons ++ [c | c <- fkCons, c `notElem` tableCons])
       when (length pks > 1) $ throwIO (sqlError "42P16" ("multiple primary keys for table \"" ++ name ++ "\" are not allowed"))
       pk <- case pks of
         [c] -> mapM (columnOrdinal cols) (conColumns c)
@@ -961,10 +962,6 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
       Just _ -> do
         when viewOnly $ throwIO (sqlError "42809" ("\"" ++ name ++ "\" is not a view"))
         scanned <- newIORef False
-        -- a generation expression over a column added by the same statement is a follow-on (§4.1)
-        let added = [cdName d | ac <- actions, aaAction ac == "add_column", Just d <- [aaColumn ac]]
-        forM_ [g | ac <- actions, aaAction ac == "add_column", Just d <- [aaColumn ac], Just g <- [cdGenerated d], any (`elem` filter (/= cdName d) added) (columnNamesIn (genExpr g))] $ \_ ->
-          throwIO (featureNotSupported "a generation expression over a column added by the same statement is not supported yet")
         -- phase 1 (PostgreSQL's ATPrepCmd): every ALTER COLUMN TYPE names an existing column and a
         -- type its indexes can serve, before any action rewrites a row
         forM_ (lookupTable snap0 name) $ \t0 -> do
@@ -1133,8 +1130,39 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
           when (colIdentity (cols !! i) /= 0) $ throwIO (syntaxError ("column \"" ++ colName (cols !! i) ++ "\" is an identity column"))
           when (isJust (colGenerated (cols !! i))) $ throwIO (syntaxError ("column \"" ++ colName (cols !! i) ++ "\" of relation \"" ++ tname ++ "\" is a generated column"))
           put t {tblColumns = [if j == i then c {colDefault = Nothing} else c | (j, c) <- zip [0 ..] cols]}
+        "set_expression" -> do
+          i <- colIdx t (fromMaybe "" (aaName a))
+          let c = cols !! i
+              virtual = colVirtual c
+          unless (isJust (colGenerated c)) $ throwIO (sqlError "55000" ("column \"" ++ colName c ++ "\" of relation \"" ++ tname ++ "\" is not a generated column"))
+          when (virtual && not (null (tblChecks t))) $
+            throwIO (featureNotSupported "ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints")
+          -- a stored column a foreign key references would need its children re-checked (§12)
+          when (not virtual && any (\fk -> fkParent fk == tblName t && i `elem` fkReferenced fk) (concatMap tblForeignKeys (M.elems (snTables snap)))) $
+            throwIO (featureNotSupported "ALTER TABLE / SET EXPRESSION on a column a foreign key references is not supported")
+          let d = ColumnDef (colName c) (TypeName "" (-1) (-1) 0 0) [] Nothing Nothing (Just (Generated (fromMaybe Default (aaExpr a)) (Just (not virtual))))
+              plain = [cc {colGenerated = if j == i then Nothing else colGenerated cc, colVirtual = j /= i && colVirtual cc} | (j, cc) <- zip [0 ..] cols]
+          nc <- generatedColumn ctx tname [colName cc | cc <- cols, isJust (colGenerated cc)] plain (d, c {colGenerated = Nothing, colVirtual = False})
+          let cols' = [if j == i then nc else cc | (j, cc) <- zip [0 ..] cols]
+              t1 = t {tblColumns = cols'}
+          if virtual
+            then do
+              when (colNotNull nc) $ do
+                rows <- validationScan t
+                ve <- virtualEval ctx t1
+                forM_ rows $ \vs -> do
+                  v <- ve i vs
+                  when (isNull v) $ throwIO (sqlError "23502" ("column \"" ++ colName c ++ "\" of relation \"" ++ tname ++ "\" contains null values"))
+              put t1
+            else do
+              gen <- prepareGenerated ctx t1
+              writeIORef scanned True
+              t' <- rewriteTable t1 cols' (tblPrimaryKey t) (gen Nothing)
+              unless (null (tblChecks t')) $ forM_ (treeEntries (tblRows t')) $ \e -> tableRowValues t' e >>= validateRow ctx t' {tblColumns = map (\cl -> cl {colNotNull = False}) (tblColumns t')}
+              put t'
         "drop_expression" -> do
           i <- colIdx t (fromMaybe "" (aaName a))
+          when (colVirtual (cols !! i)) $ throwIO (featureNotSupported "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns")
           if isJust (colGenerated (cols !! i))
             then put t {tblColumns = [if j == i then c {colGenerated = Nothing} else c | (j, c) <- zip [0 ..] cols]}
             else if aaIfExists a then pure (snap, tname) else throwIO (sqlError "55000" ("column \"" ++ colName (cols !! i) ++ "\" of relation \"" ++ tname ++ "\" is not a generated column"))
@@ -1146,10 +1174,13 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
         "set_not_null" -> do
           i <- colIdx t (fromMaybe "" (aaName a))
           rows <- scanAll t
-          when (any (\vs -> isNull (vs !! i)) rows) $ throwIO (sqlError "23502" ("column \"" ++ colName (cols !! i) ++ "\" of relation \"" ++ tname ++ "\" contains null values"))
+          ve <- virtualEval ctx t
+          vals <- forM rows $ \vs -> if colVirtual (cols !! i) then ve i vs else pure (vs !! i)
+          when (any isNull vals) $ throwIO (sqlError "23502" ("column \"" ++ colName (cols !! i) ++ "\" of relation \"" ++ tname ++ "\" contains null values"))
           put t {tblColumns = [if j == i then c {colNotNull = True} else c | (j, c) <- zip [0 ..] cols]}
         "add_constraint" -> do
           let Just c = aaConstraint a
+          virtualConstraintGuard cols c
           case conKind c of
             "check" -> do
               t' <- addCheck snap t c
@@ -1246,6 +1277,7 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
                 Nothing -> pure ncPlain
                 Just _ -> do
                   generatedColumn ctx tname ([colName c | c <- cols, isJust (colGenerated c)] ++ [cdName d]) (cols ++ [ncPlain]) (d, ncPlain)
+              mapM_ (virtualConstraintGuard (cols ++ [nc0])) [c {conColumns = [cdName d]} | c <- cdConstraints d, conKind c `elem` ["primary_key", "unique", "exclude", "foreign_key"]]
               let scratchSeqs = [q | q <- M.elems (snSequences tmp), Just (o, _) <- [seqOwner q], o == scratchName]
                   -- the owned sequence is named for the real table (<table>_<column>_seq), unless named
                   explicitSeq = cdIdentity d >>= idSequenceName
@@ -1265,9 +1297,12 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
               genNew <- prepareGenerated ctx t {tblColumns = [c {colGenerated = Nothing} | c <- cols] ++ [nc]}
               when (colNotNull nc && null newSeqs && isNothing (colDefault nc) && isNothing (colGenerated nc) && treeSize (tblRows t) > 0) $
                 throwIO (sqlError "23502" ("column \"" ++ colName nc ++ "\" of relation \"" ++ tname ++ "\" contains null values"))
+              virtNew <- virtualEval ctx t {tblColumns = cols ++ [nc]}
               t' <- rewriteTable t (cols ++ [nc]) (tblPrimaryKey t) (\vs -> do
                 v <- if isJust (colGenerated nc) then last <$> genNew Nothing (vs ++ [nullOf (colType nc)]) else exRun dflt m
-                when (colNotNull nc && isNull v) $ throwIO (sqlError "23502" ("column \"" ++ colName nc ++ "\" of relation \"" ++ tname ++ "\" contains null values"))
+                -- a virtual slot stays NULL; its NOT NULL evaluates the expression (§4.1)
+                vchk <- if colVirtual nc then virtNew (length cols) (vs ++ [v]) else pure v
+                when (colNotNull nc && isNull vchk) $ throwIO (sqlError "23502" ("column \"" ++ colName nc ++ "\" of relation \"" ++ tname ++ "\" contains null values"))
                 pure (vs ++ [v]))
               -- the rewrite read every row: a later validation in this statement reads the
               -- rewritten rows with no scan of its own (alter.md §2.6)
@@ -1353,10 +1388,21 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
         "type" -> do
           let Just n = aaName a
           i <- colIdx t n
-          when (isJust (colGenerated (cols !! i))) $
-            if isJust (aaExpr a)
-              then throwIO (sqlError "42611" "cannot specify USING when altering type of generated column")
-              else throwIO (featureNotSupported "ALTER COLUMN TYPE of a generated column is not supported yet")
+          when (isJust (colGenerated (cols !! i)) && isJust (aaExpr a)) $
+            throwIO (sqlError "42611" "cannot specify USING when altering type of generated column")
+          -- a generated column's expression must assign to the new type (generated-columns.md §6.4)
+          forM_ (colGenerated (cols !! i)) $ \(_, gex) -> do
+            r0' <- plainResolver ctx
+            newT0 <- resolveType r0' (fromMaybe (plainType "text") (aaType a))
+            when (colVirtual (cols !! i)) $ virtualTypeCheck n newT0
+            gframe <- newFrame
+            let plainCols = [cc {colVirtual = False} | cc <- cols]
+            gr <- newResolver [] (tableBindings t {tblColumns = plainCols} Nothing) gframe Nothing (queryHooks ctx) (Just m)
+            _ <- resolveAssignment gr gex newT0 `catch` \(e :: SqlError) ->
+              if errCode e == "42804"
+                then throwIO (sqlError "42804" ("generation expression for column \"" ++ n ++ "\" cannot be cast automatically to type " ++ typeName newT0))
+                else throwIO e
+            pure ()
           when (any (\c -> maybe False (\(_, ex) -> n `elem` columnNamesIn ex) (colGenerated c)) cols) $
             throwIO (featureNotSupported "cannot alter type of a column used by a generated column")
           colViews <- columnDependents snap t i
@@ -1491,7 +1537,10 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
       let types = map colType cols'
           t0 = t {tblColumns = cols', tblPrimaryKey = pk', tblRows = emptyTree pageSizeDefault (tableCodec types pk'), tblNextRowId = if null pk' then 0 else tblNextRowId t}
       newRows <- mapM f rows
-      forM_ newRows $ \vs -> forM_ (zip cols' vs) $ \(c, v) -> when (colNotNull c && isNull v) $ throwIO (sqlError "23502" ("column \"" ++ colName c ++ "\" of relation \"" ++ displayName (tblName t) ++ "\" contains null values"))
+      ve <- virtualEval ctx t0
+      forM_ newRows $ \vs -> forM_ (zip3 [0 ..] cols' vs) $ \(j, c, v0) -> when (colNotNull c) $ do
+       v <- if colVirtual c then ve j vs else pure v0
+       when (isNull v) $ throwIO (sqlError "23502" ("column \"" ++ colName c ++ "\" of relation \"" ++ displayName (tblName t) ++ "\" contains null values"))
       (tree, nextId) <- foldM (\(tr, rid) vs -> do
           key <- either throwIO pure (storageKey t0 vs rid)
           when (isJust (treeGet tr key)) $ throwIO (sqlError "23505" ("could not create unique index \"" ++ primaryKeyName (tblName t) ++ "\""))
@@ -1630,7 +1679,8 @@ newReturning ctx0 sc alias (Just ret) baseOld = do
     throwIO (sqlError "42712" "table name specified more than once")
   let oldVis = target /= oldA && not (newRenamed && newA == oldA)
       newVis = target /= newA && not (oldRenamed && oldA == newA)
-      colBindings q = [(binding [q] (colName c) (colType c)) {bQualifiedOnly = True, bColl = if collatable (colType c) then collImplicit (Just (colCollation c)) else collNone} | c <- tblColumns t]
+      -- old / new are NULL-extendable (generated-columns.md §5.3)
+      colBindings q = [b {bQualifiedOnly = True, bStats = Nothing, bWholeNullable = True} | b <- tableBindings t (Just q)]
   frame <- newFrame
   side <- case tsView sc of
     Nothing -> pure Nothing
@@ -2557,8 +2607,18 @@ insertRowK ctx fns t vals = do
 
 validateRow :: QCtx -> Table -> [Value] -> IO ()
 validateRow ctx t vals = do
-  forM_ (zip (tblColumns t) vals) $ \(c, v) ->
-    when (colNotNull c && isNull v) $ throwIO (sqlError "23502" ("null value in column \"" ++ colName c ++ "\" of relation \"" ++ displayName (tblName t) ++ "\" violates not-null constraint"))
+  -- a virtual NOT NULL column evaluates its expression over the row (generated-columns.md §3.1)
+  virt <-
+    if any (\c -> colVirtual c && colNotNull c) (tblColumns t)
+      then do
+        frame <- newFrame
+        r <- newResolver [] (tableBindings t Nothing) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+        setFrame frame vals
+        pure (\c -> resolve r (ColName [colName c]) Nothing >>= \e -> exRun e (qcMeter ctx))
+      else pure (\_ -> pure (nullOf tUnknown))
+  forM_ (zip (tblColumns t) vals) $ \(c, v0) -> when (colNotNull c) $ do
+    v <- if colVirtual c then virt c else pure v0
+    when (isNull v) $ throwIO (sqlError "23502" ("null value in column \"" ++ colName c ++ "\" of relation \"" ++ displayName (tblName t) ++ "\" violates not-null constraint"))
   unless (null (tblChecks t)) $ do
     frame <- newFrame
     r <- newResolver [] (tableBindings t Nothing) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
@@ -2689,6 +2749,7 @@ createIndex ctx snap st = do
       when (length (ciKeys st) /= 1) $ throwIO (featureNotSupported "a multi-column gist index is not supported yet")
     "gin" -> pure ()
     other -> throwIO (sqlError "42704" ("access method \"" ++ other ++ "\" does not exist"))
+  virtualIndexGuard t (map ikdExpr (ciKeys st) ++ maybe [] pure (ciWhere st))
   let m = qcMeter ctx
   frame <- newFrame
   r <- newResolver [] (tableBindings t Nothing) frame Nothing (queryHooks ctx) (Just m)
@@ -3033,13 +3094,70 @@ markStale before after = do
 generatedColumns :: QCtx -> Name -> [ColumnDef] -> [Column] -> IO [Column]
 generatedColumns ctx tname defs cols = do
   let genNames = [cdName d | d <- defs, isJust (cdGenerated d)]
+  -- every virtual column's type is checked before any generation expression (§2.4)
+  forM_ (zip defs cols) $ \(d, c) -> case cdGenerated d of
+    Just g | genStored g /= Just True -> virtualTypeCheck (colName c) (colType c)
+    _ -> pure ()
   forM (zip defs cols) (generatedColumn ctx tname genNames cols)
+
+-- | Nothing that persists a value derived from a virtual column (generated-columns.md §2.2): a key,
+-- a unique / exclusion constraint, or a foreign key's referencing column. A foreign key's writing
+-- action is §2.5's 42601 first.
+virtualConstraintGuard :: [Column] -> Constraint -> IO ()
+virtualConstraintGuard cols c = do
+  let virtualNames = [colName col | col <- cols, colVirtual col]
+      hits ns = any (`elem` virtualNames) ns
+      exprNames = concatMap (columnNamesIn . fst) (conExclude c) ++ maybe [] columnNamesIn (conExpr c)
+  case conKind c of
+    "primary_key" | hits (conColumns c) -> throwIO (featureNotSupported "primary keys on virtual generated columns are not supported")
+    "unique" | hits (conColumns c) -> throwIO (featureNotSupported "unique constraints on virtual generated columns are not supported")
+    "exclude" | hits (conColumns c ++ exprNames) -> throwIO (featureNotSupported "unique constraints on virtual generated columns are not supported")
+    "foreign_key" | hits (conColumns c) -> do
+      when (conOnUpdate c `elem` ["cascade", "set_null", "set_default"]) $ throwIO (syntaxError "invalid ON UPDATE action for foreign key constraint containing generated column")
+      when (conOnDelete c `elem` ["set_null", "set_default"]) $ throwIO (syntaxError "invalid ON DELETE action for foreign key constraint containing generated column")
+      throwIO (featureNotSupported "foreign key constraints on virtual generated columns are not supported")
+    _ -> pure ()
+
+-- | An index may not read a virtual column: a key column, an expression's column, or a predicate's (§2.2).
+virtualIndexGuard :: Table -> [Expr] -> IO ()
+virtualIndexGuard t es =
+  when (any (`elem` [colName c | c <- tblColumns t, colVirtual c]) (concatMap columnNamesIn es)) $
+    throwIO (featureNotSupported "indexes on virtual generated columns are not supported")
+
+-- | A virtual column's value over a row: its expansion evaluated (generated-columns.md §4.1).
+virtualEval :: QCtx -> Table -> IO (Int -> [Value] -> IO Value)
+virtualEval ctx t = do
+  frame <- newFrame
+  r <- newResolver [] (tableBindings t Nothing) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+  pure $ \i vals -> do
+    setFrame frame vals
+    e <- resolve r (ColName ["$slot", show i]) Nothing
+    exRun e (qcMeter ctx)
+
+-- | A virtual column may not have a user-defined type (generated-columns.md §2.1): a composite
+-- recurses into its fields (naming each), an array into its element, a range into its subtype.
+virtualTypeCheck :: Name -> SqlType -> IO ()
+virtualTypeCheck n t = do
+  case tKind t of
+    KComposite -> mapM_ (\f -> virtualTypeCheck (fieldName f) (fieldType f)) (tFields t)
+    KArray -> mapM_ (virtualTypeCheck n) (tElement t)
+    KRange -> mapM_ (virtualTypeCheck n) (tElement t)
+    _ -> pure ()
+  when (userDefinedType t) $ throwIO (featureNotSupported ("virtual generated column \"" ++ n ++ "\" cannot have a user-defined type"))
+
+-- | A composite type (a user-defined type, §2.1).
+userDefinedType :: SqlType -> Bool
+userDefinedType t = tKind t == KComposite
+
+-- | A type is or contains a user-defined type (§2.3 step 5's walk).
+usesUserDefinedType :: SqlType -> Bool
+usesUserDefinedType t = userDefinedType t || maybe False usesUserDefinedType (tElement t)
 
 generatedColumn :: QCtx -> Name -> [Name] -> [Column] -> (ColumnDef, Column) -> IO Column
 generatedColumn ctx tname genNames cols (d, c) = case cdGenerated d of
     Nothing -> pure c
     Just g -> do
-      unless (genStored g == Just True) $ throwIO (featureNotSupported "virtual generated columns are not supported")
+      let virtual = genStored g /= Just True
       when (any ((== "default") . conKind) (cdConstraints d)) $
         throwIO (syntaxError ("both default and generation expression specified for column \"" ++ cdName d ++ "\" of table \"" ++ tname ++ "\""))
       let (txt, ex) = case genExpr g of
@@ -3059,7 +3177,14 @@ generatedColumn ctx tname genNames cols (d, c) = case cdGenerated d of
           else throwIO e
       immutableCheck r "expression" ex `catch` \(e :: SqlError) ->
         if errCode e == "42P17" then throwIO (sqlError "42P17" "generation expression is not immutable") else throwIO e
-      pure c {colGenerated = Just (txt, ex)}
+      -- a virtual expression may not use a user-defined type (§2.3 step 5)
+      when (virtual && any (\n -> maybe False (usesUserDefinedType . colType) (lookupCol n)) (columnNamesIn ex)) $
+        throwIO (featureNotSupported "generation expression uses user-defined type")
+      pure c {colGenerated = Just (txt, ex), colVirtual = virtual}
+  where
+    lookupCol n = case [cc | cc <- cols, colName cc == n] of
+      (cc : _) -> Just cc
+      [] -> Nothing
 
 -- | The generation expression's structural pre-walk (§2 step 1).
 generationWalk :: Expr -> IO ()
@@ -3106,7 +3231,7 @@ prepareGenerated ctx t
   | otherwise = do
       frame <- newFrame
       r <- newResolver [] (tableBindings t Nothing) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
-      gens <- forM [(i, c, ex) | (i, c) <- zip [0 :: Int ..] (tblColumns t), Just (_, ex) <- [colGenerated c]] $ \(i, c, ex) -> do
+      gens <- forM [(i, c, ex) | (i, c) <- zip [0 :: Int ..] (tblColumns t), not (colVirtual c), Just (_, ex) <- [colGenerated c]] $ \(i, c, ex) -> do
         e <- resolveAssignment r ex (colType c)
         let refs = [j | n <- columnNamesIn ex, Just j <- [tableColumnIndex t n]]
         pure (i, c, e, refs)

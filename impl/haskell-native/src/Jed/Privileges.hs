@@ -201,6 +201,10 @@ needs catalog snap = stmtNeeds []
           ++ concat [exprNeeds [] (chkExpr c) | c <- tblChecks tb]
           ++ concat [exprNeeds [] e | c <- tblColumns tb, Just (_, e) <- [colGenerated c]]
 
+    -- a read evaluates its table's virtual columns' functions, referenced or not (generated-columns.md §5.6)
+    virtualNeeds n = case M.lookup n (snTables snap) of
+      Just tb -> [nd | c <- tblColumns tb, colVirtual c, Just (_, e) <- [colGenerated c], nd@("execute", _) <- exprNeeds [] e]
+      Nothing -> []
     -- a write through a view evaluates its chain's functions (views.md §15.4)
     viewNeeds t = case M.lookup t (snViews snap) of
       Just v | not (M.member t (snTables snap)) -> [nd | nd@("execute", _) <- stmtNeeds [] (viewQuery v)]
@@ -256,7 +260,7 @@ needs catalog snap = stmtNeeds []
         | [db, n0] <- qn, db `notElem` ["main", "temp"] -> [("select", attachKey db n0) | isRelation (attachKey db n0)]
         | otherwise ->
             let n = last qn
-             in [("select", n) | isRelation n] ++ case M.lookup n (snViews snap) of
+             in [("select", n) | isRelation n] ++ virtualNeeds n ++ case M.lookup n (snViews snap) of
                   -- a security_invoker view's body is checked against the reader too (views.md §9);
                   -- a definer view's body only for its functions
                   Just v | not (M.member n (snTables snap)) && invoker v -> stmtNeeds [] (viewQuery v)

@@ -599,7 +599,8 @@ tableP dir name = do
     cname <- pStr
     code <- p8
     fl <- p8
-    when (fl .&. 1 /= 0) $ pFail "reserved column flag"
+    -- bit0 generated_virtual (v62) only with bit7 is_generated
+    when (fl .&. 1 /= 0 && fl .&. 0x80 == 0) $ pFail "virtual without generated"
     when (fl .&. 4 /= 0 && fl .&. 8 /= 0) $ pFail "constant and expression default"
     when (fl .&. 0x20 /= 0 && fl .&. 0x10 == 0) $ pFail "identity_always without identity"
     when (fl .&. 0x10 /= 0 && (fl .&. 0x0A /= 0x0A)) $ pFail "identity flags"
@@ -609,6 +610,8 @@ tableP dir name = do
       TComposite _ -> when (fl .&. complementBits [1, 3, 7] /= 0) $ pFail "composite column flags"
       TArray _ -> when (fl .&. 0x34 /= 0) $ pFail "array column flags"
       TRange _ -> when (fl .&. 0x74 /= 0) $ pFail "range column flags"
+      TEnum _ -> when (fl .&. 1 /= 0) $ pFail "virtual enum column"
+      TDomain _ -> when (fl .&. 1 /= 0) $ pFail "virtual domain column"
       _ -> pure ()
     when (fl .&. 0x40 /= 0 && not (collatableDesc td)) $ pFail "collation on a non-text column"
     dv <- if fl .&. 4 /= 0 then Just <$> valueBytes td else pure Nothing

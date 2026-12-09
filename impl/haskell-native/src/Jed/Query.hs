@@ -28,7 +28,6 @@ module Jed.Query
   , defaultText
   , aggregateNames
   , collectAggregates
-  , substitute
   , recordDep
   , Rel (..)
   , planFrom
@@ -1383,6 +1382,9 @@ planJoin ctx l r kind on using natural = do
   when (kind == "full" && not (null usingCols)) $ throwIO (featureNotSupported "FULL JOIN with USING or NATURAL is not supported")
   forM_ usingCols $ \c -> do
     when (c `notElem` map bName lb || c `notElem` map bName rb) $ throwIO (undefinedColumn ("column \"" ++ c ++ "\" specified in USING clause does not exist"))
+    -- the merged-column machinery binds stored slots (generated-columns.md §12)
+    when (any (\b -> bName b == c && isJust (bGen b)) (lb ++ rb)) $
+      throwIO (featureNotSupported ("a USING or NATURAL join on virtual generated column \"" ++ c ++ "\" is not supported yet"))
   frame <- newFrame
   r0 <- newResolver (qcArgs ctx) (lb ++ rb) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
   -- each side's own column by position: an unlabeled side has no qualifier to name it by
@@ -1502,40 +1504,6 @@ collectAggregates e
       -- an inline window's keys belong to the query's grouped row (window.md §5.1)
       WindowCall _ (Just w) _ -> concatMap collectAggregates (children e ++ wsPartition w ++ map oExpr (wsOrder w))
       _ -> concatMap collectAggregates (children e)
-
--- | Replace subtrees with synthetic column names.
-substitute :: [(Expr, Expr)] -> Expr -> Expr
-substitute table e = case lookup e table of
-  Just r -> r
-  Nothing -> case e of
-    Unary op v -> Unary op (sub v)
-    Binary op a b -> Binary op (sub a) (sub b)
-    Cast v t -> Cast (sub v) t
-    Collate v n -> Collate (sub v) n
-    Call f -> Call f {fArgs = map sub (fArgs f)}
-    Conditional i arms o -> Conditional (fmap sub i) [(sub c, sub r) | (c, r) <- arms] (sub o)
-    Extrema k as -> Extrema k (map sub as)
-    In s vs q n -> In (sub s) (map sub vs) q n
-    Between s l h n -> Between (sub s) (sub l) (sub h) n
-    ArrayCtor vs q -> ArrayCtor (map sub vs) q
-    RowCtor vs -> RowCtor (map sub vs)
-    Access b subs -> Access (sub b) [Subscript (fmap sub lo) (fmap sub hi) sl | Subscript lo hi sl <- subs]
-    Field b n -> Field (sub b) n
-    Stored t x -> Stored t (sub x)
-    Quantified op s q a st -> Quantified op (sub s) q (fmap sub a) st
-    NamedArg n x -> NamedArg n (sub x)
-    Paren x -> Paren (sub x)
-    JsonSql j ->
-      JsonSql
-        j
-          { jsContext = sub (jsContext j)
-          , jsPassing = [p {jpValue = sub (jpValue p)} | p <- jsPassing j]
-          , jsOnEmpty = fmap (\b -> b {jbValue = fmap sub (jbValue b)}) (jsOnEmpty j)
-          , jsOnError = fmap (\b -> b {jbValue = fmap sub (jbValue b)}) (jsOnError j)
-          }
-    _ -> e
-  where
-    sub = substitute table
 
 -- | Expand `*` and `t.*` against the FROM bindings.
 expandItems :: [Binding] -> [Item] -> IO [Item]
@@ -2363,6 +2331,8 @@ planMultiFrom ctx frame froms edgeSyn = do
           [] -> ColName [c]
         conds = [Binary "=" (slotOf (length pad) leftBs c) (slotOf (length pad + length leftBs) rightBs c) | c <- cols]
     forM_ cols $ \c -> when (c `notElem` map bName leftBs || c `notElem` map bName rightBs) $ throwIO (undefinedColumn ("column \"" ++ c ++ "\" specified in USING clause does not exist"))
+    forM_ cols $ \c -> when (any (\b -> bName b == c && isJust (bGen b)) (leftBs ++ rightBs)) $
+      throwIO (featureNotSupported ("a USING or NATURAL join on virtual generated column \"" ++ c ++ "\" is not supported yet"))
     r0 <- newResolver (qcArgs ctx) prefixBindings frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
     let movedOf e = case e of
           Binary "and" a b -> movedOf a ++ movedOf b
@@ -4965,7 +4935,7 @@ catalogNames = ["jed_tables", "jed_columns", "jed_indexes", "jed_constraints", "
 catalogColumns :: Name -> [(Name, SqlType)]
 catalogColumns = \case
   "jed_tables" -> [("name", tText)]
-  "jed_columns" -> [("table_name", tText), ("name", tText), ("ordinal", tI32), ("type", tText), ("not_null", tBool), ("pk_ordinal", tI32), ("column_default", tText), ("identity_generation", tText), ("generation_expression", tText)]
+  "jed_columns" -> [("table_name", tText), ("name", tText), ("ordinal", tI32), ("type", tText), ("not_null", tBool), ("pk_ordinal", tI32), ("column_default", tText), ("identity_generation", tText), ("generation_expression", tText), ("generation_kind", tText)]
   "jed_indexes" -> [("name", tText), ("table_name", tText), ("columns", tArray tText), ("is_unique", tBool), ("method", tText), ("predicate", tText), ("descending", tArray tBool), ("nulls_first", tArray tBool)]
   "jed_constraints" -> [("name", tText), ("table_name", tText), ("type", tText), ("columns", tArray tText), ("expression", tText), ("ref_table", tText), ("ref_columns", tArray tText), ("operators", tArray tText), ("match_type", tText)]
   "jed_sequences" -> [("name", tText), ("start_value", tI64), ("min_value", tI64), ("max_value", tI64), ("increment_by", tI64), ("cycle", tBool), ("cache_size", tI64), ("last_value", tI64), ("owned_by_table", tText), ("owned_by_column", tText)]
@@ -4990,7 +4960,7 @@ catalogRelation name
           viewRows <- fmap concat . forM views $ \v -> do
             p <- planStatement ctx {qcCtes = M.empty, qcOuter = Nothing, qcSnapshot = fromMaybe (qcSnapshot ctx) (qcCatalogBase ctx)} (viewQuery v)
             pure
-              [ [vText (viewName v), vText (vcName vc), i32 i, vText (typeName (if tKind ty == KUnknown then tText else ty)), vBool False, nullOf tI32, maybe (nullOf tText) vText (vcDefault vc), nullOf tText, nullOf tText]
+              [ [vText (viewName v), vText (vcName vc), i32 i, vText (typeName (if tKind ty == KUnknown then tText else ty)), vBool False, nullOf tI32, maybe (nullOf tText) vText (vcDefault vc), nullOf tText, nullOf tText, nullOf tText]
               | (i, vc, ty) <- zip3 [1 ..] (viewColumns v) (plTypes p)
               ]
           pure . pure $
@@ -4999,6 +4969,7 @@ catalogRelation name
               , maybe (nullOf tText) vText (colDefault c >>= defaultText)
               , case colIdentity c of 2 -> vText "ALWAYS"; 1 -> vText "BY DEFAULT"; _ -> nullOf tText
               , maybe (nullOf tText) (vText . fst) (colGenerated c)
+              , if isJust (colGenerated c) then vText (if colVirtual c then "VIRTUAL" else "STORED") else nullOf tText
               ]
             | t <- tables
             , (i, c) <- zip [1 ..] (tblColumns t)

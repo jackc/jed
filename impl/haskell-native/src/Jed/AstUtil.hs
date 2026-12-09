@@ -10,6 +10,7 @@ module Jed.AstUtil
   , conjuncts
   , andExpr
   , outputName
+  , substitute
   ) where
 
 import Jed.Ast
@@ -88,3 +89,37 @@ outputName = \case
   Extrema k _ -> k
   Stored _ e -> outputName e
   _ -> "?column?"
+
+-- | Replace subtrees with synthetic column names.
+substitute :: [(Expr, Expr)] -> Expr -> Expr
+substitute table e = case lookup e table of
+  Just r -> r
+  Nothing -> case e of
+    Unary op v -> Unary op (sub v)
+    Binary op a b -> Binary op (sub a) (sub b)
+    Cast v t -> Cast (sub v) t
+    Collate v n -> Collate (sub v) n
+    Call f -> Call f {fArgs = map sub (fArgs f)}
+    Conditional i arms o -> Conditional (fmap sub i) [(sub c, sub r) | (c, r) <- arms] (sub o)
+    Extrema k as -> Extrema k (map sub as)
+    In s vs q n -> In (sub s) (map sub vs) q n
+    Between s l h n -> Between (sub s) (sub l) (sub h) n
+    ArrayCtor vs q -> ArrayCtor (map sub vs) q
+    RowCtor vs -> RowCtor (map sub vs)
+    Access b subs -> Access (sub b) [Subscript (fmap sub lo) (fmap sub hi) sl | Subscript lo hi sl <- subs]
+    Field b n -> Field (sub b) n
+    Stored t x -> Stored t (sub x)
+    Quantified op s q a st -> Quantified op (sub s) q (fmap sub a) st
+    NamedArg n x -> NamedArg n (sub x)
+    Paren x -> Paren (sub x)
+    JsonSql j ->
+      JsonSql
+        j
+          { jsContext = sub (jsContext j)
+          , jsPassing = [p {jpValue = sub (jpValue p)} | p <- jsPassing j]
+          , jsOnEmpty = fmap (\b -> b {jbValue = fmap sub (jbValue b)}) (jsOnEmpty j)
+          , jsOnError = fmap (\b -> b {jbValue = fmap sub (jbValue b)}) (jsOnError j)
+          }
+    _ -> e
+  where
+    sub = substitute table

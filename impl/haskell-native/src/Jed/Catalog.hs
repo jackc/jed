@@ -62,7 +62,8 @@ data Column = Column
   , colDefault :: Maybe DefaultValue
   , colIdentity :: Int -- ^ 0 none, 1 by default, 2 always
   , colCollation :: String
-  , colGenerated :: Maybe (String, Expr) -- ^ stored generated column expression
+  , colGenerated :: Maybe (String, Expr) -- ^ generated column expression
+  , colVirtual :: Bool -- ^ a VIRTUAL generated column: its slot stays NULL, a reference reads the expression (generated-columns.md §5)
   }
 
 data Check = Check {chkName :: Name, chkText :: String, chkExpr :: Expr}
@@ -277,7 +278,21 @@ tableBindings t alias =
       { bColl = if collatable (colType c) then collImplicit (Just (colCollation c)) else collNone
       , bWholeName = colName c
       , bWholeNotNull = colNotNull c
-      , bStats = fmap (\st -> st {stRel = [maybe (displayName (tblName t)) id alias]}) (columnStat t i)
+      , bStats = if colVirtual c then Nothing else fmap (\st -> st {stRel = [maybe (displayName (tblName t)) id alias]}) (columnStat t i)
+      , bGen = case colGenerated c of
+          Just (_, ex) | colVirtual c ->
+            Just
+              GenInfo
+                { giNames = map colName (tblColumns t)
+                , giTable = displayName (tblName t)
+                , giOrd = i
+                , giType = colType c
+                , giExpr = ex
+                , giGuard = case [j | (j, cc) <- zip [0 ..] (tblColumns t), colNotNull cc, not (colVirtual cc)] of
+                    (j : _) -> Just j
+                    [] -> Nothing
+                }
+          _ -> Nothing
       }
   | (i, c) <- zip [0 ..] (tblColumns t)
   ]

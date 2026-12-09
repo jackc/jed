@@ -470,6 +470,8 @@ lookupName r parts = do
 lookup' :: Resolver -> [Name] -> Bool -> IO (Maybe Expression)
 lookup' r parts wholeRow
   -- `*` expansion's positional reference to one of several same-named columns
+  | ["$slot", k] <- parts, [(i, "")] <- reads k, i < length (rBindings r), Just gi <- bGen (rBindings r !! i), virtualLaidOut r i gi =
+      Just <$> expandVirtual r i (rBindings r !! i) gi
   | ["$slot", k] <- parts, [(i, "")] <- reads k, i < length (rBindings r) = do
       let b = rBindings r !! i
       markTouched r i
@@ -537,10 +539,12 @@ lookup' r parts wholeRow
                     then throwIO (sqlError "42P10" "invalid reference to FROM-clause entry for table")
                     else throwIO (sqlError "42702" ("column reference \"" ++ lastName ++ "\" is ambiguous"))
               when (IS.member i (rForbidden r)) $ throwIO (sqlError "42P10" "invalid reference to FROM-clause entry for table")
-              markTouched r i
               let b = rBindings r !! i
+              -- a virtual generated column reads only the columns its expression reads
+              unless (isJust (bGen b) && virtualLaidOut r i (maybe undefined id (bGen b)) && IM.notMember i (rVirtual r)) $ markTouched r i
               case IM.lookup i (rVirtual r) of
                 Just act -> Just <$> act
+                Nothing | Just gi <- bGen b, virtualLaidOut r i gi -> Just <$> expandVirtual r i b gi
                 Nothing -> do
                   forM_ (rMeter r) $ \m -> traceBinding m ("L " ++ show (bQualifier b) ++ " " ++ bName b)
                   pure (Just (Expression (bType b) (\_ -> readSlot (rFrame r) i) False (bColl b) Nothing (NColumn i) Nothing (bStats b) Nothing))
@@ -570,6 +574,71 @@ lookup' r parts wholeRow
         known <- anyScopeKnows r prefix
         unless known $ throwIO (undefinedTable ("missing FROM-clause entry for table \"" ++ joinDots prefix ++ "\""))
       pure Nothing
+
+-- | A virtual generated column's reference: its generation expression over the same relation
+-- instance (the relation's columns by catalog position), coerced to the column's type when the type
+-- differs or carries a typmod (generated-columns.md §5.1, §5.2); on a relation an outer join may
+-- NULL-extend, guarded unless null-propagating (§5.3).
+expandVirtual :: Resolver -> Int -> Binding -> GenInfo -> IO Expression
+expandVirtual r i b gi = do
+  let base = i - giOrd gi
+      slotOf j = ColName ["$slot", show (base + j)]
+      table = concat [[(ColName [n], slotOf j), (ColName [giTable gi, n], slotOf j)] | (j, n) <- zip [0 :: Int ..] (giNames gi)]
+      body = case giExpr gi of
+        Stored _ x -> x
+        x -> x
+      ex = substitute table body
+      ty = giType gi
+  src <- resolve r ex (Just ty)
+  let needsCoerce = exType src /= ty || withoutModifiers ty /= ty
+      coerced
+        | not needsCoerce = src
+        | otherwise =
+            (mkExpr ty $ \m -> do
+                operation m
+                v <- exRun src m
+                case vDatum v of
+                  DText str | tKind ty == KText && tMaxLength ty >= 0 && length str > tMaxLength ty -> do
+                    let (keep, rest) = splitAt (tMaxLength ty) str
+                    unless (all (== ' ') rest) $ throwIO (sqlError "22001" ("value too long for type character varying(" ++ show (tMaxLength ty) ++ ")"))
+                    pure (Value ty (DText keep))
+                  _ -> castValue (Just m) v ty)
+              {exNode = NAdmitted "cast" [src], exColl = bColl b}
+  if not (bWholeNullable b) || nullPropagating body
+    then pure coerced
+    else case giGuard gi of
+      Just g -> do
+        let gslot = base + g
+        markTouched r gslot
+        pure
+          (mkExpr ty $ \m -> do
+              operation m
+              operation m
+              gv <- readSlot (rFrame r) gslot
+              if isNull gv then pure (nullOf ty) else exRun coerced m)
+            {exNode = NAdmitted "case" [coerced], exColl = bColl b}
+      Nothing ->
+        throwIO
+          (featureNotSupported ("cannot read virtual generated column \"" ++ bName b ++ "\" of a relation an outer join may NULL-extend"))
+
+-- | The binding's relation lies in the frame as its table's columns, contiguous in catalog order.
+virtualLaidOut :: Resolver -> Int -> GenInfo -> Bool
+virtualLaidOut r i gi =
+  let base = i - giOrd gi
+      bs = rBindings r
+      n = length (giNames gi)
+   in base >= 0 && base + n <= length bs && and [bWholeName (bs !! (base + j)) == nm | (j, nm) <- zip [0 ..] (giNames gi)]
+
+-- | NULL whenever every column it reads is NULL, by the syntactic rule of generated-columns.md §5.3.
+nullPropagating :: Expr -> Bool
+nullPropagating e = case e of
+  ColName _ -> True
+  Paren x -> nullPropagating x
+  Stored _ x -> nullPropagating x
+  Cast x _ -> nullPropagating x
+  Unary op x | op `elem` ["-", "+"] -> nullPropagating x
+  Binary op x y | op `elem` ["+", "-", "*", "/", "%", "=", "<>", "!=", "<", "<=", ">", ">="] -> nullPropagating x || nullPropagating y
+  _ -> False
 
 anyScopeKnows :: Resolver -> [Name] -> IO Bool
 anyScopeKnows r prefix = do
