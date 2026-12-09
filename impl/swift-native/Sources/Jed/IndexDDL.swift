@@ -67,7 +67,6 @@ extension CatalogDDL {
         } else if kind == 2 {
             guard !definition.unique else { throw JedError("0A000", "access method gist does not support unique indexes") }
             guard keys.count == 1 || replacing != nil else { throw JedError("0A000", "a multi-column gist index is not supported yet") }
-            guard settings.targetDomain != DomainNames.temporary else { throw JedError("0A000", "GiST indexes on temporary tables are not supported") }
         }
         if DomainNames.isAttachment(settings.targetDomain), kind != 0 { throw JedError("0A000", "non-btree indexes on attachments are not yet supported") }
         var predicate: CatalogExpression?
