@@ -4478,9 +4478,13 @@ resolveWindow sel r call = case call of
     -- a window key may not reference an enclosing query's column (deferred, 0A000)
     outerBefore <- readIORef (rOuterReference r)
     writeIORef (rOuterReference r) False
-    part <- forM (wsPartition spec) $ \k -> resolveFolded r k Nothing
+    part <- forM (wsPartition spec) $ \k -> do
+      e <- resolveFolded r k Nothing
+      either throwIO pure (requireComparable (exType e))
+      pure e
     ords <- forM (wsOrder spec) $ \o -> do
       k <- resolveFolded r (oExpr o) Nothing
+      either throwIO pure (requireComparable (exType k))
       pure (k, oDesc o, fromMaybe (oDesc o) (oNullsFirst o))
     keyOuter <- readIORef (rOuterReference r)
     writeIORef (rOuterReference r) (outerBefore || keyOuter)
