@@ -72,7 +72,7 @@ module JedNative
       if predicate
         expression = plan_filter(predicate, scope)
         detail = @explain_options[:verbose] ? "filter=#{plan_expression(expression)}" : "conjuncts=#{conjunctions(expression).length}"
-        node = plan_node('Filter', detail, estimate_predicate(node.rows, expression), node.cost + node.rows * expression_work(expression), [node], :filter)
+        node = plan_node('Filter', detail, estimate_join_rows(node.rows, expression, scope, original), node.cost + node.rows * expression_work(expression), [node], :filter)
       end
       join_plan_output(node, statement, scope, false)
     end

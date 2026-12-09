@@ -69,7 +69,8 @@ module JedNative
       if plan[:filter]
         expression = plan[:filter]
         detail = @explain_options[:verbose] ? "filter=#{plan_expression(plan_filter(filter, original_scope))}" : "conjuncts=#{conjunctions(expression).length}"
-        node = plan_node('Filter', detail, estimate_predicate(node.rows, expression), node.cost + node.rows * expression_work(expression), [node], :filter)
+        rows = plan[:scope] ? estimate_join_rows(node.rows, expression, plan[:scope], plan[:sources]) : estimate_predicate(node.rows, expression)
+        node = plan_node('Filter', detail, rows, node.cost + node.rows * expression_work(expression), [node], :filter)
       end
       projections = expand_stars(statement[:columns], original_scope)
       outputs = projections.map { |projection| fold_constants(plan_compile(projection[:expr], original_scope)) }

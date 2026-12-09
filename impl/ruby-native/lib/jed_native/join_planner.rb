@@ -78,7 +78,7 @@ module JedNative
         base = { reverse: outer_index == 1, outer: outer.merge(native_access_plan: scans[outer_index]),
                  inner: inner.merge(native_access_plan: scans[inner_index], native_original_on: original, native_join_where: second[:native_join_where]),
                  ordered: ordered, target: target, rows: output_rows, join_rows: estimate_join_rows(visited, on, scope, sources), output_count: output_work, scans: [scans[outer_index], scans[inner_index]],
-                 on: on, filter: filter, sources: [outer, inner] }
+                 on: on, filter: filter, sources: [outer, inner], scope: scope }
         candidates << base.merge(algorithm: :nested, cost: nested)
         if (keys = hash_join_keys(gate, scopes[outer_index].length, costed: true))
           bytes = keys.sum { |_, _, type| FileFormat::STORAGE_WIDTH.fetch(type, 1) }
@@ -132,13 +132,22 @@ module JedNative
 
     def estimate_join_rows(rows, expression, scope, sources)
       return rows unless expression
+      unless expression.kind == :binary && expression.value == '=' && expression.args.all? { |term| term.kind == :column }
+        # A subtree whose columns all belong to one base relation is priced by that relation's
+        # statistics (estimator.md §10.1); a left-deep OR chain then prices each owned prefix so.
+        owned = estimate_owned_rows(rows, expression, scope, sources)
+        return owned if owned
+      end
       if expression.kind == :binary && expression.value == 'and'
         return expression.args.reduce(rows) { |count, term| estimate_join_rows(count, term, scope, sources) }
       end
       if expression.kind == :binary && expression.value == 'or'
         return [rows, expression.args.sum { |term| estimate_join_rows(rows, term, scope, sources) }].min
       end
-      if expression.kind == :binary && expression.value == '=' && expression.args.all? { |term| term.kind == :column }
+      # The NDV join rule reads two different relations' columns; two of one relation are that
+      # relation's own predicate (estimator.md §10.1).
+      if expression.kind == :binary && expression.value == '=' && expression.args.all? { |term| term.kind == :column } &&
+         expression.args.map { |term| scope[term.value]&.dig(:table) }.uniq.length == 2
         facts = expression.args.map do |term|
           column = scope[term.value]
           source = sources.find { |input| (input[:alias] || input[:name]) == column[:table] }
@@ -154,6 +163,77 @@ module JedNative
         end
       end
       estimate_predicate(rows, expression)
+    end
+
+    OWNER_KINDS = %i[column literal param binary unary quantified].freeze
+
+    # The rows of `expression` over `rows` joined pairs when one analyzed base relation owns it: its
+    # columns, reached through comparisons, AND / OR, NOT / IS NULL and quantified comparisons, all
+    # read that relation. nil otherwise.
+    def estimate_owned_rows(rows, expression, scope, sources)
+      owner = nil
+      pending = [expression]
+      until pending.empty?
+        node = pending.pop
+        next unless OWNER_KINDS.include?(node.kind)
+        if node.kind == :column
+          column = scope[node.value]
+          label = column && column[:table]
+          return nil unless label
+          return nil if owner && owner != label
+          owner = label
+        else
+          pending.concat((node.args || []).grep(Expression))
+        end
+      end
+      return nil unless owner
+      source = sources.find { |input| (input[:alias] || input[:name]) == owner }
+      stored = source && source[:kind] == :table && @tables[source[:name]]
+      return nil unless stored && stored[:storage_statistics]&.any?
+      ordinals = {}
+      scope.each_with_index do |column, index|
+        next unless column[:table] == owner
+        ordinal = stored[:columns].index { |entry| entry[:name] == column[:name] }
+        ordinals[index] = ordinal if ordinal
+      end
+      local = owned_expression(expression, ordinals)
+      return nil unless local
+      previous = @native_estimate_table
+      begin
+        @native_estimate_table = stored
+        estimate = statistics_predicate(local, stored)
+      ensure
+        @native_estimate_table = previous
+      end
+      estimate && estimate_scale(rows, estimate, stored[:rows].length)
+    end
+
+    # The expression with its owner's column slots renumbered to the base table's ordinals (an
+    # explicit stack: an IN list's chain must not recurse per element).
+    def owned_expression(root, ordinals)
+      copies = {}.compare_by_identity
+      pending = [[root, false]]
+      until pending.empty?
+        node, visited = pending.pop
+        next if copies.key?(node)
+        if node.kind == :column
+          return nil unless ordinals.key?(node.value)
+          copies[node] = node.dup.tap { |copy| copy.value = ordinals[node.value] }
+          next
+        end
+        children = node.args.is_a?(Array) ? node.args.grep(Expression) : []
+        if visited || children.empty?
+          copy = node.dup
+          copy.args = node.args.map { |argument| argument.is_a?(Expression) ? copies.fetch(argument) : argument } if node.args.is_a?(Array)
+          flag = node.instance_variable_get(:@native_in_list)
+          copy.instance_variable_set(:@native_in_list, flag) if flag
+          copies[node] = copy
+        else
+          pending << [node, true]
+          children.each { |child| pending << [child, false] }
+        end
+      end
+      copies[root]
     end
 
     def join_unbound_terms(expression, index, width)

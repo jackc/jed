@@ -216,7 +216,7 @@ module JedNative
       state = state.merge(steps: state[:steps].map(&:dup))
       scope = state[:order].flat_map { |ordinal| context[:scopes][ordinal] }
       filter = context[:where] && compile_filter(context[:where], scope)
-      output = [state[:rows], estimate_predicate(state[:logical], filter)].min
+      output = [state[:rows], estimate_join_rows(state[:logical], filter, scope, context[:sources])].min
       if state[:ordered]
         target = join_window_target(context[:statement])
         step = state[:steps].last
@@ -229,6 +229,7 @@ module JedNative
       end
       state[:join_cost] = state[:cost]
       state[:output_rows] = output
+      state[:estimate_sources] = context[:sources]
       state[:cost] += state[:rows] * expression_work(filter) + output
       state
     end
