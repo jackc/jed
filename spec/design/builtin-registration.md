@@ -1,6 +1,7 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: proposed (2026-12-09); D1 and D3–D11 decided 2026-12-09 (D3 revised), the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
+> **Status: decided (2026-12-09), not built.** An audit (§1) and a design (§2–§6). Every decision
+> of §4 was reviewed and decided on 2026-12-09; most were refined or revised from the first proposal.
 > Nothing here is built. The contract docs describe what the cores do today; §7's steps would
 > change them, each in the same change as its code.
 >
@@ -123,13 +124,14 @@ a byte string) into an error where the mistake is made. A result is checked agai
 type as any value of that type is (the class's range, the type's own apply step), so `int64_add`
 over a narrower host type still raises that type's out-of-range error. The kernel catalog is shared
 data (`spec/functions/kernels.toml`, codegen'd per core like catalog.toml), so every core accepts
-the same names with the same contracts (§4 D3).
+the same names with the same contracts and the same declared facts (§4 D2, D3).
 
 **Properties are declared, not inferred from origin.** Every fact the planner, the meter, the
 estimator or the persistence layer reads about a built-in becomes a registration field with a
 conservative default, and every rule reads the field (§3.3). A host may declare the same facts;
 when it declares them falsely, it owns the consequence, as CLAUDE.md §13 already says of host
-extensions (§4 D2).
+extensions. A registration naming an engine kernel takes the kernel's facts from the kernel
+catalog, and a stronger claim is rejected, so for those jed vouches (§4 D2).
 
 **catalog.toml stays the source of jed's registrations.** The data-over-code rule (CLAUDE.md §5)
 holds: per-core codegen turns catalog.toml, casts.toml and scalars.toml into the body of
@@ -324,8 +326,8 @@ so.
 
 ## 4. Decisions
 
-Each is a guarantee that exists today *because* origin is distinguished. Recommendations are
-marked; D4 is decided, the rest are not.
+Each is a guarantee that exists today *because* origin is distinguished. All were decided on
+2026-12-09; each entry states the decision, its reason and the alternatives rejected.
 
 - **D1. Precedence — decided 2026-12-09: component order.** Precedence is ordered by component,
   not by single registration: unknown-argument resolution needs a group of candidates to decide
@@ -356,12 +358,32 @@ marked; D4 is decided, the rest are not.
   calls, persisted views and `CHECK`s included; PostgreSQL protects only identical signatures, by
   searching `pg_catalog` first), and ordering single registrations (fails the `f(text)` capture
   above).
-- **D2. Who vouches.** *Recommended: the registrant.* A host may declare `traps = false`, safe to
-  discard, a selectivity class or a size-scaled cost, and the planner trusts it; a false
-  declaration is the host's bug (CLAUDE.md §13 binds jed's own surface only; extensibility.md §2).
-  The alternative reserves planner-moving facts for jed's own registrations, which keeps a
-  permanent built-in-only capability.
-- **D3. Kernels.** *Recommended: a public catalog of named engine kernels* (§2, §3.2 item 5). A
+- **D2. Who vouches — decided 2026-12-09: the registrant, except where jed can.** The declared
+  facts of §3.3 (`traps`, `preserves_equality`, volatility and the discard safety it implies, a
+  selectivity class, a cardinality estimate, the declared cost) are trusted by the planner, the
+  estimator and the meter whoever declares them.
+  - **A callback's facts** are the registrant's to vouch for, with the conservative defaults: may
+    trap, does not preserve equality, `volatile` unless declared otherwise, an opaque selectivity.
+    A false claim is the registrant's bug (CLAUDE.md §13 binds jed's own surface only;
+    extensibility.md §2), and its damage stays in the statements that call the registration: a
+    false `traps = false` can raise an error ahead of a guard the query as written evaluates first;
+    a false `preserves_equality` can push a conjunct into a grouped, `DISTINCT`, windowed or
+    set-operation body and split rows that should match (planner.md §3.5), a wrong result; a false
+    volatility runs a call speculatively or once; a false estimate picks a worse plan; a false cost
+    mis-charges the host's own work. None is memory-unsafe, since a callback is arbitrary code
+    already, and none makes the cores diverge, since declarations are data read alike. Hosts are
+    trusted this way today with volatility, cost, a custom equality, order or key, and a GiST
+    `consistent`.
+  - **An engine kernel's facts** are jed's. The kernel catalog (`kernels.toml`, D3) records each
+    kernel's own facts; a registration naming the kernel takes them as its defaults, and a claim
+    stronger than the kernel's (`traps = false` on `int64_add`, which overflows) is `22023` at
+    registration, part of D3's contract check. So a built-in, and a host registration that names an
+    engine kernel, carries facts jed vouches for.
+  Rejected: reserving planner-moving facts for jed's own registrations (a permanent built-in-only
+  capability: a host `inet` function could never push down or estimate as a built-in does), and
+  run-time checks of claims (only `traps` is observable, after the reordering it licensed; a
+  possible later diagnostic, not a guarantee).
+- **D3. Kernels — decided 2026-12-09: a public catalog of named engine kernels** (§2, §3.2 item 5). A
   registration's kernel is a callback or the name of an engine kernel, for jed's routine and a host
   alike, checked against the kernel's declared contract at registration (`22023`). `registerBuiltins`
   and a host make the same call, and a host type of a built-in's layout class can reuse its inlined
