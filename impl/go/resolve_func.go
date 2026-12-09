@@ -4673,7 +4673,9 @@ func (r *hostRegistry) genericFunction(id int) *hostFuncEntry {
 // genericCall is a chosen generic candidate's per-call types: the types its arguments convert to and
 // its result type (adoptGeneric).
 type genericCall struct {
-	sigs   []hostSigType
+	sigs []hostSigType
+	// ctys is each argument's type after conversion (call order), as the kernel receives it.
+	ctys   []resolvedType
 	result resolvedType
 }
 
@@ -4764,11 +4766,11 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 	}
 	id := ids[k]
 	if g := slices.Index(genIDs, id); g >= 0 {
-		_, sigs, result, err := adoptGeneric(s, fc, genOf(id), gens[g], cargs, rargs, tys, ag, params)
+		ctys, sigs, result, err := adoptGeneric(s, fc, genOf(id), gens[g], cargs, rargs, tys, ag, params)
 		if err != nil {
 			return 0, nil, false, err
 		}
-		return id, &genericCall{sigs: sigs, result: result}, true, nil
+		return id, &genericCall{sigs: sigs, ctys: ctys, result: result}, true, nil
 	}
 	for i, slot := range sigOf(id) {
 		if !unknown[i] {
@@ -5184,7 +5186,7 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 		if err != nil {
 			return coercedCandidate{}, nil, false, err
 		}
-		chosen.call = &genericCall{sigs: sigs, result: result}
+		chosen.call = &genericCall{sigs: sigs, ctys: ctys, result: result}
 		return chosen, ctys, true, nil
 	}
 	// Adopt the coerced types. A bare numeric constant is resolved again in its slot's type (an f64

@@ -30,6 +30,9 @@ const (
 	slotAnyCompatibleArray
 	slotAnyRange
 	slotAnyEnum
+	// slotAny is PostgreSQL's "any" (extensibility.md §4.2.8): one argument of any type, passed as
+	// it is, bound to nothing; as a VARIADIC parameter, any number of them, each its own argument.
+	slotAny
 )
 
 // familySlotPrefix spells a family slot: "family:integer". The family names are scalars.toml's; the
@@ -93,6 +96,8 @@ func polymorphicSlotName(k hostSlotKind) string {
 		return "anyrange"
 	case slotAnyEnum:
 		return "anyenum"
+	case slotAny:
+		return "any"
 	}
 	return ""
 }
@@ -113,6 +118,8 @@ func polymorphicSlotKind(name string) (hostSlotKind, bool) {
 		return slotAnyRange, true
 	case "anyenum":
 		return slotAnyEnum, true
+	case "any":
+		return slotAny, true
 	}
 	return 0, false
 }
@@ -260,6 +267,8 @@ func (b *EnvironmentBuilder) parseHostResult(fn, name string, slots []hostSlot) 
 		return hostResultRule{kind: resultSameAs, arg: n - 1}, nil
 	case strings.HasPrefix(name, familySlotPrefix):
 		return hostResultRule{}, invalid("a family is not a result type; declare promoted or same_as_input")
+	case name == "any":
+		return hostResultRule{}, invalid(`"any" is not a result type; declare same_as_input to return an "any" argument's type`)
 	}
 	if k, ok := polymorphicSlotKind(name); ok {
 		has := func(pred func(hostSlot) bool) bool {
@@ -448,11 +457,18 @@ func bindGeneric(reg *hostRegistry, fn *hostFuncEntry, args []callArg, retry boo
 	b := genericBinding{target: make([]resolvedType, n), set: make([]bool, n), casts: make([]*hostCastEntry, n), unknown: make([]bool, n)}
 	for i, a := range args {
 		sl := fn.slots[i]
-		b.unknown[i] = a.src.kind == argUnknown || (a.literal && (retry || sl.polymorphic()))
+		// A bare string literal is text to an "any" slot, as to jed's own concat (functions.md §9.1):
+		// unknown only in the literal retry.
+		b.unknown[i] = a.src.kind == argUnknown || (a.literal && (retry || (sl.polymorphic() && sl.kind != slotAny)))
 	}
 	// Concrete and family slots, position by position.
 	for i, a := range args {
 		sl := fn.slots[i]
+		if sl.kind == slotAny && !b.unknown[i] {
+			// "any" takes the argument as it is, at no cost, and never counts as an exact match.
+			b.target[i], b.set[i] = a.ty, true
+			continue
+		}
 		if sl.polymorphic() {
 			continue
 		}
@@ -809,6 +825,14 @@ func adoptGeneric(s *scope, fc *funcCallExpr, fn *hostFuncEntry, b genericBindin
 					return nil, nil, resolvedType{}, err
 				}
 				target = t
+			case slotAny:
+				// An unknown argument in an "any" slot: a bare NULL (or string literal, in the literal
+				// retry) is text, as jed's own concat reads one; a bare $N stays undetermined, 42P18
+				// when the statement's parameter types are settled, as PostgreSQL leaves it.
+				if fc.Args[i].Kind == exprParam {
+					continue
+				}
+				target = resolvedType{kind: rtText}
 			default:
 				// An unknown argument in a concrete or family slot takes the slot's type, a family its
 				// parameter type (functions.md §9.1).

@@ -2113,6 +2113,11 @@ func (b *EnvironmentBuilder) RegisterCast(source, target, function string, conte
 		// builtin-registration.md §3.5 item 3's, not built.
 		return newError(FeatureNotSupported, fmt.Sprintf("function %s names an engine kernel, which cannot back a registered cast yet", function))
 	}
+	if b.functions[fn].prepare != nil {
+		// A cast is applied where no call is resolved as a call (extensibility.md §4.2.8): its
+		// prepare hook would have nowhere to run.
+		return newError(FeatureNotSupported, fmt.Sprintf("function %s has a prepare hook, which cannot back a registered cast", function))
+	}
 	exists := false
 	if _, ok := preloadedCasts[castKeyOf(src, dst)]; ok {
 		exists = true

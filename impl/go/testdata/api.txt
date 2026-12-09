@@ -193,6 +193,12 @@ const TransactionResolutionUnknown SQLState
 const TxFailed TxStatus
 const TxIdle TxStatus
 const TxOpen TxStatus
+const TypeKindArray TypeKind
+const TypeKindComposite TypeKind
+const TypeKindEnum TypeKind
+const TypeKindRange TypeKind
+const TypeKindScalar TypeKind
+const TypeKindUnknown TypeKind
 const UndefinedColumn SQLState
 const UndefinedFile SQLState
 const UndefinedFunction SQLState
@@ -513,17 +519,24 @@ method (*HostAggregate) WithComponentID(string) *HostAggregate
 method (*HostAggregate) WithCost(int64) *HostAggregate
 method (*HostAggregate) WithFinal(HostAggregateFinal) *HostAggregate
 method (*HostAggregate) WithInitial(Value) *HostAggregate
+method (*HostContext) ArgType(int) TypeInfo
 method (*HostContext) Charge(int64) error
 method (*HostContext) CheckCancel() error
 method (*HostContext) Collation() (string, error)
+method (*HostContext) ConstArg(int) (Value, bool)
+method (*HostContext) NumArgs() int
+method (*HostContext) Prepared() any
 method (*HostContext) RandomFill([]byte) error
 method (*HostContext) ReserveScalar(int64) error
+method (*HostContext) ResultType() TypeInfo
 method (*HostContext) TimeZoneOffset(int64) (int32, error)
 method (*HostContext) TransactionTime() (int64, error)
+method (*HostContext) Variadic() bool
 method (*HostFunction) WithComponentID(string) *HostFunction
 method (*HostFunction) WithCost(int64) *HostFunction
 method (*HostFunction) WithDefaults(...Value) *HostFunction
 method (*HostFunction) WithParamNames(...string) *HostFunction
+method (*HostFunction) WithPrepare(HostPrepare) *HostFunction
 method (*HostFunction) WithPreservesEquality(bool) *HostFunction
 method (*HostFunction) WithSemanticVersion(uint32) *HostFunction
 method (*HostFunction) WithSizeCost(int64) *HostFunction
@@ -662,6 +675,15 @@ method (Result) RowsAffected() (int64, bool)
 method (SQLState) Code() string
 method (SQLState) String() string
 method (TxStatus) String() string
+method (TypeInfo) ComponentID() string
+method (TypeInfo) Elem() TypeInfo
+method (TypeInfo) FieldName(int) string
+method (TypeInfo) FieldType(int) TypeInfo
+method (TypeInfo) Kind() TypeKind
+method (TypeInfo) Label(int) string
+method (TypeInfo) Name() string
+method (TypeInfo) NumFields() int
+method (TypeInfo) NumLabels() int
 method (Value) HostBody() []byte
 method (Value) HostBool() (bool, bool)
 method (Value) HostInt() (int64, bool)
@@ -712,6 +734,7 @@ type HostIntTypmodApply func(int64, int32, bool) (int64, error)
 type HostKernel func(*HostContext, []Value) (Value, error)
 type HostLaneKernel func(*HostContext, []Lane, *LaneOut) error
 type HostOperator struct
+type HostPrepare func(*HostContext) (any, error)
 type HostType struct
 type HostTypeInput func(string) ([]byte, error)
 type HostTypeKey func([]byte) []byte
@@ -763,6 +786,8 @@ type TimeZoneInfo struct
 type Transaction struct
 type TxOptions struct
 type TxStatus int
+type TypeInfo struct
+type TypeKind uint8
 type Value struct
 type ValueKind int
 type Valuer interface

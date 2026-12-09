@@ -1,0 +1,205 @@
+# Typed kernels, prepare hooks and VARIADIC "any" (spec/design/builtin-registration.md §3.2 items 3–4,
+# §3.1 item 4; extensibility.md §4.2.8), through the `layouts` test extension's typed functions
+# (host-types.md §11.1): describe(anyelement) → text reports the type its argument bound (an enum's
+# labels, a composite's fields, an array's element type, a range's subtype, a host type's
+# component), zero_of(anyelement) → anyelement builds the zero of its call's result type,
+# any_type("any") → text names an "any" argument's type, join_any(sep text, VARIADIC "any") → text
+# renders each variadic argument as value::type, and matches(text, text) → boolean compiles a
+# constant pattern once in a prepare hook. jed-only (the extension has no PostgreSQL counterpart);
+# cross-core-checked.
+# requires: host.types, host.generic_signatures, host.call_notation, host.typed_kernels, ddl.create_table, dml.insert, query.select, query.select_no_from, types.i16, types.i32, types.i64, types.text, types.decimal, types.boolean, types.array, types.range, types.enum, types.composite, resource.cost_metering
+# load-extension: layouts
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+statement ok
+CREATE TYPE pt AS (x i32, y text)
+
+statement ok
+CREATE TABLE k (id i32 PRIMARY KEY, a i16, m mood, p pt, o ord64)
+
+statement ok
+INSERT INTO k VALUES (1, 7, 'ok', ROW(1, 'a'), '#5')
+
+# ---- typed kernels: the bound argument type --------------------------------------------------------
+
+# A kernel reads the type its anyelement argument bound, as PostgreSQL's get_fn_expr_argtype.
+# types: text, text, text
+query TTT nosort
+SELECT describe(1), describe(a), describe('x'::text) FROM k
+----
+i64
+i16
+text
+
+# An enum's labels and a composite's fields, by name and type.
+# types: text, text
+query TT nosort
+SELECT describe(m), describe(p) FROM k
+----
+mood{sad,ok,happy}
+pt(x i32, y text)
+
+# A NULL argument carries its type: the kernel of a non-strict function still reads it.
+# types: text, text
+query TT nosort
+SELECT describe(NULL::mood), describe(NULL::pt)
+----
+mood{sad,ok,happy}
+pt(x i32, y text)
+
+# An array's element type, a range's subtype, an anonymous row's fields, a host type's component.
+# types: text, text, text, text
+query TTTT nosort
+SELECT describe(ARRAY[a]), describe(int8range(1, 5)), describe(ROW(id, 'x')), describe(o) FROM k
+----
+i16[]<i16>
+i64range<i64>
+record(f1 i32, f2 text)
+ord64@jed.example/layouts
+
+# Every anyelement argument unknown leaves the type undetermined, as for any polymorphic slot.
+statement error 42804
+SELECT describe(NULL)
+
+# ---- typed kernels: the call's result type ---------------------------------------------------------
+
+# zero_of builds the zero of the type its call's result rule decided (PostgreSQL's
+# get_call_result_type); the result check holds it to that type.
+# types: i64, i16, f64, boolean, boolean
+query IIRBB nosort
+SELECT zero_of(5), zero_of(a), zero_of(1.5::f64), zero_of(true), zero_of('x'::text) = '' FROM k
+----
+0
+0
+0
+false
+true
+
+# A NULL argument carries the type, so the result type is decided.
+# types: i32
+query I nosort
+SELECT zero_of(NULL::i32)
+----
+0
+
+# ---- "any": one argument of any type, passed as it is ----------------------------------------------
+
+# An "any" slot binds nothing: an argument keeps its own type, a bare string literal is text, and a
+# bare NULL is the NULL of text.
+# types: text, text, text, text, text
+query TTTTT nosort
+SELECT any_type(a), any_type(m), any_type(ARRAY[1]), any_type('x'), any_type(NULL) FROM k
+----
+i16
+mood
+i64[]
+text
+text
+
+# An untyped parameter in an "any" slot stays undetermined, as PostgreSQL leaves it.
+statement error 42P18
+SELECT any_type($1)
+
+# ---- VARIADIC "any": each spread argument its own, of its own type ---------------------------------
+
+# Mixed types, none converted: an i16 stays an i16, a decimal a decimal, a bare literal text.
+# types: text
+query T nosort
+SELECT join_any(', ', 1, a, 2.5, 'x', m, NULL) FROM k
+----
+1::i64, 7::i16, 2.5::decimal, x::text, ok::mood, NULL::text
+
+# One variadic argument; a NULL separator is NULL.
+# types: text, text
+query TT nosort
+SELECT join_any('-', true), join_any(NULL, 1)
+----
+true::boolean
+NULL
+
+# A spread needs one argument at least, as PostgreSQL's VARIADIC "any" (concat() is 42883).
+statement error 42883
+SELECT join_any(', ')
+
+# The VARIADIC keyword passes one array as it is: the kernel sees one argument of an array type and
+# learns it was so passed (PostgreSQL's get_fn_expr_variadic), so it reads the elements.
+# types: text, boolean, text
+query TBT nosort
+SELECT join_any('+', VARIADIC ARRAY[1, 2]), join_any('+', VARIADIC '{}'::text[]) = '', join_any('+', VARIADIC ARRAY[m]) FROM k
+----
+1::i64+2::i64
+true
+ok::mood
+
+# Without the keyword an array is one value.
+# types: text
+query T nosort
+SELECT join_any('+', ARRAY[1, 2])
+----
+{1,2}::i64[]
+
+# With the keyword the argument must be an array, a bare NULL included (PostgreSQL's 42804).
+statement error 42804
+SELECT join_any('+', VARIADIC 5)
+
+statement error 42804
+SELECT join_any('+', VARIADIC NULL)
+
+# Named notation does not reach a variadic function, though its first parameter is named.
+statement error 42883
+SELECT join_any(sep => '+')
+
+# ---- prepare hooks ---------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE w (id i32 PRIMARY KEY, s text, pat text)
+
+statement ok
+INSERT INTO w VALUES (1, 'apple', 'pp'), (2, 'berry', 'x|rr'), (3, 'grape', 'zz')
+
+# A constant pattern is compiled once by the prepare hook, its 10 units charged once to the
+# statement; a pattern from a column is compiled by the kernel on every row, 10 units each.
+# cost: 20
+query B rowsort
+SELECT matches(s, 'pp|rr') FROM w
+----
+false
+true
+true
+
+# cost: 40
+query B rowsort
+SELECT matches(s, pat) FROM w
+----
+false
+true
+true
+
+# A bad constant pattern fails the call where execution first reaches it, not at resolve: with no
+# row reaching the call, the statement succeeds.
+statement error 2201B
+SELECT matches(s, 'a||b') FROM w
+
+# types: boolean
+query B nosort
+SELECT matches(s, 'a||b') FROM w WHERE id > 10
+----
+
+# types: text
+query T nosort
+SELECT CASE WHEN id > 10 THEN matches(s, 'a||b')::text ELSE 'skipped' END FROM w WHERE id = 1
+----
+skipped
+
+# A call over constants folds, its prepare charged to the fold, not to the statement.
+# cost: 1
+query B nosort
+SELECT matches('apple', 'pp')
+----
+true
+
+# A failing prepare is never folded: the call is left as written and fails where it runs.
+statement error 2201B
+SELECT matches('apple', '|')

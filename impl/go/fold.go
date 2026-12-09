@@ -74,10 +74,20 @@ func foldSelf(db *engine, e *rExpr) {
 	if foldOperandsConstant(e) {
 		env := &evalEnv{exec: db}
 		m := newMeterWithLimit(foldCostLimit)
+		// A prepared host call charges its prepare at its first evaluation (host_prepare.go): a fold
+		// that leaves the call as written gives that first evaluation back to execution.
+		var prep *hostPrepared
+		if e.kind == reHostFunc && e.hostInfo != nil {
+			prep = e.hostInfo.prep
+		}
+		charged := prep != nil && prep.charged
 		v, err := e.eval(nil, env, m)
 		if err == nil && !foldReservedScalar(m) && foldValueInDomain(v) && foldSizeOK(e, v) {
 			*e = *valueToRExpr(v)
 			return
+		}
+		if prep != nil {
+			prep.charged = charged
 		}
 	}
 	foldConnective(e)

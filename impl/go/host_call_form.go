@@ -52,6 +52,13 @@ func resolveCallNotation(f *HostFunction, entry *hostFuncEntry) error {
 			entry.varElem = hostSlot{kind: slotAnyElement}
 		case last.kind == slotAnyCompatibleArray:
 			entry.varElem = hostSlot{kind: slotAnyCompatible}
+		case last.kind == slotAny:
+			// VARIADIC "any": each spread argument is its own argument, of its own type.
+			if entry.rule.kind == resultSameAs && entry.rule.arg == arity-1 {
+				return invalid(`same_as_input cannot name a VARIADIC "any" parameter`)
+			}
+			entry.varElem = hostSlot{kind: slotAny}
+			entry.variadicAny = true
 		case last.kind == slotExact && last.ctype != nil && last.ctype.kind == rtArray:
 			elem := *last.ctype.elem
 			if sig, ok := sigOfResolved(elem); ok {
@@ -447,29 +454,59 @@ func (r *hostRegistry) hasVariadic(name string) bool {
 // finishHostCall builds the call node of the chosen form: the call's arguments (rargs, already
 // converted for the form's slots, their types ctys) laid out in declared parameter order, an omitted
 // parameter's default as a constant, and the spread variadic arguments collected into one array of
-// their bound element type (packVariadic). call is a generic form's per-call types (call order), nil
-// for a concrete form. A form standing for two functions is 42725.
+// their bound element type (packVariadic) — or, for a VARIADIC "any" parameter, passed each as its
+// own argument. call is a generic form's per-call types (call order), nil for a concrete form. A
+// form standing for two functions is 42725. The node is then completed (completeHostCall): its
+// input collation and its prepare hook.
 func finishHostCall(s *scope, fc *funcCallExpr, form *hostCallForm, rargs []*rExpr, call *genericCall, op bool, params *paramTypes) (*rExpr, resolvedType, error) {
+	r, t, err := buildHostCall(s, fc, form, rargs, call, op, params)
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	if fc.Variadic {
+		// The VARIADIC keyword passed the variadic parameter's array (HostContext.Variadic).
+		r.hostInfo = r.hostInfo.own(hostRegistryOf(s).function(form.id).static)
+		r.hostInfo.variadic = true
+	}
+	if err := completeHostCall(s, params, r, fc.Args); err != nil {
+		return nil, resolvedType{}, err
+	}
+	return r, t, nil
+}
+
+// buildHostCall is finishHostCall's node.
+func buildHostCall(s *scope, fc *funcCallExpr, form *hostCallForm, rargs []*rExpr, call *genericCall, op bool, params *paramTypes) (*rExpr, resolvedType, error) {
 	reg := hostRegistryOf(s)
 	if form.ambiguous {
 		return nil, resolvedType{}, ambiguousFuncOverload(fc.Name)
 	}
 	id := form.id
 	noteHostCall(params, reg, id)
-	if form.identity() {
+	fn := reg.function(id)
+	if fn.variadicAny && fc.Variadic {
+		// VARIADIC "any" with the keyword: the last argument is passed as it is, and must be an
+		// array (PostgreSQL's ParseFuncOrColumn), a bare NULL included.
+		if call == nil || len(call.ctys) == 0 || call.ctys[len(call.ctys)-1].kind != rtArray {
+			return nil, resolvedType{}, variadicNotArray()
+		}
+	}
+	if form.identity() || (fn.variadicAny && form.nvargs > 0) {
+		// The arguments are the parameters as declared, or a VARIADIC "any" spread, each its own
+		// argument of its own type.
 		if call != nil {
-			r, t := genericHostCallNode(reg, id, fc.Name, rargs, call.sigs, call.result)
+			r, t := genericHostCallNode(reg, id, fc.Name, rargs, call.sigs, call.ctys, call.result)
 			return r, t, nil
 		}
 		r, t := hostCallNode(reg, id, fc.Name, rargs, op)
 		return r, t, nil
 	}
-	fn := reg.function(id)
 	arity := len(fn.argTypes)
 	out := make([]*rExpr, arity)
 	var sigs, callSigs []hostSigType
+	var types []resolvedType
 	if call != nil {
 		sigs = make([]hostSigType, arity)
+		types = make([]resolvedType, arity)
 		callSigs = call.sigs
 	}
 	fixed := len(rargs)
@@ -480,7 +517,7 @@ func finishHostCall(s *scope, fc *funcCallExpr, form *hostCallForm, rargs []*rEx
 		p := form.paramOf(k)
 		out[p] = rargs[k]
 		if call != nil {
-			sigs[p] = call.sigs[k]
+			sigs[p], types[p] = call.sigs[k], call.ctys[k]
 		}
 	}
 	if form.nvargs > 0 {
@@ -492,6 +529,12 @@ func finishHostCall(s *scope, fc *funcCallExpr, form *hostCallForm, rargs []*rEx
 		out[arity-1] = &rExpr{kind: reArray, sargs: append([]*rExpr(nil), rargs[fixed:]...), arrayElemSig: elem}
 		if call != nil {
 			sigs[arity-1] = noSig
+			// The collected array: of the bound element type (every spread argument converted to it).
+			if sl := fn.slots[arity-1]; sl.ctype != nil {
+				types[arity-1] = *sl.ctype
+			} else if at, err := arrayOfType(call.ctys[fixed]); err == nil {
+				types[arity-1] = at
+			}
 		}
 	}
 	firstDefault := arity - len(fn.defaults)
@@ -502,12 +545,13 @@ func finishHostCall(s *scope, fc *funcCallExpr, form *hostCallForm, rargs []*rEx
 		out[p] = valueToRExpr(fn.defaults[p-firstDefault])
 		if call != nil {
 			sigs[p] = fn.argTypes[p]
+			types[p] = slotType(fn.signatureSlots()[p])
 		}
 	}
 	var r *rExpr
 	var t resolvedType
 	if call != nil {
-		r, t = genericHostCallNode(reg, id, fc.Name, out, sigs, call.result)
+		r, t = genericHostCallNode(reg, id, fc.Name, out, sigs, types, call.result)
 	} else {
 		r, t = hostCallNode(reg, id, fc.Name, out, op)
 		callSigs = form.argTypes

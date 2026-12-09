@@ -113,6 +113,10 @@ func collectHostCalls(e *rExpr, ext *hostRegistry, slots []hostBatchSlot) []host
 		if len(e.sargs) == 0 || !ext.function(e.index).batchable() {
 			return slots
 		}
+		if e.hostInfo != nil && e.hostInfo.prep != nil && e.hostInfo.prep.err != nil {
+			// A call whose prepare failed fails at its first call, which replay reaches.
+			return slots
+		}
 		for _, a := range e.sargs {
 			if !triviallyEvaluable(a) {
 				return slots
@@ -275,7 +279,7 @@ rows:
 		if cap(slot.out) < batchRows {
 			slot.out = make([]Value, 0, n)
 		}
-		slot.ctx.bindFunc(hf, env.exec, env.rng, meter, call.hostColl, true)
+		slot.ctx.bindFunc(hf, env.exec, env.rng, meter, call.hostColl, call.hostInfo, true)
 		slot.results, slot.err = hf.callBatch(&slot.ctx, cols, batchRows, slot.out[:0], &slot.lanes, call.hostArgs)
 		if slot.ctx.abandoned {
 			// The kernel charged, reserved or failed through its context: those must happen at
@@ -481,7 +485,7 @@ func newHostValueRun(hf *hostFuncEntry, db *engine) *hostValueRun {
 func (r *hostValueRun) callOne(k int, at func(int) Value, meter *costMeter) (Value, error) {
 	var one [1]Value
 	one[0] = at(k)
-	r.ctx.bindFunc(r.hf, r.db, r.db.session.statementRng(), meter, nil, false)
+	r.ctx.bindFunc(r.hf, r.db, r.db.session.statementRng(), meter, nil, r.hf.static, false)
 	out, err := r.hf.callOneIn(&r.ctx, &r.sc, one[:], r.hf.argTypes)
 	if err != nil {
 		return Value{}, err
@@ -552,7 +556,7 @@ func (r *hostValueRun) prefetch(start, n int, at func(int) Value, meter *costMet
 	if cap(r.out) < len(col) {
 		r.out = make([]Value, 0, size)
 	}
-	r.ctx.bindFunc(r.hf, r.db, r.db.session.statementRng(), meter, nil, true)
+	r.ctx.bindFunc(r.hf, r.db, r.db.session.statementRng(), meter, nil, r.hf.static, true)
 	r.results, r.err = r.hf.callBatch(&r.ctx, r.col, len(col), r.out[:0], &r.sc.lanes, r.hf.argTypes)
 	if r.ctx.abandoned {
 		r.noBatch = true

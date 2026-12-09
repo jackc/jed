@@ -17,7 +17,8 @@
 // extensibility.md §4.2.4) — and twelve functions naming engine kernels instead of callbacks, four of
 // them bound to operators (builtin-registration.md §3.2 item 5, D3; extensibility.md §4.2.5) — and
 // generic signatures (§3.1 items 1–2, extensibility.md §4.2.6) and call notation: named parameters,
-// defaults and VARIADIC (§3.1 item 4, extensibility.md §4.2.7). It has no PostgreSQL counterpart.
+// defaults and VARIADIC (§3.1 item 4, extensibility.md §4.2.7) — and typed kernels, a prepare hook and
+// VARIADIC "any" (§3.2 items 3–4, extensibility.md §4.2.8). It has no PostgreSQL counterpart.
 package layouts
 
 import (
@@ -778,7 +779,8 @@ func componentOf(name string, args []string) string {
 // `ord64 ^ ord64`, `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six
 // lane-kernel functions, the six aggregates, the seven context functions, the twelve
 // engine-kernel functions with their four operators, the thirteen generic-signature functions
-// (signatureFunctions) and the nine call-notation functions (notationFunctions) to b.
+// (signatureFunctions), the nine call-notation functions (notationFunctions) and the five typed
+// functions (typedFunctions) to b.
 func Register(b *jed.EnvironmentBuilder) error {
 	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled} {
 		if err := b.RegisterType(t); err != nil {
@@ -912,7 +914,157 @@ func Register(b *jed.EnvironmentBuilder) error {
 			return err
 		}
 	}
+	for _, f := range typedFunctions() {
+		if err := b.RegisterFunction(f); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// typedFunctions are the host functions whose kernels read their call's types or a prepared state
+// (builtin-registration.md §3.2 items 3–4, §3.1 item 4; extensibility.md §4.2.8), registered last in
+// this order, all immutable with their component identities:
+//
+//   - describe(anyelement) → text, non-strict: the argument's type as describeType renders it;
+//   - zero_of(anyelement) → anyelement, non-strict: the zero of the call's result type (0, 0.0,
+//     false, the empty string), NULL for any other type;
+//   - any_type("any") → text, non-strict: the argument's type name;
+//   - join_any(sep text, VARIADIC "any") → text, non-strict: each variadic argument rendered as its
+//     value's text, "::" and its type's name, joined by sep — through the VARIADIC keyword, each
+//     element of the array with the element type — and NULL when sep (or the VARIADIC array) is NULL;
+//   - matches(text, text) → boolean, strict: whether the subject contains one of the pattern's
+//     '|'-separated alternatives. Compiling a pattern charges 10 units and fails on an empty
+//     alternative (2201B); a prepare hook compiles a constant pattern once, and the kernel compiles a
+//     non-constant one per call.
+func typedFunctions() []*jed.HostFunction {
+	fn := func(name string, args []string, result string, k jed.HostKernel) *jed.HostFunction {
+		return jed.NewHostFunction(name, args, result, k).
+			WithVolatility(jed.VolatilityImmutable).
+			WithComponentID(componentOf(name, args))
+	}
+	text := func(v jed.Value) string {
+		var s string
+		_ = v.Scan(&s)
+		return s
+	}
+	render := func(v jed.Value, t jed.TypeInfo) string {
+		return v.String() + "::" + t.Name()
+	}
+	return []*jed.HostFunction{
+		fn("describe", []string{"anyelement"}, "text", func(ctx *jed.HostContext, _ []jed.Value) (jed.Value, error) {
+			return jed.TextValue(describeType(ctx.ArgType(0))), nil
+		}).WithStrict(false),
+		fn("zero_of", []string{"anyelement"}, "anyelement", func(ctx *jed.HostContext, _ []jed.Value) (jed.Value, error) {
+			return zeroOf(ctx.ResultType()), nil
+		}).WithStrict(false),
+		fn("any_type", []string{"any"}, "text", func(ctx *jed.HostContext, _ []jed.Value) (jed.Value, error) {
+			return jed.TextValue(ctx.ArgType(0).Name()), nil
+		}).WithStrict(false),
+		fn("join_any", []string{"text", "any"}, "text", func(ctx *jed.HostContext, a []jed.Value) (jed.Value, error) {
+			if a[0].IsNull() {
+				return jed.NullValue(), nil
+			}
+			var parts []string
+			if ctx.Variadic() {
+				// The VARIADIC keyword passed one array: its elements are the values.
+				if a[1].IsNull() {
+					return jed.NullValue(), nil
+				}
+				var arr jed.ArrayVal
+				_ = a[1].Scan(&arr)
+				elem := ctx.ArgType(1).Elem()
+				for _, e := range arr.Elements {
+					parts = append(parts, render(e, elem))
+				}
+			} else {
+				for i := 1; i < len(a); i++ {
+					parts = append(parts, render(a[i], ctx.ArgType(i)))
+				}
+			}
+			return jed.TextValue(strings.Join(parts, text(a[0]))), nil
+		}).WithParamNames("sep", "").WithVariadic().WithStrict(false),
+		fn("matches", []string{"text", "text"}, "boolean", func(ctx *jed.HostContext, a []jed.Value) (jed.Value, error) {
+			alts, _ := ctx.Prepared().([]string)
+			if alts == nil {
+				var err error
+				if alts, err = compilePattern(ctx, text(a[1])); err != nil {
+					return jed.Value{}, err
+				}
+			}
+			subject := text(a[0])
+			for _, alt := range alts {
+				if strings.Contains(subject, alt) {
+					return jed.BoolValue(true), nil
+				}
+			}
+			return jed.BoolValue(false), nil
+		}).WithPrepare(func(ctx *jed.HostContext) (any, error) {
+			pattern, ok := ctx.ConstArg(1)
+			if !ok || pattern.IsNull() {
+				return nil, nil
+			}
+			return compilePattern(ctx, text(pattern))
+		}),
+	}
+}
+
+// compilePattern is matches' pattern compilation: its '|'-separated alternatives, charging 10 units;
+// an empty alternative is 2201B.
+func compilePattern(ctx *jed.HostContext, pattern string) ([]string, error) {
+	if err := ctx.Charge(10); err != nil {
+		return nil, err
+	}
+	alts := strings.Split(pattern, "|")
+	for _, alt := range alts {
+		if alt == "" {
+			return nil, &jed.EngineError{State: jed.InvalidRegularExpression, Message: "invalid pattern: empty alternative"}
+		}
+	}
+	return alts, nil
+}
+
+// describeType renders a type as describe reports it: a scalar's name (a host type's followed by
+// "@" and its component identity), an array's or range's name and its element type in angle
+// brackets, an enum's name and labels in braces, and a composite's name and fields in parentheses.
+func describeType(t jed.TypeInfo) string {
+	switch t.Kind() {
+	case jed.TypeKindArray, jed.TypeKindRange:
+		return t.Name() + "<" + describeType(t.Elem()) + ">"
+	case jed.TypeKindComposite:
+		parts := make([]string, t.NumFields())
+		for i := range parts {
+			parts[i] = t.FieldName(i) + " " + describeType(t.FieldType(i))
+		}
+		return t.Name() + "(" + strings.Join(parts, ", ") + ")"
+	case jed.TypeKindEnum:
+		labels := make([]string, t.NumLabels())
+		for i := range labels {
+			labels[i] = t.Label(i)
+		}
+		return t.Name() + "{" + strings.Join(labels, ",") + "}"
+	}
+	if c := t.ComponentID(); c != "" {
+		return t.Name() + "@" + c
+	}
+	return t.Name()
+}
+
+// zeroOf is zero_of's value: the zero of an integer, float, boolean or text type, NULL for any other.
+func zeroOf(t jed.TypeInfo) jed.Value {
+	switch t.Name() {
+	case "i16", "i32", "i64":
+		return jed.IntValue(0)
+	case "f32":
+		return jed.Float32Value(0)
+	case "f64":
+		return jed.Float64Value(0)
+	case "boolean":
+		return jed.BoolValue(false)
+	case "text":
+		return jed.TextValue("")
+	}
+	return jed.NullValue()
 }
 
 // notationFunctions are the host functions with named parameters, defaults and a VARIADIC parameter

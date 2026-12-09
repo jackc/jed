@@ -1712,6 +1712,7 @@ cost** — the defaults match):
 | engine kernel | `HostFunction::engine_kernel("money_add", vec![money, money], money, "int64_add")`; `engine_kernels() -> Vec<EngineKernelInfo>` | `NewEngineKernelFunction("money_add", []string{"money","money"}, "money", "int64_add")`; `EngineKernels() []EngineKernelInfo` | `b.registerFunction({ name: "money_add", argTypes: ["money","money"], result: "money", engineKernel: "int64_add" })`; `engineKernels()` |
 | generic signature | `HostFunction::new("first", vec!["anyarray"], "anyelement", k)`; the same strings as Go | `NewHostFunction("first", []string{"anyarray"}, "anyelement", k)`; `NewHostFunction("twice", []string{"family:integer"}, "same_as_input", k)`; `NewHostFunction("sum", []string{"i64[]"}, "i64", k)` | `b.registerFunction({ name: "first", argTypes: ["anyarray"], result: "anyelement", kernel })`; the same strings as Go |
 | call notation | `HostFunction::new("greet", vec!["text", "text"], "text", k).param_names(&["name", "greeting"]).defaults(vec![Value::Text("hello".into())])`; `HostFunction::new("total", vec!["i64[]"], "i64", k).variadic()` | `NewHostFunction("greet", []string{"text", "text"}, "text", k).WithParamNames("name", "greeting").WithDefaults(TextValue("hello"))`; `NewHostFunction("total", []string{"i64[]"}, "i64", k).WithVariadic()` | `b.registerFunction({ name: "greet", argTypes: ["text", "text"], result: "text", kernel, paramNames: ["name", "greeting"], defaults: [textValue("hello")] })`; `{ name: "total", argTypes: ["i64[]"], result: "i64", kernel, variadic: true }` |
+| typed kernel, prepare, `VARIADIC "any"` | *(following)* | `ctx.ArgType(0).Name()`, `ctx.ResultType()`, `ctx.Variadic()`; `NewHostFunction("matches", []string{"text", "text"}, "boolean", k).WithPrepare(func(ctx *HostContext) (any, error) { p, ok := ctx.ConstArg(1); … })`, the kernel reading `ctx.Prepared()`; `NewHostFunction("join_any", []string{"text", "any"}, "text", k).WithVariadic()` | *(following)* |
 | install | `Database::create_memory(MemoryOptions { environment: b.build(), ..Default::default() })` | `CreateMemory(MemoryOptions{Environment: b.Build()})` | `createMemoryDatabase({ environment: b.build() })` |
 
 Then a query calls the function by name: `SELECT f(a, b) FROM t`. The kernel receives its call
@@ -1756,6 +1757,18 @@ ARRAY[1, 2])`). Registration checks them as `CREATE FUNCTION` does (`42P13`; a d
 type `42804`, of a family or polymorphic parameter `0A000`), and a call is matched as PostgreSQL
 matches one: two functions taking it alike are `42725`. The kernel receives its parameters in
 declared order (step 3b of [builtin-registration.md](builtin-registration.md)).
+
+A kernel may read its call's **resolved types** ([extensibility.md](extensibility.md) §4.2.8):
+`ArgType(i)` and `ResultType()` describe each as a read-only `TypeInfo` (kind, name, a host type's
+component, an array's element or range's subtype, a composite's fields, an enum's labels), resolved
+once per call so reading them allocates nothing, and `Variadic()` tells a `VARIADIC` keyword call
+from a spread. A **prepare hook** runs once per call per statement execution with the call's types
+and constant arguments (`ConstArg(i)`), returning a state the kernel reads through `Prepared()`;
+its charges reach the statement at the call's first evaluation and its error is raised there, never
+at resolve. An **`"any"`** parameter takes an argument of any type unconverted, and a `VARIADIC
+"any"` one passes each spread argument as its own (at least one), or with the keyword one array.
+Go has them (step 3c of [builtin-registration.md](builtin-registration.md)); Rust and TypeScript
+follow.
 
 The planner facts are the two a built-in function's catalog row carries (functions.md §15), with
 the same defaults: a function may trap and does not preserve equality. Declaring `traps = false`

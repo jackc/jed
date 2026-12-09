@@ -5836,6 +5836,13 @@ func (e *rExpr) evalHostFunc(row storedRow, env *evalEnv, m *costMeter) (Value, 
 				return Value{}, gerr
 			}
 		}
+		// A prepared call's prepare is charged at its first kernel call, where the batch-of-one call
+		// charges it (a call whose prepare failed is never prefetched).
+		if e.hostInfo != nil && e.hostInfo.prep != nil {
+			if perr := e.hostInfo.prep.settle(m); perr != nil {
+				return Value{}, perr
+			}
+		}
 	} else {
 		// STRICT (the default, and every registered cast): every argument is evaluated, then a NULL
 		// one yields NULL before the kernel runs (§4.2), exactly like the built-in scalar-function
@@ -5863,8 +5870,15 @@ func (e *rExpr) evalHostFunc(row storedRow, env *evalEnv, m *costMeter) (Value, 
 		if err := hf.chargeSize(m, args); err != nil {
 			return Value{}, err
 		}
+		// A prepare hook's charge reaches the statement at the call's first kernel call, and its
+		// error is the call's there (host_prepare.go).
+		if e.hostInfo != nil && e.hostInfo.prep != nil {
+			if err := e.hostInfo.prep.settle(m); err != nil {
+				return Value{}, err
+			}
+		}
 		sc := env.callScratch()
-		sc.ctx.bindFunc(hf, env.exec, env.rng, m, e.hostColl, false)
+		sc.ctx.bindFunc(hf, env.exec, env.rng, m, e.hostColl, e.hostInfo, false)
 		out, err = hf.callOneIn(&sc.ctx, sc, args, e.hostArgs)
 	}
 	if err != nil {

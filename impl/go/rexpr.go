@@ -1527,6 +1527,11 @@ type rExpr struct {
 	// reHostFunc: the call's input collation (HostContext.Collation), derived at resolve from its
 	// collatable arguments; nil when none is collatable or the call was not spelled as a call.
 	hostColl *hostInputColl
+	// reHostFunc: what the kernel's context reads beyond the registration (host_typeinfo.go) — the
+	// call's argument and result types, its VARIADIC-keyword flag and its prepared state. The
+	// function's shared static description for a concrete call with none of its own; nil for an
+	// engine-kernel call, which has no context.
+	hostInfo *hostCallInfo
 	// reHostFunc reached through named notation, a default or a variadic spread (extensibility.md
 	// §4.2.7): the type of each argument as the call spells them, in the call's order, from which its
 	// input collation is derived; nil when the call's arguments are the parameters as declared.

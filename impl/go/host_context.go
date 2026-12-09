@@ -35,6 +35,12 @@ type HostContext struct {
 	agg *hostAggEntry
 	// coll is the call's input collation, recorded on the call node at resolve; nil for none.
 	coll *hostInputColl
+	// info is the call's types, VARIADIC-keyword flag and prepared state (host_typeinfo.go), from the
+	// call node or the function's registration; nil for an aggregate.
+	info *hostCallInfo
+	// prep is set while a prepare hook runs at resolve (host_prepare.go): the call's constant
+	// arguments, and the inputs a prepare may not read.
+	prep *hostPrepareCall
 	// speculative marks a call the batch prefetch makes ahead of replay (extensibility.md §4.2.1):
 	// a charge, a reservation, a time-zone read (which charges) or a first transaction-clock read
 	// would happen at a different point than in the one-row evaluation, so it abandons the
@@ -76,9 +82,10 @@ func readsFor(v Volatility) uint8 {
 	return hostReadsNone
 }
 
-// bindFunc readies c for one call of host function f under meter m.
-func (c *HostContext) bindFunc(f *hostFuncEntry, db *engine, rng *stmtRng, m *costMeter, coll *hostInputColl, speculative bool) {
-	*c = HostContext{meter: m, db: db, rng: rng, fn: f, coll: coll, speculative: speculative}
+// bindFunc readies c for one call of host function f under meter m: info is the call's types and
+// prepared state (the call node's, or f.static for a call with none of its own).
+func (c *HostContext) bindFunc(f *hostFuncEntry, db *engine, rng *stmtRng, m *costMeter, coll *hostInputColl, info *hostCallInfo, speculative bool) {
+	*c = HostContext{meter: m, db: db, rng: rng, fn: f, coll: coll, info: info, speculative: speculative}
 }
 
 // bindAgg readies c for one step or final call of host aggregate h under meter m. An aggregate
@@ -167,6 +174,9 @@ func (c *HostContext) ReserveScalar(bytes int64) error {
 	if bytes < 0 {
 		return c.fail(newError(InvalidParameterValue, c.who()+": a reservation must be non-negative"))
 	}
+	if c.prep != nil {
+		return c.fail(c.notInPrepare("reserve scalar bytes"))
+	}
 	if c.speculative {
 		return c.abandon()
 	}
@@ -243,6 +253,9 @@ func (c *HostContext) TransactionTime() (int64, error) {
 	if err := c.needs(hostReadsStable, "the transaction clock"); err != nil {
 		return 0, err
 	}
+	if c.prep != nil {
+		return 0, c.fail(c.notInPrepare("read the transaction clock"))
+	}
 	rng := c.rng
 	if rng == nil {
 		rng = c.db.session.statementRng()
@@ -260,6 +273,9 @@ func (c *HostContext) RandomFill(buf []byte) error {
 	if err := c.needs(hostReadsVolatile, "the random source"); err != nil {
 		return err
 	}
+	if c.prep != nil {
+		return c.fail(c.notInPrepare("read the random source"))
+	}
 	if c.speculative {
 		return c.abandon()
 	}
@@ -267,6 +283,69 @@ func (c *HostContext) RandomFill(buf []byte) error {
 		return c.fail(err)
 	}
 	return nil
+}
+
+// NumArgs is the number of arguments the kernel receives: the function's parameter count, or for a
+// VARIADIC "any" function called with a spread, its fixed parameters plus the spread arguments. It is
+// 0 in a host aggregate's context.
+func (c *HostContext) NumArgs() int {
+	if c.info == nil {
+		return 0
+	}
+	return len(c.info.args)
+}
+
+// ArgType describes the resolved static type of argument i (0-based) as the kernel receives it: the
+// declared type of a concrete parameter, and for a family, polymorphic or "any" parameter the type
+// the call bound (an enum's labels, a composite's fields, an array's element type, a range's
+// subtype, a host type's name and component) — PostgreSQL's get_fn_expr_argtype. It allocates
+// nothing. It panics when i is out of range, as an index expression does; a host aggregate's context
+// has no argument types.
+func (c *HostContext) ArgType(i int) TypeInfo {
+	if c.info == nil {
+		panic("jed: HostContext.ArgType: a host aggregate's context has no argument types")
+	}
+	return TypeInfo{d: c.info.args[i]}
+}
+
+// ResultType describes the call's resolved result type: the declared one, or for a generic function
+// the type its result rule decided for the call (PostgreSQL's get_call_result_type). The kernel's
+// result is checked against it. The zero TypeInfo in a host aggregate's context.
+func (c *HostContext) ResultType() TypeInfo {
+	if c.info == nil {
+		return TypeInfo{}
+	}
+	return TypeInfo{d: c.info.result}
+}
+
+// Variadic reports whether the call passed its VARIADIC parameter as one array with the VARIADIC
+// keyword — f(VARIADIC ARRAY[1, 2]) — rather than as a spread of arguments (PostgreSQL's
+// get_fn_expr_variadic). A VARIADIC "any" function reads it to tell f(VARIADIC ARRAY[1, 2]), whose
+// one argument is the array of values, from f(ARRAY[1, 2]), whose one value is an array.
+func (c *HostContext) Variadic() bool {
+	return c.info != nil && c.info.variadic
+}
+
+// Prepared returns the state the function's prepare hook returned for this call (see
+// [HostFunction.WithPrepare]), or nil when it has none. The state is the call's, made once per
+// statement execution; the kernel must not modify it, since a batch of rows and every row of the
+// statement share it.
+func (c *HostContext) Prepared() any {
+	if c.info == nil || c.info.prep == nil {
+		return nil
+	}
+	return c.info.prep.state
+}
+
+// ConstArg returns the value of argument i (0-based) and true when the call passes a constant there
+// — a literal, NULL, or an omitted parameter's default — and false when the argument is computed per
+// row (a column, an expression, a bind parameter). It reads the call's constants in a prepare hook
+// (see [HostFunction.WithPrepare]); in a kernel call, which receives the values, it reports false.
+func (c *HostContext) ConstArg(i int) (Value, bool) {
+	if c.prep == nil || !c.prep.isConst[i] {
+		return Value{}, false
+	}
+	return c.prep.consts[i], true
 }
 
 // sizeCharge is a size-scaled function's argument charge (extensibility.md §9 design (b)): its

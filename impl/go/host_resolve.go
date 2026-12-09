@@ -44,11 +44,15 @@ func hostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bo
 		} else {
 			result, _ = genericResult(fn, genericBinding{}, nil)
 		}
-		return genericHostCallNode(reg, id, label, rargs, fn.argTypes, result)
+		args := make([]resolvedType, len(fn.argTypes))
+		for i, t := range fn.argTypes {
+			args[i] = t.resolved()
+		}
+		return genericHostCallNode(reg, id, label, rargs, fn.argTypes, args, result)
 	}
 	node := &rExpr{
 		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: fn.result.scalar, hostOp: op, hostArgs: fn.argTypes,
-		hostVolatile: fn.volatility == VolatilityVolatile, trap: hostTrapClass(fn), hostCost: fn.cost,
+		hostVolatile: fn.volatility == VolatilityVolatile, trap: hostTrapClass(fn), hostCost: fn.cost, hostInfo: fn.static,
 	}
 	if op {
 		node.hostOperator = reg.operatorOf(label, id)
@@ -57,9 +61,10 @@ func hostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bo
 }
 
 // genericHostCallNode builds the call node of generic host function id (extensibility.md §4.2.6) for
-// one call: argSigs are the per-call types its arguments convert to and result the type its rule
-// decided, which the kernel's result is checked against.
-func genericHostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, argSigs []hostSigType, result resolvedType) (*rExpr, resolvedType) {
+// one call: argSigs are the per-call types its arguments convert to, argTypes the types its kernel
+// receives them as (HostContext.ArgType), and result the type its rule decided, which the kernel's
+// result is checked against.
+func genericHostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, argSigs []hostSigType, argTypes []resolvedType, result resolvedType) (*rExpr, resolvedType) {
 	fn := reg.function(id)
 	scalar := scalarNone
 	if sig, ok := sigOfResolved(result); ok && sig.host == nil {
@@ -69,6 +74,7 @@ func genericHostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr
 	node := &rExpr{
 		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: scalar, hostArgs: argSigs, hostRes: &res,
 		hostVolatile: fn.volatility == VolatilityVolatile, trap: hostTrapClass(fn), hostCost: fn.cost,
+		hostInfo: callInfoOf(argTypes, result),
 	}
 	return node, result
 }
@@ -94,6 +100,16 @@ func hostCastNode(reg *hostRegistry, c *hostCastEntry, arg *rExpr) *rExpr {
 // hostStrict reports whether host call node e returns NULL for a NULL argument without calling
 // function hf: a strict function, or a registered cast's call.
 func (e *rExpr) hostStrict(hf *hostFuncEntry) bool { return hf.strict || e.hostCast }
+
+// completeHostCall finishes host call node r of a call or operator whose arguments are args as
+// written: its input collation, then its prepare hook (host_prepare.go), which may read it.
+func completeHostCall(s *scope, params *paramTypes, r *rExpr, args []*exprNode) error {
+	if err := noteHostInputCollation(s, r, args); err != nil {
+		return err
+	}
+	prepareHostCall(s, params, r)
+	return nil
+}
 
 // noteHostInputCollation records host call node r's input collation (HostContext.Collation): the
 // derivation its collatable arguments combine to, as a built-in call's (collation.md §1). An explicit
@@ -230,7 +246,7 @@ func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx
 	if id, ok := hostExactMatch(reg, ids, tys); ok {
 		noteHostCall(params, reg, id)
 		r, t := hostCallNode(reg, id, sym, rargs, true)
-		return r, t, true, nil
+		return r, t, true, completeHostCall(s, params, r, fc.Args)
 	}
 	// PostgreSQL's operator rule: an unknown-typed operand (a bare string literal, NULL or $N) is
 	// first assumed to have the other operand's type, and an exact match on that wins before any
@@ -256,7 +272,7 @@ func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx
 			tys[i] = t
 			noteHostCall(params, reg, id)
 			r, rt := hostCallNode(reg, id, sym, rargs, true)
-			return r, rt, true, nil
+			return r, rt, true, completeHostCall(s, params, r, fc.Args)
 		}
 	}
 	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, false, true, rargs, tys, ag, params); err != nil || ok {

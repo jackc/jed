@@ -1120,7 +1120,7 @@ returning 40000 is `22003`).
 records the function's exact signature by type codes (format v31), which a generic slot has none of.
 A `DEFAULT` or view, resolved again by name, may call one. Named parameters, defaults, `VARIADIC`
 and a bare literal adapting into a container slot are §4.2.7 (step 3b); typed kernels and prepare
-hooks are step 3c. Exercised by the `layouts` extension's generic functions
+hooks are §4.2.8 (step 3c). Exercised by the `layouts` extension's generic functions
 (`types/host_signature_jed.test`; the built-ins they mirror, oracle-checked, in
 `types/host_signature_builtin.test`).
 
@@ -1145,9 +1145,8 @@ defaults, [functions.md §11](functions.md)), `jsonb_set` (a text default) and `
   the element slot (`T`, `anyelement`, `anycompatible`), which the engine collects into one array of
   their bound element type, or passes an array with the `VARIADIC` keyword before its last argument.
   A variadic parameter may have a default (an array), which a call omitting it takes. `VARIADIC
-  "any"` (a spread passed unconverted, each argument of its own type) is not offered: a kernel could
-  not tell an `i16` from an `i64` or a spread from a `VARIADIC` array without the argument types
-  step 3c's typed kernels give it, so it waits for them.
+  "any"` (a spread passed unconverted, each argument of its own type) is §4.2.8: its kernel reads the
+  argument types step 3c's typed kernels give it.
 
 **Registration** (`RegisterFunction`) rejects what PostgreSQL's `CREATE FUNCTION` rejects, as
 **`42P13`**: a name count other than the parameter count, a name used twice (*parameter name "a"
@@ -1209,9 +1208,90 @@ input, as PostgreSQL coerces an unknown literal to its slot's type and as jed's 
 reads its `text[]` path: `arr_total('{1,2,3}')` over `arr_total(i64[])`, `span_len('[1,5)')` over
 `span_len(int8range)`, `total(VARIADIC '{4,5}')`. Malformed input is the type's input error
 (`22P02`). A literal in a polymorphic container slot (`anyarray`, `anyrange`) stays undetermined
-(`42804`), as in PostgreSQL. A jsonpath literal compiled once at resolve is a prepare hook (step 3c).
+(`42804`), as in PostgreSQL. A jsonpath literal compiled once at resolve is a prepare hook (§4.2.8).
 
 Exercised by the `layouts` extension's call-notation functions (`types/host_call_notation_jed.test`).
+
+### 4.2.8 Typed kernels, prepare hooks and `VARIADIC "any"` ([builtin-registration.md](builtin-registration.md) §3.2 items 3–4, §3.1 item 4; step 3c, built in the Go core 2026-12-09, Rust and TypeScript following)
+
+**Typed kernels.** The kernel context (§4.2.4) describes the call's resolved static types, as
+PostgreSQL's `get_fn_expr_argtype` and `get_call_result_type` describe a call's: `NumArgs`,
+`ArgType(i)` and `ResultType()` return a read-only `TypeInfo` — its kind (scalar, array, range,
+composite, enum), its name as jed spells it (`i64`, `text[]`, `i64range`, an enum's or composite's
+name, `record` for an anonymous `ROW(…)`), a scalar's `ComponentID` (a host type's registered
+identity, `""` for jed's own), an array's element type or a range's subtype (`Elem`), a
+composite's fields (`NumFields`, `FieldName`, `FieldType`) and an enum's labels in declaration order
+(`NumLabels`, `Label`). A domain is described as its base type, and a type modifier is no part of a
+`TypeInfo`, as it is no part of `get_fn_expr_argtype`'s answer. A concrete parameter's type is its
+declared one; a family, polymorphic or `"any"` parameter's is the type the call bound; the result's
+is the declared one or the one the result rule decided — the type the kernel's value is checked
+against (§4.2.6). `Variadic()` reports whether the call passed its `VARIADIC` parameter as one array
+with the keyword (`get_fn_expr_variadic`). The description is built once — a concrete function's
+at registration, shared by every call of it; a generic call's, a keyword call's and a prepared
+call's at resolve, on the call node — so reading it allocates nothing per call. Row, batch and lane
+kernels read the same context; a host aggregate's has no argument types (`NumArgs` is 0).
+
+**Prepare hooks** (`WithPrepare(func(ctx) (any, error))`), PostgreSQL's `fn_extra` made
+deterministic: a hook run once for a call, before any row, with the call's types and its constant
+arguments, returning a state every kernel call of that call reads (`ctx.Prepared()`) — a pattern
+compiled once, a path parsed once.
+
+- **When.** At resolve, once per call node per statement execution. A statement with a prepared call
+  is never served from the plan cache, so a prepared statement runs its hooks at each execution and
+  no state is shared between statements (as a precompiled regular expression is the statement's,
+  [regex.md](regex.md) §5).
+- **Constants.** `ConstArg(i)` returns argument `i` when the call passes a constant there — a
+  literal, a typed literal, `NULL`, or an omitted parameter's default — converted to its slot's type
+  as the kernel receives it; a column, a bind parameter or any other expression is absent. In a
+  kernel call `ConstArg` reports absent: the kernel has the values.
+- **Context.** The hook may `Charge`, `CheckCancel`, and read the time zone and input collation as
+  the function's volatility permits (§4.2.4). Reserving scalar memory, reading the transaction
+  clock and drawing entropy are refused (`0A000`, *a prepare hook cannot …*): each would happen at
+  resolve instead of where evaluation reaches the call.
+- **Cost.** The hook's charges are counted while it runs, under the statement's ceiling and
+  cancellation, and charged to the statement's meter **once, at the call's first evaluation** (after
+  its arguments' size charge, before the kernel), then guarded — the precompiled pattern's rule
+  (regex.md §5). A call no row reaches charges nothing; a column argument the hook cannot prepare
+  leaves the kernel to do the work per row, charged per row. `EXPLAIN`'s plan and estimate are
+  unchanged.
+- **Errors.** The hook's error (or a refused context call's) is the call's error, raised where
+  execution first reaches the call and at every evaluation of it — **never at resolve**: a raise is
+  never folded or hoisted (D7), and PostgreSQL sets `fn_extra` up at a function's first call, so a
+  call no row reaches raises nothing (`SELECT f(s, 'bad') FROM t WHERE false` succeeds). This
+  differs from jed's built-in regular expressions, which raise a malformed constant pattern at
+  resolve (regex.md §5); migrating them onto a hook (step 6) decides which rule they keep.
+- **Folding.** An immutable call over constants folds as before (§4.2.4), its prepare charged to the
+  fold; a call whose prepare failed is not folded and fails where it runs.
+- **Registration.** A function naming an engine kernel takes no hook (`22023`), and a function with
+  a hook cannot back a registered cast (`0A000`), which converts one value with no call to prepare.
+
+**`"any"`** (Go `"any"` in the argument types; SQL spells it `"any"`). A slot that takes an argument
+of any type **as it is**: no binding, no conversion, no cost, and never an exact match — a
+polymorphic slot for matching, defaults (`0A000`) and persisted dependencies (§4.2.6). A typed
+argument keeps its type (an `i16` stays an `i16`), a bare string literal or bare `NULL` is `text`
+(PostgreSQL passes `unknown`, a type jed's values do not have; jed's own `concat` reads such a
+literal as `text`), and an untyped bind parameter stays undetermined (**`42P18`**, as PostgreSQL's
+`pg_typeof($1)`). `"any"` is no result type (`42P13`), and no host type may take the name (`42710`).
+
+**`VARIADIC "any"`** (a last `"any"` parameter with `WithVariadic()`), PostgreSQL's form for
+`concat`, `format` and `json_build_object`:
+
+- **A spread** passes each trailing argument to the kernel **as its own argument**, of its own type
+  and unconverted — no array is built, so the call costs its arguments' evaluation and nothing for a
+  constructor. `NumArgs` counts them. As in PostgreSQL, a spread needs at least one variadic
+  argument: a call with none takes no form (`42883`) unless the host registers a separate overload
+  without it (as PostgreSQL's `format(text)` is).
+- **The `VARIADIC` keyword** passes the last argument as one array argument, of its array type, and
+  `Variadic()` reports it; the kernel reads the elements (`ArgType(i).Elem()` is their type). The
+  argument must be an array — a non-array, a bare `NULL` included, is **`42804`** (*VARIADIC argument
+  must be an array*), jed's rule for its own `concat`. An empty array reaches the kernel as one.
+- Named notation does not reach a variadic function (§4.2.7), and a `same_as_input` result naming
+  the `VARIADIC "any"` parameter is `42P13`. A non-variadic `"any"` parameter, at any position, is
+  allowed.
+
+Exercised by the `layouts` extension's typed functions (`types/host_typed_kernels_jed.test`):
+`describe(anyelement)`, `zero_of(anyelement)`, `any_type("any")`, `join_any(text, VARIADIC "any")`
+and `matches(text, text)` with its prepare hook.
 
 ### 4.3 Host-defined core (scalar) types — reasonable; climb the §3 ladder, the host picks how high
 

@@ -388,6 +388,37 @@ A bare string literal is read by an array or range parameter's input, as Postgre
 
 <CodeTabs topic="host-call-notation" />
 
+<span id="typed-kernels"></span>
+
+## Typed kernels, prepare hooks and VARIADIC "any"
+
+**Argument types.** A kernel can ask what types its call resolved to, as a PostgreSQL C function asks
+with `get_fn_expr_argtype`: `ctx.ArgType(i)` and `ctx.ResultType()` return a `TypeInfo` with the
+type's `Kind()` (scalar, array, range, composite, enum), its `Name()` (`i64`, `text[]`, `i64range`,
+an enum's or composite's name), a host type's `ComponentID()`, an array's element or a range's
+subtype (`Elem()`), a composite's fields (`NumFields`, `FieldName`, `FieldType`) and an enum's labels
+(`NumLabels`, `Label`). For a generic parameter (`anyelement`, a family, `"any"`) that is the type
+the call bound, so a `NULL::mood` argument still tells the kernel its enum. A domain reads as its
+base type. Reading types allocates nothing.
+
+**Prepare hooks** (`WithPrepare`). A hook runs once per call per statement, before any row, with the
+call's types and its constant arguments (`ctx.ConstArg(i)`: a literal, `NULL` or default; a column
+or bind parameter is absent), and returns a state the kernel reads with `ctx.Prepared()` — a pattern
+compiled once instead of on every row. The hook may `Charge`; its units reach the statement's cost
+once, when the call first runs, so a call no row reaches costs nothing. Its error is raised there
+too, never while the statement is planned: `SELECT f(s, 'bad') FROM t WHERE false` succeeds. A hook
+cannot reserve memory, read the clock or draw random bytes (`0A000`).
+
+**`"any"` and `VARIADIC "any"`.** An `"any"` parameter takes an argument of any type as it is, with
+no conversion; a bare string literal or `NULL` arrives as `text`, and an untyped bind parameter is
+`42P18`. A last `"any"` parameter with `WithVariadic` takes one or more trailing arguments, each
+passed to the kernel as its own argument of its own type — PostgreSQL's form for `concat` and
+`format`. With the `VARIADIC` keyword the kernel receives one array instead, and `ctx.Variadic()`
+reports it; the argument must be an array (`42804`). The Rust and TypeScript cores do not have these
+yet.
+
+<CodeTabs topic="host-typed-kernels" />
+
 ## Resolution: built-ins win
 
 A host name — or a host **overload** of a built-in name over a *new* argument signature — resolves

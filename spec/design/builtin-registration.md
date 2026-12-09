@@ -1,14 +1,14 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b, 3a and 3b and §3.4 item 8 built (2026-12-09),
-> the rest not built; D12 (kernels in the
+> **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b, 3a, 3b and 3c and §3.4 item 8 built (2026-12-09;
+> step 3c in the Go core, Rust and TypeScript following), the rest not built; D12 (kernels in the
 > environment, definitions in SQL) was decided 2026-12-09 and adds steps D12a and D12b after 3c.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
 > registration, size-scaled cost), step 2b (the engine-kernel catalog), step 3a (family,
 > polymorphic and container slots, result rules), step 3b (named parameters, defaults, `VARIADIC`,
-> literals into container slots) and step 4's item 8 (generic operator lexing, D11) are built;
+> literals into container slots), step 3c (typed kernels, prepare hooks, `VARIADIC "any"`) and step 4's item 8 (generic operator lexing, D11) are built;
 > nothing else is. The contract docs describe what the
 > cores do today; §7's steps change them, each in the same change as its code.
 >
@@ -218,9 +218,8 @@ so.
    a spread as one array of the bound element type; a call costs what its fully positional
    (`VARIADIC ARRAY[…]`) twin costs. **Choices:** a default is a constant `Value`, not an expression
    (a host registration is code: an expression would be computed once anyway, and a constant cannot
-   read the session); `VARIADIC "any"` is not offered — a kernel could not tell an `i16` from an
-   `i64`, nor a spread from a `VARIADIC` array, without step 3c's typed kernels, so it moves to 3c;
-   the `VARIADIC` keyword reaches a variadic function only (`42883` otherwise, jed's existing rule for
+   read the session); `VARIADIC "any"` moved to 3c — a kernel could not tell an `i16` from an
+   `i64`, nor a spread from a `VARIADIC` array, without step 3c's typed kernels; the `VARIADIC` keyword reaches a variadic function only (`42883` otherwise, jed's existing rule for
    its built-ins, where PostgreSQL ignores the keyword on a non-variadic function).
 
    **What 3a and 3b now state** among the dedicated resolvers, beyond item 2's list: `make_interval`
@@ -234,6 +233,27 @@ so.
    prepare hook (3c). Still beyond it: the `VARIADIC "any"` functions (`concat`, `concat_ws`,
    `format`, `num_nulls`, `num_nonnulls`, `json[b]_build_array`, `json[b]_build_object`) and the
    typed kernels of item 2's list — step 3c. None migrates in step 3b; step 6 moves them.
+
+   `VARIADIC "any"` is *built (step 3c, Go; [extensibility.md §4.2.8](extensibility.md))*: an `"any"`
+   slot takes an argument of any type as it is (a bare literal or `NULL` as `text`, an untyped
+   parameter `42P18`); a `VARIADIC "any"` last parameter passes each spread argument as its own
+   kernel argument of its own type, at least one (`42883` otherwise, PostgreSQL's rule; a zero-argument
+   form is its own overload, as `format(text)` is), or with the keyword one array argument that must
+   be an array (`42804`), the kernel reading `Variadic()` (`get_fn_expr_variadic`). A non-variadic
+   `"any"` slot is allowed.
+
+   **What 3c now states**, with 3a and 3b, among the dedicated resolvers: `concat`, `concat_ws`,
+   `format` (with a `format(text)` overload), `num_nulls`, `num_nonnulls`, `json_build_array`,
+   `jsonb_build_array`, `json_build_object` and `jsonb_build_object` (`VARIADIC "any"`, their
+   kernels rendering or converting by each argument's type); item 2's typed-kernel list —
+   `enum_first`, `enum_last`, `enum_range` (an enum's labels), `to_json`, `to_jsonb`,
+   `array_to_json`, `row_to_json` (a composite's field names); and with prepare hooks the
+   `regexp_*` family and `~`/`~*` (a constant pattern compiled once) and the jsonpath query
+   functions (a constant path compiled once). Two rules differ from what the built-ins do today and
+   are step 6's to settle as each moves: a hook raises a bad constant where execution first reaches
+   the call (the built-in regular expressions raise at resolve, regex.md §5), and a bare string
+   literal in an `"any"` slot is `text` (PostgreSQL's `unknown`), as jed's own `concat` already
+   reads it. None migrates in step 3c; step 6 moves them.
 5. **Adapting literals into non-scalar slots** (a bare `'{a,b}'` as `text[]`, a jsonpath literal
    compiled at resolve). Follows from item 2 plus a resolve-time hook (§3.2 item 4). M. *Built (step
    3b; [extensibility.md §4.2.7](extensibility.md)), the jsonpath compilation excepted:* a bare
@@ -290,10 +310,29 @@ so.
    arguments and guarded before the kernel; the estimator counts the static cost only, as it
    counts a built-in's size extras without value-size facts.
 3. **Typed kernels.** A kernel that receives its arguments' resolved static types (`to_json` reads
-   a composite's field names). S.
+   a composite's field names). S. *Built (step 3c, Go; [extensibility.md §4.2.8](extensibility.md)):*
+   the context's `NumArgs`, `ArgType(i)` and `ResultType()` return a read-only `TypeInfo` (kind,
+   name, a scalar's component identity, an array's element or range's subtype, a composite's
+   fields, an enum's labels; a domain as its base type, no typmod — `get_fn_expr_argtype`'s
+   answer), and `Variadic()` whether the keyword passed the variadic array. A concrete function's
+   description is built at registration and shared; a generic, keyword or prepared call's at
+   resolve, on the call node; reading it allocates nothing. The same context serves a callback's
+   kernel and, under D12, a named kernel bound to several SQL signatures.
 4. **Prepare on constant arguments.** A hook run at resolve time on the constant arguments, whose
    result the kernel receives on every call (regex precompilation, jsonpath compilation, a pinned
-   time zone) — PostgreSQL's `fn_extra`. M.
+   time zone) — PostgreSQL's `fn_extra`. M. *Built (step 3c, Go; [extensibility.md
+   §4.2.8](extensibility.md)):* `WithPrepare(func(ctx) (any, error))` runs once per call node per
+   statement execution (the statement is not plan-cached), reading the call's types and its constant
+   arguments (`ConstArg(i)`: a literal, `NULL` or default, converted to its slot's type; a column,
+   parameter or expression absent); the kernel reads its state through `Prepared()`. **Choices:**
+   the hook is metered — its charges are counted under the statement's ceiling and charged to the
+   statement once, at the call's first evaluation, the precompiled pattern's rule (regex.md §5), so
+   a call no row reaches charges nothing; its error is raised where execution first reaches the
+   call, never at resolve — PostgreSQL sets `fn_extra` up at a function's first call, and a raise is
+   never folded (D7); a hook may not reserve memory, read the transaction clock or draw entropy
+   (`0A000`); folding and `EXPLAIN` are unchanged (a folded call charges its prepare to the fold, a
+   failing one is left to fail where it runs). An engine-kernel function takes no hook (`22023`),
+   and a function with one backs no registered cast (`0A000`).
 5. **The engine-kernel catalog** (§2): the named kernels and their contracts as shared data, the
    registration-time contract check (`22023`), and a lookup a host can enumerate. Its names are
    public API from then on: renaming or retiring one is a compatibility change, as renaming a
@@ -973,7 +1012,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      `types/host_call_notation_jed.test`, capability `host.call_notation`); `VARIADIC "any"` moved to
      3c with the typed kernels it needs. No built-in resolver migrates.
    - **3c** (§3.2 items 3–4): typed kernels and prepare hooks, and `VARIADIC "any"` (§3.1 item 4),
-     which needs the typed kernels.
+     which needs the typed kernels. *Built 2026-12-09* in the Go core (corpus
+     `types/host_typed_kernels_jed.test`, capability `host.typed_kernels`); Rust and TypeScript
+     follow. No built-in resolver migrates.
    Under D12 (decided) 3a and 3b's resolution serves SQL definitions and their builder API serves
    the preloaded tier; 2b's weaker-facts path is removed (D12 sub-question c; *built 2026-12-09*
    in all three cores: a differing declared fact is `22023`); D12a and D12b follow

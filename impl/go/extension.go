@@ -231,6 +231,8 @@ type HostFunction struct {
 	paramNames []string
 	defaults   []Value
 	variadic   bool
+	// prepare is the prepare hook (WithPrepare), or nil.
+	prepare HostPrepare
 }
 
 // NewHostFunction returns a host function named name that takes arguments of argTypes, returns
@@ -396,11 +398,36 @@ func (f *HostFunction) WithDefaults(values ...Value) *HostFunction {
 // parameter is an array (T[], anyarray or anycompatiblearray), and a call passes it either as one or
 // more trailing arguments of its element type, which the engine collects into an array of their
 // bound element type — f(1, 2, 3) — or, with the VARIADIC keyword before the last argument, as an
-// array directly — f(VARIADIC ARRAY[1, 2, 3]). A VARIADIC parameter that is not an array, or a
-// function with no parameter, fails at registration with SQLSTATE 42P13. A call in named notation
-// does not reach a variadic function.
+// array directly — f(VARIADIC ARRAY[1, 2, 3]). The parameter may instead be "any" (VARIADIC "any"):
+// a call passes one or more trailing arguments, each to the kernel as its own argument of its own
+// type, unconverted ([HostContext.ArgType]), or with the keyword one array, which
+// [HostContext.Variadic] reports. A VARIADIC parameter that is neither, or a function with no
+// parameter, fails at registration with SQLSTATE 42P13. A call in named notation does not reach a
+// variadic function.
 func (f *HostFunction) WithVariadic() *HostFunction {
 	f.variadic = true
+	return f
+}
+
+// WithPrepare gives the function a prepare hook and returns f: PostgreSQL's fn_extra, made
+// deterministic. The hook runs once when a call of the function is resolved — once per statement
+// execution — with the call's resolved types and the arguments it passes as constants
+// ([HostContext.ConstArg]; a column, an expression or a bind parameter is absent), and the value it
+// returns is what every kernel call of that call reads through [HostContext.Prepared]: a pattern
+// compiled once instead of per row, a parsed path, a resolved zone. Kernels must not modify it.
+//
+// The hook is part of the function: it must be a deterministic function of the call's types and
+// constants and must not keep ctx. It may charge the statement's meter through ctx (counted as it
+// runs, and charged to the statement once, when the call is first evaluated; a call never evaluated
+// charges nothing) and read the session time zone and the input collation as the function's
+// volatility permits. It cannot reserve scalar bytes or read the transaction clock or the random
+// source (0A000): those belong where the statement's evaluation reaches the call. An error it
+// returns is not raised at resolve: it is the call's error where execution first reaches the call,
+// so a call no row reaches raises nothing, as a constant-pattern error does in PostgreSQL. A function
+// naming an engine kernel cannot have a prepare hook (22023), nor can one that backs a registered
+// cast (0A000).
+func (f *HostFunction) WithPrepare(p HostPrepare) *HostFunction {
+	f.prepare = p
 	return f
 }
 
@@ -457,6 +484,15 @@ type hostFuncEntry struct {
 	defaults   []Value
 	variadic   bool
 	varElem    hostSlot
+	// variadicAny marks a VARIADIC "any" last parameter (extensibility.md §4.2.8): a spread passes
+	// each trailing argument as its own kernel argument, of its own type, not collected in an array.
+	variadicAny bool
+	// prepare is the prepare hook (HostFunction.WithPrepare), or nil.
+	prepare HostPrepare
+	// static is a concrete function's declared types as its calls' kernels read them
+	// (HostContext.ArgType), shared by every call without types or prepared state of its own; nil for
+	// a generic function. Built when the registry is frozen.
+	static *hostCallInfo
 	// slots and rule are a generic function's signature (host_signature.go, extensibility.md §4.2.6):
 	// a family, polymorphic or container slot, or a result rule. nil for a function of concrete
 	// scalar types, whose argTypes and result then say everything; for a generic one argTypes and
@@ -1113,6 +1149,7 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 			f.varElem = remapSlot(f.varElem, sig)
 		}
 		f.rebindDefaults()
+		f.static = f.staticCallInfo()
 		r.functions[i] = f
 	}
 	for _, c := range b.casts {
@@ -1201,7 +1238,11 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 		if err := resolveEngineKernel(f, &entry); err != nil {
 			return hostFuncEntry{}, err
 		}
+		if f.prepare != nil {
+			return hostFuncEntry{}, newError(InvalidParameterValue, "host function "+f.name+": a function naming an engine kernel cannot have a prepare hook")
+		}
 	}
+	entry.prepare = f.prepare
 	if err := resolveCallNotation(f, &entry); err != nil {
 		return hostFuncEntry{}, err
 	}
@@ -1280,7 +1321,7 @@ func (f *hostFuncEntry) resultMayCollate() bool {
 		return f.rule.fixed.concreteScalar() && f.rule.fixed.sig.collatable()
 	case resultSameAs:
 		sl := f.slots[f.rule.arg]
-		return sl.kind == slotAnyElement || sl.kind == slotAnyCompatible || (sl.concreteScalar() && sl.sig.collatable())
+		return sl.kind == slotAnyElement || sl.kind == slotAnyCompatible || sl.kind == slotAny || (sl.concreteScalar() && sl.sig.collatable())
 	case resultPoly:
 		return f.rule.poly == slotAnyElement || f.rule.poly == slotAnyCompatible
 	}
