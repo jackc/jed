@@ -3169,9 +3169,15 @@ keyCollation m e = case Jed.Expr.cName (exColl e) of
 decorateKey :: JC.Collation -> Value -> IO Value
 decorateKey c v = case (vDatum v, JC.colSortKey c) of
   (DText _, Just key) -> vBytes <$> throwR (key (cmpText v))
-  (DArray a, Just _) -> do
-    es <- mapM (\x -> if isNull x then pure (nullOf tBytea) else decorateKey c x) (arrElems a)
-    pure (Value (tArray tBytea) (DArray a {arrElems = es}))
+  -- a collated array keys as ONE bytea (memory.md §6.8, encoding.md §2.14): each present element
+  -- 0x01 ‖ its sort key, a NULL 0x02, the terminator, then ndim and per dimension len and lb
+  (DArray a, Just key) -> do
+    es <- forM (arrElems a) $ \x -> if isNull x then pure (B.singleton 2) else B.cons 1 <$> throwR (key (cmpText x))
+    let be4 n = B.pack [fromIntegral ((n `div` (256 ^ i)) `mod` 256) | i <- [3, 2, 1, 0 :: Int]]
+        u32 n = be4 (toInteger n)
+        i32 n = be4 ((toInteger n + 2 ^ (31 :: Int)) `mod` 2 ^ (32 :: Int))
+        suffix = B.cons (fromIntegral (length (arrDims a))) (B.concat [u32 d <> i32 l | (d, l) <- zip (arrDims a) (arrLower a)])
+    pure (vBytes (B.concat es <> B.singleton 0 <> suffix))
   _ -> pure v
 
 -- | Stable sort by keys with per-key direction and NULL placement (NULLs last ascending); a
