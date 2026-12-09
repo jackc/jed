@@ -31,7 +31,11 @@ public final class SqlCasts {
         if (from.containsHost() || target.containsHost()) { SqlValue converted = HostCasts.convert(source, target, meter); if (converted != null) return converted; }
         if (!allowed(from, target)) throw SqlException.typeMismatch("cannot cast " + from + " to " + target);
         if (source.isNull()) return SqlValue.nullValue(target);
-        if (target.kind() == SqlType.Kind.HOST || from.kind() == SqlType.Kind.HOST) return hostCast(source, target, true);
+        if (target.kind() == SqlType.Kind.HOST || from.kind() == SqlType.Kind.HOST) {
+            // A string read into a modified host use runs its typmod_apply: one operator_eval (host-types.md §2.5).
+            if (target.kind() == SqlType.Kind.HOST && target.hostTypmod() >= 0 && from.kind() != SqlType.Kind.HOST && meter != null) { meter.charge(Costs.OPERATOR_EVAL); meter.guard(); }
+            return hostCast(source, target, true);
+        }
         if (target == SqlType.JSONPATH) {
             if (from == SqlType.JSONPATH) return source;
             String text = source.asText();

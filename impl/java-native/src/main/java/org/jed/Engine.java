@@ -908,7 +908,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                     if (old.isVirtual()) { table = shape; validateRows |= old.notNull(); continue; }
                     ScalarPlan.Frame generationFrame = new ScalarPlan.Frame();
                     ScalarPlan.Expression generation = assignment(environment.resolver(shape.rawBindings(null), generationFrame), columns.get(index).generated(), old.type());
-                    conversions.add(row -> { List<SqlValue> values = new ArrayList<>(row); generationFrame.values = row; values.set(index, generation.run(environment.meter())); return values; });
+                    conversions.add(row -> { List<SqlValue> values = LazyRow.copy(row); generationFrame.values = row; values.set(index, generation.run(environment.meter())); return values; });
                     for (Check check : table.checks()) {
                         ScalarPlan.Resolver reads = environment.resolver(shape.bindings(null), new ScalarPlan.Frame()); reads.resolve(check.expression(), SqlType.BOOLEAN);
                         if (reads.touched()[index]) addedChecks.add(check.name());
@@ -1010,7 +1010,8 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                     rewritten = new Table(rewritten.name(), rewritten.columns(), rewritten.primaryKey(), rewritten.unique(), rewritten.rows(), rewritten.nextRowId(), combinedChecks, rewritten.indexes(), rewritten.foreignKeys(), rewritten.exclusions(), rewritten.statistics());
                     if (column.isVirtual()) {
                         SqlValue slot = SqlValue.nullValue(column.type());
-                        conversions.add(row -> { List<SqlValue> values = new ArrayList<>(row); values.add(slot); return values; });
+                        // A copied large value keeps its stored form and chain, as for every other added column (large-values.md §15.2).
+                        conversions.add(row -> { List<SqlValue> values = LazyRow.copy(row); values.add(slot); return values; });
                     } else if (column.isGenerated()) {
                         ScalarPlan.Frame generationFrame = new ScalarPlan.Frame();
                         ScalarPlan.Expression generation = assignment(environment.resolver(before.rawBindings(null), generationFrame), column.generated(), column.declaredType());
@@ -1948,7 +1949,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                         if (literal != null && column.type().kind() == SqlType.Kind.HOST) HostTypes.input(literal.text(), column.type().hostBase(), false);
                         projection.set(targets[c], generated ? assignment(resolver, defaultOf(column, environment), column.declaredType())
                             : literal != null && AssignmentSources.stringNative(column.type()) ? ScalarPlan.constant(SqlCasts.literal(literal.text(), column.type(), meter))
-                            : assignment(sourceResolver, new SqlParser.Name(List.of("column" + c)), column.declaredType()));
+                            : assignment(sourceResolver, new SqlParser.Name(List.of("column" + c)), column.declaredType(), false));
                     }
                     for (int c = 0; c < projection.size(); c++) if (projection.get(c) == null) projection.set(c, assignment(resolver, defaultOf(table.columns.get(c), environment), table.columns.get(c).declaredType()));
                     Row row;
@@ -2443,7 +2444,9 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
      * An assignment of {@code syntax} to a slot declared {@code declared}: the assignment conversion to
      * the erased type, then the declared type's domain check plan, if any (domain.md §3, §4).
      */
-    static ScalarPlan.Expression assignment(ScalarPlan.Resolver resolver, SqlParser.Expr syntax, SqlType declared) {
+    static ScalarPlan.Expression assignment(ScalarPlan.Resolver resolver, SqlParser.Expr syntax, SqlType declared) { return assignment(resolver, syntax, declared, true); }
+    /** {@code castNode} false: an INSERT … SELECT column, whose registered store cast charges per non-NULL value. */
+    static ScalarPlan.Expression assignment(ScalarPlan.Resolver resolver, SqlParser.Expr syntax, SqlType declared, boolean castNode) {
         SqlType target = declared.erased();
         QueryEnvironment environment = resolver.environment();
         DomainChecks.Plan plan = environment == null ? null : DomainChecks.plan(declared, environment);
@@ -2454,9 +2457,28 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 syntax = inherited;
             }
         }
-        ScalarPlan.Expression base = baseAssignment(resolver, syntax, target);
+        ScalarPlan.Expression base = baseAssignment(resolver, syntax, target, castNode);
         if (plan == null) return base;
         return new ScalarPlan.Expression(target, meter -> { SqlValue value = base.run(meter); plan.apply(value, meter); return value; }, false, base.collation());
+    }
+    /**
+     * A scalar assignment through a registered assignment (or implicit) cast is a cast node in the tree
+     * (host-types.md §5.2): charged like a call per row, a NULL included, and folded over an immutable
+     * constant operand.
+     */
+    private static ScalarPlan.Expression assignmentCastNode(ScalarPlan.Resolver resolver, ScalarPlan.Expression source, SqlType target) {
+        SqlType from = source.type();
+        if (from == SqlType.UNKNOWN || from.kind() == SqlType.Kind.ARRAY || target.kind() == SqlType.Kind.ARRAY || HostCasts.base(from).equals(HostCasts.base(target))) return source;
+        HostRegistry registry = HostCasts.registry(resolver);
+        if (registry == null || registry.casts.isEmpty()) return source;
+        HostRegistry.Cast cast = HostCasts.find(registry, from, target, HostRegistry.CastContext.ASSIGNMENT);
+        if (cast == null) return source;
+        ScalarPlan.Expression node = HostCasts.call(source, cast, target, false);
+        if (source.constant() && cast.function().volatility() == HostFunction.Volatility.IMMUTABLE) {
+            try { SqlValue value = source.run(null); return ScalarPlan.constant(value.isNull() ? SqlValue.nullValue(target) : HostCasts.apply(cast, value, target, false, null)); }
+            catch (RuntimeException failure) { return node; }
+        }
+        return node;
     }
     /** A registered assignment cast between two built-in types (layout-classes.md §13.9), element-wise over arrays. */
     private static boolean registeredAssignment(ScalarPlan.Resolver resolver, SqlType source, SqlType target) {
@@ -2465,7 +2487,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         if (source.kind() == SqlType.Kind.ARRAY && target.kind() == SqlType.Kind.ARRAY) { source = source.element(); target = target.element(); }
         return !HostCasts.base(source).equals(HostCasts.base(target)) && HostCasts.find(registry, source, target, HostRegistry.CastContext.ASSIGNMENT) != null;
     }
-    private static ScalarPlan.Expression baseAssignment(ScalarPlan.Resolver resolver, SqlParser.Expr syntax, SqlType target) {
+    private static ScalarPlan.Expression baseAssignment(ScalarPlan.Resolver resolver, SqlParser.Expr syntax, SqlType target, boolean castNode) {
         SqlParser.Expr unwrapped = DefaultExpression.unwrap(syntax);
         SqlType context = target.isComposite() && !(unwrapped instanceof SqlParser.RowConstructor || unwrapped instanceof SqlParser.Literal || unwrapped instanceof SqlParser.Parameter) ? null : target;
         // A char(n)[] target reads its source unbounded, then pads each element or traps 22001 (bpchar.md §3).
@@ -2490,8 +2512,10 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 && !(source.type() == SqlType.JSONB && target == SqlType.JSON)
                 && !(source.type().isString() && target.isString())
                 && source.type().kind() != target.kind()) throw SqlException.typeMismatch("cannot assign " + source.type() + " to " + target);
+        if (castNode) source = assignmentCastNode(resolver, source, target);
+        final ScalarPlan.Expression assigned = source;
         return new ScalarPlan.Expression(target, meter -> {
-            SqlValue value = source.run(meter);
+            SqlValue value = assigned.run(meter);
             if (!value.isNull() && !bpcharArray && target.kind() == SqlType.Kind.ARRAY && value.type().kind() == SqlType.Kind.ARRAY && !value.type().equals(target)) {
                 // An array typmod coerces every element as the scalar assignment would (array.md §13).
                 if (target.element().kind() == SqlType.Kind.TEXT && target.element().maxLength() >= 0)
@@ -2509,7 +2533,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 return SqlValue.ofText(target, text);
             }
             return SqlCasts.assign(value, target, meter);
-        }, source.constant());
+        }, assigned.constant());
     }
     /** An element type without its typmod. */
     static SqlType unmodified(SqlType type) {
