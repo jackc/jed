@@ -68,7 +68,7 @@ final class MergePlan {
                 if (definition.isGenerated()) { if (!generated) throw GeneratedColumns.updateError(definition.name()); generatedDefaults[column] = true; continue; }
                 assigned[column] = true; columns.add(column);
                 if (definition.identity() == 2 && !generated) throw new SqlException("428C9", "GENERATED ALWAYS requires DEFAULT");
-                values.add(Engine.assignment(resolver, generated ? Engine.defaultOf(definition) : assignment.expression(), definition.type()));
+                values.add(Engine.assignment(resolver, generated ? Engine.defaultOf(definition, environment) : assignment.expression(), definition.type()));
             }
             if (clause.action().equals("insert")) {
                 List<Integer> targets = new ArrayList<>();
@@ -82,7 +82,7 @@ final class MergePlan {
                     if (definition.isGenerated() && expression != null && !(expression instanceof SqlParser.Default)) throw GeneratedColumns.insertError(definition.name());
                     boolean generated = expression == null || expression instanceof SqlParser.Default || definition.identity() != 0 && "user".equals(clause.overriding());
                     if (definition.identity() == 2 && !generated && !"system".equals(clause.overriding())) throw new SqlException("428C9", "GENERATED ALWAYS requires DEFAULT");
-                    columns.add(i); assigned[i] = true; values.add(Engine.assignment(resolver, generated ? Engine.defaultOf(definition) : expression, definition.type()));
+                    columns.add(i); assigned[i] = true; values.add(Engine.assignment(resolver, generated ? Engine.defaultOf(definition, environment) : expression, definition.type()));
                 }
             }
             GeneratedColumns generation = null;

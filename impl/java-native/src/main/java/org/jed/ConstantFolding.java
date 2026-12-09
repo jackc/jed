@@ -41,6 +41,14 @@ final class ConstantFolding {
         return new ConstantFolding(environment).node(expression);
     }
 
+    /** A persisted expression (DEFAULT, CHECK) folded as a statement resolves it; the stored text is untouched. */
+    static SqlParser.Expr stored(SqlParser.Expr expression, QueryEnvironment environment) {
+        if (expression == null || environment == null || environment.meter() == null) return expression;
+        SqlParser.Expr inner = DefaultExpression.unwrap(expression);
+        SqlParser.Expr folded = new ConstantFolding(environment).node(inner);
+        return folded == inner ? expression : folded;
+    }
+
     /** The SELECT clauses §3.7 folds: the select list, WHERE, each join ON and HAVING. */
     static SqlParser.Select select(SqlParser.Select select, QueryEnvironment environment) {
         if (environment == null || environment.meter() == null) return select;
@@ -178,11 +186,7 @@ final class ConstantFolding {
             }
             return in.negated() ? fold(new SqlParser.Unary("not", chain)) : chain;
         }
-        if (admitted(rebuilt) && operandsConstant(rebuilt)) {
-            SqlParser.Expr value = evaluate(rebuilt);
-            if (value != null) return value;
-        }
-        return connective(rebuilt);
+        return fold(rebuilt);
     }
 
     /** One node whose operands are already folded. */

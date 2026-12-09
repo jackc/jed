@@ -741,7 +741,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             ScalarPlan.Resolver resolver = environment.resolver(table.bindings(null), frame);
             for (Check check : checks) {
                 StoredDefinitions.require(check.expression(), "check constraint \"" + check.name() + "\" of table \"" + table.name() + "\"");
-                expressions.add(resolver.resolve(check.expression(), SqlType.BOOLEAN));
+                expressions.add(resolver.resolve(ConstantFolding.stored(check.expression(), environment), SqlType.BOOLEAN));
                 HostDependencies.require(check.hostDependencies(), environment.meter().environment());
                 if (!HostDependencies.collect(check.expression(), resolver, false).equals(check.hostDependencies())) throw new SqlException("XX002", "host dependency changed for check constraint " + check.name());
             }
@@ -982,7 +982,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                         ScalarPlan.Expression generation = assignment(environment.resolver(before.rawBindings(null), generationFrame), column.generated(), column.type());
                         conversions.add(row -> { List<SqlValue> values = LazyRow.copy(row); generationFrame.values = row; values.add(generation.run(environment.meter())); return values; });
                     } else {
-                        ScalarPlan.Expression value = assignment(environment.resolver(), defaultOf(column), column.type());
+                        ScalarPlan.Expression value = assignment(environment.resolver(), defaultOf(column, environment), column.type());
                         conversions.add(row -> { List<SqlValue> values = LazyRow.copy(row); values.add(value.run(environment.meter())); return values; });
                     }
                     table = rewritten; rewriteRows = true;
@@ -1878,9 +1878,9 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 Column c = table.columns.get(targets[i]);
                 boolean generated = syntax.get(i) instanceof SqlParser.Default || c.identity() != 0 && "user".equals(command.overriding());
                 if (c.identity() == 2 && !generated && !"system".equals(command.overriding())) throw new SqlException("428C9", "cannot insert explicit value in GENERATED ALWAYS column");
-                expressions.set(targets[i], assignment(resolver, generated ? defaultOf(c) : syntax.get(i), c.type));
+                expressions.set(targets[i], assignment(resolver, generated ? defaultOf(c, environment) : syntax.get(i), c.type));
             }
-            for (int i = 0; i < expressions.size(); i++) if (expressions.get(i) == null) expressions.set(i, assignment(resolver, defaultOf(table.columns.get(i)), table.columns.get(i).type));
+            for (int i = 0; i < expressions.size(); i++) if (expressions.get(i) == null) expressions.set(i, assignment(resolver, defaultOf(table.columns.get(i), environment), table.columns.get(i).type));
             inputs.add(expressions);
         }
         try (RowSpool candidates = new RowSpool(table.types(), 0, null, command.query() == null ? null : meter.memory()); IndexMutation indexes = new IndexMutation(table, environment, session.workMem(), storageDatabase().scratchDirectory()).insertOnly();
@@ -1898,11 +1898,11 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                         Column column = table.columns.get(targets[c]); boolean generated = column.identity() != 0 && "user".equals(command.overriding());
                         if (column.identity() == 2 && !generated && !"system".equals(command.overriding())) throw new SqlException("428C9", "cannot insert explicit value in GENERATED ALWAYS column");
                         SqlParser.Literal literal = generated ? null : AssignmentSources.stringLiteral(command.query(), c);
-                        projection.set(targets[c], generated ? assignment(resolver, defaultOf(column), column.type())
+                        projection.set(targets[c], generated ? assignment(resolver, defaultOf(column, environment), column.type())
                             : literal != null && AssignmentSources.stringNative(column.type()) ? ScalarPlan.constant(SqlCasts.literal(literal.text(), column.type(), meter))
                             : assignment(sourceResolver, new SqlParser.Name(List.of("column" + c)), column.type()));
                     }
-                    for (int c = 0; c < projection.size(); c++) if (projection.get(c) == null) projection.set(c, assignment(resolver, defaultOf(table.columns.get(c)), table.columns.get(c).type));
+                    for (int c = 0; c < projection.size(); c++) if (projection.get(c) == null) projection.set(c, assignment(resolver, defaultOf(table.columns.get(c), environment), table.columns.get(c).type));
                     Row row;
                     while ((row = source.next(meter)) != null) {
                         frame.values = row.values();
@@ -1968,7 +1968,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             }
             targets.add(column);
             if (c.identity() == 2 && !(assignment.expression() instanceof SqlParser.Default)) throw new SqlException("428C9", "GENERATED ALWAYS column can only be updated to DEFAULT");
-            assignments.add(assignment(resolver, assignment.expression() instanceof SqlParser.Default ? defaultOf(c) : assignment.expression(), c.type));
+            assignments.add(assignment(resolver, assignment.expression() instanceof SqlParser.Default ? defaultOf(c, environment) : assignment.expression(), c.type));
         }
         boolean[] assignedColumns = new boolean[table.columns.size()];
         for (int target : targets) assignedColumns[target] = true;
@@ -2401,6 +2401,8 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         }, source.constant());
     }
     static SqlParser.Expr defaultOf(Column column) { return column.defaultValue == null ? new SqlParser.Literal(Lexer.Kind.WORD, "null") : column.defaultValue; }
+    /** A column DEFAULT as a statement resolves it: folded (planner.md §3.7), never in what is stored. */
+    static SqlParser.Expr defaultOf(Column column, QueryEnvironment environment) { return ConstantFolding.stored(defaultOf(column), environment); }
     private static ScalarPlan.Expression predicate(ScalarPlan.Resolver resolver, SqlParser.Expr syntax) {
         if (syntax == null) return null;
         ScalarPlan.Expression expression = resolver.predicate(syntax);
