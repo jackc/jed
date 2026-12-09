@@ -340,7 +340,9 @@ addRecursiveCte ctx cte = do
     SSetOp l rt "union" allFlag -> pure (l, rt, allFlag)
     SQueryTail (SSetOp {}) _ _ _ -> throwIO (featureNotSupported "ORDER BY/LIMIT in a recursive query is not implemented")
     _ -> throwIO notForm
-  when (refsInStatement name anchorSt > 0) $ throwIO (sqlError "42P19" ("recursive reference to query \"" ++ name ++ "\" must not appear within its non-recursive term"))
+  -- PostgreSQL's checkWellFormedRecursion: each term walked once with a context (§6)
+  seenRef <- newIORef False
+  walkRecursion name seenRef RcNonRecursive anchorSt
   -- SEARCH / CYCLE need each side of the UNION to be one SELECT (recursive-cte.md §9.3)
   let isSetOp st = case st of
         SSetOp {} -> True
@@ -350,18 +352,24 @@ addRecursiveCte ctx cte = do
   when (searchCycle && isSetOp recSt) $ throwIO (syntaxError "with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT")
   -- the cycle mark constants are typed before the body is planned (PostgreSQL's order)
   mark <- forM (cteCycle cte) $ \(_, _, v, d, _) -> cycleMark ctx v d
-  when (refsInStatement name recSt > 1) $ throwIO (sqlError "42P19" ("recursive reference to query \"" ++ name ++ "\" must not appear more than once"))
-  case recSt of
-    SSetOp {} -> throwIO (featureNotSupported "a set-operation recursive term is not implemented")
-    SSelect sel -> do
-      let aggs = concatMap collectAggregates (map itemExpr (selItems sel) ++ maybeToList (selHaving sel))
-      unless (null aggs && null (selGroup sel)) $ throwIO (sqlError "42P19" "aggregate functions are not allowed in a recursive query's recursive term")
-      let inSub = sum [refsInStatement name (SSelect sel {selFrom = []}) | True]
-      when (inSub > 0) $ throwIO (sqlError "42P19" ("recursive reference to query \"" ++ name ++ "\" must not appear within a subquery"))
-      forM_ (selFrom sel) $ \f -> checkFrom name f
-      -- a parenthesized recursive term's own ORDER BY / LIMIT applies per iteration; only one on
-      -- the whole UNION (an SQueryTail over the set operation) is 0A000
-    _ -> pure ()
+  walkRecursion name seenRef RcOk recSt
+  -- SEARCH / CYCLE carry their columns through the self-reference: it must be a relation of the
+  -- right-hand SELECT's own FROM, through a wrapping WITH (§9.3)
+  when searchCycle $ do
+    let topSelect st = case st of
+          SSelect sel -> Just sel
+          SQueryTail i _ _ _ -> topSelect i
+          SWith _ ctes body | name `notElem` map cteName ctes -> topSelect body
+          _ -> Nothing
+        directIn f = case f of
+          FTable [n] _ _ -> n == name
+          FJoin l r _ _ _ _ -> directIn l || directIn r
+          FGrouped inner _ _ -> directIn inner
+          _ -> False
+    unless (maybe False (any directIn . selFrom) (topSelect recSt)) $
+      throwIO (featureNotSupported ("with a SEARCH or CYCLE clause, the recursive reference to WITH query \"" ++ name ++ "\" must be at the top level of its right-hand SELECT"))
+  -- then an aggregate at a query level that reads the reference directly (§6)
+  recursionAggregates name recSt
   anchor <- planStatement ctx {qcNested = True} anchorSt
   -- UNION (not ALL) dedups the working rows: each column needs an equality operator
   unless isAll $ forM_ (plTypes anchor) (either throwIO pure . requireComparable)
@@ -393,6 +401,7 @@ addRecursiveCte ctx cte = do
       withCarried st = case st of
         SSelect sel -> SSelect sel {selItems = selItems sel ++ [Item (ColName [selfLabel sel, n]) Nothing | n <- addedNames]}
         SQueryTail i o l f -> SQueryTail (withCarried i) o l f
+        SWith rc ctes body -> SWith rc ctes (withCarried body)
         _ -> st
       selfLabel sel = head ([fromMaybe name alias | f <- selFrom sel, (qn, alias) <- tableRefs f, qn == [name]] ++ [name])
       tableRefs f = case f of
@@ -6039,3 +6048,91 @@ discardSafe e
     unsafeCalls = ["uuidv4", "gen_random_uuid", "uuidv7", "clock_timestamp", "nextval", "currval", "setval", "lastval", "similar", "not similar", "substring", "regexp_replace", "regexp_match", "regexp_matches", "regexp_split_to_array", "regexp_split_to_table", "regexp_count", "regexp_instr", "regexp_like", "regexp_substr"]
     samePointType et st = tKind et == tKind st || (isInteger et && isInteger st)
     scalarType t = tKind t `elem` [KBool, KI16, KI32, KI64, KF32, KF64, KText, KDecimal, KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval, KUnknown]
+
+-- | The context a recursive CTE's reference is met in (recursive-cte.md §6, PostgreSQL's
+-- RecursionContext).
+data RecCtx = RcOk | RcNonRecursive | RcSubquery | RcOuterJoin | RcIntersect | RcExcept
+  deriving (Eq)
+
+-- | Walk a term in PostgreSQL's order, raising 42P19 at the first reference its context forbids.
+walkRecursion :: Name -> IORef Bool -> RecCtx -> Statement -> IO ()
+walkRecursion name seen = walkSt
+  where
+    bad what = throwIO (sqlError "42P19" ("recursive reference to query \"" ++ name ++ "\" must not appear " ++ what))
+    ref c = case c of
+      RcOk -> do
+        already <- readIORef seen
+        when already $ bad "more than once"
+        writeIORef seen True
+      RcNonRecursive -> bad "within its non-recursive term"
+      RcSubquery -> bad "within a subquery"
+      RcOuterJoin -> bad "within an outer join"
+      RcIntersect -> bad "within INTERSECT"
+      RcExcept -> bad "within EXCEPT"
+    walkSt c st = case st of
+      SSelect sel -> do
+        mapM_ (walkEx c . itemExpr) (selItems sel)
+        mapM_ (walkFrom c) (selFrom sel)
+        mapM_ (walkEx c) (selWhere sel)
+        mapM_ (walkEx c) (selGroup sel)
+        mapM_ (walkEx c) (selHaving sel)
+        mapM_ (walkEx c . oExpr) (selOrder sel)
+      SValues rows _ _ _ -> mapM_ (walkEx c) (concat rows)
+      SSetOp a b kind allFlag
+        | c == RcOk -> case (kind, allFlag) of
+            ("intersect", True) -> walkSt RcIntersect a >> walkSt RcIntersect b
+            ("except", False) -> walkSt RcOk a >> walkSt RcExcept b
+            ("except", True) -> walkSt RcExcept a >> walkSt RcExcept b
+            _ -> walkSt RcOk a >> walkSt RcOk b
+        | otherwise -> walkSt c a >> walkSt c b
+      SQueryTail b ords l o -> walkSt c b >> mapM_ (walkEx c) (map oExpr ords ++ maybeToList l ++ maybeToList o)
+      SWith _ ctes body
+        | name `elem` map cteName ctes -> pure ()
+        | otherwise -> mapM_ (walkSt c . cteBody) ctes >> walkSt c body
+      _ -> pure ()
+    walkFrom c f = case f of
+      FTable [n] _ _ | n == name -> ref c
+      FTable {} -> pure ()
+      FJoin l r kind on _ _ -> do
+        let outer side = if c == RcOk && side then RcOuterJoin else c
+        walkFrom (outer (kind `elem` ["right", "full"])) l
+        walkFrom (outer (kind `elem` ["left", "full"])) r
+        mapM_ (walkEx c) on
+      FDerived b _ _ _ -> walkSt c b
+      FFunction fc _ _ _ _ -> mapM_ (walkEx c) (fArgs fc)
+      FGrouped inner _ _ -> walkFrom c inner
+      FJsonTable _ -> pure ()
+    -- an expression reaches the CTE only through a sublink, always "within a subquery"
+    walkEx c e = case e of
+      Subquery b -> walkSt RcSubquery b
+      Exists b -> walkSt RcSubquery b
+      In x vs (Just b) _ -> walkEx c x >> mapM_ (walkEx c) vs >> walkSt RcSubquery b
+      Quantified _ x _ a (Just b) -> walkEx c x >> mapM_ (walkEx c) a >> walkSt RcSubquery b
+      ArrayCtor vs (Just b) -> mapM_ (walkEx c) vs >> walkSt RcSubquery b
+      _ -> mapM_ (walkEx c) (children e)
+
+-- | 42P19 for an aggregate (or grouping) at a query level whose FROM reads the reference directly;
+-- a level that reads it only through a derived table may aggregate (§6).
+recursionAggregates :: Name -> Statement -> IO ()
+recursionAggregates name st = case st of
+  SSelect sel -> do
+    let direct = any directRef (selFrom sel)
+        aggs = concatMap collectAggregates (map itemExpr (selItems sel) ++ maybeToList (selHaving sel))
+    when (direct && not (null aggs && null (selGroup sel))) $
+      throwIO (sqlError "42P19" "aggregate functions are not allowed in a recursive query's recursive term")
+    forM_ (selFrom sel) derived
+  SSetOp a b _ _ -> recursionAggregates name a >> recursionAggregates name b
+  SQueryTail b _ _ _ -> recursionAggregates name b
+  SWith _ ctes body | name `notElem` map cteName ctes -> mapM_ (recursionAggregates name . cteBody) ctes >> recursionAggregates name body
+  _ -> pure ()
+  where
+    directRef f = case f of
+      FTable [n] _ _ -> n == name
+      FJoin l r _ _ _ _ -> directRef l || directRef r
+      FGrouped inner _ _ -> directRef inner
+      _ -> False
+    derived f = case f of
+      FDerived b _ _ _ -> recursionAggregates name b
+      FJoin l r _ _ _ _ -> derived l >> derived r
+      FGrouped inner _ _ -> derived inner
+      _ -> pure ()
