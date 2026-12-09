@@ -47,6 +47,7 @@ internal enum SpillRowCodec {
                 case .json(let value): writer.u8(16); bytes(value.utf8, &writer)
                 case .jsonpath(let value): writer.u8(17); bytes(value.utf8, &writer)
                 case .jsonb(let value): tasks.append(.json(value))
+                case .enumValue(let value): writer.u8(18); bytes(value.label.utf8, &writer); bytes(value.sortKey, &writer)
                 }
             case .json(let value):
                 switch value {
@@ -156,6 +157,7 @@ internal enum SpillRowCodec {
             return .container(Frame(kind: .range(flags), count: (flags & 2 == 0 ? 0 : 1) + (flags & 4 == 0 ? 0 : 1)))
         case 16: return .value(.json(try text(&reader)))
         case 17: return .value(.jsonpath(try text(&reader)))
+        case 18: return .value(.enumValue(SQLEnumValue(label: try text(&reader), sortKey: try bytes(&reader))))
         case 32: return .value(.jsonb(.null))
         case 33: return .value(.jsonb(.boolean(try bool(&reader))))
         case 34: return .value(.jsonb(.string(try text(&reader))))

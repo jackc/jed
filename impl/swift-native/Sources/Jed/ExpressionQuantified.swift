@@ -32,7 +32,12 @@ extension ExpressionResolver {
         }
         guard array.type != nil else { throw JedError("42P18", "could not determine ANY/ALL array type") }
         guard case .array(let element) = array.type?.type else { throw JedError("42809", "ANY/ALL requires an array") }
-        if adaptable(operand), case .scalar = element { value = try lhs.resolve(expected: TypeDescriptor(element)) }
+        if adaptable(operand) {
+            switch element {
+            case .scalar, .enumType: value = try lhs.resolve(expected: TypeDescriptor(element))
+            default: break
+            }
+        }
         do { try TypeRules.comparable(value.type?.type, element) }
         catch { throw JedError("42883", "ANY/ALL comparison operator does not exist") }
         let compared = try TypeRules.common(value.type?.type, element) ?? element

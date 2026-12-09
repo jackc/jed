@@ -12,7 +12,7 @@ internal enum SequenceDefinition {
     }
     static func owned(table: SQLText, column: SQLText, ordinal: Int, type: ScalarType,
                       options: [SQLSequenceOption], taken: Set<SQLText>,
-                      composites: [SQLText: CompositeType] = [:]) throws -> CatalogSequence {
+                      composites: TypeNamespace = [:]) throws -> CatalogSequence {
         let names = options.filter { $0.name == "sequence name" }
         guard names.count <= 1 else { throw JedError("42601", "conflicting or redundant sequence options") }
         let name: SQLText
@@ -26,17 +26,17 @@ internal enum SequenceDefinition {
         return sequence
     }
     static func create(name: SQLText, options: [SQLSequenceOption], type: ScalarType? = nil,
-                       composites: [SQLText: CompositeType] = [:]) throws -> CatalogSequence {
+                       composites: TypeNamespace = [:]) throws -> CatalogSequence {
         let selected = try dataType(options, fixed: type, composites: composites)
         return try apply(CatalogSequence(name: name), options: options, type: selected, creating: true)
     }
     static func alter(_ original: CatalogSequence, options: [SQLSequenceOption], type: ScalarType? = nil,
-                      composites: [SQLText: CompositeType] = [:]) throws -> CatalogSequence {
+                      composites: TypeNamespace = [:]) throws -> CatalogSequence {
         if options.contains(where: { $0.name == "as" }) { throw JedError("0A000", "ALTER SEQUENCE AS is not supported") }
         return try apply(original, options: options, type: type ?? .i64, creating: false)
     }
     private static func dataType(_ options: [SQLSequenceOption], fixed: ScalarType?,
-                                 composites: [SQLText: CompositeType]) throws -> ScalarType {
+                                 composites: TypeNamespace) throws -> ScalarType {
         if let option = options.first(where: { $0.name == "as" }) {
             guard fixed == nil else { throw JedError("42601", "conflicting or redundant sequence options") }
             guard let syntax = option.type, let resolved = try? TypeRules.resolve(syntax, composites: composites),

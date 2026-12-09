@@ -12,7 +12,7 @@ internal enum TypeRules {
         return result
     }()
     static func scalar(named name: SQLText) -> ScalarType? { scalarNames[name] }
-    static func resolve(_ syntax: SQLTypeSyntax, composites: [SQLText: CompositeType]) throws -> TypeDescriptor {
+    static func resolve(_ syntax: SQLTypeSyntax, composites: TypeNamespace) throws -> TypeDescriptor {
         var result: TypeDescriptor
         if let scalar = scalar(named: syntax.name) { result = TypeDescriptor(.scalar(scalar)) }
         else if let range = GeneratedSpec.ranges.first(where: { fact in
@@ -20,6 +20,14 @@ internal enum TypeRules {
         }), let element = scalarNames[SQLText(validatedUTF8: Array(range.element.utf8))] {
             result = TypeDescriptor(.range(.scalar(element)))
         } else if let composite = composites[syntax.name] { result = TypeDescriptor(.composite(composite)) }
+        else if let type = composites.enums[syntax.name] { result = TypeDescriptor(.enumType(type)) }
+        else if let domain = composites.domains[syntax.name] {
+            guard syntax.modifiers.isEmpty && syntax.intervalFields.isEmpty else {
+                throw JedError("42601", "type modifier is not allowed for type \"\(syntax.name)\"")
+            }
+            result = domain.erased; result.domain = .direct(domain.name)
+            return try finishArray(result, syntax)
+        }
         else { throw JedError("42704", "type does not exist: \(syntax.name)").at(syntax.span.position) }
         if !syntax.modifiers.isEmpty || !syntax.intervalFields.isEmpty {
             if case .scalar(.decimal) = result.type {
@@ -59,6 +67,7 @@ internal enum TypeRules {
         _ = try ValueCodec.arrayElement(element.type)
         var result = TypeDescriptor(.array(element.type))
         result.decimal = element.decimal; result.textLimit = element.textLimit; result.temporal = element.temporal
+        if case .direct(let name) = element.domain { result.domain = .element(name) }
         return result
     }
     static func signedLiteral(_ spelling: String) throws -> Int64 {
@@ -95,6 +104,10 @@ internal enum TypeRules {
         }
         return result
     }
+    /// An enum, or an array of one (enum.md §2: such casts are 42846).
+    static func involvesEnum(_ type: SQLType) -> Bool {
+        switch type { case .enumType: true; case .array(let element): involvesEnum(element); default: false }
+    }
     static func family(_ scalar: ScalarType) -> String { scalarFacts[scalar.name]!.family }
     static func fields(_ type: SQLType) -> [TypeField]? {
         switch type { case .composite(let value): value.fields; case .record(let fields): fields; default: nil }
@@ -124,6 +137,10 @@ internal enum TypeRules {
         if let a = fields(left), let b = fields(right) {
             guard a.count == b.count else { throw JedError("42804", "cannot compare rows of different sizes").hinted(nil) }
             for (a, b) in zip(a, b) { try comparable(a.descriptor.type, b.descriptor.type) }
+            return
+        }
+        if involvesEnum(left) || involvesEnum(right) {
+            guard left == right else { throw JedError("42883", "operator does not exist: \(left.name) = \(right.name)") }
             return
         }
         switch (left, right) {
@@ -192,6 +209,8 @@ internal enum TypeRules {
             if [.json, .jsonb, .jsonpath].contains(a) || [.json, .jsonb, .jsonpath].contains(b) { return false }
             return mode == .explicit && admitsCast(from: .scalar(a), to: .scalar(b), mode: mode)
         case (.scalar(.text), .array), (.array, .scalar(.text)), (.scalar(.text), .composite), (.composite, .scalar(.text)), (.record, .scalar(.text)):
+            return mode == .explicit
+        case (.scalar(.text), .enumType), (.enumType, .scalar(.text)), (.array(.scalar(.text)), .array(.enumType)), (.array(.enumType), .array(.scalar(.text))):
             return mode == .explicit
         default: return false
         }

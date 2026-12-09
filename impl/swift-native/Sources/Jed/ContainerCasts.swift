@@ -8,6 +8,7 @@ internal enum ContainerCasts {
             return try ScalarCasts.cast(value, from: scalar, to: target, mode: mode, context: context)
         }
         if source.type == target.type { return try store(value, to: target, explicit: mode == .explicit, context: context) }
+        if let output = try enumCast(value, from: source, to: target, mode: mode, context: context) { return output }
         if case .range = source.type { throw JedError("0A000", "runtime casts from ranges are not supported") }
         if case .range = target.type { throw JedError("0A000", "runtime casts to ranges are not supported") }
         if case .scalar(.text) = target.type,
@@ -49,9 +50,35 @@ internal enum ContainerCasts {
         throw cannotCast(source.type, target.type)
     }
 
+    /// text/varchar <-> enum and their one-level array forms (enum.md §2).
+    private static func enumCast(_ value: SQLValue, from source: TypeDescriptor, to target: TypeDescriptor,
+                                 mode: TypeRules.CastMode, context: ScalarCasts.Context) throws -> SQLValue? {
+        switch (source.type, target.type) {
+        case (.scalar(.text), .enumType(let type)):
+            guard mode == .explicit else { throw cannotCast(source.type, target.type) }
+            guard case .text(let text) = value else { return value.isNull ? .null : nil }
+            return try type.input(text)
+        case (.enumType, .scalar(.text)):
+            guard mode == .explicit else { throw cannotCast(source.type, target.type) }
+            guard case .enumValue(let label) = value else { return value.isNull ? .null : nil }
+            return try ScalarCasts.applyTypmod(.text(label.label), descriptor: target, explicit: true)
+        case (.array(let old), .array(let new)):
+            switch (old, new) {
+            case (.scalar(.text), .enumType), (.enumType, .scalar(.text)): break
+            default: return nil
+            }
+            guard mode == .explicit else { throw cannotCast(source.type, target.type) }
+            guard case .array(let array) = value else { return value.isNull ? .null : nil }
+            let from = ContainerText.elementDescriptor(source, element: old), to = ContainerText.elementDescriptor(target, element: new)
+            let values = try array.elements.map { try $0.isNull ? .null : cast($0, from: from, to: to, mode: mode, context: context) }
+            return .array(try SQLArray(dimensions: array.dimensions, lowerBounds: array.lowerBounds, elements: values))
+        default: return nil
+        }
+    }
     private static func isArray(_ type: SQLType) -> Bool { if case .array = type { return true }; return false }
     private static func cannotCast(_ source: SQLType, _ target: SQLType) -> JedError {
-        JedError(TypeRules.fields(source) != nil || TypeRules.fields(target) != nil ? "42846" : "42804",
+        JedError(TypeRules.fields(source) != nil || TypeRules.fields(target) != nil
+                 || TypeRules.involvesEnum(source) || TypeRules.involvesEnum(target) ? "42846" : "42804",
                  "cannot cast type \(source.name) to \(target.name)")
     }
 
@@ -102,6 +129,11 @@ internal enum ContainerCasts {
                 return .integer(try ScalarCasts.checkedInteger(number, type: scalar))
             }
             return try ScalarCasts.applyTypmod(value, descriptor: target, explicit: explicit)
+        case .enumType(let type):
+            guard case .enumValue(let enumValue) = value, type.label(sortKey: enumValue.sortKey) != nil else {
+                throw JedError("42804", "value does not match its static type \(type.name)")
+            }
+            return value
         case .composite, .record:
             guard case .composite(let values) = value, let fields = TypeRules.fields(target.type), fields.count == values.count else {
                 throw JedError("42846", "composite value does not match \(target.type.name)")

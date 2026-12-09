@@ -88,10 +88,17 @@ internal enum CatalogSQL {
                 _ = try ValueCodec.rangeElement(element)
                 guard case .scalar(let scalar) = element else { throw JedError("0A000", "unsupported range element type") }
                 return .range(scalar)
+            case .enumType(let type): return .enumType(type.name)
             case .record: throw JedError("42P16", "anonymous record is not a stored type")
             }
         }
-        var result = CatalogTypeUse(try stored(descriptor.type))
+        var stored = try stored(descriptor.type)
+        switch descriptor.domain {
+        case .direct(let name): stored = .domain(name)
+        case .element(let name): stored = .array(.domain(name))
+        case nil: break
+        }
+        var result = CatalogTypeUse(stored)
         result.decimal = descriptor.decimal; result.textLimit = descriptor.textLimit
         result.temporal = descriptor.temporal; result.collation = descriptor.collation
         return result

@@ -160,6 +160,7 @@ internal enum ScalarCasts {
         case .boolean(let b): text = containerBoolean ? (b ? "t" : "f") : (b ? "true" : "false")
         case .decimal(let n): text = n.description
         case .text(let s), .json(let s), .jsonpath(let s): return s
+        case .enumValue(let value): return value.label
         case .jsonb(let json): return try SQLJSON.render(json, meter: context.meter, growth: growth)
         case .f32, .f64: return try FloatText.render(value)
         case .timestamp, .timestamptz, .date, .interval: return try Temporal.render(value, timezone: context.timezone, meter: context.meter)

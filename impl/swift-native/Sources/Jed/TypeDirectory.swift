@@ -125,10 +125,11 @@ internal struct TypeDirectory: Sendable {
             switch type {
             case .scalar(let scalar), .range(let scalar): names.insert(scalar)
             case .array(let element): visit(element)
-            case .composite: break
+            case .composite, .enumType, .domain: break
             }
         }
         for composite in image.composites { for field in composite.fields { visit(field.type.type) } }
+        for domain in image.domains { visit(domain.base.type) }
         for table in image.tables {
             for column in table.columns { visit(column.type.type) }
             for check in table.checks { for host in check.hosts { host.arguments.forEach { names.insert($0) }; names.insert(host.result) } }

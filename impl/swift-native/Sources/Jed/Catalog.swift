@@ -4,10 +4,13 @@ import Synchronization
 /// collected. Stream name order is deliberately unrelated to dependency order.
 internal indirect enum CatalogType: Sendable, Equatable {
     case scalar(ScalarType), composite(SQLText), array(CatalogType), range(ScalarType)
+    case enumType(SQLText), domain(SQLText)
     var code: UInt8 {
         switch self {
         case .scalar: 26
         case .composite: 14
+        case .enumType: 21
+        case .domain: 22
         case .array: 15
         case .range: 17
         }
@@ -22,16 +25,37 @@ internal struct CatalogTypeUse: Sendable {
     var collation: SQLText?
 
     init(_ type: CatalogType) { self.type = type }
-    func resolve(_ types: [SQLText: CompositeType]) throws -> TypeDescriptor {
+    func resolve(_ types: TypeNamespace) throws -> TypeDescriptor {
         func resolveType(_ raw: CatalogType) throws -> SQLType {
             switch raw {
             case .scalar(let type): return .scalar(type)
             case .composite(let name):
                 guard let found = types[name] else { throw JedError.corruption("missing composite type") }
                 return .composite(found)
+            case .enumType(let name):
+                guard let found = types.enums[name] else { throw JedError.corruption("missing enum type") }
+                return .enumType(found)
             case .array(let element): return .array(try resolveType(element))
             case .range(let element): return .range(.scalar(element))
+            case .domain(let name):
+                guard let found = types.domains[name] else { throw JedError.corruption("missing domain") }
+                return found.erased.type
             }
+        }
+        if case .domain(let name) = type {
+            guard let found = types.domains[name] else { throw JedError.corruption("missing domain") }
+            var result = found.erased
+            result.domain = .direct(name)
+            if let collation { result.collation = collation }
+            return result
+        }
+        if case .array(.domain(let name)) = type {
+            guard let found = types.domains[name] else { throw JedError.corruption("missing domain") }
+            var result = TypeDescriptor(.array(found.erased.type))
+            result.decimal = found.erased.decimal; result.textLimit = found.erased.textLimit; result.temporal = found.erased.temporal
+            result.collation = collation ?? found.erased.collation
+            result.domain = .element(name)
+            return result
         }
         var result = TypeDescriptor(try resolveType(type))
         result.decimal = decimal; result.textLimit = textLimit
@@ -76,6 +100,21 @@ internal struct CatalogColumn: Sendable {
     /// A stored generated column's expression (generated-columns.md §6). A
     /// generated column has no default.
     var generated: CatalogExpression?
+}
+
+internal struct CatalogDomainType: Sendable {
+    var name: SQLText
+    /// The base reference: a scalar with its typmod, a composite, enum,
+    /// array, range, or another domain. Its collation is the domain's own.
+    var base: CatalogTypeUse
+    var notNull: SQLText?
+    var defaultExpression: CatalogExpression?
+    var checks: [DomainType.Check] = []
+}
+
+internal struct CatalogEnum: Sendable, Equatable {
+    var name: SQLText
+    var labels: [EnumLabel]
 }
 
 internal struct CatalogComposite: Sendable {
@@ -267,6 +306,8 @@ internal struct CatalogView: Sendable {
 
 internal struct CatalogImage: Sendable {
     var composites: [CatalogComposite] = []
+    var enums: [CatalogEnum] = []
+    var domains: [CatalogDomainType] = []
     var sequences: [CatalogSequence] = []
     var collations: [CatalogCollation] = []
     var tables: [CatalogTable] = []
@@ -275,7 +316,7 @@ internal struct CatalogImage: Sendable {
 
     /// Resolve nominal identities without trusting file order. The catalog ID
     /// is supplied by the owning database; persisted bytes never select it.
-    func resolvedTypes(catalogID: UInt64, borrowedTypes: [SQLText: CompositeType] = [:]) throws -> [SQLText: CompositeType] {
+    func resolvedTypes(catalogID: UInt64, borrowedTypes: TypeNamespace = [:]) throws -> TypeNamespace {
         guard borrowedTypes.isEmpty || composites.isEmpty else { throw JedError.corruption("borrowed and owned composite catalogs cannot be mixed") }
         var definitions: [SQLText: CatalogComposite] = [:], ids: [SQLText: UInt32] = [:]
         for (index, definition) in composites.sorted(by: { $0.name < $1.name }).enumerated() {
@@ -286,6 +327,7 @@ internal struct CatalogImage: Sendable {
             ids[definition.name] = UInt32(index + 1)
         }
         var resolved = borrowedTypes, active: Set<SQLText> = [], depths: [SQLText: Int] = [:]
+        try resolveEnumsAndDomains(catalogID: catalogID, into: &resolved)
         func visit(_ name: SQLText) throws {
             if resolved[name] != nil { return }
             guard let definition = definitions[name], active.insert(name).inserted else {
@@ -298,11 +340,11 @@ internal struct CatalogImage: Sendable {
                 guard !field.name.utf8.isEmpty, names.insert(field.name).inserted else {
                     throw JedError.corruption("duplicate or empty composite field")
                 }
-                switch field.type.type {
-                case .composite(let dependency), .array(.composite(let dependency)):
+                for dependency in compositeDependencies(field.type.type) {
                     try visit(dependency); depth = max(depth, 1 + depths[dependency]!)
-                default: break
                 }
+                if case .domain = field.type.type { try resolveDomainBases(into: &resolved, final: false) }
+                if case .array(.domain) = field.type.type { try resolveDomainBases(into: &resolved, final: false) }
             }
             guard depth <= 32 else { throw JedError.corruption("composite type graph exceeds nesting limit") }
             depths[name] = depth
@@ -313,6 +355,61 @@ internal struct CatalogImage: Sendable {
             active.remove(name)
         }
         for name in definitions.keys.sorted() { try visit(name) }
+        try resolveDomainBases(into: &resolved)
         return resolved
+    }
+
+    /// Enum label tables first: composites, domains and tables name them.
+    func resolveEnumsAndDomains(catalogID: UInt64, into resolved: inout TypeNamespace) throws {
+        for definition in enums {
+            guard resolved.composites[definition.name] == nil, resolved.enums[definition.name] == nil else {
+                throw JedError.corruption("an enum shares a name with another type")
+            }
+            resolved.enums[definition.name] = EnumType(catalogID: catalogID, name: definition.name, labels: definition.labels)
+        }
+        try resolveDomainBases(into: &resolved, final: false)
+    }
+
+    /// The composite types a reference reaches, through arrays and domains.
+    func compositeDependencies(_ type: CatalogType) -> [SQLText] {
+        var seen: Set<SQLText> = []
+        func walk(_ type: CatalogType) -> [SQLText] {
+            switch type {
+            case .composite(let name): return [name]
+            case .array(let element): return walk(element)
+            case .domain(let name):
+                guard seen.insert(name).inserted, let definition = domains.first(where: { $0.name == name }) else { return [] }
+                return walk(definition.base.type)
+            default: return []
+            }
+        }
+        return walk(type)
+    }
+
+    /// Resolves each domain to its erased base once its base is resolvable;
+    /// the final pass requires every domain resolved.
+    func resolveDomainBases(into resolved: inout TypeNamespace, final: Bool = true) throws {
+        var pending = domains.filter { resolved.domains[$0.name] == nil }
+        while !pending.isEmpty {
+            var progressed = false
+            for definition in pending {
+                if case .domain(let base) = definition.base.type, resolved.domains[base] == nil { continue }
+                guard let erased = try? definition.base.resolve(resolved) else { continue }
+                var type = DomainType(name: definition.name, erased: erased)
+                type.erased.domain = nil
+                if case .domain(let base) = definition.base.type {
+                    type.baseDomain = base
+                    if definition.base.collation == nil { type.erased.collation = resolved.domains[base]!.erased.collation }
+                }
+                type.notNull = definition.notNull; type.defaultExpression = definition.defaultExpression
+                type.checks = definition.checks
+                type.elementDomain = erased.domain.flatMap { if case .element(let name) = $0 { name } else { nil } }
+                resolved.domains[definition.name] = type
+                progressed = true
+            }
+            pending = pending.filter { resolved.domains[$0.name] == nil }
+            if !progressed { break }
+        }
+        if final && !pending.isEmpty { throw JedError.corruption("a dangling or cyclic domain base") }
     }
 }

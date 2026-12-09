@@ -58,6 +58,25 @@ internal enum ScalarFunctions {
            ["lower", "upper", "isempty", "lower_inc", "upper_inc", "lower_inf", "upper_inf", "range_merge"].contains(name) {
             return try RangeFunctions.call(name: name, args: values, element: element)
         }
+        if ["enum_first", "enum_last", "enum_range"].contains(name) {
+            let resultType: SQLType
+            if case .array(let element) = function.resultType.type { resultType = element } else { resultType = function.resultType.type }
+            guard case .enumType(let type) = resultType else { throw JedError("42804", "enum argument required") }
+            func value(_ label: EnumLabel) -> SQLValue { .enumValue(SQLEnumValue(label: label.label, sortKey: label.sortKey)) }
+            if name != "enum_range" {
+                guard let label = name == "enum_first" ? type.labels.first : type.labels.last else {
+                    throw JedError("55000", "enum \(type.name) contains no values")
+                }
+                return value(label)
+            }
+            var labels = type.labels[...]
+            if values.count == 2 {
+                if case .enumValue(let lower) = values[0] { labels = labels.drop { EnumSortKey.less($0.sortKey, lower.sortKey) } }
+                if case .enumValue(let upper) = values[1] { labels = labels.prefix { !EnumSortKey.less(upper.sortKey, $0.sortKey) } }
+            }
+            let elements = labels.map(value)
+            return .array(try SQLArray(dimensions: elements.isEmpty ? [] : [elements.count], lowerBounds: elements.isEmpty ? [] : [1], elements: elements))
+        }
         if name == "array_to_json" {
             let pretty: Bool
             if values.count > 1, case .boolean(let enabled) = values[1] { pretty = enabled } else { pretty = false }

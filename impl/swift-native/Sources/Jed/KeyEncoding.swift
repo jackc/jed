@@ -29,9 +29,10 @@ internal enum KeyEncoding {
         switch type {
         case .scalar(.json), .scalar(.jsonb), .scalar(.jsonpath), .record:
             throw JedError("0A000", "type has no persisted ordered-key encoding")
-        case .scalar: return
+        case .scalar, .enumType: return
         case .range(let element): _ = try ValueCodec.rangeElement(element)
         case .array(let element):
+            if case .enumType = element { return }
             guard case .scalar = element else { throw JedError("0A000", "array element has no ordered-key encoding") }
             try validateType(element, depth: depth)
         case .composite(let composite):
@@ -62,6 +63,7 @@ internal enum KeyEncoding {
             }
             return terminated(text.utf8)
         case (.scalar(.bytea), .bytea(let bytes)): return terminated(bytes)
+        case (.enumType, .enumValue(let value)): return value.sortKey + [0]
         case (.scalar(.decimal), .decimal(let value)): return try value.keyBytes()
         case (.scalar(.f32), .f32(let raw)):
             var bits = ValueCodec.canonicalFloat32(raw)

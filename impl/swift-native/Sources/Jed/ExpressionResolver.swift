@@ -33,7 +33,7 @@ internal struct ExpressionColumn {
 /// expression in that statement; a value cannot alter its resolved type.
 internal final class ExpressionResolver {
     var columns: [ExpressionColumn]
-    var composites: [SQLText: CompositeType]
+    var composites: TypeNamespace
     var inference = ParameterInference()
     var parameters: [Int: TypeDescriptor] {
         get { inference.types }
@@ -74,7 +74,7 @@ internal final class ExpressionResolver {
     /// Input expressions temporarily disable this hook while they resolve.
     var rewriteResolved: ((ResolvedExpression) throws -> ResolvedExpression)?
 
-    init(columns: [ExpressionColumn] = [], composites: [SQLText: CompositeType] = [:], scalar: ScalarCasts.Context = .init()) {
+    init(columns: [ExpressionColumn] = [], composites: TypeNamespace = [:], scalar: ScalarCasts.Context = .init()) {
         self.columns = columns; self.composites = composites; self.scalar = scalar
     }
 
@@ -342,7 +342,7 @@ internal final class ExpressionResolver {
                 try requireBoolean(condition); return condition
             }
             let sources = arms.map(\.result) + (fallback.map { [$0] } ?? [])
-            let outputs = try sources.map { try resolve($0) }
+            let outputs = try adaptEnumLiterals(sources, sources.map { try resolve($0) })
             var type = try common(fallback == nil ? outputs : [outputs.last!] + Array(outputs.dropLast()), keepTypmod: true)
             if fallback == nil { type.decimal = nil; type.textLimit = nil; type.temporal = nil }
             let unified = try zip(sources, outputs).map { source, output in
@@ -360,7 +360,7 @@ internal final class ExpressionResolver {
                 }
                 return result(a.type ?? type, .nullif(a, b, type))
             }
-            let children = try args.map { try resolve($0) }, type = try common(children, keepTypmod: true)
+            let children = try adaptEnumLiterals(args, args.map { try resolve($0) }), type = try common(children, keepTypmod: true)
             let unified = try zip(args, children).map { source, child in
                 try promote(child.type == nil ? resolve(source, expected: type) : child, to: type, floatCast: true)
             }
@@ -477,7 +477,7 @@ internal final class ExpressionResolver {
         let child = try resolve(source, expected: hint)
         if child.type?.type == type.type {
             switch type.type {
-            case .range, .composite, .array: return child
+            case .range, .composite, .array, .enumType: return child
             case .scalar(let scalar):
                 let identity: Bool
                 switch scalar {
@@ -499,7 +499,8 @@ internal final class ExpressionResolver {
         if let from = child.type?.type, !TypeRules.admitsCast(from: from, to: type.type, mode: .explicit) {
             if case .array = from, case .array = type.type { throw JedError("0A000", "this array element cast is not supported") }
             if case .range = from { throw JedError("0A000", "range casts are not supported") }
-            throw JedError(type.type == .scalar(.jsonpath) || TypeRules.fields(from) != nil || TypeRules.fields(type.type) != nil ? "42846" : "42804", "cannot cast \(from.name) to \(type.type.name)")
+            throw JedError(type.type == .scalar(.jsonpath) || TypeRules.fields(from) != nil || TypeRules.fields(type.type) != nil
+                           || TypeRules.involvesEnum(from) || TypeRules.involvesEnum(type.type) ? "42846" : "42804", "cannot cast \(from.name) to \(type.type.name)")
         }
         return result(type, .cast(child, type, .explicit))
     }
@@ -526,6 +527,14 @@ internal final class ExpressionResolver {
             return LiteralExpression.make(value, type: type, position: position, nonimmutable: nonimmutable)
         } catch let error as JedError { throw error.at(position) }
     }
+    /// In a unified list, a bare string literal reads as the enum any member
+    /// has (enum.md §6).
+    func adaptEnumLiterals(_ sources: [SQLExpression], _ outputs: [ResolvedExpression]) throws -> [ResolvedExpression] {
+        guard let target = outputs.first(where: { if case .enumType = $0.type?.type { true } else { false } })?.type else { return outputs }
+        return try zip(sources, outputs).map { source, output in
+            stringLiteral(source) != nil ? try resolve(source, expected: target) : output
+        }
+    }
     private func stringLiteral(_ expression: SQLExpression) -> SQLText? {
         switch expression.kind { case .string(let text): text; case .parenthesized(let child): stringLiteral(child); default: nil }
     }
@@ -539,7 +548,7 @@ internal final class ExpressionResolver {
     private func adaptsString(to type: SQLType) -> Bool {
         switch type {
         case .scalar(let scalar): [.bytea, .uuid, .timestamp, .timestamptz, .date, .interval, .f32, .f64, .json, .jsonb, .jsonpath].contains(scalar)
-        case .array, .range, .composite: true
+        case .array, .range, .composite, .enumType: true
         case .record: false
         }
     }
@@ -584,6 +593,9 @@ internal final class ExpressionResolver {
         } else {
             // The pair belongs to its enclosing operator. A mismatch is at
             // that operator, unlike a CASE/COALESCE common-type failure.
+            if let l = a.type?.type, let r = b.type?.type, l != r, TypeRules.involvesEnum(l) || TypeRules.involvesEnum(r) {
+                throw JedError("42883", "operator does not exist: \(l.name) \(operation ?? "=") \(r.name)")
+            }
             type = TypeDescriptor(try TypeRules.common(a.type?.type, b.type?.type) ?? .scalar(.text))
         }
         if !promoteValues { return (a, b, type) }
@@ -631,7 +643,10 @@ internal final class ExpressionResolver {
         func asText(_ syntax: SQLExpression, _ value: ResolvedExpression) throws -> ResolvedExpression {
             if value.type == nil { return try resolve(syntax, expected: text) }
             if value.type?.type == text.type { return value }
-            guard case .scalar = value.type?.type else { throw JedError("0A000", "container text concatenation is not supported") }
+            switch value.type?.type {
+            case .scalar, .enumType: break
+            default: throw JedError("0A000", "container text concatenation is not supported")
+            }
             return ResolvedExpression(type: text, node: .cast(value, text, .explicit), position: syntax.position)
         }
         return ResolvedExpression(type: text, node: .binary("||", try asText(left, a), try asText(right, b), text), position: position)

@@ -9,8 +9,8 @@ internal struct DomainSnapshot: Sendable {
         var pool: NodePool
         var txid: UInt64
         var catalog: CatalogImage
-        var types: [SQLText: CompositeType]
-        var borrowedTypes: [SQLText: CompositeType]
+        var types: TypeNamespace
+        var borrowedTypes: TypeNamespace
         var borrowedReferences: CatalogBorrowedReferences
         var tables: [SQLText: TableStore]
         var indexes: [SQLText: TableStore]
@@ -26,7 +26,7 @@ internal struct DomainSnapshot: Sendable {
         /// The last successful `borrowTypes(from:)`: the lender's identity and
         /// catalog revision, and this catalog's revision at that time.
         var borrowStamp: (StorageRevision, StorageRevision, StorageRevision)?
-        init(identity: StorageRevision, catalogID: UInt64, pool: NodePool, txid: UInt64, catalog: CatalogImage, types: [SQLText: CompositeType], borrowedTypes: [SQLText: CompositeType], borrowedReferences: CatalogBorrowedReferences, tables: [SQLText: TableStore], indexes: [SQLText: TableStore], gistTrees: [SQLText: GistTree], catalogRevision: StorageRevision, dataRevision: StorageRevision, estimatorRevisions: [SQLText: StorageRevision], nextTypeID: UInt32) {
+        init(identity: StorageRevision, catalogID: UInt64, pool: NodePool, txid: UInt64, catalog: CatalogImage, types: TypeNamespace, borrowedTypes: TypeNamespace, borrowedReferences: CatalogBorrowedReferences, tables: [SQLText: TableStore], indexes: [SQLText: TableStore], gistTrees: [SQLText: GistTree], catalogRevision: StorageRevision, dataRevision: StorageRevision, estimatorRevisions: [SQLText: StorageRevision], nextTypeID: UInt32) {
             self.identity = identity
             self.catalogID = catalogID
             self.pool = pool
@@ -65,11 +65,11 @@ internal struct DomainSnapshot: Sendable {
         get { storage.catalog }
         _modify { unique(); yield &storage.catalog }
     }
-    private(set) var types: [SQLText: CompositeType] {
+    private(set) var types: TypeNamespace {
         get { storage.types }
         _modify { unique(); yield &storage.types }
     }
-    private(set) var borrowedTypes: [SQLText: CompositeType] {
+    private(set) var borrowedTypes: TypeNamespace {
         get { storage.borrowedTypes }
         _modify { unique(); yield &storage.borrowedTypes }
     }
@@ -120,7 +120,7 @@ internal struct DomainSnapshot: Sendable {
 
     init(catalogID: UInt64, txid: UInt64, catalog: CatalogImage, pool: NodePool,
          tables: [SQLText: TableStore], indexes: [SQLText: TableStore], gistTrees: [SQLText: GistTree],
-         borrowedTypes: [SQLText: CompositeType] = [:], borrowedReferences: CatalogBorrowedReferences = .init()) throws {
+         borrowedTypes: TypeNamespace = [:], borrowedReferences: CatalogBorrowedReferences = .init()) throws {
         let types = try catalog.resolvedTypes(catalogID: catalogID, borrowedTypes: borrowedTypes)
         guard types.count < UInt32.max else { throw JedError("54000", "composite type identity limit exceeded") }
         storage = Storage(identity: StorageRevision(), catalogID: catalogID, pool: pool, txid: txid, catalog: catalog,
@@ -131,9 +131,9 @@ internal struct DomainSnapshot: Sendable {
     /// Temp catalogs borrow immutable main type trees without importing main
     /// catalog entries or page ownership. Retain names already used by temp
     /// stores even after another session drops their persistent definition.
-    mutating func borrowTypes(_ available: [SQLText: CompositeType]) throws {
+    mutating func borrowTypes(_ available: TypeNamespace) throws {
         guard catalog.composites.isEmpty else { throw JedError.corruption("a borrowed-type domain cannot define composite types") }
-        borrowedTypes.merge(available) { _, current in current }
+        borrowedTypes.merge(available)
         types = borrowedTypes
         try catalog.validateReferences(catalogID: catalogID, borrowedTypes: borrowedTypes, borrowedReferences: borrowedReferences)
     }
@@ -216,20 +216,20 @@ internal struct DomainSnapshot: Sendable {
         }
         let definitions = Dictionary(uniqueKeysWithValues: image.composites.map { ($0.name, $0) })
         var resolved = borrowedTypes, active: Set<SQLText> = [], depths: [SQLText: Int] = [:]
+        try image.resolveEnumsAndDomains(catalogID: catalogID, into: &resolved)
         func visit(_ name: SQLText) throws {
             if resolved[name] != nil { return }
             guard let definition = definitions[name], active.insert(name).inserted, active.count <= 32 else {
                 throw JedError.corruption("invalid composite type dependency")
             }
             var depth = 1
-            func dependency(_ type: CatalogType) throws {
-                switch type {
-                case .composite(let name): try visit(name); depth = max(depth, 1 + depths[name]!)
-                case .array(let element): try dependency(element)
+            for field in definition.fields {
+                for name in image.compositeDependencies(field.type.type) { try visit(name); depth = max(depth, 1 + depths[name]!) }
+                switch field.type.type {
+                case .domain, .array(.domain): try image.resolveDomainBases(into: &resolved, final: false)
                 default: break
                 }
             }
-            for field in definition.fields { try dependency(field.type.type) }
             guard depth <= 32 else { throw JedError.corruption("composite type graph exceeds nesting limit") }
             depths[name] = depth
             let fields = try definition.fields.map {
@@ -239,6 +239,7 @@ internal struct DomainSnapshot: Sendable {
             active.remove(name)
         }
         for name in definitions.keys.sorted() { try visit(name) }
+        try image.resolveDomainBases(into: &resolved)
         catalog = image; types = resolved; nextTypeID = next
         if schemaChanged { catalogRevision = StorageRevision() } else { dataRevision = StorageRevision() }
     }

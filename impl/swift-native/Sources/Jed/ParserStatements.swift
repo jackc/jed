@@ -26,6 +26,19 @@ extension SQLParser {
             if eat("table") { return .alterTable(try alterTable()) }
             if eat("view") { return .alterView(try alterView()) }
             if eat("sequence") { return .alterSequence(try alterSequence()) }
+            if eat("type") {
+                let name = try qualifiedName()
+                guard word() == "add" && word(1) == "value" else {
+                    return .alterType(SQLAlterType(name: name, label: nil))
+                }
+                advance(); advance()
+                let skip = try ifNotExists()
+                let label = try stringLiteral()
+                var position: (before: Bool, label: SQLText)?
+                if eat("before") { position = (true, try stringLiteral()) }
+                else if eat("after") { position = (false, try stringLiteral()) }
+                return .alterType(SQLAlterType(name: name, label: label, ifNotExists: skip, position: position))
+            }
             throw syntax("unexpected keyword 'alter'")
         case "analyze":
             advance(); let name = try qualifiedName()
@@ -59,13 +72,27 @@ extension SQLParser {
         guard word() == "if" && word(1) == "exists" else { return false }
         advance(); advance(); return true
     }
+    func stringLiteral() throws -> SQLText {
+        guard case .string(let value) = peek().kind else { throw syntax("expected a string literal") }
+        advance(); return value
+    }
     func cascade() -> Bool { if eat("cascade") { return true }; eat("restrict"); return false }
     func create() throws -> SQLStatement {
         try expect("create")
         if eat("unique") { try expect("index"); return .createIndex(try createIndex(unique: true)) }
         if eat("index") { return .createIndex(try createIndex(unique: false)) }
         if eat("type") {
-            let name = try qualifiedName(); try expect("as"); try expectSymbol("(")
+            let name = try qualifiedName(); try expect("as")
+            if eat("enum") {
+                try expectSymbol("(")
+                var labels: [SQLText] = []
+                if !eatSymbol(")") {
+                    repeat { labels.append(try stringLiteral()) } while eatSymbol(",")
+                    try expectSymbol(")")
+                }
+                return .createType(SQLCreateType(name: name, fields: [], enumLabels: labels))
+            }
+            try expectSymbol("(")
             return .createType(SQLCreateType(name: name, fields: try fieldDefinitions()))
         }
         if eat("sequence") {

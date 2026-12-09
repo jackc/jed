@@ -532,6 +532,7 @@ internal struct ExpressionContext {
     func convert(_ value: SQLValue, from source: SQLType?, to target: TypeDescriptor) throws -> SQLValue {
         if value.isNull { return .null }
         if source == target.type { return value }
+        if case .text(let text) = value, case .enumType(let type) = target.type { return try type.input(text) }
         if case .scalar(let source) = source, case .scalar = target.type {
             return try ScalarCasts.cast(value, from: source, to: target, mode: .implicitCast, context: scalar)
         }

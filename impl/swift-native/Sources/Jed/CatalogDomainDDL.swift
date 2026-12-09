@@ -10,7 +10,7 @@ internal extension CatalogDDL {
                                    context: context, meter: meter, requireWritable: requireWritable)
         }
         switch statement {
-        case .createType, .createTable, .createIndex, .createSequence, .createView, .alterView, .alterSequence, .alterTable: break
+        case .createType, .alterType, .createTable, .createIndex, .createSequence, .createView, .alterView, .alterSequence, .alterTable: break
         default: return nil
         }
         let owner = settings.targetDomain
@@ -58,7 +58,7 @@ internal extension CatalogDDL {
             case "table": exists = image.tables.contains { $0.name == name }
             case "view": exists = image.views.contains { $0.name == name }
             case "sequence": exists = image.sequences.contains { $0.name == name }
-            case "type": exists = image.composites.contains { $0.name == name }
+            case "type": exists = image.composites.contains { $0.name == name } || image.enums.contains { $0.name == name }
             default:
                 let table = image.tables.first { $0.indexes.contains { $0.name == name } }
                 let index = table?.indexes.first { $0.name == name }

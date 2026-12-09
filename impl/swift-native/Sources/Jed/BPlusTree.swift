@@ -202,7 +202,7 @@ internal struct TreeWrite: Sendable {
 internal struct BPlusTree: Sendable {
     static let maximumDepth = 256
     let codec: any PageCodec
-    let types: [TypeDescriptor]
+    private(set) var types: [TypeDescriptor]
     let layout: LeafLayout
     let pool: NodePool?
     private(set) var root: TreeChild?
@@ -226,6 +226,13 @@ internal struct BPlusTree: Sendable {
 
     init(codec: any PageCodec, types: [TypeDescriptor], pool: NodePool? = nil, layout: LeafLayout = .index) {
         self.codec = codec; self.types = types; self.layout = layout; self.pool = pool; root = nil; count = 0
+    }
+
+    /// `ALTER TYPE … ADD VALUE` grows an enum's label table (enum.md §4):
+    /// the same nominal types with the new labels; nothing stored changes.
+    mutating func refreshEnumLabels(_ refreshed: [TypeDescriptor]) {
+        precondition(refreshed == types)
+        types = refreshed
     }
 
     var nodeCount: Int { root?.nodeCount ?? 0 }

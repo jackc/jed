@@ -96,19 +96,21 @@ internal enum ContainerFunctionResolver {
                 guard let type = arguments[index].type?.type else { continue }
                 switch families[index] {
                 case "anyelement", "anycompatible": unify(type)
+                case "anyenum": if case .enumType = type { unify(type) } else { matches = false }
                 case "anyarray", "anycompatiblearray", "anyrange": break
                 default:
                     if case .scalar(let scalar) = type, TypeRules.family(scalar) == families[index] {} else { matches = false }
                 }
             }
             guard matches else { continue }
+            if families.contains("anyenum") && element == nil { continue }
             guard let element else { throw JedError("42P18", "could not determine polymorphic type") }
             for index in arguments.indices {
                 let target: TypeDescriptor
                 switch families[index] {
                 case "anyarray", "anycompatiblearray": target = TypeDescriptor(.array(element))
                 case "anyrange": target = TypeDescriptor(.range(element))
-                case "anyelement", "anycompatible": target = TypeDescriptor(element)
+                case "anyelement", "anycompatible", "anyenum": target = TypeDescriptor(element)
                 default:
                     guard let scalar = FunctionResolver.familyType(families[index]) else { continue }
                     target = TypeDescriptor(.scalar(scalar))
@@ -123,7 +125,8 @@ internal enum ContainerFunctionResolver {
             switch FunctionResolver.text(row.metadata, "result") {
             case "anyarray", "anycompatiblearray": output = TypeDescriptor(.array(element))
             case "anyrange": output = TypeDescriptor(.range(element))
-            case "anyelement", "anycompatible": output = TypeDescriptor(element)
+            case "anyelement", "anycompatible", "anyenum": output = TypeDescriptor(element)
+            case "anyenumarray": output = TypeDescriptor(.array(element))
             default: output = try FunctionResolver.resultType(row, arguments: arguments)
             }
             return make(row, arguments, result: output)

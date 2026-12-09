@@ -1,6 +1,8 @@
 internal extension CatalogImage {
     func entries() -> [CatalogEntry] {
         var output = composites.sorted { $0.name < $1.name }.map(CatalogEntry.composite)
+        output += enums.sorted { $0.name < $1.name }.map(CatalogEntry.enumType)
+        output += domains.sorted { $0.name < $1.name }.map(CatalogEntry.domain)
         output += sequences.sorted { $0.name < $1.name }.map(CatalogEntry.sequence)
         output += collations.sorted { $0.name < $1.name }.map(CatalogEntry.collation)
         output += tables.sorted { $0.name < $1.name }.map { value in
@@ -37,6 +39,8 @@ internal extension CatalogImage {
             case .table(let value): image.tables.append(value)
             case .view(let value): image.views.append(value)
             case .statistic(let value): rawStats.append(value)
+            case .enumType(let value): image.enums.append(value)
+            case .domain(let value): image.domains.append(value)
             }
         }
         try image.validateReferences(catalogID: catalogID)
@@ -64,7 +68,7 @@ internal extension CatalogImage {
             let skewed = type.collation.map { skewedCollations.contains($0) } ?? false
             let distribution: Bool
             switch type.type {
-            case .range: distribution = true
+            case .range, .enumType: distribution = true
             case .scalar(.json), .scalar(.jsonb), .scalar(.jsonpath): distribution = false
             case .scalar: distribution = true
             default: distribution = false
@@ -134,7 +138,7 @@ internal extension CatalogImage {
         return image
     }
 
-    func validateReferences(catalogID: UInt64, borrowedTypes: [SQLText: CompositeType] = [:],
+    func validateReferences(catalogID: UInt64, borrowedTypes: TypeNamespace = [:],
                             borrowedReferences: CatalogBorrowedReferences = .init()) throws {
         func unique(_ names: [SQLText]) throws {
             guard names.allSatisfy({ !$0.utf8.isEmpty }), Set(names).count == names.count else {
@@ -144,6 +148,7 @@ internal extension CatalogImage {
         let types = try resolvedTypes(catalogID: catalogID, borrowedTypes: borrowedTypes)
         try unique(tables.map(\.name) + views.map(\.name) + sequences.map(\.name))
         try unique(collations.map(\.name))
+        try unique(composites.map(\.name) + enums.map(\.name) + domains.map(\.name))
         guard collations.filter(\.isDefault).count <= 1 else { throw JedError.corruption("multiple default collations") }
         let tableMap = Dictionary(uniqueKeysWithValues: tables.map { ($0.name, $0) })
         let viewMap = Dictionary(uniqueKeysWithValues: views.map { ($0.name, $0) })
@@ -211,7 +216,7 @@ internal extension CatalogImage {
                     }
                 case 1: guard viewMap[dep.name] != nil || borrowedReferences.views.contains(dep.name) else { throw JedError.corruption("view references missing view") }
                 case 2: guard sequenceNames.contains(dep.name) || borrowedReferences.sequences.contains(dep.name) else { throw JedError.corruption("view references missing sequence") }
-                case 3: guard types[dep.name] != nil else { throw JedError.corruption("view references missing composite type") }
+                case 3: guard types.contains(name: dep.name) else { throw JedError.corruption("view references missing composite type") }
                 default: throw JedError.corruption("invalid view dependency kind")
                 }
             }

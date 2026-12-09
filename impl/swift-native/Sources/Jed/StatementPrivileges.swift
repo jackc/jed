@@ -80,7 +80,7 @@ internal final class StatementPrivileges {
             ddl = true; temporary = value.temporary
             if value.withData, let body = value.query { query(body, locals: locals) }
         case .createView(let value): ddl = true; temporary = value.temporary || value.name.database?.description == "temp"
-        case .createType, .createSequence, .alterSequence, .createIndex, .alterTable, .alterView, .drop: ddl = true
+        case .createType, .alterType, .createSequence, .alterSequence, .createIndex, .alterTable, .alterView, .drop: ddl = true
         case .analyze(let name, _): ddl = true; need(name, .select)
         case .reindex(let value):
             ddl = true

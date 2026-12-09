@@ -27,6 +27,17 @@ internal final class CompoundQueryPlan {
             let matching = operation != "union" || !all
             projections = try left.columns.indices.map { index in
                 let a = left.projections[index], b = right.projections[index]
+                // A string-literal output column facing an enum column takes
+                // the enum, read by enum_in as rows combine (enum.md §6).
+                func literal(_ e: ResolvedExpression) -> Bool {
+                    if case .constant(.text) = e.node { return true }; return false
+                }
+                if case .enumType = a.type?.type, literal(b) {
+                    return ResolvedExpression(type: a.type, node: .column(index), position: 0, location: a.location, collation: nil)
+                }
+                if case .enumType = b.type?.type, literal(a) {
+                    return ResolvedExpression(type: b.type, node: .column(index), position: 0, location: a.location, collation: nil)
+                }
                 let type = try ResolutionDiagnostics.common(a.type?.type, b)
                 if matching { try ResolutionDiagnostics.comparable(type, at: a.location, ordering: false) }
                 var descriptor = type.map(TypeDescriptor.init)
@@ -46,7 +57,15 @@ internal final class CompoundQueryPlan {
             var rows: [[ResolvedExpression]] = [], types = Array<SQLType?>(repeating: nil, count: first.count)
             for row in syntax {
                 guard row.count == first.count else { throw JedError("42601", "VALUES lists must all be the same length") }
-                let resolved = try row.map { try resolver.resolve($0) }; rows.append(resolved)
+                rows.append(try row.map { try resolver.resolve($0) })
+            }
+            // A bare string literal in a column with an enum row reads as the
+            // enum, in either row order (enum.md §6).
+            for index in types.indices {
+                let adapted = try resolver.adaptEnumLiterals(syntax.map { $0[index] }, rows.map { $0[index] })
+                for row in rows.indices { rows[row][index] = adapted[row] }
+            }
+            for resolved in rows {
                 for index in types.indices { types[index] = try ResolutionDiagnostics.common(types[index], resolved[index]) }
             }
             for row in rows.indices {

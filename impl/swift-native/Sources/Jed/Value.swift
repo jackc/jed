@@ -24,11 +24,19 @@ public enum SQLValue: Sendable {
     case json(SQLText)
     indirect case jsonb(SQLJSONValue)
     case jsonpath(SQLText)
+    /// An enum value: the label and its sort key (enum.md §3).
+    case enumValue(SQLEnumValue)
 
     public var isNull: Bool {
         if case .null = self { return true }
         return false
     }
+}
+
+public struct SQLEnumValue: Sendable, Equatable {
+    public let label: SQLText
+    public let sortKey: [UInt8]
+    public init(label: SQLText, sortKey: [UInt8]) { self.label = label; self.sortKey = sortKey }
 }
 
 public struct SQLInterval: Sendable, Equatable {

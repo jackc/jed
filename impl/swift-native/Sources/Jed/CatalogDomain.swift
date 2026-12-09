@@ -29,7 +29,7 @@ internal enum CatalogDomain {
         guard permitted else { throw JedError("42501", "DDL is not permitted in this session") }
     }
     static func validateTable(_ table: CatalogTable, sequences: [CatalogSequence] = [],
-                              settings: SessionSettings, types: [SQLText: CompositeType]) throws {
+                              settings: SessionSettings, types: TypeNamespace) throws {
         let attached = DomainNames.isAttachment(settings.targetDomain)
         if attached {
             guard table.foreignKeys.isEmpty, table.exclusions.isEmpty, sequences.isEmpty,

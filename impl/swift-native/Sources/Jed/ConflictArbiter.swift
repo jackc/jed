@@ -75,7 +75,7 @@ internal enum ConflictArbiter {
     private static func noMatch() -> JedError { JedError("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification") }
     private static let classes: Set<String> = Set(GeneratedSpec.scalars.compactMap {
         if case .text(let value) = $0.metadata["btree_opclass"] { return value }; return nil
-    } + ["array_ops", "range_ops", "record_ops"])
+    } + ["array_ops", "range_ops", "record_ops", "enum_ops"])
     private static func opclass(_ type: SQLType) -> String? {
         switch type {
         case .scalar(let scalar):
@@ -84,6 +84,7 @@ internal enum ConflictArbiter {
         case .array: return "array_ops"
         case .range: return "range_ops"
         case .composite, .record: return "record_ops"
+        case .enumType: return "enum_ops"
         }
     }
     func key(_ values: [SQLValue], relation: MutationExecutor.Relation, indexes: [StoredIndexPlan],

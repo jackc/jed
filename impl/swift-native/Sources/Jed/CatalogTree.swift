@@ -120,6 +120,10 @@ internal enum CatalogTree {
                 output.append(.init(key: entryKey, body: rest))
             case .view(let value):
                 output.append(.init(key: key(groupView, value.name), body: try dropName(CatalogCodec.encode(entry, encrypted: encrypted, directory: directory), at: 1)))
+            case .enumType(let value):
+                output.append(.init(key: key(groupEnum, value.name), body: try dropName(CatalogCodec.encode(entry, encrypted: encrypted, directory: directory), at: 1)))
+            case .domain(let value):
+                output.append(.init(key: key(groupDomain, value.name), body: try dropName(CatalogCodec.encode(entry, encrypted: encrypted, directory: directory), at: 1)))
             }
         }
         output.sort { $0.key.lexicographicallyPrecedes($1.key) }
@@ -173,6 +177,8 @@ internal enum CatalogTree {
                 if kind != 0 { bytes += [suffix[3], suffix[4]] }
                 output.append(try decodeOne(bytes + entry.body))
             case groupView: output.append(try decodeOne([5] + named(name) + entry.body))
+            case groupEnum: output.append(try decodeOne([8] + named(name) + entry.body))
+            case groupDomain: output.append(try decodeOne([9] + named(name) + entry.body))
             case groupTypeDirectory: break
             default: throw JedError.corruption("unknown catalog entry group")
             }
@@ -183,6 +189,7 @@ internal enum CatalogTree {
             switch entry {
             case .composite(let value): referenced.composites.append(value)
             case .table(let value): referenced.tables.append(value)
+            case .domain(let value): referenced.domains.append(value)
             default: break
             }
         }

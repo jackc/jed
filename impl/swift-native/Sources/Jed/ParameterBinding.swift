@@ -102,6 +102,9 @@ internal enum ParameterBinding {
             let upper = try range.upper.map { try self.value($0, to: TypeDescriptor(element), context: context, depth: depth + 1) }
             return .range(try RangeFunctions.canonicalize(SQLRange(empty: range.isEmpty, lower: lower, upper: upper,
                 lowerInclusive: range.lowerInclusive, upperInclusive: range.upperInclusive), element: element))
+        case .enumType(let type):
+            guard case .enumValue = value else { throw JedError("42804", "parameter does not match type \(type.name)") }
+            return try ContainerCasts.store(value, to: type.descriptor, context: context)
         case .record: throw JedError("42P18", "anonymous record cannot type a parameter")
         }
     }

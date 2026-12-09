@@ -79,7 +79,7 @@ internal enum ValueCodec {
 
     static func arrayElement(_ type: SQLType) throws -> TypeDescriptor {
         switch type {
-        case .scalar, .composite: return TypeDescriptor(type)
+        case .scalar, .composite, .enumType: return TypeDescriptor(type)
         default: throw JedError("0A000", "unsupported array element type")
         }
     }
@@ -159,6 +159,8 @@ internal enum ValueCodec {
             writer.u8(flags)
             if let lower = range.lower { try writeBody(lower, type: element, depth: depth, into: &writer) }
             if let upper = range.upper { try writeBody(upper, type: element, depth: depth, into: &writer) }
+        case (.enumType, .enumValue(let value)):
+            writer.u8(UInt8(value.sortKey.count)); writer.append(value.sortKey)
         case (.record, _): throw JedError("0A000", "anonymous records cannot be stored")
         default: throw mismatch()
         }
@@ -255,6 +257,11 @@ internal enum ValueCodec {
             let range = SQLRange(lower: lower, upper: upper, lowerInclusive: flags & 8 != 0, upperInclusive: flags & 16 != 0)
             try validateRange(range, element: element, stored: true)
             return .range(range)
+        case .enumType(let type):
+            let count = Int(try reader.u8())
+            let key = try reader.take(count)
+            guard let label = type.label(sortKey: key) else { throw JedError.corruption("stored enum key names no label of \(type.name)") }
+            return .enumValue(SQLEnumValue(label: label.label, sortKey: label.sortKey))
         case .record: throw JedError.corruption("anonymous record in stored type")
         }
     }

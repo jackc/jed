@@ -7,6 +7,7 @@ internal enum CatalogDDL {
             let command: String
             switch statement {
             case .createType: command = "CREATE TYPE"
+            case .alterType: command = "ALTER TYPE"
             case .createTable: command = "CREATE TABLE"
             case .createIndex: command = "CREATE INDEX"
             case .createSequence: command = "CREATE SEQUENCE"
@@ -22,6 +23,7 @@ internal enum CatalogDDL {
             if settings.targetDomain == DomainNames.temporary, let main = settings.domains?.snapshots[DomainNames.main] { try work.borrow(main) }
             switch statement {
             case .createType(let definition): try createType(definition, snapshot: &work, settings: settings)
+            case .alterType(let definition): try alterType(definition, snapshot: &work, settings: settings)
             case .createTable(let definition):
                 try createTable(definition, source: source, snapshot: &work, settings: settings, context: context)
             case .createIndex(let definition):
@@ -62,9 +64,21 @@ internal enum CatalogDDL {
         guard settings.targetDomain == DomainNames.main else { throw JedError("0A000", "composite types must be created in the main database") }
         let name = try CatalogDomain.name(definition.name, settings: settings)
         try CatalogSQL.reserved(name, kind: "type")
-        guard snapshot.types[name] == nil, TypeRules.scalar(named: name) == nil,
+        guard !snapshot.types.contains(name: name), TypeRules.scalar(named: name) == nil,
               !GeneratedSpec.ranges.contains(where: { $0.id == name.description || $0.aliases.contains(name.description) }) else {
             throw JedError("42710", "type \(name) already exists")
+        }
+        if let labels = definition.enumLabels {
+            var entries: [EnumLabel] = [], seen: Set<SQLText> = []
+            for label in labels {
+                try enumLabelLength(label)
+                guard seen.insert(label).inserted else { throw JedError("42710", "enum label \"\(label)\" already exists") }
+                entries.append(EnumLabel(label: label, sortKey: EnumSortKey.between(entries.last?.sortKey, nil)))
+            }
+            var image = snapshot.catalog
+            image.enums.append(CatalogEnum(name: name, labels: entries))
+            try snapshot.updateCatalog(image, schemaChanged: true)
+            return
         }
         var names: Set<SQLText> = [], fields: [CatalogColumn] = [], depths: [UInt32: Int] = [:]
         for field in definition.fields {
@@ -82,6 +96,51 @@ internal enum CatalogDDL {
         var image = snapshot.catalog
         image.composites.append(CatalogComposite(name: name, fields: fields))
         try snapshot.updateCatalog(image, schemaChanged: true)
+    }
+
+    private static func enumLabelLength(_ label: SQLText) throws {
+        guard label.utf8.count <= 63 else {
+            throw JedError("42602", "invalid enum label \"\(label)\"").detailed("Labels must be 63 bytes or less.")
+        }
+    }
+    private static func alterType(_ definition: SQLAlterType, snapshot: inout DomainSnapshot, settings: SessionSettings) throws {
+        let name = try CatalogDomain.name(definition.name, settings: settings)
+        var image = snapshot.catalog
+        guard let index = image.enums.firstIndex(where: { $0.name == name }) else {
+            if snapshot.types.contains(name: name) {
+                if definition.label == nil { throw JedError("0A000", "this form of ALTER TYPE is not supported") }
+                throw JedError("42809", "\(name) is not an enum")
+            }
+            throw JedError("42704", "type \"\(name)\" does not exist")
+        }
+        guard let label = definition.label else { throw JedError("0A000", "this form of ALTER TYPE is not supported") }
+        try enumLabelLength(label)
+        var labels = image.enums[index].labels
+        if labels.contains(where: { $0.label == label }) {
+            if definition.ifNotExists { return }
+            throw JedError("42710", "enum label \"\(label)\" already exists")
+        }
+        var lo: [UInt8]?, hi: [UInt8]?, at = labels.count
+        if let position = definition.position {
+            guard let neighbor = labels.firstIndex(where: { $0.label == position.label }) else {
+                throw JedError("22023", "\"\(position.label)\" is not an existing enum label")
+            }
+            if position.before {
+                at = neighbor; hi = labels[neighbor].sortKey; lo = neighbor > 0 ? labels[neighbor - 1].sortKey : nil
+            } else {
+                at = neighbor + 1; lo = labels[neighbor].sortKey; hi = neighbor + 1 < labels.count ? labels[neighbor + 1].sortKey : nil
+            }
+        } else { lo = labels.last?.sortKey }
+        let key = EnumSortKey.between(lo, hi)
+        guard key.count <= EnumSortKey.maximumLength else { throw JedError("54000", "enum \"\(name)\" has no room for a new label here") }
+        labels.insert(EnumLabel(label: label, sortKey: key), at: at)
+        image.enums[index].labels = labels
+        try snapshot.updateCatalog(image, schemaChanged: true)
+        for table in image.tables {
+            guard var store = snapshot.tables[table.name] else { continue }
+            store.refreshEnumLabels(try table.columns.map { try $0.type.resolve(snapshot.types) })
+            snapshot.setTableStore(table.name, store)
+        }
     }
 
     private struct Constraint {
@@ -317,7 +376,10 @@ internal enum CatalogDDL {
         if case .array = target.type { throw JedError("0A000", "array columns support only DEFAULT NULL") }
         if case .range = target.type { throw JedError("0A000", "range columns support only DEFAULT NULL") }
         let resolved = try AssignmentValues.resolve(expression, to: target, resolver: resolver, assignmentPosition: 0)
-        if case .composite = target.type { return .expression(try CatalogSQL.expression(expression, source: source)) }
+        switch target.type {
+        case .composite, .enumType: return .expression(try CatalogSQL.expression(expression, source: source))
+        default: break
+        }
         switch literal.kind {
         case .string(let text):
             if case .dateInput = resolved.node {
@@ -330,7 +392,7 @@ internal enum CatalogDDL {
         }
     }
     static func keyColumns(_ names: [SQLText], own: Int?, table: CatalogTable, kind: String,
-                           keyable: Bool, types: [SQLText: CompositeType]) throws -> [Int] {
+                           keyable: Bool, types: TypeNamespace) throws -> [Int] {
         let columns = names.isEmpty ? own.map { [table.columns[$0].name] } ?? [] : names
         var result: [Int] = []
         for name in columns {
@@ -366,7 +428,7 @@ internal enum CatalogDDL {
         for input in definition.names {
             if definition.object == "table" { try SystemRelationPlan.rejectTarget(input.name, dropping: true) }
             let name = try CatalogDomain.name(input, settings: settings)
-            let exists = definition.object == "type" ? snapshot.types[name] != nil : snapshot.catalog.tables.contains { $0.name == name }
+            let exists = definition.object == "type" ? snapshot.types[name] != nil || snapshot.types.enums[name] != nil : snapshot.catalog.tables.contains { $0.name == name }
             if exists { targets.insert(name) }
             else if definition.object == "table" && relations.contains(name) { throw JedError("42809", "\(name) is not a table") }
             else if !definition.ifExists { throw JedError(definition.object == "type" ? "42704" : "42P01", "\(definition.object) does not exist: \(name)") }
@@ -374,11 +436,16 @@ internal enum CatalogDDL {
         if targets.isEmpty { return }
         var image = snapshot.catalog
         func references(_ type: CatalogType) -> Bool {
-            switch type { case .composite(let name): targets.contains(name); case .array(let element): references(element); default: false }
+            switch type {
+            case .composite(let name), .enumType(let name): targets.contains(name)
+            case .array(let element): references(element)
+            default: false
+            }
         }
         if definition.object == "type" {
             let used = image.composites.contains { !targets.contains($0.name) && $0.fields.contains { references($0.type.type) } }
                 || image.tables.contains { $0.columns.contains { references($0.type.type) } }
+                || image.domains.contains { references($0.base.type) }
             let temporaryUse = settings.domains?.snapshots[DomainNames.temporary]?.catalog.tables.contains {
                 $0.columns.contains { references($0.type.type) }
             } ?? false
@@ -400,7 +467,10 @@ internal enum CatalogDDL {
             }
         }
         image.views.removeAll { views.contains($0.name) }
-        if definition.object == "type" { image.composites.removeAll { targets.contains($0.name) } }
+        if definition.object == "type" {
+            image.composites.removeAll { targets.contains($0.name) }
+            image.enums.removeAll { targets.contains($0.name) }
+        }
         else {
             for table in image.tables where targets.contains(table.name) {
                 snapshot.setTableStore(table.name, nil)

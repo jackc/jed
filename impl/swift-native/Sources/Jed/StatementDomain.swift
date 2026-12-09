@@ -29,6 +29,7 @@ internal enum StatementDomain {
             if value.withData, let query = value.query { try nested(.query(query)) }
         case .createView(let value): append(try ViewDomain.created(value, domains: domains))
         case .createType(let value): try created(value.name)
+        case .alterType: append(DomainNames.main)
         case .createSequence(let value): try created(value.name)
         case .createIndex(let value): try existing(value.table)
         case .alterTable(let value): try existing(value.name)

@@ -36,7 +36,7 @@ internal enum CatalogEnvironment {
     }
 
     static func checkWritable(_ table: CatalogTable, image: CatalogImage, environment: Environment,
-                              borrowedTypes: [SQLText: CompositeType] = [:], rowTypes: [TypeDescriptor]? = nil) throws {
+                              borrowedTypes: TypeNamespace = [:], rowTypes: [TypeDescriptor]? = nil) throws {
         try checkTableCollations(table, image: image, environment: environment)
         for index in table.indexes.sorted(by: { $0.name < $1.name }) {
             try checkIndex(index, table: table, image: image, environment: environment, borrowedTypes: borrowedTypes, rowTypes: rowTypes)
@@ -44,7 +44,7 @@ internal enum CatalogEnvironment {
     }
 
     static func checkIndex(_ index: CatalogIndex, table: CatalogTable, image: CatalogImage, environment: Environment,
-                           borrowedTypes: [SQLText: CompositeType] = [:], rowTypes: [TypeDescriptor]? = nil) throws {
+                           borrowedTypes: TypeNamespace = [:], rowTypes: [TypeDescriptor]? = nil) throws {
         try IndexDependencies.validateZones(index, environment: environment)
         // Resolve only definition metadata; this never evaluates a stored row or
         // calls a host kernel. Fresh nominal IDs cannot escape this check.

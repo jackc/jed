@@ -74,6 +74,36 @@ public struct CompositeType: Sendable, Equatable {
     }
 }
 
+/// One label of an enum type: its text and its immutable sort key (enum.md §3).
+public struct EnumLabel: Sendable, Equatable {
+    public let label: SQLText
+    public let sortKey: [UInt8]
+    public init(label: SQLText, sortKey: [UInt8]) { self.label = label; self.sortKey = sortKey }
+}
+
+/// A user-defined enum type (enum.md). Identity is the catalog and the name;
+/// the label table may grow through ALTER TYPE ... ADD VALUE.
+public struct EnumType: Sendable, Equatable {
+    public let catalogID: UInt64
+    public let name: SQLText
+    public let labels: [EnumLabel]
+    public init(catalogID: UInt64, name: SQLText, labels: [EnumLabel]) {
+        self.catalogID = catalogID; self.name = name; self.labels = labels
+    }
+    public static func == (lhs: EnumType, rhs: EnumType) -> Bool {
+        lhs.catalogID == rhs.catalogID && lhs.name == rhs.name
+    }
+    var descriptor: TypeDescriptor { TypeDescriptor(.enumType(self)) }
+    func label(_ text: SQLText) -> EnumLabel? { labels.first { $0.label == text } }
+    func label(sortKey: some Collection<UInt8>) -> EnumLabel? { labels.first { $0.sortKey.elementsEqual(sortKey) } }
+    func input(_ text: SQLText) throws -> SQLValue {
+        guard let found = label(text) else {
+            throw JedError("22P02", "invalid input value for enum \(name): \"\(text)\"")
+        }
+        return .enumValue(SQLEnumValue(label: found.label, sortKey: found.sortKey))
+    }
+}
+
 /// Scalar types do not need a heap box. Recursive and large descriptors retain
 /// indirection; field lists already have their own shared array storage.
 public enum SQLType: Sendable, Equatable {
@@ -82,6 +112,7 @@ public enum SQLType: Sendable, Equatable {
     indirect case array(SQLType)
     indirect case range(SQLType)
     case record([TypeField])
+    indirect case enumType(EnumType)
 
     public var name: String {
         switch self {
@@ -89,6 +120,7 @@ public enum SQLType: Sendable, Equatable {
         case .composite(let type): type.name.description
         case .array(let element): element.name + "[]"
         case .record: "record"
+        case .enumType(let type): type.name.description
         case .range(let element):
             switch element {
             case .scalar(.i32): "i32range"
@@ -127,11 +159,18 @@ public struct TemporalTypmod: Sendable, Equatable {
     }
 }
 
+internal enum DomainUse: Sendable, Equatable {
+    case direct(SQLText), element(SQLText)
+}
+
 public struct TypeDescriptor: Sendable, Equatable {
     public let type: SQLType
     public var decimal: DecimalTypmod?
     public var textLimit: Int?
     public var temporal: TemporalTypmod?
     public var collation: SQLText?
+    /// Where a domain was declared (domain.md §2): the domain is erased from
+    /// `type`, and this records the use whose check plan an assignment runs.
+    internal var domain: DomainUse?
     public init(_ type: SQLType) { self.type = type }
 }

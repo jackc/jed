@@ -212,7 +212,7 @@ internal struct SQLCycle: Sendable {
 internal indirect enum SQLStatement: Sendable {
     case query(SQLQuery), with(SQLWith, SQLStatement)
     case createTable(SQLCreateTable), alterTable(SQLAlterTable)
-    case createIndex(SQLCreateIndex), createType(SQLCreateType)
+    case createIndex(SQLCreateIndex), createType(SQLCreateType), alterType(SQLAlterType)
     case createSequence(SQLCreateSequence), alterSequence(SQLAlterSequence)
     case createView(SQLCreateView), alterView(SQLAlterView)
     case drop(SQLDrop), reindex(SQLReindex), analyze(SQLName, columns: [SQLText])
@@ -278,7 +278,20 @@ internal struct SQLCreateIndex: Sendable {
     var keys: [SQLOrderTerm] = []
     var predicate: SQLExpression?
 }
-internal struct SQLCreateType: Sendable { var name: SQLName; var fields: [SQLColumnDefinition] }
+internal struct SQLCreateType: Sendable {
+    var name: SQLName
+    var fields: [SQLColumnDefinition]
+    /// `AS ENUM (…)` labels (enum.md §1); nil for a composite type.
+    var enumLabels: [SQLText]? = nil
+}
+/// `ALTER TYPE name ADD VALUE …` (enum.md §1.1); a nil label is any other
+/// ALTER TYPE form, which is 0A000 after the type is found.
+internal struct SQLAlterType: Sendable {
+    var name: SQLName
+    var label: SQLText?
+    var ifNotExists = false
+    var position: (before: Bool, label: SQLText)?
+}
 internal struct SQLSequenceOption: Sendable {
     var name: String
     var number: String?

@@ -1,6 +1,7 @@
 internal enum CatalogEntry: Sendable {
     case composite(CatalogComposite), sequence(CatalogSequence), collation(CatalogCollation)
     case table(CatalogTable), statistic(CatalogStatisticEntry), view(CatalogView)
+    case enumType(CatalogEnum), domain(CatalogDomainType)
 }
 
 internal struct CatalogStatisticEntry: Sendable {
@@ -46,7 +47,7 @@ internal enum CatalogCodec {
     private static func typeRest(_ use: CatalogTypeUse, _ type: CatalogType, _ dir: TypeDirectory, _ w: inout ByteWriter) throws {
         switch type {
         case .scalar(let scalar): w.u16(try dir.rank(scalar)); w.i32(use.packedTypmod)
-        case .composite(let name): try short(name, &w)
+        case .composite(let name), .enumType(let name), .domain(let name): try short(name, &w)
         case .array(let element):
             guard element.code != 15, element.code != 17 else { throw JedError.corruption("invalid array element descriptor") }
             w.u8(element.code); try typeRest(use, element, dir, &w)
@@ -62,9 +63,11 @@ internal enum CatalogCodec {
             try use.unpackTypmod(typmod)
             return .scalar(scalar)
         case 14: return .composite(try short(&r))
+        case 21: return .enumType(try short(&r))
+        case 22: return .domain(try short(&r))
         case 15:
             let code = try r.u8()
-            guard code == 26 || code == 14 else { throw JedError.corruption("invalid array element descriptor") }
+            guard [26, 14, 21, 22].contains(code) else { throw JedError.corruption("invalid array element descriptor") }
             let element = try typeRest(code, &use, dir, &r)
             return .array(element)
         case 17:
@@ -124,8 +127,10 @@ internal enum CatalogCodec {
               flags & 32 == 0 || flags & 16 != 0,
               !generated || (flags & 8 != 0 && flags & 20 == 0) else { throw JedError.corruption("invalid column flags") }
         switch raw {
-        case .composite:
+        case .composite, .enumType:
             guard flags & ~138 == 0 else { throw JedError.corruption("invalid composite column flags") }
+        case .domain:
+            guard flags & ~202 == 0 else { throw JedError.corruption("invalid domain column flags") }
         case .array(let element):
             guard flags & ~202 == 0, flags & 64 == 0 || element == .scalar(.text),
                   (flags & 8 != 0) == generated else {
@@ -265,6 +270,23 @@ internal enum CatalogCodec {
             }
             if !definition { try reference(value.root, encrypted, &w); w.i64(value.rowCount) }
         case .statistic(let value): try writeStatistic(value, &w)
+        case .enumType(let value):
+            w.u8(8); try short(value.name, &w); w.u32(UInt32(value.labels.count))
+            for label in value.labels {
+                w.u8(UInt8(label.label.utf8.count)); w.append(label.label.utf8)
+                w.u8(UInt8(label.sortKey.count)); w.append(label.sortKey)
+            }
+        case .domain(let value):
+            w.u8(9); try short(value.name, &w)
+            w.u8(value.base.type.code); try typeRest(value.base, value.base.type, directory, &w)
+            w.u8((value.notNull == nil ? 0 : 1) | (value.defaultExpression == nil ? 0 : 2) | (value.base.collation == nil ? 0 : 4))
+            if let name = value.notNull { try short(name, &w) }
+            if let expression = value.defaultExpression { try short(expression.text, &w) }
+            if let collation = value.base.collation { try short(collation, &w) }
+            try count(value.checks.count, &w)
+            for check in value.checks.sorted(by: { $0.name < $1.name }) {
+                try short(check.name, &w); w.u8(check.notValid ? 1 : 0); try short(check.expression.text, &w)
+            }
         case .view(let value):
             w.u8(5); try short(value.name, &w); try count(value.columns.count, &w)
             for column in value.columns {
@@ -306,6 +328,40 @@ internal enum CatalogCodec {
             guard flags <= 1 else { throw JedError.corruption("invalid collation flags") }
             return .collation(CatalogCollation(name: try short(&r), isDefault: flags != 0, unicode: try short(&r), cldr: try short(&r), description: try short(&r)))
         case 4: return .statistic(try readStatistic(&r))
+        case 8:
+            let name = try short(&r), count = Int(try r.u32())
+            var labels: [EnumLabel] = [], seen: Set<SQLText> = []
+            for _ in 0..<count {
+                let length = Int(try r.u8())
+                guard length <= 63 else { throw JedError.corruption("an enum label over 63 bytes") }
+                let label = try r.text(length), keyLength = Int(try r.u8())
+                let key = Array(try r.take(keyLength))
+                guard EnumSortKey.isValid(key), seen.insert(label).inserted,
+                      labels.last.map({ EnumSortKey.less($0.sortKey, key) }) ?? true else {
+                    throw JedError.corruption("invalid enum label or sort key")
+                }
+                labels.append(EnumLabel(label: label, sortKey: key))
+            }
+            return .enumType(CatalogEnum(name: name, labels: labels))
+        case 9:
+            let name = try short(&r), code = try r.u8()
+            var base = CatalogTypeUse(.scalar(.i64))
+            base.type = try typeRest(code, &base, directory, &r)
+            let flags = try r.u8()
+            guard flags & ~7 == 0 else { throw JedError.corruption("invalid domain flags") }
+            if case .domain = base.type, base.packedTypmod != -1 { throw JedError.corruption("a domain base domain with a typmod") }
+            var domain = CatalogDomainType(name: name, base: base)
+            if flags & 1 != 0 { domain.notNull = try short(&r) }
+            if flags & 2 != 0 { domain.defaultExpression = CatalogExpression(try short(&r)) }
+            if flags & 4 != 0 { domain.base.collation = try short(&r) }
+            let checks = Int(try r.u16())
+            for _ in 0..<checks {
+                let checkName = try short(&r), checkFlags = try r.u8()
+                guard checkFlags & ~1 == 0, domain.checks.last.map({ $0.name < checkName }) ?? true,
+                      checkName != domain.notNull else { throw JedError.corruption("invalid domain check") }
+                domain.checks.append(.init(name: checkName, expression: CatalogExpression(try short(&r)), notValid: checkFlags == 1))
+            }
+            return .domain(domain)
         case 5:
             let name = try short(&r), count = Int(try r.u16())
             guard count > 0 else { throw JedError.corruption("empty view column list") }
