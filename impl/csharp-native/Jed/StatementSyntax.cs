@@ -9,7 +9,7 @@ internal sealed record ColumnSyntax(string Name, string Type, bool NotNull, bool
 internal sealed record CreateTableSyntax(string Name, ColumnSyntax[] Columns, string[] PrimaryKey, bool IfNotExists, ConstraintSyntax[]? Constraints = null, bool Temporary = false, byte OnCommit = 0) : StatementSyntax;
 internal sealed record DropTablesSyntax(string[] Names, bool IfExists, bool Cascade = false) : StatementSyntax;
 internal sealed record DropTableSyntax(string Name, bool IfExists, bool Cascade = false) : StatementSyntax;
-internal sealed record InsertSyntax(string Table, string[]? Columns, Expression[][] Values, SelectItem[] Returning, SelectSyntax? Source = null, string? Overriding = null, ConflictSyntax? Conflict = null, string? Alias = null, Expression[]? ViewChecks = null, ViewBinding? ViewBinding = null, Dictionary<int, Expression>? ViewDefaults = null, ReturningAliases? ReturningAliases = null) : StatementSyntax
+internal sealed record InsertSyntax(string Table, string[]? Columns, Expression[][] Values, SelectItem[] Returning, SelectSyntax? Source = null, string? Overriding = null, ConflictSyntax? Conflict = null, string? Alias = null, Expression[]? ViewChecks = null, ViewBinding? ViewBinding = null, Dictionary<int, Expression>? ViewDefaults = null, ReturningAliases? ReturningAliases = null, Expression[]? ViewVisibility = null) : StatementSyntax
 {
     // materialized-views.md §3.1: the fill's own INSERT, the one writer of a table half.
     internal bool MatviewFill { get; init; }

@@ -41,16 +41,16 @@ internal static class JsonRecord
         if (!set)
         {
             if (raw && node.Kind == SqlJsonKind.Object) node = JsonInput.Parse(node.Verbatim, canonical: false);
-            yield return Fields(node, call.Type, basis, context); yield break;
+            yield return Fields(node, call.Type, basis, context, raw); yield break;
         }
         if (node.Kind != SqlJsonKind.Array) throw new SqlException("22023", "recordset requires an array of objects");
         foreach (var row in node.Elements)
         {
             var decoded = raw && row.Kind != SqlJsonKind.Array ? JsonInput.Parse(row.Verbatim, canonical: false) : row;
-            yield return Fields(decoded, call.Type, basis, context);
+            yield return Fields(decoded, call.Type, basis, context, raw);
         }
     }
-    private static SqlValue[] Fields(SqlJsonNode node, SqlType type, SqlValue basis, TemporalContext context)
+    private static SqlValue[] Fields(SqlJsonNode node, SqlType type, SqlValue basis, TemporalContext context, bool raw)
     {
         if (node.Kind != SqlJsonKind.Object) throw new SqlException("22023", "record requires an object");
         var members = new Dictionary<string, SqlJsonNode>(StringComparer.Ordinal); foreach (var member in node.Members) members[member.Key] = member.Value;
@@ -58,30 +58,32 @@ internal static class JsonRecord
         for (var i = 0; i < values.Length; i++)
         {
             var field = type.Fields[i]; if (!members.TryGetValue(field.Name, out var member)) continue;
-            values[i] = Resolve.ApplyModifier(Convert(member, field.Type, context, values[i]), new(field.Type, field.Precision, field.Scale, field.Length, field.IntervalFields));
+            values[i] = Resolve.ApplyModifier(Convert(member, field.Type, context, values[i], raw), new(field.Type, field.Precision, field.Scale, field.Length, field.IntervalFields));
             if (field.NotNull && values[i].IsNull) throw new SqlException("23502", "null composite field");
         }
         return values;
     }
-    internal static SqlValue Convert(SqlJsonNode node, SqlType type, TemporalContext context, SqlValue basis = default)
+    internal static SqlValue Convert(SqlJsonNode node, SqlType type, TemporalContext context, SqlValue basis = default, bool raw = false)
     {
         if (node.Kind == SqlJsonKind.Null) return SqlValue.Null(type);
         if (type == SqlType.Jsonb) return SqlValue.Jsonb(node.Source is null ? node : JsonInput.Parse(node.Verbatim));
-        if (type == SqlType.Json) return SqlValue.Json(node.Verbatim);
-        if (type == SqlType.Decimal && node.Kind == SqlJsonKind.Number) return SqlValue.Decimal(node.Number!);
-        if (type.Kind == SqlKind.Composite && node.Kind == SqlJsonKind.Object) return SqlValue.Composite(new(type, Fields(node, type, basis, context)));
+        // json-table.md §2: a json document's member converts from its source text; a json
+        // column re-quotes only a string member.
+        if (type == SqlType.Json) return SqlValue.Json(raw && node.Kind != SqlJsonKind.String ? node.Verbatim : node.ToString());
+        if (type == SqlType.Decimal && node.Kind == SqlJsonKind.Number && !raw) return SqlValue.Decimal(node.Number!);
+        if (type.Kind == SqlKind.Composite && node.Kind == SqlJsonKind.Object) return SqlValue.Composite(new(type, Fields(node, type, basis, context, raw)));
         if (type.Kind == SqlKind.Array && node.Kind == SqlJsonKind.Array)
         {
             var dimensions = new List<int>(); var flat = new List<SqlValue>();
             void Flatten(SqlJsonNode value, int depth)
             {
-                if (value.Kind != SqlJsonKind.Array) { if (depth != dimensions.Count) throw new SqlException("2202E", "multidimensional arrays must have matching dimensions"); flat.Add(Convert(value, type.Element!, context)); return; }
+                if (value.Kind != SqlJsonKind.Array) { if (depth != dimensions.Count) throw new SqlException("2202E", "multidimensional arrays must have matching dimensions"); flat.Add(Convert(value, type.Element!, context, raw: raw)); return; }
                 if (depth == dimensions.Count) dimensions.Add(value.Elements.Count); else if (dimensions[depth] != value.Elements.Count) throw new SqlException("2202E", "multidimensional arrays must have matching dimensions");
                 foreach (var child in value.Elements) Flatten(child, depth + 1);
             }
             Flatten(node, 0); return SqlValue.Array(new(type.Element!, flat, flat.Count == 0 ? [] : dimensions));
         }
-        var text = node.Kind == SqlJsonKind.String ? node.Text! : node.ToString();
+        var text = node.Kind == SqlJsonKind.String ? node.Text! : raw ? node.Verbatim : node.ToString();
         return TemporalText.Parse(text, type, context);
     }
 }

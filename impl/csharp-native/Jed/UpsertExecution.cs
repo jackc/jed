@@ -16,7 +16,7 @@ internal static partial class StatementExecution
     // upsert.md §2: arbiter inference shares the partial-index prover (indexes.md §9.1).
     private static bool PredicateImplies(Resolved premise, Resolved required) => IndexImplication.Proves(premise, required);
     private static bool KnownBtreeClass(string name) => name is "int2_ops" or "int4_ops" or "int8_ops" or "bool_ops" or "text_ops" or "varchar_ops" or "numeric_ops" or "bytea_ops" or "uuid_ops" or "timestamp_ops" or "timestamptz_ops" or "time_ops" or "interval_ops" or "float4_ops" or "float8_ops" or "date_ops" or "jsonb_ops" or "array_ops" or "range_ops" or "record_ops";
-    private static ConflictArbiter[] ConflictArbiters(CatalogTable table, ConflictSyntax syntax, Catalog catalog, Meter meter)
+    private static ConflictArbiter[] ConflictArbiters(CatalogTable table, ConflictSyntax syntax, Catalog catalog, Meter meter, BoundColumn[]? scope = null)
     {
         var candidates = new List<ConflictArbiter>();
         if (table.PrimaryKey.Length != 0) candidates.Add(new(true, null));
@@ -38,40 +38,56 @@ internal static partial class StatementExecution
             return candidates.Concat((table.Exclusions ?? []).OrderBy(exclusion => exclusion.Name, Utf8NameComparer.Instance)
                 .Select(exclusion => new ConflictArbiter(false, table.Indexes!.First(index => index.Name == exclusion.Index), exclusion))).ToArray();
         }
-        var columns = new List<int>(); var decorations = true;
+        // upsert.md §2: each element resolves like an index key, over the view's columns when
+        // the target is a view, so a view column denotes its base expression.
+        var columnsScope = scope ?? Columns(table);
+        Resolved Bound(Expression expression) => ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(expression, catalog, meter.Temporal), columnsScope)))!;
+        var columns = new List<int>(); var expressions = new List<(Resolved Expression, string? Collation)>(); var decorations = true;
         foreach (var element in syntax.Elements)
         {
             if (element.Ordered) throw new SqlException(SqlStates.InvalidColumnReference, "ordering is not allowed in a conflict target");
-            var column = ColumnIndex(table, element.Column); columns.Add(column);
+            if (element.Expression.Op != "name") ValidateStoredExpression(element.Expression);
+            var resolved = Bound(element.Expression);
+            var type = resolved.Type; string? keyed;
+            if (resolved.Op == "column") { columns.Add(resolved.Slot); keyed = table.Columns[resolved.Slot].Collation ?? "C"; }
+            else { keyed = resolved.Collation?.Name ?? "C"; }
             if (element.Collation is { } collation)
             {
                 if (collation != "C") _ = meter.Unicode?.Resolve(collation) ?? throw new SqlException(SqlStates.UndefinedObject, "collation does not exist");
-                decorations &= (table.Columns[column].Type.Type == SqlType.Text || table.Columns[column].Type.Type.Element == SqlType.Text) && (table.Columns[column].Collation ?? "C") == collation;
+                decorations &= CollationRules.Collatable(type) && keyed == collation;
             }
             if (element.Opclass is { } opclass)
             {
                 if (!KnownBtreeClass(opclass)) throw new SqlException(SqlStates.UndefinedObject, "operator class does not exist");
-                decorations &= (opclass == "varchar_ops" ? "text_ops" : opclass) == BtreeClass(table.Columns[column].Type.Type);
+                decorations &= (opclass == "varchar_ops" ? "text_ops" : opclass) == BtreeClass(type);
             }
+            if (resolved.Op != "column") expressions.Add((resolved, element.Collation));
         }
         Resolved? predicate = null;
         if (syntax.Predicate is { } expression)
         {
             ValidateStoredExpression(expression);
-            predicate = ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(expression, catalog, meter.Temporal), Columns(table))));
+            predicate = Bound(expression);
         }
+        var arbiters = new List<ConflictArbiter>();
         foreach (var candidate in candidates)
         {
             if (!decorations) break;
             var members = candidate.Primary ? table.PrimaryKey : candidate.Index!.Keys.Where(key => key.Expression is null).Select(key => key.Column).ToArray();
-            if (!candidate.Primary && candidate.Index!.Keys.Any(key => key.Expression is not null) || !SameColumns(columns.Distinct(), members)) continue;
+            if (!SameColumns(columns.Distinct(), members)) continue;
+            var keys = candidate.Primary ? [] : candidate.Index!.Keys.Where(key => key.Expression is not null)
+                .Select(key => ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(key.Expression!), catalog, meter.Temporal), Columns(table))))!).ToArray();
+            if (!expressions.All(element => keys.Any(key => Resolve.Equivalent(key, element.Expression))) ||
+                !keys.All(key => expressions.Any(element => Resolve.Equivalent(key, element.Expression)))) continue;
             if (candidate.Index?.Predicate is { } text)
             {
                 if (predicate is null || !PredicateImplies(predicate, ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(text), catalog, meter.Temporal), Columns(table))))!)) continue;
             }
-            return [candidate];
+            arbiters.Add(candidate);
         }
-        throw new SqlException(SqlStates.InvalidColumnReference, "no unique key matches the conflict target");
+        // upsert.md §2: every inferable index is an arbiter, primary key first, then name order.
+        if (arbiters.Count == 0) throw new SqlException(SqlStates.InvalidColumnReference, "no unique key matches the conflict target");
+        return arbiters.OrderBy(arbiter => arbiter.Primary ? 0 : 1).ThenBy(arbiter => arbiter.Index?.Name ?? "", Utf8NameComparer.Instance).ToArray();
     }
     private static byte[]? ConflictKey(CatalogTable table, ConflictArbiter arbiter, StorageRecord record, SqlValue[] values, Meter meter, Catalog catalog)
     {
@@ -103,7 +119,7 @@ internal static partial class StatementExecution
             conflict.Assignments.Select(item => item.Value).Concat(conflict.Filter is null ? [] : [conflict.Filter])
                 .SelectMany(ExpressionNodes).Any(node => node.Op == "name" && node.Text.StartsWith("excluded.", StringComparison.Ordinal)))
             throw new SqlException(SqlStates.AmbiguousAlias, "excluded target alias is ambiguous");
-        var arbiters = ConflictArbiters(table, conflict, pending.Catalog, meter);
+        var arbiters = ConflictArbiters(table, conflict, pending.Catalog, meter, insert.ViewBinding?.Columns);
         var columns = insert.ViewBinding?.Conflict ?? Columns(table, insert.Alias).Concat(PseudoColumns(table, "excluded", false)).ToArray();
         var readState = context?.Read ?? pending.Fork();
         var readTree = database.Tree(table, readState, pending.Before);
@@ -127,6 +143,7 @@ internal static partial class StatementExecution
         var returning = Returning(returnTable, insert.Returning, pending.Catalog, meter, returnBinder, insert.ReturningAliases);
         var checkBinder = new SubqueryBinder(Columns(table), database, pending.Before, readState, readState.Catalog, meter, token, context?.Scope);
         foreach (var check in insert.ViewChecks ?? []) _ = checkBinder.Bind(check);
+        foreach (var visible in insert.ViewVisibility ?? []) _ = checkBinder.Bind(visible);
         await inputBinder.Initialize().ConfigureAwait(false); await binder.Initialize().ConfigureAwait(false);
         await checkBinder.Initialize().ConfigureAwait(false);
         var planned = new List<UpsertRow>(); var updated = new HashSet<string>(StringComparer.Ordinal);
@@ -175,6 +192,13 @@ internal static partial class StatementExecution
             if (conflictsWithPlanned) throw new SqlException(SqlStates.CardinalityViolation, "ON CONFLICT cannot affect the same row twice");
             existing = await readTree.MaterializeRecordAsync(existing!, token).ConfigureAwait(false);
             var before = table.DecodeRow(existing); var scope = before.Concat(values).ToArray();
+            // views.md §15.7: under DO UPDATE the existing row must be visible through every view
+            // of the chain, nearest the table first (PostgreSQL 18.7).
+            foreach (var visible in insert.ViewVisibility ?? [])
+            {
+                var shown = await Evaluate.ExprAsync(Resolve.Expr(visible), meter, filter: true, row: before).ConfigureAwait(false);
+                if (shown.IsNull || !shown.AsBoolean()) throw new SqlException(SqlStates.ObjectNotInPrerequisiteState, "conflicting row is not visible through view");
+            }
             if (!await QueryExecution.KeepsAsync(filter, scope, meter).ConfigureAwait(false)) continue;
             var after = before.ToArray();
             foreach (var assignment in assignments.OrderBy(assignment => assignment.Slot))

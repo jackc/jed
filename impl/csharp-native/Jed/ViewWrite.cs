@@ -137,7 +137,6 @@ internal static partial class StatementExecution
         {
             case InsertSyntax insert:
             {
-                if (insert.Conflict?.Predicate is not null) throw Errors.Unsupported("partial conflict inference through view");
                 if (insert.Conflict?.Constraint is not null) throw new SqlException(SqlStates.UndefinedObject, "view has no constraints");
                 var defaultValues = insert.Source is null && insert.Values is [{ Length: 0 }];
                 var targets = insert.Columns ?? (defaultValues ? [] : view.Columns.Select(column => column.Name).ToArray());
@@ -149,16 +148,16 @@ internal static partial class StatementExecution
                 foreach (var element in conflict?.Elements ?? [])
                 {
                     if (element.Ordered) throw new SqlException(SqlStates.InvalidColumnReference, "ordering is not allowed in a conflict target");
-                    if (!view.Columns.Any(column => column.Name == element.Column)) throw new SqlException(SqlStates.UndefinedColumn, "view conflict column does not exist");
+                    if (element.Expression.Op == "name" && !view.Columns.Any(column => column.Name == element.Expression.Text)) throw new SqlException(SqlStates.UndefinedColumn, "view conflict column does not exist");
                     if (element.Collation is { } collation && collation != "C") _ = meter.Unicode?.Resolve(collation) ?? throw new SqlException(SqlStates.UndefinedObject, "collation does not exist");
                     if (element.Opclass is { } opclass && !KnownBtreeClass(opclass)) throw new SqlException(SqlStates.UndefinedObject, "operator class does not exist");
                 }
                 if (conflict is not null) conflict = conflict with {
-                    Elements = conflict.Elements?.Select(element => element with { Column = plan.Table.Columns[Target(element.Column, true)].Name }).ToArray(),
                     Assignments = conflict.Assignments?.Select(assignment => new AssignmentSyntax(plan.Table.Columns[Target(assignment.Column)].Name, assignment.Value.Op == "default" ? Default(assignment.Column) : Rewrite(assignment.Value, excluded: true))).ToArray(),
                     Filter = conflict.Filter is null ? null : Rewrite(conflict.Filter, excluded: true)
                 };
-                rewritten = insert with { Table = baseName, Alias = label, Columns = mapped, Values = rows, Conflict = conflict, Returning = Returning(insert.Returning), ViewChecks = checks, ViewBinding = binding, ViewDefaults = plan.Defaults };
+                rewritten = insert with { Table = baseName, Alias = label, Columns = mapped, Values = rows, Conflict = conflict, Returning = Returning(insert.Returning), ViewChecks = checks, ViewBinding = binding, ViewDefaults = plan.Defaults,
+                    ViewVisibility = plan.Filters.Select(item => new Expression("bound", "", [], Binding: item)).ToArray() };
                 break;
             }
             case MergeSyntax merge:
