@@ -237,7 +237,7 @@ module JedNative
       @position_path = @position_path + [@clause_rank, @position_seq += 1]
       @clause_rank, @position_seq = 0, 0
       previous_ctes = @ctes.dup
-      (node[:with] || []).each do |cte|
+      @engine.cte_planning_order(node).each do |cte|
         additions = []
         if node[:recursive] && %i[set_operation setop].include?(cte[:query][:kind])
           seed = statement(cte[:query][:left], outer)

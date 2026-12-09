@@ -13,7 +13,7 @@ module JedNative
     def view_query_columns(query, ctes = nil, outer = [])
       return super unless @environment && !@environment.collations.empty?
       ctes = (ctes || @ctes.transform_values(&:columns)).dup
-      (query[:with] || []).each do |cte|
+      cte_planning_order(query).each do |cte|
         body = cte[:query]
         if query[:recursive] && cte_reference_count(body, cte[:name]).positive? && %i[set_operation setop].include?(body[:kind])
           seed = rename_query_columns(view_query_columns(body[:left], ctes, outer), cte[:columns])

@@ -94,6 +94,7 @@ module JedNative
       items = statement[:with] || statement[:ctes] || []
       names = items.map { |item| item[:name] }
       raise Error.new('42712', 'duplicate CTE name') unless names.uniq.length == names.length
+      items = recursive_cte_order(items) if statement[:recursive]
       primary = statement.reject { |key, _| %i[with ctes].include?(key) }
       items.each_with_index do |cte, ordinal|
         body = cte[:query]
@@ -193,6 +194,11 @@ module JedNative
       case node
       when Array then node.each { |child| validate_cte_structure(child) }
       when Hash
+        if node[:with] && !node[:with].empty?
+          names = node[:with].map { |cte| cte[:name] }
+          raise Error.new('42712', 'duplicate CTE name') unless names.uniq.length == names.length
+          recursive_cte_order(node[:with]) if node[:recursive]
+        end
         (node[:with] || []).each do |cte|
           body = cte[:query]
           if !top_level && %i[insert update delete merge].include?(body[:kind])
@@ -213,46 +219,155 @@ module JedNative
       end
     end
 
+    SET_OPERATION_KINDS = %i[set_operation setop].freeze
+    RECURSION_MESSAGES = {
+      nonrecursive: 'must not appear within its non-recursive term', sublink: 'must not appear within a subquery',
+      outer_join: 'must not appear within an outer join', intersect: 'must not appear within INTERSECT',
+      except: 'must not appear within EXCEPT', ok: 'must not appear more than once'
+    }.freeze
+
+    # recursive-cte.md §6: PostgreSQL's checkWellFormedRecursion, one context-carrying walk per term.
     def validate_recursive_shape(cte)
       body, name = cte[:query], cte[:name]
-      unless %i[set_operation setop].include?(body[:kind]) && body[:op] == 'union'
-        raise Error.new('42P19', 'recursive CTE requires an anchor UNION recursive term')
+      search_cycle = cte[:search] || cte[:cycle]
+      unless SET_OPERATION_KINDS.include?(body[:kind]) && body[:op] == 'union'
+        raise Error.new('42P19', %(recursive query "#{name}" does not have the form non-recursive-term UNION [ALL] recursive-term))
       end
-      raise Error.new('42P19', 'recursive reference in anchor') if cte_reference_count(body[:left], name).positive?
-      recursive = body[:right]
-      if %i[set_operation setop].include?(recursive[:kind])
-        raise Error.new(cte[:search] || cte[:cycle] ? '42601' : '0A000', 'set operation in recursive term')
+      raise Error.new('0A000', 'ORDER BY in a recursive query is not implemented') unless (body[:order_by] || []).empty?
+      raise Error.new('0A000', 'LIMIT in a recursive query is not implemented') if body[:limit] || body[:offset]
+      walk = { name: name, refs: 0, aggregate: false }
+      recursion_walk_query(walk, body[:left], :nonrecursive, false)
+      if search_cycle && SET_OPERATION_KINDS.include?(body[:left][:kind])
+        raise Error.new('0A000', 'with a SEARCH or CYCLE clause, the left side of the UNION must be a SELECT')
       end
-      if (cte[:search] || cte[:cycle]) && %i[set_operation setop].include?(body[:left][:kind])
-        raise Error.new('0A000', 'SEARCH/CYCLE requires one anchor SELECT')
+      if search_cycle && SET_OPERATION_KINDS.include?(body[:right][:kind])
+        raise Error.new('42601', 'with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT')
       end
-      sources = (recursive[:from] || []) + (recursive[:joins] || []).map { |join| join[:relation] }
-      visit_view_nodes(recursive) do |node|
-        if %i[subquery exists array_query in quantified].include?(node[:kind]) && node[:query] && cte_reference_count(node[:query], name).positive?
-          raise Error.new('0A000', 'recursive reference in derived table') if sources.any? { |source| source.equal?(node) }
-          raise Error.new('42P19', 'recursive reference in expression subquery')
-        end
-      end
-      # A FROM-derived relation shares the :subquery tag with scalar expressions.
-      ((recursive[:from] || []) + (recursive[:joins] || []).map { |join| join[:relation] }).each do |source|
-        if source[:kind] == :subquery && cte_reference_count(source[:query], name).positive?
-          raise Error.new('0A000', 'recursive reference in derived table')
-        end
-      end
-      raise Error.new('42P19', 'recursive term must reference itself once') unless cte_reference_count(recursive, name) == 1
-      raise Error.new('42P19', 'aggregate in recursive term') if recursive_term_aggregate?(recursive)
-      left_self = (recursive[:from] || []).any? { |source| cte_reference_count(source, name).positive? }
-      (recursive[:joins] || []).each do |join|
-        right_self = cte_reference_count(join[:relation], name).positive?
-        if right_self && %i[left full].include?(join[:kind]) || left_self && %i[right full].include?(join[:kind])
-          raise Error.new('42P19', 'recursive reference on nullable outer-join side')
-        end
-        left_self ||= right_self
-      end
-      if !(body[:order_by] || []).empty? || body[:limit] || body[:offset]
-        raise Error.new('0A000', 'ordering or limiting a recursive query is not implemented')
+      recursion_walk_query(walk, body[:right], :ok, false)
+      raise Error.new('42P19', "aggregate functions are not allowed in a recursive query's recursive term") if walk[:aggregate]
+      if search_cycle && !search_cycle_select(body[:right], name)
+        raise Error.new('0A000', %(with a SEARCH or CYCLE clause, the recursive reference to WITH query "#{name}" must be at the top level of its right-hand SELECT))
       end
     end
+
+    # The SELECT whose own FROM / JOIN list holds the SEARCH / CYCLE self-reference (§9): the
+    # recursive term itself, or the SELECT a WITH wraps when that WITH does not rebind the name.
+    def search_cycle_select(term, name)
+      return nil unless term[:kind] == :select
+      return nil if (term[:with] || []).any? { |item| item[:name] == name }
+      sources = (term[:from] || []) + (term[:joins] || []).map { |join| join[:relation] }
+      sources.any? { |source| source[:kind] == :table && !source[:database] && source[:name] == name } ? term : nil
+    end
+
+    def recursion_error(walk, context)
+      Error.new('42P19', %(recursive reference to query "#{walk[:name]}" #{RECURSION_MESSAGES.fetch(context)}))
+    end
+
+    # One term of the walk. `shadowed` is true where an inner WITH rebinds the name.
+    def recursion_walk_query(walk, query, context, shadowed)
+      return if shadowed || !query.is_a?(Hash)
+      if (items = query[:with]) && !items.empty?
+        inner = query[:recursive] && items.any? { |item| item[:name] == walk[:name] }
+        items.each do |item|
+          if %i[insert update delete merge].include?(item[:query][:kind])
+            raise recursion_error(walk, :sublink) if !inner && cte_reference_count(item[:query], walk[:name]).positive?
+          else
+            recursion_walk_query(walk, item[:query], context, inner)
+          end
+          inner ||= item[:name] == walk[:name]
+        end
+        return recursion_walk_query(walk, query.reject { |key, _| %i[with recursive].include?(key) }, context, inner)
+      end
+      if SET_OPERATION_KINDS.include?(query[:kind])
+        left, right =
+          if context == :ok && query[:op] == 'intersect' && query[:all] then %i[intersect intersect]
+          elsif context == :ok && query[:op] == 'except' && query[:all] then %i[except except]
+          elsif context == :ok && query[:op] == 'except' then %i[ok except]
+          else [context, context]
+          end
+        recursion_walk_query(walk, query[:left], left, false)
+        recursion_walk_query(walk, query[:right], right, false)
+        return
+      end
+      return recursion_walk_expr(walk, query) unless query[:kind] == :select
+      (query[:columns] || []).each { |item| recursion_walk_expr(walk, item) }
+      recursion_walk_from(walk, query[:from] || [], query[:joins] || [], context, query)
+      recursion_walk_expr(walk, query[:where])
+      recursion_walk_expr(walk, query[:group_by])
+      recursion_walk_expr(walk, query[:having])
+    end
+
+    # FROM items left to right, each followed by its joins (each right operand, then its ON). A LEFT
+    # join's right, everything left of a RIGHT join, and both sides of a FULL join are nullable.
+    def recursion_walk_from(walk, from, joins, context, owner)
+      from.each_with_index do |source, index|
+        group_joins = joins.select { |join| join[:from_index] == index }
+        group = [source] + group_joins.map { |join| join[:relation] }
+        nullable = Array.new(group.length, false)
+        group_joins.each_with_index do |join, position|
+          right = position + 1
+          case join[:kind]
+          when :left, :left_outer then nullable[right] = true
+          when :right, :right_outer then (0...right).each { |i| nullable[i] = true }
+          when :full, :full_outer then (0..right).each { |i| nullable[i] = true }
+          end
+        end
+        group.each_with_index do |relation, position|
+          recursion_walk_relation(walk, relation, context == :ok && nullable[position] ? :outer_join : context, owner)
+          recursion_walk_expr(walk, group_joins[position - 1][:on]) if position.positive?
+        end
+      end
+    end
+
+    def recursion_walk_relation(walk, relation, context, owner)
+      case relation[:kind]
+      when :table
+        return unless relation[:name] == walk[:name] && !relation[:database]
+        raise recursion_error(walk, context) unless context == :ok
+        walk[:refs] += 1
+        raise recursion_error(walk, :ok) if walk[:refs] > 1
+        walk[:aggregate] = recursive_term_aggregate?(owner[:columns] || []) || recursive_term_aggregate?(owner[:having])
+      when :subquery
+        recursion_walk_query(walk, relation[:query], context, false)
+      when :join_group
+        recursion_walk_from(walk, relation[:from] || [], relation[:joins] || [], context, owner)
+      else
+        recursion_walk_expr(walk, relation)
+      end
+    end
+
+    # An expression reaches the CTE only through a sublink: any reference is "within a subquery".
+    def recursion_walk_expr(walk, node)
+      return if node.nil?
+      raise recursion_error(walk, :sublink) if cte_reference_count(node, walk[:name]).positive?
+    end
+
+    # recursive-cte.md §3: a RECURSIVE list in PostgreSQL's TopologicalSort order; a cycle between
+    # CTEs is mutual recursion.
+    def recursive_cte_order(items)
+      names = items.map { |item| item[:name] }
+      deps = items.each_with_index.map do |item, index|
+        names.each_index.select { |other| other != index && cte_reference_count(item[:query], names[other]).positive? }
+      end
+      order = (0...items.length).to_a
+      order.each_index do |position|
+        found = (position...order.length).find { |candidate| deps[order[candidate]].empty? }
+        raise Error.new('0A000', 'mutual recursion between WITH items is not implemented') unless found
+        order[position], order[found] = order[found], order[position]
+        done = order[position]
+        order.drop(position + 1).each { |later| deps[later].delete(done) }
+      end
+      order.map { |index| items[index] }
+    end
+    public :recursive_cte_order
+
+    # The planning order of a WITH list for the metadata walks (a duplicate name is reported later).
+    def cte_planning_order(node)
+      items = node[:with] || []
+      return items unless node[:recursive] && items.map { |item| item[:name] }.uniq.length == items.length
+      recursive_cte_order(items)
+    end
+    public :cte_planning_order
 
     def materialize_recursive_cte(cte)
       body = cte[:query]
