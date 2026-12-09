@@ -258,7 +258,12 @@ planStatement ctx stmt = case stmt of
     forM_ (zip [0 :: Int ..] ctes) $ \(i, c) -> when (cteName c `elem` map cteName (take i ctes)) $ throwIO (sqlError "42712" ("WITH query name \"" ++ cteName c ++ "\" specified more than once"))
     -- inside a nested WITH node an uncorrelated subquery runs per evaluation (cost.md §3)
     let ctxW = if qcNested ctx then ctx {qcPerRowSubqueries = True} else ctx
-    ctx' <- foldM (\c (i, cte) -> addCte recursive c cte (sum (map (refsInStatement (cteName cte)) (map cteBody (drop (i + 1) ctes) ++ [body])))) ctxW (zip [0 :: Int ..] ctes)
+    -- a RECURSIVE list is planned in dependency order; a cycle is mutual recursion (recursive-cte.md §3)
+    ordered <- if recursive then either throwIO pure (recursiveCteOrder ctes) else pure (zip [0 :: Int ..] ctes)
+    let refsOf i cte
+          | recursive = sum (map (refsInStatement (cteName cte)) ([cteBody c | (j, c) <- zip [0 :: Int ..] ctes, j /= i] ++ [body]))
+          | otherwise = sum (map (refsInStatement (cteName cte)) (map cteBody (drop (i + 1) ctes) ++ [body]))
+    ctx' <- foldM (\c (i, cte) -> addCte recursive c cte (refsOf i cte)) ctxW ordered
     p <- planStatement ctx' body
     -- a materialized buffer belongs to one execution of the owning query (a correlated nested
     -- WITH runs again per outer row)
@@ -280,6 +285,24 @@ planStatement ctx stmt = case stmt of
     -- cleared after the run, not before: an initplan reading the buffer runs ahead of the primary
     pure p {plRun = \m sink -> plRun p m sink `finallyIO` mapM_ (`writeIORef` Nothing) buffers, plExplain = withNode}
   _ -> throwIO (featureNotSupported "statement cannot be used as a query")
+
+-- | PostgreSQL's TopologicalSort over a WITH RECURSIVE list (recursive-cte.md §3): position by
+-- position, the first remaining CTE with no unplaced dependency is swapped into place.
+recursiveCteOrder :: [Cte] -> Either SqlError [(Int, Cte)]
+recursiveCteOrder ctes = go (zip [0 :: Int ..] ctes) []
+  where
+    names = map cteName ctes
+    depsOf (i, c) = [j | (j, n) <- zip [0 ..] names, j /= i, refsInStatement n (cteBody c) > 0]
+    go [] _ = Right []
+    go remaining placed =
+      case break (\x -> all (`elem` placed) (depsOf x)) remaining of
+        (_, []) -> Left (featureNotSupported "mutual recursion between WITH items is not implemented")
+        (before, x : after) ->
+          -- the swap: the chosen CTE takes this position, the displaced one moves to its slot
+          let rest = case before of
+                [] -> after
+                (b0 : bs) -> bs ++ [b0] ++ after
+           in (x :) <$> go rest (fst x : placed)
 
 addCteFor :: Bool -> QCtx -> Cte -> Int -> IO QCtx
 addCteFor = addCte
