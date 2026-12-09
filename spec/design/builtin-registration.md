@@ -1,6 +1,6 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: proposed (2026-12-09); D3 revised, D4–D10 decided 2026-12-09, the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
+> **Status: proposed (2026-12-09); D3 revised, D4–D11 decided 2026-12-09, the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
 > Nothing here is built. The contract docs describe what the cores do today; §7's steps would
 > change them, each in the same change as its code.
 >
@@ -236,7 +236,8 @@ so.
 1. **Set-returning functions** in `FROM`: a streaming row producer (no full materialization,
    CLAUDE.md §9), declared output columns and their naming source, `empty_on_null`, the
    column-definition-list contract, a per-row cost and a cardinality estimate. L.
-2. **Prefix operators** (unary `-`, PostgreSQL's `~inet`). S–M.
+2. **Prefix operators** (unary `-`, PostgreSQL's `~inet`). With item 8 a prefix operator may be any
+   symbol. S–M.
 3. **Aggregate extras**: non-strict transition, the `count(*)` form, polymorphic arguments and
    results, collation-aware comparison, an inverse transition for sliding frames, a merge step, and
    a declared "keeps its inputs" for query-memory charging. M.
@@ -248,6 +249,10 @@ so.
    comparison comes from implicit casts.
 7. **GIN opclasses** and an `=` strategy for GiST (so `EXCLUDE` takes a host opclass); opclasses for
    the integer and `bool` classes. L; a format change (a persisted opclass identity).
+8. **New operator symbols** (D11): PostgreSQL's generic operator lexing, so a host registers an
+   operator under any symbol PostgreSQL could (`<->` for a vector type), not only the 26
+   `overloadable_operators`. The lexer, grammar.ebnf's operator layer and all three parsers change;
+   no registry code. M per core.
 
 ### 3.5 Casts
 
@@ -458,8 +463,24 @@ marked; D4 is decided, the rest are not.
   aggregate for some argument types and a function for others), which would resolve every call
   before deciding whether a query is grouped and restructure resolution and grouping in three cores
   for no case jed or PostgreSQL's own catalog has.
-- **D11. New operator symbols.** *Recommended: keep them grammar-owned.* A symbol is lexed and has a
-  precedence; a new one (`<<=` for `inet`) is an engine release.
+- **D11. New operator symbols — decided 2026-12-09: PostgreSQL's generic operator lexing.** Today
+  the lexer knows a fixed set of operator tokens, so a host may overload only a symbol jed already
+  has; a new one (`<<=` and `>>=` for `inet`, host-types.md §6.1) is an engine release, and a
+  symbol jed lacks (`<->`, `#`, `|/`) is out of reach, while every built-in symbol is in the
+  grammar. Under PostgreSQL's rule (`scan.l`) any run of the operator characters
+  `+ - * / < > = ~ ! @ # % ^ & | ` ?` is one operator token, cut before `--` or `/*`, and a trailing
+  `+` or `-` is split off unless the run holds one of `~ ! @ # % ^ & | ` ?` (so `a*-1` is `*` then
+  `-`). The symbols the grammar places keep their precedence (the comparisons, `+ - * / %`, `::`,
+  and those jed's grammar ranks today); every other symbol is an operator at the "any other
+  operator" rung, infix or prefix (§3.4 item 2), resolved against the registry and `42883` when
+  nothing is registered. Lexing never reads the registry, so a statement parses the same in every
+  environment and only its resolution differs, as today. The `<<=`/`>>=` special case retires into
+  the rule. Some SQL that parses today changes, toward PostgreSQL: `a->>='x'` (now `->>` then `=`)
+  and `'a'||-1` (now `||` then `-1`) lex as the single operators `->>=` and `||-`, `42883` as in
+  PostgreSQL, so they need a space; backward compatibility is not a constraint (CLAUDE.md §10), and
+  the lexing edge cases (trailing `+`/`-`, a comment start inside a run, `!=` still `<>`) are corpus
+  entries oracle-checked against PostgreSQL. No runtime cost. Rejected: grammar-owned symbols (a
+  permanent built-in-only capability that blocks real host types such as a vector's `<->`).
 
 ## 5. What stays different by nature
 
@@ -467,7 +488,9 @@ marked; D4 is decided, the rest are not.
    ids. They are registered through the public API, first, but no registration may rebind them.
    The rest of today's `scalarType` enum is not part of it.
 2. **Grammar forms** (§3.1 item 6) and the parameterized-type machinery of arrays, ranges and
-   composites, as the maintainer's goal allows.
+   composites, as the maintainer's goal allows. The precedence of the operator symbols the grammar
+   places is a grammar form too; any other symbol, built-in or host, takes the "any other operator"
+   rung (D11), as in PostgreSQL.
 3. **Where kernels come from**, not who may use them (D3): engine kernels are compiled into the
    core, and jed vouches for them being pure, metered and byte-identical across cores
    (layout-classes §12 item 3); a callback is the registrant's code and the registrant's
@@ -504,7 +527,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    class can reuse (the integer arithmetic, the text functions).
 3. **Signature language** (§3.1 items 1–5; §3.2 items 3–4): family, polymorphic and container
    slots, result rules, named parameters, defaults, `VARIADIC`, prepare hooks.
-4. **Kinds** (§3.4 items 1–5), each its own sub-step.
+4. **Kinds** (§3.4 items 1–5 and 8), each its own sub-step. Item 8, generic operator lexing (D11),
+   depends on no other step and may land first; it changes which SQL lexes, with its corpus
+   entries oracle-checked.
 5. **Casts and types** (§3.5, §3.6 items 1–3 and 5): the role list in `scalars.toml` (D6);
    preloaded types and casts through `RegisterType` and `RegisterCast` naming engine kernels, role
    types first; one registry seeded by `registerBuiltins`; the non-role `scalarType` members
