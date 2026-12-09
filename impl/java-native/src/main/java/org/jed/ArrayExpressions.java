@@ -78,7 +78,9 @@ final class ArrayExpressions {
         }
         if (array.type() == SqlType.UNKNOWN) throw new SqlException("42P18", "cannot determine array element type");
         if (array.type().kind() != SqlType.Kind.ARRAY) throw new SqlException("42809", "quantified comparison requires array operand");
-        subject = resolver.resolve(syntax.subject(), array.type().element());
+        // An anonymous record against composite elements is compared field by field, never converted (gin.md §4.6).
+        boolean record = subject.type().kind() == SqlType.Kind.RECORD && array.type().element().isComposite();
+        if (!record) subject = resolver.resolve(syntax.subject(), array.type().element());
         try { if (subject.type() != SqlType.UNKNOWN && !(syntax.array() instanceof SqlParser.Parameter)) array = resolver.resolve(syntax.array(), SqlType.array(subject.type())); }
         catch (SqlException failure) { if (failure.sqlState().equals("42804")) throw new SqlException("42883", "quantified comparison element types are incompatible"); throw failure; }
         try { ScalarPlan.compatible(subject.type(), array.type().element()); }
