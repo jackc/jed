@@ -106,10 +106,21 @@ import {
   commonType,
 } from "./eval_ops.ts";
 import { lookupCast } from "./extension.ts";
-import { arrayElementPair, fixedMismatch, unifyHostInputs } from "./host_unify.ts";
+import {
+  arrayElementPair,
+  castsHostToBuiltin,
+  fixedMismatch,
+  unifyHostInputs,
+} from "./host_unify.ts";
 import {
   hostBinaryCandidate,
+  hostCastNode,
   hostElemCall,
+  hostFamiliesCast,
+  hostOperandCandidate,
+  hostOperandStep,
+  operatorFamilies,
+  sigResolved,
   hostLiteralConst,
   hostRegistryOf,
   reconcileHostArrayComparison,
@@ -1487,10 +1498,11 @@ function resolveNode(
     case "isDistinct":
       return resolveIsDistinctExpr(scope, e, ag, params);
     case "binary":
-      // The built-in resolution directly unless a host operator could bind the symbol, so a deep
-      // operator chain spends no extra frame per level (cost.md §7.1).
-      return hostBinaryCandidate(scope, e.op)
-        ? resolveBinaryWithHosts(scope, e.op, e.lhs, e.rhs, ag, params)
+      // The built-in resolution directly unless a host operator could bind the symbol or a host
+      // operand could convert (extensibility.md §4.2.2), so a deep operator chain spends no extra
+      // frame per level (cost.md §7.1).
+      return hostBinaryCandidate(scope, e.op) || hostOperandCandidate(scope, e.op)
+        ? resolveBinaryWithHosts(scope, e.op, e.lhs, e.rhs, ag, params, e)
         : resolveBuiltinBinary(scope, e.op, e.lhs, e.rhs, ag, params);
     case "quantified":
       return resolveQuantified(scope, e.op, e.all, e.lhs, e.array, ag, params);
@@ -1498,10 +1510,17 @@ function resolveNode(
       return resolveInExpr(scope, e, ctx, ag, params);
     case "between":
       return resolveBetweenExpr(scope, e, ctx, ag, params);
+    // A host operand converts through its implicit cast when the operator takes it as written in no
+    // other way (extensibility.md §4.2.2 step 3, host-types.md §5.2); without such a cast the
+    // operator resolves directly (no extra frame per level — cost.md §7.1).
     case "like":
-      return resolveLikeExpr(scope, e, ag, params);
+      return castsHostToBuiltin(hostRegistryOf(scope))
+        ? resolveLikeStep(scope, e, ag, params)
+        : resolveLikeExpr(scope, e, ag, params);
     case "regex":
-      return resolveRegexExpr(scope, e, ag, params);
+      return castsHostToBuiltin(hostRegistryOf(scope))
+        ? resolveRegexStep(scope, e, ag, params)
+        : resolveRegexExpr(scope, e, ag, params);
     case "case":
       return resolveCaseExpr(scope, e, ag, params);
     case "coalesce":
@@ -3118,12 +3137,47 @@ function resolveUnaryExpr(
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
   if (e.op === "neg") {
-    return negNode(resolve(scope, e.operand, ctx, ag, params));
+    const r = resolve(scope, e.operand, ctx, ag, params);
+    try {
+      return negNode(r);
+    } catch (err) {
+      // A host operand converts through its implicit cast into unary minus's family
+      // (extensibility.md §4.2.2 step 3, host-types.md §5.2); the first error stands otherwise.
+      const converted = hostNegNode(scope, r, params);
+      if (converted !== null) return converted;
+      throw err;
+    }
   }
   {
     const { node, type } = resolve(scope, e.operand, null, ag, params);
     atPosition(exprLocation(e.operand), () => requireBool(type, "NOT requires a boolean operand"));
     return { node: { kind: "not", operand: node }, type: { kind: "bool" } };
+  }
+}
+
+// hostNegNode is unary minus over a host operand r converted through the registered implicit cast
+// into unary minus's family (host-types.md §5.2), or null when no one cast reaches it or the
+// converted operand still fails.
+function hostNegNode(
+  scope: Scope,
+  r: { node: RExpr; type: ResolvedType },
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } | null {
+  const reg = hostRegistryOf(scope);
+  if (reg === null) return null;
+  const { fams, known } = operatorFamilies(
+    (o) => o.kind === "arithmetic" && o.arity === 1 && o.symbol === "-",
+    0,
+  );
+  const c = hostFamiliesCast(reg, r.type, fams, known);
+  if (c === null) return null;
+  try {
+    const n = negNode({ node: hostCastNode(reg, c, r.node), type: sigResolved(c.target) });
+    params.attemptUnsafe = true;
+    return n;
+  } catch (err) {
+    if (!(err instanceof EngineError)) throw err;
+    return null;
   }
 }
 
@@ -3358,6 +3412,48 @@ function resolveBetweenExpr(
     desugared = { kind: "unary", op: "not", operand: desugared, loc: e.loc };
   }
   return resolve(scope, desugared, ctx, ag, params);
+}
+
+// resolveLikeStep resolves `lhs [NOT] [I]LIKE rhs` as written, then, when that declines a host
+// operand, over the host operands converted (hostOperandStep).
+function resolveLikeStep(
+  scope: Scope,
+  e: Of<"like">,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const name = e.insensitive ? "ilike" : "like";
+  return hostOperandStep(
+    scope,
+    e,
+    [e.lhs, e.rhs],
+    (o) => o.kind === "comparison" && o.name === name,
+    (ops) =>
+      resolveLikeExpr(scope, ops === null ? e : { ...e, lhs: ops[0]!, rhs: ops[1]! }, ag, params),
+    ag,
+    params,
+  );
+}
+
+// resolveRegexStep is resolveLikeStep for `~` and its forms. SIMILAR TO is `~` over the translated
+// pattern.
+function resolveRegexStep(
+  scope: Scope,
+  e: Of<"regex">,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const sym = e.insensitive ? "~*" : "~";
+  return hostOperandStep(
+    scope,
+    e,
+    [e.lhs, e.rhs],
+    (o) => o.kind === "comparison" && o.symbol === sym,
+    (ops) =>
+      resolveRegexExpr(scope, ops === null ? e : { ...e, lhs: ops[0]!, rhs: ops[1]! }, ag, params),
+    ag,
+    params,
+  );
 }
 
 function resolveLikeExpr(

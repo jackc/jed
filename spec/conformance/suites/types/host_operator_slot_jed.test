@@ -1,0 +1,441 @@
+# A host operand of a built-in operator and a host argument of a built-in aggregate (spec/design/
+# host-types.md §5.2 "A built-in operator's operand", "A built-in function's slot"; extensibility.md
+# §4.2.2 steps 3–4), through the `layouts` test extension's `label` (host-types.md §11.1): a varbytes
+# type of the string category S with the implicit cast label → text (label_text). When the built-in
+# resolution of the operands as written and every host operator decline, each host operand converts
+# through its implicit cast into the operand's family and the built-in resolution runs again, as
+# PostgreSQL resolves `varchar_col ~~ 'L%'` through varchar → text. An expression that resolved
+# without it is unchanged; one that still fails raises its original error. jed-only (the extension
+# has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.types, ddl.create_table, ddl.primary_key, ddl.create_table_as, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.where_eq, query.explain, query.aggregates, query.aggregate_order_by, query.aggregate_filter, query.aggregate_distinct, query.group_by, query.window, query.window_aggregate, func.string_agg, func.array_agg, expr.like, expr.ilike, expr.like_escape, expr.similar_to, expr.regex_match, expr.text_concat, types.i32, types.text, types.array, resource.cost_metering
+# load-extension: layouts
+
+statement ok
+CREATE TABLE lt (id i32 PRIMARY KEY, l label, t text, e label, o ord64, f flag, g i32)
+
+statement ok
+INSERT INTO lt VALUES (1, 'Lab', 'Lab', '!', '#1', 'yes', 1), (2, NULL, NULL, NULL, NULL, NULL, 1), (3, 'Zed', 'Zed', '!', '#3', 'no', 2)
+
+# ---- LIKE, ILIKE, SIMILAR TO and the regular-expression match --------------------------------------
+
+# A label subject is matched as its text (label_text); the string literal pattern is then text. A
+# NULL label is NULL.
+query IBBBB nosort
+SELECT id, l LIKE 'L%', l NOT LIKE 'L%', l ILIKE 'l%', l NOT ILIKE 'z%' FROM lt ORDER BY id
+----
+1
+true
+false
+true
+true
+2
+NULL
+NULL
+NULL
+NULL
+3
+false
+true
+false
+false
+
+query IBBBBBB nosort
+SELECT id, l SIMILAR TO 'L%', l NOT SIMILAR TO '(L|Z)%', l ~ 'a', l ~* 'A', l !~ 'a', l !~* 'E' FROM lt ORDER BY id
+----
+1
+true
+false
+true
+true
+false
+true
+2
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+3
+false
+false
+false
+false
+true
+false
+
+# A label pattern, and a label on both sides.
+query IBBBBBB nosort
+SELECT id, 'Lab' LIKE l, t LIKE l, l LIKE l, t ~ l, l ~* l, 'Zed' SIMILAR TO l FROM lt ORDER BY id
+----
+1
+true
+true
+true
+true
+true
+false
+2
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+3
+false
+true
+true
+true
+true
+true
+
+# A bare NULL operand beside a label.
+query IBBBTT nosort
+SELECT id, l LIKE NULL, NULL LIKE l, l ~ NULL, l || NULL, NULL || l FROM lt ORDER BY id
+----
+1
+NULL
+NULL
+NULL
+NULL
+NULL
+2
+NULL
+NULL
+NULL
+NULL
+NULL
+3
+NULL
+NULL
+NULL
+NULL
+NULL
+
+# ESCAPE: the escape operand is like_escape's (similar_to_escape's) argument, a built-in function's
+# slot, and the subject converts as without one.
+query IBBBBBB nosort
+SELECT id, 'L%' LIKE 'L!%' ESCAPE e, l LIKE 'L!%' ESCAPE e, l LIKE 'L%' ESCAPE e, l NOT LIKE 'Z%' ESCAPE e, l ILIKE 'l%' ESCAPE '!', l SIMILAR TO 'L%' ESCAPE e FROM lt ORDER BY id
+----
+1
+true
+false
+true
+true
+true
+true
+2
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+3
+true
+false
+false
+false
+false
+false
+
+# A host type with no implicit cast to a built-in type keeps the operator's error (42804): ord64 and
+# flag have only explicit and assignment casts.
+statement error 42804
+SELECT o LIKE t FROM lt
+
+statement error 42804
+SELECT t LIKE o FROM lt
+
+statement error 42804
+SELECT f ~ t FROM lt
+
+statement error 42804
+SELECT f SIMILAR TO t FROM lt
+
+# ---- || --------------------------------------------------------------------------------------------
+
+# label || label and label || i64 are text || text and text || i64 after the conversion. label beside
+# text or a string literal resolved before the conversion step (||'s text rendering of the non-text
+# operand), and is unchanged; label || ord64 is text || ord64 after it.
+query ITTTTTTTT nosort
+SELECT id, l || l, l || 1, 1 || l, l || 'x', 'x' || l, l || t, t || l, l || o FROM lt ORDER BY id
+----
+1
+LabLab
+Lab1
+1Lab
+Labx
+xLab
+LabLab
+LabLab
+Lab#1
+2
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+3
+ZedZed
+Zed1
+1Zed
+Zedx
+xZed
+ZedZed
+ZedZed
+Zed#3
+
+# As t || 1.
+query IT nosort
+SELECT id, t || 1 FROM lt ORDER BY id
+----
+1
+Lab1
+2
+NULL
+3
+Zed1
+
+statement ok
+CREATE TABLE r1 AS SELECT l || l AS a, l || 1 AS b, l || 'x' AS c, l || l || l AS d FROM lt
+
+query TT nosort
+SELECT name, type FROM jed_columns WHERE table_name = 'r1' ORDER BY ordinal
+----
+a
+text
+b
+text
+c
+text
+d
+text
+
+# Without a host operator of the symbol or a cast reaching its family, the error stays: ord64 has no
+# implicit cast (42883), and label → text reaches no family of + or unary minus (42804) nor makes
+# text -> text a JSON operator (42883).
+statement error 42883
+SELECT o || o FROM lt
+
+statement error 42804
+SELECT l + 1 FROM lt
+
+statement error 42804
+SELECT -l FROM lt
+
+statement error 42883
+SELECT l -> 'a' FROM lt
+
+# ---- a built-in aggregate's argument ---------------------------------------------------------------
+
+# string_agg's value and delimiter each convert through label_text on every row consumed.
+query TTT nosort
+SELECT string_agg(l, ',' ORDER BY id), string_agg(t, l ORDER BY id), string_agg(l, l ORDER BY id DESC) FROM lt
+----
+Lab,Zed
+LabZedZed
+ZedLabLab
+
+query IT nosort
+SELECT g, string_agg(l, ';' ORDER BY id) FROM lt GROUP BY g ORDER BY g
+----
+1
+Lab
+2
+Zed
+
+query IT nosort
+SELECT id, string_agg(l, ',') OVER (ORDER BY id) FROM lt ORDER BY id
+----
+1
+Lab
+2
+Lab
+3
+Lab,Zed
+
+query TT nosort
+SELECT string_agg(l, ',' ORDER BY id) FILTER (WHERE id > 1), string_agg(DISTINCT l, ',' ORDER BY l) FROM lt
+----
+Zed
+Lab,Zed
+
+# An aggregate that takes a label as written keeps it: max and min order labels, array_agg collects
+# them, count(DISTINCT) compares them.
+statement ok
+CREATE TABLE r2 AS SELECT string_agg(l, ',') AS a, max(l) AS b, min(l) AS c, array_agg(l ORDER BY id) AS d, count(DISTINCT l) AS e FROM lt
+
+query TT nosort
+SELECT name, type FROM jed_columns WHERE table_name = 'r2' ORDER BY ordinal
+----
+a
+text
+b
+label
+c
+label
+d
+label[]
+e
+i64
+
+query TTTTI nosort
+SELECT a, b, c, d, e FROM r2
+----
+Lab,Zed
+Zed
+Lab
+{Lab,NULL,Zed}
+2
+
+statement error 42883
+SELECT string_agg(o, ',') FROM lt
+
+statement error 42883
+SELECT string_agg(t, o) FROM lt
+
+statement error 42883
+SELECT sum(l) FROM lt
+
+# ---- EXPLAIN ---------------------------------------------------------------------------------------
+
+# The conversion is a call of label_text; label || 'x' keeps ||'s rendering of its label operand.
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT l || l, l LIKE 'L%', t ~ l, l || 'x' FROM lt
+----
+0
+Scan lt
+Full scan; touched=2; output=[(label_text(#1) || label_text(#1)), (label_text(#1) like 'L%'), (#2 ~ label_text(#1)), (cast(#1 as text) || 'x')]
+3
+34
+
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT l || 1, l ILIKE l, l SIMILAR TO 'L%' FROM lt
+----
+0
+Scan lt
+Full scan; touched=1; output=[(label_text(#1) || '1'), (label_text(#1) ilike label_text(#1)), (label_text(#1) ~ '^(?:L.*)$')]
+3
+28
+
+# ---- cost ------------------------------------------------------------------------------------------
+
+# The conversion is charged as a call where it is evaluated: label_text (cost 1) per evaluation, on
+# top of the same operator over text (t holds l's text).
+# cost: 5
+query B nosort
+SELECT t LIKE 'L%' FROM lt WHERE id = 1
+----
+true
+
+# cost: 6
+query B nosort
+SELECT l LIKE 'L%' FROM lt WHERE id = 1
+----
+true
+
+# A NULL label is converted (and charged) too.
+# cost: 6
+query B nosort
+SELECT l LIKE 'L%' FROM lt WHERE id = 2
+----
+NULL
+
+# cost: 5
+query B nosort
+SELECT t LIKE t FROM lt WHERE id = 1
+----
+true
+
+# cost: 7
+query B nosort
+SELECT l LIKE l FROM lt WHERE id = 1
+----
+true
+
+# cost: 28
+query B nosort
+SELECT t ~ 'a' FROM lt WHERE id = 1
+----
+true
+
+# cost: 29
+query B nosort
+SELECT l ~ 'a' FROM lt WHERE id = 1
+----
+true
+
+# cost: 11
+query T nosort
+SELECT t || t FROM lt WHERE id = 1
+----
+LabLab
+
+# cost: 13
+query T nosort
+SELECT l || l FROM lt WHERE id = 1
+----
+LabLab
+
+# cost: 9
+query T nosort
+SELECT t || 1 FROM lt WHERE id = 1
+----
+Lab1
+
+# cost: 10
+query T nosort
+SELECT l || 1 FROM lt WHERE id = 1
+----
+Lab1
+
+# Unchanged: ||'s rendering of the label operand.
+# cost: 9
+query T nosort
+SELECT t || 'x' FROM lt WHERE id = 1
+----
+Labx
+
+# cost: 10
+query T nosort
+SELECT l || 'x' FROM lt WHERE id = 1
+----
+Labx
+
+# An aggregate's argument converts on each of the three rows consumed (the NULL one included): one
+# call per row for the value, two for value and delimiter.
+# cost: 11
+query T nosort
+SELECT string_agg(t, ',') FROM lt
+----
+Lab,Zed
+
+# cost: 14
+query T nosort
+SELECT string_agg(l, ',') FROM lt
+----
+Lab,Zed
+
+# cost: 17
+query T nosort
+SELECT string_agg(l, l) FROM lt
+----
+LabZedZed
+
+# ---- nesting -----------------------------------------------------------------------------------------
+
+# Each operator's outcome is kept per statement (a non-observable of each core), so a later resolution of the
+# same node does not resolve its operands for both the as-written attempt and the conversion: deep
+# nesting stays cheap, whether each level converts or none does.
+query B nosort
+SELECT (l ~ (l || (l ~ (l || (l ~ (l || (l ~ (l || (l ~ (l || (l ~ (l || (l ~ (l || (l ~ (l || (l ~ (l || (l ~ (l || (l ~ (l || (l ~ (l || l)))))))))))))))))))))))) FROM lt WHERE id = 1
+----
+false
+
+statement error 42804
+SELECT l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE l))))))))))))))))))))))) FROM lt

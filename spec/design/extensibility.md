@@ -664,8 +664,12 @@ Not overloadable:
    ([arg-coercion.md](arg-coercion.md) §4) over the host candidates, with unknown-typed operands
    (`NULL`, `$N`, a bare string literal) following the host-function rule of
    [functions.md §9.1](functions.md). A tie is `42725`.
-3. If no host operator matches either, the built-in error from step 1 is raised. So an expression
-   that fails today fails with the same error.
+3. If no host operator matches either, run the built-in resolution once more with each host-typed
+   operand converted through the registered implicit cast into its operand's family
+   ([host-types.md §5.2](host-types.md) *A built-in operator's operand*); an operand with no such
+   cast is left as written.
+4. If that fails too, the built-in error from step 1 is raised. So an expression that fails today
+   without a host conversion available fails with the same error.
 
 **Registration errors** (on the environment builder, like `register_function`):
 

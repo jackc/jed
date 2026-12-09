@@ -608,11 +608,19 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       must equal the anchor's type (recursive-cte.md §2; `types/common_type_literal.test`,
       `cte/recursive_errors.test`, `types/host_inet.test`, oracle-checked; all three cores).
   - [x] Step 5a — categories, unification and coercion (§13.4; no format change; all three
-    cores). Follow-ons: the slot cast for a built-in aggregate's argument and a built-in
-    operator's operand; the dedicated-resolver built-ins (`gcd`, `lcm`, `div`, `width_bucket`); a
+    cores). Follow-ons: the dedicated-resolver built-ins (`gcd`, `lcm`, `div`, `width_bucket`); a
     mixed unknown-and-typed host call (`set_masklen('10.0.0.0/8', 16)`); `l = ANY(ARRAY['Lab', t])`
     (a `label` beside a text element is `42804`: decision 3's literal adaptation runs before the
     unification).
+    - [x] _follow-on (every core):_ a host operand of a built-in operator and a host argument of a
+      built-in aggregate convert through the registered implicit cast into the slot's family
+      (host-types.md §5.2, extensibility.md §4.2.2 step 3, the last resolution step):
+      `label_col LIKE 'L%'`, `~`, `SIMILAR TO`, `label_col || label_col`, unary minus,
+      `string_agg(label_col, ',')` (`types/host_operator_slot_jed.test`, per-core unit tests for
+      integer-class host types). Left: `jsonb || S` / `jsonb @> S` / `jsonb - S` (no catalog
+      jsonb rows to name the family) and the hand-resolved aggregates (ordered-set,
+      hypothetical-set, `json_object_agg`); a chain of host operators `((o + 1) + 1) …` resolves
+      exponentially in its depth (80 ms at 16, pre-existing; memoize as the conversion step does).
     - [x] _follow-on (every core):_ an array of a host type unifies through its element cast:
       `COALESCE`, `CASE`, `GREATEST`/`LEAST`, `ARRAY[…]`, `VALUES`, set operations and recursive CTE
       terms over `cidr[]` and `inet[]` are `inet[]`, and `inet[]` beside `text[]` is `42846`

@@ -1,6 +1,7 @@
 //! Host-call matching over host types (spec/design/host-types.md §6.2) and host-operator resolution
 //! (spec/design/extensibility.md §4.2.2).
 
+use super::host_unify::casts_host_to_builtin;
 use super::*;
 use crate::cast_registry::is_builtin_cast_sig;
 use crate::extension::ExtensionRegistry;
@@ -218,7 +219,8 @@ fn overloadable_operator(op: BinaryOp) -> bool {
 }
 
 /// Resolve a binary operator: the built-in resolution first, then, for an overloadable symbol with
-/// host operators registered, the host operators (extensibility.md §4.2.2). An operand of a host
+/// host operators registered, the host operators, then the built-in resolution over the host
+/// operands converted through their implicit casts (extensibility.md §4.2.2). An operand of a host
 /// type skips straight to the host operators, since the built-ins accept none (except `||` beside
 /// text, which they keep when no host operator matches).
 pub(crate) fn resolve_binary(
@@ -237,8 +239,23 @@ pub(crate) fn resolve_binary(
             .next()
             .is_none()
     {
-        return resolve_builtin_binary(scope, op, lhs, rhs, agg, params);
+        return resolve_builtin_binary_step(scope, op, lhs, rhs, agg, params);
     }
+    resolve_binary_with_host_operators(scope, op, lhs, rhs, agg, params)
+}
+
+/// [`resolve_binary`] for a symbol with host operators registered. Its own never-inlined frame, so
+/// an operator chain over symbols without host operators does not pay for the probes on its
+/// recursive path (spec/design/cost.md §7.1).
+#[inline(never)]
+fn resolve_binary_with_host_operators(
+    scope: &Scope,
+    op: BinaryOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
     let mut host_operand = false;
     for e in [lhs, rhs] {
         if is_adaptable_operand(e) {
@@ -273,8 +290,251 @@ pub(crate) fn resolve_binary(
     rewind_probe(agg, params, &m);
     match builtin_err {
         Some(err) => Err(err),
-        None => resolve_builtin_binary(scope, op, lhs, rhs, agg, params),
+        // The built-in resolution of the operands as written (step 1 for a host operand), then step
+        // 3's conversion. With no operand of a host-registered type (`builtin_err` set), step 3
+        // converts nothing.
+        None => resolve_builtin_binary_step(scope, op, lhs, rhs, agg, params),
     }
+}
+
+/// The built-in resolution of a binary operator followed, when that declines, by
+/// extensibility.md §4.2.2's step 3 ([`host_operand_step`]). A comparison keeps host-types.md §5.2's
+/// own rule. With no implicit host → built-in cast registered it is the built-in resolution alone,
+/// adding no frame to an operator chain's recursive path (spec/design/cost.md §7.1).
+pub(crate) fn resolve_builtin_binary_step(
+    scope: &Scope,
+    op: BinaryOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    if !overloadable_operator(op) || !casts_host_to_builtin(host_registry(scope)) {
+        return resolve_builtin_binary(scope, op, lhs, rhs, agg, params);
+    }
+    resolve_builtin_binary_converting(scope, op, lhs, rhs, agg, params)
+}
+
+#[inline(never)]
+fn resolve_builtin_binary_converting(
+    scope: &Scope,
+    op: BinaryOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let sym = binary_op_symbol(op);
+    host_operand_step(
+        scope,
+        OperandStepForm::Binary(op),
+        lhs,
+        rhs,
+        &|o| o.kind != "function" && o.arity == 2 && o.symbol == Some(sym),
+        &|l, r, agg, params| resolve_builtin_binary(scope, op, l, r, agg, params),
+        agg,
+        params,
+    )
+}
+
+/// The form of a built-in operator node whose outcome [`host_operand_step`] memoizes
+/// (`HostProbes::operand_steps`), with its two operands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OperandStepForm {
+    Binary(BinaryOp),
+    Like { insensitive: bool },
+    Regex { insensitive: bool, similar: bool },
+}
+
+/// A built-in operator's resolution over its two operands (as written, or converted).
+pub(crate) type OperandResolver<'a> =
+    dyn Fn(&Expr, &Expr, &mut AggCtx, &mut ParamTypes) -> Result<(RExpr, ResolvedType)> + 'a;
+
+/// Resolve a built-in operator by `resolve_with` over its operands as written, then, when that
+/// declines them ([`operands_decline`]), by extensibility.md §4.2.2's step 3
+/// ([`retry_with_host_operands`]), raising the first error when that fails too. `rows` selects the
+/// operator's catalog rows. The operator node's outcome is memoized per scope
+/// (`HostProbes::operand_steps`, keyed by `form` and the operands), so a later resolution of the
+/// node takes the path the first took without resolving its operands for the other — nesting stays
+/// quadratic, not exponential.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn host_operand_step(
+    scope: &Scope,
+    form: OperandStepForm,
+    lhs: &Expr,
+    rhs: &Expr,
+    rows: &dyn Fn(&OperatorDesc) -> bool,
+    resolve_with: &OperandResolver,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    if !casts_host_to_builtin(host_registry(scope)) {
+        return resolve_with(lhs, rhs, agg, params);
+    }
+    let key = lhs.location().0;
+    let seen = scope
+        .host_probes
+        .borrow()
+        .operand_steps
+        .get(&key)
+        .and_then(|bucket| {
+            bucket
+                .iter()
+                .find(|(f, l, r, _)| *f == form && l == lhs && r == rhs)
+                .map(|e| e.3)
+        });
+    match seen {
+        Some(false) => return resolve_with(lhs, rhs, agg, params),
+        Some(true) => {
+            // The operands as written declined before: step 3 directly.
+            if let Some(r) =
+                retry_with_host_operands(scope, lhs, rhs, rows, resolve_with, agg, params)
+            {
+                return Ok(r);
+            }
+            return resolve_with(lhs, rhs, agg, params);
+        }
+        None => {}
+    }
+    let m = mark_probe(agg, params);
+    let err = match resolve_with(lhs, rhs, agg, params) {
+        Err(err) if operands_decline(&err, lhs, rhs) => err,
+        r => return r,
+    };
+    rewind_probe(agg, params, &m);
+    let r = retry_with_host_operands(scope, lhs, rhs, rows, resolve_with, agg, params);
+    scope
+        .host_probes
+        .borrow_mut()
+        .operand_steps
+        .entry(key)
+        .or_default()
+        .push((form, lhs.clone(), rhs.clone(), r.is_some()));
+    r.ok_or(err)
+}
+
+/// Whether `err`, from a built-in operator's resolution over its operands as written, declines them
+/// (extensibility.md §4.2.2 step 1): an operator mismatch, or a bare string literal operand the
+/// other operand's type does not read (22P02) — the literal is the other operand's type only as
+/// written, and is read as the converted type's when step 3 converts it, as PostgreSQL reads an
+/// unknown literal as the operator's chosen type (host-types.md §5.2).
+fn operands_decline(err: &EngineError, lhs: &Expr, rhs: &Expr) -> bool {
+    if is_operator_mismatch(err) {
+        return true;
+    }
+    err.state == SqlState::InvalidTextRepresentation
+        && [lhs, rhs]
+            .iter()
+            .any(|a| matches!(a, Expr::Literal(Literal::Text(_), _)))
+}
+
+/// Run a built-in operator's resolution once more (`resolve_with`) over its operands, each operand
+/// of a host-registered type written as a `CAST` through the registered implicit cast into its
+/// family (host-types.md §5.2 "A built-in operator's operand"): extensibility.md §4.2.2 step 3.
+/// `rows` selects the operator's catalog rows, whose slots at an operand's position are its family.
+/// `None` when no operand converts or the resolution still fails, with what the attempt collected
+/// dropped: the caller raises its step-1 error.
+fn retry_with_host_operands(
+    scope: &Scope,
+    lhs: &Expr,
+    rhs: &Expr,
+    rows: &dyn Fn(&OperatorDesc) -> bool,
+    resolve_with: &OperandResolver,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Option<(RExpr, ResolvedType)> {
+    let registry = host_registry(scope);
+    let mut ops: [Option<Expr>; 2] = [None, None];
+    for (i, a) in [lhs, rhs].into_iter().enumerate() {
+        if is_adaptable_operand(a) || matches!(a, Expr::Literal(Literal::Null, _)) {
+            continue;
+        }
+        // The operand itself fails to resolve: so would the retry.
+        let t = super::host_unify::probe_host_arg(scope, a, agg, params)?;
+        let (fams, known) = operator_families(rows, i);
+        let Some(c) = host_families_cast(registry, &t, &fams, known) else {
+            continue;
+        };
+        ops[i] = Some(super::host_unify::host_cast_expr(a, c));
+    }
+    if ops.iter().all(Option::is_none) {
+        return None;
+    }
+    let l = ops[0].as_ref().unwrap_or(lhs);
+    let r = ops[1].as_ref().unwrap_or(rhs);
+    let m = mark_probe(agg, params);
+    match resolve_with(l, r, agg, params) {
+        Ok(r) => Some(r),
+        Err(_) => {
+            rewind_probe(agg, params, &m);
+            None
+        }
+    }
+}
+
+/// The family of an operator's operand at position `pos` (host-types.md §5.2): the families of the
+/// slots at `pos` of the catalog rows `rows` selects, a polymorphic slot (anyelement, anyarray,
+/// anyrange, …) taking no conversion. `known` is false when the catalog has no row for the operator
+/// (the JSON operators): every built-in type is then its family.
+pub(crate) fn operator_families(
+    rows: &dyn Fn(&OperatorDesc) -> bool,
+    pos: usize,
+) -> (Vec<&'static str>, bool) {
+    let mut fams = Vec::new();
+    let mut known = false;
+    for o in OPERATORS {
+        if !rows(o) || pos >= o.arg_families.len() {
+            continue;
+        }
+        known = true;
+        let f = o.arg_families[pos];
+        if !polymorphic_family(f) && !fams.contains(&f) {
+            fams.push(f);
+        }
+    }
+    (fams, known)
+}
+
+/// Whether a catalog slot family is polymorphic ("any", "anyelement", "anyarray", "anycompatible",
+/// "anyrange", …).
+pub(crate) fn polymorphic_family(f: &str) -> bool {
+    f.starts_with("any")
+}
+
+/// The registered implicit cast converting a value of type `t` into one of the built-in families
+/// `fams` (host-types.md §5.2): the one implicit cast from `t` whose target is a member type of one
+/// of them, or, with `known` false, any built-in type. `None` when `t` is not host-registered, or no
+/// cast, or more than one, reaches them.
+pub(crate) fn host_families_cast<'r>(
+    registry: &'r ExtensionRegistry,
+    t: &ResolvedType,
+    fams: &[&str],
+    known: bool,
+) -> Option<&'r HostCastEntry> {
+    let ResolvedType::Host(h) = t else {
+        return None;
+    };
+    if h.preloaded() {
+        return None;
+    }
+    let src = SigType::of_entry(h);
+    let mut found: Option<&HostCastEntry> = None;
+    for c in &registry.hosts.casts {
+        if c.context != CastContext::Implicit || c.source != src || c.target.is_host() {
+            continue;
+        }
+        if known {
+            let target = sig_resolved(registry, &c.target);
+            if !fams.iter().any(|f| family_matches(f, &target)) {
+                continue;
+            }
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(c);
+    }
+    found
 }
 
 /// Whether a built-in resolution error says the operand types do not fit the operator (so a host

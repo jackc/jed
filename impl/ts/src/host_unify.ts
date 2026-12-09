@@ -649,9 +649,35 @@ export function hostSlotCast(
   return found;
 }
 
+// probeHostArg is the type of a built-in call's argument or a built-in operator's operand a,
+// resolved once per scope (scope.hostProbes) to learn whether it is of a host type. The resolver of
+// the call or operator resolves a again, so what the probe collected is dropped.
+export function probeHostArg(
+  scope: Scope,
+  a: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+): { t: ResolvedType; ok: boolean } {
+  if (scope.hostProbes === null) scope.hostProbes = new Map();
+  let pr = scope.hostProbes.get(a);
+  if (pr === undefined) {
+    const m = markProbe(ag, params);
+    try {
+      pr = { t: resolve(scope, a, null, ag, params).type, ok: true };
+    } catch (err) {
+      if (!(err instanceof EngineError)) throw err;
+      pr = { t: { kind: "null" }, ok: false };
+    }
+    rewindProbe(ag, params, m);
+    scope.hostProbes.set(a, pr);
+  }
+  return pr;
+}
+
 // castsHostToBuiltin reports a registered implicit cast from a host-registered type to a built-in
-// one, the only conversion hostSlotArgs applies.
-function castsHostToBuiltin(reg: HostFunctions | null): boolean {
+// one, the only conversion hostSlotArgs (and a built-in operator's or aggregate's host operand)
+// applies.
+export function castsHostToBuiltin(reg: HostFunctions | null): boolean {
   if (reg === null) return false;
   return reg.casts.some(
     (c) => c.context === "implicit" && sigIsHost(c.source) && !sigIsHost(c.target),
@@ -708,19 +734,7 @@ export function hostSlotArgs(
     }
     // A probe of the argument's type: the function's resolver resolves it again (and reports any
     // error, perhaps with a type hint the probe lacks), so what the probe collected is dropped.
-    if (scope.hostProbes === null) scope.hostProbes = new Map();
-    let pr = scope.hostProbes.get(a);
-    if (pr === undefined) {
-      const m = markProbe(ag, params);
-      try {
-        pr = { t: resolve(scope, a, null, ag, params).type, ok: true };
-      } catch (err) {
-        if (!(err instanceof EngineError)) throw err;
-        pr = { t: { kind: "null" }, ok: false };
-      }
-      rewindProbe(ag, params, m);
-      scope.hostProbes.set(a, pr);
-    }
+    const pr = probeHostArg(scope, a, ag, params);
     const t = pr.t;
     if (!pr.ok || !isHostRegistered(t)) continue;
     let cast: HostCastEntry | null = null;

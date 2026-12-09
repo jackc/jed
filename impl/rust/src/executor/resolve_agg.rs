@@ -1764,7 +1764,13 @@ pub(crate) fn resolve_agg_args(
     }
     let Some(desc) = desc else {
         if host_registry(scope).is_aggregate(name) {
+            // The host aggregates of the name come first, then converted_agg_args (the caller's).
             return Ok((rargs, as_resolved_tys, None));
+        }
+        if let Some((cargs, ctys, cdesc)) =
+            converted_agg_args(scope, name, args, &mut rargs, &as_resolved_tys, sub, params)?
+        {
+            return Ok((cargs, ctys, Some(cdesc)));
         }
         return Err(no_agg_overload(name));
     };
@@ -1775,8 +1781,34 @@ pub(crate) fn resolve_agg_args(
             }
         }
     }
+    adopt_agg_unknowns(
+        scope,
+        args,
+        desc,
+        &mut rargs,
+        &mut tys,
+        literals.as_deref(),
+        sub,
+        params,
+    )?;
+    Ok((rargs, tys, Some(desc)))
+}
+
+/// Re-read each unknown argument of a multi-argument aggregate call (an untyped NULL, a `$N` or a
+/// bare string literal) as its selected overload's slot family.
+#[allow(clippy::too_many_arguments)]
+fn adopt_agg_unknowns(
+    scope: &Scope,
+    args: &[Expr],
+    desc: &AggregateDesc,
+    rargs: &mut [RExpr],
+    tys: &mut [ResolvedType],
+    literals: Option<&[bool]>,
+    sub: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<()> {
     for (i, t) in tys.iter_mut().enumerate() {
-        let literal = literals.as_ref().is_some_and(|l| l[i]);
+        let literal = literals.is_some_and(|l| l[i]);
         if !matches!(t, ResolvedType::Null) && !literal {
             continue;
         }
@@ -1791,7 +1823,135 @@ pub(crate) fn resolve_agg_args(
             *t = resolved_type_of(st);
         }
     }
-    Ok((rargs, tys, Some(desc)))
+    Ok(())
+}
+
+/// Select a multi-argument built-in aggregate's overload over its arguments `rargs` (of types `tys`,
+/// as resolved) with each host-registered argument converted through the registered implicit cast
+/// into its slot's family (host-types.md §5.2 "A built-in function's slot"): the overload matching
+/// no argument as written, it is tried after the host aggregates of the name. `None` when nothing
+/// converts or no overload matches the converted arguments, `rargs` then left in place; otherwise
+/// the converted arguments (taken from `rargs`), their types and the overload.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn converted_agg_args(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    rargs: &mut Vec<RExpr>,
+    tys: &[ResolvedType],
+    sub: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Option<(Vec<RExpr>, Vec<ResolvedType>, &'static AggregateDesc)>> {
+    let Some(casts) = aggregate_arg_casts(scope, name, tys, params) else {
+        return Ok(None);
+    };
+    let registry = host_registry(scope);
+    let mut ctys = tys.to_vec();
+    for (i, c) in casts.iter().enumerate() {
+        if let Some(c) = c {
+            ctys[i] = sig_resolved(registry, &c.target);
+        }
+    }
+    let literals = bare_string_literals(args);
+    let mut desc = select_aggregate_overload(name, &ctys, None);
+    if matches!(desc, Ok(None)) && literals.is_some() {
+        desc = select_aggregate_overload(name, &ctys, literals.as_deref());
+    }
+    let Ok(Some(desc)) = desc else {
+        return Ok(None);
+    };
+    let mut cargs = std::mem::take(rargs);
+    for (r, c) in cargs.iter_mut().zip(&casts) {
+        if let Some(c) = c {
+            *r = host_cast_node(registry, c, std::mem::replace(r, RExpr::ConstNull));
+        }
+    }
+    adopt_agg_unknowns(
+        scope,
+        args,
+        desc,
+        &mut cargs,
+        &mut ctys,
+        literals.as_deref(),
+        sub,
+        params,
+    )?;
+    Ok(Some((cargs, ctys, desc)))
+}
+
+/// The registered implicit cast converting each host-registered argument of a built-in aggregate
+/// call into its slot's family in the catalog rows of the call's name and arity (host-types.md
+/// §5.2), by position (`None` for an argument that does not convert). The cast wraps the argument,
+/// so it is evaluated, and charged as a call, on each row the aggregate consumes. `None` when no
+/// argument converts.
+fn aggregate_arg_casts<'r>(
+    scope: &Scope<'r>,
+    name: &str,
+    tys: &[ResolvedType],
+    params: &mut ParamTypes,
+) -> Option<Vec<Option<&'r crate::host_type::HostCastEntry>>> {
+    let registry = host_registry(scope);
+    if !casts_host_to_builtin(registry) {
+        return None;
+    }
+    let mut casts = vec![None; tys.len()];
+    let mut any = false;
+    for (i, t) in tys.iter().enumerate() {
+        if !super::host_unify::is_host_registered(t) {
+            continue;
+        }
+        let mut fams: Vec<&str> = Vec::new();
+        for a in AGGREGATES {
+            if surface_matches(a.surface, name)
+                && a.arg == "expr"
+                && a.arg_families.len() == tys.len()
+            {
+                let f = a.arg_families[i];
+                if !polymorphic_family(f) && !fams.contains(&f) {
+                    fams.push(f);
+                }
+            }
+        }
+        if let Some(c) = host_families_cast(registry, t, &fams, true) {
+            casts[i] = Some(c);
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    // The cast's host code runs per row: a discarded lane attempt cannot take it back (cost.md
+    // §6.1).
+    params.attempt_unsafe = true;
+    Some(casts)
+}
+
+/// The single-argument built-in aggregate overload over argument `r` (of type `t`) converted by
+/// [`aggregate_arg_casts`], tried when no overload takes it as written: the overload with the
+/// converted argument and its type, or `None` with `r` and `t` back when nothing converts or no
+/// overload takes the converted argument.
+pub(crate) fn converted_agg_overload(
+    scope: &Scope,
+    name: &str,
+    r: RExpr,
+    t: ResolvedType,
+    params: &mut ParamTypes,
+) -> (Option<&'static AggregateDesc>, RExpr, ResolvedType) {
+    let Some(casts) = aggregate_arg_casts(scope, name, std::slice::from_ref(&t), params) else {
+        return (None, r, t);
+    };
+    let c = casts[0].expect("the one argument converts");
+    let registry = host_registry(scope);
+    let ct = sig_resolved(registry, &c.target);
+    match lookup_aggregate_overload(name, &ct) {
+        Some(desc) => (Some(desc), host_cast_node(registry, c, r), ct),
+        None => (None, r, t),
+    }
+}
+
+/// Whether `err` is a 42883: no overload of a name matches the arguments.
+pub(crate) fn is_undefined_function(err: &EngineError) -> bool {
+    err.state == SqlState::UndefinedFunction
 }
 
 /// Pick a multi-argument aggregate's overload. With `literals` `None` only an untyped NULL is
@@ -2136,48 +2296,56 @@ pub(crate) fn resolve_aggregate(
             ));
         }
         let (operand, result, call) =
-            resolve_host_aggregate(scope, name, args, distinct, &mut sub, params, None)?;
+            resolve_host_aggregate(scope, name, args, distinct, &mut sub, params)?;
         host = Some(call);
         (AggPlan::Host, Some(operand), result, Vec::new())
     } else if args.len() >= 2 {
         // A multi-argument aggregate (string_agg — aggregates.md §23): its arguments travel as one
         // Row operand, which the fold splits back out.
-        let (rargs, tys, desc) = resolve_agg_args(scope, name, args, &mut sub, params)?;
-        let Some(desc) = desc else {
+        let (mut rargs, mut tys, desc) = resolve_agg_args(scope, name, args, &mut sub, params)?;
+        let desc = match desc {
+            Some(desc) => desc,
             // No built-in overload: the host aggregates of the name (resolve_agg_args returns none
-            // otherwise).
-            let (operand, result, call) = resolve_host_aggregate(
-                scope,
-                name,
-                args,
-                distinct,
-                &mut sub,
-                params,
-                Some((rargs, tys)),
-            )?;
-            host = Some(call);
-            return collect_agg_spec(
-                scope,
-                args,
-                distinct,
-                filter,
-                agg_order,
-                agg,
-                params,
-                AggSpec {
-                    plan: AggPlan::Host,
-                    operand: Some(operand),
-                    distinct,
-                    filter: None,
-                    osa: None,
-                    hypo: None,
-                    order: None,
-                    collation: None,
-                    json_tys: Vec::new(),
-                    host,
-                },
-                result,
-            );
+            // otherwise), then the built-in overloads over host arguments converted.
+            None => match host_aggregate_over(
+                scope, name, args, distinct, &mut sub, params, &mut rargs, &tys,
+            ) {
+                Ok((operand, result, call)) => {
+                    host = Some(call);
+                    return collect_agg_spec(
+                        scope,
+                        args,
+                        distinct,
+                        filter,
+                        agg_order,
+                        agg,
+                        params,
+                        AggSpec {
+                            plan: AggPlan::Host,
+                            operand: Some(operand),
+                            distinct,
+                            filter: None,
+                            osa: None,
+                            hypo: None,
+                            order: None,
+                            collation: None,
+                            json_tys: Vec::new(),
+                            host,
+                        },
+                        result,
+                    );
+                }
+                Err(err) if !is_undefined_function(&err) => return Err(err),
+                Err(err) => {
+                    let Some((cargs, ctys, cdesc)) =
+                        converted_agg_args(scope, name, args, &mut rargs, &tys, &mut sub, params)?
+                    else {
+                        return Err(err);
+                    };
+                    (rargs, tys) = (cargs, ctys);
+                    cdesc
+                }
+            },
         };
         let (plan, result) = aggregate_plan(name, desc.result, &tys[0]);
         if distinct {
@@ -2199,43 +2367,60 @@ pub(crate) fn resolve_aggregate(
                 "aggregate function calls cannot contain window function calls",
             ));
         }
-        let (r, t) = resolve(scope, arg, None, &mut sub, params)?;
-        let desc = lookup_aggregate_overload(name, &t);
+        let (mut r, mut t) = resolve(scope, arg, None, &mut sub, params)?;
+        let mut desc = lookup_aggregate_overload(name, &t);
+        let mut host_err = None;
         if desc.is_none() && host_registry(scope).is_aggregate(name) {
             // No built-in overload: a host aggregate of the built-in name (sum over a host type).
-            let (operand, result, call) = resolve_host_aggregate(
+            let mut rargs = vec![r];
+            match host_aggregate_over(
                 scope,
                 name,
                 args,
                 distinct,
                 &mut sub,
                 params,
-                Some((vec![r], vec![t])),
-            )?;
-            return collect_agg_spec(
-                scope,
-                args,
-                distinct,
-                filter,
-                agg_order,
-                agg,
-                params,
-                AggSpec {
-                    plan: AggPlan::Host,
-                    operand: Some(operand),
-                    distinct,
-                    filter: None,
-                    osa: None,
-                    hypo: None,
-                    order: None,
-                    collation: None,
-                    json_tys: Vec::new(),
-                    host: Some(call),
-                },
-                result,
-            );
+                &mut rargs,
+                std::slice::from_ref(&t),
+            ) {
+                Ok((operand, result, call)) => {
+                    return collect_agg_spec(
+                        scope,
+                        args,
+                        distinct,
+                        filter,
+                        agg_order,
+                        agg,
+                        params,
+                        AggSpec {
+                            plan: AggPlan::Host,
+                            operand: Some(operand),
+                            distinct,
+                            filter: None,
+                            osa: None,
+                            hypo: None,
+                            order: None,
+                            collation: None,
+                            json_tys: Vec::new(),
+                            host: Some(call),
+                        },
+                        result,
+                    );
+                }
+                Err(err) if !is_undefined_function(&err) => return Err(err),
+                Err(err) => host_err = Some(err),
+            }
+            r = rargs
+                .pop()
+                .expect("a failed host aggregate leaves its argument");
         }
-        let desc = desc.ok_or_else(|| no_agg_overload(name))?;
+        if desc.is_none() {
+            // A host argument converted into the built-in overloads' family (host-types.md §5.2).
+            (desc, r, t) = converted_agg_overload(scope, name, r, t, params);
+        }
+        let Some(desc) = desc else {
+            return Err(host_err.unwrap_or_else(|| no_agg_overload(name)));
+        };
         check_polymorphic_agg_operand(desc, &t)?;
         let (plan, result) = aggregate_plan(name, desc.result, &t);
         // MIN/MAX need an order: a non-comparable type has none (json, jsonpath, a host type
@@ -2335,9 +2520,9 @@ fn collect_agg_spec(
 
 /// Resolve an aggregate call against the host aggregates of its name and arity (extensibility.md
 /// §4.2.3 "Resolution"), by a host function's rules: an exact match, the coercion pass (an unknown
-/// argument adopting its slot), then the bare string literals read as unknown. `resolved` holds the
-/// arguments as the built-in attempt resolved them, or `None` to resolve them here, in `sub`. It
-/// returns the operand (the argument, or a Row of them), the result type and the bound aggregate.
+/// argument adopting its slot), then the bare string literals read as unknown. The arguments are
+/// resolved here, in `sub` ([`host_aggregate_over`] takes them already resolved). It returns the
+/// operand (the argument, or a Row of them), the result type and the bound aggregate.
 /// `DISTINCT` needs equatable argument types (42883, as for a built-in); no match is 42883.
 pub(crate) fn resolve_host_aggregate(
     scope: &Scope,
@@ -2346,32 +2531,46 @@ pub(crate) fn resolve_host_aggregate(
     distinct: bool,
     sub: &mut AggCtx,
     params: &mut ParamTypes,
-    resolved: Option<(Vec<RExpr>, Vec<ResolvedType>)>,
 ) -> Result<(
     RExpr,
     ResolvedType,
     std::sync::Arc<crate::host_aggregate::HostAggCall>,
 )> {
-    let (mut rargs, tys) = match resolved {
-        Some(r) => r,
-        None => {
-            let mut rargs = Vec::with_capacity(args.len());
-            let mut tys = Vec::with_capacity(args.len());
-            for a in args {
-                let (r, t) = resolve_arg(scope, a, None, sub, params)?;
-                rargs.push(r);
-                tys.push(t);
-            }
-            (rargs, tys)
-        }
-    };
+    let mut rargs = Vec::with_capacity(args.len());
+    let mut tys = Vec::with_capacity(args.len());
+    for a in args {
+        let (r, t) = resolve_arg(scope, a, None, sub, params)?;
+        rargs.push(r);
+        tys.push(t);
+    }
+    host_aggregate_over(scope, name, args, distinct, sub, params, &mut rargs, &tys)
+}
+
+/// [`resolve_host_aggregate`] over arguments already resolved, `rargs` of types `tys`. They are
+/// taken only when it succeeds: on an error they are left in place (an unknown one perhaps adopted),
+/// for the built-in overloads over host arguments converted (host-types.md §5.2) to try next.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn host_aggregate_over(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    distinct: bool,
+    sub: &mut AggCtx,
+    params: &mut ParamTypes,
+    rargs: &mut Vec<RExpr>,
+    tys: &[ResolvedType],
+) -> Result<(
+    RExpr,
+    ResolvedType,
+    std::sync::Arc<crate::host_aggregate::HostAggCall>,
+)> {
     let reg = host_registry(scope);
     let ids = reg.aggregate_overloads(name, rargs.len());
     let sig_of = |id: usize| reg.aggregate(id).arg_types.as_slice();
-    let mut id = host_exact_sig_match(&sig_of, &ids, &tys);
+    let mut id = host_exact_sig_match(&sig_of, &ids, tys);
     if id.is_none()
         && let Some((chosen, _)) = match_coerced(
-            scope, name, args, &ids, &sig_of, false, false, &mut rargs, &tys, sub, params,
+            scope, name, args, &ids, &sig_of, false, false, rargs, tys, sub, params,
         )?
     {
         id = chosen.host;
@@ -2380,7 +2579,7 @@ pub(crate) fn resolve_host_aggregate(
         && let Some(literals) = bare_string_literals(args)
     {
         id = match_host_literal(
-            scope, name, args, &ids, &sig_of, &mut rargs, &tys, &literals, false, sub, params,
+            scope, name, args, &ids, &sig_of, rargs, tys, &literals, false, sub, params,
         )?;
     }
     let Some(id) = id else {
@@ -2395,6 +2594,7 @@ pub(crate) fn resolve_host_aggregate(
     // The host code runs per row: a discarded lane attempt cannot take it back (cost.md §6.1).
     params.attempt_unsafe = true;
     let result = sig_resolved(reg, &h.result);
+    let mut rargs = std::mem::take(rargs);
     let operand = if rargs.len() == 1 {
         rargs.pop().expect("one argument")
     } else {
@@ -3344,53 +3544,93 @@ pub(crate) fn resolve_window_call(
             // A host aggregate's name alone (extensibility.md §4.2.3): recomputed from the frame's
             // start whenever it moves, as min/max are.
             let (operand, result, call) =
-                resolve_host_aggregate(scope, &lname, args, false, &mut sub, params, None)?;
+                resolve_host_aggregate(scope, &lname, args, false, &mut sub, params)?;
             wargs.push(operand);
             agg_host = Some(call);
             (AggPlan::Host, result)
         } else if args.len() >= 2 {
             // A multi-argument aggregate's arguments travel as one Row operand (aggregates.md §23).
-            let (rargs, tys, desc) = resolve_agg_args(scope, &lname, args, &mut sub, params)?;
-            match desc {
-                Some(desc) => {
-                    let (plan, result) = aggregate_plan(&lname, desc.result, &tys[0]);
-                    wargs.push(RExpr::Row(rargs));
-                    (plan, result)
+            let (mut rargs, mut tys, mut desc) =
+                resolve_agg_args(scope, &lname, args, &mut sub, params)?;
+            // The host aggregates of the name, then the built-in overloads over host arguments
+            // converted (host-types.md §5.2).
+            let host_found = if desc.is_some() {
+                None
+            } else {
+                match host_aggregate_over(
+                    scope, &lname, args, false, &mut sub, params, &mut rargs, &tys,
+                ) {
+                    Ok(found) => Some(found),
+                    Err(err) if !is_undefined_function(&err) => return Err(err),
+                    Err(err) => {
+                        let Some((cargs, ctys, cdesc)) = converted_agg_args(
+                            scope, &lname, args, &mut rargs, &tys, &mut sub, params,
+                        )?
+                        else {
+                            return Err(err);
+                        };
+                        (rargs, tys, desc) = (cargs, ctys, Some(cdesc));
+                        None
+                    }
                 }
-                None => {
-                    let (operand, result, call) = resolve_host_aggregate(
-                        scope,
-                        &lname,
-                        args,
-                        false,
-                        &mut sub,
-                        params,
-                        Some((rargs, tys)),
-                    )?;
+            };
+            match (host_found, desc) {
+                (Some((operand, result, call)), _) => {
                     wargs.push(operand);
                     agg_host = Some(call);
                     (AggPlan::Host, result)
                 }
+                (None, desc) => {
+                    let desc = desc.expect("a built-in overload when no host aggregate");
+                    let (plan, result) = aggregate_plan(&lname, desc.result, &tys[0]);
+                    wargs.push(RExpr::Row(rargs));
+                    (plan, result)
+                }
             }
         } else {
-            let (r, t) = resolve(scope, expect_arg(args)?, None, &mut sub, params)?;
-            let desc = lookup_aggregate_overload(&lname, &t);
+            let (mut r, mut t) = resolve(scope, expect_arg(args)?, None, &mut sub, params)?;
+            let mut desc = lookup_aggregate_overload(&lname, &t);
+            let mut host_err = None;
+            let mut host_found = None;
             if desc.is_none() && host_registry(scope).is_aggregate(&lname) {
                 // A host aggregate of the built-in name (extensibility.md §4.2.3).
-                let (operand, result, call) = resolve_host_aggregate(
+                let mut rargs = vec![r];
+                match host_aggregate_over(
                     scope,
                     &lname,
                     args,
                     false,
                     &mut sub,
                     params,
-                    Some((vec![r], vec![t])),
-                )?;
+                    &mut rargs,
+                    std::slice::from_ref(&t),
+                ) {
+                    Ok(found) => {
+                        host_found = Some(found);
+                        r = RExpr::ConstNull;
+                    }
+                    Err(err) if !is_undefined_function(&err) => return Err(err),
+                    Err(err) => {
+                        host_err = Some(err);
+                        r = rargs
+                            .pop()
+                            .expect("a failed host aggregate leaves its argument");
+                    }
+                }
+            }
+            if desc.is_none() && host_found.is_none() {
+                // A host argument converted into the built-in overloads' family (host-types.md
+                // §5.2).
+                (desc, r, t) = converted_agg_overload(scope, &lname, r, t, params);
+            }
+            if let Some((operand, result, call)) = host_found {
                 wargs.push(operand);
                 agg_host = Some(call);
                 (AggPlan::Host, result)
             } else {
-                let desc = desc.ok_or_else(|| no_agg_overload(&lname))?;
+                let Some(desc) = desc else {
+                    return Err(host_err.unwrap_or_else(|| no_agg_overload(&lname)));
+                };
                 check_polymorphic_agg_operand(desc, &t)?;
                 let (plan, result) = aggregate_plan(&lname, desc.result, &t);
                 // MIN/MAX over a non-comparable type, as in the plain aggregate (layout-classes.md §13.3).

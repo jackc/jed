@@ -437,17 +437,7 @@ func hostSlotArgs(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) *f
 		}
 		// A probe of the argument's type: the function's resolver resolves it again (and reports any
 		// error, perhaps with a type hint the probe lacks), so what the probe collected is dropped.
-		pr, seen := s.hostProbes[a]
-		if !seen {
-			m := markProbe(ag, params)
-			_, t, err := resolve(s, *a, nil, ag, params)
-			rewindProbe(ag, params, m)
-			pr = hostProbe{t: t, ok: err == nil}
-			if s.hostProbes == nil {
-				s.hostProbes = map[*exprNode]hostProbe{}
-			}
-			s.hostProbes[a] = pr
-		}
+		pr := probeHostArg(s, a, ag, params)
 		t := pr.t
 		if !pr.ok || !isHostRegistered(t) {
 			continue
@@ -488,6 +478,24 @@ func hostSlotArgs(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) *f
 type hostProbe struct {
 	t  resolvedType
 	ok bool
+}
+
+// probeHostArg is the type of a built-in call's argument or a built-in operator's operand a,
+// resolved once per scope (s.hostProbes) to learn whether it is of a host type. The resolver of the
+// call or operator resolves a again, so what the probe collected is dropped.
+func probeHostArg(s *scope, a *exprNode, ag *aggCtx, params *paramTypes) hostProbe {
+	pr, seen := s.hostProbes[a]
+	if !seen {
+		m := markProbe(ag, params)
+		_, t, err := resolve(s, *a, nil, ag, params)
+		rewindProbe(ag, params, m)
+		pr = hostProbe{t: t, ok: err == nil}
+		if s.hostProbes == nil {
+			s.hostProbes = map[*exprNode]hostProbe{}
+		}
+		s.hostProbes[a] = pr
+	}
+	return pr
 }
 
 // castsHostToBuiltin reports a registered implicit cast from a host-registered type to a built-in

@@ -140,6 +140,10 @@ type scope struct {
 	// keyed by its AST node (host-types.md §5.2): each argument is probed at most once per scope, so
 	// nested calls resolve in quadratic, not exponential, time.
 	hostProbes map[*exprNode]hostProbe
+	// hostOperandSteps memoizes, per built-in operator AST node resolved against this scope, whether
+	// its operands as written declined and extensibility.md §4.2.2's step 3 then resolved it
+	// (hostOperandStep), so a later resolution takes that path directly.
+	hostOperandSteps map[any]bool
 	// subqueryDerivs records each scalar subquery resolved against this scope, keyed by its AST
 	// node, with its output column's collation derivation (spec/design/collation.md §1 "Scalar
 	// subqueries") and typmod (spec/design/create-table-as.md §2). resolve records them when it plans
@@ -4147,7 +4151,21 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
-			return negNode(rop, ty)
+			node, nty, err := negNode(rop, ty)
+			if err != nil {
+				// A host operand converts through its implicit cast into unary minus's family
+				// (extensibility.md §4.2.2 step 3, host-types.md §5.2); the first error stands
+				// otherwise.
+				reg := hostRegistryOf(s)
+				fams, known := operatorFamilies(func(o *operatorDesc) bool { return o.Kind == "arithmetic" && o.Arity == 1 && o.Symbol == "-" }, 0)
+				if c := hostFamiliesCast(reg, ty, fams, known); c != nil {
+					if cn, ct, cerr := negNode(hostCastNode(reg, c, rop), c.target.resolved()); cerr == nil {
+						params.attemptUnsafe = true
+						return cn, ct, nil
+					}
+				}
+			}
+			return node, nty, err
 		}
 		// OpNot
 		rop, ty, err := resolve(s, e.Unary.Operand, nil, ag, params)
@@ -4303,84 +4321,39 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		}
 		return resolve(s, folded, ctx, ag, params)
 	case exprLike:
-		// LIKE is text×text → boolean (grammar.md §22). Resolve the pair (a string literal stays
-		// text), then require BOTH operands be text (or a bare NULL); a non-text operand is
-		// 42804. We do NOT use classifyComparable here — it would wrongly accept bytea×bytea.
-		rl, lt, rr, rt, err := resolveTextOperandPair(s, e.Like.Lhs, e.Like.Rhs, ag, params)
-		if err != nil {
-			return nil, resolvedType{}, err
+		// A host operand converts through its implicit cast when LIKE takes it as written in no
+		// other way (extensibility.md §4.2.2 step 3, host-types.md §5.2).
+		name := "like"
+		if e.Like.Insensitive {
+			name = "ilike"
 		}
-		// A bpchar subject matches padded; a bpchar pattern is text (bpchar.md §7).
-		rl, lt = matchSubject(rl, lt)
-		rr, rt = textOperand(rr, rt)
-		if err := requireTextOrNull(lt); err != nil {
-			return nil, resolvedType{}, err
-		}
-		if err := requireTextOrNull(rt); err != nil {
-			return nil, resolvedType{}, err
-		}
-		return &rExpr{kind: reLike, lhs: rl, rhs: rr, negated: e.Like.Negated, insensitive: e.Like.Insensitive},
-			resolvedType{kind: rtBool}, nil
+		return hostOperandStep(s, e.Like, []*exprNode{&e.Like.Lhs, &e.Like.Rhs},
+			func(o *operatorDesc) bool { return o.Kind == "comparison" && o.Name == name },
+			func(ops []exprNode) (*rExpr, resolvedType, error) {
+				if ops == nil {
+					return resolveLike(s, e.Like, ag, params)
+				}
+				like := *e.Like
+				like.Lhs, like.Rhs = ops[0], ops[1]
+				return resolveLike(s, &like, ag, params)
+			}, ag, params)
 	case exprRegex:
-		// ~ / ~* / !~ / !~* — text×text → boolean (grammar.md §22b, regex.md). Same operand typing
-		// as LIKE: resolve the pair, require both text (or a bare NULL); a non-text operand is 42804.
-		rl, lt, rr, rt, err := resolveTextOperandPair(s, e.Regex.Lhs, e.Regex.Rhs, ag, params)
-		if err != nil {
-			return nil, resolvedType{}, err
+		// As LIKE: a host operand converts as the operator's last step. SIMILAR TO is `~` over the
+		// translated pattern.
+		sym := "~"
+		if e.Regex.Insensitive {
+			sym = "~*"
 		}
-		rl, lt = matchSubject(rl, lt)
-		rr, rt = textOperand(rr, rt)
-		if err := requireTextOrNull(lt); err != nil {
-			return nil, resolvedType{}, err
-		}
-		if err := requireTextOrNull(rt); err != nil {
-			return nil, resolvedType{}, err
-		}
-		// SIMILAR TO (regex.md §8f.2): a similar_to_escape call over constant text is translated now,
-		// so the pattern precompiles below (and a translation error surfaces at resolve).
-		if e.Regex.Similar && rr.kind == reScalarFunc && rr.sfunc == sfSimilarToEscape {
-			constant := true
-			for _, a := range rr.sargs {
-				constant = constant && a.kind == reConstText
-			}
-			if constant {
-				var escape *string
-				if len(rr.sargs) > 1 {
-					escape = &rr.sargs[1].cText
+		return hostOperandStep(s, e.Regex, []*exprNode{&e.Regex.Lhs, &e.Regex.Rhs},
+			func(o *operatorDesc) bool { return o.Kind == "comparison" && o.Symbol == sym },
+			func(ops []exprNode) (*rExpr, resolvedType, error) {
+				if ops == nil {
+					return resolveRegex(s, e.Regex, ag, params)
 				}
-				translated, err := similarToEscape(rr.sargs[0].cText, escape)
-				if err != nil {
-					return nil, resolvedType{}, err
-				}
-				rr = &rExpr{kind: reConstText, cText: translated}
-			}
-		}
-		// Precompile a CONSTANT pattern ONCE (regex.md §5); a non-constant pattern compiles per row at
-		// eval. For ~* the constant is case-folded before compiling (the ILIKE mechanism). A malformed
-		// pattern surfaces 2201B (and an oversized one 54001) here, at resolve, for the constant case.
-		var prog *regexProgram
-		if rr.kind == reConstText {
-			pat := rr.cText
-			if e.Regex.Insensitive {
-				pat = foldRegexPattern(pat, s.catalog.session.env.propertyTable())
-			}
-			if e.Regex.Similar {
-				prog, err = compileSimilar(pat)
-			} else {
-				prog, err = compileRegex(pat)
-			}
-			if err != nil {
-				return nil, resolvedType{}, err
-			}
-		}
-		// A precompiled (constant-pattern) program carries the one-shot rxCompileCharged cost flag
-		// mutated on first eval — a reused plan would under-charge the 2nd+ execute, so never cache it.
-		if prog != nil {
-			params.uncacheable = true
-			params.attemptUnsafe = true
-		}
-		return &rExpr{kind: reRegex, lhs: rl, rhs: rr, negated: e.Regex.Negated, insensitive: e.Regex.Insensitive, rxSimilar: e.Regex.Similar, rxProgram: prog},
-			resolvedType{kind: rtBool}, nil
+				rx := *e.Regex
+				rx.Lhs, rx.Rhs = ops[0], ops[1]
+				return resolveRegex(s, &rx, ag, params)
+			}, ag, params)
 	case exprCase:
 		// Resolve each branch's condition: searched form requires a boolean WHEN (42804
 		// otherwise); simple form desugars to `operand = value` (reusing the `=` operand pairing
@@ -6385,4 +6358,89 @@ func resolveNullIf(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr
 	widen := (lt.kind == rtFloat32 && rt.kind == rtFloat64) || (lt.kind == rtFloat64 && rt.kind == rtFloat32)
 	return &rExpr{kind: reNullIf, sargs: []*rExpr{rl, rr}, caseDecimal: coerceDecimal, nullifWidenFloat: widen},
 		result, nil
+}
+
+// resolveLike resolves `lhs [NOT] [I]LIKE rhs` (grammar.md §22).
+func resolveLike(s *scope, like *likeExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	// LIKE is text×text → boolean (grammar.md §22). Resolve the pair (a string literal stays
+	// text), then require BOTH operands be text (or a bare NULL); a non-text operand is
+	// 42804. We do NOT use classifyComparable here — it would wrongly accept bytea×bytea.
+	rl, lt, rr, rt, err := resolveTextOperandPair(s, like.Lhs, like.Rhs, ag, params)
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	// A bpchar subject matches padded; a bpchar pattern is text (bpchar.md §7).
+	rl, lt = matchSubject(rl, lt)
+	rr, rt = textOperand(rr, rt)
+	if err := requireTextOrNull(lt); err != nil {
+		return nil, resolvedType{}, err
+	}
+	if err := requireTextOrNull(rt); err != nil {
+		return nil, resolvedType{}, err
+	}
+	return &rExpr{kind: reLike, lhs: rl, rhs: rr, negated: like.Negated, insensitive: like.Insensitive},
+		resolvedType{kind: rtBool}, nil
+}
+
+// resolveRegex resolves `lhs ~ rhs` and its forms, SIMILAR TO's included (grammar.md §22b, §22c).
+func resolveRegex(s *scope, rx *regexExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	// ~ / ~* / !~ / !~* — text×text → boolean (grammar.md §22b, regex.md). Same operand typing
+	// as LIKE: resolve the pair, require both text (or a bare NULL); a non-text operand is 42804.
+	rl, lt, rr, rt, err := resolveTextOperandPair(s, rx.Lhs, rx.Rhs, ag, params)
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	rl, lt = matchSubject(rl, lt)
+	rr, rt = textOperand(rr, rt)
+	if err := requireTextOrNull(lt); err != nil {
+		return nil, resolvedType{}, err
+	}
+	if err := requireTextOrNull(rt); err != nil {
+		return nil, resolvedType{}, err
+	}
+	// SIMILAR TO (regex.md §8f.2): a similar_to_escape call over constant text is translated now,
+	// so the pattern precompiles below (and a translation error surfaces at resolve).
+	if rx.Similar && rr.kind == reScalarFunc && rr.sfunc == sfSimilarToEscape {
+		constant := true
+		for _, a := range rr.sargs {
+			constant = constant && a.kind == reConstText
+		}
+		if constant {
+			var escape *string
+			if len(rr.sargs) > 1 {
+				escape = &rr.sargs[1].cText
+			}
+			translated, err := similarToEscape(rr.sargs[0].cText, escape)
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			rr = &rExpr{kind: reConstText, cText: translated}
+		}
+	}
+	// Precompile a CONSTANT pattern ONCE (regex.md §5); a non-constant pattern compiles per row at
+	// eval. For ~* the constant is case-folded before compiling (the ILIKE mechanism). A malformed
+	// pattern surfaces 2201B (and an oversized one 54001) here, at resolve, for the constant case.
+	var prog *regexProgram
+	if rr.kind == reConstText {
+		pat := rr.cText
+		if rx.Insensitive {
+			pat = foldRegexPattern(pat, s.catalog.session.env.propertyTable())
+		}
+		if rx.Similar {
+			prog, err = compileSimilar(pat)
+		} else {
+			prog, err = compileRegex(pat)
+		}
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+	}
+	// A precompiled (constant-pattern) program carries the one-shot rxCompileCharged cost flag
+	// mutated on first eval — a reused plan would under-charge the 2nd+ execute, so never cache it.
+	if prog != nil {
+		params.uncacheable = true
+		params.attemptUnsafe = true
+	}
+	return &rExpr{kind: reRegex, lhs: rl, rhs: rr, negated: rx.Negated, insensitive: rx.Insensitive, rxSimilar: rx.Similar, rxProgram: prog},
+		resolvedType{kind: rtBool}, nil
 }

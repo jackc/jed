@@ -491,8 +491,10 @@ import {
   gistHostMatch,
   hostExactMatch,
   hostExactSigMatch,
+  hostFamiliesCast,
   hostLiteralConst,
   hostRegistryOf,
+  polymorphicFamily,
   sigColType,
   sigOfResolved,
   sigResolved,
@@ -530,8 +532,10 @@ import {
 import {
   applySetopConverts,
   builtinOperatorSlots,
+  castsHostToBuiltin,
   hostSlotArgs,
   hostSlotCast,
+  isHostRegistered,
   pickHostUnknownCandidate,
   type SetopConvert,
   unifyHostInputs,
@@ -51094,18 +51098,28 @@ export function resolveAggregate(
   } else if (e.args.length >= 2) {
     // A multi-argument aggregate (string_agg — aggregates.md §23): its arguments travel as one Row
     // operand, which the fold splits back out.
-    const r = resolveAggArgs(scope, name, e.args, sub, params);
+    let r = resolveAggArgs(scope, name, e.args, sub, params);
+    let h: ReturnType<typeof resolveHostAggregateCall> | null = null;
     if (r.desc === null) {
       // No built-in overload: the host aggregates of the name (resolveAggArgs returns none
-      // otherwise).
-      const h = resolveHostAggregateCall(scope, e, sub, params, r.nodes, r.tys);
+      // otherwise), then the built-in overloads over host arguments converted.
+      try {
+        h = resolveHostAggregateCall(scope, e, sub, params, r.nodes, r.tys);
+      } catch (err) {
+        if (!isUndefinedFunction(err)) throw err;
+        const c = convertedAggArgs(scope, name, e.args, r.nodes, r.tys, sub, params);
+        if (c === null) throw err;
+        r = c;
+      }
+    }
+    if (h !== null) {
       plan = "hostAgg";
       operand = h.operand;
       argNodes = h.args;
       result = h.type;
       host = h.entry;
     } else {
-      [plan, result, floatWidth, jsonFlags] = aggregatePlan(name, r.desc.result, r.tys[0]!);
+      [plan, result, floatWidth, jsonFlags] = aggregatePlan(name, r.desc!.result, r.tys[0]!);
       operand = { kind: "row", fields: r.nodes };
       argNodes = r.nodes;
     }
@@ -51128,19 +51142,40 @@ export function resolveAggregate(
         "aggregate function calls cannot contain window function calls",
       );
     }
-    const r = resolve(scope, e.args[0], null, sub, params);
+    let r = resolve(scope, e.args[0], null, sub, params);
     operand = r.node;
-    const desc = lookupAggregateOverload(name, r.type);
+    let desc = lookupAggregateOverload(name, r.type);
+    let h: ReturnType<typeof resolveHostAggregateCall> | null = null;
+    let hostErr: unknown = null;
     if (!desc && hostRegistryOf(scope)?.isAggregate(name) === true) {
       // No built-in overload: a host aggregate of the built-in name (sum over a host type).
-      const h = resolveHostAggregateCall(scope, e, sub, params, [r.node], [r.type]);
+      try {
+        h = resolveHostAggregateCall(scope, e, sub, params, [r.node], [r.type]);
+      } catch (err) {
+        if (!isUndefinedFunction(err)) throw err;
+        hostErr = err;
+      }
+    }
+    if (h !== null) {
       plan = "hostAgg";
       operand = h.operand;
       argNodes = h.args;
       result = h.type;
       host = h.entry;
     } else {
-      if (!desc) throw noAggOverload(name);
+      if (!desc) {
+        // A host argument converted into the built-in overloads' family (host-types.md §5.2).
+        const c = convertedAggOverload(scope, name, r, params);
+        if (c !== null) {
+          desc = c.desc;
+          r = c.r;
+          operand = r.node;
+        }
+      }
+      if (!desc) {
+        if (hostErr !== null) throw hostErr;
+        throw noAggOverload(name);
+      }
       checkPolymorphicAggOperand(desc, r.type);
       [plan, result, floatWidth, jsonFlags] = aggregatePlan(name, desc.result, r.type);
       // MIN/MAX need an order: a non-comparable type has none (json, jsonpath, a host type
@@ -51952,16 +51987,27 @@ export function resolveWindowCall(
       wargs.push(h.operand);
     } else if (e.args.length >= 2) {
       // A multi-argument aggregate's arguments travel as one Row operand (aggregates.md §23).
-      const r = resolveAggArgs(scope, lname, e.args, sub, params);
+      let r = resolveAggArgs(scope, lname, e.args, sub, params);
+      let h: ReturnType<typeof resolveHostAggregateCall> | null = null;
       if (r.desc === null) {
-        const h = resolveHostAggregateCall(
-          scope,
-          { name: lname, args: e.args, distinct: false },
-          sub,
-          params,
-          r.nodes,
-          r.tys,
-        );
+        try {
+          h = resolveHostAggregateCall(
+            scope,
+            { name: lname, args: e.args, distinct: false },
+            sub,
+            params,
+            r.nodes,
+            r.tys,
+          );
+        } catch (err) {
+          if (!isUndefinedFunction(err)) throw err;
+          // The built-in overloads over host arguments converted (host-types.md §5.2).
+          const c = convertedAggArgs(scope, lname, e.args, r.nodes, r.tys, sub, params);
+          if (c === null) throw err;
+          r = c;
+        }
+      }
+      if (h !== null) {
         aggPlan = "hostAgg";
         result = h.type;
         aggHost = h.entry;
@@ -51969,7 +52015,7 @@ export function resolveWindowCall(
       } else {
         [aggPlan, result, aggFloatWidth, aggJsonFlags] = aggregatePlan(
           lname,
-          r.desc.result,
+          r.desc!.result,
           r.tys[0]!,
         );
         wargs.push({ kind: "row", fields: r.nodes });
@@ -51983,24 +52029,44 @@ export function resolveWindowCall(
           "no aggregate function matches the given argument count",
         ).hinted(FUNCTION_NO_MATCH);
       }
-      const r = resolve(scope, e.args[0]!, null, sub, params);
-      const desc = lookupAggregateOverload(lname, r.type);
+      let r = resolve(scope, e.args[0]!, null, sub, params);
+      let desc = lookupAggregateOverload(lname, r.type);
+      let h: ReturnType<typeof resolveHostAggregateCall> | null = null;
+      let hostErr: unknown = null;
       if (!desc && hostRegistryOf(scope)?.isAggregate(lname) === true) {
         // A host aggregate of the built-in name (extensibility.md §4.2.3).
-        const h = resolveHostAggregateCall(
-          scope,
-          { name: lname, args: e.args, distinct: false },
-          sub,
-          params,
-          [r.node],
-          [r.type],
-        );
+        try {
+          h = resolveHostAggregateCall(
+            scope,
+            { name: lname, args: e.args, distinct: false },
+            sub,
+            params,
+            [r.node],
+            [r.type],
+          );
+        } catch (err) {
+          if (!isUndefinedFunction(err)) throw err;
+          hostErr = err;
+        }
+      }
+      if (h !== null) {
         aggPlan = "hostAgg";
         result = h.type;
         aggHost = h.entry;
         wargs.push(h.operand);
       } else {
-        if (!desc) throw noAggOverload(lname);
+        if (!desc) {
+          // A host argument converted into the built-in overloads' family (host-types.md §5.2).
+          const c = convertedAggOverload(scope, lname, r, params);
+          if (c !== null) {
+            desc = c.desc;
+            r = c.r;
+          }
+        }
+        if (!desc) {
+          if (hostErr !== null) throw hostErr;
+          throw noAggOverload(lname);
+        }
         checkPolymorphicAggOperand(desc, r.type);
         [aggPlan, result, aggFloatWidth, aggJsonFlags] = aggregatePlan(lname, desc.result, r.type);
         // MIN/MAX over a non-comparable type, as in the plain aggregate (layout-classes.md §13.3).
@@ -52736,9 +52802,29 @@ function resolveAggArgs(
   }
   if (desc === undefined && literals !== null) desc = selectAggregateOverload(name, tys, literals);
   if (desc === undefined) {
+    // The host aggregates of the name come first, then convertedAggArgs (the caller's).
     if (hostRegistryOf(scope)?.isAggregate(name) === true) return { ...asResolved, desc: null };
+    const c = convertedAggArgs(scope, name, args, asResolved.nodes, asResolved.tys, sub, params);
+    if (c !== null) return c;
     throw noAggOverload(name);
   }
+  adoptAggUnknowns(scope, desc, args, nodes, tys, literals, sub, params);
+  return { nodes, tys, desc };
+}
+
+// adoptAggUnknowns re-reads each unknown argument of a multi-argument aggregate call (an untyped
+// NULL, a $N or a bare string literal) as its selected overload's slot family, in place in nodes
+// and tys.
+function adoptAggUnknowns(
+  scope: Scope,
+  desc: AggregateDesc,
+  args: Expr[],
+  nodes: RExpr[],
+  tys: ResolvedType[],
+  literals: boolean[] | null,
+  sub: AggCtx,
+  params: ParamTypes,
+): void {
   for (let i = 0; i < tys.length; i++) {
     const literal = literals !== null && literals[i]!;
     if (tys[i]!.kind !== "null" && !literal) continue;
@@ -52750,7 +52836,102 @@ function resolveAggArgs(
       tys[i] = r.type;
     } else tys[i] = resolvedTypeOf(st);
   }
-  return { nodes, tys, desc };
+}
+
+// convertedAggArgs selects a multi-argument built-in aggregate's overload over its arguments (nodes
+// of types tys, as resolved) with each host-registered argument converted through the registered
+// implicit cast into its slot's family (host-types.md §5.2 "A built-in function's slot"): the
+// overload matching no argument as written, it is tried after the host aggregates of the name. null
+// when nothing converts or no overload matches the converted arguments.
+function convertedAggArgs(
+  scope: Scope,
+  name: string,
+  args: Expr[],
+  nodes: RExpr[],
+  tys: ResolvedType[],
+  sub: AggCtx,
+  params: ParamTypes,
+): { nodes: RExpr[]; tys: ResolvedType[]; desc: AggregateDesc } | null {
+  const c = convertAggregateArgs(scope, name, nodes, tys, params);
+  if (c === null) return null;
+  const literals = bareStringLiterals(args);
+  let desc: AggregateDesc | undefined;
+  try {
+    desc = selectAggregateOverload(name, c.tys, null);
+    if (desc === undefined && literals !== null) {
+      desc = selectAggregateOverload(name, c.tys, literals);
+    }
+  } catch (err) {
+    if (!(err instanceof EngineError)) throw err;
+    return null;
+  }
+  if (desc === undefined) return null;
+  adoptAggUnknowns(scope, desc, args, c.nodes, c.tys, literals, sub, params);
+  return { nodes: c.nodes, tys: c.tys, desc };
+}
+
+// convertAggregateArgs converts each host-registered argument of a built-in aggregate call through
+// the one registered implicit cast reaching its slot's family in the catalog rows of the call's
+// name and arity (host-types.md §5.2): the cast wraps the argument, so it is evaluated, and charged
+// as a call, on each row the aggregate consumes. null when no argument converts.
+function convertAggregateArgs(
+  scope: Scope,
+  name: string,
+  nodes: RExpr[],
+  tys: ResolvedType[],
+  params: ParamTypes,
+): { nodes: RExpr[]; tys: ResolvedType[] } | null {
+  const reg = hostRegistryOf(scope);
+  if (reg === null || !castsHostToBuiltin(reg)) return null;
+  let cnodes: RExpr[] | null = null;
+  let ctys: ResolvedType[] | null = null;
+  for (let i = 0; i < tys.length; i++) {
+    const t = tys[i]!;
+    if (!isHostRegistered(t)) continue;
+    const fams: string[] = [];
+    for (const a of AGGREGATES) {
+      if (
+        a.surface.toLowerCase() === name &&
+        a.arg === "expr" &&
+        a.argFamilies.length === tys.length
+      ) {
+        const f = a.argFamilies[i]!;
+        if (!polymorphicFamily(f) && !fams.includes(f)) fams.push(f);
+      }
+    }
+    const c = hostFamiliesCast(reg, t, fams, true);
+    if (c === null) continue;
+    cnodes ??= nodes.slice();
+    ctys ??= tys.slice();
+    cnodes[i] = hostCastNode(reg, c, nodes[i]!);
+    ctys[i] = sigResolved(c.target);
+  }
+  if (cnodes === null || ctys === null) return null;
+  // The cast's host code runs per row: a discarded lane attempt cannot take it back
+  // (cost.md §6.1).
+  params.attemptUnsafe = true;
+  return { nodes: cnodes, tys: ctys };
+}
+
+// convertedAggOverload is the single-argument built-in aggregate overload over argument r
+// converted by convertAggregateArgs, tried when no overload takes it as written; null when nothing
+// converts or no overload takes the converted argument.
+function convertedAggOverload(
+  scope: Scope,
+  name: string,
+  r: { node: RExpr; type: ResolvedType },
+  params: ParamTypes,
+): { desc: AggregateDesc; r: { node: RExpr; type: ResolvedType } } | null {
+  const c = convertAggregateArgs(scope, name, [r.node], [r.type], params);
+  if (c === null) return null;
+  const desc = lookupAggregateOverload(name, c.tys[0]!);
+  if (desc === undefined) return null;
+  return { desc, r: { node: c.nodes[0]!, type: c.tys[0]! } };
+}
+
+// isUndefinedFunction reports a 42883: no overload of a name matches the arguments.
+function isUndefinedFunction(err: unknown): boolean {
+  return err instanceof EngineError && err.state === "undefined_function";
 }
 
 // selectAggregateOverload picks a multi-argument aggregate's overload. With literals null only an

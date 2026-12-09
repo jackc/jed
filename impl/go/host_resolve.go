@@ -1,6 +1,10 @@
 package jed
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+	"strings"
+)
 
 // Host-call matching over host types (spec/design/host-types.md §6.2) and host-operator resolution
 // (spec/design/extensibility.md §4.2.2).
@@ -158,13 +162,14 @@ func resolveHostOperator(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes
 }
 
 // resolveBinary resolves a binary operator: the built-in resolution first, then, for an
-// overloadable symbol with host operators registered, the host operators (extensibility.md
+// overloadable symbol with host operators registered, the host operators, then the built-in
+// resolution over the host operands converted through their implicit casts (extensibility.md
 // §4.2.2). An operand of a host type skips straight to the host operators, since the built-ins
 // accept none (except `||` beside text, which they keep when no host operator matches).
 func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	reg := hostRegistryOf(s)
 	if reg == nil || !overloadableOperator(b.Op) || len(reg.operatorsFor(binaryOpSymbol(b.Op))) == 0 {
-		return resolveBuiltinBinary(s, b, ag, params)
+		return resolveBuiltinBinaryStep(s, b, ag, params)
 	}
 	hostOperand := false
 	for _, e := range []exprNode{b.Lhs, b.Rhs} {
@@ -202,9 +207,180 @@ func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rE
 	}
 	rewindProbe(ag, params, m)
 	if hostOperand {
+		// The built-in resolution of the operands as written (step 1 for a host operand), then
+		// step 3's conversion.
+		return resolveBuiltinBinaryStep(s, b, ag, params)
+	}
+	// No operand is of a host-registered type: step 3 converts nothing.
+	return nil, resolvedType{}, builtinErr
+}
+
+// resolveBuiltinBinaryStep is the built-in resolution of a binary operator followed, when that
+// declines, by extensibility.md §4.2.2's step 3 (hostOperandStep). A comparison keeps host-types.md
+// §5.2's own rule.
+func resolveBuiltinBinaryStep(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	if !overloadableOperator(b.Op) {
 		return resolveBuiltinBinary(s, b, ag, params)
 	}
-	return nil, resolvedType{}, builtinErr
+	sym := binaryOpSymbol(b.Op)
+	return hostOperandStep(s, b, []*exprNode{&b.Lhs, &b.Rhs},
+		func(o *operatorDesc) bool { return o.Kind != "function" && o.Arity == 2 && o.Symbol == sym },
+		func(ops []exprNode) (*rExpr, resolvedType, error) {
+			if ops == nil {
+				return resolveBuiltinBinary(s, b, ag, params)
+			}
+			return resolveBuiltinBinary(s, &binaryExpr{Op: b.Op, Lhs: ops[0], Rhs: ops[1]}, ag, params)
+		}, ag, params)
+}
+
+// hostOperandStep resolves a built-in operator by resolveWith(nil), its operands as written, then,
+// when that declines them (operandsDecline), by extensibility.md §4.2.2's step 3
+// (retryWithHostOperands), raising the first error when that fails too. rows selects the operator's
+// catalog rows. key is the operator's AST node: its outcome is memoized per scope
+// (s.hostOperandSteps), so a later resolution of the node takes the path the first took without
+// resolving its operands for the other — nesting stays quadratic, not exponential.
+func hostOperandStep(s *scope, key any, operands []*exprNode, rows func(*operatorDesc) bool, resolveWith func(ops []exprNode) (*rExpr, resolvedType, error), ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	if !hostRegistryOf(s).castsHostToBuiltin() {
+		return resolveWith(nil)
+	}
+	converts, seen := s.hostOperandSteps[key]
+	if seen && !converts {
+		return resolveWith(nil)
+	}
+	if seen {
+		// The operands as written declined before: step 3 directly.
+		if r, t, ok := retryWithHostOperands(s, operands, rows, resolveWith, ag, params); ok {
+			return r, t, nil
+		}
+		return resolveWith(nil)
+	}
+	m := markProbe(ag, params)
+	r, t, err := resolveWith(nil)
+	if err == nil || !operandsDecline(err, operands) {
+		return r, t, err
+	}
+	rewindProbe(ag, params, m)
+	r, t, ok := retryWithHostOperands(s, operands, rows, resolveWith, ag, params)
+	if s.hostOperandSteps == nil {
+		s.hostOperandSteps = map[any]bool{}
+	}
+	s.hostOperandSteps[key] = ok
+	if ok {
+		return r, t, nil
+	}
+	return nil, resolvedType{}, err
+}
+
+// operandsDecline reports whether err, from a built-in operator's resolution over operands as
+// written, declines them (extensibility.md §4.2.2 step 1): an operator mismatch, or a bare string
+// literal operand the other operand's type does not read (22P02) — the literal is the other
+// operand's type only as written, and is read as the converted type's when step 3 converts it, as
+// PostgreSQL reads an unknown literal as the operator's chosen type (host-types.md §5.2).
+func operandsDecline(err error, operands []*exprNode) bool {
+	if isOperatorMismatch(err) {
+		return true
+	}
+	ee, ok := err.(*EngineError)
+	if !ok || ee.State != InvalidTextRepresentation {
+		return false
+	}
+	for _, a := range operands {
+		if isStringLiteral(*a) {
+			return true
+		}
+	}
+	return false
+}
+
+// retryWithHostOperands runs a built-in operator's resolution once more (resolveWith) over its
+// operands, each operand of a host-registered type written as a CAST through the registered
+// implicit cast into its family (host-types.md §5.2 "A built-in operator's operand"):
+// extensibility.md §4.2.2 step 3. rows selects the operator's catalog rows, whose slots at an
+// operand's position are its family. ok=false when no operand converts or the resolution still
+// fails, with what the attempt collected dropped: the caller raises its step-1 error.
+func retryWithHostOperands(s *scope, operands []*exprNode, rows func(*operatorDesc) bool, resolveWith func(ops []exprNode) (*rExpr, resolvedType, error), ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool) {
+	reg := hostRegistryOf(s)
+	if !reg.castsHostToBuiltin() {
+		return nil, resolvedType{}, false
+	}
+	ops := make([]exprNode, len(operands))
+	converted := false
+	for i, a := range operands {
+		ops[i] = *a
+		if isAdaptableOperand(*a) || (a.Kind == exprLiteral && a.Literal != nil && a.Literal.Kind == literalNull) {
+			continue
+		}
+		pr := probeHostArg(s, a, ag, params)
+		if !pr.ok {
+			// The operand itself fails to resolve: so would the retry.
+			return nil, resolvedType{}, false
+		}
+		fams, known := operatorFamilies(rows, i)
+		c := hostFamiliesCast(reg, pr.t, fams, known)
+		if c == nil {
+			continue
+		}
+		ops[i] = exprNode{Kind: exprCast, Pos: a.Pos, Cast: &castExpr{Inner: *a, TypeName: c.target.CanonicalName(), CastPos: a.Pos}}
+		converted = true
+	}
+	if !converted {
+		return nil, resolvedType{}, false
+	}
+	m := markProbe(ag, params)
+	r, t, err := resolveWith(ops)
+	if err != nil {
+		rewindProbe(ag, params, m)
+		return nil, resolvedType{}, false
+	}
+	return r, t, true
+}
+
+// operatorFamilies is the family of an operator's operand at position pos (host-types.md §5.2): the
+// families of the slots at pos of the catalog rows rows selects, a polymorphic slot (anyelement,
+// anyarray, anyrange, …) taking no conversion. known=false when the catalog has no row for the
+// operator (the JSON operators): every built-in type is then its family.
+func operatorFamilies(rows func(*operatorDesc) bool, pos int) (fams []string, known bool) {
+	for i := range operators {
+		o := &operators[i]
+		if !rows(o) || pos >= len(o.ArgFamilies) {
+			continue
+		}
+		known = true
+		if f := o.ArgFamilies[pos]; !polymorphicFamily(f) && !slices.Contains(fams, f) {
+			fams = append(fams, f)
+		}
+	}
+	return fams, known
+}
+
+// polymorphicFamily reports a catalog slot family that is polymorphic ("any", "anyelement",
+// "anyarray", "anycompatible", "anyrange", …).
+func polymorphicFamily(f string) bool { return strings.HasPrefix(f, "any") }
+
+// hostFamiliesCast is the registered implicit cast converting a value of type t into one of the
+// built-in families fams (host-types.md §5.2): the one implicit cast from t whose target is a
+// member type of one of them, or, with known=false, any built-in type. nil when t is not
+// host-registered, or no cast, or more than one, reaches them.
+func hostFamiliesCast(reg *hostRegistry, t resolvedType, fams []string, known bool) *hostCastEntry {
+	if reg == nil || !isHostRegistered(t) {
+		return nil
+	}
+	src := hostSig(t.host)
+	var found *hostCastEntry
+	for i := range reg.casts {
+		c := &reg.casts[i]
+		if c.context != CastImplicit || !c.source.equal(src) || c.target.isHost() {
+			continue
+		}
+		if known && !slices.ContainsFunc(fams, func(f string) bool { return familyMatches(f, c.target.resolved()) }) {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = c
+	}
+	return found
 }
 
 // isOperatorMismatch reports whether a built-in resolution error says the operand types do not

@@ -10,9 +10,22 @@ use super::*;
 use crate::extension::ExtensionRegistry;
 use crate::host_type::{CastContext, HostCastEntry};
 
-/// A scope's memo of `host_slot_args` probes (`Scope::host_probes`): by the argument's location,
-/// each argument probed there and its type (`None` when it did not resolve).
-pub(crate) type HostProbes = std::collections::BTreeMap<u32, Vec<(Expr, Option<ResolvedType>)>>;
+/// A scope's memos of the host conversions into built-in slots (`Scope::host_probes`, host-types.md
+/// §5.2), each keyed by an AST node's location and checked against the node itself (an AST node may
+/// be cloned, and a temporary's address reused).
+#[derive(Default)]
+pub(crate) struct HostProbes {
+    /// The type of each built-in call's argument or built-in operator's operand probed
+    /// ([`probe_host_arg`]), `None` when it did not resolve.
+    pub(crate) args: std::collections::BTreeMap<u32, Vec<(Expr, Option<ResolvedType>)>>,
+    /// Each built-in operator node resolved through `host_operand_step` whose operands as written
+    /// declined: whether extensibility.md §4.2.2's step 3 then resolved it. Keyed by the left
+    /// operand's location; an entry is the operator's form and its two operands.
+    pub(crate) operand_steps: std::collections::BTreeMap<
+        u32,
+        Vec<(super::host_resolve::OperandStepForm, Expr, Expr, bool)>,
+    >,
+}
 
 /// A form's built-in pairwise rule (`common_type`, or the array-element rule), which answers "an
 /// implicit cast reaches Y from X" for two built-in types.
@@ -604,7 +617,7 @@ pub(crate) fn host_slot_args(
         // A probe of the argument's type: the function's resolver resolves it again (and reports
         // any error, perhaps with a type hint the probe lacks), so what the probe collected is
         // dropped.
-        let Some(t) = probe_arg(scope, a, agg, params) else {
+        let Some(t) = probe_host_arg(scope, a, agg, params) else {
             continue;
         };
         let ResolvedType::Host(h) = &t else {
@@ -633,30 +646,38 @@ pub(crate) fn host_slot_args(
             continue;
         };
         let out = out.get_or_insert_with(|| args.to_vec());
-        let at = a.location();
-        out[i] = Expr::Cast {
-            inner: Box::new(a.clone()),
-            type_name: cast.target.canonical_name(),
-            type_mod: None,
-            pos: at,
-            cast_pos: at,
-            type_pos: at,
-            noop: Default::default(),
-        };
+        out[i] = host_cast_expr(a, cast);
     }
     out
 }
 
-/// The memoized probe of `a`'s type against `scope` (`Scope::host_probes`), `None` when it does not
-/// resolve.
-fn probe_arg(
+/// `a` written as a `CAST` through the registered cast `cast`, positioned at `a`: a conversion into a
+/// built-in slot or operand resolves through the existing host-cast resolution.
+pub(crate) fn host_cast_expr(a: &Expr, cast: &HostCastEntry) -> Expr {
+    let at = a.location();
+    Expr::Cast {
+        inner: Box::new(a.clone()),
+        type_name: cast.target.canonical_name(),
+        type_mod: None,
+        pos: at,
+        cast_pos: at,
+        type_pos: at,
+        noop: Default::default(),
+    }
+}
+
+/// The type of a built-in call's argument or a built-in operator's operand `a`, resolved once per
+/// scope (`Scope::host_probes`) to learn whether it is of a host type; `None` when it does not
+/// resolve. The resolver of the call or operator resolves `a` again, so what the probe collected is
+/// dropped.
+pub(crate) fn probe_host_arg(
     scope: &Scope,
     a: &Expr,
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Option<ResolvedType> {
     let key = a.location().0;
-    if let Some(bucket) = scope.host_probes.borrow().get(&key)
+    if let Some(bucket) = scope.host_probes.borrow().args.get(&key)
         && let Some((_, t)) = bucket.iter().find(|(e, _)| e == a)
     {
         return t.clone();
@@ -668,6 +689,7 @@ fn probe_arg(
     scope
         .host_probes
         .borrow_mut()
+        .args
         .entry(key)
         .or_default()
         .push((a.clone(), t.clone()));
@@ -675,8 +697,8 @@ fn probe_arg(
 }
 
 /// Whether a registered implicit cast goes from a host-registered type to a built-in one, the only
-/// conversion `host_slot_args` applies.
-fn casts_host_to_builtin(registry: &ExtensionRegistry) -> bool {
+/// conversion `host_slot_args` and `host_operand_step` apply.
+pub(crate) fn casts_host_to_builtin(registry: &ExtensionRegistry) -> bool {
     registry
         .hosts
         .casts

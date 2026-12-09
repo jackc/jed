@@ -178,10 +178,12 @@ The category matters in two places, both as in PostgreSQL:
 | preferred | `t.Preferred()` | `.preferred()` | `{ …, preferred: true }` |
 
 A registered **implicit** cast from a host type to a built-in type also lets a value of the host
-type fill a built-in function's argument of that type. A type of category `S` with an implicit cast
-to `text` then behaves like PostgreSQL's `varchar`: `COALESCE(slug_col, text_col)` is `text`, and
-`length(slug_col)` works, as does the comparison `slug_col = text_col`. Other built-in operators,
-such as `+` or `~`, do not apply these casts.
+type fill a built-in function's or aggregate's argument of that type, and an operand of a built-in
+operator. A type of category `S` with an implicit cast to `text` then behaves like PostgreSQL's
+`varchar`: `COALESCE(slug_col, text_col)` is `text`, and `length(slug_col)`,
+`string_agg(slug_col, ',')`, `slug_col LIKE 'a%'`, `slug_col ~ '^x'` and `slug_col || slug_col` work,
+as does the comparison `slug_col = text_col`. An operator converts its operands only when it takes
+them in no other way and no host operator of the symbol matches them.
 
 <CodeTabs topic="host-type-categories" />
 

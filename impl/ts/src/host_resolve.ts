@@ -18,6 +18,7 @@ import { exprLocation, resolveTypeAndTypmod } from "./eval_ops.ts";
 import {
   bareStringLiterals,
   Engine,
+  familyMatches,
   type AggCtx,
   type RExpr,
   type ResolvedType,
@@ -47,6 +48,8 @@ import {
   BYTEA_HOST,
 } from "./host_type.ts";
 import { hostTypmodIn, hostTypmodNode } from "./host_typmod.ts";
+import { castsHostToBuiltin, isHostRegistered, probeHostArg } from "./host_unify.ts";
+import { OPERATORS, type OperatorDesc } from "./operators.ts";
 import { isAdaptableOperand, resolveParamNode } from "./kernels.ts";
 import {
   adoptUnknownArg,
@@ -273,13 +276,10 @@ function overloadableOperator(op: BinaryOp): boolean {
   }
 }
 
-// resolveBinaryWithHosts resolves a binary operator: the built-in resolution first, then, for an
-// overloadable symbol with host operators registered, the host operators (extensibility.md §4.2.2).
-// An operand of a host type skips straight to the host operators, since the built-ins accept none
-// (except `||` beside text, which they keep when no host operator matches).
 // hostBinaryCandidate reports whether a host operator could bind op in this scope: the environment
-// registers one under its symbol. Otherwise the built-in resolution is the whole answer, and the
-// resolver calls it directly (no extra frame per nesting level — cost.md §7.1's stack budget).
+// registers one under its symbol. Otherwise (and when no host operand can convert,
+// hostOperandCandidate) the built-in resolution is the whole answer, and the resolver calls it
+// directly (no extra frame per nesting level — cost.md §7.1's stack budget).
 export function hostBinaryCandidate(scope: Scope, op: BinaryOp): boolean {
   const reg = hostRegistryOf(scope);
   return (
@@ -287,6 +287,19 @@ export function hostBinaryCandidate(scope: Scope, op: BinaryOp): boolean {
   );
 }
 
+// hostOperandCandidate reports whether a host operand of op could convert through a registered
+// implicit cast (extensibility.md §4.2.2 step 3): op is overloadable and the environment registers
+// an implicit cast from a host type to a built-in one.
+export function hostOperandCandidate(scope: Scope, op: BinaryOp): boolean {
+  return overloadableOperator(op) && castsHostToBuiltin(hostRegistryOf(scope));
+}
+
+// resolveBinaryWithHosts resolves a binary operator: the built-in resolution first, then, for an
+// overloadable symbol with host operators registered, the host operators, then the built-in
+// resolution over the host operands converted through their implicit casts (extensibility.md
+// §4.2.2). An operand of a host type skips straight to the host operators, since the built-ins
+// accept none (except `||` beside text, which they keep when no host operator matches). key is the
+// operator's AST node (hostOperandStep's memo), or null for a synthesized one.
 export function resolveBinaryWithHosts(
   scope: Scope,
   op: BinaryOp,
@@ -294,10 +307,11 @@ export function resolveBinaryWithHosts(
   rhs: Expr,
   ag: AggCtx,
   params: ParamTypes,
+  key: object | null = null,
 ): { node: RExpr; type: ResolvedType } {
   const reg = hostRegistryOf(scope);
   if (reg === null || !hostBinaryCandidate(scope, op)) {
-    return resolveBuiltinBinary(scope, op, lhs, rhs, ag, params);
+    return resolveBuiltinBinaryStep(scope, op, lhs, rhs, ag, params, key);
   }
   let hostOperand = false;
   for (const e of [lhs, rhs]) {
@@ -330,8 +344,189 @@ export function resolveBinaryWithHosts(
   const r = resolveHostOperator(scope, op, lhs, rhs, ag, params);
   if (r !== null) return r;
   rewindProbe(ag, params, m);
-  if (hostOperand) return resolveBuiltinBinary(scope, op, lhs, rhs, ag, params);
+  // The built-in resolution of the operands as written (step 1 for a host operand), then step 3's
+  // conversion.
+  if (hostOperand) return resolveBuiltinBinaryStep(scope, op, lhs, rhs, ag, params, key);
+  // No operand is of a host-registered type: step 3 converts nothing.
   throw builtinErr;
+}
+
+// resolveBuiltinBinaryStep is the built-in resolution of a binary operator followed, when that
+// declines, by extensibility.md §4.2.2's step 3 (hostOperandStep). A comparison keeps host-types.md
+// §5.2's own rule.
+function resolveBuiltinBinaryStep(
+  scope: Scope,
+  op: BinaryOp,
+  lhs: Expr,
+  rhs: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+  key: object | null,
+): { node: RExpr; type: ResolvedType } {
+  if (!overloadableOperator(op)) return resolveBuiltinBinary(scope, op, lhs, rhs, ag, params);
+  const sym = binaryOpSymbol(op);
+  return hostOperandStep(
+    scope,
+    key,
+    [lhs, rhs],
+    (o) => o.kind !== "function" && o.arity === 2 && o.symbol === sym,
+    (ops) =>
+      ops === null
+        ? resolveBuiltinBinary(scope, op, lhs, rhs, ag, params)
+        : resolveBuiltinBinary(scope, op, ops[0]!, ops[1]!, ag, params),
+    ag,
+    params,
+  );
+}
+
+// hostOperandStep resolves a built-in operator by resolveWith(null), its operands as written, then,
+// when that declines them (operandsDecline), by extensibility.md §4.2.2's step 3
+// (retryWithHostOperands), raising the first error when that fails too. rows selects the operator's
+// catalog rows. key is the operator's AST node: its outcome is memoized per scope
+// (scope.hostOperandSteps), so a later resolution of the node takes the path the first took without
+// resolving its operands for the other — nesting stays quadratic, not exponential. A null key (a
+// synthesized node) is not memoized.
+export function hostOperandStep(
+  scope: Scope,
+  key: object | null,
+  operands: Expr[],
+  rows: (o: OperatorDesc) => boolean,
+  resolveWith: (ops: Expr[] | null) => { node: RExpr; type: ResolvedType },
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  if (!castsHostToBuiltin(hostRegistryOf(scope))) return resolveWith(null);
+  const seen = key === null ? undefined : scope.hostOperandSteps?.get(key);
+  if (seen === false) return resolveWith(null);
+  if (seen === true) {
+    // The operands as written declined before: step 3 directly.
+    const r = retryWithHostOperands(scope, operands, rows, resolveWith, ag, params);
+    if (r !== null) return r;
+    return resolveWith(null);
+  }
+  const m = markProbe(ag, params);
+  let firstErr: unknown;
+  try {
+    return resolveWith(null);
+  } catch (err) {
+    if (!operandsDecline(err, operands)) throw err;
+    firstErr = err;
+  }
+  rewindProbe(ag, params, m);
+  const r = retryWithHostOperands(scope, operands, rows, resolveWith, ag, params);
+  if (key !== null) {
+    scope.hostOperandSteps ??= new Map();
+    scope.hostOperandSteps.set(key, r !== null);
+  }
+  if (r !== null) return r;
+  throw firstErr;
+}
+
+// operandsDecline reports whether err, from a built-in operator's resolution over operands as
+// written, declines them (extensibility.md §4.2.2 step 1): an operator mismatch, or a bare string
+// literal operand the other operand's type does not read (22P02) — the literal is the other
+// operand's type only as written, and is read as the converted type's when step 3 converts it, as
+// PostgreSQL reads an unknown literal as the operator's chosen type (host-types.md §5.2).
+function operandsDecline(err: unknown, operands: Expr[]): boolean {
+  if (isOperatorMismatch(err)) return true;
+  if (!(err instanceof EngineError) || err.state !== "invalid_text_representation") return false;
+  return operands.some((a) => a.kind === "literal" && a.literal.kind === "text");
+}
+
+// retryWithHostOperands runs a built-in operator's resolution once more (resolveWith) over its
+// operands, each operand of a host-registered type written as a CAST through the registered
+// implicit cast into its family (host-types.md §5.2 "A built-in operator's operand"):
+// extensibility.md §4.2.2 step 3. rows selects the operator's catalog rows, whose slots at an
+// operand's position are its family. null when no operand converts or the resolution still fails,
+// with what the attempt collected dropped: the caller raises its step-1 error.
+function retryWithHostOperands(
+  scope: Scope,
+  operands: Expr[],
+  rows: (o: OperatorDesc) => boolean,
+  resolveWith: (ops: Expr[] | null) => { node: RExpr; type: ResolvedType },
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } | null {
+  const reg = hostRegistryOf(scope);
+  if (reg === null || !castsHostToBuiltin(reg)) return null;
+  const ops = operands.slice();
+  let converted = false;
+  for (let i = 0; i < operands.length; i++) {
+    const a = operands[i]!;
+    if (isAdaptableOperand(a) || (a.kind === "literal" && a.literal.kind === "null")) continue;
+    const pr = probeHostArg(scope, a, ag, params);
+    // The operand itself fails to resolve: so would the retry.
+    if (!pr.ok) return null;
+    const { fams, known } = operatorFamilies(rows, i);
+    const c = hostFamiliesCast(reg, pr.t, fams, known);
+    if (c === null) continue;
+    const loc = (a as { loc?: number }).loc;
+    ops[i] = {
+      kind: "cast",
+      inner: a,
+      typeName: sigIsHost(c.target) ? c.target.name : c.target,
+      typeMod: null,
+      loc,
+      castLoc: loc,
+    };
+    converted = true;
+  }
+  if (!converted) return null;
+  const m = markProbe(ag, params);
+  try {
+    return resolveWith(ops);
+  } catch (err) {
+    if (!(err instanceof EngineError)) throw err;
+    rewindProbe(ag, params, m);
+    return null;
+  }
+}
+
+// operatorFamilies is the family of an operator's operand at position pos (host-types.md §5.2): the
+// families of the slots at pos of the catalog rows rows selects, a polymorphic slot (anyelement,
+// anyarray, anyrange, …) taking no conversion. known=false when the catalog has no row for the
+// operator (the JSON operators): every built-in type is then its family.
+export function operatorFamilies(
+  rows: (o: OperatorDesc) => boolean,
+  pos: number,
+): { fams: string[]; known: boolean } {
+  const fams: string[] = [];
+  let known = false;
+  for (const o of OPERATORS) {
+    if (!rows(o) || pos >= o.argFamilies.length) continue;
+    known = true;
+    const f = o.argFamilies[pos]!;
+    if (!polymorphicFamily(f) && !fams.includes(f)) fams.push(f);
+  }
+  return { fams, known };
+}
+
+// polymorphicFamily reports a catalog slot family that is polymorphic ("any", "anyelement",
+// "anyarray", "anycompatible", "anyrange", …).
+export function polymorphicFamily(f: string): boolean {
+  return f.startsWith("any");
+}
+
+// hostFamiliesCast is the registered implicit cast converting a value of type t into one of the
+// built-in families fams (host-types.md §5.2): the one implicit cast from t whose target is a
+// member type of one of them, or, with known=false, any built-in type. null when t is not
+// host-registered, or no cast, or more than one, reaches them.
+export function hostFamiliesCast(
+  reg: HostFunctions | null,
+  t: ResolvedType,
+  fams: readonly string[],
+  known: boolean,
+): HostCastEntry | null {
+  if (reg === null || !isHostRegistered(t)) return null;
+  const src: HostSig = t.t.scalar ?? t.t;
+  let found: HostCastEntry | null = null;
+  for (const c of reg.casts) {
+    if (c.context !== "implicit" || !sigEqual(c.source, src) || sigIsHost(c.target)) continue;
+    if (known && !fams.some((f) => familyMatches(f, sigResolved(c.target)))) continue;
+    if (found !== null) return null;
+    found = c;
+  }
+  return found;
 }
 
 // isOperatorMismatch reports whether a built-in resolution error says the operand types do not fit

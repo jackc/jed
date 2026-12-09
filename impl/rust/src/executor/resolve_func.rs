@@ -5824,12 +5824,16 @@ fn resolve_first_node(
             ..
         } => outline(|| {
             let first = resolve_first(scope, operand, agg, params)?;
-            let (node, ty) = neg_node((first.node, first.ty.clone()))?;
-            Ok(FirstPass {
-                node,
-                ty,
-                shape: Shape::Wrap(first.ty, Box::new(first.shape)),
-            })
+            // A host operand converted through its implicit cast (neg_host_node) is resolved whole
+            // again by a second pass, not re-wrapped.
+            let host = super::host_unify::is_host_registered(&first.ty);
+            let (node, ty) = neg_host_node(scope, params, (first.node, first.ty.clone()))?;
+            let shape = if host {
+                Shape::Opaque
+            } else {
+                Shape::Wrap(first.ty, Box::new(first.shape))
+            };
+            Ok(FirstPass { node, ty, shape })
         }),
         _ => {
             let (node, ty) = resolve_node(scope, e, None, agg, params)?;
@@ -6063,15 +6067,42 @@ fn collate_node(
     Ok((rinner, ty))
 }
 
-/// Unary minus over its resolved operand: numeric (integer / decimal / float, keeping the width),
-/// interval (interval.md §5), or NULL (`-NULL = NULL`); anything else is 42804.
-fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
-    let result = match ty {
-        ResolvedType::Int(t) => t,
+/// Unary minus over its resolved operand, as [`neg_node`], except that an operand of a
+/// host-registered type converts through its implicit cast into unary minus's family
+/// (extensibility.md §4.2.2 step 3, host-types.md §5.2); the first error stands otherwise.
+#[inline(never)]
+fn neg_host_node(
+    scope: &Scope,
+    params: &mut ParamTypes,
+    (rop, ty): (RExpr, ResolvedType),
+) -> Result<(RExpr, ResolvedType)> {
+    if !super::host_unify::is_host_registered(&ty) {
+        return neg_node((rop, ty));
+    }
+    let registry = host_registry(scope);
+    let (fams, known) = operator_families(
+        &|o| o.kind == "arithmetic" && o.arity == 1 && o.symbol == Some("-"),
+        0,
+    );
+    if let Some(c) = host_families_cast(registry, &ty, &fams, known) {
+        let target = sig_resolved(registry, &c.target);
+        if neg_result(&target).is_ok() {
+            params.attempt_unsafe = true;
+            return neg_node((host_cast_node(registry, c, rop), target));
+        }
+    }
+    neg_node((rop, ty))
+}
+
+/// Unary minus's result type over an operand of type `ty` (see [`neg_node`]); anything other than a
+/// numeric, interval or NULL operand is 42804.
+fn neg_result(ty: &ResolvedType) -> Result<ScalarType> {
+    Ok(match ty {
+        ResolvedType::Int(t) => *t,
         ResolvedType::Decimal => ScalarType::Decimal,
         // -float flips the sign bit (no overflow; a NaN/Inf operand passes through —
         // spec/design/float.md §5). The result keeps the operand's width.
-        ResolvedType::Float(t) => t,
+        ResolvedType::Float(t) => *t,
         ResolvedType::Null => ScalarType::Int64, // -NULL = NULL
         ResolvedType::Interval => ScalarType::Interval, // -interval (interval.md §5)
         ResolvedType::Bool
@@ -6091,7 +6122,13 @@ fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
         | ResolvedType::Host(_) => {
             return Err(type_error("unary minus requires a numeric operand"));
         }
-    };
+    })
+}
+
+/// Unary minus over its resolved operand: numeric (integer / decimal / float, keeping the width),
+/// interval (interval.md §5), or NULL (`-NULL = NULL`); anything else is 42804.
+fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
+    let result = neg_result(&ty)?;
     let rty = if result.is_decimal() {
         ResolvedType::Decimal
     } else if result.is_interval() {
@@ -7924,7 +7961,7 @@ fn resolve_node(
             ..
         } => outline(|| {
             let operand = resolve(scope, operand, ctx, agg, params)?;
-            neg_node(operand)
+            neg_host_node(scope, params, operand)
         }),
         Expr::Unary {
             op: UnaryOp::Not,
@@ -8280,25 +8317,24 @@ fn resolve_node(
             insensitive,
             ..
         } => outline(|| {
-            // LIKE / ILIKE is text×text → boolean (grammar.md §22). Resolve the pair (a string literal
-            // stays text), then require BOTH operands be text (or a bare NULL); a non-text
-            // operand is 42804. We do NOT use classify_comparable here — it would wrongly accept
-            // bytea×bytea, which LIKE does not define.
-            let (rl, lt, rr, rt) = resolve_text_operand_pair(scope, lhs, rhs, agg, params)?;
-            // A bpchar subject matches padded; a bpchar pattern is text (bpchar.md §7).
-            let (rl, lt) = match_subject((rl, lt));
-            let (rr, rt) = text_operand((rr, rt));
-            require_text_or_null(&lt)?;
-            require_text_or_null(&rt)?;
-            Ok((
-                RExpr::Like {
-                    lhs: Box::new(rl),
-                    rhs: Box::new(rr),
-                    negated: *negated,
+            // A host operand converts through its implicit cast when LIKE takes it as written in no
+            // other way (extensibility.md §4.2.2 step 3, host-types.md §5.2).
+            if !casts_host_to_builtin(host_registry(scope)) {
+                return resolve_like(scope, lhs, rhs, *negated, *insensitive, agg, params);
+            }
+            let name = if *insensitive { "ilike" } else { "like" };
+            host_operand_step(
+                scope,
+                OperandStepForm::Like {
                     insensitive: *insensitive,
                 },
-                ResolvedType::Bool,
-            ))
+                lhs,
+                rhs,
+                &|o| o.kind == "comparison" && o.name == name,
+                &|l, r, agg, params| resolve_like(scope, l, r, *negated, *insensitive, agg, params),
+                agg,
+                params,
+            )
         }),
         Expr::Regex {
             lhs,
@@ -8308,73 +8344,28 @@ fn resolve_node(
             similar,
             ..
         } => outline(|| {
-            // ~ / ~* / !~ / !~* — text×text → boolean (grammar.md §22b, regex.md). Same operand
-            // typing as LIKE: resolve the pair, require both text (or a bare NULL); non-text 42804.
-            let (rl, lt, rr, rt) = resolve_text_operand_pair(scope, lhs, rhs, agg, params)?;
-            let (rl, lt) = match_subject((rl, lt));
-            let (mut rr, rt) = text_operand((rr, rt));
-            require_text_or_null(&lt)?;
-            require_text_or_null(&rt)?;
-            // SIMILAR TO (regex.md §8f.2): a similar_to_escape call over constant text is translated
-            // now, so the pattern precompiles below (and a translation error surfaces at resolve).
-            if *similar
-                && let RExpr::ScalarFunc {
-                    func: ScalarFunc::SimilarToEscape,
-                    args,
-                    ..
-                } = &rr
-            {
-                let consts: Option<Vec<&str>> = args
-                    .iter()
-                    .map(|a| match a {
-                        RExpr::ConstText(t) => Some(t.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                if let Some(c) = consts {
-                    rr =
-                        RExpr::ConstText(crate::regex::similar_to_escape(c[0], c.get(1).copied())?);
-                }
-            }
-            // Precompile a CONSTANT pattern ONCE (regex.md §5); a non-constant pattern compiles per
-            // row at eval. For ~* the constant is case-folded before compiling (the ILIKE
-            // mechanism); the subject is folded per row at eval. A malformed pattern surfaces 2201B
-            // (and an oversized one 54001) here, at resolve, for the constant case.
-            let program = if let RExpr::ConstText(pat) = &rr {
-                let folded;
-                let pat_ref = if *insensitive {
-                    let prop = scope.catalog.session.env.property();
-                    folded = crate::regex::fold_pattern(pat, prop);
-                    folded.as_str()
-                } else {
-                    pat.as_str()
-                };
-                Some(if *similar {
-                    crate::regex::compile_similar(pat_ref)?
-                } else {
-                    crate::regex::compile(pat_ref)?
-                })
-            } else {
-                None
+            // As LIKE: a host operand converts as the operator's last step. SIMILAR TO is `~` over
+            // the translated pattern.
+            let rx = |l: &Expr, r: &Expr, agg: &mut AggCtx, params: &mut ParamTypes| {
+                resolve_regex(scope, l, r, *negated, *insensitive, *similar, agg, params)
             };
-            // A precompiled program carries the one-shot `compile_charged` cost flag mutated on first
-            // eval, so a reused plan would under-charge the 2nd+ execute — never cache such a plan.
-            if program.is_some() {
-                params.uncacheable = true;
-                params.attempt_unsafe = true;
+            if !casts_host_to_builtin(host_registry(scope)) {
+                return rx(lhs, rhs, agg, params);
             }
-            Ok((
-                RExpr::Regex {
-                    lhs: Box::new(rl),
-                    rhs: Box::new(rr),
-                    negated: *negated,
+            let sym = if *insensitive { "~*" } else { "~" };
+            host_operand_step(
+                scope,
+                OperandStepForm::Regex {
                     insensitive: *insensitive,
                     similar: *similar,
-                    program: program.map(Box::new),
-                    compile_charged: std::cell::Cell::new(false),
                 },
-                ResolvedType::Bool,
-            ))
+                lhs,
+                rhs,
+                &|o| o.kind == "comparison" && o.symbol == Some(sym),
+                &rx,
+                agg,
+                params,
+            )
         }),
         Expr::Case {
             operand,
@@ -9644,6 +9635,117 @@ fn subquery_points(
             elem_promoted,
         })
     })
+}
+
+/// Resolve `lhs [NOT] [I]LIKE rhs` (grammar.md §22).
+fn resolve_like(
+    scope: &Scope,
+    lhs: &Expr,
+    rhs: &Expr,
+    negated: bool,
+    insensitive: bool,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    // LIKE / ILIKE is text×text → boolean (grammar.md §22). Resolve the pair (a string literal
+    // stays text), then require BOTH operands be text (or a bare NULL); a non-text
+    // operand is 42804. We do NOT use classify_comparable here — it would wrongly accept
+    // bytea×bytea, which LIKE does not define.
+    let (rl, lt, rr, rt) = resolve_text_operand_pair(scope, lhs, rhs, agg, params)?;
+    // A bpchar subject matches padded; a bpchar pattern is text (bpchar.md §7).
+    let (rl, lt) = match_subject((rl, lt));
+    let (rr, rt) = text_operand((rr, rt));
+    require_text_or_null(&lt)?;
+    require_text_or_null(&rt)?;
+    Ok((
+        RExpr::Like {
+            lhs: Box::new(rl),
+            rhs: Box::new(rr),
+            negated: negated,
+            insensitive: insensitive,
+        },
+        ResolvedType::Bool,
+    ))
+}
+
+/// Resolve `lhs ~ rhs` and its forms, SIMILAR TO's included (grammar.md §22b, §22c).
+#[allow(clippy::too_many_arguments)]
+fn resolve_regex(
+    scope: &Scope,
+    lhs: &Expr,
+    rhs: &Expr,
+    negated: bool,
+    insensitive: bool,
+    similar: bool,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    // ~ / ~* / !~ / !~* — text×text → boolean (grammar.md §22b, regex.md). Same operand
+    // typing as LIKE: resolve the pair, require both text (or a bare NULL); non-text 42804.
+    let (rl, lt, rr, rt) = resolve_text_operand_pair(scope, lhs, rhs, agg, params)?;
+    let (rl, lt) = match_subject((rl, lt));
+    let (mut rr, rt) = text_operand((rr, rt));
+    require_text_or_null(&lt)?;
+    require_text_or_null(&rt)?;
+    // SIMILAR TO (regex.md §8f.2): a similar_to_escape call over constant text is translated
+    // now, so the pattern precompiles below (and a translation error surfaces at resolve).
+    if similar
+        && let RExpr::ScalarFunc {
+            func: ScalarFunc::SimilarToEscape,
+            args,
+            ..
+        } = &rr
+    {
+        let consts: Option<Vec<&str>> = args
+            .iter()
+            .map(|a| match a {
+                RExpr::ConstText(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        if let Some(c) = consts {
+            rr = RExpr::ConstText(crate::regex::similar_to_escape(c[0], c.get(1).copied())?);
+        }
+    }
+    // Precompile a CONSTANT pattern ONCE (regex.md §5); a non-constant pattern compiles per
+    // row at eval. For ~* the constant is case-folded before compiling (the ILIKE
+    // mechanism); the subject is folded per row at eval. A malformed pattern surfaces 2201B
+    // (and an oversized one 54001) here, at resolve, for the constant case.
+    let program = if let RExpr::ConstText(pat) = &rr {
+        let folded;
+        let pat_ref = if insensitive {
+            let prop = scope.catalog.session.env.property();
+            folded = crate::regex::fold_pattern(pat, prop);
+            folded.as_str()
+        } else {
+            pat.as_str()
+        };
+        Some(if similar {
+            crate::regex::compile_similar(pat_ref)?
+        } else {
+            crate::regex::compile(pat_ref)?
+        })
+    } else {
+        None
+    };
+    // A precompiled program carries the one-shot `compile_charged` cost flag mutated on first
+    // eval, so a reused plan would under-charge the 2nd+ execute — never cache such a plan.
+    if program.is_some() {
+        params.uncacheable = true;
+        params.attempt_unsafe = true;
+    }
+    Ok((
+        RExpr::Regex {
+            lhs: Box::new(rl),
+            rhs: Box::new(rr),
+            negated: negated,
+            insensitive: insensitive,
+            similar: similar,
+            program: program.map(Box::new),
+            compile_charged: std::cell::Cell::new(false),
+        },
+        ResolvedType::Bool,
+    ))
 }
 
 #[cfg(test)]
