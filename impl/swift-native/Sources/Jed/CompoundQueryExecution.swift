@@ -28,19 +28,37 @@ internal final class CompoundQueryExecution {
         let execution = SelectExecution(plan: plan, context: current)
         defer { execution.close() }
         var result: [[SQLValue]] = []
-        while let row = try execution.next() { try reserve(MemorySizes.row(row)); result.append(row) }
+        while let row = try execution.next() { try reserve(Self.measure(row, plan)); result.append(row) }
         return result
     }
-    private func widen(_ rows: inout [[SQLValue]], source: SelectPlan) throws {
-        let before = rows.reduce(Int64(0)) { saturatingAdd($0, MemorySizes.row($1)) }
-        for row in rows.indices {
-            for column in plan.projections.indices {
-                if let target = plan.projections[column].type {
-                    rows[row][column] = try context.convert(rows[row][column], from: source.projections[column].type?.type, to: target)
+    /// An arm row's measure: an adopted literal column counts as its text.
+    private static func measure(_ row: [SQLValue], _ arm: SelectPlan) -> Int64 {
+        var bytes = MemorySizes.row(row)
+        for (column, text) in arm.adoptedLiteralBytes where column < row.count {
+            bytes = saturatingAdd(bytes - MemorySizes.value(row[column]), saturatingAdd(GeneratedSpec.memoryValue, text))
+        }
+        return bytes
+    }
+    /// Both arms convert to the common types, then the difference is reserved
+    /// or returned once.
+    private func widen(_ left: inout [[SQLValue]], _ lhs: SelectPlan, _ right: inout [[SQLValue]], _ rhs: SelectPlan) throws {
+        func measured(_ rows: [[SQLValue]], _ arm: SelectPlan?) -> Int64 {
+            rows.reduce(Int64(0)) { total, row in
+                saturatingAdd(total, arm.map { Self.measure(row, $0) } ?? MemorySizes.row(row))
+            }
+        }
+        let before = saturatingAdd(measured(left, lhs), measured(right, rhs))
+        func convert(_ rows: inout [[SQLValue]], _ source: SelectPlan) throws {
+            for row in rows.indices {
+                for column in plan.projections.indices {
+                    if let target = plan.projections[column].type {
+                        rows[row][column] = try context.convert(rows[row][column], from: source.projections[column].type?.type, to: target)
+                    }
                 }
             }
         }
-        let after = rows.reduce(Int64(0)) { saturatingAdd($0, MemorySizes.row($1)) }
+        try convert(&left, lhs); try convert(&right, rhs)
+        let after = saturatingAdd(measured(left, nil), measured(right, nil))
         if after > before { try reserve(after - before) } else { release(before - after) }
     }
     private func prepare() throws {
@@ -63,7 +81,7 @@ internal final class CompoundQueryExecution {
             }
         case .set(let operation, let all, let lhs, let rhs):
             var left = try collect(lhs), right = try collect(rhs)
-            try widen(&left, source: lhs); try widen(&right, source: rhs)
+            try widen(&left, lhs, &right, rhs)
             if operation == "union" && all { output = left + right }
             else {
                 for row in left + right {

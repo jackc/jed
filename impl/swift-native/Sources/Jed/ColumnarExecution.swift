@@ -41,8 +41,8 @@ internal enum ColumnarExecution {
         }
         if attempts(aggregate, context),
            !(plan.predicate.map { discardSafe($0, foldedSubqueries: context.eagerSubqueries) } ?? true)
-            || !plan.order.allSatisfy({ discardSafe($0.expression) })
-            || !(aggregate.having.map { discardSafe($0) } ?? true) { return false }
+            || !plan.order.allSatisfy({ discardSafe($0.expression, foldedSubqueries: context.eagerSubqueries) })
+            || !(aggregate.having.map { discardSafe($0, foldedSubqueries: context.eagerSubqueries) } ?? true) { return false }
         return aggregate.calls.allSatisfy { call in
             guard !call.distinct, call.filter == nil, call.order.isEmpty, call.direct.isEmpty, call.plan.withinGroup.isEmpty else { return false }
             if call.plan.name == "count_star" { return call.arguments.isEmpty }

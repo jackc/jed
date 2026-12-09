@@ -36,6 +36,9 @@ internal struct SelectPlan {
         var chosenJoin: JoinAccessPlan?
         var chosenNWay: NWayAccessPlan?
         var completePredicate: ResolvedExpression?
+        /// A set-operation arm's string-literal columns read as the other arm's
+        /// type: each literal's text bytes, the arm's measure of that column.
+        var adoptedLiteralBytes: [Int: Int64] = [:]
         init(columns: [ResultColumn], projections: [ResolvedExpression], predicate: ResolvedExpression?, store: TableStore?, touched: [Int], parameters: [TypeDescriptor], limit: Int64?, offset: Int64, offsetPresent: Bool, order: [ResolvedOrderTerm], orderedByScan: Bool, descending: Bool, scan: BaseScanPlan, aggregation: AggregateQueryPlan?, compound: CompoundQueryPlan?, relation: RelationPlan?, productionCharge: Bool, distinct: Bool, window: WindowQueryPlan?, withQuery: WithQueryPlan?, materializeSource: Bool, distinctOn: DistinctOnPlan?, sourceDomain: SQLText?, sourceSnapshot: DomainSnapshot?, sourceTable: CatalogTable?, profileIdentity: QueryProfileIdentity, profilesRoot: Bool, accessCandidates: [ScanCandidate]?, chosenAccess: ScanCandidate?, chosenJoin: JoinAccessPlan?, chosenNWay: NWayAccessPlan?, completePredicate: ResolvedExpression?) {
             self.columns = columns
             self.projections = projections
@@ -71,7 +74,9 @@ internal struct SelectPlan {
             self.completePredicate = completePredicate
         }
         func copy() -> Storage {
-            Storage(columns: columns, projections: projections, predicate: predicate, store: store, touched: touched, parameters: parameters, limit: limit, offset: offset, offsetPresent: offsetPresent, order: order, orderedByScan: orderedByScan, descending: descending, scan: scan, aggregation: aggregation, compound: compound, relation: relation, productionCharge: productionCharge, distinct: distinct, window: window, withQuery: withQuery, materializeSource: materializeSource, distinctOn: distinctOn, sourceDomain: sourceDomain, sourceSnapshot: sourceSnapshot, sourceTable: sourceTable, profileIdentity: profileIdentity, profilesRoot: profilesRoot, accessCandidates: accessCandidates, chosenAccess: chosenAccess, chosenJoin: chosenJoin, chosenNWay: chosenNWay, completePredicate: completePredicate)
+            let copied = Storage(columns: columns, projections: projections, predicate: predicate, store: store, touched: touched, parameters: parameters, limit: limit, offset: offset, offsetPresent: offsetPresent, order: order, orderedByScan: orderedByScan, descending: descending, scan: scan, aggregation: aggregation, compound: compound, relation: relation, productionCharge: productionCharge, distinct: distinct, window: window, withQuery: withQuery, materializeSource: materializeSource, distinctOn: distinctOn, sourceDomain: sourceDomain, sourceSnapshot: sourceSnapshot, sourceTable: sourceTable, profileIdentity: profileIdentity, profilesRoot: profilesRoot, accessCandidates: accessCandidates, chosenAccess: chosenAccess, chosenJoin: chosenJoin, chosenNWay: chosenNWay, completePredicate: completePredicate)
+            copied.adoptedLiteralBytes = adoptedLiteralBytes
+            return copied
         }
     }
     private var storage: Storage
@@ -151,6 +156,10 @@ internal struct SelectPlan {
     var withQuery: WithQueryPlan? {
         get { storage.withQuery }
         _modify { unique(); yield &storage.withQuery }
+    }
+    var adoptedLiteralBytes: [Int: Int64] {
+        get { storage.adoptedLiteralBytes }
+        _modify { unique(); yield &storage.adoptedLiteralBytes }
     }
     var materializeSource: Bool {
         get { storage.materializeSource }
@@ -697,8 +706,9 @@ internal final class SelectExecution {
     /// lane: generalized bounds finish their projected result before yielding.
     /// Their candidate keys stay uncharged; the retained result owns Q1 rows.
     private var buffersScanOutput: Bool {
+        // A streaming DISTINCT ON over a generalized bound buffers as well.
         guard plan.store != nil, plan.relation == nil, plan.aggregation == nil,
-              plan.window == nil, !plan.distinct, plan.distinctOn == nil, !plan.materializeSource, plan.productionCharge,
+              plan.window == nil, !plan.distinct, !plan.materializeSource, plan.productionCharge,
               plan.order.isEmpty ? (plan.limit != nil || plan.streamsComputedProjection) : plan.orderedByScan,
               let candidate = plan.chosenAccess else { return false }
         switch candidate.path {

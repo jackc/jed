@@ -844,6 +844,9 @@ internal final class ExpressionResolver {
         let resolved = try resolve(expression, expected: target)
         plan.projections[index] = resolved
         plan.columns[index] = ResultColumn(name: plan.columns[index].name, type: resolved.type)
+        // The arm's rows hold the literal's text until the set operation reads
+        // it as the common type (memory.md §5.2).
+        if let text = stringLiteral(expression) { plan.adoptedLiteralBytes[index] = Int64(text.utf8.count) }
     }
     /// A star-expanded column: a virtual one reads as its expansion.
     func starExpansion(_ column: ExpressionColumn, position: Int) throws -> ResolvedExpression? {

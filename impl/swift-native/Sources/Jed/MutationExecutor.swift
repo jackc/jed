@@ -444,7 +444,11 @@ internal enum MutationExecutor {
             try relation.view?.prepareChecks(context: context)
             // The source reads the pre-statement roots and remains a Q1 buffer
             // beside all defaults, RETURNING rows and pending writes.
-            let execution = SelectExecution(plan: source, context: context); defer { execution.close() }
+            // A WITH heading the source is a nested WITH node: nothing inside
+            // it folds (cost.md §3 "Where an uncorrelated subquery is not folded").
+            var sourceContext = context
+            if source.withQuery != nil { sourceContext.nestedWith = true }
+            let execution = SelectExecution(plan: source, context: sourceContext); defer { execution.close() }
             var rows: [[SQLValue]] = []
             while let row = try execution.next() {
                 let bytes = MemorySizes.row(row)

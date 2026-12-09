@@ -105,9 +105,13 @@ internal final class OrderedSelectExecution {
         var sourcePlan = plan
         if !direct, plan.store != nil, plan.relation == nil { sourcePlan.materializeSource = true }
         let input = SelectInput(plan: sourcePlan, context: context); defer { input.close() }
-        while let row = try input.next() {
+        // A source row stays admitted while WHERE reads it, then moves here.
+        while let row = try input.next(retaining: true) {
             var current = context; current.column = { row[$0] }
-            if let predicate = plan.predicate, !input.predicateApplied, try !context.profile(plan.profileIdentity, .filter, { try current.matches(predicate) }) { continue }
+            if let predicate = plan.predicate, !input.predicateApplied, try !context.profile(plan.profileIdentity, .filter, { try current.matches(predicate) }) {
+                input.discardRetained(row); continue
+            }
+            input.discardRetained(row)
             try reserve(MemorySizes.row(row))
             entries.append(Entry(row: row, keys: [], ordinal: entries.count, bytes: MemorySizes.row(row)))
         }

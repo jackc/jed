@@ -102,7 +102,8 @@ internal enum WritableCTEExecution {
         for binding in plan.bindings {
             try context.meter.checkpoint()
             if let statement = binding.mutation {
-                let result = try mutate(statement, context: runtime.bindingContext(binding),
+                let mutation = runtime.bindingContext(binding); runtime.retainFolded(mutation)
+                let result = try mutate(statement, context: mutation,
                                         visible: visible, working: &working, preparation: prepared?.mutations[ObjectIdentifier(binding)])
                 defer { result.close() }
                 try runtime.adopt(result, for: binding)

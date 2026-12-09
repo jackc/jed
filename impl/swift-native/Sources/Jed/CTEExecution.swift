@@ -7,6 +7,9 @@ internal final class CTEExecution {
     private var rows: [ObjectIdentifier: [[SQLValue]]] = [:]
     private var bytes: Int64 = 0
     private var working: [ObjectIdentifier: [[SQLValue]]] = [:]
+    /// A materialized body's folded subqueries (initplans) keep their results
+    /// for the statement, as the statement's own do.
+    private var folded: [SubqueryExecution] = []
     convenience init(plan: WithQueryPlan, context: ExpressionContext) {
         self.init(bindings: plan.bindings, context: context)
     }
@@ -30,6 +33,8 @@ internal final class CTEExecution {
         StatementServices(settings: binding.settings, meter: current.meter).install(into: &current)
         return current
     }
+    /// A data-modifying body's folded subqueries live for the statement too.
+    func retainFolded(_ body: ExpressionContext) { folded.append(body.subqueries) }
     func prepare(_ plan: WithQueryPlan) throws {
         for binding in plan.bindings where binding.references > 0 && binding.buffers {
             try prepare(binding)
@@ -45,12 +50,14 @@ internal final class CTEExecution {
             let prior = rows.values.reduce(Int64(0)) { total, rows in
                 rows.reduce(total) { saturatingAdd($0, MemorySizes.row($1)) }
             }
-            let execution = RecursiveCTEExecution(binding: binding, anchor: plan, recursive: recursive, context: bindingContext(binding))
+            let body = bindingContext(binding); folded.append(body.subqueries)
+            let execution = RecursiveCTEExecution(binding: binding, anchor: plan, recursive: recursive, context: body)
             let result = try execution.run(priorBufferBytes: prior) { working[key] = $0 }
             rows[key] = result.rows; bytes = saturatingAdd(bytes, result.bytes)
             return
         }
-        let execution = SelectExecution(plan: plan, context: bindingContext(binding))
+        let body = bindingContext(binding); folded.append(body.subqueries)
+        let execution = SelectExecution(plan: plan, context: body)
         defer { execution.close() }
         var output: [[SQLValue]] = []
         while let row = try execution.next() {
@@ -91,7 +98,7 @@ internal final class CTEExecution {
         }
     }
     func close() {
-        rows = [:]; working = [:]
+        rows = [:]; working = [:]; folded = []
         context.meter.resources.query.release(bytes); bytes = 0
     }
     deinit { close() }
