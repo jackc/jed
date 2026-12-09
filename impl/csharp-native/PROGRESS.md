@@ -2,7 +2,7 @@
 
 ## Sync to master — 2026-12-08
 
-This sync targets `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, **format v75** (922 pinned SQL files,
+This sync targets `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, **format v75** (922 pinned SQL files,
 34 process scenarios, 26 saved simulation regressions). `baseline.json` pins it and the generated
 catalogs were regenerated. Everything was ported from the spec, with Go, Rust and TypeScript read
 only as pattern references. No dependency was added and no benchmark was run.
@@ -16,7 +16,9 @@ Ported (the branch's `csharp-native:` commits from `a3fd37b2f` on):
   columns, materialized views, `time`, and the GIN and GiST follow-ons.
 - **Layout classes and host types**: inet/cidr and the layouts test extension, typmods, class
   rules, custom keys, host functions, operators and aggregates, host/built-in array unification,
-  unknown polymorphic arguments, and common-type literals.
+  unknown polymorphic arguments, and common-type literals. A file whose host type is unavailable
+  opens, and each use of the type is `XX002` (host-types.md §9).
+- **Flat `ARRAY[…]` elements** unify by `COALESCE`'s rule (master `756a8a587`).
 - **Planner, estimator and cost**: every change in range, including owner-relation join-filter
   statistics. A PK range term is half-open, so `BETWEEN x AND x` is a range, not an
   `index_fetch` point; a saved simulation trace caught this.
@@ -38,8 +40,8 @@ Fixed along the way:
 - An assigned NULL stored through a host cast is charged the cast's call, as Go charges it.
 - ANALYZE skips virtual columns.
 
-Still open: opening a file whose host type is unavailable (host-types.md §9), and the
-`verify_live` walk. Both are listed with reasons in
+Still open: the integrity check's `missing_host_type` skip (C# has no integrity-check API) and
+the `verify_live` walk. Both are listed with reasons in
 [csharp-native-scope.md](../../spec/design/csharp-native-scope.md); the counts are in
 [VERIFICATION.md](VERIFICATION.md).
 

@@ -104,7 +104,9 @@ internal static class CatalogValidation
             var summaries = group.Where(item => item.Kind == 0).ToArray();
             if (summaries.Length != 1) throw StorageFormat.Corrupt("missing or duplicate statistic summary");
             var summary = summaries[0]; var column = table.Columns[group.Key.Column]; var type = column.Type.Type;
-            var orderAvailable = column.Collation is null or "C" || column.CollationData is not null && !column.CollationSkew;
+            // host-types.md §9: an unavailable custom-key type's facts are read without their keys.
+            var unkeyed = column.Type.Type.Host is { MissingKey: true };
+            var orderAvailable = !unkeyed && (column.Collation is null or "C" || column.CollationData is not null && !column.CollationSkew);
             var termEligible = StatisticsTerms.Eligible(type);
             var distributionEligible = type.Kind is not (SqlKind.Composite or SqlKind.Array or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath);
             if (((summary.Flags & 2) != 0) != distributionEligible) throw StorageFormat.Corrupt("statistic distribution eligibility mismatch");
@@ -129,7 +131,7 @@ internal static class CatalogValidation
                     {
                         var reader = new WireReader(item.Value); var value = StoredValues.Decode(ref reader, type); reader.Finish();
                         if (value.IsNull || !StoredValues.Encode(value).AsSpan().SequenceEqual(item.Value)) throw StorageFormat.Corrupt("noncanonical statistic value");
-                        key = KeyEncoding.Encode(value, collation: table.Columns[group.Key.Column].CollationData, use: table.Columns[group.Key.Column].Type);
+                        key = unkeyed ? item.Value : KeyEncoding.Encode(value, collation: table.Columns[group.Key.Column].CollationData, use: table.Columns[group.Key.Column].Type);
                         if (orderAvailable && key.Length > 128 || kind == 1 && (item.SampleFrequency == 0 || item.SampleFrequency > summary.SampleNonnullRows))
                             throw StorageFormat.Corrupt("invalid statistic distribution value");
                     }

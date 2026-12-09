@@ -84,6 +84,11 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             {
                 var column = columns[slot];
                 if (column.Outer is null && !column.RecursiveHidden && (item.Expression.Text.Length == 0 ? !column.Hidden : item.Expression.Text == column.Qualifier))
+                {
+                    // host-types.md §9: expanding a column of an unavailable host type is XX002.
+                    if (HostType.UnavailableIn(column.Type) is { } unavailable) throw unavailable.UnavailableError();
+                }
+                if (column.Outer is null && !column.RecursiveHidden && (item.Expression.Text.Length == 0 ? !column.Hidden : item.Expression.Text == column.Qualifier))
                     expanded.Add(new(new("bound", column.Name, [], Binding: column.Virtual is not null ? ExpandVirtual(columns, slot, item.Expression.Context) :
                         column.Projection is { } projection ? projection with { Collation = column.Collation } : new("column", column.Type, default, [], Slot: slot, Collation: column.Collation) { HostTypmod = column.Typmod }), null));
             }
@@ -165,6 +170,8 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             if (matches[0].column.LateralForbidden) throw new SqlException(SqlStates.InvalidColumnReference, "LATERAL reference requires an inner or left join");
             if (matches.Length > 1) throw new SqlException(SqlStates.AmbiguousColumn, $"ambiguous column: {expression.Text}");
             var selected = matches[0];
+            // host-types.md §9: a reference to a column of an unavailable host type is XX002.
+            if (HostType.UnavailableIn(selected.column.Type) is { } unavailable) throw unavailable.UnavailableError();
             if (selected.column.Virtual is not null)
                 return expression with { Op = "bound", Binding = ExpandVirtual(columns, selected.slot, expression.Context) };
             var binding = selected.column.Projection is { } projection ? projection with { Collation = selected.column.Collation } : (selected.column.Outer is { } outer

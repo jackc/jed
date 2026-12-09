@@ -54,6 +54,11 @@ internal static partial class StatementExecution
         if (!pending.Catalog.Tables.Any(table => table.Name == actions[0].Table) && RelationExists(pending.Catalog, actions[0].Table))
             throw new SqlException(SqlStates.WrongObjectType, "ALTER TABLE target is not a table");
         var original = Table(pending.Catalog, actions[0].Table);
+        // host-types.md §9: on a table with a column of an unavailable host type, only an ALTER whose
+        // every action drops such a column runs.
+        if (original.Columns.Select(column => HostType.UnavailableIn(column.Type.Type)).FirstOrDefault(host => host is not null) is { } unavailable &&
+            !actions.All(action => action.Operation == "drop_column" && original.Columns.FirstOrDefault(column => column.Name == action.Column) is { } dropped && HostType.UnavailableIn(dropped.Type.Type) is not null))
+            throw unavailable.UnavailableError();
         actions = actions.SelectMany(action => action.Operation == "drop_column" && action.Cascade
             ? original.Columns.Where(column => column.Name != action.Column && column.Generated is { } text && ExpressionUses(text, action.Column!))
                 .Select(column => action with { Column = column.Name }).Append(action)

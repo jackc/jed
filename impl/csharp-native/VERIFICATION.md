@@ -2,22 +2,28 @@
 
 ## Sync to master — 2026-12-08
 
-Semantic baseline: `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, format **v75**. Source SHA-256
-(`csharp-native:build` digest): `8afc66456d0569cb73d5aeffcf26a5441fa698bb49453a897331a8ea26a4422f`.
+Semantic baseline: `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, format **v75**. Source SHA-256
+(`csharp-native:build` digest): `4a534d10184e59aa097bd9b9ab6e8e29255c56729b0957a072b4333c1b9c6783`.
 Default Release JIT only; every corpus gate below ran `conformance --all` against a captured copy
 of that build. Linux x86-64, .NET SDK 11.0.100.
 
 | Storage mode | Selected files | Passing files | Records | Failures | Declared mode exclusions |
 |---|---:|---:|---:|---:|---:|
-| Memory | 922 | 920 | 27,409 | 0 | 2 |
-| Reopened plain file | 922 | 812 | 24,849 | 0 | 110 |
-| Reopened encrypted file | 922 | 811 | 24,814 | 0 | 111 |
+| Memory | 922 | 920 | 27,455 | 0 | 2 |
+| Reopened plain file | 922 | 812 | 24,895 | 0 | 110 |
+| Reopened encrypted file | 922 | 811 | 24,860 | 0 | 111 |
 
-- `conformance-peer`: independent pinned Go matches all **811 encrypted files and 3,568
+- `conformance-peer`: independent pinned Go matches all **811 encrypted files and 3,575
   cost/EXPLAIN events**, 0 mismatches.
-- `csharp-native:test`: all 67 check groups pass. These include every shared v75 fixture (decode
-  and re-encode, the host-type goldens resolved against the inet and layouts extensions) and the
-  new change-notification checks, which mirror `impl/rust/tests/change_notifications.rs`.
+- `csharp-native:test`: every check group passes. The groups include every shared v75 fixture
+  (decode and re-encode, the host-type goldens resolved against the inet and layouts extensions).
+  They also include the new change-notification checks, which mirror
+  `impl/rust/tests/change_notifications.rs`, and the new `host-unavailable` checks for
+  host-types.md §9. Those mirror Rust's reopen-verdict, version, layout and attached-file tests and
+  Go's typmod case, and add a custom-key `ANALYZE` facts case. The facts case fails if the unkeyed
+  read is disabled. The integrity-check skips that the Rust tests assert are not mirrored, because C#
+  has no integrity-check API. The encoding fixture JSON was regenerated
+  (`csharp-native:encoding --prepare-only`) after the repin.
 - `codegen --check`: every catalog matches.
 - `csharp-native:process`: all **34** scenarios pass with C# actors, including
   `change_notifications.process.toml` and `backup.process.toml`'s re-pinned image counts.

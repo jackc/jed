@@ -84,6 +84,8 @@ internal static partial class StatementExecution
             return await WriteView(database, pending, statement, view, meter, cancellationToken, context).ConfigureAwait(false);
         if (target is not null)
         {
+            // host-types.md §9: a write to a table with a column of an unavailable host type is XX002.
+            HostType.RequireAvailable(Table(pending.Catalog, target));
             WritableCollations(Table(pending.Catalog, target), pending.Catalog);
             WritableIndexDependencies(Table(pending.Catalog, target), pending.Catalog);
             if (statement is InsertSyntax or UpdateSyntax or MergeSyntax) WritableCheckDependencies(Table(pending.Catalog, target), pending.Catalog, meter);

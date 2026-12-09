@@ -132,6 +132,11 @@ internal sealed record GistTree(StorageTree Leaves, GistNode? Root, uint[] Pages
     {
         var types = index.Keys.Select(key => table.Columns[key.Column].Type).ToArray();
         var seen = new HashSet<uint>(); var leaves = new StorageTree(pager, new([]));
+        // host-types.md §9: an unavailable type's opclass has no routines, and an interior written while
+        // it was unavailable holds an empty bound that covers its child; either tree is rebuilt from
+        // its leaves (gist.md §4.1), which every commit rewrites anyway.
+        var rebuild = types.Any(type => type.Type.Host?.GistOpclass is { Usable: false });
+        static bool EmptyHostBound(GistBounds bound) => bound.Components.Any(component => component.Host is { Length: 0 });
         async ValueTask<GistNode> Read(StoragePageReference reference, int depth)
         {
             if (depth > 128 || !seen.Add(reference.Page)) throw StorageFormat.Corrupt("cyclic GiST tree");
@@ -147,7 +152,8 @@ internal sealed record GistTree(StorageTree Leaves, GistNode? Root, uint[] Pages
                 for (var i = 0; i < entries.Length; i++)
                 {
                     var child = await Read(parsed.Children[i], depth + 1).ConfigureAwait(false);
-                    if (entries[i].Bound.CompareTo(child.Bound) != 0) throw StorageFormat.Corrupt("GiST bound differs from child union");
+                    if (rebuild || EmptyHostBound(entries[i].Bound)) rebuild = true;
+                    else if (entries[i].Bound.CompareTo(child.Bound) != 0) throw StorageFormat.Corrupt("GiST bound differs from child union");
                     entries[i] = entries[i] with { Child = child };
                 }
             }
@@ -155,7 +161,8 @@ internal sealed record GistTree(StorageTree Leaves, GistNode? Root, uint[] Pages
         }
         var root = index.Root == 0 ? null : await Read(new(index.Root, index.RootTag), 0).ConfigureAwait(false);
         leaves = leaves.CommittedResidentCopy();
-        var result = new GistTree(leaves, root, seen.Order().ToArray()); Cache.Add(leaves, result); return result;
+        if (rebuild && root is not null) root = (await BuildAsync(leaves, types, token).ConfigureAwait(false)).Root;
+        var result = new GistTree(leaves, root, seen.Order().ToArray()); Cache.AddOrUpdate(leaves, result); return result;
     }
     private static GistEntry[] DecodePage(ReadOnlySpan<byte> bytes, StorageGistPage page, TypeSpec[] types, bool encrypted)
     {

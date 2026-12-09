@@ -132,6 +132,41 @@ public sealed class HostType
     public HostType WithClassRule(HostClassRule rule) { ClassRule = rule ?? throw new ArgumentNullException(nameof(rule)); return this; }
 
     internal bool HasTypmod => TypmodIn is not null;
+
+    // host-types.md §9: a type directory entry this handle cannot use. The placeholder keeps the
+    // file's recorded identity (written back unchanged) and names the reason in its XX002.
+    internal string? Unavailable { get; private init; }
+    internal byte RecordedFlags { get; private init; }
+    internal IReadOnlyDictionary<int, HostClass> RecordedPairs { get; private init; } = new Dictionary<int, HostClass>();
+    internal bool MissingKey => Unavailable is not null && (RecordedFlags & 0x1F) == 0x07;
+    internal static HostType Placeholder(string name, string componentId, uint version, HostClass hostClass, byte flags, IReadOnlyDictionary<int, HostClass> pairs, string reason)
+        => new(name, componentId, hostClass)
+        {
+            Version = version, Unavailable = reason, RecordedFlags = flags, RecordedPairs = pairs, IsNotComparable = (flags & 0x1F) == 0x18,
+            GistOpclass = (flags & 0x40) != 0 ? HostGistOpclass.Missing : null,
+        };
+    // The first unavailable host type `type` is or contains (an array element, a composite field).
+    internal static HostType? UnavailableIn(SqlType? type, int depth = 0)
+    {
+        if (type is null || depth > 64) return null;
+        if (type.Host is { Unavailable: not null } host) return host;
+        if (UnavailableIn(type.Element, depth + 1) is { } element) return element;
+        if (type.Kind == SqlKind.Composite) foreach (var field in type.Fields) if (UnavailableIn(field.Type, depth + 1) is { } inField) return inField;
+        return null;
+    }
+    // host-types.md §9: the XX002 of a write, an index or an ALTER on a table with such a column.
+    internal static void RequireAvailable(CatalogTable table)
+    {
+        foreach (var column in table.Columns) if (UnavailableIn(column.Type.Type) is { } host) throw host.UnavailableError();
+    }
+    internal SqlException UnavailableError() => new(SqlStates.CollationVersionMismatch, $"type \"{Name}\" is not available: {Unavailable}");
+    // The layout a directory entry records, as the §9 reasons name it.
+    internal static string LayoutName(byte classCode, int width, bool gist, int kind)
+    {
+        var name = classCode switch { 0 => "varbytes", 1 => "bool", 2 => "int16", 3 => "int32", 4 => "int64", 5 => "float32", 6 => "float64", 7 => $"bytes({width})", 8 => "interval", 9 => "decimal", _ => "jsonb" };
+        if (kind == 0x07) name += " with a custom key"; else if (kind == 0x18) name += ", not comparable";
+        return gist ? name + " with a GiST operator class" : name;
+    }
     internal bool Comparable => !IsNotComparable;
 
     /// <summary>The SQL type of this host type's values.</summary>
@@ -161,6 +196,14 @@ public sealed class HostGistOpclass
     public required Func<byte[], string, SqlValue, bool> Consistent { get; init; }
     internal byte[] Leaf(byte[] body) => LeafKey is null ? body : LeafKey(body);
     internal bool Accelerates(string symbol, SqlType right) => Operators.Any(op => op.Symbol == symbol && op.Right == right);
+    // host-types.md §9: the opclass of an unavailable type. Its bounds decode, its union is empty, and
+    // it has no other routine, so its index is never used.
+    internal static readonly HostGistOpclass Missing = new()
+    {
+        Name = "", Operators = [], Union = (_, _) => [],
+        Consistent = (_, _, _) => throw new InvalidOperationException("an unavailable type's GiST index is never used"),
+    };
+    internal bool Usable => !ReferenceEquals(this, Missing);
 }
 
 internal sealed record HostCast(SqlType Source, SqlType Target, HostFunction Function, HostCastContext Context);

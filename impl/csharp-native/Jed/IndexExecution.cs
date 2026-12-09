@@ -200,6 +200,8 @@ internal static partial class StatementExecution
         if (!pending.Catalog.Tables.Any(table => table.Name == create.Table) && RelationExists(pending.Catalog, create.Table))
             throw new SqlException(SqlStates.WrongObjectType, "index target is not a table");
         var table = Table(pending.Catalog, create.Table);
+        // host-types.md §9: an index on a table with a column of an unavailable host type is XX002.
+        HostType.RequireAvailable(table);
         if (create.Name?.StartsWith("jed_", StringComparison.Ordinal) == true) throw new SqlException(SqlStates.ReservedName, "reserved index name");
         if (create.Method is not ("btree" or "gin" or "gist")) throw new SqlException(SqlStates.UndefinedObject, $"access method does not exist: {create.Method}");
         WritableCollations(table, pending.Catalog);

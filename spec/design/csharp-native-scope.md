@@ -2,27 +2,25 @@
 
 ## Sync to master (2026-12-08)
 
-Target: `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, **format v75**. The pinned corpus is
+Target: `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, **format v75**. The pinned corpus is
 922 SQL files, 34 process scenarios and 26 saved simulation regressions. The previous target
-`637bd3e7a` (v56) is the base of this sync.
+`637bd3e7a` (v56) is the base of this sync; an intermediate pin, `c7d5df45b`, was superseded
+the same day.
 
 | Area | Implemented | Evidence boundary |
 |---|---|---|
 | Storage format | v57–v75: enum, domain, array-typmod, `bpchar`, wide-decimal, virtual-generated, materialized-view, GIN, GiST, `time` and host-type catalog entries; v72 one-bit `bool` regions (kind 7); kind 4 for temporal and integer-class host arrays; the varbytes-class dictionary; v74's per-file type directory (group 10, code-26 references); v75 storable `jsonpath` | Every shared v75 fixture decodes and re-encodes; corpus in memory, reopened-file and encrypted modes; encrypted cost/EXPLAIN transcript against pinned Go |
-| SQL | Enums, domains, array typmods, `bpchar`, signed-scale and wide decimals, virtual generated columns, materialized views, `time`, GIN/GiST follow-ons, layout classes and host types (inet/cidr and the layouts test extension, typmods, class rules, custom keys, host functions, operators, aggregates, casts), host/built-in array unification, unknown polymorphic arguments, common-type literals | Same |
+| SQL | Enums, domains, array typmods, `bpchar`, signed-scale and wide decimals, virtual generated columns, materialized views, `time`, GIN/GiST follow-ons, layout classes and host types (inet/cidr and the layouts test extension, typmods, class rules, custom keys, host functions, operators, aggregates, casts), host/built-in array unification, flat `ARRAY[…]` elements unified by `COALESCE`'s rule, unknown polymorphic arguments, common-type literals | Same |
 | Planner and cost | First-use subqueries, transaction-stable `now()`, body folds, PK `index_fetch` descents (a range term is half-open, so `BETWEEN x AND x` is a range), the LIMIT order statistic, the partial-index prover, the backward index walk, DISTINCT ON, the IN-list expansion bound, the wider safe-conjunct gate, owner-relation join-filter statistics | Same |
+| Unavailable host types | A file whose type directory names a host type the handle has not registered, or registered differently, opens (host-types.md §9). Each such entry binds a placeholder that keeps the recorded identity and is written back unchanged. A reference to its column, or a `*` that expands one, is `XX002` naming the reason. So is any write, `CREATE INDEX`, `REINDEX` or `ALTER TABLE` of its table, except an ALTER that only drops such columns. A GiST tree over it is rebuilt from its leaves with empty interior bounds. A later handle with the type registered rebuilds the tree, treating an empty bound as covering. Custom-key `ANALYZE` facts are read without their keys | Per-core `host-unavailable` checks mirroring Rust's `inet_reopen_verdict`, `host_type_version_mismatch`, `host_type_layout_mismatch`, `host_type_on_attached_file` and Go's typmod case, plus a custom-key facts case |
 | Large values | Chains kept by `ON CONFLICT DO UPDATE`, by an `ALTER TABLE` rewrite, and by a committed root leaf re-read as written (large-values.md §15.2) | `backup.process.toml` image counts; host suite |
 | Host API | Change notifications: `data_version`, the commit hook and `CommitEvent` (change-notifications.md), page-service protocol v2 (`commit_end` table sets, `watch_commits`, `commit_notice`, check C, the 256-notice fold), a `hello` answered only after a client commit's finish (README §3.1) | Per-core `change-notifications` checks mirroring Rust's; process corpus (`change_notifications.process.toml`); every saved simulation regression |
 | Simulator | `revoke [commit]`, `verify_live` (accepted; C# has no live-page walk), the commit-event oracle, the stale-key host reopen, inet/layouts in every opening, the reconnect-past-maintenance commit oracle, notices written by the publishing thread in connection-id order | Saved regressions exact against pinned Go |
 
 Not ported, with the reason each is still open:
 
-- **An unavailable host type** (host-types.md §9). A file whose type directory names a host type
-  the handle has not registered, or has registered differently, still fails to open, `XX001`.
-  The spec opens it and defers the failure to each use: a placeholder type, `XX002` on any
-  reference to or write of such a column, GiST interiors written with empty bounds, and ANALYZE
-  facts read without keys. That is a feature of its own, which no pinned corpus file or saved
-  simulation regression exercises.
+- **The integrity check's `missing_host_type` skip.** The C# core has no integrity-check API, so
+  §9's integrity clause has nothing to attach to.
 - **`verify_live`.** The C# core has no reachability walk inside a commit, so the header is
   accepted and ignored. `service-revoked-commit-read.sim` still matches Go exactly.
 

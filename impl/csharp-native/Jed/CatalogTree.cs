@@ -96,11 +96,20 @@ internal static class CatalogTree
     {
         if (entries.Length == 0 || !entries[0].Key.AsSpan().SequenceEqual(DatabaseKey)) throw StorageFormat.Corrupt("missing catalog database entry");
         if (entries[0].Body.Length != 0) throw StorageFormat.Corrupt("nonempty catalog database entry");
-        var builder = new CatalogBuilder();
-        var definitions = new List<CatalogTable>(); var states = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         // format.md v74: the type directory (group 10, last in key order) resolves first.
         var directory = TypeDirectory.Read(entries.Skip(1).Where(entry => entry.Key[0] == 10)
             .Select(entry => (ParseKey(entry.Key).Name, entry.Body)), hosts ?? HostRegistry.Current.Value);
+        // host-types.md §9: a verdict the references decide binds a placeholder; read once more with it.
+        while (true)
+        {
+            var parsed = Parse(entries, meta, encrypted, directory);
+            if (!directory.ApplyUseVerdicts()) return parsed;
+        }
+    }
+    private static CatalogBuilder Parse(CatalogEntry[] entries, StorageMeta meta, bool encrypted, TypeDirectory directory)
+    {
+        var builder = new CatalogBuilder();
+        var definitions = new List<CatalogTable>(); var states = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         for (var i = 1; i < entries.Length; i++)
         {
             var (group, name, suffix) = ParseKey(entries[i].Key);

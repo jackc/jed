@@ -20,6 +20,8 @@ internal static class HostTypmods
     /// <summary>The class of a use (host-types.md §8): rule(typmod) at a use with a typmod, else the registered class.</summary>
     internal static HostClass UseClass(HostType host, int? typmod)
     {
+        // host-types.md §9: an unavailable type's use keeps the class the file recorded for it.
+        if (host.Unavailable is not null) return typmod is { } recorded && host.RecordedPairs.TryGetValue(recorded, out var pair) ? pair : host.Class;
         if (typmod is not { } t || host.ClassRule is null) return host.Class;
         var rule = host.ClassRule(t);
         var fits = host.Class.IsInteger ? rule.IsInteger : host.Class.IsBytes && (rule.Kind == HostClassKind.Varbytes || rule.Kind == HostClassKind.Bytes && rule.Width is >= 1 and <= 255);

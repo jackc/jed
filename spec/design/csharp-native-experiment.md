@@ -1,19 +1,19 @@
 # Native C# core experiment
 
 **Sync to master, 2026-12-08.** The maintainer asked that every experimental core be
-brought up to master `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, **format v75**.
+brought up to master `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, **format v75**.
 `baseline.json` pins that revision, the catalogs were regenerated from it, and every
-behavior-changing commit in `637bd3e7a..c7d5df45b` was ported from the spec. That covers
+behavior-changing commit in `637bd3e7a..6788ec9b6` was ported from the spec. That covers
 the storage formats v57–v75 (through the per-file type directory, one-bit booleans and
 storable `jsonpath`) and the SQL surface they carry: enums, domains, array typmods,
 `bpchar`, wide decimals, virtual generated columns, materialized views and `time`. It also
-covers layout classes and host types, the GIN and GiST follow-ons, the planner, estimator
-and cost changes, large-value chain keeping, change notifications with page-service
-protocol v2, and the simulator's new steps and oracles. One spec feature is not ported:
-opening a file whose host type is unavailable (host-types.md §9).
-[csharp-native-scope.md](csharp-native-scope.md) gives the reason, and
-[VERIFICATION.md](../../impl/csharp-native/VERIFICATION.md) records the counts. The
-2026-12-01 entry below is historical.
+covers layout classes and host types, including opening a file whose host type is
+unavailable (host-types.md §9). The rest is the GIN and GiST follow-ons, flat `ARRAY[…]`
+unification, the planner, estimator and cost changes, large-value chain keeping, change
+notifications with page-service protocol v2, and the simulator's new steps and oracles.
+[csharp-native-scope.md](csharp-native-scope.md) lists the two clauses that have nothing to
+attach to in this core, and [VERIFICATION.md](../../impl/csharp-native/VERIFICATION.md)
+records the counts. The 2026-12-01 entry below is historical.
 
 **Sync to master, 2026-12-01.** The maintainer asked that every experimental core
 be brought up to the supported cores. The C# core now targets

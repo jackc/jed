@@ -75,6 +75,11 @@ internal sealed class TypeDirectory
         var name = NameOf(scalar);
         if (!byName.TryGetValue(name, out var entry)) byName.Add(name, entry = new(name, scalar));
         // A typmod whose class-rule class is not the entry's class is a pair (layout-classes.md §13.7 7i).
+        if (scalar.Host is { Unavailable: not null } placeholder)
+        {
+            if (typmod >= 0 && placeholder.RecordedPairs.TryGetValue(typmod, out var recorded)) entry.Pairs[typmod] = recorded;
+            return;
+        }
         if (scalar.Host is { ClassRule: not null } host && typmod >= 0 && HostTypmods.UseClass(host, typmod) is var use && use != host.Class)
             entry.Pairs[typmod] = use;
     }
@@ -145,6 +150,23 @@ internal sealed class TypeDirectory
     internal static byte[] Body(Entry entry)
     {
         var writer = new WireWriter();
+        if (entry.Type.Host is { Unavailable: not null } placeholder)
+        {
+            // host-types.md §9: an unavailable entry is written back as the file recorded it.
+            writer.String(placeholder.ComponentId); writer.U32(placeholder.Version);
+            writer.Byte((byte)placeholder.Class.Kind); if (placeholder.Class.Kind == HostClassKind.Bytes) writer.Byte((byte)placeholder.Class.Width);
+            writer.Byte((byte)((placeholder.RecordedFlags & ~0x20) | (entry.Pairs.Count != 0 ? 0x20 : 0)));
+            if (entry.Pairs.Count != 0)
+            {
+                writer.U16((ushort)entry.Pairs.Count);
+                foreach (var (typmod, use) in entry.Pairs)
+                {
+                    writer.U32((uint)typmod); writer.Byte((byte)use.Kind);
+                    if (use.Kind == HostClassKind.Bytes) writer.Byte((byte)use.Width);
+                }
+            }
+            return writer.ToArray();
+        }
         if (entry.Type.Host is { } host)
         {
             writer.String(host.ComponentId); writer.U32(host.Version);
@@ -171,7 +193,17 @@ internal sealed class TypeDirectory
     }
 
     // ---- reading --------------------------------------------------------------------------
-    internal sealed record Resolved(string Name, SqlType Type, int[] PairTypmods);
+    internal sealed record Resolved(string Name, SqlType Type, int[] PairTypmods)
+    {
+        // The entry's recorded identity, for a placeholder (host-types.md §9).
+        internal string Component { get; init; } = "";
+        internal uint Version { get; init; }
+        internal HostClass Class { get; init; }
+        internal byte ClassCode { get; init; }
+        internal byte Flags { get; init; }
+        internal Dictionary<int, HostClass> Pairs { get; init; } = [];
+        internal SqlType Placeholder(string reason) => HostType.Placeholder(Name, Component, Version, Class, Flags, Pairs, reason).Type;
+    }
     private readonly List<Resolved> read = [];
     private readonly HashSet<int> used = [];
     private readonly Dictionary<int, HashSet<int>> usedTypmods = [];
@@ -205,27 +237,48 @@ internal sealed class TypeDirectory
                 }
             }
             reader.Finish();
+            var entry = new Resolved(name, SqlType.Unknown, pairs.Select(pair => pair.Typmod).ToArray())
+            {
+                Component = component, Version = version, ClassCode = classCode, Flags = (byte)flags,
+                Class = classCode is 0 or 1 or 2 or 3 or 4 or 7 ? new HostClass((HostClassKind)classCode, width) : default,
+                Pairs = pairs.ToDictionary(pair => pair.Typmod, pair => pair.Class),
+            };
+            var gist = (flags & 0x40) != 0;
             SqlType type;
             if (component.Length == 0)
             {
                 var preload = PreloadOf(name);
-                if (preload is null || version != 1 || preload.Class != classCode || preload.Width != width || preload.Flags != flags)
-                    throw new SqlException(SqlStates.DataCorrupted, $"type {name} in the file's type directory is not available");
-                type = ScalarCatalog.Facts.First(fact => fact.Type.Kind == preload.Kind).Type;
+                if (preload is not null && version == 1 && preload.Class == classCode && preload.Width == width && preload.Flags == flags && pairs.Count == 0)
+                    type = ScalarCatalog.Facts.First(fact => fact.Type.Kind == preload.Kind).Type;
+                else
+                {
+                    // host-types.md §9: a preloaded entry that does not match the running jed is unavailable,
+                    // and one whose class no host type could claim fails the open.
+                    var reason = preload is null ? "it is not a type of this version of jed"
+                        : version != 1 ? $"the database was written with version {version}, but version 1 is preloaded"
+                        : $"the database was written with layout {HostType.LayoutName(classCode, width, gist, kind)}, but layout {HostType.LayoutName(preload.Class, preload.Width, false, preload.Flags & 0x1F)} is preloaded";
+                    if (classCode is not (0 or 1 or 2 or 3 or 4 or 7)) throw new SqlException(SqlStates.CollationVersionMismatch, $"type \"{name}\" is not available: {reason}");
+                    type = entry.Placeholder(reason);
+                }
             }
             else
             {
                 if (!HostType.ValidName.IsMatch(name) || name.Length > 63 || PreloadOf(name) is not null || classCode is 5 or 6 or 8 or 9 or 10)
                     throw StorageFormat.Corrupt("invalid host type directory entry");
                 var host = hosts?.Find(name);
-                var expectedKind = host is null ? -1 : host.CustomKey is not null ? 0x07 : host.IsNotComparable ? 0x18 : 0;
-                if (host is null || host.ComponentId != component || host.Version != version || (byte)host.Class.Kind != classCode ||
-                    (classCode == 7 && host.Class.Width != width) || expectedKind != kind || ((flags & 0x40) != 0) != (host.GistOpclass is not null || host.Gist is not null) ||
-                    pairs.Any(pair => HostTypmods.UseClass(host, pair.Typmod) != pair.Class))
-                    throw new SqlException(SqlStates.DataCorrupted, $"host type {name} is not available");
-                type = host.Type;
+                var registeredKind = host is null ? -1 : host.CustomKey is not null ? 0x07 : host.IsNotComparable ? 0x18 : 0;
+                var registeredGist = host is not null && (host.GistOpclass is not null || host.Gist is not null);
+                string? reason = null;
+                if (host is null) reason = "it is not registered";
+                else if (host.ComponentId != component || host.Version != version)
+                    reason = $"the database was written with component \"{component}\" version {version}, but component \"{host.ComponentId}\" version {host.Version} is registered";
+                else if ((byte)host.Class.Kind != classCode || classCode == 7 && host.Class.Width != width || registeredKind != kind || registeredGist != gist)
+                    reason = $"the database was written with layout {HostType.LayoutName(classCode, width, gist, kind)}, but layout {HostType.LayoutName((byte)host.Class.Kind, host.Class.Width, registeredGist, registeredKind)} is registered";
+                else foreach (var (typmod, pairClass) in pairs)
+                    if (UseMismatch(host, typmod, pairClass) is { } mismatch) { reason = mismatch; break; }
+                type = reason is null ? host!.Type : entry.Placeholder(reason);
             }
-            directory.read.Add(new(name, type, pairs.Select(pair => pair.Typmod).ToArray()));
+            directory.read.Add(entry with { Type = type });
         }
         return directory;
     }
@@ -247,7 +300,9 @@ internal sealed class TypeDirectory
         if (typmod == -1) return new(scalar);
         if (scalar.Host is { } host)
         {
-            if (!host.HasTypmod) throw StorageFormat.Corrupt("typmod on a host type without one");
+            // host-types.md §9: a typmod on a type registered without one makes the entry unavailable
+            // (decided once every reference is read); an unavailable type keeps its recorded typmod.
+
             return new(scalar) { Typmod = typmod };
         }
         switch (scalar.Kind)
@@ -298,6 +353,8 @@ internal sealed class TypeDirectory
             {
                 if (reader.Byte() != ScalarCode) throw StorageFormat.Corrupt("invalid range element type");
                 var (scalar, typmod) = ReadScalar(ref reader);
+                // host-types.md §9: a range over an unavailable type cannot be represented.
+                if (scalar.Host is { Unavailable: not null } unavailable && unavailable.ComponentId.Length == 0) throw unavailable.UnavailableError();
                 if (typmod != -1 || scalar.IsHost || !RangeElements.Contains(scalar.Kind)) throw StorageFormat.Corrupt("invalid range element type");
                 var range = RangeCatalog.Facts.First(fact => fact.Element.Kind == scalar.Kind);
                 return new(SqlType.Range(range.Element));
@@ -309,6 +366,37 @@ internal sealed class TypeDirectory
             }
             default: throw StorageFormat.Corrupt("invalid type code");
         }
+    }
+    // host-types.md §9: the reason a use of registered type `host` with `typmod`, recorded in class
+    // `recorded`, makes the type unavailable, or null when the registration gives that class.
+    private static string? UseMismatch(HostType host, int typmod, HostClass recorded)
+    {
+        if (!host.HasTypmod) return "the database was written with a type modifier, but the registered type takes none";
+        HostClass? use;
+        try { use = HostTypmods.UseClass(host, typmod); } catch (SqlException) { use = null; }
+        if (use == recorded) return null;
+        var shown = use ?? host.Class;
+        var gist = host.GistOpclass is not null || host.Gist is not null; var kind = host.CustomKey is not null ? 0x07 : host.IsNotComparable ? 0x18 : 0;
+        return $"the database was written with layout {HostType.LayoutName((byte)recorded.Kind, recorded.Width, gist, kind)}, but layout {HostType.LayoutName((byte)shown.Kind, shown.Width, gist, kind)} is registered";
+    }
+    // host-types.md §9: after every reference is read, a registered entry whose typmod uses the
+    // registration would store in another class becomes unavailable. True when an entry changed, so
+    // the catalog is read again with the placeholder bound.
+    internal bool ApplyUseVerdicts()
+    {
+        var changed = false;
+        for (var i = 0; i < read.Count; i++)
+        {
+            if (read[i].Type.Host is not { Unavailable: null } host || read[i].Component.Length == 0) continue;
+            if (!usedTypmods.TryGetValue(i, out var typmods)) continue;
+            foreach (var typmod in typmods.Order())
+            {
+                var recorded = read[i].Pairs.TryGetValue(typmod, out var pair) ? pair : read[i].Class;
+                if (UseMismatch(host, typmod, recorded) is { } reason) { read[i] = read[i] with { Type = read[i].Placeholder(reason) }; changed = true; break; }
+            }
+        }
+        used.Clear(); usedTypmods.Clear();
+        return changed;
     }
     // format.md: an entry no reference uses, or a pair for a typmod no reference uses, is XX001.
     internal void VerifyUsed()
