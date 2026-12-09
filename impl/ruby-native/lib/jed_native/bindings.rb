@@ -562,6 +562,11 @@ module JedNative
         expression(right, scope, 'text') if right[:kind] == :param && !known?(rt)
         return 'jsonb'
       end
+      # jsonb @? / @@ take a jsonpath on the right (json.md): not the left's type.
+      if %w[@? @@].include?(op) && lt == 'jsonb'
+        expression(right, scope, 'jsonpath') if right[:kind] == :param
+        return 'boolean'
+      end
       numeric = %w[i16 i32 i64 decimal f32 f64]
       if left[:kind] == :literal && left[:untyped] && !%i[literal param].include?(right[:kind]) && numeric.include?(lt) && numeric.include?(rt) && !(lt == 'decimal' && Types::INTEGER_BITS.key?(rt))
         lt = rt
