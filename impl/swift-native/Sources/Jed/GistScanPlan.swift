@@ -15,6 +15,8 @@ internal struct GistScanPlan {
     /// The partial predicate's conjuncts that read no key column, which narrow
     /// the estimate (gist.md §5.1).
     var partialConjuncts: [ResolvedExpression] = []
+    /// The resolved partial predicate (an INL sibling bound checks it by the join rule).
+    var partialPredicate: ResolvedExpression?
     var column: Int { components[0].column }
     var opclass: GistOpclass { components[0].opclass }
     var operand: ResolvedExpression { components[0].operand }
@@ -65,7 +67,9 @@ internal struct GistScanPlan {
                 return !found
             }
         }
-        return GistScanPlan(index: index, tree: tree, components: components, partialConjuncts: conjuncts)
+        var plan = GistScanPlan(index: index, tree: tree, components: components, partialConjuncts: conjuncts)
+        plan.partialPredicate = partial
+        return plan
     }
 
     private static func match(column: Int, opclass: GistOpclass, predicate: ResolvedExpression?,

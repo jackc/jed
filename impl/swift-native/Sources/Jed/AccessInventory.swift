@@ -266,11 +266,11 @@ internal enum AccessInventory {
                 }
             } catch { continue }
             // A partial GiST index serves a read only when the WHERE implies its
-            // predicate (gist.md §5.1); an INL sibling follows the join rule.
+            // predicate (gist.md §5.1); an INL sibling also passes the join rule.
             guard let plan = GistScanPlan.resolve(index: index, tree: tree, predicate: predicate,
                     types: store.tree.types, allowOuter: allowOuter, subqueryOperands: subqueryOperands,
                     partial: partial, implied: { required in
-                        allowOuter || PredicateImplication.implies(predicate.map { [$0] } ?? [], predicate: required, parameter: {
+                        PredicateImplication.implies(predicate.map { [$0] } ?? [], predicate: required, parameter: {
                             PlanningProbe.parameter($0, parameters: settings.planningParameters, probe: settings.planningProbe)
                         })
                     }) else { continue }

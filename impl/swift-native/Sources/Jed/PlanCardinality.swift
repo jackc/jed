@@ -235,6 +235,13 @@ internal struct PlanCardinality {
                let selected = try original.statistical(part, input: population) {
                 return isNull(part.value) ? 0 : max(0, count - selected)
             }
+            // NOT of a bare boolean column: its non-NULL rows minus the TRUE rows.
+            if case .column(let slot) = value.node, value.type?.type == .scalar(.boolean), let count = nonnull(slot),
+               let selected = try original.statistical(Comparison(slot: slot, operation: "=",
+                   value: ResolvedExpression(type: value.type, node: .constant(.boolean(true)), position: 0),
+                   type: value.type ?? TypeDescriptor(.scalar(.boolean))), input: population) {
+                return max(0, count - selected)
+            }
             return nil
         default: return nil
         }

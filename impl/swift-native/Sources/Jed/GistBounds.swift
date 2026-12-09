@@ -18,11 +18,12 @@ internal struct GistOpclass: Sendable {
         switch type.type {
         case .range(let element): _ = try ValueCodec.rangeElement(element); scalarWidth = nil
         case .scalar(.i16): scalarWidth = 2
-        case .scalar(.i32), .scalar(.date): scalarWidth = 4
-        case .scalar(.i64), .scalar(.timestamp), .scalar(.timestamptz), .scalar(.time): scalarWidth = 8
+        case .scalar(.i32), .scalar(.date), .scalar(.f32): scalarWidth = 4
+        case .scalar(.i64), .scalar(.timestamp), .scalar(.timestamptz), .scalar(.time), .scalar(.f64): scalarWidth = 8
         case .scalar(.boolean): scalarWidth = 1
-        case .scalar(.uuid): scalarWidth = 16
-        case .scalar(.text), .scalar(.bpchar), .scalar(.bytea), .scalar(.decimal), .scalar(.interval):
+        // The interval key is its 128-bit span (encoding.md §2.10).
+        case .scalar(.uuid), .scalar(.interval): scalarWidth = 16
+        case .scalar(.text), .scalar(.bpchar), .scalar(.bytea), .scalar(.decimal):
             throw JedError("0A000", "GiST operator class is not supported yet for \(type.type.name)")
         default: throw JedError("42704", "type \(type.type.name) has no default GiST operator class")
         }

@@ -28,7 +28,7 @@ internal enum RelationAccess {
         let predicate = QueryEstimate.and(QueryEstimate.conjuncts(own) + QueryEstimate.conjuncts(post))
         return try inventory(plan, predicate: predicate, allowOuter: true, includeScanFilter: false, context: context).filter { candidate in
             guard candidate.usesOuter else { return false }
-            guard let required = candidate.orderedDefinition?.predicate else { return true }
+            guard let required = candidate.orderedDefinition?.predicate ?? candidate.gist?.partialPredicate else { return true }
             return PredicateImplication.inlAdmissible(on: own, whereFilter: post, predicate: required)
         }
     }

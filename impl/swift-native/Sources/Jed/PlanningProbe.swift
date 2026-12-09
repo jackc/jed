@@ -52,9 +52,15 @@ internal final class PlanningProbe {
         case .constant(.composite): return false
         case .constant, .parameter: return true
         case .convert(let child, let target):
-            return child.type?.type == target.type && literal(child)
+            return child.type?.type == target.type && literal(child) || integerToDecimal(child, target) != nil
         default: return false
         }
+    }
+    /// An integer literal typed to a decimal column (a stored predicate keeps
+    /// it as written) reads as the exact decimal it converts to.
+    private static func integerToDecimal(_ child: ResolvedExpression, _ target: TypeDescriptor) -> SQLValue? {
+        guard target.type == .scalar(.decimal), target.decimal == nil, case .constant(.integer(let value)) = child.node else { return nil }
+        return .decimal(SQLDecimal(value))
     }
     static func known(_ expression: ResolvedExpression, parameters: [SQLValue]?, probe: PlanningProbe?) -> SQLValue? {
         switch expression.node {
@@ -62,6 +68,7 @@ internal final class PlanningProbe {
         case .constant(let value): return value
         case .parameter(let number): return parameter(number, parameters: parameters, probe: probe)
         case .convert(let child, let target):
+            if let value = integerToDecimal(child, target) { return value }
             return child.type?.type == target.type ? known(child, parameters: parameters, probe: probe) : nil
         default: return nil
         }
