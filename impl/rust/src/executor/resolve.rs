@@ -895,6 +895,7 @@ pub(crate) fn resolve_bytea_concat(
             args: vec![a, b],
             result: ScalarType::Bytea,
             immutable: true,
+            volatile: false,
         },
         ResolvedType::bytea(),
     ))
@@ -945,6 +946,7 @@ fn resolve_text_concat(
             args: vec![a, b],
             result: ScalarType::Text,
             immutable: true,
+            volatile: false,
         },
         ResolvedType::Text,
     ))

@@ -9,7 +9,8 @@
 
 import type { BinaryOp } from "./ast.ts";
 import { Decimal } from "./decimal.ts";
-import { flipCmp, type RExpr, rexprEqShifted } from "./executor.ts";
+import { type RExpr, rexprEqShifted } from "./executor.ts";
+import { flipCompare, negateCompare } from "./operator_facts.ts";
 import { paramValue } from "./plan_params.ts";
 import { BYTEA_HOST, type HostValue, hostCmp } from "./host_type.ts";
 import { compareTextC, type Value } from "./value.ts";
@@ -245,7 +246,7 @@ function comparisonAtom(w: RExpr): Atom | null {
       const r = constSrcOf(w.rhs);
       if (r !== null) return { operand: w.lhs, op, value: r, cOrder };
       const l = constSrcOf(w.lhs);
-      if (l !== null) return { operand: w.rhs, op: flipCmp(op) as CmpOp, value: l, cOrder };
+      if (l !== null) return { operand: w.rhs, op: flipCompare(op) as CmpOp, value: l, cOrder };
       return null;
     }
     case "column":
@@ -257,30 +258,12 @@ function comparisonAtom(w: RExpr): Atom | null {
       }
       if (inner.kind === "compare") {
         const a = comparisonAtom(inner);
-        return a === null ? null : { ...a, op: negateCmp(a.op) };
+        return a === null ? null : { ...a, op: negateCompare(a.op) as CmpOp };
       }
       return null;
     }
     default:
       return null;
-  }
-}
-
-// negateCmp is the operator whose result is the negation of op's for non-NULL operands.
-function negateCmp(op: CmpOp): CmpOp {
-  switch (op) {
-    case "eq":
-      return "ne";
-    case "ne":
-      return "eq";
-    case "lt":
-      return "ge";
-    case "le":
-      return "gt";
-    case "gt":
-      return "le";
-    case "ge":
-      return "lt";
   }
 }
 

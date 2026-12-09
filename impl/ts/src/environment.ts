@@ -396,11 +396,15 @@ export class EnvironmentBuilder {
   }
 
   // registerOperator binds a binary operator symbol, for operands of the given types, to a registered
-  // host function taking exactly (left, right) (extensibility.md §4.2.2). Built-in operators always
-  // resolve first. 42601 for a symbol that does not lex as one operator, 0A000 for one that cannot be
-  // overloaded (a comparison or pattern symbol),
-  // 42704 for an unknown type, 42883 when no such function is registered, 42723 when the operator is
-  // already registered or a built-in operator already accepts the operand types.
+  // host function taking exactly (left, right) (extensibility.md §4.2.2), with its declared
+  // commutator, negator and selectivity class (HostOperatorSpec). Built-in operators always resolve
+  // first. 42601 for a symbol that does not lex as one operator, 0A000 for one that cannot be
+  // overloaded (a comparison or pattern symbol), 42704 for an unknown type, 42883 when no such
+  // function is registered or the declared commutator or negator is not registered, 42723 when the
+  // operator is already registered or a built-in operator already accepts the operand types, 22023
+  // for an unknown selectivity class, and 42P13 when a declared fact contradicts itself (an operator
+  // as its own negator, a negator or selectivity class on an operator that does not return boolean,
+  // a commutator or negator already linked to another operator).
   registerOperator(spec: HostOperatorSpec): this {
     registerHostOperator(
       this.contents.hosts,

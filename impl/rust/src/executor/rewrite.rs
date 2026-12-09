@@ -820,6 +820,7 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
             args,
             result,
             immutable,
+            volatile,
         } => RExpr::ScalarFunc {
             func: *func,
             args: args
@@ -828,6 +829,7 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
                 .collect::<Option<Vec<_>>>()?,
             result: *result,
             immutable: *immutable,
+            volatile: *volatile,
         },
         RExpr::Casing { upper, arg } => RExpr::Casing {
             upper: *upper,
@@ -839,8 +841,9 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
             name,
             args,
             result,
-            op_right,
+            op,
             volatile,
+            cost,
             trap,
         } => RExpr::HostFunc {
             id: *id,
@@ -850,8 +853,9 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
                 .map(|a| map_pushdown_safe(a, column))
                 .collect::<Option<Vec<_>>>()?,
             result: result.clone(),
-            op_right: op_right.clone(),
+            op: op.clone(),
             volatile: *volatile,
+            cost: *cost,
             trap: *trap,
         },
         RExpr::ConstInt(v) => RExpr::ConstInt(*v),

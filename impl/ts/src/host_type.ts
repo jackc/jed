@@ -268,13 +268,38 @@ export interface HostCastSpec {
 
 // HostOperatorSpec is the registration a host passes to EnvironmentBuilder.registerOperator: the
 // binary `symbol` over (`left`, `right`) bound to the host function `function` taking exactly those
-// two types (extensibility.md §4.2.2).
+// two types (extensibility.md §4.2.2), with the planner facts PostgreSQL's CREATE OPERATOR declares
+// (builtin-registration.md §3.3 items 5, 6):
+//
+//   - `commutator` (PostgreSQL's COMMUTATOR): the operator symbol over (right, left) for which
+//     `a OP b` equals `b commutator a` for every a and b. The planner reads it to serve
+//     `constant OP column` as `column commutator constant` — a GiST operator class listing the
+//     commutator then bounds the scan. It must already be registered, unless it is this operator
+//     itself (the same symbol, left equal to right); registering this operator then records it as
+//     the commutator's commutator too, so only the later of a pair declares it.
+//   - `negator` (PostgreSQL's NEGATOR): the operator symbol over (left, right) for which
+//     `NOT (a OP b)` equals `a negator b` whenever both operands are non-NULL. Both operators must
+//     return boolean, and an operator cannot be its own negator. It must already be registered;
+//     registering this operator records it as the negator's negator too.
+//   - `selectivity`: the estimator class of a predicate `a OP b` (default "opaque"); only an
+//     operator returning boolean may declare another. It picks plans, never changes results.
+//
+// jed trusts the declarations: a false commutator can make an index scan miss rows.
 export interface HostOperatorSpec {
   symbol: string;
   function: string;
   left: string;
   right: string;
+  commutator?: string;
+  negator?: string;
+  selectivity?: OperatorSelectivity;
 }
+
+// OperatorSelectivity is an operator's estimator selectivity class (spec/design/estimator.md §4):
+// "opaque" (1/3, the default), "match" (PostgreSQL's DEFAULT_MATCH_SEL, 1/200: LIKE and the regular
+// expression operators) or "matching" (DEFAULT_MATCHING_SEL, 1/100: another matching operator, such
+// as containment or overlap).
+export type OperatorSelectivity = "opaque" | "match" | "matching";
 
 // Preload is what makes an entry one of jed's preloaded types (host-types.md §2.2): the catalog
 // family its intrinsic functions, operators and casts name, the family's scalar (the ScalarType the
@@ -1490,12 +1515,18 @@ export type HostCastEntry = {
   context: CastContext;
 };
 
-// HostOperatorEntry is a registered host operator (extensibility.md §4.2.2).
+// HostOperatorEntry is a registered host operator (extensibility.md §4.2.2) with its declared
+// planner facts (builtin-registration.md §3.3 items 5, 6): the symbols of its commutator (an operator
+// registered for (right, left)) and its negator (one registered for (left, right)), "" when it has
+// none, and its estimator selectivity class.
 export type HostOperatorEntry = {
   symbol: string;
   left: HostSig;
   right: HostSig;
   fn: number;
+  commutator: string;
+  negator: string;
+  selectivity: OperatorSelectivity;
 };
 
 // ---- names -----------------------------------------------------------------------------------
@@ -2340,10 +2371,14 @@ export function registerHostCast(
 
 // registerHostOperator binds a binary operator symbol (extensibility.md §4.2.2): 42601 for a symbol
 // that does not lex as one operator, 0A000 for one that cannot be overloaded, 42704 for an unknown
-// type, 42883 when no such function is registered, and 42723 when the operator is already registered
-// or a built-in operator already accepts the operand types. A host may bind a generic operator (a
-// symbol the grammar does not rank), or a ranked symbol whose built-in meaning an overload extends
-// (catalog.toml `overloadable_operators`) — never a closed comparison or pattern symbol.
+// type, 42883 when no such function is registered or the declared commutator or negator is not
+// registered, 42723 when the operator is already registered or a built-in operator already accepts
+// the operand types, 22023 for an unknown selectivity class, and 42P13 when a declared fact
+// contradicts itself (an operator as its own negator, a negator or selectivity class on an operator
+// that does not return boolean, a commutator or negator already linked to another operator). A
+// failed registration changes nothing. A host may bind a generic operator (a symbol the grammar does
+// not rank), or a ranked symbol whose built-in meaning an overload extends (catalog.toml
+// `overloadable_operators`) — never a closed comparison or pattern symbol.
 export function registerHostOperator(
   reg: HostRegistration,
   functions: readonly FnSig[],
@@ -2370,16 +2405,105 @@ export function registerHostOperator(
       `function ${o.function}(${sigName(l)}, ${sigName(r)}) does not exist`,
     );
   }
-  const dup = reg.operators.some(
-    (x) => x.symbol === symbol && sigEqual(x.left, l) && sigEqual(x.right, r),
-  );
-  if (dup || builtinOperatorAccepts(symbol, l, r)) {
+  if (hostOperatorIndex(reg, symbol, l, r) >= 0 || builtinOperatorAccepts(symbol, l, r)) {
     throw engineError(
       "duplicate_function",
       `operator ${symbol}(${sigName(l)}, ${sigName(r)}) already exists`,
     );
   }
-  reg.operators.push({ symbol, left: l, right: r, fn });
+  const selectivity = o.selectivity ?? "opaque";
+  if (selectivity !== "opaque" && selectivity !== "match" && selectivity !== "matching") {
+    throw engineError(
+      "invalid_parameter_value",
+      `operator ${symbol}: unknown selectivity class ${String(selectivity)}`,
+    );
+  }
+  const boolResult = (f: number): boolean => functions[f]!.result === "boolean";
+  const commutator = o.commutator ?? "";
+  const negator = o.negator ?? "";
+  if (!boolResult(fn)) {
+    if (negator !== "") {
+      throw engineError("invalid_function_definition", "only boolean operators can have negators");
+    }
+    if (selectivity !== "opaque") {
+      throw engineError(
+        "invalid_function_definition",
+        "only boolean operators can have restriction selectivity",
+      );
+    }
+  }
+  const entry: HostOperatorEntry = {
+    symbol,
+    left: l,
+    right: r,
+    fn,
+    commutator: "",
+    negator: "",
+    selectivity,
+  };
+  // The commutator and negator are validated before anything is recorded, so a failed registration
+  // changes nothing (PostgreSQL's link fill-in, pg_operator.c OperatorUpd, without shell operators).
+  let com = -1;
+  let neg = -1;
+  if (commutator !== "") {
+    const self = commutator === symbol && sigEqual(l, r);
+    if (!self) {
+      com = hostOperatorIndex(reg, commutator, r, l);
+      if (com < 0) {
+        throw engineError(
+          "undefined_function",
+          `operator does not exist: ${sigName(r)} ${commutator} ${sigName(l)}`,
+        );
+      }
+      const c = reg.operators[com]!.commutator;
+      if (c !== "") {
+        throw engineError(
+          "invalid_function_definition",
+          `commutator operator ${commutator} is already the commutator of operator ${c}`,
+        );
+      }
+    }
+    entry.commutator = commutator;
+  }
+  if (negator !== "") {
+    if (negator === symbol) {
+      throw engineError("invalid_function_definition", "operator cannot be its own negator");
+    }
+    neg = hostOperatorIndex(reg, negator, l, r);
+    if (neg < 0) {
+      throw engineError(
+        "undefined_function",
+        `operator does not exist: ${sigName(l)} ${negator} ${sigName(r)}`,
+      );
+    }
+    if (!boolResult(reg.operators[neg]!.fn)) {
+      throw engineError("invalid_function_definition", "only boolean operators can have negators");
+    }
+    const n = reg.operators[neg]!.negator;
+    if (n !== "") {
+      throw engineError(
+        "invalid_function_definition",
+        `negator operator ${negator} is already the negator of operator ${n}`,
+      );
+    }
+    entry.negator = negator;
+  }
+  if (com >= 0) reg.operators[com]!.commutator = symbol;
+  if (neg >= 0) reg.operators[neg]!.negator = symbol;
+  reg.operators.push(entry);
+}
+
+// hostOperatorIndex is the index of the host operator symbol over (left, right) in reg.operators, or
+// -1.
+export function hostOperatorIndex(
+  reg: HostRegistration,
+  symbol: string,
+  left: HostSig,
+  right: HostSig,
+): number {
+  return reg.operators.findIndex(
+    (x) => x.symbol === symbol && sigEqual(x.left, left) && sigEqual(x.right, right),
+  );
 }
 
 // remapSig re-points a host signature type through an entry map (freezing / thawing a registry).

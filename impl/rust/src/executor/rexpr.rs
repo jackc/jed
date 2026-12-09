@@ -1372,6 +1372,10 @@ pub(crate) enum RExpr {
         /// a hand-resolved name with no row — so it folds over constants (planner.md §3.7,
         /// builtin-registration.md D7). Recorded at resolve; `false` never folds.
         immutable: bool,
+        /// The resolved overload's catalog volatility is `volatile` (entropy, the per-call clock,
+        /// the sequence functions): such a call is never a plan-time constant (`rexpr_available`)
+        /// and never safe to discard (`discard_safe`, cost.md §6.1).
+        volatile: bool,
     },
     /// A **host-defined** scalar-function call (spec/design/extensibility.md §4.2 / §5.1) — the
     /// injection seam that reaches a host-registered kernel a compiled `match` on the closed
@@ -1389,12 +1393,16 @@ pub(crate) enum RExpr {
         args: Vec<RExpr>,
         result: crate::host_type::SigType,
         /// For a host OPERATOR (extensibility.md §4.2.2, rendered infix with `name` its symbol): the
-        /// declared type of its right operand, so a GiST match can check the operator's operand
-        /// types without the registry. `None` for a function call.
-        op_right: Option<Box<crate::host_type::SigType>>,
+        /// registered operator — its operand types, so a GiST match can check them without the
+        /// registry, and its declared commutator, negator and selectivity class, which the planner
+        /// and estimator read (builtin-registration.md §3.3 items 5, 6). `None` for a function call.
+        op: Option<Box<crate::host_type::HostOperatorEntry>>,
         /// The function is declared volatile, so the call is never a plan-time constant
-        /// (`rexpr_available`), as a volatile built-in is not.
+        /// (`rexpr_available`) nor safe to discard (`discard_safe`), as a volatile built-in is not.
         volatile: bool,
+        /// The function's declared per-call cost (`HostFunction::cost`), which the estimator counts
+        /// in place of one operator_eval (estimator.md §8.2).
+        cost: i64,
         /// The function's declared trap classification (`host_trap_class`: its `traps` /
         /// `preserves_equality`), recorded at resolve. Read only by the planner's safe-conjunct
         /// gate and body pushdown (planner.md §3.2, §3.5).

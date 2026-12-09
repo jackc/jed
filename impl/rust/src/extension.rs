@@ -1471,17 +1471,16 @@ impl ExtensionRegistry {
         Ok(())
     }
 
-    /// Register a host operator (spec/design/extensibility.md §4.2.2): `42601` for a symbol jed does
-    /// not lex, `0A000` for one that cannot be overloaded, `42704` for an unknown type, `42883` when
-    /// no function of exactly that signature is registered, and `42723` when the operator is already
-    /// registered or a built-in operator already accepts the operand types.
-    pub(crate) fn register_operator(
-        &mut self,
-        symbol: &str,
-        function: &str,
-        left: &str,
-        right: &str,
-    ) -> Result<()> {
+    /// Register a host operator (spec/design/extensibility.md §4.2.2) with its declared planner
+    /// facts (builtin-registration.md §3.3 items 5, 6): `42601` for a symbol jed does not lex,
+    /// `0A000` for one that cannot be overloaded, `42704` for an unknown type, `42883` when no
+    /// function of exactly that signature is registered or the declared commutator or negator is
+    /// not, `42723` when the operator is already registered or a built-in operator already accepts
+    /// the operand types, and `42P13` when a declared fact contradicts itself. The commutator and
+    /// negator are validated before anything is recorded, so a failed registration changes nothing
+    /// (PostgreSQL's link fill-in, pg_operator.c `OperatorUpd`, without shell operators).
+    pub(crate) fn register_operator(&mut self, o: crate::host_type::HostOperator) -> Result<()> {
+        let symbol = o.symbol.as_str();
         if !crate::host_type::lexed_binary_symbol(symbol) {
             return Err(EngineError::new(
                 SqlState::SyntaxError,
@@ -1494,43 +1493,101 @@ impl ExtensionRegistry {
                 format!("operator {symbol} cannot be overloaded"),
             ));
         }
-        let l = self.hosts.sig_type(left)?;
-        let r = self.hosts.sig_type(right)?;
+        let l = self.hosts.sig_type(&o.left)?;
+        let r = self.hosts.sig_type(&o.right)?;
         let sig = [l.clone(), r.clone()];
         let Some(func) = self
             .functions
             .iter()
-            .position(|f| f.name == function && f.signature_matches(&sig))
+            .position(|f| f.name == o.function && f.signature_matches(&sig))
         else {
             return Err(EngineError::new(
                 SqlState::UndefinedFunction,
                 format!(
-                    "function {function}({}, {}) does not exist",
+                    "function {}({}, {}) does not exist",
+                    o.function,
                     l.canonical_name(),
                     r.canonical_name()
                 ),
             ));
         };
-        let exists = || {
-            EngineError::new(
+        if self.hosts.operator_index(symbol, &l, &r).is_some()
+            || crate::executor::builtin_operator_accepts(symbol, &l, &r)
+        {
+            return Err(EngineError::new(
                 SqlState::DuplicateFunction,
                 format!(
                     "operator {symbol}({}, {}) already exists",
                     l.canonical_name(),
                     r.canonical_name()
                 ),
-            )
-        };
-        if self
-            .hosts
-            .operators
-            .iter()
-            .any(|o| o.symbol == symbol && o.left == l && o.right == r)
-        {
-            return Err(exists());
+            ));
         }
-        if crate::executor::builtin_operator_accepts(symbol, &l, &r) {
-            return Err(exists());
+        let invalid = |msg: String| EngineError::new(SqlState::InvalidFunctionDefinition, msg);
+        let bool_result =
+            |id: usize| self.functions[id].result == SigType::Scalar(ScalarType::Bool);
+        if !bool_result(func) {
+            if o.negator.is_some() {
+                return Err(invalid("only boolean operators can have negators".into()));
+            }
+            if o.selectivity != crate::host_type::Selectivity::Opaque {
+                return Err(invalid(
+                    "only boolean operators can have restriction selectivity".into(),
+                ));
+            }
+        }
+        let mut com = None;
+        if let Some(c) = &o.commutator {
+            let own = c == symbol && l == r;
+            if !own {
+                let Some(i) = self.hosts.operator_index(c, &r, &l) else {
+                    return Err(EngineError::new(
+                        SqlState::UndefinedFunction,
+                        format!(
+                            "operator does not exist: {} {c} {}",
+                            r.canonical_name(),
+                            l.canonical_name()
+                        ),
+                    ));
+                };
+                if let Some(prior) = &self.hosts.operators[i].commutator {
+                    return Err(invalid(format!(
+                        "commutator operator {c} is already the commutator of operator {prior}"
+                    )));
+                }
+                com = Some(i);
+            }
+        }
+        let mut neg = None;
+        if let Some(n) = &o.negator {
+            if n == symbol {
+                return Err(invalid("operator cannot be its own negator".into()));
+            }
+            let Some(i) = self.hosts.operator_index(n, &l, &r) else {
+                return Err(EngineError::new(
+                    SqlState::UndefinedFunction,
+                    format!(
+                        "operator does not exist: {} {n} {}",
+                        l.canonical_name(),
+                        r.canonical_name()
+                    ),
+                ));
+            };
+            if !bool_result(self.hosts.operators[i].func) {
+                return Err(invalid("only boolean operators can have negators".into()));
+            }
+            if let Some(prior) = &self.hosts.operators[i].negator {
+                return Err(invalid(format!(
+                    "negator operator {n} is already the negator of operator {prior}"
+                )));
+            }
+            neg = Some(i);
+        }
+        if let Some(i) = com {
+            self.hosts.operators[i].commutator = Some(symbol.to_string());
+        }
+        if let Some(i) = neg {
+            self.hosts.operators[i].negator = Some(symbol.to_string());
         }
         self.hosts
             .operators
@@ -1539,6 +1596,9 @@ impl ExtensionRegistry {
                 left: l,
                 right: r,
                 func,
+                commutator: o.commutator.clone(),
+                negator: o.negator.clone(),
+                selectivity: o.selectivity,
             });
         Ok(())
     }

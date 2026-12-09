@@ -707,20 +707,29 @@ fn builtin_cast_array_element_admission() {
     }
 }
 
-/// An uncorrelated subquery whose body casts an array element by element through a registered
-/// cast's function is not attempt-safe, as one holding the scalar cast is not (cost.md §6.1,
-/// host-types.md §5.2): the cast runs host code a discarded columnar attempt could not take back.
+/// An uncorrelated subquery whose body casts through a registered cast's function — element by
+/// element or as the scalar cast — is attempt-safe exactly when that function is not volatile
+/// (cost.md §6.1, builtin-registration.md §3.3 item 4): a volatile function's effect could not be
+/// taken back by a discarded columnar attempt; a non-volatile one's is only wasted work.
 #[test]
 fn builtin_cast_array_element_attempt() {
     use crate::executor::{QueryPlan, RExpr};
-    let mut db = crate::Engine::new();
-    db.set_environment(builtin_cast_env(true, 1));
-    for q in [
-        "CREATE TABLE t (id i64 PRIMARY KEY, b boolean, ba boolean[])",
-        "INSERT INTO t VALUES (1, true, '{t,f}')",
-    ] {
-        crate::execute(&mut db, q).unwrap_or_else(|e| panic!("setup {q:?}: {}", e.message));
-    }
+    let volatile_env = Environment::builder()
+        .register_function(HostFunction::new(
+            "bool_to_decimal",
+            vec!["bool"],
+            "decimal",
+            Box::new(|_: &[Value]| Ok(Value::Decimal(Decimal::from_i64(0)))),
+        ))
+        .unwrap()
+        .register_cast(
+            "boolean",
+            "decimal",
+            "bool_to_decimal",
+            CastContext::Explicit,
+        )
+        .unwrap()
+        .build();
     // The attempt-safety of the first subquery node in a resolved expression.
     fn find(e: &RExpr) -> Option<bool> {
         match e {
@@ -731,21 +740,38 @@ fn builtin_cast_array_element_attempt() {
                 .find_map(find),
         }
     }
-    for (sql, safe) in [
-        ("SELECT (SELECT ba FROM t WHERE id = 1)", true),
-        ("SELECT (SELECT b::decimal FROM t WHERE id = 1)", false),
-        ("SELECT (SELECT ba::decimal[] FROM t WHERE id = 1)", false),
-        ("SELECT (SELECT ba::text[] FROM t WHERE id = 1)", true),
-    ] {
-        let stmt = crate::parser::Parser::parse_sql(sql).unwrap();
-        let plan = db
-            .plan_explain_inner(&stmt)
-            .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
-        let QueryPlan::Select(sel) = plan else {
-            panic!("{sql}: not a SELECT plan");
-        };
-        let got = sel.projections.iter().find_map(find);
-        assert_eq!(got, Some(safe), "{sql}: the subquery's attempt_safe");
+    for (env, volatile) in [(builtin_cast_env(true, 1), false), (volatile_env, true)] {
+        let mut db = crate::Engine::new();
+        db.set_environment(env);
+        for q in [
+            "CREATE TABLE t (id i64 PRIMARY KEY, b boolean, ba boolean[])",
+            "INSERT INTO t VALUES (1, true, '{t,f}')",
+        ] {
+            crate::execute(&mut db, q).unwrap_or_else(|e| panic!("setup {q:?}: {}", e.message));
+        }
+        for (sql, safe) in [
+            ("SELECT (SELECT ba FROM t WHERE id = 1)", true),
+            ("SELECT (SELECT b::decimal FROM t WHERE id = 1)", !volatile),
+            (
+                "SELECT (SELECT ba::decimal[] FROM t WHERE id = 1)",
+                !volatile,
+            ),
+            ("SELECT (SELECT ba::text[] FROM t WHERE id = 1)", true),
+        ] {
+            let stmt = crate::parser::Parser::parse_sql(sql).unwrap();
+            let plan = db
+                .plan_explain_inner(&stmt)
+                .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+            let QueryPlan::Select(sel) = plan else {
+                panic!("{sql}: not a SELECT plan");
+            };
+            let got = sel.projections.iter().find_map(find);
+            assert_eq!(
+                got,
+                Some(safe),
+                "{sql} (volatile {volatile}): the subquery's attempt_safe"
+            );
+        }
     }
 }
 
@@ -800,7 +826,7 @@ fn host_json_family_signatures() {
             .unwrap();
     }
     let b = b
-        .register_operator("+", "jb_plus", "jsonb", "i64")
+        .register_operator(jed::HostOperator::new("+", "jb_plus", "jsonb", "i64"))
         .unwrap()
         .register_aggregate(
             jed::HostAggregate::new(

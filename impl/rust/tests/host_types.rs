@@ -151,9 +151,14 @@ fn generic_operator_messages() {
         ("=", "ERROR 0A000: operator = cannot be overloaded"),
         ("~~", "ERROR 0A000: operator ~~ cannot be overloaded"),
     ] {
-        let got = match jed::hostext::layouts::register(Environment::builder())
-            .and_then(|b| b.register_operator(sym, "ord_distance", "ord64", "ord64"))
-        {
+        let got = match jed::hostext::layouts::register(Environment::builder()).and_then(|b| {
+            b.register_operator(jed::HostOperator::new(
+                sym,
+                "ord_distance",
+                "ord64",
+                "ord64",
+            ))
+        }) {
             Ok(_) => String::new(),
             Err(e) => format!("ERROR {}: {}", e.code(), e.message),
         };
@@ -303,7 +308,9 @@ fn host_type_registration_errors() {
         ("+", "i32_add", "i32", "i32", "42723"),
         ("@>", "bytea_has", "bytea", "bytea", ""),
     ] {
-        let res = b.clone().register_operator(sym, func, l, r);
+        let res = b
+            .clone()
+            .register_operator(jed::HostOperator::new(sym, func, l, r));
         let got = res
             .as_ref()
             .err()
@@ -1341,7 +1348,7 @@ fn bytea_is_a_preloaded_type() {
         );
         b = b.register_function(f).unwrap();
         b = b
-            .register_operator("+", &format!("{ty}_op"), ty, ty)
+            .register_operator(jed::HostOperator::new("+", format!("{ty}_op"), ty, ty))
             .unwrap_or_else(|e| panic!("register_operator(+, {ty}, {ty}) = {e:?}"));
     }
     // A cast between bytea and uuid is between two built-in types, and the pair has one already

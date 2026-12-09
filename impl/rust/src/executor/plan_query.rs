@@ -1522,7 +1522,7 @@ impl Engine {
                 // An array converts element-wise through the cast (§5.3 "Arrays of host types").
                 if let Some(Some(c)) = host_array_elem_cast(registry, t, &common) {
                     conv[k] = SetopConvert::ArrayCast(c.func);
-                    ptypes.attempt_unsafe = true;
+                    note_host_call(ptypes, registry, c.func);
                 }
                 continue;
             }
@@ -1530,7 +1530,7 @@ impl Engine {
                 && let Some(c) = host_implicit_cast(registry, t, &common)
             {
                 conv[k] = SetopConvert::Cast(c.func);
-                ptypes.attempt_unsafe = true;
+                note_host_call(ptypes, registry, c.func);
             }
         }
         let [lc, rc] = conv;

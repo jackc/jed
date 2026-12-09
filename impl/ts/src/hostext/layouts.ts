@@ -298,6 +298,16 @@ function functions(): Fn[] {
     }
     return intValue(m);
   });
+  // ord_near(a, b): whether two ords are at most 1 apart. Bound to the operator `##`, which declares
+  // itself its commutator and PostgreSQL's match selectivity (builtin-registration.md §3.3 items 5,
+  // 6).
+  add("ord_near", ["ord64", "ord64"], "bool", (args) => {
+    const d = hostIntArg(args[0]!) - hostIntArg(args[1]!);
+    return boolValue(d >= -1n && d <= 1n);
+  });
+  // ord_heavy(a): ord_value with a declared cost of 25 per call, which the estimator and the conjunct
+  // order count (builtin-registration.md §3.3 item 5).
+  add("ord_heavy", ["ord64"], "i64", (args) => intValue(hostIntArg(args[0]!)));
   for (const name of ["hex3", "hex8", "hex16"]) {
     add(name, ["bytea"], name, (args) => {
       const v = args[0]!;
@@ -610,8 +620,9 @@ function componentOf(name: string, args: string[]): string {
 // registerLayouts adds the fourteen types, their functions, json_size, jsonb_count, path_size,
 // lower(icase), mod(ord64, ord64) and twice(text), the
 // i64/ord64, i64/step64 and boolean/flag casts, the implicit label → text cast, the boolean → decimal
-// and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`, the six lane-kernel
-// functions and the six aggregates to b.
+// and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`,
+// `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six lane-kernel functions and the
+// six aggregates to b.
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [
@@ -720,16 +731,33 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
       volatility: "immutable",
       componentId: componentOf(f.name, f.args),
       ...plannerFacts(f.name),
+      ...(f.name === "ord_heavy" ? { cost: 25n } : {}),
     });
   }
   b.registerCast({ source: "i64", target: "ord64", function: "ord64", context: "assignment" });
   b.registerCast({ source: "ord64", target: "i64", function: "ord_value", context: "explicit" });
   b.registerCast({ source: "label", target: "text", function: "label_text", context: "implicit" });
   b.registerOperator({ symbol: "+", function: "ord_add", left: "ord64", right: "i64" });
-  b.registerOperator({ symbol: "<->", function: "ord_distance", left: "ord64", right: "ord64" });
+  // The distance commutes with itself.
+  b.registerOperator({
+    symbol: "<->",
+    function: "ord_distance",
+    left: "ord64",
+    right: "ord64",
+    commutator: "<->",
+  });
   // `^` is ranked on its own rung (tighter than `* / %`) but has no built-in meaning; binding it
   // lets the corpus witness that rung.
   b.registerOperator({ symbol: "^", function: "ord_distance", left: "ord64", right: "ord64" });
+  // `##` (at most 1 apart) commutes with itself and estimates as PostgreSQL's match class.
+  b.registerOperator({
+    symbol: "##",
+    function: "ord_near",
+    left: "ord64",
+    right: "ord64",
+    commutator: "##",
+    selectivity: "match",
+  });
   b.registerCast({ source: "i64", target: "step64", function: "step64", context: "assignment" });
   b.registerCast({ source: "step64", target: "i64", function: "step_value", context: "explicit" });
   b.registerCast({ source: "bool", target: "flag", function: "flag", context: "assignment" });

@@ -158,9 +158,19 @@ export function hostCallNode(
       argTypes: fn.argTypes,
       volatile: fn.volatility === "volatile",
       trap: hostTrapClass(fn),
+      cost: fn.cost,
+      operator: op ? reg.operatorOf(label, id) : null,
     },
     type: sigResolved(fn.result),
   };
+}
+
+// noteHostCall records, on the statement being resolved, what a call of host function id implies
+// for a lane attempt: a volatile function's effect cannot be taken back by a discarded attempt, so
+// a subquery body that calls one is not attempt-safe (cost.md §6.1); a non-volatile one is, as a
+// non-volatile built-in is (builtin-registration.md §3.3 item 4).
+export function noteHostCall(params: ParamTypes | null, reg: HostFunctions, id: number): void {
+  if (params !== null && reg.functionAt(id).volatility === "volatile") params.attemptUnsafe = true;
 }
 
 // hostCastNode wraps arg in the registered cast's function call.
@@ -249,7 +259,7 @@ function resolveHostOperator(
   }
   const exact = hostExactMatch(reg, ids, tys);
   if (exact !== null) {
-    params.attemptUnsafe = true;
+    noteHostCall(params, reg, exact);
     return hostCallNode(reg, exact, sym, rargs, true);
   }
   // PostgreSQL's operator rule: an unknown-typed operand (a bare string literal, NULL or $N) is
@@ -268,7 +278,7 @@ function resolveHostOperator(
       const r = adoptHostSlot(scope, args[i]!, lit, known, rargs[i]!, ag, params);
       rargs[i] = r.node;
       tys[i] = r.type;
-      params.attemptUnsafe = true;
+      noteHostCall(params, reg, id);
       return hostCallNode(reg, id, sym, rargs, true);
     }
   }
@@ -653,7 +663,7 @@ export function resolveHostFunctionCall(
   }
   const exact = hostExactMatch(reg, ids, tys);
   if (exact !== null) {
-    params.attemptUnsafe = true;
+    noteHostCall(params, reg, exact);
     return hostCallNode(reg, exact, e.name, rargs, false);
   }
   const coerced = resolveCoercedHostCall(scope, e.name, ids, false, e.args, rargs, tys, ag, params);
@@ -876,7 +886,7 @@ function resolveBuiltinRegisteredCast(
     rewindProbe(ag, params, m);
     return null;
   }
-  params.attemptUnsafe = true;
+  noteHostCall(params, reg, hc.fn);
   const node = registeredCastTypmod(
     hostCastNode(reg, hc, r.node),
     target,
@@ -952,7 +962,7 @@ function resolveCastToHost(
   if (reg !== null && src !== null) {
     const hc = reg.cast(src, h.scalar ?? h);
     if (hc !== null) {
-      params.attemptUnsafe = true;
+      noteHostCall(params, reg, hc.fn);
       return { node: hostCastNode(reg, hc, r.node), type: target };
     }
   }
@@ -1032,7 +1042,7 @@ export function resolveHostCast(
   const [target, typmod, varcharLen, temporal] = resolveTypeAndTypmod(e.typeName, e.typeMod);
   const hc = reg.cast(sigOfResolved(ity)!, target);
   if (hc !== null) {
-    params.attemptUnsafe = true;
+    noteHostCall(params, reg, hc.fn);
     // A target with a type modifier coerces the cast function's result to it, as the built-in cast
     // to that modifier does (host-types.md §5.2): PostgreSQL's length-coercion step.
     const node = registeredCastTypmod(
@@ -1099,7 +1109,7 @@ export function hostAssignToScalar(
     cast = hc === null ? null : hostCastNode(reg!, hc, node);
   }
   if (cast === null) return { node, type };
-  if (params !== null) params.attemptUnsafe = true;
+  if (cast.kind === "hostFunc") noteHostCall(params, hostRegistryOf(scope)!, cast.id);
   return { node: cast, type: to };
 }
 
@@ -1114,9 +1124,14 @@ export function reconcileHostComparison(
 ): { rl: RExpr; lt: ResolvedType; rr: RExpr; rt: ResolvedType } {
   const { toR, toL } = hostComparisonCasts(scope, p.lt, p.rt);
   const reg = hostRegistryOf(scope);
-  if (toR !== null || toL !== null) params.attemptUnsafe = true;
-  if (toR !== null) return { rl: hostCastNode(reg!, toR, p.rl), lt: p.rt, rr: p.rr, rt: p.rt };
-  if (toL !== null) return { rl: p.rl, lt: p.lt, rr: hostCastNode(reg!, toL, p.rr), rt: p.lt };
+  if (toR !== null) {
+    noteHostCall(params, reg!, toR.fn);
+    return { rl: hostCastNode(reg!, toR, p.rl), lt: p.rt, rr: p.rr, rt: p.rt };
+  }
+  if (toL !== null) {
+    noteHostCall(params, reg!, toL.fn);
+    return { rl: p.rl, lt: p.lt, rr: hostCastNode(reg!, toL, p.rr), rt: p.lt };
+  }
   return p;
 }
 
@@ -1154,9 +1169,12 @@ export function reconcileHostArrayComparison(
   const elem = p.at.elem;
   const { toR, toL } = hostComparisonCasts(scope, p.lt, elem);
   const reg = hostRegistryOf(scope);
-  if (toR !== null || toL !== null) params.attemptUnsafe = true;
-  if (toR !== null) return { rl: hostCastNode(reg!, toR, p.rl), lt: elem, ra: p.ra, at: p.at };
+  if (toR !== null) {
+    noteHostCall(params, reg!, toR.fn);
+    return { rl: hostCastNode(reg!, toR, p.rl), lt: elem, ra: p.ra, at: p.at };
+  }
   if (toL !== null) {
+    noteHostCall(params, reg!, toL.fn);
     // The cast's target is the left operand's type, a built-in one (label → text) or a host one.
     const node: RExpr = {
       kind: "arrayCast",
@@ -1183,11 +1201,14 @@ export function reconcileHostMembership(
   params: ParamTypes,
 ): { rl: RExpr; lt: ResolvedType; elem: ResolvedType; elemFn: number } {
   const { toR, toL } = hostComparisonCasts(scope, lt, elem);
-  if (toR !== null || toL !== null) params.attemptUnsafe = true;
   if (toR !== null) {
+    noteHostCall(params, hostRegistryOf(scope)!, toR.fn);
     return { rl: hostCastNode(hostRegistryOf(scope)!, toR, rl), lt: elem, elem, elemFn: -1 };
   }
-  if (toL !== null) return { rl, lt, elem: lt, elemFn: toL.fn };
+  if (toL !== null) {
+    noteHostCall(params, hostRegistryOf(scope)!, toL.fn);
+    return { rl, lt, elem: lt, elemFn: toL.fn };
+  }
   return { rl, lt, elem, elemFn: -1 };
 }
 
@@ -1267,14 +1288,15 @@ export function applyHostStoreCasts(
 }
 
 // hostElemCall makes the element-wise array cast node convert each element by the registered cast
-// function fn. The cast calls fn, so the statement is not attempt-safe (cost.md §6.1), as for the
-// scalar cast (host-types.md §5.2).
+// function fn. The cast calls fn, which a lane attempt treats as it does the scalar cast
+// (noteHostCall; cost.md §6.1, host-types.md §5.2).
 export function hostElemCall(
   node: RExpr & { kind: "arrayCast" },
+  reg: HostFunctions,
   fn: number,
   params: ParamTypes,
 ): RExpr {
-  params.attemptUnsafe = true;
+  noteHostCall(params, reg, fn);
   return { ...node, hostElem: "call", hostFn: fn };
 }
 
@@ -1294,7 +1316,7 @@ export function resolveHostArrayCast(
   const dst = sigOfResolved(to);
   if (reg !== null && src !== null && dst !== null) {
     const c = reg.cast(src, dst);
-    if (c !== null) return hostElemCall(node, c.fn, params);
+    if (c !== null) return hostElemCall(node, reg, c.fn, params);
   }
   const elemHost = colTypeHost(elemCol);
   const toTextLike =
@@ -1374,7 +1396,9 @@ export function evalHostArrayCast(
 
 // gistHostMatch finds the first WHERE AND-chain conjunct a host GiST opclass on colGlobal
 // accelerates (host-types.md §7.2): a host operator call `col SYMBOL Q` whose (symbol, right type)
-// the opclass lists, with the column on the left and Q a constant. Returns Q and the symbol.
+// the opclass lists, with Q a constant; or `Q SYMBOL col` when the operator declares a commutator C
+// the opclass lists for Q's type, read as `col C Q` (builtin-registration.md §3.3 item 6). Returns
+// Q and the symbol the opclass serves.
 export function gistHostMatch(
   filter: RExpr | null,
   colGlobal: number,
@@ -1399,6 +1423,19 @@ export function gistHostMatch(
       g.accelerates(filter.name, filter.argTypes[1]!)
     ) {
       return { query: b, symbol: filter.name };
+    }
+    // The commutator of `Q SYMBOL col` is registered over (col's type, Q's type), so the opclass is
+    // asked for it with Q's type as its right operand.
+    const o = filter.operator;
+    if (
+      o !== null &&
+      o.commutator !== "" &&
+      b.kind === "column" &&
+      b.index === colGlobal &&
+      rexprIsConstant(a) &&
+      g.accelerates(o.commutator, filter.argTypes[0]!)
+    ) {
+      return { query: a, symbol: o.commutator };
     }
   }
   return null;

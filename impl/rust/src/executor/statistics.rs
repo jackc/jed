@@ -719,17 +719,6 @@ fn statistics_local_column(global: usize, offset: usize, column_count: usize) ->
     (local < column_count).then_some(local)
 }
 
-fn statistics_reverse_op(op: CmpOp) -> CmpOp {
-    match op {
-        CmpOp::Eq => CmpOp::Eq,
-        CmpOp::Ne => CmpOp::Ne,
-        CmpOp::Lt => CmpOp::Gt,
-        CmpOp::Le => CmpOp::Ge,
-        CmpOp::Gt => CmpOp::Lt,
-        CmpOp::Ge => CmpOp::Le,
-    }
-}
-
 fn statistics_comparison<'a>(
     expr: &'a RExpr,
     rel: &ScopeRel<'_>,
@@ -744,7 +733,7 @@ fn statistics_comparison<'a>(
     }
     statistics_column(rhs, rel)
         .filter(|_| rexpr_const_to_value(lhs).is_ok() || matches!(lhs.as_ref(), RExpr::Param(_)))
-        .map(|column| (column, statistics_reverse_op(*op), lhs.as_ref()))
+        .map(|column| (column, flip_cmp(*op), lhs.as_ref()))
 }
 
 fn statistics_literal_key(

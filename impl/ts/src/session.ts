@@ -13,6 +13,7 @@ import {
   DEFAULT_TEMP_BUFFERS,
   type Engine,
   discardSafe,
+  rexprCallsHost,
   distinctRowKey,
   exprCallsHostFunction,
   finalizeAcc,
@@ -588,8 +589,14 @@ export function vectorizedSpecEligible(spec: AggSpec): boolean {
     case "min":
     case "max":
       // A bare column, or an expression operand (memory.md §5.4): evaluated per survivor, and safe
-      // to discard so a run that raises can be replaced by the row path (cost.md §6.1).
-      return spec.operand !== null && (spec.operand.kind === "column" || discardSafe(spec.operand));
+      // to discard so a run that raises can be replaced by the row path (cost.md §6.1). An operand
+      // that calls host code keeps the row path, where an aggregate operand is a host batching site
+      // (extensibility.md §4.2.1); the lane would call its kernel one survivor at a time.
+      return (
+        spec.operand !== null &&
+        (spec.operand.kind === "column" ||
+          (discardSafe(spec.operand) && !rexprCallsHost(spec.operand)))
+      );
     default:
       return false;
   }

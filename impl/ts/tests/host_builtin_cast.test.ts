@@ -437,30 +437,53 @@ type PlannerInternals = {
   planSelect(select: Select, parent: null, ctes: [], ptypes: ParamTypes): SelectPlan;
 };
 
-// An uncorrelated subquery whose body casts an array element by element through a registered cast's
-// function is not attempt-safe, as one holding the scalar cast is not (cost.md §6.1, host-types.md
-// §5.2): the cast runs host code a discarded columnar attempt could not take back.
-test("an element-wise cast's function makes a subquery attempt-unsafe", () => {
-  const db = new Engine(builtinCastEnv(true, 1));
-  execute(db, "CREATE TABLE t (id i64 PRIMARY KEY, b boolean, ba boolean[])");
-  execute(db, "INSERT INTO t VALUES (1, true, '{t,f}')");
-  for (const [sql, safe] of [
-    ["SELECT (SELECT ba FROM t WHERE id = 1)", true],
-    ["SELECT (SELECT b::decimal FROM t WHERE id = 1)", false],
-    ["SELECT (SELECT ba::decimal[] FROM t WHERE id = 1)", false],
-    ["SELECT (SELECT ba::text[] FROM t WHERE id = 1)", true],
+// An uncorrelated subquery whose body casts through a registered cast's function — element by
+// element or as the scalar cast — is attempt-safe exactly when that function is not volatile
+// (cost.md §6.1, builtin-registration.md §3.3 item 4): a volatile function's effect could not be
+// taken back by a discarded columnar attempt; a non-volatile one's is only wasted work.
+test("a registered cast's function makes a subquery attempt-unsafe only when volatile", () => {
+  const volatileEnv = Environment.builder()
+    .registerFunction({
+      name: "bool_to_decimal",
+      argTypes: ["bool"],
+      result: "decimal",
+      kernel: () => decimalValue(Decimal.fromBigInt(0n)),
+    })
+    .registerCast({
+      source: "boolean",
+      target: "decimal",
+      function: "bool_to_decimal",
+      context: "explicit",
+    })
+    .build();
+  for (const [env, volatile] of [
+    [builtinCastEnv(true, 1), false],
+    [volatileEnv, true],
   ] as const) {
-    const parsed = parseSQL(sql);
-    assert.equal(parsed.kind, "select");
-    const plan = (db as unknown as PlannerInternals).planSelect(
-      parsed as Select,
-      null,
-      [],
-      new ParamTypes(),
-    );
-    const sub = plan.projections.find((p) => p.kind === "subquery");
-    assert.ok(sub !== undefined && sub.kind === "subquery", `${sql}: no subquery node in the plan`);
-    assert.equal(sub.attemptSafe, safe, `${sql}: attemptSafe`);
+    const db = new Engine(env);
+    execute(db, "CREATE TABLE t (id i64 PRIMARY KEY, b boolean, ba boolean[])");
+    execute(db, "INSERT INTO t VALUES (1, true, '{t,f}')");
+    for (const [sql, safe] of [
+      ["SELECT (SELECT ba FROM t WHERE id = 1)", true],
+      ["SELECT (SELECT b::decimal FROM t WHERE id = 1)", !volatile],
+      ["SELECT (SELECT ba::decimal[] FROM t WHERE id = 1)", !volatile],
+      ["SELECT (SELECT ba::text[] FROM t WHERE id = 1)", true],
+    ] as const) {
+      const parsed = parseSQL(sql);
+      assert.equal(parsed.kind, "select");
+      const plan = (db as unknown as PlannerInternals).planSelect(
+        parsed as Select,
+        null,
+        [],
+        new ParamTypes(),
+      );
+      const sub = plan.projections.find((p) => p.kind === "subquery");
+      assert.ok(
+        sub !== undefined && sub.kind === "subquery",
+        `${sql}: no subquery node in the plan`,
+      );
+      assert.equal(sub.attemptSafe, safe, `${sql} (volatile ${volatile}): attemptSafe`);
+    }
   }
 });
 

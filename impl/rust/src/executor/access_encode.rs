@@ -1040,9 +1040,29 @@ pub(crate) fn estimator_predicate_selectivity(
             let null_test = Selectivity::fraction(SELECTIVITY_NULL_TEST);
             if *negated { null_test.not() } else { null_test }
         }
-        RExpr::Like { negated, .. } | RExpr::Regex { negated, .. } => {
-            let matched = Selectivity::fraction(SELECTIVITY_MATCH);
+        RExpr::Like {
+            negated,
+            insensitive,
+            ..
+        } => {
+            // The pattern operators' class is catalog data (catalog.toml's selectivity field).
+            let class = PATTERN_SELECTIVITY[usize::from(*insensitive)];
+            let matched = crate::estimator::selectivity_class(class);
             if *negated { matched.not() } else { matched }
+        }
+        RExpr::Regex {
+            negated,
+            insensitive,
+            ..
+        } => {
+            let class = PATTERN_SELECTIVITY[2 + usize::from(*insensitive)];
+            let matched = crate::estimator::selectivity_class(class);
+            if *negated { matched.not() } else { matched }
+        }
+        // A host operator's declared selectivity class (`HostOperator::selectivity`), opaque by
+        // default; a host function call is opaque (builtin-registration.md §3.3 item 5).
+        RExpr::HostFunc { op: Some(op), .. } => {
+            crate::estimator::selectivity_class(op.selectivity.class())
         }
         RExpr::Column(_) => Selectivity::fraction(SELECTIVITY_BOOLEAN),
         // `x = ANY(array)` is the OR of `x = element` over its elements (estimator.md §7); a NULL
@@ -2748,7 +2768,14 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
                 sat_add(total, estimator_operator_nodes(Some(bound)))
             }),
     };
-    sat_add(1, children)
+    // A host call charges its declared cost in place of one operator_eval (cost.md §6 design (a)),
+    // so the estimate counts that, as the runtime meter does (estimator.md §2,
+    // builtin-registration.md §3.3 item 5).
+    let own = match expr {
+        RExpr::HostFunc { cost, .. } => *cost,
+        _ => 1,
+    };
+    sat_add(own, children)
 }
 
 /// Direct resolved-expression children in deterministic evaluation-tree order. P5 uses this to
@@ -5136,10 +5163,10 @@ pub(crate) fn build_gist_bound_for_index(
 }
 
 /// Find the first WHERE AND-chain conjunct that a GiST `range_ops` index on `col_global`
-/// accelerates (spec/design/gist.md §5): `col && Q` (overlap — symmetric, the column may be either
-/// operand) or `col @> Q` (contains — asymmetric, the column must be the LEFT operand; `Q @> col`
-/// is the non-accelerated `<@`, gist.md §5). `Q` must be a **constant** (re-evaluable per scan, not
-/// per row). The other range operators (`<@`/`<<`/`>>`/`&<`/`&>`/`-|-`/`=`) stay full-scan this
+/// accelerates (spec/design/gist.md §5): `col && Q` (overlap) or `col @> Q` (contains), or either
+/// written with the column on the right through the operator's commutator (`Q && col`,
+/// `Q <@ col`). `Q @> col` is `col <@ Q`, which range_ops does not accelerate. `Q` must be a
+/// **constant** (re-evaluable per scan, not per row). The other range operators stay full-scan this
 /// slice (gist.md §5). Returns the descent strategy and a reference to the constant query operand —
 /// used at plan time (the strategy) and exec time (recover the operand from `plan.filter`), so the
 /// two agree on the same conjunct by construction.
@@ -5170,31 +5197,46 @@ fn gist_match_operand<F>(
 where
     F: Fn(&RExpr) -> bool + Copy,
 {
-    use crate::gist::GistStrategy;
     match filter {
         RExpr::And(l, r) => gist_match_operand(l, col_global, query_ok)
             .or_else(|| gist_match_operand(r, col_global, query_ok)),
-        // `col && Q` — overlap is symmetric in its operands.
-        RExpr::RangeOp {
-            op: RangeOp::Overlaps,
-            args,
-            ..
-        } if args.len() == 2 => {
-            if is_column(&args[0], col_global) && query_ok(&args[1]) {
-                Some((GistStrategy::Overlaps, &args[1]))
-            } else if is_column(&args[1], col_global) && query_ok(&args[0]) {
-                Some((GistStrategy::Overlaps, &args[0]))
-            } else {
-                None
+        // `col OP Q` takes OP's strategy (&& or @>); `Q OP col` is `col OP' Q` for OP's commutator
+        // OP' (catalog data: `Q && col` is `col && Q`, `Q <@ col` is `col @> Q` —
+        // builtin-registration.md §3.3 item 6).
+        RExpr::RangeOp { op, args, .. } if args.len() == 2 => {
+            let sym = range_op_symbol(*op)?;
+            if is_column(&args[0], col_global)
+                && query_ok(&args[1])
+                && let Some(s) = gist_range_strategy(sym)
+            {
+                return Some((s, &args[1]));
             }
+            let c = commutator_symbol(sym)?;
+            if is_column(&args[1], col_global) && query_ok(&args[0]) {
+                return gist_range_strategy(c).map(|s| (s, &args[0]));
+            }
+            None
         }
-        // `col @> Q` — containment is asymmetric: the indexed column must be the container (LEFT).
-        RExpr::RangeOp {
-            op: RangeOp::Contains,
-            args,
-            ..
-        } if args.len() == 2 => (is_column(&args[0], col_global) && query_ok(&args[1]))
-            .then_some((GistStrategy::Contains, &args[1])),
+        _ => None,
+    }
+}
+
+/// The range_ops strategy serving `col op Q` (gist.md §5): `&&` and `@>` over two ranges.
+fn gist_range_strategy(symbol: &str) -> Option<crate::gist::GistStrategy> {
+    use crate::gist::GistStrategy;
+    match symbol {
+        "&&" => Some(GistStrategy::Overlaps),
+        "@>" => Some(GistStrategy::Contains),
+        _ => None,
+    }
+}
+
+/// The array_ops strategy serving `col op Q` (gin.md §2).
+fn gin_array_strategy(symbol: &str) -> Option<GinStrategy> {
+    match symbol {
+        "@>" => Some(GinStrategy::Contains),
+        "<@" => Some(GinStrategy::ContainedBy),
+        "&&" => Some(GinStrategy::Overlaps),
         _ => None,
     }
 }
@@ -5377,38 +5419,24 @@ where
     match filter {
         RExpr::And(l, r) => gin_match_operand(l, col_global, query_ok)
             .or_else(|| gin_match_operand(r, col_global, query_ok)),
-        // `col @> Q` contains; `Q @> col` is `col <@ Q`, contained by (gin.md §2). `<@` is `@>` with
-        // its operands swapped, so `col <@ Q` is contained by and `Q <@ col` contains.
-        RExpr::ArrayFunc {
-            func: func @ (ArrayFunc::Contains | ArrayFunc::ContainedBy),
-            args,
-            ..
-        } if args.len() == 2 => {
-            let (container, contained) = if matches!(func, ArrayFunc::Contains) {
-                (&args[0], &args[1])
-            } else {
-                (&args[1], &args[0])
-            };
-            if is_column(container, col_global) && query_ok(contained) {
-                Some((GinStrategy::Contains, contained))
-            } else if is_column(contained, col_global) && query_ok(container) {
-                Some((GinStrategy::ContainedBy, container))
-            } else {
-                None
+        // `col OP Q` takes OP's strategy; `Q OP col` is `col OP' Q` for OP's commutator OP'
+        // (catalog data: @> and <@ commute, && commutes with itself — gin.md §2,
+        // builtin-registration.md §3.3 item 6).
+        RExpr::ArrayFunc { func, args, .. }
+            if args.len() == 2 && array_func_symbol(func).is_some() =>
+        {
+            let sym = array_func_symbol(func)?;
+            if is_column(&args[0], col_global)
+                && query_ok(&args[1])
+                && let Some(s) = gin_array_strategy(sym)
+            {
+                return Some((s, &args[1]));
             }
-        }
-        RExpr::ArrayFunc {
-            func: ArrayFunc::Overlaps,
-            args,
-            ..
-        } if args.len() == 2 => {
-            if is_column(&args[0], col_global) && query_ok(&args[1]) {
-                Some((GinStrategy::Overlaps, &args[1]))
-            } else if is_column(&args[1], col_global) && query_ok(&args[0]) {
-                Some((GinStrategy::Overlaps, &args[0]))
-            } else {
-                None
+            let c = commutator_symbol(sym)?;
+            if is_column(&args[1], col_global) && query_ok(&args[0]) {
+                return gin_array_strategy(c).map(|s| (s, &args[0]));
             }
+            None
         }
         // `col = Q` — exact array equality (gin.md §6). Commutative: the column may be either
         // operand, the constant array `Q` the other. Recovered query operand is `Q`; `gin_bound_rows`
@@ -5493,10 +5521,11 @@ pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: 
         // arguments exactly as a built-in call is: unless it is declared volatile (planner.md §3.7,
         // builtin-registration.md §3.3 item 2).
         RExpr::HostFunc { volatile: true, .. } => false,
-        // A volatile built-in (entropy, the per-call clock, the sequence functions) yields a new
-        // value per evaluation, so it is never a one-time constant: an index operand built from it
-        // would be evaluated once for the gather and again per row by the residual (gin.md §6).
-        RExpr::ScalarFunc { func, .. } if VOLATILE_SCALAR_FUNCS.contains(func) => false,
+        // A volatile built-in (entropy, the per-call clock, the sequence functions — the catalog
+        // volatility of the resolved overload) yields a new value per evaluation, so it is never a
+        // one-time constant: an index operand built from it would be evaluated once for the gather
+        // and again per row by the residual (gin.md §6).
+        RExpr::ScalarFunc { volatile: true, .. } => false,
         RExpr::ConstInt(_)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
@@ -7490,18 +7519,6 @@ pub(crate) fn const_source(
     }
 }
 
-/// Swap a comparison's sense (for `const <op> pk` ⇒ `pk <flipped> const`). Eq and Ne are symmetric.
-pub(crate) fn flip_cmp(op: CmpOp) -> CmpOp {
-    match op {
-        CmpOp::Lt => CmpOp::Gt,
-        CmpOp::Le => CmpOp::Ge,
-        CmpOp::Gt => CmpOp::Lt,
-        CmpOp::Ge => CmpOp::Le,
-        CmpOp::Eq => CmpOp::Eq,
-        CmpOp::Ne => CmpOp::Ne,
-    }
-}
-
 /// Encode one source interval into logical key space. NULL makes the disjunct empty; an
 /// unencodable equality cannot match and is also empty, while an unencodable range endpoint is
 /// dropped as a sound widening because the complete predicate remains the residual filter.
@@ -8804,21 +8821,16 @@ pub(crate) fn vectorized_spec_eligible(spec: &AggSpec) -> bool {
         | AggPlan::Max => match &spec.operand {
             Some(RExpr::Column(_)) => true,
             // An expression operand (memory.md §5.4): evaluated per survivor, and safe to discard
-            // so a run that raises can be replaced by the row path (cost.md §6.1).
-            Some(e) => discard_safe(e),
+            // so a run that raises can be replaced by the row path (cost.md §6.1). An operand that
+            // calls host code keeps the row path, where an aggregate operand is a host batching
+            // site (extensibility.md §4.2.1); the lane would call its kernel one survivor at a time.
+            Some(e) => discard_safe(e) && !rexpr_calls_host(e),
             None => false,
         },
         _ => false,
     }
 }
 
-/// Whether evaluating `e` leaves nothing behind, so a lane attempt that evaluated it can be discarded
-/// and the statement run again on the row path (cost.md §6.1). A deliberate allowlist: columns,
-/// constants, parameters, the operators over them, built-in scalar functions the catalog does not
-/// mark volatile, and the datetime nodes — none of which reads entropy, a per-call clock, a
-/// sequence, host code or a subquery, or keeps per-node state. Anything else — a regex (its compile
-/// is charged once per node), a host function, JSON/array/range operators — is not safe, and such a
-/// statement keeps the row path wherever the lane would be an attempt.
 /// Open a lane attempt's record of the uncorrelated subqueries it runs (`ATTEMPT_INITS`).
 pub(crate) fn begin_attempt_inits() {
     ATTEMPT_INITS.with(|a| a.borrow_mut().push(Vec::new()));
@@ -8840,6 +8852,14 @@ pub(crate) fn end_attempt_inits(accepted: bool) {
     });
 }
 
+/// Whether evaluating `e` leaves nothing behind, so a lane attempt that evaluated it can be discarded
+/// and the statement run again on the row path (cost.md §6.1). A deliberate allowlist: columns,
+/// constants, parameters, the operators over them, the datetime nodes, and the calls of a built-in
+/// or host function, operator or cast whose registration is not volatile (builtin-registration.md
+/// §3.3 item 4) — nothing that reads entropy, the per-call clock or a sequence, runs a subquery or
+/// keeps per-node state. Anything else — a volatile call, a regex (its compile is charged once per
+/// node), JSON/array/range operators — is not safe, and such a statement keeps the row path
+/// wherever the lane would be an attempt.
 pub(crate) fn discard_safe(e: &RExpr) -> bool {
     match e {
         RExpr::Column(_)
@@ -8874,11 +8894,14 @@ pub(crate) fn discard_safe(e: &RExpr) -> bool {
         RExpr::Coalesce { args, .. }
         | RExpr::GreatestLeast { args, .. }
         | RExpr::NullIf { args, .. } => args.iter().all(discard_safe),
-        // A built-in call, unless the catalog marks it volatile: entropy, the per-call clock, the
-        // sequence functions (`VOLATILE_SCALAR_FUNCS`). `now()` and the other statement-clock reads
-        // are stable: the clock is resolved once per statement and survives a discarded attempt.
-        RExpr::ScalarFunc { func, args, .. } => {
-            !VOLATILE_SCALAR_FUNCS.contains(func) && args.iter().all(discard_safe)
+        // A built-in call, unless its resolved overload is volatile in the catalog (entropy, the
+        // per-call clock, the sequence functions); a host function, operator or registered cast,
+        // unless its function is declared volatile. `now()` and the other statement-clock reads
+        // are stable: the clock is resolved once per statement and survives a discarded attempt. A
+        // non-volatile host kernel may be called on rows of an attempt that is then discarded:
+        // wasted host work, as the batch prefetch already allows (extensibility.md §4.2.1).
+        RExpr::ScalarFunc { volatile, args, .. } | RExpr::HostFunc { volatile, args, .. } => {
+            !*volatile && args.iter().all(discard_safe)
         }
         RExpr::DateClock { .. } => true,
         RExpr::Extract { value, .. } => discard_safe(value),
@@ -8907,18 +8930,6 @@ pub(crate) fn discard_safe(e: &RExpr) -> bool {
         _ => false,
     }
 }
-
-/// The built-in scalar functions the catalog marks `volatile` (spec/functions/catalog.toml), which a
-/// discarded attempt cannot take back: entropy, the per-call clock, and the sequence functions.
-pub(crate) const VOLATILE_SCALAR_FUNCS: &[ScalarFunc] = &[
-    ScalarFunc::Uuidv4,
-    ScalarFunc::Uuidv7,
-    ScalarFunc::ClockTimestamp,
-    ScalarFunc::Nextval,
-    ScalarFunc::Currval,
-    ScalarFunc::Setval,
-    ScalarFunc::Lastval,
-];
 
 /// Whether any of `plan`'s aggregates folds an expression rather than a bare column. Such a lane run
 /// interleaves filter and operand evaluation where the row path filters every row first, so it is
@@ -8971,22 +8982,71 @@ pub(crate) enum LaneSrc<'a> {
 #[cfg(test)]
 mod discard_safe_tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use crate::ast::Statement;
 
-    /// The lane's "volatile" list is the function catalog's (spec/functions/catalog.toml): every
-    /// function it marks volatile, and nothing else. `gen_random_uuid` is `uuidv4`'s other name.
+    /// The lane's safe-to-discard check reads the catalog volatility of the resolved overload
+    /// (builtin-registration.md §3.3 item 4): every built-in function the catalog marks volatile
+    /// resolves to a call that is neither safe to discard nor a plan-time constant, and a stable or
+    /// immutable one is both. `gen_random_uuid` is `uuidv4`'s other name.
     #[test]
-    fn volatile_scalar_funcs_are_the_catalogs() {
-        let listed: BTreeSet<&str> = VOLATILE_SCALAR_FUNCS
+    fn discard_safe_reads_catalog_volatility() {
+        let mut db = Engine::new();
+        for sql in [
+            "CREATE TABLE t (id i32 PRIMARY KEY, s text)",
+            "CREATE SEQUENCE seq",
+        ] {
+            crate::execute(&mut db, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let operand = |call: &str| -> RExpr {
+            let sql = format!("SELECT id FROM t WHERE {call} IS NOT NULL");
+            let Statement::Select(select) = db.parse(&sql).unwrap() else {
+                panic!("{sql} did not parse as SELECT");
+            };
+            let filter = db
+                .plan_select(&select, None, &[], &mut ParamTypes::default())
+                .unwrap()
+                .filter
+                .into_where()
+                .expect("a filter");
+            match filter {
+                RExpr::IsNull { operand, .. } => *operand,
+                _ => panic!("{sql}: the filter is not an IS NOT NULL test"),
+            }
+        };
+        let calls = [
+            ("uuidv4", "uuidv4()"),
+            ("gen_random_uuid", "gen_random_uuid()"),
+            ("uuidv7", "uuidv7()"),
+            ("clock_timestamp", "clock_timestamp()"),
+            ("nextval", "nextval('seq')"),
+            ("currval", "currval('seq')"),
+            ("setval", "setval('seq', 5)"),
+            ("lastval", "lastval()"),
+        ];
+        let volatile: BTreeSet<&str> = crate::operators::OPERATORS
             .iter()
-            .map(|f| explain_scalar_func(*f))
-            .collect();
-        let catalog: BTreeSet<&str> = crate::operators::OPERATORS
-            .iter()
-            .filter(|d| d.volatility == "volatile" && d.name != "gen_random_uuid")
+            .filter(|d| d.volatility == "volatile")
             .map(|d| d.name)
             .collect();
-        assert_eq!(listed, catalog);
+        for name in volatile {
+            let Some((_, call)) = calls.iter().find(|(n, _)| *n == name) else {
+                panic!("catalog-volatile {name} has no call in this test");
+            };
+            let e = operand(call);
+            assert!(
+                matches!(e, RExpr::ScalarFunc { volatile: true, .. })
+                    && !discard_safe(&e)
+                    && !rexpr_is_constant(&e),
+                "{name}: want a volatile call, unsafe to discard, not constant"
+            );
+        }
+        for call in ["now()", "abs(id)", "length(s)"] {
+            let e = operand(call);
+            assert!(
+                !matches!(e, RExpr::ScalarFunc { volatile: true, .. }) && discard_safe(&e),
+                "{call}: want safe"
+            );
+        }
     }
 }
 

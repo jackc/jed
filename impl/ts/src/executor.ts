@@ -495,6 +495,7 @@ import {
   hostLiteralConst,
   hostOperandStep,
   hostRegistryOf,
+  noteHostCall,
   GENERIC_FUNC_CALL,
   isHandResolvedName,
   polymorphicFamily,
@@ -508,6 +509,7 @@ import {
 import {
   type HostCastEntry,
   type HostGistEntry,
+  type HostOperatorEntry,
   type HostSig,
   MAX_HOST_GIST_BOUND,
   MISSING_HOST_GIST,
@@ -694,6 +696,14 @@ import {
   btreeOpclass,
   typeCustomKeyUnavailable,
 } from "./types.ts";
+import {
+  commutatorOf,
+  flipCompare,
+  ILIKE_SELECTIVITY,
+  IREGEX_SELECTIVITY,
+  LIKE_SELECTIVITY,
+  REGEX_SELECTIVITY,
+} from "./operator_facts.ts";
 import { type StmtRng, newTxClock } from "./seam.ts";
 import { ginJsonbIndexTerms, ginJsonbKeyTerm } from "./gin_jsonb.ts";
 import {
@@ -35322,21 +35332,6 @@ function statisticsColumn(expr: RExpr, rel: ScopeRel): number | null {
   return expr.index - rel.offset;
 }
 
-function statisticsReverseOp(op: BinaryOp): BinaryOp {
-  switch (op) {
-    case "lt":
-      return "gt";
-    case "le":
-      return "ge";
-    case "gt":
-      return "lt";
-    case "ge":
-      return "le";
-    default:
-      return op;
-  }
-}
-
 function statisticsConstantValue(expr: RExpr): Value | null {
   switch (expr.kind) {
     case "constNull":
@@ -35398,7 +35393,7 @@ function statisticsComparison(
       expr.lhs.kind === "constNull" ||
       expr.lhs.kind === "param")
   )
-    return { column: rhsColumn, op: statisticsReverseOp(expr.op), literal: expr.lhs };
+    return { column: rhsColumn, op: flipCompare(expr.op), literal: expr.lhs };
   return null;
 }
 
@@ -36471,9 +36466,23 @@ function estimatorPredicateSelectivity(expr: RExpr | null): Selectivity {
     }
     case "like":
     case "regex": {
-      const matched = fractionSelectivity(SELECTIVITY_MATCH);
+      // The pattern operators' class is catalog data (catalog.toml's selectivity field).
+      const cls =
+        expr.kind === "like"
+          ? expr.insensitive
+            ? ILIKE_SELECTIVITY
+            : LIKE_SELECTIVITY
+          : expr.insensitive
+            ? IREGEX_SELECTIVITY
+            : REGEX_SELECTIVITY;
+      const matched = selectivityClass(cls);
       return expr.negated ? notSelectivity(matched) : matched;
     }
+    case "hostFunc":
+      // A host operator's declared selectivity class (HostOperatorSpec.selectivity), opaque by
+      // default; a host function call is opaque (builtin-registration.md §3.3 item 5).
+      if (expr.operator !== null) return selectivityClass(expr.operator.selectivity);
+      return selectivityClass(ACCESS_UNSUPPORTED);
     case "column":
       return fractionSelectivity(SELECTIVITY_BOOLEAN);
     case "quantified": {
@@ -36762,7 +36771,7 @@ export function estimatorComparisonParts(expr: RExpr): EstimatorComparison | nul
     return {
       operand: expr.rhs,
       literal: expr.lhs,
-      op: flipCmp(expr.op) as EstimatorComparison["op"],
+      op: flipCompare(expr.op) as EstimatorComparison["op"],
     };
   }
   return null;
@@ -37808,7 +37817,10 @@ function estimatorOperatorNodes(expr: RExpr | null): bigint {
       children = sum(expr.base, ...rSubscriptBounds(expr.subscripts));
       break;
   }
-  return saturatingEstimateAdd(1n, children);
+  // A host call charges its declared cost in place of one operator_eval (cost.md §6 design (a)), so
+  // the estimate counts that, as the runtime meter does (estimator.md §2, builtin-registration.md
+  // §3.3 item 5).
+  return saturatingEstimateAdd(expr.kind === "hostFunc" ? expr.cost : 1n, children);
 }
 
 // estimatorExpressionChildren is a resolved expression's direct children in evaluation-tree order —
@@ -39510,19 +39522,22 @@ function ginMatchOperand(
     return null;
   }
   if (filter.kind === "arrayFunc" && filter.args.length === 2) {
-    const a = filter.args[0]!;
-    const b = filter.args[1]!;
-    if (filter.func === "contains" || filter.func === "contained_by") {
-      // `col @> Q` contains; `Q @> col` is `col <@ Q`, contained by (gin.md §2). <@ is @> with its
-      // operands swapped, so `col <@ Q` is contained by and `Q <@ col` contains.
-      const [container, contained] = filter.func === "contains" ? [a, b] : [b, a];
-      if (isColumnRef(container, colGlobal) && queryOK(contained))
-        return { strategy: "contains", query: contained };
-      if (isColumnRef(contained, colGlobal) && queryOK(container))
-        return { strategy: "containedBy", query: container };
-    } else if (filter.func === "overlaps") {
-      if (isColumnRef(a, colGlobal) && queryOK(b)) return { strategy: "overlaps", query: b };
-      if (isColumnRef(b, colGlobal) && queryOK(a)) return { strategy: "overlaps", query: a };
+    // `col OP Q` takes OP's strategy; `Q OP col` is `col OP' Q` for OP's commutator OP' (catalog
+    // data: @> and <@ commute, && commutes with itself — gin.md §2, builtin-registration.md §3.3
+    // item 6).
+    const op = arrayFuncOperator(filter.func);
+    if (op !== null) {
+      const a = filter.args[0]!;
+      const b = filter.args[1]!;
+      if (isColumnRef(a, colGlobal) && queryOK(b)) {
+        const s = ginArrayStrategy(op);
+        if (s !== null) return { strategy: s, query: b };
+      }
+      const c = commutatorOf(op);
+      if (c !== null && isColumnRef(b, colGlobal) && queryOK(a)) {
+        const s = ginArrayStrategy(c);
+        if (s !== null) return { strategy: s, query: a };
+      }
     }
   }
   // `col = Q` — exact array equality (gin.md §6). Commutative: the column may be either operand, the
@@ -39666,10 +39681,11 @@ export function gistQueryOperands(filter: RExpr | null, gb: GistBound): (RExpr |
 }
 
 // gistMatch finds the first WHERE AND-chain conjunct a GiST range_ops index on colGlobal accelerates
-// (spec/design/gist.md §5): `col && Q` (overlap — symmetric) or `col @> Q` (contains — asymmetric,
-// the column must be the LEFT operand; `Q @> col` is the non-accelerated <@). Q must be a constant.
-// The other range operators stay full-scan this slice. Returns the strategy and the constant query
-// operand — used at plan time (strategy) and exec time (recover from plan.filter).
+// (spec/design/gist.md §5): `col && Q` (overlap) or `col @> Q` (contains), or either written with
+// the column on the right through the operator's commutator (`Q && col`, `Q <@ col`). `Q @> col` is
+// `col <@ Q`, which range_ops does not accelerate. Q must be a constant. The other range operators
+// stay full-scan this slice. Returns the strategy and the constant query operand — used at plan
+// time (strategy) and exec time (recover from plan.filter).
 export function gistMatch(
   filter: RExpr,
   colGlobal: number,
@@ -39701,18 +39717,92 @@ function gistMatchOperand(
     );
   }
   if (filter.kind === "rangeOp" && filter.args.length === 2) {
-    const a = filter.args[0]!;
-    const b = filter.args[1]!;
-    if (filter.op === "overlaps") {
-      // && — symmetric in its operands.
-      if (isColumnRef(a, colGlobal) && queryOK(b)) return { strategy: "overlaps", query: b };
-      if (isColumnRef(b, colGlobal) && queryOK(a)) return { strategy: "overlaps", query: a };
-    } else if (filter.op === "contains") {
-      // @> — the indexed column must be the container (LEFT).
-      if (isColumnRef(a, colGlobal) && queryOK(b)) return { strategy: "contains", query: b };
+    // `col OP Q` takes OP's strategy (&& or @>); `Q OP col` is `col OP' Q` for OP's commutator OP'
+    // (catalog data: `Q && col` is `col && Q`, `Q <@ col` is `col @> Q` — builtin-registration.md
+    // §3.3 item 6).
+    const op = rangeOpOperator(filter.op);
+    if (op !== null) {
+      const a = filter.args[0]!;
+      const b = filter.args[1]!;
+      if (isColumnRef(a, colGlobal) && queryOK(b)) {
+        const s = gistRangeStrategy(op);
+        if (s !== null) return { strategy: s, query: b };
+      }
+      const c = commutatorOf(op);
+      if (c !== null && isColumnRef(b, colGlobal) && queryOK(a)) {
+        const s = gistRangeStrategy(c);
+        if (s !== null) return { strategy: s, query: a };
+      }
     }
   }
   return null;
+}
+
+// gistRangeStrategy is the range_ops strategy serving `col op Q` (gist.md §5): && and @> over two
+// ranges.
+function gistRangeStrategy(op: BinaryOp): GistStrategy | null {
+  switch (op) {
+    case "overlaps":
+      return "overlaps";
+    case "contains":
+      return "contains";
+    default:
+      return null;
+  }
+}
+
+// ginArrayStrategy is the array_ops strategy serving `col op Q` (gin.md §2).
+function ginArrayStrategy(op: BinaryOp): GinStrategy | null {
+  switch (op) {
+    case "contains":
+      return "contains";
+    case "containedBy":
+      return "containedBy";
+    case "overlaps":
+      return "overlaps";
+    default:
+      return null;
+  }
+}
+
+// arrayFuncOperator maps an array containment / overlap call to its operator; null for any other
+// array function.
+function arrayFuncOperator(f: ArrayFuncName): BinaryOp | null {
+  switch (f) {
+    case "contains":
+      return "contains";
+    case "contained_by":
+      return "containedBy";
+    case "overlaps":
+      return "overlaps";
+    default:
+      return null;
+  }
+}
+
+// rangeOpOperator maps a range-against-range operator to its operator (the element overloads of @>
+// and <@ are not range-against-range, so they map to nothing).
+function rangeOpOperator(r: RangeOpName): BinaryOp | null {
+  switch (r) {
+    case "contains":
+      return "contains";
+    case "containedBy":
+      return "containedBy";
+    case "overlaps":
+      return "overlaps";
+    case "before":
+      return "strictlyLeft";
+    case "after":
+      return "strictlyRight";
+    case "overleft":
+      return "notExtendRight";
+    case "overright":
+      return "notExtendLeft";
+    case "adjacent":
+      return "adjacent";
+    default:
+      return null;
+  }
 }
 
 // isColumnRef reports whether e is a reference to the column at global scope index colGlobal.
@@ -39824,10 +39914,11 @@ export function rexprAvailable(
     case "case":
       return e.arms.every((a) => av(a.cond) && av(a.result)) && av(e.els);
     case "scalarFunc":
-      // A volatile built-in (entropy, the per-call clock, the sequence functions) yields a new
-      // value per evaluation, so it is never a one-time constant: an index operand built from it
-      // would be evaluated once for the gather and again per row by the residual (gin.md §6).
-      if (VOLATILE_SCALAR_FUNCS.has(e.func)) return false;
+      // A volatile built-in (entropy, the per-call clock, the sequence functions — the catalog
+      // volatility of the resolved overload) yields a new value per evaluation, so it is never a
+      // one-time constant: an index operand built from it would be evaluated once for the gather
+      // and again per row by the residual (gin.md §6).
+      if (e.volatileCall === true) return false;
       return e.args.every(av);
     case "hostFunc":
       // A host function, operator or registered cast is a plan-time constant over constant
@@ -42665,7 +42756,7 @@ export function asBoundTerm(
   const isPk = (x: RExpr): boolean => keyMatches(km, x);
   if (isPk(e.lhs) && isConstSource(e.rhs, pkType, siblingRange)) return { op: e.op, src: e.rhs };
   if (isPk(e.rhs) && isConstSource(e.lhs, pkType, siblingRange))
-    return { op: flipCmp(e.op), src: e.lhs };
+    return { op: flipCompare(e.op), src: e.lhs };
   return null;
 }
 
@@ -42715,22 +42806,6 @@ export function isConstSource(e: RExpr, pkType: ScalarType, siblingRange: Column
       return e.ty === pkType;
     default:
       return false;
-  }
-}
-
-// flipCmp swaps a comparison's sense (for `const <op> pk` ⇒ `pk <flipped> const`). eq is symmetric.
-export function flipCmp(op: BinaryOp): BinaryOp {
-  switch (op) {
-    case "lt":
-      return "gt";
-    case "le":
-      return "ge";
-    case "gt":
-      return "lt";
-    case "ge":
-      return "le";
-    default:
-      return op;
   }
 }
 
@@ -45834,6 +45909,10 @@ export type RExpr =
       // "arrayFunc" (a function spelling: an array operator never sets it), "variadic",
       // "widthBucketArray" and "dateTrunc".
       immutableCall?: boolean;
+      // volatileCall marks a call whose resolved overload the catalog marks volatile (entropy, the
+      // per-call clock, the sequence functions). Such a call is never a plan-time constant
+      // (rexprAvailable) and never safe to discard (discardSafe, cost.md §6.1).
+      volatileCall?: boolean;
     }
   // A HOST-defined scalar-function call (spec/design/extensibility.md §4.2 / §5.1) — the injection
   // seam that reaches a host-registered kernel, which the compiled scalarFunc dispatch cannot. `id`
@@ -45847,7 +45926,10 @@ export type RExpr =
   // without the registry; `volatile` that the function is declared volatile, so the call is never a
   // plan-time constant (rexprAvailable), as a volatile built-in is not; `trap` the class its
   // function's declared traps / preserves_equality give it (hostTrapClass), read by the planner's
-  // safe-conjunct gate and body pushdown (planner.md §3.2, §3.5).
+  // safe-conjunct gate and body pushdown (planner.md §3.2, §3.5). `cost` is the function's declared
+  // per-call cost, which the estimator counts in place of one operator_eval (estimator.md §8.2);
+  // `operator` (an operator call) is the registered operator, whose declared commutator, negator and
+  // selectivity class the planner and estimator read (builtin-registration.md §3.3 items 5, 6).
   | {
       kind: "hostFunc";
       id: number;
@@ -45858,6 +45940,8 @@ export type RExpr =
       argTypes: readonly HostSig[];
       volatile: boolean;
       trap: TrapClass;
+      cost: bigint;
+      operator: HostOperatorEntry | null;
     }
   // A polymorphic array-function call (spec/design/array-functions.md §3), evaluated per row.
   // Distinct from "scalarFunc": it resolves over anyarray/anyelement (§2) and its builders return an
@@ -53959,7 +54043,7 @@ export function resolveScalarFunc(
     // built-in matches. `id` indexes the frozen registry; the kernel is reached by id at eval.
     const host = resolveHostScalar(scope, e.name, rargs, tys);
     if (host) {
-      params.attemptUnsafe = true;
+      if (host.node.kind === "hostFunc") noteHostCall(params, hostRegistryOf(scope)!, host.node.id);
       return host;
     }
     // No signature matches as written: the cheapest implicit argument coercions select among the
@@ -54079,7 +54163,14 @@ export function resolveScalarFunc(
     }
     if (argWidth === "f32") argWidth = "f64";
   }
-  return scalarFuncNode(func, rargs, result, argWidth, desc.volatility === "immutable");
+  return scalarFuncNode(
+    func,
+    rargs,
+    result,
+    argWidth,
+    desc.volatility === "immutable",
+    desc.volatility === "volatile",
+  );
 }
 
 // An argument's source for the argument-coercion pass (arg-coercion.md §4): a typed value (ty null
@@ -54310,7 +54401,7 @@ function resolveCoercedCallWith(
   );
   if (chosen === null) return null;
   if (chosen.builtin !== null) return { desc: chosen.builtin };
-  params.attemptUnsafe = true;
+  noteHostCall(params, registry!, chosen.host!);
   return hostCallNode(registry!, chosen.host!, name, rargs, op);
 }
 
@@ -54384,7 +54475,7 @@ function matchCoerced(
     if (hc !== null) {
       rargs[i] = hostCastNode(registry!, hc, rargs[i]!);
       tys[i] = sigResolved(hc.target);
-      params.attemptUnsafe = true;
+      noteHostCall(params, registry!, hc.fn);
       continue;
     }
     const to = chosen.targets[i];
@@ -54453,7 +54544,7 @@ export function resolveHostLiteralCall(
     params,
   );
   if (id === null) return null;
-  params.attemptUnsafe = true;
+  noteHostCall(params, registry, id);
   return hostCallNode(registry, id, name, rargs, op);
 }
 
@@ -54523,16 +54614,18 @@ export function bareStringLiterals(args: Expr[]): boolean[] | null {
 }
 
 // scalarFuncNode builds a resolved scalar-function node + its public type. immutableCall is
-// whether the overload the call resolved to is immutable (so the call folds over constants).
+// whether the overload the call resolved to is immutable (so the call folds over constants),
+// volatileCall whether it is volatile (so it is neither a plan-time constant nor safe to discard).
 export function scalarFuncNode(
   func: ScalarFuncName,
   args: RExpr[],
   result: ScalarType,
   argWidth: ScalarType | undefined,
   immutableCall: boolean,
+  volatileCall = false,
 ): { node: RExpr; type: ResolvedType } {
   return {
-    node: { kind: "scalarFunc", func, args, result, argWidth, immutableCall },
+    node: { kind: "scalarFunc", func, args, result, argWidth, immutableCall, volatileCall },
     type: resolvedTypeOf(result),
   };
 }
@@ -55025,7 +55118,6 @@ function resolveArrayTextFunc(
       "could not determine polymorphic type because input has type unknown",
     );
   const rargs: RExpr[] = [];
-  let arrayTstz = false;
   e.args.forEach((a, i) => {
     if (i === 0 && toString) {
       // An untyped operand (a bare string literal or $N) cannot bind the polymorphic type.
@@ -55035,7 +55127,6 @@ function resolveArrayTextFunc(
       if (r.type.kind === "null") throw untyped();
       if (r.type.kind !== "array") throw noFuncOverload(name);
       rargs.push(r.node);
-      arrayTstz = containsTimestamptz(r.type);
       return;
     }
     const r = textOperand(resolve(scope, a, "text", ag, params));
@@ -55045,9 +55136,12 @@ function resolveArrayTextFunc(
   const type: ResolvedType = toString
     ? { kind: "text" }
     : { kind: "array", elem: { kind: "text" } };
-  // array_to_string renders a timestamptz element in the session zone, though its catalog row says
-  // immutable: such a call is not immutable (and so never folds, planner.md §3.7).
-  const immutableCall = !toString || !arrayTstz;
+  // The overload's catalog volatility: array_to_string is stable (a timestamptz element renders in
+  // the session zone, as in PostgreSQL), so it neither folds nor enters an index; string_to_array
+  // is immutable.
+  const desc = scalarFuncDescArity(name, e.args.length)!;
+  params.nonimmutable ||= desc.volatility !== "immutable";
+  const immutableCall = desc.volatility === "immutable";
   return { node: { kind: "arrayFunc", func: name, args: rargs, immutableCall }, type };
 }
 
@@ -55803,6 +55897,14 @@ export function initInList(slot: InitPlanSlot): Value[] | null {
   return null;
 }
 
+// discardSafe reports whether evaluating e leaves nothing behind, so a lane attempt that evaluated it
+// can be discarded and the statement run again on the row path (cost.md §6.1). A deliberate
+// allowlist, identical in every core: columns, constants, parameters, the operators over them, and
+// the calls of a built-in or host function, operator or cast whose registration is not volatile
+// (builtin-registration.md §3.3 item 4) — nothing that reads entropy, the per-call clock or a
+// sequence, runs a subquery or keeps per-node state. Anything else — a volatile call, a regex (its
+// compile is charged once per node) — is not safe, and such a statement keeps the row path under a
+// ceiling.
 export function discardSafe(e: RExpr): boolean {
   switch (e.kind) {
     case "column":
@@ -55860,11 +55962,16 @@ export function discardSafe(e: RExpr): boolean {
         return slot.points === undefined && e.lhs !== null && discardSafe(e.lhs);
       return false;
     }
-    // A built-in call, unless the catalog marks it volatile: entropy, the per-call clock, the
-    // sequence functions (VOLATILE_SCALAR_FUNCS). now() and the other transaction-clock reads are
-    // stable: the clock is resolved once per transaction and survives a discarded attempt.
+    // A built-in call, unless its resolved overload is volatile in the catalog (entropy, the
+    // per-call clock, the sequence functions); a host function, operator or registered cast,
+    // unless its function is declared volatile. now() and the other transaction-clock reads are
+    // stable: the clock is resolved once per transaction and survives a discarded attempt. A
+    // non-volatile host kernel may be called on rows of an attempt that is then discarded: wasted
+    // host work, as the batch prefetch already allows (extensibility.md §4.2.1).
     case "scalarFunc":
-      return !VOLATILE_SCALAR_FUNCS.has(e.func) && e.args.every((arg) => discardSafe(arg));
+      return e.volatileCall !== true && e.args.every((arg) => discardSafe(arg));
+    case "hostFunc":
+      return !e.volatile && e.args.every((arg) => discardSafe(arg));
     case "dateClock":
       return true;
     case "extract":
@@ -55883,19 +55990,6 @@ export function discardSafe(e: RExpr): boolean {
       return false;
   }
 }
-
-// VOLATILE_SCALAR_FUNCS is the built-in scalar functions the catalog marks `volatile`
-// (spec/functions/catalog.toml), which a discarded attempt cannot take back: entropy, the per-call
-// clock, and the sequence functions.
-export const VOLATILE_SCALAR_FUNCS: ReadonlySet<ScalarFuncName> = new Set<ScalarFuncName>([
-  "uuidv4",
-  "uuidv7",
-  "clock_timestamp",
-  "nextval",
-  "currval",
-  "setval",
-  "lastval",
-]);
 
 // hasExpressionOperand reports whether any of plan's aggregates folds an expression rather than a
 // bare column. Such a lane run interleaves filter and operand evaluation where the row path filters

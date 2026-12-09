@@ -14,7 +14,7 @@ mod functions;
 
 use crate::{
     CastContext, EngineError, EnvironmentBuilder, HostFunction, HostGistOpclass, HostGistOperator,
-    HostType, Result, SqlState, Value, Volatility,
+    HostOperator, HostType, Result, SqlState, Value, Volatility,
 };
 use addr::{
     FAMILY_V4, FAMILY_V6, address_ok, bitncmp, bitncommon, cidr_pton_v4, cidr_pton_v6, decode,
@@ -25,13 +25,15 @@ use std::sync::Arc;
 /// The component identity recorded for both types and every function.
 pub const COMPONENT_ID: &str = "jed.example/inet";
 
-/// The five containment/overlap operators and the functions behind them.
-const NETWORK_OPS: [(&str, &str); 5] = [
-    ("<<", "network_sub"),
-    ("<<=", "network_subeq"),
-    (">>", "network_sup"),
-    (">>=", "network_supeq"),
-    ("&&", "network_overlap"),
+/// The five containment/overlap operators, the functions behind them, and each one's commutator
+/// (PostgreSQL's pg_operator: `<<` and `>>` commute, as do `<<=` and `>>=`; `&&` commutes with
+/// itself).
+const NETWORK_OPS: [(&str, &str, &str); 5] = [
+    ("<<", "network_sub", ">>"),
+    ("<<=", "network_subeq", ">>="),
+    (">>", "network_sup", "<<"),
+    (">>=", "network_supeq", "<<="),
+    ("&&", "network_overlap", "&&"),
 ];
 
 /// Add the `inet` and `cidr` types, their functions, casts, operators and the `inet_ops` GiST
@@ -77,28 +79,40 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     ] {
         b = b.register_cast(source, target, func, ctx)?;
     }
+    // Each operator declares PostgreSQL's commutator for it. A commutator must be registered before
+    // the operator naming it (registration then links the pair both ways), so the later of each pair
+    // declares it: NETWORK_OPS lists << and <<= before >> and >>=, and && over (inet, cidr) follows
+    // && over (cidr, inet), whose pair comes first; && over one type commutes with itself.
+    let mut registered = std::collections::BTreeSet::new();
     for (left, right) in [
         ("inet", "inet"),
         ("cidr", "inet"),
         ("inet", "cidr"),
         ("cidr", "cidr"),
     ] {
-        for (symbol, func) in NETWORK_OPS {
-            b = b.register_operator(symbol, func, left, right)?;
+        for (symbol, func, commutator) in NETWORK_OPS {
+            let mut op = HostOperator::new(symbol, func, left, right);
+            if registered.contains(&(commutator, right, left))
+                || (commutator == symbol && left == right)
+            {
+                op = op.commutator(commutator);
+            }
+            b = b.register_operator(op)?;
+            registered.insert((symbol, left, right));
         }
     }
-    for (symbol, func, left, right) in [
-        ("+", "inetpl", "inet", "i64"),
-        ("+", "int8pl_inet", "i64", "inet"),
-        ("-", "inetmi_int8", "inet", "i64"),
-        ("-", "inetmi", "inet", "inet"),
+    for op in [
+        HostOperator::new("+", "inetpl", "inet", "i64"),
+        HostOperator::new("+", "int8pl_inet", "i64", "inet").commutator("+"),
+        HostOperator::new("-", "inetmi_int8", "inet", "i64"),
+        HostOperator::new("-", "inetmi", "inet", "inet"),
     ] {
-        b = b.register_operator(symbol, func, left, right)?;
+        b = b.register_operator(op)?;
     }
     for t in ["inet", "cidr"] {
         let mut operators = Vec::new();
         for right in ["inet", "cidr"] {
-            for (symbol, _) in NETWORK_OPS {
+            for (symbol, _, _) in NETWORK_OPS {
                 operators.push(HostGistOperator {
                     symbol: symbol.to_string(),
                     right: right.to_string(),

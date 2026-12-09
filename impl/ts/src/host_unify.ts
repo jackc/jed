@@ -50,6 +50,7 @@ import {
   hostCastNode,
   hostLiteralConst,
   hostRegistryOf,
+  noteHostCall,
   sigColType,
   sigOfResolved,
   sigResolved,
@@ -925,13 +926,13 @@ export function unifyHostSetopColumn(
       const c = hostArrayElemCast(reg, t, common);
       if (c !== null && c !== undefined) {
         conv[k] = { kind: "cast", fn: c.fn, array: true };
-        ptypes.attemptUnsafe = true;
+        noteHostCall(ptypes, reg!, c.fn);
       }
     } else if (isHostRegistered(t) || isHostRegistered(common)) {
       const c = hostImplicitCast(reg, t, common);
       if (c !== null) {
         conv[k] = { kind: "cast", fn: c.fn, array: false };
-        ptypes.attemptUnsafe = true;
+        noteHostCall(ptypes, reg!, c.fn);
       }
     }
   }

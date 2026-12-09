@@ -8,10 +8,13 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { VOLATILE_SCALAR_FUNCS } from "../src/executor.ts";
+import type { Select } from "../src/ast.ts";
+import { discardSafe, Engine, rexprIsConstant, type SelectPlan } from "../src/executor.ts";
 import { OPERATORS } from "../src/operators.ts";
+import { parseSQL } from "../src/parser.ts";
+import { ParamTypes } from "../src/scope.ts";
 import { DEFAULT_WORK_MEM } from "../src/spill.ts";
-import { EngineError, laneCeiling, type Session } from "../src/tooling.ts";
+import { EngineError, execute, laneCeiling, type Session } from "../src/tooling.ts";
 import { render } from "../src/value.ts";
 import { GT_SEED, rowPath, withDb } from "./aggregate_lanes_util.ts";
 import { queryOutcome } from "./util.ts";
@@ -302,16 +305,59 @@ test("the lane under a ceiling matches the row path on a larger table", () => {
   });
 });
 
-// The lane's "volatile" list is the function catalog's (spec/functions/catalog.toml): every function
-// it marks volatile, and nothing else. `gen_random_uuid` is uuidv4's other name.
-test("the volatile scalar functions are the catalog's", () => {
-  const listed = [...VOLATILE_SCALAR_FUNCS].sort();
-  const catalog = [
-    ...new Set(
-      OPERATORS.filter((d) => d.volatility === "volatile" && d.name !== "gen_random_uuid").map(
-        (d) => d.name,
-      ),
-    ),
+type PlannerInternals = {
+  planSelect(select: Select, parent: null, ctes: [], ptypes: ParamTypes): SelectPlan;
+};
+
+// The lane's safe-to-discard check reads the catalog volatility of the resolved overload
+// (builtin-registration.md §3.3 item 4): every built-in function the catalog marks volatile resolves
+// to a call that is neither safe to discard nor a plan-time constant, and a stable or immutable one
+// is both. gen_random_uuid is uuidv4's other name. Mirrors Go's TestDiscardSafeReadsCatalogVolatility.
+test("safe to discard reads the catalog volatility", () => {
+  const db = new Engine();
+  execute(db, "CREATE TABLE t (id i32 PRIMARY KEY, s text)");
+  execute(db, "CREATE SEQUENCE seq");
+  // The operand of the plan's `call IS NOT NULL` filter.
+  const operand = (call: string) => {
+    const parsed = parseSQL(`SELECT id FROM t WHERE ${call} IS NOT NULL`);
+    assert.equal(parsed.kind, "select");
+    const plan = (db as unknown as PlannerInternals).planSelect(
+      parsed as Select,
+      null,
+      [],
+      new ParamTypes(),
+    );
+    const f = plan.filter;
+    assert.ok(f !== null && f.kind === "isNull", `${call}: filter ${f?.kind}`);
+    return f.operand;
+  };
+  const calls: Record<string, string> = {
+    uuidv4: "uuidv4()",
+    gen_random_uuid: "gen_random_uuid()",
+    uuidv7: "uuidv7()",
+    clock_timestamp: "clock_timestamp()",
+    nextval: "nextval('seq')",
+    currval: "currval('seq')",
+    setval: "setval('seq', 5)",
+    lastval: "lastval()",
+  };
+  const volatile = [
+    ...new Set(OPERATORS.filter((d) => d.volatility === "volatile").map((d) => d.name)),
   ].sort();
-  assert.deepEqual(listed, catalog);
+  for (const name of volatile) {
+    const call = calls[name];
+    assert.ok(call !== undefined, `catalog-volatile ${name} has no call in this test`);
+    const e = operand(call);
+    assert.ok(
+      e.kind === "scalarFunc" && e.volatileCall === true && !discardSafe(e) && !rexprIsConstant(e),
+      `${name}: want a volatile call, unsafe to discard, not constant`,
+    );
+  }
+  for (const call of ["now()", "abs(id)", "length(s)"]) {
+    const e = operand(call);
+    assert.ok(
+      !(e.kind === "scalarFunc" && e.volatileCall === true) && discardSafe(e),
+      `${call}: want safe`,
+    );
+  }
 });

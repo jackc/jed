@@ -491,6 +491,7 @@ fn resolve_func_call_dispatch(
                 args: vec![rl, rr],
                 result: ScalarType::Decimal,
                 immutable: true,
+                volatile: false,
             },
             resolved_type_of(ScalarType::Decimal),
         ));
@@ -519,6 +520,7 @@ fn resolve_func_call_dispatch(
                 args: vec![rl, rr],
                 result,
                 immutable: true,
+                volatile: false,
             },
             resolved_type_of(result),
         ));
@@ -580,6 +582,7 @@ fn resolve_func_call_dispatch(
                 args: rargs,
                 result: ScalarType::Int32,
                 immutable: true,
+                volatile: false,
             },
             resolved_type_of(ScalarType::Int32),
         ));
@@ -789,7 +792,6 @@ pub(crate) fn resolve_array_text_func(
     }
     let to_string = name == "array_to_string";
     let mut rargs = Vec::with_capacity(args.len());
-    let mut array_tstz = false;
     for (i, a) in args.iter().enumerate() {
         if i == 0 && to_string {
             // An untyped operand (a bare string literal or `$N`) cannot bind the polymorphic type.
@@ -798,7 +800,7 @@ pub(crate) fn resolve_array_text_func(
             }
             let (r, t) = resolve(scope, a, None, agg, params)?;
             match t {
-                ResolvedType::Array(_) => array_tstz = t.contains_timestamptz(),
+                ResolvedType::Array(_) => {}
                 ResolvedType::Null => return Err(untyped_array_operand()),
                 _ => return Err(no_func_overload(name)),
             }
@@ -816,13 +818,17 @@ pub(crate) fn resolve_array_text_func(
     } else {
         ResolvedType::Array(Box::new(ResolvedType::Text))
     };
+    // The overload's catalog volatility: array_to_string is stable (a timestamptz element renders
+    // in the session zone, as in PostgreSQL), so it neither folds nor enters an index;
+    // string_to_array is immutable.
+    let immutable =
+        scalar_func_desc_arity(name, args.len()).is_some_and(|d| d.volatility == "immutable");
+    params.nonimmutable |= !immutable;
     Ok((
         RExpr::ArrayFunc {
             func: array_func_id(name),
             args: rargs,
-            // array_to_string renders a timestamptz element in the session zone, though its catalog
-            // row says immutable: such a call is not immutable (and so never folds, planner.md §3.7).
-            immutable: !to_string || !array_tstz,
+            immutable,
         },
         result,
     ))
@@ -1074,6 +1080,7 @@ pub(crate) fn resolve_make_interval(
             args: rargs,
             result: ScalarType::Interval,
             immutable: desc.volatility == "immutable",
+            volatile: desc.volatility == "volatile",
         },
         ResolvedType::Interval,
     ))
@@ -1168,6 +1175,7 @@ pub(crate) fn resolve_make_timestamp(
             args: rargs,
             result,
             immutable: !is_tz && desc.volatility == "immutable",
+            volatile: false,
         },
         resolved_type_of(result),
     ))
@@ -1242,7 +1250,7 @@ pub(crate) fn resolve_scalar_func(
         .map(|(id, _)| id)
         .collect();
     if let Some(id) = host_exact_match(registry, &host_ids, &tys) {
-        params.attempt_unsafe = true;
+        note_host_call(params, registry, id);
         return Ok(host_call_node(registry, id, name, rargs, false));
     }
     // No signature matches as written: the cheapest implicit argument coercions select among the
@@ -1304,7 +1312,7 @@ pub(crate) fn resolve_host_literal_call(
     else {
         return Ok(None);
     };
-    params.attempt_unsafe = true;
+    note_host_call(params, registry, id);
     Ok(Some(host_call_node(registry, id, name, rargs, op)))
 }
 
@@ -1729,7 +1737,7 @@ fn resolve_coerced_call_with(
             .map(Some);
     }
     let id = chosen.host.expect("a host candidate");
-    params.attempt_unsafe = true;
+    note_host_call(params, registry, id);
     Ok(Some(host_call_node(registry, id, name, rargs, op)))
 }
 
@@ -1817,7 +1825,7 @@ pub(crate) fn match_coerced<'r>(
             let arg = std::mem::replace(&mut rargs[i], RExpr::ConstNull);
             rargs[i] = host_cast_node(registry, hc, arg);
             tys[i] = sig_resolved(registry, &hc.target);
-            params.attempt_unsafe = true;
+            note_host_call(params, registry, hc.func);
             continue;
         }
         let Some(to) = *target else { continue };
@@ -1938,6 +1946,7 @@ fn adopt_scalar_overload(
             args: rargs,
             result,
             immutable: desc.volatility == "immutable",
+            volatile: desc.volatility == "volatile",
         },
         resolved_type_of(result),
     ))
@@ -4087,7 +4096,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         RExpr::HostFunc {
             name,
             args,
-            op_right: Some(_),
+            op: Some(_),
             ..
         } if args.len() == 2 => binary(&args[0], name, &args[1]),
         RExpr::HostFunc { name, args, .. } => explain_call(name, args),
@@ -6264,7 +6273,7 @@ fn neg_host_node(
     if let Some(c) = host_families_cast(registry, &ty, &fams, known) {
         let target = sig_resolved(registry, &c.target);
         if neg_result(&target).is_ok() {
-            params.attempt_unsafe = true;
+            note_host_call(params, registry, c.func);
             return neg_node((host_cast_node(registry, c, rop), target));
         }
     }
@@ -7339,9 +7348,9 @@ fn resolve_node(
                                 if let Some(e) = entry
                                     && let Some(hc) = e.host
                                 {
-                                    // As resolve_host_array_cast's element call: the cast calls
-                                    // the function, so the statement is not attempt-safe.
-                                    params.attempt_unsafe = true;
+                                    // As resolve_host_array_cast's element call, which a lane
+                                    // attempt treats as it does the scalar cast.
+                                    note_host_call(params, host_registry(scope), hc.func);
                                     return Ok((
                                         RExpr::ArrayCast {
                                             inner: Box::new(rinner),

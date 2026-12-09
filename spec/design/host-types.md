@@ -767,8 +767,7 @@ ineligible for the columnar lanes' attempt, as a reconciling cast does.
 
 ## 6. Host operators
 
-Built as decided in [extensibility.md §4.2.2](extensibility.md): `register_operator(symbol,
-function_name, left_type, right_type)` binds an existing binary symbol to a registered host
+Built as decided in [extensibility.md §4.2.2](extensibility.md): `register_operator` binds an existing binary symbol to a registered host
 function of exactly that two-argument signature, for operand types the built-in operators reject.
 The registration errors, the not-overloadable set (comparisons, regex operators, keyword forms,
 prefix operators), and "the built-in resolution runs first and its error stands when no host
@@ -777,10 +776,10 @@ operator matches" are as written there. The overloadable symbols are carried as 
 
 | | Go | Rust | TS |
 |---|---|---|---|
-| register | `EnvironmentBuilder.RegisterOperator(NewHostOperator(symbol, function, left, right))` | `register_operator(symbol, function, left, right)` | `registerOperator({ symbol, function, left, right })` |
-| commutator | `HostOperator.WithCommutator(symbol)` | — (port pending) | — (port pending) |
-| negator | `HostOperator.WithNegator(symbol)` | — (port pending) | — (port pending) |
-| selectivity class | `HostOperator.WithSelectivity(SelectivityMatch \| SelectivityMatching \| SelectivityOpaque)` | — (port pending) | — (port pending) |
+| register | `EnvironmentBuilder.RegisterOperator(NewHostOperator(symbol, function, left, right))` | `register_operator(HostOperator::new(symbol, function, left, right))` | `registerOperator({ symbol, function, left, right })` |
+| commutator | `HostOperator.WithCommutator(symbol)` | `HostOperator::commutator(symbol)` | `commutator?: string` |
+| negator | `HostOperator.WithNegator(symbol)` | `HostOperator::negator(symbol)` | `negator?: string` |
+| selectivity class | `HostOperator.WithSelectivity(SelectivityMatch \| SelectivityMatching \| SelectivityOpaque)` | `HostOperator::selectivity(Selectivity::Match \| Matching \| Opaque)` | `selectivity?: "match" \| "matching" \| "opaque"` |
 
 An operator may declare PostgreSQL's planner facts ([builtin-registration.md §3.3 items 5, 6](builtin-registration.md)):
 a **commutator** (the operator over (right, left) with `a OP b = b COM a`), read so a GiST bound

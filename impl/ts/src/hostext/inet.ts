@@ -34,13 +34,15 @@ import {
 // INET_COMPONENT_ID is the component identity recorded for both types and every function.
 export const INET_COMPONENT_ID = "jed.example/inet";
 
-// networkOps are the five containment/overlap operators and the functions behind them.
-const NETWORK_OPS: readonly { symbol: string; fn: string }[] = [
-  { symbol: "<<", fn: "network_sub" },
-  { symbol: "<<=", fn: "network_subeq" },
-  { symbol: ">>", fn: "network_sup" },
-  { symbol: ">>=", fn: "network_supeq" },
-  { symbol: "&&", fn: "network_overlap" },
+// NETWORK_OPS are the five containment/overlap operators, the functions behind them, and each one's
+// commutator (PostgreSQL's pg_operator: << and >> commute, as do <<= and >>=; && commutes with
+// itself).
+const NETWORK_OPS: readonly { symbol: string; fn: string; commutator: string }[] = [
+  { symbol: "<<", fn: "network_sub", commutator: ">>" },
+  { symbol: "<<=", fn: "network_subeq", commutator: ">>=" },
+  { symbol: ">>", fn: "network_sup", commutator: "<<" },
+  { symbol: ">>=", fn: "network_supeq", commutator: "<<=" },
+  { symbol: "&&", fn: "network_overlap", commutator: "&&" },
 ];
 
 // registerInet adds the inet and cidr types, their functions, casts, operators and the inet_ops GiST
@@ -87,14 +89,29 @@ export function registerInet(b: EnvironmentBuilder): EnvironmentBuilder {
     ["inet", "cidr"],
     ["cidr", "cidr"],
   ];
+  // Each operator declares PostgreSQL's commutator for it. A commutator must be registered before the
+  // operator naming it (registration then links the pair both ways), so the later of each pair
+  // declares it: NETWORK_OPS lists << and <<= before >> and >>=, and && over (inet, cidr) follows &&
+  // over (cidr, inet), whose pair comes first; && over one type commutes with itself.
+  const registered = new Set<string>();
   for (const [left, right] of pairs) {
     for (const o of NETWORK_OPS) {
-      b.registerOperator({ symbol: o.symbol, function: o.fn, left, right });
+      const declare =
+        registered.has(`${o.commutator} ${right} ${left}`) ||
+        (o.commutator === o.symbol && left === right);
+      b.registerOperator({
+        symbol: o.symbol,
+        function: o.fn,
+        left,
+        right,
+        ...(declare ? { commutator: o.commutator } : {}),
+      });
+      registered.add(`${o.symbol} ${left} ${right}`);
     }
   }
   for (const o of [
     { symbol: "+", function: "inetpl", left: "inet", right: "i64" },
-    { symbol: "+", function: "int8pl_inet", left: "i64", right: "inet" },
+    { symbol: "+", function: "int8pl_inet", left: "i64", right: "inet", commutator: "+" },
     { symbol: "-", function: "inetmi_int8", left: "inet", right: "i64" },
     { symbol: "-", function: "inetmi", left: "inet", right: "inet" },
   ]) {

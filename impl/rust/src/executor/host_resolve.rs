@@ -53,8 +53,8 @@ pub(crate) fn host_call_node(
     op: bool,
 ) -> (RExpr, ResolvedType) {
     let f = registry.function(id);
-    let op_right = if op && f.arg_types.len() == 2 {
-        Some(Box::new(f.arg_types[1].clone()))
+    let op = if op && f.arg_types.len() == 2 {
+        Some(host_operator_entry(registry, label, id))
     } else {
         None
     };
@@ -64,12 +64,47 @@ pub(crate) fn host_call_node(
             name: label.to_string(),
             args,
             result: f.result.clone(),
-            op_right,
+            op,
             volatile: f.volatility == crate::extension::Volatility::Volatile,
+            cost: f.cost,
             trap: host_trap_class(f),
         },
         sig_resolved(registry, &f.result),
     )
+}
+
+/// The registered host operator `label` whose function is `id`, whose facts the planner reads; one
+/// with none when the call was reached without its registry entry. Its own never-inlined frame: a
+/// host call node is built on the recursive path of an operator chain (spec/design/cost.md §7.1).
+#[inline(never)]
+fn host_operator_entry(
+    registry: &ExtensionRegistry,
+    label: &str,
+    id: usize,
+) -> Box<crate::host_type::HostOperatorEntry> {
+    let entry = registry.hosts.operator_of(label, id).cloned();
+    Box::new(entry.unwrap_or_else(|| {
+        let f = registry.function(id);
+        crate::host_type::HostOperatorEntry {
+            symbol: label.to_string(),
+            left: f.arg_types[0].clone(),
+            right: f.arg_types[1].clone(),
+            func: id,
+            commutator: None,
+            negator: None,
+            selectivity: crate::host_type::Selectivity::Opaque,
+        }
+    }))
+}
+
+/// Record, on the statement being resolved, what a call of host function `id` implies for a lane
+/// attempt: a volatile function's effect cannot be taken back by a discarded attempt, so a subquery
+/// body that calls one is not attempt-safe (cost.md §6.1); a non-volatile one is, as a non-volatile
+/// built-in is (builtin-registration.md §3.3 item 4).
+pub(crate) fn note_host_call(params: &mut ParamTypes, registry: &ExtensionRegistry, id: usize) {
+    if registry.function(id).volatility == crate::extension::Volatility::Volatile {
+        params.attempt_unsafe = true;
+    }
 }
 
 /// `arg` wrapped in the registered cast's function call.
@@ -161,7 +196,7 @@ fn resolve_host_operator(
         tys.push(t);
     }
     if let Some(id) = host_exact_match(registry, &ids, &tys) {
-        params.attempt_unsafe = true;
+        note_host_call(params, registry, id);
         return Ok(Some(host_call_node(registry, id, sym, rargs, true)));
     }
     // PostgreSQL's operator rule: an unknown-typed operand (a bare string literal, NULL or $N) is
@@ -187,7 +222,7 @@ fn resolve_host_operator(
             }
             let t = adopt_host_slot(scope, &args[i], lit, &known, &mut rargs[i], agg, params)?;
             tys[i] = t;
-            params.attempt_unsafe = true;
+            note_host_call(params, registry, id);
             return Ok(Some(host_call_node(registry, id, sym, rargs, true)));
         }
     }
@@ -625,7 +660,7 @@ pub(crate) fn resolve_host_function_call(
         tys.push(t);
     }
     if let Some(id) = host_exact_match(registry, &ids, &tys) {
-        params.attempt_unsafe = true;
+        note_host_call(params, registry, id);
         return Ok(Some(host_call_node(registry, id, name, rargs, false)));
     }
     if let Some(r) = resolve_coerced_host_call(
@@ -876,7 +911,7 @@ pub(crate) fn resolve_host_cast(
         .hosts
         .cast(&SigType::of_entry(src), &SigType::Scalar(target))
     {
-        params.attempt_unsafe = true;
+        note_host_call(params, registry, hc.func);
         // A target with a type modifier coerces the cast function's result to it, as the built-in
         // cast to that modifier does (host-types.md §5.2): PostgreSQL's length-coercion step.
         let node =
@@ -959,7 +994,7 @@ pub(crate) fn resolve_builtin_registered_cast(
         rewind_probe(agg, params, &m);
         return Ok(None);
     };
-    params.attempt_unsafe = true;
+    note_host_call(params, registry, hc.func);
     let node = registered_cast_typmod(host_cast_node(registry, hc, rinner), target, tm, params)?;
     Ok(Some((node, to)))
 }
@@ -1036,7 +1071,7 @@ fn resolve_cast_to_host(
     if let Some(src) = sig_of_resolved(&ity)
         && let Some(hc) = registry.hosts.cast(&src, &SigType::of_entry(h))
     {
-        params.attempt_unsafe = true;
+        note_host_call(params, registry, hc.func);
         return Ok((host_cast_node(registry, hc, rinner), target));
     }
     if matches!(ity, ResolvedType::Text | ResolvedType::Bpchar) {
@@ -1123,8 +1158,8 @@ pub(crate) fn host_assign_to_scalar(
             None => return (node, ty),
         }
     };
-    if let Some(p) = params {
-        p.attempt_unsafe = true;
+    if let (Some(p), RExpr::HostFunc { id, .. }) = (params, &cast) {
+        note_host_call(p, host_registry(scope), *id);
     }
     (cast, to)
 }
@@ -1145,11 +1180,11 @@ pub(crate) fn reconcile_host_comparison(
     let registry = host_registry(scope);
     match host_comparison_casts(scope, &lt, &rt) {
         (Some(to_r), _) => {
-            params.attempt_unsafe = true;
+            note_host_call(params, registry, to_r.func);
             (host_cast_node(registry, to_r, rl), rt.clone(), rr, rt)
         }
         (None, Some(to_l)) => {
-            params.attempt_unsafe = true;
+            note_host_call(params, registry, to_l.func);
             (rl, lt.clone(), host_cast_node(registry, to_l, rr), lt)
         }
         (None, None) => (rl, lt, rr, rt),
@@ -1203,12 +1238,12 @@ pub(crate) fn reconcile_host_array_comparison(
     let registry = host_registry(scope);
     match host_comparison_casts(scope, &lt, elem) {
         (Some(to_r), _) => {
-            params.attempt_unsafe = true;
+            note_host_call(params, registry, to_r.func);
             let elem = (**elem).clone();
             (host_cast_node(registry, to_r, rl), elem, ra, at)
         }
         (None, Some(to_l)) => {
-            params.attempt_unsafe = true;
+            note_host_call(params, registry, to_l.func);
             // The cast's target is the left operand's type, a built-in one (label → text) or a
             // host one.
             let node = RExpr::ArrayCast {
@@ -1239,12 +1274,12 @@ pub(crate) fn reconcile_host_membership(
 ) -> (RExpr, ResolvedType, ResolvedType, Option<usize>) {
     match host_comparison_casts(scope, &lt, &elem) {
         (Some(to_r), _) => {
-            params.attempt_unsafe = true;
+            note_host_call(params, host_registry(scope), to_r.func);
             let node = host_cast_node(host_registry(scope), to_r, rl);
             (node, elem.clone(), elem, None)
         }
         (None, Some(to_l)) => {
-            params.attempt_unsafe = true;
+            note_host_call(params, host_registry(scope), to_l.func);
             (rl, lt.clone(), lt, Some(to_l.func))
         }
         (None, None) => (rl, lt, elem, None),
@@ -1358,7 +1393,7 @@ pub(crate) fn resolve_host_array_cast(
     if let (Some(src), Some(dst)) = (sig_of_resolved(from), sig_of_resolved(to))
         && let Some(c) = registry.hosts.cast(&src, &dst)
     {
-        params.attempt_unsafe = true;
+        note_host_call(params, registry, c.func);
         return Ok(node(Some(HostElemCast::Call(c.func))));
     }
     match (from, elem_col) {
@@ -1389,7 +1424,9 @@ pub(crate) fn resolve_host_array_cast(
 
 /// The first WHERE AND-chain conjunct a host GiST opclass on `col_global` accelerates
 /// (host-types.md §7.2): a host operator call `col SYMBOL Q` whose (symbol, right type) the opclass
-/// lists, with the column on the left and `Q` a constant. Returns `Q` and the symbol.
+/// lists, with `Q` a constant; or `Q SYMBOL col` when the operator declares a commutator `C` the
+/// opclass lists for `Q`'s type, read as `col C Q` (builtin-registration.md §3.3 item 6). Returns
+/// `Q` and the symbol the opclass serves.
 pub(crate) fn gist_host_match<'e>(
     filter: Option<&'e RExpr>,
     col_global: usize,
@@ -1401,14 +1438,27 @@ pub(crate) fn gist_host_match<'e>(
         RExpr::HostFunc {
             name,
             args,
-            op_right: Some(right),
+            op: Some(op),
             ..
-        } if args.len() == 2
-            && is_column(&args[0], col_global)
-            && rexpr_is_constant(&args[1])
-            && g.accelerates(name, right) =>
-        {
-            Some((&args[1], name.as_str()))
+        } if args.len() == 2 => {
+            if is_column(&args[0], col_global)
+                && rexpr_is_constant(&args[1])
+                && g.accelerates(name, &op.right)
+            {
+                return Some((&args[1], name.as_str()));
+            }
+            // The commutator of `Q SYMBOL col` is registered over (col's type, Q's type), so the
+            // opclass is asked for it with Q's type as its right operand.
+            match &op.commutator {
+                Some(c)
+                    if is_column(&args[1], col_global)
+                        && rexpr_is_constant(&args[0])
+                        && g.accelerates(c, &op.left) =>
+                {
+                    Some((&args[0], c.as_str()))
+                }
+                _ => None,
+            }
         }
         _ => None,
     }

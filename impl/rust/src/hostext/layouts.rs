@@ -22,8 +22,8 @@
 
 use crate::{
     CastContext, EngineError, EnvironmentBuilder, HostAggregate, HostClass, HostFunction,
-    HostIntClass, HostKernel, HostLaneKernel, HostType, HostTypeHandle, Lane, LaneError, LaneOut,
-    Result, SqlState, Value, Volatility,
+    HostIntClass, HostKernel, HostLaneKernel, HostOperator, HostType, HostTypeHandle, Lane,
+    LaneError, LaneOut, Result, Selectivity, SqlState, Value, Volatility,
 };
 
 /// The component identity recorded for every type and function.
@@ -531,7 +531,8 @@ fn component_of(name: &str, args: &[&str]) -> String {
 /// Add the fourteen types, their functions, `json_size`, `jsonb_count`, `path_size`,
 /// `lower(icase)`, `mod(ord64, ord64)` and `twice(text)`, the
 /// `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag` casts, the implicit `label → text` cast, the `boolean → decimal` and `i16 → boolean` casts between
-/// built-in types, `ord64 + i64`, `ord64 <-> ord64`, the six lane-kernel functions and the six aggregates to `b`.
+/// built-in types, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`, `ord64 ## ord64` (ord_near),
+/// ord_heavy (declared cost 25), the six lane-kernel functions and the six aggregates to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
         ("ord16", HostIntClass::Int16),
@@ -597,6 +598,28 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
                 )),
             }
         }),
+    });
+    // ord_near(a, b): whether two ords are at most 1 apart. Bound to the operator `##`, which declares
+    // itself its commutator and PostgreSQL's match selectivity (builtin-registration.md §3.3 items 5,
+    // 6).
+    fs.push(Function {
+        name: "ord_near",
+        args: vec!["ord64", "ord64"],
+        result: "bool",
+        kernel: Box::new(|args| {
+            let a = args[0].as_host_int().unwrap_or_default();
+            let b = args[1].as_host_int().unwrap_or_default();
+            let (lo, hi) = if a > b { (b, a) } else { (a, b) };
+            Ok(Value::Bool((hi as u64).wrapping_sub(lo as u64) <= 1))
+        }),
+    });
+    // ord_heavy(a): ord_value with a declared cost of 25 per call, which the estimator and the
+    // conjunct order count (builtin-registration.md §3.3 item 5).
+    fs.push(Function {
+        name: "ord_heavy",
+        args: vec!["ord64"],
+        result: "i64",
+        kernel: Box::new(|args| Ok(Value::Int(args[0].as_host_int().unwrap_or_default()))),
     });
     for (name, n) in bytes {
         let t = HostType::new_bytes(
@@ -839,6 +862,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             // traps = false — an under-claim, still true — so the corpus shows a function that moves
             // into a plain body and not into a grouped or DISTINCT one (planner.md §3.2).
             "flag_value" => hf = hf.traps(false),
+            "ord_heavy" => hf = hf.cost(25),
             // step_value, as total as ord_value, declares neither: a call of it never moves.
             _ => {}
         }
@@ -847,11 +871,20 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     b = b.register_cast("i64", "ord64", "ord64", CastContext::Assignment)?;
     b = b.register_cast("ord64", "i64", "ord_value", CastContext::Explicit)?;
     b = b.register_cast("label", "text", "label_text", CastContext::Implicit)?;
-    b = b.register_operator("+", "ord_add", "ord64", "i64")?;
-    b = b.register_operator("<->", "ord_distance", "ord64", "ord64")?;
-    // `^` is ranked on its own rung (tighter than `* / %`) but has no built-in meaning; binding it
-    // lets the corpus witness that rung.
-    b = b.register_operator("^", "ord_distance", "ord64", "ord64")?;
+    for op in [
+        HostOperator::new("+", "ord_add", "ord64", "i64"),
+        // The distance commutes with itself.
+        HostOperator::new("<->", "ord_distance", "ord64", "ord64").commutator("<->"),
+        // `^` is ranked on its own rung (tighter than `* / %`) but has no built-in meaning; binding
+        // it lets the corpus witness that rung.
+        HostOperator::new("^", "ord_distance", "ord64", "ord64"),
+        // `##` (at most 1 apart) commutes with itself and estimates as PostgreSQL's match class.
+        HostOperator::new("##", "ord_near", "ord64", "ord64")
+            .commutator("##")
+            .selectivity(Selectivity::Match),
+    ] {
+        b = b.register_operator(op)?;
+    }
     b = b.register_cast("i64", "step64", "step64", CastContext::Assignment)?;
     b = b.register_cast("step64", "i64", "step_value", CastContext::Explicit)?;
     b = b.register_cast("bool", "flag", "flag", CastContext::Assignment)?;

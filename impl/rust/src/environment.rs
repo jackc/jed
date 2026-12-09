@@ -192,22 +192,19 @@ impl EnvironmentBuilder {
         Ok(self)
     }
 
-    /// Bind the binary operator `symbol`, for operands of types `left` and `right`, to the registered
-    /// host function `function` taking exactly `(left, right)` (spec/design/extensibility.md §4.2.2).
-    /// Built-in operators always resolve first: a host operator serves only operand types no built-in
-    /// operator accepts. Fails with `42601` for a symbol jed does not lex, `0A000` for a symbol that
-    /// cannot be overloaded (a comparison or regular-expression operator), `42704` for an unknown
-    /// type, `42883` when no such function is registered, and `42723` when the operator is already
-    /// registered or a built-in operator already accepts the operand types.
-    pub fn register_operator(
-        mut self,
-        symbol: &str,
-        function: &str,
-        left: &str,
-        right: &str,
-    ) -> Result<Self> {
-        Arc::make_mut(&mut self.contents.functions)
-            .register_operator(symbol, function, left, right)?;
+    /// Bind the binary operator `op` (spec/design/extensibility.md §4.2.2), built with
+    /// [`HostOperator::new`](crate::HostOperator::new) and declaring its commutator, negator and
+    /// selectivity class. Built-in operators always resolve first: a host operator serves only
+    /// operand types no built-in operator accepts. Fails with `42601` for a symbol jed does not lex,
+    /// `0A000` for a symbol that cannot be overloaded (a comparison or regular-expression operator),
+    /// `42704` for an unknown type, `42883` when no such function is registered or the declared
+    /// commutator or negator is not registered, `42723` when the operator is already registered or a
+    /// built-in operator already accepts the operand types, and `42P13` when a declared fact
+    /// contradicts itself (an operator as its own negator, a negator or selectivity class on an
+    /// operator that does not return boolean, a commutator or negator already linked to another
+    /// operator). A failed registration changes nothing.
+    pub fn register_operator(mut self, op: crate::host_type::HostOperator) -> Result<Self> {
+        Arc::make_mut(&mut self.contents.functions).register_operator(op)?;
         Ok(self)
     }
 

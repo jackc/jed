@@ -259,19 +259,6 @@ fn comparison_atom(w: &RExpr) -> Option<Atom<'_>> {
     }
 }
 
-/// The operator whose result is the negation of `op`'s for non-NULL operands.
-fn negate_cmp(op: CmpOp) -> CmpOp {
-    use CmpOp::*;
-    match op {
-        Eq => Ne,
-        Ne => Eq,
-        Lt => Ge,
-        Le => Gt,
-        Gt => Le,
-        Ge => Lt,
-    }
-}
-
 /// Does `x op1 c1` (TRUE) imply `x op2 c2`, given `ord = cmp(c1, c2)`? PostgreSQL's btree
 /// implication table (predtest.c `BT_implic_table`), over a total order.
 fn comparison_implies(op1: CmpOp, op2: CmpOp, ord: Ordering) -> bool {

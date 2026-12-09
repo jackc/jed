@@ -729,6 +729,12 @@ export class HostFunctions {
     return false;
   }
 
+  // operatorOf is the host operator symbol whose function is fn (within one symbol a function's exact
+  // signature names one operator), or null.
+  operatorOf(symbol: string, fn: number): HostOperatorEntry | null {
+    return this.operators.find((o) => o.symbol === symbol && o.fn === fn) ?? null;
+  }
+
   // operatorsFor lists the host operators registered for symbol, in registration order.
   operatorsFor(symbol: string): HostOperatorEntry[] {
     return this.operators.filter((o) => o.symbol === symbol);

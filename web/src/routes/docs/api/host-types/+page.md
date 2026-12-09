@@ -36,7 +36,10 @@ On the same environment builder, a host also registers:
   with a custom key (below).
 
   An operator may also declare PostgreSQL's operator facts. In Go it is built with
-  `NewHostOperator(symbol, function, left, right)` and passed to `RegisterOperator`:
+  `NewHostOperator(symbol, function, left, right)` and passed to `RegisterOperator`; Rust builds a
+  `HostOperator::new(…)` with `.commutator(…)`, `.negator(…)` and `.selectivity(Selectivity::Match)`,
+  and TypeScript adds `commutator`, `negator` and `selectivity: "match"` to the `registerOperator`
+  object:
   - `.WithCommutator(sym)` names the operator over `(right, left)` that gives the same answer with
     its operands swapped (`<<` and `>>` for `inet`). With it, `'10.0.0.0/8'::inet >> addr` uses a
     GiST index the way `addr << '10.0.0.0/8'` does. The commutator must be registered first (or be
@@ -49,8 +52,7 @@ On the same environment builder, a host also registers:
   A contradictory declaration is `42P13` (an operator as its own negator, a negator or selectivity
   class on an operator that does not return boolean, a commutator already paired with another
   operator) and a missing commutator or negator is `42883`. jed trusts what is declared: a wrong
-  commutator can make an index scan miss rows. Rust and TypeScript take the facts in a later
-  release.
+  commutator can make an index scan miss rows.
 - **A GiST operator class** that lets `CREATE INDEX … USING gist` accelerate some of those
   operators. The host supplies a leaf key, a `union` of two bounds and a `consistent` test; the
   tree, its splits and its pages are jed's. Every candidate row is rechecked with the operator, so

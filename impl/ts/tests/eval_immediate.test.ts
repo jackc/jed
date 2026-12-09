@@ -40,6 +40,8 @@ const host: RExpr = {
   argTypes: [],
   volatile: true,
   trap: "may",
+  cost: 1n,
+  operator: null,
 };
 
 function fixture() {

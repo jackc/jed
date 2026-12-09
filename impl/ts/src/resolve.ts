@@ -116,6 +116,7 @@ import {
   hostBinaryCandidate,
   hostCastNode,
   hostElemCall,
+  noteHostCall,
   hostFamiliesCast,
   hostOperandCandidate,
   hostOperandStep,
@@ -2558,6 +2559,7 @@ function resolveCastExpr(
           return {
             node: hostElemCall(
               { kind: "arrayCast", toElem: elemCol, operand: inner.node, typmod },
+              hostRegistryOf(scope)!,
               ce.host.fn,
               params,
             ),
@@ -3183,7 +3185,7 @@ function hostNegNode(
   if (c === null) return null;
   try {
     const n = negNode({ node: hostCastNode(reg, c, r.node), type: sigResolved(c.target) });
-    params.attemptUnsafe = true;
+    noteHostCall(params, reg, c.fn);
     return n;
   } catch (err) {
     if (!(err instanceof EngineError)) throw err;

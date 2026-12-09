@@ -2730,13 +2730,116 @@ pub(crate) struct HostCastEntry {
     pub(crate) context: CastContext,
 }
 
-/// A registered host operator (extensibility.md §4.2.2).
+/// A registered host operator (extensibility.md §4.2.2) with its declared planner facts
+/// (builtin-registration.md §3.3 items 5, 6): the symbols of its commutator (an operator registered
+/// for (right, left)) and its negator (one registered for (left, right)), `None` when it has none,
+/// and its estimator selectivity class.
 #[derive(Clone, Debug)]
 pub(crate) struct HostOperatorEntry {
     pub(crate) symbol: String,
     pub(crate) left: SigType,
     pub(crate) right: SigType,
     pub(crate) func: usize,
+    pub(crate) commutator: Option<String>,
+    pub(crate) negator: Option<String>,
+    pub(crate) selectivity: Selectivity,
+}
+
+/// An operator's estimator selectivity class (spec/design/estimator.md §4): the fraction of a
+/// relation's rows the planner assumes a predicate `a OP b` keeps when it has no statistics for it.
+/// A built-in operator's comes from the function catalog; a host operator's is declared with
+/// [`HostOperator::selectivity`] and trusted as declared.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Selectivity {
+    /// jed's fallback for a predicate it knows nothing about, 1/3 (the default).
+    #[default]
+    Opaque,
+    /// PostgreSQL's `DEFAULT_MATCH_SEL`, 1/200: the class of LIKE and the regular-expression
+    /// operators.
+    Match,
+    /// PostgreSQL's `DEFAULT_MATCHING_SEL`, 1/100: another matching operator (containment or
+    /// overlap, for example).
+    Matching,
+}
+
+impl Selectivity {
+    /// The selectivity's estimator.toml class id.
+    pub(crate) fn class(self) -> &'static str {
+        match self {
+            Selectivity::Opaque => "opaque",
+            Selectivity::Match => "match",
+            Selectivity::Matching => "matching",
+        }
+    }
+}
+
+/// A binary operator a host binds to one of its functions (spec/design/extensibility.md §4.2.2),
+/// with the planner facts PostgreSQL's CREATE OPERATOR declares. Create one with
+/// [`HostOperator::new`], declare its facts with the builder setters, and register it with
+/// [`EnvironmentBuilder::register_operator`](crate::EnvironmentBuilder::register_operator).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostOperator {
+    pub(crate) symbol: String,
+    pub(crate) function: String,
+    pub(crate) left: String,
+    pub(crate) right: String,
+    pub(crate) commutator: Option<String>,
+    pub(crate) negator: Option<String>,
+    pub(crate) selectivity: Selectivity,
+}
+
+impl HostOperator {
+    /// The binary operator `symbol` over operands of types `left` and `right`, computed by the
+    /// registered host function `function` taking exactly `(left, right)`. It starts with no
+    /// commutator, no negator and the [`Selectivity::Opaque`] class.
+    pub fn new(
+        symbol: impl Into<String>,
+        function: impl Into<String>,
+        left: impl Into<String>,
+        right: impl Into<String>,
+    ) -> Self {
+        HostOperator {
+            symbol: symbol.into(),
+            function: function.into(),
+            left: left.into(),
+            right: right.into(),
+            commutator: None,
+            negator: None,
+            selectivity: Selectivity::Opaque,
+        }
+    }
+
+    /// Declare the operator's commutator (PostgreSQL's COMMUTATOR): the operator `symbol` over
+    /// `(right, left)` for which `a OP b` equals `b symbol a` for every `a` and `b`. The planner reads
+    /// it to serve `constant OP column` as `column symbol constant` — a GiST operator class listing
+    /// the commutator then bounds the scan. The commutator must already be registered when this
+    /// operator is, unless it is this operator itself (the same symbol, with `left` equal to
+    /// `right`); registering this operator then records it as the commutator's commutator too, so
+    /// only the later of a pair declares it. jed trusts the declaration: a false one can make an
+    /// index scan miss rows.
+    pub fn commutator(mut self, symbol: impl Into<String>) -> Self {
+        self.commutator = Some(symbol.into());
+        self
+    }
+
+    /// Declare the operator's negator (PostgreSQL's NEGATOR): the operator `symbol` over
+    /// `(left, right)` for which `NOT (a OP b)` equals `a symbol b` whenever both operands are
+    /// non-NULL. Both operators must return boolean, and an operator cannot be its own negator. The
+    /// negator must already be registered when this operator is; registering this operator records
+    /// it as the negator's negator too. jed trusts the declaration.
+    pub fn negator(mut self, symbol: impl Into<String>) -> Self {
+        self.negator = Some(symbol.into());
+        self
+    }
+
+    /// Declare the operator's selectivity class (default [`Selectivity::Opaque`]): what fraction
+    /// of rows the estimator assumes a predicate `a OP b` keeps. Only an operator that returns
+    /// boolean may declare one other than `Opaque`. The estimate picks plans; it never changes
+    /// results.
+    pub fn selectivity(mut self, s: Selectivity) -> Self {
+        self.selectivity = s;
+        self
+    }
 }
 
 /// The comparison and pattern symbols no registration may bind (builtin-registration.md D8): their
@@ -3111,6 +3214,26 @@ impl HostTypeRegistry {
         symbol: &'a str,
     ) -> impl Iterator<Item = &'a HostOperatorEntry> + 'a {
         self.operators.iter().filter(move |o| o.symbol == symbol)
+    }
+
+    /// The index of the host operator `symbol` over `(left, right)` in `operators`.
+    pub(crate) fn operator_index(
+        &self,
+        symbol: &str,
+        left: &SigType,
+        right: &SigType,
+    ) -> Option<usize> {
+        self.operators
+            .iter()
+            .position(|o| o.symbol == symbol && o.left == *left && o.right == *right)
+    }
+
+    /// The host operator `symbol` whose function is `func` (within one symbol a function's exact
+    /// signature names one operator).
+    pub(crate) fn operator_of(&self, symbol: &str, func: usize) -> Option<&HostOperatorEntry> {
+        self.operators
+            .iter()
+            .find(|o| o.symbol == symbol && o.func == func)
     }
 }
 
