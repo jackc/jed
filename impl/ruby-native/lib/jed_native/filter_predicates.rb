@@ -57,7 +57,13 @@ module JedNative
           conjuncts << current
         end
       end
+      # The order is fixed when the clause resolves, before any uncorrelated
+      # `IN (SELECT …)` runs, so such a conjunct counts its own node and not
+      # the values its run later folds in.
+      previous = @native_estimate_membership
+      @native_estimate_membership = true
       keys = conjuncts.each_with_index.map { |conjunct, index| [correlated_subquery?(conjunct) ? 1 : 0, expression_work(conjunct), index] }
+      @native_estimate_membership = previous
       sorted = keys.sort
       return expression if sorted == keys
       sorted.map { |_, _, index| conjuncts[index] }.reduce do |left, right|
