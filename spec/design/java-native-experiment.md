@@ -26,12 +26,31 @@ before and after counts are in `impl/java-native/PROGRESS.md` and
 remains that of the `3e5962f9a` baseline. The refresh changes no part of this
 charter, and the experiment stays frozen and opt-in.
 
+**Refresh, 2026-12-08.** At the maintainer's request the core was brought to master
+`c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, format v75. This refresh ports 340 behavior commits:
+- the format chain v57–v75, including the per-file type directory, `bool` bit regions and
+  storable `jsonpath`;
+- enums, domains, array-element typmods, char(n)/bpchar, signed/wide numeric scales and `time`;
+- virtual generated columns and materialized views;
+- the layout-classes host-type framework with its `inet` and `layouts` extensions;
+- the GIN/GiST, planner, folding, cost and error-field follow-ons;
+- page-service protocol v2 and change notifications.
+
+On one source the stable variant passes:
+- all three SQL inventories: memory 920, plain 812 and encrypted 811 applicable files of 922;
+- all 14 acceptance gates, including 544 mixed-core process cases and 26 saved plus 66 generated
+  simulation traces.
+
+The Java core still has no integrity check (integrity-check.md); it is out of this experiment's
+verified surface. Counts are in `impl/java-native/PROGRESS.md` and `VERIFICATION.md`.
+Benchmarks were not rerun. The experiment stays frozen and opt-in.
+
 ## Baseline and lifecycle
 
 `impl/java-native` is an independent handwritten Java engine targeting the
-supported-core specification at `637bd3e7a701fcc4f571cc24b39ac6198af14d36`, format
-v56 (originally `3e5962f9affc06c768df1688765162a65a893848`, format v53, refreshed
-2026-12-01). The language-neutral specification and corpus are canonical; existing
+supported-core specification at `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, format
+v75 (originally `3e5962f9affc06c768df1688765162a65a893848`, format v53, refreshed
+2026-12-01 and 2026-12-08). The language-neutral specification and corpus are canonical; existing
 cores provide implementation patterns, not authority. The target is full
 implemented baseline parity, not a scalar or in-memory subset.
 

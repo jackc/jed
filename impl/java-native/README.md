@@ -1,10 +1,9 @@
 # Native Java experiment
 
 An independent, handwritten Java core targeting the supported-core specification
-at `637bd3e7a701fcc4f571cc24b39ac6198af14d36`, format v56 (refreshed 2026-12-01
+at `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, format v75 (refreshed 2026-12-01 and 2026-12-08
 from `3e5962f9a`, format v53; see [PROGRESS.md](PROGRESS.md)). The stable SQL
-inventories pass at that revision, and the 14 acceptance gates on the refresh's
-`index_fetch` source. It remains opt-in;
+inventories and all 14 acceptance gates pass at that revision on one source. It remains opt-in;
 promotion and production packaging require separate
 decisions. No normal test, benchmark, setup or CI task depends on Java.
 

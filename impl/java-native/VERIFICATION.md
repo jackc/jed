@@ -1,5 +1,48 @@
 # Java experiment verification
 
+## Refresh to master c7d5df45b (2026-12-08)
+
+The core is pinned to `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, format v75, with an empty
+supplemental corpus. Stable variant (Temurin 25.0.5+8), 922 SQL files:
+
+| Mode | Before (pin moved only) | After |
+| --- | --- | --- |
+| Memory | 715 passed, 205 failed, 2 inapplicable; 20,865 records | 920 passed, 0 failed, 2 inapplicable; 27,369 records |
+| Plain file | every file failed (the reader accepted only v56) | 812 passed, 0 failed, 110 inapplicable; 24,849 records |
+| Encrypted file | every file failed | 811 passed, 0 failed, 111 inapplicable; 24,814 records, with independent Go cost/EXPLAIN assertions |
+
+**Frozen stable acceptance** (`mise run java-native:acceptance --variants stable`) passed all 14
+gates on source `26acf1bc350ef482061713b2cb8c8d47c9269a9b2060fd7dfa4756c1213951be`:
+
+- **host:** the complete host suite. That includes `ImageWriterTest`, where all 100 shared images
+  are rewritten byte for byte, among them the new `type_directory_table`, `bool_bits_table`,
+  `host_*_table`, `enum_table`, `domain_table`, `bpchar_table`, `time_table`, `matview_table`,
+  `generated_virtual_table` and `gist_followon_table`. It also includes the shared
+  `encoding/enum.toml` and `encoding/jsonb.toml` vectors.
+- **memory, plain, encrypted:** the counts in the table above.
+- **stress:** memory/plain/encrypted plus the pinned Go peer; 16,000 snapshot checks; exact
+  checksum `f3e75496a3111181`.
+- **process:** `--cores java-native,go,rust,node`, 34 scenarios across all 16 pairings, 544 cases.
+  This includes the new `change_notifications` and `service_commit_resolution_maintenance`
+  scenarios.
+- **saved:** 26 of 26 regression traces are exact against the Go peer.
+- **seeded:** profiles `all`, seeds 1..3: 66 of 66 traces (57 exact, 9 intrinsic).
+- **review:** the review corpus, in memory and plain modes.
+- **review traces:** the four review traces are exact against Go.
+
+`java-native:codegen --check` passes (18 catalogs).
+
+After that run, one change was made: the value-class `SqlValue` replacement (`src/valhalla`) was
+re-copied from the refreshed ordinary source so the preview variant builds. The stable engine
+sources are unchanged by it.
+
+The ordinary JDK 28 EA24 and value-class variants each pass the memory inventory at the final
+source: 920 of 920 applicable files, 27,369 records. Their storage, process and fault gates were
+not rerun. Benchmarks were not rerun.
+
+The evidence is under the worktree's ignored `.dev/java-native/coord/acceptance-final`:
+`report.json`, per-gate logs, actors and source snapshot.
+
 ## Refresh to master 6b2ffb613 (2026-12-01)
 
 ### Final pin `637bd3e7a` (clause-wide subquery fold)

@@ -1,5 +1,131 @@
 # Java experiment progress
 
+## 2026-12-08 — refresh to master `c7d5df45b` (format v75)
+
+At the maintainer's request the frozen core was brought from `637bd3e7a` (format v56) to master
+`c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, format v75 (`baseline.json`). The span is 340
+behavior commits: nineteen format versions and the layout-classes host-type framework.
+
+**Before.** With only the pin moved and the catalogs regenerated, the memory inventory
+failed 205 of 922 files (20,865 records in passing files). Every plain and encrypted file
+failed, because the reader accepted only v56. `java-native:check` aborted at the page-service
+protocol-v2 `commit_end`.
+
+**What changed in the Java engine**, grouped by area:
+
+- **File format v57–v75.**
+  - The v74 per-file type directory (`TypeDirectory.java` and a generated `LayoutCatalog`):
+    every scalar reference is a code-26 directory index ‖ typmod, and the host-function
+    dependency lists are ordered by type name.
+  - Leaf region kind 7 for `bool`-class columns (v72).
+  - Temporal packed arrays (v68).
+  - The 16-byte decimal slot and signed numeric scales (v61).
+  - The GIN array_ops category byte and empty item (v64).
+  - Partial and multi-column GiST bits (v65).
+  - Enum (v57), domain (v58), array-element typmods (v59), char(n)/bpchar (v60), virtual
+    generated columns (v62), materialized views (v63), `time` (v66).
+  - Host types and their descriptors (v67–v71, v73).
+  - Storable `jsonpath` (v75).
+- **New types.**
+  - Enums: CREATE TYPE … AS ENUM, ADD VALUE, the enum label host mapping, and the
+    `encoding/enum.toml` vectors in the host suite.
+  - Domains: CREATE/ALTER/DROP DOMAIN, checks, depth, and 2BP01 chains.
+  - Array element typmods.
+  - char(n)/bpchar: padding, stripped comparison, and the common-type rule.
+  - Signed and wide numeric scales.
+  - `time`, plus LOCALTIME/LOCALTIMESTAMP; `timetz` is 0A000.
+  - DROP TYPE dependencies from stored expressions.
+- **Generated columns and views.**
+  - VIRTUAL generated columns and the generated-column ALTER forms.
+  - Materialized views: CREATE/REFRESH [CONCURRENTLY]/ALTER/DROP, `jed_matviews`, and
+    privileges.
+- **Host types and layout classes.** All steps 0–9 of layout-classes.md:
+  - The host type, cast, operator, lane-kernel, aggregate and GiST-opclass registry, with the
+    42723 refusal for an operator a built-in already accepts.
+  - The `inet`/`cidr` extension with GiST `inet_ops`, and the `layouts` test types, both
+    registered by `# load-extension:` and in simulated openings.
+  - Categories, unification and coercion, host typmods, custom keys and non-comparable types,
+    and the `bool` class.
+  - Casts through the registry, host-to-built-in assignment casts planned as cast-call nodes,
+    and the widening rows.
+  - Unavailable host types in an opened file.
+- **Planner, executor and cost.**
+  - Plan-time folding of the remaining clauses, CASE/COALESCE arm pruning, and folding of
+    non-trapping built-ins, LIKE and date-time subtrees.
+  - Uncorrelated subqueries run at most once, on first use, including inside derived, view,
+    LATERAL and CTE bodies.
+  - Strict calls evaluate every argument first.
+  - The flat IN-list node and its expansion bound.
+  - DISTINCT ON streaming and WHERE pushdown.
+  - The backward secondary-index walk.
+  - The partial-index prover (refutation, NOT, booleans, int/decimal, bound `$N`) and
+    statistics-refined partial-index selectivity.
+  - PK point descents charging `index_fetch`, and the LIMIT order statistic.
+  - Safe-conjunct gate proofs and the costed hash residual.
+  - `key = ANY(f32[]/f64[])` bounds.
+  - INSERT … VALUES slot subqueries planned with bound values.
+  - Join filters priced by column statistics.
+- **SQL behavior and errors.**
+  - Recursive CTE set-operation and FROM-subquery terms.
+  - ON CONFLICT expression elements, several arbiters, view inference and 55000.
+  - The remaining PostgreSQL error positions and 2BP01 edges.
+  - Bare literals adapting at common-type sites; reserved words never head a typed literal.
+  - Unknown function arguments typed per functions.md §9.1.
+  - Array/range literal input and arrays unifying by element type.
+  - MIN/MAX metering over variable-width values.
+  - Transaction-stable `now()`.
+- **GIN and GiST.**
+  - GIN `<@` / `= '{}'` through the empty item, BitmapOr across indexes and columns, and the
+    combined multi-column AND gather.
+  - Correlated and sibling-expression GIN operands; volatile calls are never constant operands.
+  - GIN over enum, composite, jsonb and bpchar element arrays.
+  - GiST/EXCLUDE on temporary tables, partial and multi-column GiST reads, and the scalar `=`
+    opclass over floats and interval.
+- **Storage and host API.**
+  - Page-service protocol v2: commit table sets, `watch_commits` and commit notices.
+  - Change notifications (`Database.setCommitHook`, `dataVersion`).
+  - Reconnecting clients admitted after a commit's finish.
+  - A refused client commit leaves the handle usable; a revoked commit read fails 25P03.
+  - Large-value chains kept on upsert, table rewrites and a resident root leaf.
+  - Go's file-growth order in the durable committer.
+  - The page-size check before choosing a backing; `cacheBytes(0)` means the default.
+- **Tooling.**
+  - `codegen --check` compares bytes, and the codegen also emits the layout and keyword
+    catalogs.
+  - The process matrix covers the two new scenarios (34 in all).
+  - The simulator gained `revoke [commit]`, `verify_live` and commit-hook checks.
+
+Pre-existing Java divergences that the new corpus exposed, also fixed:
+- A composite comparison charged `varlen_compare`.
+- `ROW(…) = ANY(composite[])` coerced its fields (22003).
+- A column rename's alias list covered every column instead of positions 0…k.
+- A view's DROP COLUMN rewrite added an alias list where none was needed.
+- A simple `CASE x WHEN …` evaluated `x` only once, not once per tested WHEN.
+- An index-order walk with no bound charged the full node count.
+- When a PK point access cost more than a full scan, the executor still took the point
+  access.
+
+**After.** All three stable SQL inventories pass with no failures:
+- Memory: 920 of 920 applicable files (27,369 records).
+- Plain files: 812 of 812 (24,849 records).
+- Encrypted: 811 of 811 (24,814 records; costs and EXPLAIN checked against the pinned Go peer).
+
+The frozen stable acceptance passes all 14 gates on one source. Those gates include the host
+suite with all 100 shared golden images, 544 mixed Java/Go/Rust/Node process cases, 26 of 26
+saved and 66 of 66 generated simulation traces, and 16,000 threaded snapshot checks. Exact
+counts are in [VERIFICATION.md](VERIFICATION.md#refresh-to-master-c7d5df45b-2026-12-08).
+Benchmarks were not rerun; [BENCHMARKS.md](BENCHMARKS.md) stays historical.
+
+**Not ported, or narrower than the supported cores:**
+- The integrity check (I1–I6, `leaf_not_canonical`, page stamps) does not exist in the Java
+  core. It has no corpus coverage, and this refresh did not add it.
+- Java's `SqlException` carries no PostgreSQL error Detail field; the corpus pins none.
+- The simulation generator itself is shared Ruby tooling and needed no Java change.
+
+**Possible supported-core gap, not changed here:** for a domain in a `json_to_record(...) AS
+x(a posint)` column-definition list, Java now raises 0A000, following its FROM-column-definition
+rule. Go's record column-definition path raises 42704. The corpus pins neither.
+
 ## 2026-12-01 — refresh to master `637bd3e7a` (format v56)
 
 **Clause-wide subquery fold (`637bd3e7a`).** The pin moved to
