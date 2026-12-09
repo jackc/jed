@@ -7,6 +7,7 @@ module Jed.Query
   , QCtx (..)
   , DmlProbes (..)
   , planStatement
+  , collectWindowCalls
   , catalogNames
   , tempDomain
   , mainDomain

@@ -21,7 +21,7 @@ import Data.Int (Int64)
 import Data.Bits (complement, (.&.), (.|.))
 import Data.List (zip3, find, intercalate, isPrefixOf, nub, sortBy, sortOn)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromJust, maybeToList, catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (listToMaybe, fromJust, maybeToList, catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Jed.Ast
 import Jed.AstUtil
 import Jed.Casts
@@ -40,7 +40,7 @@ import Jed.Query
 import Jed.Resolve
 import Jed.Gen.Scalars (scalarFacts)
 import Jed.Access (partialImplied, inventory, estimateCandidates, runAccess, scanEstimate, candidateDetail, Candidate (cSibling, cKind), AccessKind (..))
-import Jed.Estimate (estCost, ENode (..), Est (..), Units (..), emptyEst, noUnits, leafNode, subqueryCost, conjunctsOf, satMulE, satAddE, repeatUnits, addUnits, opNodes, unitsCost)
+import Jed.Estimate (estCost, ENode (..), Est (..), Units (..), emptyEst, noUnits, leafNode, subqueryCost, conjunctsOf, satMulE, satAddE, repeatUnits, addUnits, opNodes, unitsCost, structEq)
 import Jed.Join (keyTuple, fnv1a, hashWidth)
 import Jed.Verbose (andChainSpell, filterSpell)
 import Jed.Physical (whereContradiction, resolveIndexPredicates)
@@ -2530,61 +2530,73 @@ chooseArbiters ctx sc t st cf
           (ix : _) -> pure [Just ix]
           [] -> throwIO (sqlError "42704" ("constraint \"" ++ cn ++ "\" for table \"" ++ displayName (tblName t) ++ "\" does not exist"))
   | otherwise = do
-      -- through a view, every name is a view column (42703) before any leads to an expression (42P10)
-      viewIdx <- forM (tsView sc) $ \vt -> do
-        pos <- forM (cfColumns cf) $ \(n, coll, opc, ordered) -> do
-          when ordered $ throwIO (sqlError "42P10" "ordering is not allowed in ON CONFLICT")
-          k <- maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" does not exist"))) pure (lookup n (zip (tsColumns sc) [0 ..]))
-          -- a decoration's name is checked before the column is mapped (42704 before 42P10)
-          forM_ coll $ \c -> either throwIO (\_ -> pure ()) (envCollationM (qcMeter ctx) c)
-          forM_ opc $ \o -> unless (o `elem` btreeOpclasses) $ throwIO (sqlError "42704" ("operator class \"" ++ o ++ "\" does not exist for access method \"btree\""))
-          pure k
-        forM pos $ \k -> either (\_ -> throwIO (sqlError "42P10" "there is no unique or exclusion constraint matching the ON CONFLICT specification")) pure (follow (vtLevels vt) 0 k)
-      cols <- foldM (\acc (k, (n, coll, opc, ordered)) -> do
-          when ordered $ throwIO (sqlError "42P10" "ordering is not allowed in ON CONFLICT")
-          i <- case viewIdx of
-            Just is -> pure (is !! k)
-            Nothing -> maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" does not exist"))) pure (tableColumnIndex t n)
-          let ty = colType (tblColumns t !! i)
-              collOk = maybe True (\c -> c == colCollation (tblColumns t !! i) && collatable ty) coll
-          -- the collation must exist (C or a loaded one), then the operator class must be one of
-          -- jed's B-tree classes (42704); either decoration narrows the candidates (upsert.md §2)
-          forM_ coll $ \c -> either throwIO (\_ -> pure ()) (envCollationM (qcMeter ctx) c)
-          forM_ opc $ \o -> unless (o `elem` btreeOpclasses) $ throwIO (sqlError "42704" ("operator class \"" ++ o ++ "\" does not exist for access method \"btree\""))
-          let opcOk = maybe True (\o -> o == opclassOf ty || (o == "varchar_ops" && opclassOf ty == "text_ops")) opc
-          pure (if i `elem` map fst acc then acc else acc ++ [(i, collOk && opcOk)])) [] (zip [0 :: Int ..] (cfColumns cf))
-      -- then the WHERE index_predicate: a subquery is 0A000, a column 42703, an aggregate 42803
-      -- a WHERE index_predicate through an updatable view is jed's narrowing (upsert.md §9)
-      when (isJust (tsView sc) && isJust (cfPredicate cf)) $ throwIO (featureNotSupported "ON CONFLICT … WHERE through a view is not supported")
+      -- each element resolves in the target's scope (a view's columns over the base row), in order:
+      -- its ordering (42P10), the element (42703 …), then its decorations (42704) (upsert.md §2)
+      frame <- newFrame
+      r <- do
+        (bs, virt) <- tsOpen sc frame (insAlias st)
+        r0 <- newResolver [] bs frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+        pure r0 {rVirtual = virt}
+      let subq x = case x of
+            Subquery _ -> True
+            Exists _ -> True
+            In _ _ (Just _) _ -> True
+            Quantified _ _ _ _ (Just _) -> True
+            _ -> any subq (children x)
+          aggs x = not (null (collectAggregates x))
+          wins x = not (null (collectWindowCalls x))
+          params x = case x of
+            Param i -> Just i
+            _ -> listToMaybe (mapMaybe params (children x))
+          admit what x = do
+            when (subq x) $ throwIO (featureNotSupported ("cannot use subquery in index " ++ what))
+            forM_ (params x) $ \i -> throwIO (sqlError "42P02" ("there is no parameter $" ++ show i))
+            when (wins x) $ throwIO (sqlError "42P20" ("window functions are not allowed in index " ++ what))
+            when (aggs x) $ throwIO (sqlError "42803" ("aggregate functions are not allowed in index " ++ what))
+      els <- forM (cfColumns cf) $ \(el, coll, opc, ordered) -> do
+        when ordered $ throwIO (sqlError "42P10" "ASC/DESC is not allowed in ON CONFLICT clause")
+        admit "expressions" el
+        e <- unmetered (qcMeter ctx) (resolve r el Nothing)
+        forM_ coll $ \c -> either throwIO (\_ -> pure ()) (envCollationM (qcMeter ctx) c)
+        forM_ opc $ \o -> unless (o `elem` btreeOpclasses) $ throwIO (sqlError "42704" ("operator class \"" ++ o ++ "\" does not exist for access method \"btree\""))
+        pure $ case (exNode e, exFolded e) of
+          (NColumn i, Nothing) | i < length (tblColumns t) -> (Left i, coll, opc)
+          _ -> (Right e, coll, opc)
+      -- then the WHERE index_predicate, in the same scope: a subquery is 0A000, a parameter 42P02,
+      -- a column 42703, an aggregate 42803, a window function 42P20
       resolvedWhere <- forM (cfPredicate cf) $ \p -> do
-        let subq x = case x of
-              Subquery _ -> True
-              Exists _ -> True
-              In _ _ (Just _) _ -> True
-              _ -> any subq (children x)
-            aggs x = case x of
-              Call f | fName f `elem` aggregateNames -> True
-              _ -> any aggs (children x)
-        when (subq p) $ throwIO (featureNotSupported "cannot use subquery in index predicate")
-        frame <- newFrame
-        r <- newResolver [] (tableBindings t (insAlias st)) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
-        e <- resolve r p Nothing `catch` (\(e :: SqlError) -> if aggs p && errCode e /= "42703" then throwIO (sqlError "42803" "aggregate functions are not allowed in index predicates") else throwIO e)
-        when (aggs p) $ throwIO (sqlError "42803" "aggregate functions are not allowed in index predicates")
-        pure e
-      -- a partial unique index is inferable iff the WHERE implies its predicate (indexes.md §9.1)
+        admit "predicates" p
+        unmetered (qcMeter ctx) (resolve r p Nothing)
       ixPreds <- resolveIndexPredicates (queryHooks ctx) t
-      let implied ix = case (resolvedWhere, lookup (ixName ix) [(ixName i, e) | (i, e) <- ixPreds]) of
-            (Just w, Just ip) -> partialImplied (conjunctsOf w) ip
+      let colEls = [(i, coll, opc) | (Left i, coll, opc) <- els]
+          exprEls = [(e, coll, opc) | (Right e, coll, opc) <- els]
+          colSet = nub (sortOn id [i | (i, _, _) <- colEls])
+          colDecorOk (i, coll, opc) =
+            let ty = colType (tblColumns t !! i)
+             in maybe True (\c -> c == colCollation (tblColumns t !! i) && collatable ty) coll
+                  && maybe True (\o -> o == opclassOf ty || (o == "varchar_ops" && opclassOf ty == "text_ops")) opc
+          exprDecorOk (e, coll, opc) =
+            maybe True (\c -> collatable (exType e) && fromMaybe "C" (Jed.Expr.cName (exColl e)) == c) coll
+              && maybe True (\o -> o == opclassOf (exType e) || (o == "varchar_ops" && opclassOf (exType e) == "text_ops")) opc
+          decorOk = all colDecorOk colEls && all exprDecorOk exprEls
+          implied ix p = case (resolvedWhere, p) of
+            (_, Nothing) -> True
+            (Just w, Just ip) -> partialImplied (conjunctsOf w) (Just ip)
             _ -> False
-      let requested = sortOn id (map fst cols)
-          decorations = all snd cols
-      if decorations && requested == sortOn id (tblPrimaryKey t) && not (null requested)
-        then pure [Nothing]
-        else do
-          let candidatesFor partial = [ix | decorations, ix <- tblIndexes t, ixUnique ix, isJust (ixPredicate ix) == partial, all ((>= 0) . ikColumn) (ixKeys ix), sortOn id (map ikColumn (ixKeys ix)) == requested, not partial || implied ix]
-          case candidatesFor False ++ candidatesFor True of
-            (ix : _) -> pure [Just ix]
-            [] -> throwIO (sqlError "42P10" "there is no unique or exclusion constraint matching the ON CONFLICT specification")
+          inferable (ix, p) =
+            let keyExprs = [ke | (k, Just ke) <- zip (ixKeys ix) (ixKeyExprs ix ++ repeat Nothing), ikColumn k < 0]
+                plainCols = nub (sortOn id [ikColumn k | k <- ixKeys ix, ikColumn k >= 0])
+             in ixUnique ix && ixKind ix == 0 && null (ixExclude ix)
+                  && plainCols == colSet
+                  && length keyExprs == length [k | k <- ixKeys ix, ikColumn k < 0]
+                  && all (\(e, _, _) -> any (structEq e) keyExprs) exprEls
+                  && all (\ke -> any (\(e, _, _) -> structEq e ke) exprEls) keyExprs
+                  && implied ix p
+          pkArbiter = [Nothing | decorOk, null exprEls, not (null colSet), colSet == nub (sortOn id (tblPrimaryKey t))]
+          ixArbiters = [Just ix | decorOk, (ix, p) <- sortOn (ixName . fst) ixPreds, inferable (ix, p)]
+      case pkArbiter ++ ixArbiters of
+        [] -> throwIO (sqlError "42P10" "there is no unique or exclusion constraint matching the ON CONFLICT specification")
+        arbs -> pure arbs
   where
     predicateMatches (Just p) (Just (_, ip)) = conjuncts (unwrap ip) `allIn` conjuncts (unwrap p)
     predicateMatches _ _ = False
@@ -2634,16 +2646,18 @@ upsertProceed :: QCtx -> Upsert -> Maybe Ret -> [Value] -> IO ()
 upsertProceed ctx up ret proposed = do
   let m = qcMeter ctx
       t = upTable up
-  let search [] affected = pure (Nothing, affected)
-      search (ar : rest) affected = do
+  -- the arbiters in order: the first on which the proposal conflicts, with a stored row or with a
+  -- row this statement affected, decides (upsert.md §3 steps 1-3)
+  let search [] = pure (Nothing, False)
+      search (ar : rest) = do
         k <- arbiterKey t ar proposed
         ex <- arbiterExisting up ar k
         case ex of
-          Just e -> pure (Just e, affected)
+          Just e -> pure (Just e, False)
           Nothing -> do
             aff <- readIORef (arAffected ar)
-            search rest (affected || maybe False (`M.member` aff) k)
-  (existing, affected) <- search (upArbiters up) False
+            if maybe False (`M.member` aff) k then pure (Nothing, True) else search rest
+  (existing, affected) <- search (upArbiters up)
   if cfNothing (upConflict up) && (isJust existing || affected)
     then pure ()
     else do

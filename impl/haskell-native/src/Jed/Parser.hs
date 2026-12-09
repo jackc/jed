@@ -1787,7 +1787,9 @@ insert = do
           if p
             then do
               es <- sepBy1 $ do
-                c <- identifier
+                -- an element is spelled like a CREATE INDEX key: a column, a bare call, or a
+                -- parenthesized expression (upsert.md §2)
+                c <- exprBody 81 False
                 coll <- do
                   cl <- take' "collate"
                   if cl then Just <$> identifier else pure Nothing

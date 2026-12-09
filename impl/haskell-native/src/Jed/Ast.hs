@@ -227,7 +227,7 @@ data SeqOption = SeqOption {soName :: String, soValue :: Maybe Integer, soType :
   deriving (Eq, Show)
 
 data Conflict = Conflict
-  { cfColumns :: [(Name, Maybe Name, Maybe Name, Bool)] -- ^ column, collation, opclass, ordered
+  { cfColumns :: [(Expr, Maybe Name, Maybe Name, Bool)] -- ^ element (a column or an index-key expression), collation, opclass, ordered
   , cfConstraint :: Maybe Name
   , cfPredicate :: Maybe Expr
   , cfNothing :: Bool
