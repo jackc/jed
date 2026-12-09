@@ -131,7 +131,10 @@ public final class SqlType {
     public static SqlType named(String name) {
         for (ScalarCatalog.Fact fact : ScalarCatalog.FACTS) {
             if (!fact.aliases().contains(name)) continue;
-            return switch (Kind.valueOf(fact.id().toUpperCase(Locale.ROOT))) {
+            Kind kind;
+            // A catalog type this core does not implement (bpchar, time, ...) does not exist here.
+            try { kind = Kind.valueOf(fact.id().toUpperCase(Locale.ROOT)); } catch (IllegalArgumentException missing) { throw new SqlException("42704", "type does not exist: " + name); }
+            return switch (kind) {
                 case BOOLEAN -> BOOLEAN;
                 case I16 -> I16;
                 case I32 -> I32;

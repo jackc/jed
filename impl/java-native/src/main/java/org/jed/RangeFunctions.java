@@ -12,9 +12,12 @@ final class RangeFunctions {
         if (!Set.of("lower", "upper", "isempty", "lower_inc", "upper_inc", "lower_inf", "upper_inf", "range_merge").contains(call.name())) return null;
         if (call.args().size() != (call.name().equals("range_merge") ? 2 : 1)) throw missing();
         ScalarPlan.Expression first = resolver.resolve(call.args().getFirst(), null);
+        if (call.name().equals("range_merge") && first.type().kind() != SqlType.Kind.RANGE && resolver.resolve(call.args().get(1), null).type().kind() == SqlType.Kind.RANGE)
+            return binary(new SqlParser.Binary("range_merge", call.args().get(0), call.args().get(1)), resolver);
         if (first.type().kind() != SqlType.Kind.RANGE) {
             if (call.name().equals("lower") || call.name().equals("upper")) return null;
-            if (first.type() == SqlType.UNKNOWN) throw new SqlException("42P18", "cannot determine range subtype");
+            // Every anyrange argument unknown: the strict family cannot determine its type (functions.md §9.1).
+            if (first.type() == SqlType.UNKNOWN) throw SqlException.typeMismatch("could not determine polymorphic type because input has type unknown");
             throw missing();
         }
         if (call.name().equals("range_merge")) return binary(new SqlParser.Binary("range_merge", call.args().get(0), call.args().get(1)), resolver);

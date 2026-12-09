@@ -117,7 +117,7 @@ final class ScalarFunctions {
         List<Candidate> result = new ArrayList<>();
         int best = Integer.MAX_VALUE;
         for (FunctionCatalog.Fact fact : FunctionCatalog.FACTS) {
-            if (!fact.name().equals(name) || fact.arity() != args.size() || fact.families().stream().anyMatch(family -> family.startsWith("any") && !family.equals("any"))) continue;
+            if (!fact.name().equals(name) || fact.arity() != args.size() || fact.families().stream().anyMatch(family -> family.startsWith("any") && !family.equals("any") || !available(family))) continue;
             int score = 0;
             List<SqlType> targets = new ArrayList<>();
             for (int i = 0; i < args.size(); i++) {
@@ -138,6 +138,7 @@ final class ScalarFunctions {
                 SqlType target = null;
                 for (ArgCoercionCatalog.Fact conversion : ArgCoercionCatalog.FACTS) {
                     if (!conversion.from().equals(type.kind().name().toLowerCase(Locale.ROOT)) && !conversion.from().equals(origin)) continue;
+                    if (!available(conversion.to())) continue;
                     SqlType destination = SqlType.named(conversion.to());
                     if (family(destination).equals(slot) && conversion.cost() < cost) { cost = conversion.cost(); target = destination; }
                 }
@@ -150,6 +151,11 @@ final class ScalarFunctions {
         return result;
     }
 
+    /** Whether this core implements a catalog family's type (a row over bpchar or time is absent here). */
+    private static boolean available(String family) {
+        if (family.equals("integer") || family.equals("float") || family.startsWith("any")) return true;
+        try { SqlType.named(family); return true; } catch (SqlException missing) { return false; }
+    }
     private static SqlType familyType(String family) {
         return switch (family) {
             case "integer" -> SqlType.I64;

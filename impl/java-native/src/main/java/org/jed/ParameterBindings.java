@@ -88,10 +88,12 @@ final class ParameterBindings {
         if (syntax instanceof SqlParser.QueryTail tail) { var result = statement(tail.query(), outer, targets); expr(tail.limit(), outer, SqlType.I64); expr(tail.offset(), outer, SqlType.I64); for (var order : tail.order()) expr(order.expression(), result, null); return result; }
         if (syntax instanceof SqlParser.Select select) {
             var bindings = new ArrayList<ScalarPlan.Binding>(); for (var from : select.from()) bindings.addAll(from(from, concat(bindings, outer)));
-            var scope = concat(bindings, outer); expr(select.where(), scope, SqlType.BOOLEAN); expr(select.having(), scope, SqlType.BOOLEAN);
+            // functions.md §9.1 resolution order: FROM, GROUP BY, the select list, HAVING, WHERE, ORDER BY.
+            var scope = concat(bindings, outer);
             for (var group : select.group()) expr(group, scope, null);
-            expr(select.limit(), scope, SqlType.I64); expr(select.offset(), scope, SqlType.I64);
             List<ScalarPlan.Binding> outputs = items(select.items(), scope, targets);
+            expr(select.having(), scope, SqlType.BOOLEAN); expr(select.where(), scope, SqlType.BOOLEAN);
+            expr(select.limit(), scope, SqlType.I64); expr(select.offset(), scope, SqlType.I64);
             for (var order : select.order()) expr(order.expression(), concat(outputs, scope), null);
             for (var distinct : select.distinctOn()) expr(distinct, scope, null);
             for (var window : select.windows()) window(window.spec(), scope);
@@ -254,7 +256,9 @@ final class ParameterBindings {
             List<SqlType> arguments = new ArrayList<>(); for (var arg : call.args()) arguments.add(expr(arg instanceof SqlParser.NamedArgument named ? named.value() : arg, scope, null));
             List<ScalarPlan.Expression> probes = arguments.stream().map(type -> ScalarPlan.constant(SqlValue.nullValue(type))).toList();
             List<String> origins = new ArrayList<>(); for (int i = 0; i < arguments.size(); i++) origins.add(arguments.get(i) == SqlType.UNKNOWN ? "unknown" : call.args().get(i) instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.INTEGER ? "integer_literal" : "value");
-            List<SqlType> hints = ScalarFunctions.parameterHints(call.name(), probes, origins);
+            List<SqlType> hints = ArrayFunctions.parameterHints(call.name(), arguments);
+            if (hints == null) hints = resolverHints(call.name(), arguments);
+            if (hints == null) hints = ScalarFunctions.parameterHints(call.name(), probes, origins);
             if (hints == null && origins.contains("unknown")) {
                 var hosts = meter.environment().functions().stream().filter(function -> function.name().equals(call.name()) && function.arguments().size() == arguments.size()).toList();
                 if (hosts.size() == 1) hints = hosts.getFirst().arguments();
@@ -265,6 +269,8 @@ final class ParameterBindings {
             if (call.name().equals("count") || call.name().equals("regr_count")) return SqlType.I64;
             if (call.name().equals("to_json") || call.name().equals("json_agg") || call.name().equals("json_build_array")) return SqlType.JSON;
             if (call.name().equals("to_jsonb") || call.name().equals("jsonb_agg") || call.name().equals("jsonb_build_array")) return SqlType.JSONB;
+            for (RangeCatalog.Fact fact : RangeCatalog.FACTS) if (fact.aliases().contains(call.name())) return SqlType.range(SqlType.named(fact.element()));
+            if (call.name().equals("range_merge")) return arguments.stream().filter(type -> type.kind() == SqlType.Kind.RANGE).findFirst().orElse(SqlType.UNKNOWN);
             for (var fact : FunctionCatalog.FACTS) if (fact.name().equals(call.name()) && fact.arity() == arguments.size()) {
                 if (fact.result().equals("promoted")) return arguments.isEmpty() ? SqlType.UNKNOWN : arguments.getFirst();
                 try { return SqlType.named(fact.result()); } catch (SqlException ignored) { }
@@ -273,6 +279,35 @@ final class ParameterBindings {
         }
         for (var child : DefaultExpression.children(expression)) expr(child, scope, null);
         return hint == null ? SqlType.UNKNOWN : hint;
+    }
+    /**
+     * The slot types of the functions with their own resolver (functions.md §9.1): the range accessors
+     * and range_merge (a strict anyrange family), the range constructors, jsonb_set / jsonb_set_lax /
+     * jsonb_insert and json_object. Null when the name is none of them.
+     */
+    private static List<SqlType> resolverHints(String name, List<SqlType> arguments) {
+        SqlType texts = SqlType.array(SqlType.TEXT);
+        List<SqlType> slots = null;
+        if (java.util.Set.of("isempty", "lower_inc", "upper_inc", "lower_inf", "upper_inf", "range_merge").contains(name)) {
+            SqlType range = arguments.stream().filter(type -> type.kind() == SqlType.Kind.RANGE).findFirst().orElse(null);
+            if (range == null && arguments.stream().allMatch(type -> type == SqlType.UNKNOWN))
+                throw SqlException.typeMismatch("could not determine polymorphic type because input has type unknown");
+            slots = java.util.Collections.nCopies(arguments.size(), range);
+        }
+        for (RangeCatalog.Fact fact : RangeCatalog.FACTS) if (fact.aliases().contains(name)) {
+            SqlType element = SqlType.named(fact.element());
+            slots = arguments.size() == 3 ? List.of(element, element, SqlType.TEXT) : java.util.Collections.nCopies(arguments.size(), element);
+        }
+        switch (name) {
+            case "jsonb_set", "jsonb_insert" -> slots = List.of(SqlType.JSONB, texts, SqlType.JSONB, SqlType.BOOLEAN);
+            case "jsonb_set_lax" -> slots = List.of(SqlType.JSONB, texts, SqlType.JSONB, SqlType.BOOLEAN, SqlType.TEXT);
+            case "json_object", "jsonb_object" -> { if (arguments.size() <= 2) slots = List.of(texts, texts); }
+            default -> { }
+        }
+        if (slots == null) return null;
+        List<SqlType> hints = new ArrayList<>();
+        for (int i = 0; i < arguments.size(); i++) hints.add(arguments.get(i) == SqlType.UNKNOWN && i < slots.size() ? slots.get(i) : null);
+        return hints;
     }
     private SqlType unified(List<SqlParser.Expr> values, List<ScalarPlan.Binding> scope, SqlType hint) {
         SqlType common = hint;

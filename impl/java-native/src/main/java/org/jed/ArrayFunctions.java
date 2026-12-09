@@ -16,10 +16,32 @@ final class ArrayFunctions {
         FunctionCatalog.Fact fact = null;
         for (FunctionCatalog.Fact candidate : FunctionCatalog.FACTS) if (candidate.name().equals(call.name()) && candidate.arity() == call.args().size()) { fact = candidate; break; }
         if (fact == null) throw missing();
+        // functions.md §9.1: a concrete slot types an unknown argument (a bare NULL or an untyped $N) as
+        // its family; a polymorphic slot takes the element another argument fixes; with every
+        // polymorphic argument unknown, an anycompatible family is text and a strict one is 42804.
         List<ScalarPlan.Expression> args = new ArrayList<>();
-        for (SqlParser.Expr syntax : call.args()) args.add(resolver.resolve(syntax, null));
+        for (int i = 0; i < call.args().size(); i++) {
+            SqlParser.Expr syntax = call.args().get(i); String family = fact.families().get(i);
+            if (!family.startsWith("any")) { args.add(resolver.resolve(syntax, family.equals("integer") ? SqlType.I32 : SqlType.named(family))); continue; }
+            if (syntax instanceof SqlParser.Parameter) {
+                try { args.add(resolver.resolve(syntax, null)); } catch (SqlException untyped) { if (!untyped.sqlState().equals("42P18")) throw untyped; args.add(null); }
+                continue;
+            }
+            args.add(resolver.resolve(syntax, null));
+        }
         SqlType hint = null;
-        for (int i = 0; i < args.size(); i++) if (fact.families().get(i).endsWith("array") && args.get(i).type().kind() == SqlType.Kind.ARRAY) { hint = args.get(i).type().element(); break; }
+        for (int i = 0; i < args.size(); i++) if (args.get(i) != null && fact.families().get(i).endsWith("array") && args.get(i).type().kind() == SqlType.Kind.ARRAY) { hint = args.get(i).type().element(); break; }
+        if (hint == null) for (int i = 0; i < args.size(); i++) {
+            String family = fact.families().get(i);
+            if (args.get(i) != null && family.startsWith("any") && !family.endsWith("array") && args.get(i).type() != SqlType.UNKNOWN && !ScalarPlan.bareString(call.args().get(i))) { hint = args.get(i).type(); break; }
+        }
+        boolean compatible = fact.families().stream().filter(family -> family.startsWith("any")).allMatch(family -> family.startsWith("anycompatible"));
+        if (hint == null) {
+            boolean unknownOnly = true;
+            for (int i = 0; i < args.size(); i++) if (fact.families().get(i).startsWith("any") && args.get(i) != null && args.get(i).type() != SqlType.UNKNOWN) unknownOnly = false;
+            if (unknownOnly && !compatible) throw SqlException.typeMismatch("could not determine polymorphic type because input has type unknown");
+            if (compatible) hint = SqlType.TEXT;
+        }
         if (hint != null) for (int i = 0; i < args.size(); i++) {
             String family = fact.families().get(i);
             if (family.startsWith("any")) {
@@ -27,7 +49,31 @@ final class ArrayFunctions {
                 catch (SqlException failure) { if (failure.sqlState().equals("42804")) throw missing(); throw failure; }
             }
         }
+        for (int i = 0; i < args.size(); i++) if (args.get(i) == null) throw new SqlException("42P18", "could not determine type of parameter");
         return bind(call.name(), fact, args);
+    }
+    /** The type an unknown bind parameter takes in each slot of a polymorphic array function (functions.md §9.1), or null. */
+    static List<SqlType> parameterHints(String name, List<SqlType> arguments) {
+        if (!NAMES.contains(name)) return null;
+        FunctionCatalog.Fact fact = null;
+        for (FunctionCatalog.Fact candidate : FunctionCatalog.FACTS) if (candidate.name().equals(name) && candidate.arity() == arguments.size()) { fact = candidate; break; }
+        if (fact == null) return null;
+        SqlType element = null;
+        for (int i = 0; i < arguments.size() && element == null; i++) {
+            String family = fact.families().get(i); SqlType type = arguments.get(i);
+            if (!family.startsWith("any") || type == SqlType.UNKNOWN) continue;
+            element = family.endsWith("array") ? type.kind() == SqlType.Kind.ARRAY ? type.element() : null : type;
+        }
+        if (element == null && fact.families().stream().filter(family -> family.startsWith("any")).allMatch(family -> family.startsWith("anycompatible"))) element = SqlType.TEXT;
+        if (element == null) throw SqlException.typeMismatch("could not determine polymorphic type because input has type unknown");
+        List<SqlType> hints = new ArrayList<>();
+        for (int i = 0; i < arguments.size(); i++) {
+            String family = fact.families().get(i);
+            if (arguments.get(i) != SqlType.UNKNOWN) hints.add(null);
+            else if (!family.startsWith("any")) hints.add(family.equals("integer") ? SqlType.I32 : SqlType.named(family));
+            else hints.add(element == null ? null : family.endsWith("array") ? SqlType.array(element) : element);
+        }
+        return hints;
     }
     static ScalarPlan.Expression binary(SqlParser.Binary syntax, ScalarPlan.Resolver resolver) {
         if (!Set.of("||", "@>", "<@", "&&").contains(syntax.op())) return null;
