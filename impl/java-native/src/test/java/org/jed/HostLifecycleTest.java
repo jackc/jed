@@ -10,8 +10,22 @@ import java.util.concurrent.TimeUnit;
 /** Public handle/cursor ownership and cancellation contracts outside SQL corpus reach. */
 public final class HostLifecycleTest {
     private HostLifecycleTest() {}
+    /** api.md §2.1: both creates check the page size first, in the pinned order, and build nothing. */
+    private static void createChecks() throws Exception {
+        for (int size : new int[] {128, 300, 131072}) SessionVariablesTest.expect("0A000", () -> Database.memory(Environment.empty(), size, 0));
+        java.nio.file.Path directory = java.nio.file.Files.createTempDirectory("jed-create-checks-");
+        try {
+            SessionVariablesTest.expect("22023", () -> Database.create(java.nio.file.Path.of(""), FileOptions.defaults()));
+            java.nio.file.Path path = directory.resolve("db.jed");
+            SessionVariablesTest.expect("22023", () -> Database.create(path, FileOptions.builder().readOnly(true).pageSize(300).build()));
+            SessionVariablesTest.expect("0A000", () -> Database.create(path, FileOptions.builder().pageSize(300).build()));
+            check(!java.nio.file.Files.exists(path), "refused create built nothing");
+            check(FileOptions.builder().cacheBytes(0).build().cacheBytes() == FileOptions.defaults().cacheBytes(), "cache_bytes 0 is the default budget");
+        } finally { try (var walk = java.nio.file.Files.walk(directory)) { for (var file : walk.sorted(java.util.Comparator.reverseOrder()).toList()) java.nio.file.Files.deleteIfExists(file); } }
+    }
     public static void main(String[] args) throws Exception {
         affectedRows();
+        createChecks();
         try (Database database = Database.memory(); Session session = database.session()) {
             Rows active = session.query("SELECT 42 AS answer");
             state("55000", () -> session.query("SELECT 1"));

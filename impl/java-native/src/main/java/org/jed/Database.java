@@ -131,7 +131,13 @@ public final class Database implements AutoCloseable {
     public static Database memory() { return memory(Environment.empty()); }
     public static Database memory(Environment environment) { return new Database(environment); }
     public static Database memory(long maxStorageBytes) { return new Database(Environment.empty(), 8192, maxStorageBytes); }
-    public static Database memory(Environment environment, int pageSize, long maxStorageBytes) { return new Database(environment, pageSize, maxStorageBytes); }
+    public static Database memory(Environment environment, int pageSize, long maxStorageBytes) { checkPageSize(pageSize); return new Database(environment, pageSize, maxStorageBytes); }
+    /** api.md §2.1: both creates check the page size before building anything. */
+    static void checkPageSize(int pageSize) {
+        if (pageSize < 256) throw new SqlException("0A000", "page size too small for the format");
+        if (pageSize > 65536) throw new SqlException("0A000", "page size too large for the format");
+        if ((pageSize & (pageSize - 1)) != 0) throw new SqlException("0A000", "page size must be a power of two");
+    }
     Environment environment() { return environment; }
     public record CollationInfo(String name, String unicodeVersion, String cldrVersion, String description, boolean isDefault, boolean skewed) {}
     public java.util.List<String> loadedCollations() { return environment.loadedCollations(); }
@@ -153,6 +159,7 @@ public final class Database implements AutoCloseable {
         return createExclusive(path, pageSize, cacheBytes, credential, Environment.empty());
     }
     public static Database createExclusive(java.nio.file.Path path, int pageSize, long cacheBytes, Credential credential, Environment environment) {
+        checkPageSize(pageSize);
         try { return new Database(FileDatabase.createExclusive(path, pageSize, cacheBytes, credential, environment), environment); }
         catch (java.io.IOException failure) { throw Engine.storageError(failure); }
     }
@@ -226,7 +233,9 @@ public final class Database implements AutoCloseable {
     }
     public static Database create(java.nio.file.Path path, FileOptions options) {
         java.util.Objects.requireNonNull(options);
+        if (path.toString().isEmpty()) throw new SqlException("22023", "database path must not be empty");
         if (options.readOnly()) throw new SqlException("22023", "cannot create a read-only database");
+        checkPageSize(options.pageSize());
         if (options.storageHost != null) return storageHostDatabase(path, options, true);
         Database database = createExclusive(path, options.pageSize(), options.cacheBytes(), options.credential(), options.environment());
         database.fileOptions = options; database.maxStorageBytes = options.maxStorageBytes(); database.configureFile();

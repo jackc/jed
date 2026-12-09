@@ -41,9 +41,11 @@ public final class FileOptions {
         Builder storageHost(FileHost value){storageHost=value;return this;}
         Builder idleFlush(boolean value){idleFlush=value;return this;}
         private Ownership ownership=Ownership.PREFER;private Credential credential;private Environment environment=Environment.empty();
-        public Builder pageSize(int value){if(!org.jed.storage.PageFormat.validPageSize(value))throw new IllegalArgumentException("page size");pageSize=value;return this;}
+        /** Checked by {@link Database#create}, in the pinned order (api.md §2.1): 0A000 for a size outside the nine legal values. */
+        public Builder pageSize(int value){pageSize=value;return this;}
         public Builder maxStorageBytes(long value){maxStorageBytes=Math.max(0,value);return this;}
-        public Builder cacheBytes(long value){cacheBytes=nonnegative(value);return this;}public Builder lockTimeoutMillis(long value){lockTimeoutMillis=nonnegative(value);return this;}
+        /** 0 selects the default budget, never a one-leaf cache (api.md §2.1). */
+        public Builder cacheBytes(long value){cacheBytes=nonnegative(value)==0?1_048_576:value;return this;}public Builder lockTimeoutMillis(long value){lockTimeoutMillis=nonnegative(value);return this;}
         public Builder yieldGraceMillis(long value){yieldGraceMillis=nonnegative(value);return this;}public Builder shutdownGraceMillis(long value){shutdownGraceMillis=nonnegative(value);return this;}
         public Builder idleSessionMillis(long value){idleSessionMillis=nonnegative(value);return this;}public Builder idleTransactionMillis(long value){idleTransactionMillis=nonnegative(value);return this;}
         public Builder maxConnections(int value){if(value<0)throw new IllegalArgumentException("negative connection limit");maxConnections=value;return this;}
