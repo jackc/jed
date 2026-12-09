@@ -108,6 +108,7 @@ data HostInfo = HostInfo
   , hiInput :: String -> Either (String, String) B.ByteString -- ^ text → body, or (SQLSTATE, message)
   , hiOutput :: B.ByteString -> String
   , hiKey :: Maybe (B.ByteString -> B.ByteString)
+  , hiImplicitTo :: [(String, B.ByteString -> B.ByteString)] -- ^ host types a registered implicit cast reaches, with its body conversion (host-types.md §5.3)
   }
 
 instance Show HostInfo where

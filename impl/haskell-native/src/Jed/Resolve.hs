@@ -1501,6 +1501,8 @@ common a b
   | a == b = Right a
   | tKind a == KRange || tKind b == KRange = Left (typeMismatch "different range types")
   | isComposite a || isComposite b = compositeCommon a b
+  -- a host type among the inputs: PostgreSQL's select_common_type over the implicit casts (host-types.md §5.3)
+  | isHost a || isHost b = hostCommon a b
   -- two built-in arrays unify by their element types (types.md §4); element types that do not
   -- unify are 42846 at the input that cannot be converted
   | tKind a == KArray && tKind b == KArray = case common (elemOf a) (elemOf b) of
@@ -1523,6 +1525,17 @@ common a b
   | otherwise = numericType a b
   where
     elemOf t = fromMaybe tUnknown (tElement t)
+
+hostCommon :: SqlType -> SqlType -> Result SqlType
+hostCommon a b
+  | category a /= category b = Left (typeMismatch ("types " ++ typeName a ++ " and " ++ typeName b ++ " cannot be matched"))
+  | not (preferred a) && reaches a b && not (reaches b a) = Right b
+  | reaches b a = Right a
+  | otherwise = Left (sqlError "42846" ("could not convert type " ++ typeName b ++ " to " ++ typeName a))
+  where
+    category t = maybe (if tKind t `elem` [KText, KBpchar] then 'S' else 'X') hiCategory (hostInfo t)
+    preferred t = maybe (tKind t == KText) hiPreferred (hostInfo t)
+    reaches x y = maybe False (\h -> typeName y `elem` map fst (hiImplicitTo h)) (hostInfo x)
 
 compositeCommon :: SqlType -> SqlType -> Result SqlType
 compositeCommon a b
@@ -1784,7 +1797,7 @@ textParam r e = case e of
 -- | A common type a bare string literal is read as (types.md §5): string-native (category U, D, T),
 -- an enum, an array or a range; numbers, boolean and text keep it text.
 literalAdapts :: SqlType -> Bool
-literalAdapts t = tKind t `elem` [KBpchar, KEnum, KBytea, KUuid, KDate, KTime, KTimestamp, KTimestamptz, KInterval, KJson, KJsonb, KJsonpath, KArray, KRange]
+literalAdapts t = tKind t `elem` [KBpchar, KEnum, KBytea, KUuid, KDate, KTime, KTimestamp, KTimestamptz, KInterval, KJson, KJsonb, KJsonpath, KArray, KRange, KHost]
 
 -- | COALESCE argument pruning (planner.md §3.7): constant NULLs drop, the first non-NULL constant
 -- ends the list.

@@ -263,8 +263,8 @@ cidrNtop a
 -- Functions ---------------------------------------------------------------------------------------
 
 inetInfo, cidrInfo :: HostInfo
-inetInfo = HostInfo HcVarbytes 'I' True 0 "jed.example/inet" 0 (fmap toBody . parseAddr False) (ntop . fromBody) Nothing
-cidrInfo = HostInfo HcVarbytes 'I' False 0 "jed.example/inet" 0 (fmap toBody . parseAddr True) (\b -> let a = fromBody b in addrText a ++ "/" ++ show (aBits a)) Nothing
+inetInfo = HostInfo HcVarbytes 'I' True 0 "jed.example/inet" 0 (fmap toBody . parseAddr False) (ntop . fromBody) Nothing []
+cidrInfo = HostInfo HcVarbytes 'I' False 0 "jed.example/inet" 0 (fmap toBody . parseAddr True) (\b -> let a = fromBody b in addrText a ++ "/" ++ show (aBits a)) Nothing [("inet", id)] -- the bodies share one form
 
 tInet, tCidr :: SqlType
 tInet = tHostType "inet" inetInfo

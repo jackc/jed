@@ -41,6 +41,8 @@ import Jed.Compare
 import Jed.Decimal
 import Jed.Error
 import Jed.Gen.Costs
+import Jed.Env (envHost)
+import Jed.Host
 import Jed.Gen.DatetimeUnits
 import Jed.Gen.Scalars
 import Jed.JsonCore
@@ -134,6 +136,8 @@ kindId = \case
 castAllowed :: SqlType -> SqlType -> Bool
 castAllowed from to
   | tKind from == KUnknown = True
+  -- a host type casts to itself, to and from text by I/O, and along registered casts (host-types.md §5)
+  | isHost from || isHost to = from == to || tKind from `elem` [KText, KBpchar] || tKind to `elem` [KText, KBpchar] || (isHost from && isHost to)
   -- an enum casts to and from text (varchar) and to itself only (enum.md §2)
   | tKind from == KEnum || tKind to == KEnum = from == to || (tKind from == KText && tKind to == KEnum) || (tKind from == KEnum && tKind to == KText)
   | tKind to == KJsonpath = tKind from == KText || tKind from == KJsonpath
@@ -162,6 +166,8 @@ enumIn t text = case lookup text (tLabels t) of
 literalValue :: Maybe Meter -> String -> SqlType -> IO Value
 literalValue meter text target = case tKind target of
   KEnum -> enumIn target text
+  -- a host type reads its text through the registered input function (host-types.md §5.1)
+  KHost | Just h <- hostInfo target -> either (\(c, msg) -> throwIO (sqlError c msg)) (pure . Value target . DBytes) (hiInput h text)
   KRange -> do
     r <- parseRange meter text (fromMaybe tUnknown (tElement target))
     pure (Value target (DRange r))
@@ -186,7 +192,31 @@ castPure v t = castValue Nothing v t
 
 -- | The runtime cast. Charges a timezone unit where a zone conversion happens.
 castValue :: Maybe Meter -> Value -> SqlType -> IO Value
-castValue meter source target = do
+castValue meter source target
+  | isHost (vType source) || isHost target = hostCastValue meter source target
+  | otherwise = castValuePlain meter source target
+
+-- | A run-time cast touching a host type (host-types.md §5): identity, a registered cast through
+-- the statement's registry, text input/output, else 42804.
+hostCastValue :: Maybe Meter -> Value -> SqlType -> IO Value
+hostCastValue meter source target
+  | isNull source = pure (nullOf target)
+  | from == target = pure source
+  | Just c <- meter >>= \m -> hostCastBetween (envHost (mEnv m)) from target =
+      either (\(cd, msg) -> throwIO (sqlError cd msg)) pure (hfKernel (hcFunc c) [source])
+  -- a registered implicit cast between host types, through its body conversion (no registry needed)
+  | Just h <- hostInfo from, Just conv <- lookup (typeName target) (hiImplicitTo h), DBytes b <- vDatum source =
+      pure (Value target (DBytes (conv b)))
+  | Just h <- hostInfo target, tKind from `elem` [KText, KBpchar, KUnknown] =
+      either (\(c, msg) -> throwIO (sqlError c msg)) (pure . Value target . DBytes) (hiInput h (textOf source))
+  | Just h <- hostInfo from, tKind target `elem` [KText, KBpchar], DBytes b <- vDatum source =
+      castValuePlain meter (Value tText (DText (hiOutput h b))) target
+  | otherwise = throwIO (typeMismatch ("cannot cast type " ++ typeName from ++ " to " ++ typeName target))
+  where
+    from = vType source
+
+castValuePlain :: Maybe Meter -> Value -> SqlType -> IO Value
+castValuePlain meter source target = do
   let from = vType source
   if tKind target == KRange && from /= target && tKind from `notElem` [KUnknown, KText]
     then throwIO (featureNotSupported "runtime range casts are not supported")
