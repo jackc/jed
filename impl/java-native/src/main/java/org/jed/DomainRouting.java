@@ -141,7 +141,7 @@ final class DomainRouting {
             if (!domain.equals("main") && column.collation() != null) throw new SqlException("0A000", "collated columns in this database domain are unsupported");
             if (attached && (column.identity() != null || Sequences.serialType(column.type()) != null || roots.types().containsKey(column.type().name()))) throw new SqlException("0A000", "attachment column catalog dependency is unsupported");
         }
-        if (!domain.equals("main") && node instanceof SqlParser.Constraint constraint && constraint.kind().equals("exclude")) throw new SqlException("0A000", "attachment exclusion constraint is unsupported");
+        if (attached && node instanceof SqlParser.Constraint constraint && constraint.kind().equals("exclude")) throw new SqlException("0A000", "attachment exclusion constraint is unsupported");
         for (Object child : SqlParser.depthChildren(node)) validateDefinition(child, roots, domain, target, attached);
     }
     static SqlParser.Name target(SqlParser.Statement statement) {
