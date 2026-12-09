@@ -193,9 +193,10 @@ final class TableRelation implements RelationPlan {
             var binding = bindings.get(key.column());
             for (SqlParser.Expr term : FilterRules.terms(condition)) {
                 SqlParser.Expr other = null;
-                if (term instanceof SqlParser.Binary binary && namesBinding(binary.left(), binding) && (key.type().kind() == SqlType.Kind.JSONB ? List.of("@>", "?", "?|", "?&").contains(binary.op()) : List.of("@>", "&&", "=").contains(binary.op()))) other = binary.right();
+                if (term instanceof SqlParser.Binary binary && namesBinding(binary.left(), binding) && (key.type().kind() == SqlType.Kind.JSONB ? List.of("@>", "?", "?|", "?&").contains(binary.op()) : List.of("@>", "&&", "=", "<@").contains(binary.op()))) other = binary.right();
                 else if (term instanceof SqlParser.Quantified q && q.operator().equals("=") && q.quantifier().equals("any") && namesBinding(q.array(), binding)) other = q.subject();
-                if (other != null && hasOuter(other, outer)) candidates.add(new Probe("GIN", index, List.of(binding.name()), term));
+                // An earlier-sibling column or expression; one reading the inner relation itself is a full-scan shape (gin.md §6.1).
+                if (other != null && hasOuter(other, outer) && !hasOuter(other, bindings) && GinAccess.available(other, resolver)) candidates.add(new Probe("GIN", index, List.of(binding.name()), term));
             }
         }
         candidates.sort(java.util.Comparator.<Probe>comparingInt(TableRelation::probeKind).thenComparing(probe -> probe.index() == null ? "" : probe.index().name(), SqlText::compare));

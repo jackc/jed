@@ -55,7 +55,7 @@ final class GinAccess {
                 if(onlyColumn!=null && onlyColumn!=k)continue;
                 var key=index.keys().get(k);String name=names.get(key.column());
                 for(var conjunct:conjuncts) {
-                    if(knownOnly && !GinEstimate.knownOperand(conjunct,names,alias))continue;
+                    boolean unknown=knownOnly && !GinEstimate.knownOperand(conjunct,names,alias);
                     String strategy=null;SqlParser.Expr operand=null;
                     if(conjunct instanceof SqlParser.Quantified quantified && quantified.operator().equals("=") && quantified.quantifier().equals("any") && quantified.query()==null && column(quantified.array(),name,alias) && key.type().kind()==SqlType.Kind.ARRAY){strategy="member";operand=quantified.subject();}
                     if(conjunct instanceof SqlParser.Binary binary) {
@@ -68,8 +68,17 @@ final class GinAccess {
                     if(json && List.of("=","&&","member","<@").contains(strategy) ||!json && List.of("?","?|","?&","@?","@@").contains(strategy))continue;
                     SqlType expected=List.of("@?","@@").contains(strategy)?SqlType.JSONPATH:strategy.equals("member")?key.type().element():strategy.equals("?")?SqlType.TEXT:List.of("?|","?&").contains(strategy)?SqlType.array(SqlType.TEXT):key.type();
                     ScalarPlan.Expression expression;
+                    long[]usage=constants.referenceUsage();
                     try {expression=constants.resolve(operand,expected);}catch(SqlException failure){if(List.of("42703","42P01").contains(failure.sqlState()))continue;throw failure;}
-                    if(!expression.constant() && !(operand instanceof SqlParser.Name))continue;
+                    // A correlated (outer-column) or earlier-sibling operand is evaluable once per scan open when it reads no
+                    // relation column of its own and holds no subquery, volatile call, clock read or host call (gin.md §6/§6.1).
+                    boolean correlated=!expression.constant() && constants.outerOnlySince(usage);
+                    if(!expression.constant() && !(operand instanceof SqlParser.Name) && !available(operand,constants))continue;
+                    if(unknown) {
+                        // Plan time: an operand read only at execution (a correlated outer column) estimates as an unknown value.
+                        if(!correlated)continue;
+                        return new Bound(index,List.of(),List.of("&&","?|","<@").contains(strategy),List.of(),false).withPredicate(conjunct);
+                    }
                     SqlValue value=meter.unmetered(()->expression.run(meter));boolean any=List.of("&&","?|","<@").contains(strategy);
                     if(List.of("@?","@@").contains(strategy) && !value.isNull()) {
                         GinJsonPath.Node extracted=GinJsonPath.extract(value.asJsonPath(),strategy.equals("@?"));
@@ -165,6 +174,19 @@ final class GinAccess {
             if(arms!=null)return new Bound(arms.getFirst().index(),List.of(),true,arms,arms.stream().anyMatch(Bound::fullScan),conjunct,false,true);
         }
         return null;
+    }
+    /** An operand with no subquery, volatile built-in, clock read, or host function call (gin.md §6). */
+    static boolean available(SqlParser.Expr expression,ScalarPlan.Resolver constants) {
+        if(expression==null)return true;
+        if(expression instanceof SqlParser.Subquery || expression instanceof SqlParser.Exists || expression instanceof SqlParser.In in && in.query()!=null
+            || expression instanceof SqlParser.Quantified q && q.query()!=null || expression instanceof SqlParser.ArrayConstructor a && a.query()!=null)return false;
+        if(expression instanceof SqlParser.Call call) {
+            if(call.name().equals("current_date"))return false;
+            if(constants.hostFunctions().stream().anyMatch(function->function.name().equals(call.name())))return false;
+            for(FunctionCatalog.Fact fact:FunctionCatalog.FACTS)if(fact.name().equals(call.name()) && fact.volatility().equals("volatile"))return false;
+        }
+        for(SqlParser.Expr child:DefaultExpression.children(expression))if(!available(child,constants))return false;
+        return true;
     }
     private static void flattenOr(SqlParser.Expr expression,List<SqlParser.Expr>result){if(expression instanceof SqlParser.Binary binary && binary.op().equals("or")){flattenOr(binary.left(),result);flattenOr(binary.right(),result);}else result.add(expression);}
     private static SqlValue convert(SqlValue value,SqlType target) {
