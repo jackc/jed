@@ -31,6 +31,7 @@ import Jed.Compare (compareValues)
 import Jed.Error
 import Jed.Expr
 import Jed.Gen.Costs
+import Jed.Host (implicitCastReaches)
 import Jed.Meter
 import Jed.Render (renderValue)
 import Jed.Resolve
@@ -233,13 +234,29 @@ quantArray r op lhs quant arrE = do
       | not (null es) && all (\e -> isBareString e || isNullLiteral e) es && any isBareString es && literalAdapts (exType x0) && tKind (exType x0) /= KArray ->
           resolve r arrE (Just (tArray (exType x0)))
     _ -> resolve r arrE Nothing
-  arr <-
+  arr1 <-
     if tKind (exType arr0) == KArray || tKind (exType x0) == KUnknown
       then pure arr0
       else if tKind (exType arr0) `elem` [KUnknown, KText] && isStringOrParam arrE then resolve r arrE (Just (tArray (exType x0))) else pure arr0
-  unless (tKind (exType arr) == KArray) $ throwIO (sqlError "42809" ("op ANY/ALL (array) requires array on right side"))
+  unless (tKind (exType arr1) == KArray) $ throwIO (sqlError "42809" ("op ANY/ALL (array) requires array on right side"))
+  let et0 = fromMaybe tUnknown (tElement (exType arr1))
+  x1 <- if tKind (exType x0) == KUnknown || literalSyntax lhs then resolve r lhs (Just et0) else pure x0
+  -- a host type beside the element type: the one implicit direction registered (host-types.md §5.2);
+  -- the array side converts element-wise
+  let reg = hostRegistry r
+      xt1 = exType x1
+      xy = implicitCastReaches reg xt1 et0
+      yx = implicitCastReaches reg et0 xt1
+  (x, arr) <-
+    if (isHost xt1 || isHost et0) && xy && not yx
+      then (\x' -> (x', arr1)) <$> coerceArg r x1 et0
+      else
+        if (isHost xt1 || isHost et0) && yx && not xy
+          then
+            let at = tArray xt1
+             in pure (x1, (mkExpr at (\m -> exRun arr1 m >>= \v -> castUnify m v at)) {exNode = NCall "array_cast" [arr1]})
+          else pure (x1, arr1)
   let et = fromMaybe tUnknown (tElement (exType arr))
-  x <- if tKind (exType x0) == KUnknown || literalSyntax lhs then resolve r lhs (Just et) else pure x0
   case compatible (exType x) et of
     Left _ -> throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName et))
     Right _ -> pure ()

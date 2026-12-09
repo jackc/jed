@@ -93,10 +93,12 @@ newResolver args bs frame outer hooks meter = do
   frames <- newIORef []
   hc <- newIORef 0
   memo <- newIORef Nothing
+  subst <- newIORef []
   pure
     Resolver
       { rHostCalls = hc
       , rArgMemo = memo
+      , rSubst = subst
       , rArgs = args
       , rBindings = bs
       , rFrame = frame
@@ -147,6 +149,13 @@ resolveFolded r e ctx = do
 
 resolve :: Resolver -> Expr -> Maybe SqlType -> IO Expression
 resolve r syntax context0 = do
+  subs <- readIORef (rSubst r)
+  case if null subs then Nothing else lookup syntax subs of
+    Just e -> pure e
+    Nothing -> resolve' r syntax context0
+
+resolve' :: Resolver -> Expr -> Maybe SqlType -> IO Expression
+resolve' r syntax context0 = do
   let keepsContext = case syntax of
         Lit _ _ -> True
         Param _ -> True
@@ -1702,6 +1711,13 @@ conditional r input arms otherwise' context = do
             KInterval -> tInterval
             _ -> selected0
           else selected0
+  -- a host arm beside a built-in common type converts through its registered implicit cast, a call
+  -- (host-types.md §5.3)
+  let hostWrap e
+        | isHost (exType e) && not (isHost selected), isJust (hostCastBetween (hostRegistry r) (exType e) selected) = coerceArg r e selected
+        | otherwise = pure e
+  resultsH <- mapM hostWrap results
+  otherH <- hostWrap other
   -- arm pruning (planner.md §3.7): a constant FALSE / NULL condition drops its arm, the first
   -- constant TRUE one ends the CASE as its ELSE; a decimal CASE is left as written
   prune <- (&& tKind selected /= KDecimal) <$> readIORef (rFold r)
@@ -1715,8 +1731,8 @@ conditional r input arms otherwise' context = do
         Just False -> pruneArms rest
         Just True -> ([], Just (res, t))
         Nothing -> let (k, tk) = pruneArms rest in ((c, res, t) : k, tk)
-      (kept, taken) = if prune then pruneArms (zip3 conds results armT) else (zip3 conds results armT, Nothing)
-      other' = maybe other fst taken
+      (kept, taken) = if prune then pruneArms (zip3 conds resultsH armT) else (zip3 conds resultsH armT, Nothing)
+      other' = maybe otherH fst taken
       conds' = [c | (c, _, _) <- kept]
       results' = [res | (_, res, _) <- kept]
   -- a pruned arm's columns are not read (explain.md touched set)
@@ -1889,6 +1905,14 @@ hostReconcile r x y
   | isHost tx && isHost ty && withoutModifiers tx /= withoutModifiers ty = do
       t <- throwR (common tx ty)
       (,) <$> coerceArg r x t <*> coerceArg r y t
+  -- a host type beside another: the one implicit direction registered (host-types.md §5.2)
+  | isHost tx || isHost ty =
+      let reg = hostRegistry r
+          xy = implicitCastReaches reg tx ty
+          yx = implicitCastReaches reg ty tx
+       in if xy && not yx
+            then (\x' -> (x', y)) <$> coerceArg r x ty
+            else if yx && not xy then (\y' -> (x, y')) <$> coerceArg r y tx else pure (x, y)
   | otherwise = pure (x, y)
   where
     tx = exType x
@@ -1952,8 +1976,33 @@ coerceArg r e slot
   | Just c <- hostCastBetween (hostRegistry r) (exType e) slot = hostCall r (hcFunc c) [e]
   | otherwise = foldWith r (mkExpr slot (\m -> exRun e m >>= \v -> castValue (Just m) v slot)) {exNode = NAdmitted "cast" [e], exConstant = exConstant e}
 
+-- | A built-in call; when no overload takes a host-typed argument, each host argument with exactly one
+-- registered implicit cast to a built-in type converts through it and the call is tried again
+-- (host-types.md §5.2 "A built-in function's slot").
 callBuiltin :: Resolver -> FuncCall -> IO Expression
-callBuiltin r f = do
+callBuiltin r f = callBuiltin' r f `catch` \(err :: SqlError) ->
+  if errCode err `notElem` ["42883", "42804"] then throwIO err else do
+    let reg = hostRegistry r
+        targets = [(hcSource c, hcTarget c) | c <- hrCasts reg, hcContext c == CcImplicit, isHost (hcSource c), not (isHost (hcTarget c))]
+    subs <-
+      if null targets
+        then pure []
+        else fmap concat . forM (fArgs f) $ \a -> do
+          me <- try (resolve r a Nothing) :: IO (Either SqlError Expression)
+          case me of
+            Right e | isHost (exType e), [t] <- [t | (s0, t) <- targets, withoutModifiers s0 == withoutModifiers (exType e)] -> do
+              e' <- coerceArg r e t
+              pure [(a, e')]
+            _ -> pure []
+    if null subs
+      then throwIO err
+      else do
+        old <- readIORef (rSubst r)
+        writeIORef (rSubst r) (subs ++ old)
+        callBuiltin' r f `finally` writeIORef (rSubst r) old
+
+callBuiltin' :: Resolver -> FuncCall -> IO Expression
+callBuiltin' r f = do
   fam <- hkCall (rHooks r) r f
   case fam of
     Just e -> foldWith r e
@@ -1983,8 +2032,12 @@ callBuiltin r f = do
                   e <- resolve r a (case t of Just h | literalAdapts h -> Just h; _ -> Nothing)
                   t' <- Just <$> maybe (pure (exType e)) (\x -> throwR (common x (exType e))) t
                   fill rest t' (e : acc)
-          (args00, t) <- fill (zip (fArgs f) pre) tPre []
+          (args000, t) <- fill (zip (fArgs f) pre) tPre []
           let rt = fromMaybe tText t
+          -- a host argument beside a built-in common type converts through its registered implicit
+          -- cast, a call (host-types.md §5.3)
+          args00 <- forM args000 $ \e ->
+            if isHost (exType e) && not (isHost rt) && isJust (hostCastBetween (hostRegistry r) (exType e) rt) then coerceArg r e rt else pure e
           -- a mixed-width float argument is an ordinary f32 -> f64 cast (cost.md "Mixed-width floats")
           args0 <- forM args00 $ \e -> if tKind rt == KF64 && tKind (exType e) == KF32 then widenFloat r e else pure e
           prune <- (&& tKind rt /= KDecimal) <$> readIORef (rFold r)

@@ -205,12 +205,12 @@ hostCastValue meter source target
   | isNull source = pure (nullOf target)
   | from == target = pure source
   -- text takes the output function: concatenation and containers render by it (host-types.md §5.1)
-  | Just m <- meter, Just c <- hostCastBetween (envHost (mEnv m)) from target, tKind target `notElem` [KText, KBpchar] = do
+  | Just m <- meter, Just c <- hostCastBetween (envHost (mEnv m)) from target, tKind target `notElem` [KText, KBpchar] || hcContext c == CcImplicit = do
       -- the cast function's declared cost, per converted non-NULL value (host-types.md §5.3)
       chargeN m (fromIntegral (hfCost (hcFunc c)))
       either (\(cd, msg) -> throwIO (sqlError cd msg)) pure (hfKernel (hcFunc c) [source] >>= hostCheck)
   -- a registered implicit cast between host types, through its body conversion (no registry needed)
-  | Just h <- hostInfo from, Just conv <- lookup (typeName target) (hiImplicitTo h), DBytes b <- vDatum source =
+  | isHost target, Just h <- hostInfo from, Just conv <- lookup (typeName target) (hiImplicitTo h), DBytes b <- vDatum source =
       pure (Value target (DBytes (conv b)))
   | isHost target, tKind from `elem` [KText, KBpchar, KUnknown] =
       either (\(c, msg) -> throwIO (sqlError c msg)) pure (hostInput target (textOf source))

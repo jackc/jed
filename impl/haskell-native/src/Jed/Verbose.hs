@@ -45,6 +45,8 @@ spell e = case exFolded e of
       -- array and range containment/overlap operators print as their kernel functions
       NCall n [x, y] | Just k <- containerOp n x y -> spellCall k [x, y]
       NCall n [x, y] | n `elem` binaryCalls -> spellBinary n x y
+      -- `x op ANY (arr)` / `x op ALL (arr)` (planner.md, Go explain reQuantified)
+      NCall n [x, y] | Just (op, q) <- quantified n -> spell x ++ " " ++ op ++ " " ++ q ++ "(" ++ spell y ++ ")"
       NCall n xs -> spellCall (callName n) xs
       NOuter x -> maybe "outer" id (exSpell x)
       -- an IN list spells as the left-deep OR chain of its comparisons (cost.md §7f)
@@ -55,6 +57,11 @@ spell e = case exFolded e of
     isColumnNode n = case n of
       NColumn _ -> True
       _ -> False
+
+quantified :: String -> Maybe (String, String)
+quantified n = case [(take (length n - 3) n, q) | q <- ["any", "all"], drop (length n - 3) n == q, take (length n - 3) n `elem` ["=", "<>", "!=", "<", "<=", ">", ">="]] of
+  (x : _) -> Just x
+  [] -> Nothing
 
 -- | Operators resolved as calls, printed infix.
 binaryCalls :: [String]

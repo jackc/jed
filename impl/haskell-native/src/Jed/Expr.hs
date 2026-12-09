@@ -281,6 +281,7 @@ data Resolver = Resolver
   , rVirtual :: IM.IntMap (IO Expression) -- ^ bindings that resolve to an expression (a write through a view, views.md §15.2)
   , rFromLeft :: Bool -- ^ the FROM items to a LATERAL item's left (one FROM namespace with a group's own relations)
   , rSameLevelOuter :: Bool -- ^ the outer resolver is the same FROM namespace: a bare name in both is ambiguous
+  , rSubst :: IORef [(Expr, Expression)] -- ^ arguments a built-in call converts through a host implicit cast (host-types.md §5.2), scoped to the call
   , rArgMemo :: IORef (Maybe (Expr, Expression)) -- ^ a call argument a family hook already resolved, reused once
   , rHostCalls :: IORef Int -- ^ host function calls resolved (domain.md §7, generated-columns.md §2.3)
   }

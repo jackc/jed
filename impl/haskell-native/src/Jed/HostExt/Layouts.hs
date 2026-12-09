@@ -6,9 +6,12 @@ module Jed.HostExt.Layouts
   ) where
 
 import qualified Data.ByteString as B
-import Data.Char (isDigit, isHexDigit, digitToInt, intToDigit, toLower)
+import Data.Char (isDigit, isHexDigit, digitToInt, intToDigit)
 import Jed.Decimal (decFromInteger)
 import Jed.Host
+import Jed.JsonTypes (Json (..))
+import Jed.JsonPath (renderPath)
+import qualified Jed.Utf8 as U
 import Jed.Types
 import Jed.Value
 
@@ -68,9 +71,22 @@ flagOut l = case l of
   LBool False -> "no"
   _ -> ""
 
+-- | Any text, kept as written: the body is its UTF-8.
+textIn :: String -> Either (String, String) HostLane
+textIn = Right . LBytes . U.encode
+
+textOut :: HostLane -> String
+textOut l = case l of
+  LBytes b -> U.decode b
+  _ -> ""
+
+-- | icase's key: the body with ASCII A-Z lowered (host-types.md §11.1).
+icaseKey :: B.ByteString -> B.ByteString
+icaseKey = B.map (\w -> if w >= 65 && w <= 90 then w + 32 else w)
+
 -- Types --------------------------------------------------------------------------------------------
 
-tOrd16, tOrd32, tOrd64, tHex3, tHex8, tHex16, tFlag :: SqlType
+tOrd16, tOrd32, tOrd64, tHex3, tHex8, tHex16, tFlag, tLabel, tIcase, tOpaque :: SqlType
 tOrd16 = tHostType "ord16" (info HcInt16 (ordIn "ord16") ordOut)
 tOrd32 = tHostType "ord32" (info HcInt32 (ordIn "ord32") ordOut)
 tOrd64 = tHostType "ord64" (info HcInt64 (ordIn "ord64") ordOut)
@@ -78,6 +94,9 @@ tHex3 = tHostType "hex3" (info (HcBytes 3) (hexIn "hex3" 3) hexOut)
 tHex8 = tHostType "hex8" (info (HcBytes 8) (hexIn "hex8" 8) hexOut)
 tHex16 = tHostType "hex16" (info (HcBytes 16) (hexIn "hex16" 16) hexOut)
 tFlag = tHostType "flag" (info HcBool flagIn flagOut)
+tLabel = tHostType "label" ((info HcVarbytes textIn textOut) {hiCategory = 'S', hiImplicitTo = [("text", id)]})
+tIcase = tHostType "icase" ((info HcVarbytes textIn textOut) {hiComparable = 1, hiKey = Just icaseKey})
+tOpaque = tHostType "opaque" ((info HcVarbytes textIn textOut) {hiComparable = 2})
 
 -- Functions ----------------------------------------------------------------------------------------
 
@@ -140,9 +159,14 @@ functions =
   , fn "ord_from_bool" [tBool] tOrd64 (one (\v -> Right (Value tOrd64 (DBool (boolOfV v)))))
   , fn "bool_to_decimal" [tBool] tDecimal (one (\v -> Right (vDec (decimalOfInt (if boolOfV v then 1 else 0)))))
   , fn "i16_to_bool" [tI16] tBool (one (\v -> Right (Value tBool (DBool (intOfV v /= 0)))))
+  , fn "json_size" [tJson] tI64 (one (\v -> Right (vI64 (case vDatum v of DJson t -> U.utf8Length t; _ -> 0))))
+  , fn "jsonb_count" [tJsonb] tI64 (one (\v -> Right (vI64 (case vDatum v of DJsonb (JObject ms) -> length ms; DJsonb (JArray xs) -> length xs; _ -> 0))))
+  , fn "path_size" [tJsonpath] tI64 (one (\v -> Right (vI64 (case vDatum v of DJsonpath p -> U.utf8Length (renderPath p); _ -> 0))))
+  , fn "label_text" [tLabel] tText (one (\v -> Right (vText (U.decode (bytesOfV v)))))
   ]
   where
     -- an i64 the kernel passes through unchecked; a value wider than Int64 cannot arise from an i64
+    vI64 = Value tI64 . DInt . fromIntegral
     narrow t n = Right (Value t (DInt (fromInteger n)))
     decimalOfInt = decFromInteger
 
@@ -154,6 +178,7 @@ casts =
   , HostCast tFlag tBool (pick "flag_value" [tFlag]) CcExplicit
   , HostCast tBool tDecimal (pick "bool_to_decimal" [tBool]) CcExplicit
   , HostCast tI16 tBool (pick "i16_to_bool" [tI16]) CcAssignment
+  , HostCast tLabel tText (pick "label_text" [tLabel]) CcImplicit
   ]
 
 operators :: [HostOp]
@@ -165,12 +190,9 @@ pick n as = head [f | f <- functions, hfName f == n, hfArgs f == as]
 layoutsRegistry :: HostRegistry
 layoutsRegistry =
   HostRegistry
-    { hrTypes = [tOrd16, tOrd32, tOrd64, tHex3, tHex8, tHex16, tFlag]
+    { hrTypes = [tOrd16, tOrd32, tOrd64, tHex3, tHex8, tHex16, tFlag, tIcase, tOpaque, tLabel]
     , hrFuncs = functions
     , hrCasts = casts
     , hrOps = operators
     , hrGist = []
     }
-
-_unused :: (Char -> Char)
-_unused = toLower
