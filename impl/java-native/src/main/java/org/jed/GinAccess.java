@@ -10,12 +10,24 @@ import org.jed.storage.PersistentTree;
 
 /** Constant GIN bounds, canonical posting gathers, and leaf-group skip-scan costs. */
 final class GinAccess {
-    /** terms are posting prefixes; emptyItem marks a gather whose last term is the empty item (no term estimate). */
-    record Bound(Engine.Index index,List<byte[]>terms,boolean any,List<Bound> arms,boolean fullScan,SqlParser.Expr predicate,boolean emptyItem) {
+    /**
+     * terms are posting prefixes; emptyItem marks a gather whose last term is the empty item (no term estimate);
+     * multi marks a multi-arm bound whose arms use several GIN indexes or key columns (gin.md §6.3).
+     */
+    record Bound(Engine.Index index,List<byte[]>terms,boolean any,List<Bound> arms,boolean fullScan,SqlParser.Expr predicate,boolean emptyItem,boolean multi) {
+        Bound(Engine.Index index,List<byte[]>terms,boolean any,List<Bound>arms,boolean fullScan,SqlParser.Expr predicate,boolean emptyItem) { this(index,terms,any,arms,fullScan,predicate,emptyItem,false); }
         Bound(Engine.Index index,List<byte[]>terms,boolean any,List<Bound>arms,boolean fullScan) { this(index,terms,any,arms,fullScan,null,false); }
-        Bound withPredicate(SqlParser.Expr expression) { return new Bound(index,terms,any,arms,fullScan,expression,emptyItem); }
+        Bound withPredicate(SqlParser.Expr expression) { return new Bound(index,terms,any,arms,fullScan,expression,emptyItem,multi); }
         Bound(Engine.Index index,List<byte[]>terms,boolean any,List<Bound>arms) { this(index,terms,any,arms,false); }
         Bound(Engine.Index index,List<byte[]>terms,boolean any) { this(index,terms,any,List.of()); }
+        /** The distinct indexes a bound reads, in first-arm order. */
+        List<Engine.Index> indexes() {
+            List<Engine.Index> result=new ArrayList<>();result.add(index);
+            for(Bound arm:arms)for(Engine.Index each:arm.indexes())if(result.stream().noneMatch(seen->seen.name().equals(each.name())))result.add(each);
+            return result;
+        }
+        /** Its candidate identity and EXPLAIN name: the distinct index names joined by ", " (gin.md §6.3). */
+        String name(){return String.join(", ",indexes().stream().map(Engine.Index::name).toList());}
     }
     private GinAccess() {}
     static Bound find(Engine.Table table,List<String>names,String alias,SqlParser.Expr predicate,ScalarPlan.Resolver constants,CostMeter meter) {
@@ -95,6 +107,31 @@ final class GinAccess {
                 for(var branch:branches){Bound arm=find(table.withIndexes(List.of(index)),names,alias,branch,constants,meter,k,false,knownOnly);if(arm==null){usable=false;break;}arms.add(arm);}
                 if(usable)return new Bound(index,List.of(),true,arms,arms.stream().anyMatch(Bound::fullScan)).withPredicate(conjunct);
             }
+        }
+        return null;
+    }
+    /**
+     * The multi-arm bound across GIN indexes and key columns (gin.md §6.3, query.gin_bitmap_or): the first OR
+     * conjunct whose every disjunct resolves to the first (index in name order, key column in key order) that
+     * serves it as a single bound. The caller inventories it only when the relation has no other GIN candidate.
+     */
+    static Bound multi(Engine.Table table,List<String>names,String alias,SqlParser.Expr predicate,ScalarPlan.Resolver constants,CostMeter meter,boolean knownOnly) {
+        List<SqlParser.Expr>conjuncts=FilterRules.terms(predicate);
+        List<Engine.Index>indexes=table.indexes().stream().filter(value->value.kind()==1 && StoredDefinitions.parsed(value))
+            .filter(index->index.predicate()==null || FilterRules.terms(index.predicate().expression()).stream().allMatch(required->conjuncts.stream().anyMatch(required::equals)))
+            .sorted((a,b)->SqlText.compare(a.name(),b.name())).toList();
+        if(indexes.isEmpty())return null;
+        for(var conjunct:conjuncts) {
+            if(!(conjunct instanceof SqlParser.Binary binary && binary.op().equals("or")))continue;
+            if(knownOnly && !GinEstimate.knownOperand(conjunct,names,alias))continue;
+            List<SqlParser.Expr>branches=new ArrayList<>();flattenOr(conjunct,branches);
+            List<Bound>arms=new ArrayList<>();
+            for(var branch:branches) {
+                Bound arm=null;
+                for(Engine.Index index:indexes){for(int k=0;k<index.keys().size()&&arm==null;k++)arm=find(table.withIndexes(List.of(index)),names,alias,branch,constants,meter,k,false,knownOnly);if(arm!=null)break;}
+                if(arm==null){arms=null;break;}arms.add(arm);
+            }
+            if(arms!=null)return new Bound(arms.getFirst().index(),List.of(),true,arms,arms.stream().anyMatch(Bound::fullScan),conjunct,false,true);
         }
         return null;
     }

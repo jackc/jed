@@ -5,9 +5,11 @@ import java.util.ArrayList;
 import java.util.List;
 
 /** Policy-free resident-fact access inventory. The identity also fixes executor visitation order. */
-record AccessCandidate(int kind, Engine.Index index, SqlParser.Expr predicate, long rows, long pages, long extra) {
+record AccessCandidate(int kind, Engine.Index index, SqlParser.Expr predicate, long rows, long pages, long extra, GinAccess.Bound multi) {
     static final int PK = 0, BTREE = 1, GIST = 2, GIN = 3, PK_SET = 4, INDEX_SET = 5, FULL = 6;
-    String name() { return index == null ? "" : index.name(); }
+    AccessCandidate(int kind, Engine.Index index, SqlParser.Expr predicate, long rows, long pages, long extra) { this(kind, index, predicate, rows, pages, extra, null); }
+    /** A multi-arm GIN bound (gin.md §6.3) is named by its distinct indexes. */
+    String name() { return multi != null ? multi.name() : index == null ? "" : index.name(); }
     boolean storageOrder() { return kind != BTREE && kind != INDEX_SET; }
     /** Secondary B-tree, GIN and GiST candidates point-fetch each row (cost.md §3 "index_fetch"). */
     boolean fetches() { return kind == BTREE || kind == INDEX_SET || kind == GIN || kind == GIST; }
@@ -33,6 +35,10 @@ record AccessCandidate(int kind, Engine.Index index, SqlParser.Expr predicate, l
                         GinEstimate.Selection gin = GinEstimate.select(single, names, alias, predicate, constants, meter, Long.MAX_VALUE, false, true);
                         if (gin != null) result.add(new AccessCandidate(GIN, index, gin.bound().predicate(), gin.rows(), gin.pages(), gin.entries()));
                     }
+                }
+                if (result.stream().noneMatch(candidate -> candidate.kind() == GIN)) {
+                    GinEstimate.Selection gin = GinEstimate.select(table, names, alias, predicate, constants, meter, Long.MAX_VALUE, false, true);
+                    if (gin != null && gin.bound().multi()) result.add(new AccessCandidate(GIN, gin.bound().index(), gin.bound().predicate(), gin.rows(), gin.pages(), gin.entries(), gin.bound()));
                 }
                 KeySetEstimate.Selection set = KeySetEstimate.primary(table, names, alias, predicate, constants, meter);
                 if (set != null) result.add(new AccessCandidate(PK_SET, null, predicate, set.rows(), set.pages(), 0));

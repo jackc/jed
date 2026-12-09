@@ -76,7 +76,8 @@ final class TableScan implements AutoCloseable {
             if (forced.kind() == AccessCandidate.GIN || forced.kind() == AccessCandidate.GIST) {
                 Engine.Table selected = table.withIndexes(List.of(forced.index()));
                 if (forced.kind() == AccessCandidate.GIN) {
-                    GinAccess.Bound bound = GinAccess.find(selected, names, alias == null ? table.name() : alias, forced.predicate(), constants, meter);
+                    GinAccess.Bound bound = forced.multi() != null ? GinAccess.multi(table, names, alias == null ? table.name() : alias, forced.predicate(), constants, meter, false)
+                        : GinAccess.find(selected, names, alias == null ? table.name() : alias, forced.predicate(), constants, meter);
                     if (bound != null && !bound.fullScan()) ginCandidates = GinAccess.gather(bound, meter);
                 } else {
                     GistAccess.Bound bound = GistAccess.find(selected, names, alias == null ? table.name() : alias, forced.predicate(), constants, meter);

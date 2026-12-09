@@ -60,7 +60,7 @@ final class TableExplanation {
             GistEstimate.Selection gist = forceFull || storageOnly ? null : GistEstimate.select(table, names, alias, query.where(), resolver, meter, incumbent, rank > 2);
             if (gist != null) { detail = "GiST bound: using " + gist.bound().index().name(); scanRows = gist.rows(); pages = gist.pages(); extra = gist.entries(); incumbent = gist.cost(); bounded = true; rank = 2; }
             GinEstimate.Selection gin = forceFull || storageOnly ? null : GinEstimate.select(table, names, alias, query.where(), resolver, meter, incumbent, false, rank > 3);
-            if (gin != null) { detail = "GIN bound: using " + gin.bound().index().name(); scanRows = gin.rows(); pages = gin.pages(); extra = gin.entries(); incumbent = gin.cost(); bounded = true; rank = 3; }
+            if (gin != null) { detail = "GIN bound: using " + gin.bound().name(); scanRows = gin.rows(); pages = gin.pages(); extra = gin.entries(); incumbent = gin.cost(); bounded = true; rank = 3; }
             KeySetEstimate.Selection keySet = forceFull ? null : KeySetEstimate.primary(table, names, alias, query.where(), resolver, meter);
             if (keySet != null && (keySet.cost() < incumbent || keySet.cost() == incumbent && rank > 4)) {
                 detail = "PK interval set: " + String.join(", ", keySet.columns()) + "; intervals=" + keySet.intervals() + (keySet.arrays() == 0 ? "" : "; arrays=" + keySet.arrays());
