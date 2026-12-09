@@ -1,6 +1,6 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: proposed (2026-12-09), not approved.** An audit (§1) and a design (§2–§6) for review.
+> **Status: proposed (2026-12-09); D4 decided 2026-12-09, the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
 > Nothing here is built. The contract docs describe what the cores do today; §7's steps would
 > change them, each in the same change as its code.
 >
@@ -172,13 +172,25 @@ so.
 
 ### 3.2 Kernels
 
-1. **A call context.** A handle passed to every kernel: `charge(n units)` against the
-   deterministic meter with the guard part-way through (extensibility.md §9's design (c), unbuilt),
-   reservations against the memory accounts and the scalar-byte allowance (cost.md §8.1), the
-   session settings a kernel may read (time zone, `DateStyle`), the input collation, cancellation,
-   the transaction clock and the entropy seam (entropy.md). Built-in kernels already read all of
-   these; a host kernel reads none. Exposing the clock and entropy only through the seams keeps
-   simulation runs deterministic. M–L.
+1. **A call context** (D4, decided). A handle passed to every kernel, callback or engine kernel,
+   as a new first parameter of the one kernel signature (row, batch and lane forms alike):
+   - `charge(n units)` against the deterministic meter, with the guard part-way through
+     (extensibility.md §9's design (c), unbuilt), and reservations against the memory accounts and
+     the scalar-byte allowance (cost.md §8.1);
+   - a cancellation check;
+   - the session inputs — the time zone and the call's input collation — offered only to a
+     registration that declared the matching volatility or dependency (`stable`, or the time-zone
+     dependency class of §3.3 item 9); reading one undeclared is an error, so index admission and
+     folding stay correct without trusting the kernel;
+   - the transaction-stable clock (to a `stable` or `volatile` registration) and the statement's
+     random state (to a `volatile` one), both from the host-injected seams of entropy.md, so a host
+     volatile function is as reproducible under simulation as `random()`.
+
+   Catalog access (sequences, enum labels) is not offered: `nextval` and its kin keep their
+   statement-level side effects and resolve-time dependency notes as engine kernels, which a host
+   may name (D3). Built-in kernels already read all of these; a host kernel reads none today. The
+   context is one pointer per call (once per batch for batch and lane kernels), reused per
+   statement, so no core allocates per call. M–L.
 2. **A size-scaled cost declaration** for kernels that do not call `charge`: a cost as a function
    of argument byte sizes (extensibility.md §9's design (b)). S–M.
 3. **Typed kernels.** A kernel that receives its arguments' resolved static types (`to_json` reads
@@ -285,7 +297,7 @@ so.
 ## 4. Decisions
 
 Each is a guarantee that exists today *because* origin is distinguished. Recommendations are
-marked; nothing is decided.
+marked; D4 is decided, the rest are not.
 
 - **D1. Precedence.** *Recommended: registration order.* Earlier registrations win exact matches,
   unknown-argument decisions and ties; a later identical signature is `42723`; a later cast over a
@@ -308,9 +320,15 @@ marked; nothing is decided.
   since a callback already runs arbitrary host code. **Every kernel a callback** needs plan-time
   binding first and risks the large losses the perf bar rules out (an indirect call costs 5–155 ns
   per row, benchmarks.md §8.2).
-- **D4. Kernel context.** *Recommended: expose it* (§3.2 item 1), clock and entropy only through
-  the seams. It widens what a host kernel can reach, but only to inputs jed's own kernels already
-  read, and makes host kernels meterable.
+- **D4. Kernel context — decided 2026-12-09.** Every kernel takes a context (§3.2 item 1): the meter
+  and memory accounts, cancellation, the session inputs gated on the registration's declared
+  volatility or dependency, and the clock and entropy only through the seams; no catalog access. It
+  widens what a host kernel can reach, but only to inputs jed's own kernels already read, and makes
+  host kernels meterable. PostgreSQL passes the collation and `fn_extra` in `fcinfo` and leaves the
+  rest to globals no declaration gates; jed's gating is stricter. **The kernel signature changes in
+  place**, a breaking change to the host API in all three cores, rather than gaining a second form
+  beside the old one: jed is in development and does not yet keep backward compatibility of its
+  host API (CLAUDE.md §10).
 - **D5. Built-in versioning.** *Recommended: unversioned.* Built-ins keep the reserved component and
   stay versioned by `format_version` (compatibility.md's per-function semantic version stays an
   unratified proposal); no dependency entries for built-ins, no format change.

@@ -119,6 +119,9 @@ Design: [storage.md](spec/design/storage.md) and the docs it links; bytes:
 - **Benchmarks** ([benchmarks.md](spec/design/benchmarks.md)) are outside CI. A perf-relevant
   feature adds a benchmark; a perf-sensitive change reports before/after numbers
   (`mise run bench:diff`). Benchmarks never overlap other work.
+- **Backward compatibility is not a constraint yet.** jed is in development: change the host API,
+  SQL surface or file format in place when the design calls for it, rather than keeping old forms
+  beside new ones. A file-format change still bumps the format version (§9).
 - **Boring, explicit code** — no deep generics or macro magic in Rust, no over-interfacing in Go.
 - **Tasks: `mise run <task>` is the only entry point** (no Rakefile, no Make). Prefer Ruby over
   bash. A composite or straight-line task is a shell `run` in `mise.toml`; a task with real logic
