@@ -36,6 +36,25 @@ internal enum JSONRecordPlan {
             type: $0.element.descriptor, index: $0.offset) }
         return TableFunctionPlan(function: function, columns: columns, recordFields: fields)
     }
+    /// A json document's member converts from its source text (json-table.md
+    /// §2): a string is its de-escaped content, re-quoted for a json or jsonb
+    /// column; any other member is its exact sub-text. json keeps the text,
+    /// every other type reads it through its input function.
+    private static func sourceMember(_ source: SQLText, scalar: ScalarType, descriptor: TypeDescriptor,
+                                     context: ExpressionContext) throws -> SQLValue {
+        let member = try JSONDocument(source, decodeStrings: true)
+        var text = source
+        switch member.root {
+        case .null: return .null
+        case .string(let value, _):
+            guard let value else { throw JedError("XX000", "JSON string was not decoded") }
+            text = scalar == .json || scalar == .jsonb ? try SQLJSON.render(.string(value)) : value
+        default: break
+        }
+        if scalar == .json { return .json(text) }
+        return try ContainerText.input(text, to: descriptor, explicit: false, context: context.scalar)
+    }
+
     static func produce(_ plan: TableFunctionPlan, values: [SQLValue], context: ExpressionContext,
                         visit: ([SQLValue]) throws -> Void) throws {
         let populate = plan.function.name.contains("populate"), set = plan.function.name.hasSuffix("recordset")
@@ -59,6 +78,10 @@ internal enum JSONRecordPlan {
                 for (index, field) in fields.enumerated() {
                     let value = try JSONFunctions.field(object, key: field.name, constant: true, meter: context.meter)
                     if value.isNull { continue }
+                    if case .json(let source) = value, case .scalar(let scalar) = field.descriptor.type {
+                        result[index] = try sourceMember(source, scalar: scalar, descriptor: field.descriptor, context: context)
+                        continue
+                    }
                     let node = try JSONFunctions.node(value)
                     if case .null = node { result[index] = .null }
                     else if field.descriptor.type == .scalar(.json), case .json = value { result[index] = value }

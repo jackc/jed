@@ -84,12 +84,12 @@ internal final class GroupedSelectExecution {
             } else { try prepare() }
         }
         if lane, ColumnarExecution.attempts(aggregate, context) {
-            let rewind = context.meter.mark()
+            let rewind = context.meter.mark(), forget = context.subqueries.mark()
             do { try run(); try context.meter.guardCost(); started = true; return }
             catch {
                 close()
                 if (error as? JedError)?.code == "57014" { throw error }
-                rewind(); allowColumnar = false
+                rewind(); forget(); allowColumnar = false
             }
         }
         try run(); started = true

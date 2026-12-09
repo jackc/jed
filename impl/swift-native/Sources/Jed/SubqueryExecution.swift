@@ -4,13 +4,26 @@ internal final class SubqueryExecution {
     private final class Result {
         let rows: [[SQLValue]]
         let account: QueryMemoryAccount
-        let bytes: Int64
+        var bytes: Int64
         init(rows: [[SQLValue]], account: QueryMemoryAccount, bytes: Int64) {
             self.rows = rows; self.account = account; self.bytes = bytes
         }
         deinit { account.release(bytes) }
     }
     private var folded: [ObjectIdentifier: Result] = [:]
+
+    /// A discarded lane attempt leaves no trace: results folded during it are
+    /// forgotten (the meter's rewind already returned their reservation), so
+    /// the path that replaces it folds them again on first use.
+    func mark() -> () -> Void {
+        let before = Set(folded.keys)
+        return { [self] in
+            for key in folded.keys where !before.contains(key) {
+                folded[key]?.bytes = 0
+                folded[key] = nil
+            }
+        }
+    }
 
     func values(_ query: ResolvedSubquery) -> [[SQLValue]]? { folded[ObjectIdentifier(query)]?.rows }
 
@@ -23,6 +36,7 @@ internal final class SubqueryExecution {
         while let expression = pending.popLast() {
             switch expression.node {
             case .binary("and", let a, let b, _), .binary("or", let a, let b, _): pending.append(b); pending.append(a)
+            case .inList(let items): pending.append(contentsOf: items.reversed())
             case .subquery(let query):
                 if !query.correlated, query.rowArity == nil, case .membership("=", false, false, _, let operand) = query.kind {
                     var inner = operand

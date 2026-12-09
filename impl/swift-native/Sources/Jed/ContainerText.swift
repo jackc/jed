@@ -206,10 +206,11 @@ internal enum ContainerText {
             spaces()
             var lengths: [Int] = [], lowers: [Int32] = []
             while peek == 91 {
-                guard lengths.count < 6 else { throw invalid() }; position += 1; spaces()
-                let first = try bound(); spaces()
+                // Whitespace may separate dimensions, never sit inside one.
+                guard lengths.count < 6 else { throw invalid() }; position += 1
+                let first = try bound()
                 let lower: Int32, upper: Int32
-                if peek == 58 { position += 1; spaces(); lower = first; upper = try bound(); spaces() }
+                if peek == 58 { position += 1; lower = first; upper = try bound() }
                 else { lower = 1; upper = first }
                 guard peek == 93 else { throw invalid() }; position += 1; spaces()
                 guard upper >= lower else { throw JedError("2202E", "upper bound cannot be less than lower bound") }

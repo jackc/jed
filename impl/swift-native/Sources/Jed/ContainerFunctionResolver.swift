@@ -105,7 +105,12 @@ internal enum ContainerFunctionResolver {
             }
             guard matches else { continue }
             if families.contains("anyenum") && element == nil { continue }
-            guard let element else { throw JedError("42P18", "could not determine polymorphic type") }
+            // Every polymorphic argument unknown: an anycompatible family is
+            // text (the all-unknown common type); a strict family cannot
+            // determine its type (functions.md §9.1).
+            guard let element = element ?? (compatible ? .scalar(.text) : nil) else {
+                throw JedError("42804", "could not determine polymorphic type because input has type unknown")
+            }
             for index in arguments.indices {
                 let target: TypeDescriptor
                 switch families[index] {

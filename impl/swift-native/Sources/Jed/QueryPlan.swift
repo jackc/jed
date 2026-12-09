@@ -347,21 +347,6 @@ internal struct SelectPlan {
         resolver.hostFunctions = settings.environment.signatures
         resolver.unicode = settings.environment.unicode
         resolver.checkFunction = { try settings.privileges.require(.execute, on: $0, function: true) }
-        var predicate = try select.predicate.map { try resolver.resolve($0, expected: TypeDescriptor(.scalar(.boolean))) }
-        guard predicate?.type == nil || predicate?.type?.type == .scalar(.boolean) else { throw JedError("42804", "WHERE requires a boolean expression").at(select.predicate?.expressionLocation ?? 0) }
-        if let resolved = predicate {
-            let folded = ConstantFolding.fold(resolved, unicode: resolver.unicode)
-            // A column only a pruned arm read is no longer touched.
-            resolver.referencedColumns.subtract(PushdownSafety.columns(resolved).subtracting(PushdownSafety.columns(folded)))
-            predicate = folded
-        }
-        predicate = predicate.map { PredicateOrdering.order($0, planningProbe: settings.planningProbe) }
-        let completePredicate = predicate
-        let proofValues = ParameterBinding.proofValues(settings.planningParameters,
-            knownTypes: resolver.parameters, timezone: settings.timeZone)
-        if let relation, !PredicateContradiction.proves(predicate, parameters: proofValues, planningProbe: settings.planningProbe) {
-            predicate = try RelationPushdown.whereFilter(predicate, into: relation, parameters: proofValues, planningProbe: settings.planningProbe)
-        }
         let windows = try WindowQueryBuilder(select: select, resolver: resolver)
         let orderSyntax = query.orderBy + select.distinctOn.map { SQLOrderTerm(expression: $0, span: $0.span) }
         let aggregation = try AggregateQueryPlan.resolve(select, order: orderSyntax, resolver: resolver, scope: scope, primaryKey: functionalKey,
@@ -401,6 +386,32 @@ internal struct SelectPlan {
                 projections.append(expression); projectionSyntax.append(syntax)
             }
         }
+        // WHERE resolves after GROUP BY, the select list and HAVING, so an
+        // earlier occurrence there types a parameter (functions.md §9.1).
+        let collectingAggregate = resolver.resolveAggregate, collectingWindow = resolver.resolveWindow
+        resolver.resolveAggregate = AggregateQueryPlan.forbidden
+        resolver.resolveWindow = WindowQueryBuilder.forbidden
+        var predicate: ResolvedExpression?
+        let touchedBeforeWhere = resolver.referencedColumns
+        do {
+            defer { resolver.resolveAggregate = collectingAggregate; resolver.resolveWindow = collectingWindow }
+            predicate = try select.predicate.map { try resolver.resolve($0, expected: TypeDescriptor(.scalar(.boolean))) }
+        }
+        guard predicate?.type == nil || predicate?.type?.type == .scalar(.boolean) else { throw JedError("42804", "WHERE requires a boolean expression").at(select.predicate?.expressionLocation ?? 0) }
+        if let resolved = predicate {
+            let folded = ConstantFolding.fold(resolved, unicode: resolver.unicode)
+            // A column only a pruned arm read is no longer touched.
+            resolver.referencedColumns.subtract(PushdownSafety.columns(resolved).subtracting(PushdownSafety.columns(folded))
+                .subtracting(touchedBeforeWhere))
+            predicate = folded
+        }
+        predicate = predicate.map { PredicateOrdering.order($0, planningProbe: settings.planningProbe) }
+        let completePredicate = predicate
+        let proofValues = ParameterBinding.proofValues(settings.planningParameters,
+            knownTypes: resolver.parameters, timezone: settings.timeZone)
+        if let relation, !PredicateContradiction.proves(predicate, parameters: proofValues, planningProbe: settings.planningProbe) {
+            predicate = try RelationPushdown.whereFilter(predicate, into: relation, parameters: proofValues, planningProbe: settings.planningProbe)
+        }
         guard !projections.isEmpty else { throw JedError("42601", "SELECT requires a target list") }
         let resolvedOrder = try aggregation?.order ?? resolveOutputOrder(orderSyntax, writtenOrderCount: query.orderBy.count,
             resolver: resolver, windows: windows, projectionSyntax: projectionSyntax, projections: projections, columns: columns)
@@ -429,7 +440,7 @@ internal struct SelectPlan {
                 }
             }
         }
-        var orderedByScan = distinctOn == nil && aggregation == nil && !order.isEmpty && !primaryKey.isEmpty && (!reverse || order.count >= primaryKey.count)
+        var orderedByScan = (distinctOn == nil || window == nil && relation == nil) && aggregation == nil && !order.isEmpty && !primaryKey.isEmpty && (!reverse || order.count >= primaryKey.count)
         if order.contains(where: { if case .column = $0.expression.node { return false }; return true }) { orderedByScan = false }
         for ordinal in 0..<min(order.count, primaryKey.count) {
             let key = primaryKey[ordinal]
@@ -541,6 +552,7 @@ internal final class SelectExecution {
     private var input: SelectInput?
     private var started = false
     private var skipped: Int64 = 0
+    private var distinctOnKeys: [SQLValue]?
     private var produced: Int64 = 0
     private var ordered: OrderedSelectExecution?
     private var grouped: GroupedSelectExecution?
@@ -638,12 +650,12 @@ internal final class SelectExecution {
         else if ColumnarExecution.projection(plan, context) {
             let execution = ColumnarProjectionExecution(plan: plan, context: context)
             if context.meter.limit > 0 || context.meter.lifetimeLimit > 0 {
-                let rewind = context.meter.mark()
+                let rewind = context.meter.mark(), forget = context.subqueries.mark()
                 do { try execution.prime(); try context.meter.guardCost(); columnar = execution }
                 catch {
                     execution.close()
                     if (error as? JedError)?.code == "57014" { throw error }
-                    rewind(); plan.materializeSource = true
+                    rewind(); forget(); plan.materializeSource = true
                 }
             } else { columnar = execution }
         }
@@ -749,6 +761,14 @@ internal final class SelectExecution {
                     rowContext.hostBatch = batch
                 }
                 guard try context.profile(plan.profileIdentity, .filter, { try rowContext.matches(predicate) }) else { input.discardRetained(row); continue }
+            }
+            if let distinct = plan.distinctOn {
+                // Streaming DISTINCT ON over scan order: a row whose ON key
+                // equals the previous kept row's is dropped unprojected; the
+                // compare is unmetered, as after a sort (planner.md §5).
+                let keys = try plan.order.prefix(distinct.count).map { try rowContext.evaluate($0.expression) }
+                if let previous = distinctOnKeys, try distinct.same(previous, keys, order: plan.order) { input.discardRetained(row); continue }
+                distinctOnKeys = keys
             }
             if skipped < plan.offset { skipped += 1; continue }
             if plan.productionCharge { meter.charge(1); try meter.guardCost() }

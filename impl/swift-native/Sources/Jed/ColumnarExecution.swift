@@ -20,7 +20,10 @@ internal enum ColumnarExecution {
         // One integer key: a bare column, or one grouping expression on the
         // safe-to-discard allowlist (memory.md §5.4).
         for (key, column) in zip(aggregate.keys, aggregate.keyColumns) {
-            guard case .scalar(let scalar) = key.type?.type, scalar.integerWidth != nil else { return false }
+            // An integer layout class: the integers, date, time, timestamp
+            // and timestamptz (layout-classes.md §3).
+            guard case .scalar(let scalar) = key.type?.type,
+                  ["int16", "int32", "int64"].compactMap(LayoutClass.code).contains(LayoutClass.of(scalar).code) else { return false }
             if case .column = key.node, column < aggregate.sourceWidth { continue }
             guard column >= aggregate.sourceWidth, discardSafe(key, foldedSubqueries: context.eagerSubqueries) else { return false }
         }
@@ -73,7 +76,7 @@ internal enum ColumnarExecution {
         case .cast(let child, let target, _), .convert(let child, let target):
             guard scalar(child.type?.type), scalar(target.type) else { return false }
         case .binary(_, _, _, let type): guard scalar(type.type) else { return false }
-        case .unary, .isNull, .distinct, .conditional, .coalesce, .extreme, .nullif: break
+        case .unary, .isNull, .distinct, .conditional, .coalesce, .extreme, .nullif, .inList: break
         case .call(let call):
             guard call.hostID == nil, call.regex == nil,
                   scalar(call.resultType.type), call.arguments.allSatisfy({ $0.type == nil || scalar($0.type?.type) }),
@@ -84,7 +87,17 @@ internal enum ColumnarExecution {
             switch query.kind {
             case .scalar: return true
             case .membership(_, _, _, _, let operand):
-                guard let column = query.plan.columns.first?.type?.type, operand.type?.type != column else { return false }
+                // A folded list that is a key's point source keeps the eager
+                // path: the same type, or both of the integer and decimal
+                // family (memory.md §5.4). A NULL-typed side never is one.
+                guard let column = query.plan.columns.first?.type?.type else { return discardSafe(operand, foldedSubqueries: true) }
+                if let left = operand.type?.type {
+                    func numeric(_ type: SQLType) -> Bool {
+                        if case .scalar(let scalar) = type { return scalar.integerWidth != nil || scalar == .decimal }
+                        return false
+                    }
+                    guard left != column, !(numeric(left) && numeric(column)) else { return false }
+                }
                 return discardSafe(operand, foldedSubqueries: true)
             case .exists: return false
             }

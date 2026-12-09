@@ -40,7 +40,7 @@ internal enum MaterializedViews {
             var type = prepared.columns[index].type ?? TypeDescriptor(.scalar(.text))
             switch type.type {
             case .record, .array(.record): throw JedError("42P16", "column \(view.columns[index].name) has pseudo-type \(type.type.name)")
-            case .scalar(.jsonpath), .array(.array), .array(.range):
+            case .array(.array), .array(.range):
                 throw JedError("0A000", "a \(type.type.name) column is not supported")
             default: break
             }

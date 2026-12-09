@@ -45,7 +45,7 @@ internal enum AlterColumnType {
             _ = try empty.resolve(SQLExpression(kind: .cast(parsed, syntax), span: syntax.span, position: syntax.span.position))
             let typeText = try CatalogSQL.render(Array(source.utf8[syntax.span.byteStart..<syntax.span.byteEnd]))
             replacement.defaultValue = .expression(CatalogExpression(SQLText(validatedUTF8:
-                Array("CAST ( ".utf8) + stored.text.utf8 + Array(" AS ".utf8) + typeText.utf8 + Array(" )".utf8))))
+                Array("cast ( ".utf8) + stored.text.utf8 + Array(" as ".utf8) + typeText.utf8 + Array(" )".utf8))))
         }
         if old.identity != nil {
             guard case .scalar(let before) = old.type.type, case .scalar(let after) = target.type,
