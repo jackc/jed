@@ -149,6 +149,9 @@ module JedNative
 
     def tuple_interval_selectivity(count, source, key, unique)
       disjuncts = tuple_estimator_disjuncts(source, key)
+      # Each disjunct is a key-bound source: an outer column (an outer array's
+      # stand-in element) takes the NDV average (statistics.md §6).
+      previous_bound, @native_bound_estimate = @native_bound_estimate, true
       total = disjuncts.sum do |terms|
         next 0 if tuple_impossible_disjunct?(terms, key)
         predicate = terms.reduce { |a, b| Expression.new(kind: :binary, type: 'boolean', value: 'and', args: [a, b]) }
@@ -157,6 +160,8 @@ module JedNative
         estimate
       end
       [count, total].min
+    ensure
+      @native_bound_estimate = previous_bound
     end
 
     def tuple_impossible_disjunct?(terms, key)
