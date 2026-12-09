@@ -1460,8 +1460,34 @@ bodyLength t bs = case tKind t of
     Just (3, rest) -> 1 + 4 + decTerm 0 (B.drop 4 rest) 255
     _ -> 1
   KInterval -> 16
+  KBpchar -> term 0
+  -- the self-delimiting container and enum bodies (encoding.md §2.11/§2.14/§2.15/§2.17)
+  KEnum -> maybe (B.length bs) (+ 1) (B.elemIndex 0 bs)
+  KRange -> case B.uncons bs of
+    Just (1, _) ->
+      let et = fromMaybe tUnknown (tElement t)
+          side i unb = case byteAt i of
+            Just b | b == unb -> i + 1
+            Just 1 -> let j = i + 1 in j + bodyLength et (B.drop j bs) + 1
+            _ -> B.length bs
+       in side (side 1 0) 2
+    _ -> 1
+  KArray ->
+    let et = fromMaybe tUnknown (tElement t)
+        elems i = case byteAt i of
+          Just 0 -> let n = maybe 0 fromIntegral (byteAt (i + 1)) in i + 2 + 8 * n
+          Just 2 -> elems (i + 1)
+          Just 1 -> elems (i + 1 + bodyLength et (B.drop (i + 1) bs))
+          _ -> B.length bs
+     in elems 0
+  k | k == KComposite || k == KRecord ->
+    let field i ft = case byteAt i of
+          Just 0 -> i + 1 + bodyLength ft (B.drop (i + 1) bs)
+          _ -> i + 1
+     in foldl field 0 (map fieldType (tFields t))
   _ -> max 0 (fixedWidth t)
   where
+    byteAt i = if i < B.length bs then Just (B.index bs i) else Nothing
     term i
       | i + 1 >= B.length bs = B.length bs
       | B.index bs i == 0 && B.index bs (i + 1) == 1 = i + 2
