@@ -6,6 +6,7 @@ module Jed.HostExt.Layouts
   ) where
 
 import qualified Data.ByteString as B
+import Data.Word (Word8)
 import Data.Char (isDigit, isHexDigit, digitToInt, intToDigit)
 import Jed.Decimal (decFromInteger)
 import Jed.Host
@@ -119,6 +120,15 @@ boolOfV v = case vDatum v of
   _ -> False
 
 -- | A kernel result built unchecked: the engine applies the class checks (host-types.md §2.1).
+floatOfV :: Value -> Double
+floatOfV v = case vDatum v of
+  DFloat d -> d
+  _ -> 0
+
+up, down :: Word8 -> Word8
+up w = if w >= 97 && w <= 122 then w - 32 else w
+down w = if w >= 65 && w <= 90 then w + 32 else w
+
 asInt :: SqlType -> Integer -> Value
 asInt t n = Value t (DInt (fromInteger n))
 
@@ -162,6 +172,13 @@ functions =
   , fn "json_size" [tJson] tI64 (one (\v -> Right (vI64 (case vDatum v of DJson t -> U.utf8Length t; _ -> 0))))
   , fn "jsonb_count" [tJsonb] tI64 (one (\v -> Right (vI64 (case vDatum v of DJsonb (JObject ms) -> length ms; DJsonb (JArray xs) -> length xs; _ -> 0))))
   , fn "path_size" [tJsonpath] tI64 (one (\v -> Right (vI64 (case vDatum v of DJsonpath p -> U.utf8Length (renderPath p); _ -> 0))))
+  -- the lane kernels (host-types.md §11.1): observably single-row kernels (extensibility.md §4.2.1)
+  , fn "lane_scale" [tI64, tI32] tI64 (two (\a b -> intResult tI64 "lane_scale" (intOfV a * intOfV b)))
+  , fn "lane_ord" [tOrd16] tI16 (one (\v -> let n = negate (intOfV v) in if n > 32767 || n < -32768 then Left ("22003", "lane_ord out of range") else Right (Value tI16 (DInt (fromInteger n)))))
+  , fn "lane_flip" [tHex8] tHex8 (one (\v -> Right (Value tHex8 (DBytes (B.reverse (bytesOfV v))))))
+  , fn "lane_tag" [tLabel, tBool] tLabel (two (\a b -> Right (Value tLabel (DBytes (B.map (if boolOfV b then up else down) (bytesOfV a))))))
+  , fn "lane_flag_not" [tFlag] tFlag (one (\v -> Right (Value tFlag (DBool (not (boolOfV v))))))
+  , fn "lane_ratio" [tF32, tF64] tF64 (two (\a b -> let y = floatOfV b in if y == 0 then Left ("22012", "division by zero") else Right (Value tF64 (DFloat (floatOfV a / y)))))
   , fn "label_text" [tLabel] tText (one (\v -> Right (vText (U.decode (bytesOfV v)))))
   ]
   where

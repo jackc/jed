@@ -53,13 +53,14 @@ import qualified Data.Map.Strict as MS
 import qualified Data.IntSet as IS
 import qualified Data.IntMap.Strict as IM
 import Data.Int (Int64)
-import Data.List (findIndex, intercalate, isPrefixOf, sortBy)
+import Data.List (findIndex, intercalate, isPrefixOf, sort, sortBy)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Ord (comparing)
 import GHC.Float (float2Double)
 import Jed.Ast
 import Jed.AstUtil
 import Jed.Casts
+import Jed.Gen.ArgCoercion (argCoercions)
 import Jed.Compare
 import Jed.Decimal
 import Jed.Error
@@ -1192,7 +1193,7 @@ hostOperator r op a b = do
   tb <- if unknownArg b then pure Nothing else Just <$> resolve r b Nothing
   let ambiguous = throwIO (sqlError "42725" ("operator is not unique: " ++ maybe "unknown" (typeName . exType) ta ++ " " ++ op ++ " " ++ maybe "unknown" (typeName . exType) tb))
       same t = [c | c <- cands, withoutModifiers (hoLeft c) == withoutModifiers t, withoutModifiers (hoRight c) == withoutModifiers t]
-      fits = [(ca + cb, c) | c <- cands, Just ca <- [slotCost reg ta (hoLeft c)], Just cb <- [slotCost reg tb (hoRight c)], not ((isNothing ta || isNothing tb) && ca + cb > 0)]
+      fits = [(ca + cb, c) | c <- cands, Just ca <- [slotCost reg Nothing ta (hoLeft c)], Just cb <- [slotCost reg Nothing tb (hoRight c)], not ((isNothing ta || isNothing tb) && ca + cb > 0)]
       builtinSymbols = ["+", "-", "*", "/", "%", "^", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"]
   pick <- case (ta, tb) of
     (Nothing, Nothing)
@@ -1926,7 +1927,10 @@ hostFunction r name cands argsSyn = do
   let reg = hostRegistry r
       anyUnknown = any isNothing typed
       -- an unknown argument beside a typed one that needs a coercion does not match (host-types.md §12)
-      fits = [(sum cs, c) | c <- cands, length (hfArgs c) == length argsSyn, Just cs <- [mapM (uncurry (slotCost reg)) (zip typed (hfArgs c))], not (anyUnknown && any (> 0) cs)]
+      lits = map literalClass argsSyn
+      -- a numeric literal adapting to its slot is no coercion (arg-coercion.md §4 "Adoption")
+      coerces cs = or [k > 0 && lit == Nothing | (k, lit) <- zip cs lits]
+      fits = [(sum cs, c) | c <- cands, length (hfArgs c) == length argsSyn, Just cs <- [mapM (\(l, te, sl) -> slotCost reg l te sl) (zip3 lits typed (hfArgs c))], not (anyUnknown && coerces cs)]
   case fits of
     [] -> pure Nothing
     _ -> do
@@ -1945,6 +1949,10 @@ hostFunction r name cands argsSyn = do
     unknownArg a = isBareString a || isNullLit a || case unwrap a of
       Param _ -> True
       _ -> False
+    literalClass a = case unwrap a of
+      Lit LInteger _ -> Just "integer_literal"
+      Lit LDecimal _ -> Just "decimal_literal"
+      _ -> Nothing
 
 -- | Two operands of different host types meet at their common type, each other side converted by
 -- its implicit cast (host-types.md §5.3): a cidr column against an inet value compares inet(n).
@@ -1968,11 +1976,14 @@ hostReconcile r x y
 
 -- | The cost of an argument in a host slot: 0 exact or unknown, 1 a built-in integer widening, 10 a
 -- registered implicit cast (host-types.md §6.2); Nothing when it does not fit.
-slotCost :: HostRegistry -> Maybe Expression -> SqlType -> Maybe Int
-slotCost reg te slot = case te of
+slotCost :: HostRegistry -> Maybe String -> Maybe Expression -> SqlType -> Maybe Int
+slotCost reg lit te slot = case te of
   Nothing -> Just 0
   Just e
+    | tKind (exType e) == KUnknown -> Just 0
     | withoutModifiers (exType e) == withoutModifiers slot -> Just 0
+    -- the shared arg_coercion rows (arg-coercion.md §3): f32 → f64, a numeric literal into a float
+    | not (isInteger (exType e) && isInteger slot), (c : _) <- sort [k | (from, to, k) <- argCoercions, to == kindId (tKind slot), from == kindId (tKind (exType e)) || Just from == lit] -> Just c
     | isInteger (exType e) && isInteger slot && intRank (exType e) <= intRank slot -> Just 1
     -- an integer constant adapts to a narrower integer slot it fits, as a literal does
     | isInteger (exType e) && isInteger slot, Just v <- exFolded e, DInt n <- vDatum v, let (lo, hi) = integerBounds (tKind slot), n >= lo && n <= hi -> Just 1
