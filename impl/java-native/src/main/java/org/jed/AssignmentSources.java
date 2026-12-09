@@ -28,6 +28,6 @@ final class AssignmentSources {
         return expression.equals(item.expression());
     }
     static boolean stringNative(SqlType type) {
-        return switch (type.kind()) { case UUID, BYTEA, DATE, TIMESTAMP, TIMESTAMPTZ, INTERVAL -> true; default -> false; };
+        return switch (type.kind()) { case UUID, BYTEA, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL -> true; default -> false; };
     }
 }

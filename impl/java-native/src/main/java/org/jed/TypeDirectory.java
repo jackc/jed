@@ -72,7 +72,8 @@ final class TypeDirectory {
     /** The reference typmod of a preloaded type's use (format.md *Type reference*, "Typmods"): −1 for none. */
     static int typmod(SqlType type) {
         return switch (type.kind()) {
-            case TEXT -> type.maxLength() > 0 ? type.maxLength() : -1;
+            case TEXT, BPCHAR -> type.maxLength() > 0 ? type.maxLength() : -1;
+            case TIME -> type.precision() < 0 ? -1 : type.precision();
             case DECIMAL -> type.precision() < 0 ? -1 : type.precision() << 16 | (type.scale() & 0xFFFF);
             case TIMESTAMP, TIMESTAMPTZ -> type.precision() < 0 ? -1 : type.precision();
             case INTERVAL -> {
@@ -91,6 +92,14 @@ final class TypeDirectory {
             case TEXT -> {
                 if (typmod < 1 || typmod > MAX_LENGTH) throw corrupt("invalid type modifier for type " + name);
                 return SqlType.varchar(typmod);
+            }
+            case BPCHAR -> {
+                if (typmod < 1 || typmod > MAX_LENGTH) throw corrupt("invalid type modifier for type " + name);
+                return SqlType.bpchar(typmod);
+            }
+            case TIME -> {
+                if (typmod < 0 || typmod > 6) throw corrupt("invalid type modifier for type " + name);
+                return SqlType.time(typmod);
             }
             case DECIMAL -> {
                 int precision = typmod >>> 16, scale = (short) (typmod & 0xFFFF);

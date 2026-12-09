@@ -35,7 +35,7 @@ final class IndexKeyReader {
                 case BOOLEAN -> { if (byteValue() > 1) throw invalid(); }
                 case I16 -> skip(2);
                 case I32, F32, DATE -> skip(4);
-                case I64, F64, TIMESTAMP, TIMESTAMPTZ -> skip(8);
+                case I64, F64, TIMESTAMP, TIMESTAMPTZ, TIME -> skip(8);
                 case UUID, INTERVAL -> skip(16);
                 case DECIMAL -> decimal();
                 case BYTEA -> terminated();

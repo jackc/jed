@@ -212,7 +212,7 @@ final class JoinPlan implements RelationPlan {
         return expression instanceof SqlParser.Name name ? slot(bindings, name) : expression instanceof SqlParser.ColumnSlot column ? column.index() : -2;
     }
     private static boolean hashLeaf(SqlParser.Expr expression) { return expression instanceof SqlParser.ColumnSlot || expression instanceof SqlParser.Name || expression instanceof SqlParser.Literal || expression instanceof SqlParser.StoredValue || expression instanceof SqlParser.Parameter; }
-    private static boolean keyable(SqlType type) { return switch (type.kind()) { case BOOLEAN, I16, I32, I64, F32, F64, TEXT, DECIMAL, BYTEA, UUID, DATE, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSONB -> true; case ARRAY, RANGE -> keyable(type.element()); case COMPOSITE, RECORD -> type.fields().stream().allMatch(field -> keyable(field.type())); default -> false; }; }
+    private static boolean keyable(SqlType type) { return switch (type.kind()) { case BOOLEAN, I16, I32, I64, F32, F64, TEXT, BPCHAR, DECIMAL, BYTEA, UUID, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSONB -> true; case ARRAY, RANGE -> keyable(type.element()); case COMPOSITE, RECORD -> type.fields().stream().allMatch(field -> keyable(field.type())); default -> false; }; }
     private static void terms(SqlParser.Expr expression, List<SqlParser.Expr> terms) { if (expression instanceof SqlParser.Binary binary && binary.op().equals("and")) { terms(binary.left(), terms); terms(binary.right(), terms); } else if (expression != null) terms.add(expression); }
     private static int named(List<ScalarPlan.Binding> bindings, String name) {
         int found = -1;

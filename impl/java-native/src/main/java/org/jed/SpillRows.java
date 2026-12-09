@@ -42,7 +42,8 @@ final class SpillRows {
                 case INTERVAL -> { out.writeInt(value.asInterval().months()); out.writeInt(value.asInterval().days()); out.writeLong(value.asInterval().micros()); }
                 case DATE -> out.writeInt(value.asDate());
                 case TIMESTAMP, TIMESTAMPTZ -> out.writeLong(value.asTimestamp());
-                case TEXT -> bytes(out, SqlText.encode(value.asText()));
+                case TIME -> out.writeLong(value.asTime());
+                case TEXT, BPCHAR -> bytes(out, SqlText.encode(value.asText()));
                 case BYTEA -> bytes(out, value.asBytes());
                 case DECIMAL -> bytes(out, SqlText.encode(value.asDecimal().toString()));
                 default -> throw new AssertionError(type);
@@ -74,6 +75,8 @@ final class SpillRows {
                 case DATE -> SqlValue.ofDate(in.readInt());
                 case TIMESTAMP, TIMESTAMPTZ -> SqlValue.ofTimestamp(type.kind() == SqlType.Kind.TIMESTAMP ? SqlType.TIMESTAMP : SqlType.TIMESTAMPTZ, in.readLong()).relabel(type);
                 case TEXT -> SqlValue.ofText(SqlText.decode(bytes(in))).relabel(type);
+                case TIME -> SqlValue.ofTime(in.readLong()).relabel(type);
+                case BPCHAR -> SqlValue.ofBpcharStored(type, SqlText.decode(bytes(in)));
                 case BYTEA -> SqlValue.ofBytes(bytes(in));
                 case DECIMAL -> SqlValue.ofDecimal(Decimal.parse(SqlText.decode(bytes(in)))).relabel(type);
                 default -> throw new AssertionError(type);
@@ -85,7 +88,8 @@ final class SpillRows {
             out.writeByte(type.kind().ordinal());
             switch (type.kind()) {
                 case DECIMAL -> { out.writeInt(type.precision()); out.writeInt(type.scale()); }
-                case TEXT -> out.writeInt(type.maxLength());
+                case TEXT, BPCHAR -> out.writeInt(type.maxLength());
+                case TIME -> out.writeInt(type.precision());
                 case TIMESTAMP, TIMESTAMPTZ -> out.writeInt(type.precision());
                 case INTERVAL -> { out.writeInt(type.intervalFields()); out.writeInt(type.precision()); }
                 case ARRAY, RANGE -> writeType(out, type.element());
@@ -118,6 +122,8 @@ final class SpillRows {
                 case UUID -> SqlType.UUID; case DATE -> SqlType.DATE;
                 case TIMESTAMP, TIMESTAMPTZ -> { int precision = in.readInt(); boolean zoned = KINDS[tag] == SqlType.Kind.TIMESTAMPTZ; yield precision < 0 ? (zoned ? SqlType.TIMESTAMPTZ : SqlType.TIMESTAMP) : SqlType.timestamp(zoned, precision); }
                 case TEXT -> { int length = in.readInt(); yield length < 0 ? SqlType.TEXT : SqlType.varchar(length); }
+                case BPCHAR -> { int length = in.readInt(); yield length < 0 ? SqlType.BPCHAR : SqlType.bpchar(length); }
+                case TIME -> { int precision = in.readInt(); yield precision < 0 ? SqlType.TIME : SqlType.time(precision); }
                 case DECIMAL -> { int precision = in.readInt(), scale = in.readInt(); yield precision < 0 ? SqlType.DECIMAL : SqlType.decimal(precision, scale); }
                 default -> throw new IOException("unsupported scratch type");
             };

@@ -89,7 +89,7 @@ final class PredicateImplication {
             SqlValue value = meter.unmetered(() -> constants.resolve(expression, null).run(meter));
             if (value.isNull()) return null;
             return switch (value.type().kind()) {
-                case I16, I32, I64, DECIMAL, TEXT, DATE, TIMESTAMP, TIMESTAMPTZ, BOOLEAN, UUID -> value;
+                case I16, I32, I64, DECIMAL, TEXT, DATE, TIMESTAMP, TIMESTAMPTZ, TIME, BOOLEAN, UUID -> value;
                 default -> null;
             };
         } catch (SqlException failure) { return null; }

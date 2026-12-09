@@ -22,7 +22,7 @@ final class TemporalFunctions {
                 if (fact.type().equals("units")) return fact.value();
                 if (!trunc && fact.type().equals("reserv")) {
                     if (fact.value().equals("epoch")) return "epoch";
-                    if (type.kind() != SqlType.Kind.INTERVAL) throw unsupported(input, type);
+                    if (type.kind() != SqlType.Kind.INTERVAL && type.kind() != SqlType.Kind.TIME) throw unsupported(input, type);
                 }
                 throw unrecognized(input, type);
             }
@@ -32,6 +32,10 @@ final class TemporalFunctions {
     static void validateExtract(String field, SqlType type) { validate(unit(field, false, type), type); }
     private static void validate(String field, SqlType type) {
         SqlType.Kind kind = type.kind();
+        if (kind == SqlType.Kind.TIME) {
+            if (!TIME.contains(field) && !field.equals("epoch")) throw unsupported(field, type);
+            return;
+        }
         if (kind != SqlType.Kind.DATE && kind != SqlType.Kind.TIMESTAMP && kind != SqlType.Kind.TIMESTAMPTZ && kind != SqlType.Kind.INTERVAL)
             throw new SqlException("42883", "EXTRACT source type is unsupported");
         if (kind == SqlType.Kind.DATE && TIME.contains(field) || kind == SqlType.Kind.INTERVAL && ISO.contains(field)
@@ -39,6 +43,20 @@ final class TemporalFunctions {
     }
     static SqlValue extract(String requested, SqlValue value, boolean asFloat, CostMeter meter) {
         SqlType original = value.type();
+        if (original.kind() == SqlType.Kind.TIME) {
+            String field = unit(requested, false, original);
+            validate(field, original);
+            long time = value.asTime(), seconds = time % 60_000_000;
+            Decimal result = switch (field) {
+                case "microseconds" -> Decimal.of(seconds);
+                case "milliseconds" -> fraction(seconds, 3);
+                case "second" -> fraction(seconds, 6);
+                case "minute" -> Decimal.of(time / 60_000_000 % 60);
+                case "hour" -> Decimal.of(time / 3_600_000_000L);
+                default -> fraction(time, 6);
+            };
+            return asFloat ? SqlValue.ofFloat(SqlType.F64, Double.parseDouble(result.toString())) : SqlValue.ofDecimal(result);
+        }
         SqlType type = asFloat && original.kind() == SqlType.Kind.DATE ? SqlType.TIMESTAMP : original;
         String field = unit(requested, false, type);
         boolean date = original.kind() == SqlType.Kind.DATE;
@@ -143,6 +161,18 @@ final class TemporalFunctions {
                 } else { meter.random(bytes); bytes[6] = (byte) (bytes[6] & 15 | 0x40); }
                 bytes[8] = (byte) (bytes[8] & 63 | 0x80);
                 return SqlValue.ofUuid(SqlUuid.fromBytes(bytes));
+            });
+        }
+        if (name.equals("localtime") || name.equals("localtimestamp")) {
+            if (!args.isEmpty()) throw new SqlException("42883", "clock function takes no arguments");
+            boolean time = name.equals("localtime");
+            SqlType result = time ? SqlType.TIME : SqlType.TIMESTAMP;
+            return new ScalarPlan.Expression(result, meter -> {
+                meter.operation(); long instant = meter.statementTime();
+                if (TemporalOps.infinite(instant)) throw Temporal.overflow();
+                meter.charge(Costs.TIMEZONE); meter.guard();
+                long local = meter.zone().toLocal(instant);
+                return time ? SqlValue.ofTime(TimeOfDay.ofDay(local)) : SqlValue.ofTimestamp(SqlType.TIMESTAMP, local);
             });
         }
         if (Set.of("now", "current_date", "clock_timestamp").contains(name)) {
@@ -257,7 +287,8 @@ final class TemporalFunctions {
         try { return new SqlInterval(Math.toIntExact((years * 12 + months) * direction), Math.toIntExact(days * direction), time * direction); }
         catch (ArithmeticException failure) { throw Temporal.overflow(); }
     }
-    private static SqlException unsupported(String field, SqlType type) { return new SqlException("0A000", "unit " + field + " not supported for type " + type); }
+    private static SqlException unsupported(String field, SqlType type) { return new SqlException("0A000", "unit " + field + " not supported for type " + typeName(type)); }
+    private static String typeName(SqlType type) { return type.kind() == SqlType.Kind.TIME ? "time without time zone" : type.toString(); }
     static SqlInterval makeInterval(SqlValue[] args) {
         try {
             int months = Math.toIntExact(Math.addExact(Math.multiplyExact(args[0].asInteger(), 12), args[1].asInteger()));
@@ -289,5 +320,5 @@ final class TemporalFunctions {
         try { return Decimal.fromDoubleExact(micros).toLongRounded(); }
         catch (SqlException failure) { throw Temporal.overflow(); }
     }
-    private static SqlException unrecognized(String field, SqlType type) { return new SqlException("22023", "unit " + field + " not recognized for type " + type); }
+    private static SqlException unrecognized(String field, SqlType type) { return new SqlException("22023", "unit " + field + " not recognized for type " + typeName(type)); }
 }

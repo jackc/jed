@@ -84,8 +84,25 @@ public final class SqlCasts {
             if (from.kind() == SqlType.Kind.I32) return SqlValue.ofBoolean(source.asInteger() != 0);
             return SqlValue.ofBoolean(parseBoolean(source.asText()));
         }
+        if (target.kind() == SqlType.Kind.TIME) {
+            long micros;
+            switch (from.kind()) {
+                case TIME -> micros = source.asTime();
+                case TEXT, BPCHAR -> micros = TimeOfDay.parse(source.asText());
+                case INTERVAL -> micros = TimeOfDay.ofDay(source.asInterval().micros());
+                case TIMESTAMP, TIMESTAMPTZ -> {
+                    long wall = source.asTimestamp();
+                    if (TemporalOps.infinite(wall)) return SqlValue.nullValue(target);
+                    if (from.kind() == SqlType.Kind.TIMESTAMPTZ && meter != null) { meter.charge(Costs.TIMEZONE); meter.guard(); wall = meter.zone().toLocal(wall); }
+                    micros = TimeOfDay.ofDay(wall);
+                }
+                default -> throw SqlException.typeMismatch("cannot cast " + from + " to " + target);
+            }
+            return SqlValue.ofTime(target, micros);
+        }
         if (target.kind() == SqlType.Kind.INTERVAL) {
             if (from.kind() == SqlType.Kind.INTERVAL) return SqlValue.ofInterval(target, source.asInterval());
+            if (from.kind() == SqlType.Kind.TIME) return SqlValue.ofInterval(target, new SqlInterval(0, 0, source.asTime()));
             return SqlValue.ofInterval(target, SqlInterval.parse(source.asText()));
         }
         if (target.kind() == SqlType.Kind.DATE) {

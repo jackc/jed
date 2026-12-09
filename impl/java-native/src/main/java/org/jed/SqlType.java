@@ -9,7 +9,7 @@ public final class SqlType {
     public enum Kind {
         BOOLEAN, I16, I32, I64, F32, F64, TEXT, DECIMAL, BYTEA, UUID,
         DATE, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, JSONPATH,
-        ARRAY, COMPOSITE, RANGE, UNKNOWN, RECORD
+        TIME, BPCHAR, ARRAY, COMPOSITE, RANGE, UNKNOWN, RECORD
     }
 
     public record Field(String name, SqlType type, boolean notNull) {
@@ -30,6 +30,8 @@ public final class SqlType {
     public static final SqlType UUID = scalar(Kind.UUID);
     public static final SqlType DATE = scalar(Kind.DATE);
     public static final SqlType TIMESTAMP = scalar(Kind.TIMESTAMP);
+    public static final SqlType TIME = scalar(Kind.TIME);
+    public static final SqlType BPCHAR = scalar(Kind.BPCHAR);
     public static final SqlType TIMESTAMPTZ = scalar(Kind.TIMESTAMPTZ);
     public static final SqlType INTERVAL = scalar(Kind.INTERVAL);
     public static final SqlType JSON = scalar(Kind.JSON);
@@ -69,6 +71,18 @@ public final class SqlType {
         if (precision < 0) throw new SqlException("42601", "timestamp precision must be non-negative");
         return new SqlType(zoned ? Kind.TIMESTAMPTZ : Kind.TIMESTAMP, Math.min(6, precision), -1, -1, null, null, List.of());
     }
+    /** time(p); a declared precision above 6 is reduced to 6. */
+    public static SqlType time(int precision) {
+        if (precision < 0) throw new SqlException("42601", "time precision must be non-negative");
+        return new SqlType(Kind.TIME, Math.min(6, precision), -1, -1, null, null, List.of());
+    }
+    /** bpchar(n), the blank-padded character type with a length typmod. */
+    public static SqlType bpchar(int length) {
+        if (length < 1) throw new SqlException("22023", "length for type char must be at least 1");
+        if (length > 10_485_760) throw new SqlException("22023", "length for type char cannot exceed 10485760");
+        return new SqlType(Kind.BPCHAR, -1, -1, length, null, null, List.of());
+    }
+    public boolean isString() { return kind == Kind.TEXT || kind == Kind.BPCHAR; }
     public static SqlType interval(int qualifier, int precision) {
         if (qualifier < 0 || qualifier > 13 || precision < -1) throw new SqlException("42601", "invalid interval modifier");
         if (qualifier == 0 && precision == -1) return INTERVAL;
@@ -86,7 +100,7 @@ public final class SqlType {
     SqlType withoutModifiers() {
         return switch (kind) {
             case TEXT -> TEXT; case DECIMAL -> DECIMAL; case TIMESTAMP -> TIMESTAMP;
-            case TIMESTAMPTZ -> TIMESTAMPTZ; case INTERVAL -> INTERVAL;
+            case TIMESTAMPTZ -> TIMESTAMPTZ; case INTERVAL -> INTERVAL; case TIME -> TIME; case BPCHAR -> BPCHAR;
             case ARRAY -> array(element.withoutModifiers()); default -> this;
         };
     }
@@ -129,6 +143,8 @@ public final class SqlType {
                 case BYTEA -> BYTEA;
                 case UUID -> UUID;
                 case DATE -> DATE;
+                case TIME -> TIME;
+                case BPCHAR -> BPCHAR;
                 case TIMESTAMP -> TIMESTAMP;
                 case TIMESTAMPTZ -> TIMESTAMPTZ;
                 case INTERVAL -> INTERVAL;
@@ -180,6 +196,8 @@ public final class SqlType {
             case TIMESTAMP, TIMESTAMPTZ -> kind.name().toLowerCase(Locale.ROOT) + (precision < 0 ? "" : "(" + precision + ")");
             case INTERVAL -> "interval" + (intervalFields() == 0 ? "" : " " + DatetimeUnits.QUALIFIERS.get(intervalFields() - 1).name()) + (precision < 0 ? "" : "(" + precision + ")");
             case TEXT -> maxLength < 0 ? "text" : "varchar(" + maxLength + ")";
+            case BPCHAR -> maxLength < 0 ? "bpchar" : "bpchar(" + maxLength + ")";
+            case TIME -> precision < 0 ? "time" : "time(" + precision + ")";
             case ARRAY -> element + "[]";
             case RANGE -> switch (element.kind) {
                 case I32 -> "i32range";

@@ -14,7 +14,7 @@ final class ScalarFunctions {
     private ScalarFunctions() {}
     private static final Set<String> FLOAT_MATH = Set.of("sqrt", "exp", "ln", "log", "log10", "pow", "power", "sin", "cos", "tan", "cbrt", "pi", "radians", "degrees", "asin", "acos", "atan", "atan2", "cot", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh");
     private static final Set<String> SUPPORTED = Set.of(
-        "make_interval", "make_timestamp", "make_timestamptz", "date_part", "age", "justify_hours", "justify_days", "justify_interval", "overlay", "quote_literal", "quote_ident", "quote_nullable", "make_date", "uuid_extract_version", "uuid_extract_timestamp", "abs", "round", "trunc", "ceil", "ceiling", "floor", "sign", "scale", "min_scale", "trim_scale", "factorial",
+        "make_interval", "make_time", "make_timestamp", "make_timestamptz", "date_part", "age", "justify_hours", "justify_days", "justify_interval", "overlay", "quote_literal", "quote_ident", "quote_nullable", "make_date", "uuid_extract_version", "uuid_extract_timestamp", "abs", "round", "trunc", "ceil", "ceiling", "floor", "sign", "scale", "min_scale", "trim_scale", "factorial",
         "length", "char_length", "character_length", "octet_length", "bit_length", "substr", "substring",
         "left", "right", "reverse", "strpos", "starts_with", "ascii", "chr", "btrim", "ltrim", "rtrim", "split_part",
         "md5", "sha224", "sha256", "sha384", "sha512", "get_byte", "set_byte", "get_bit", "set_bit", "to_hex", "decode", "encode",
@@ -123,7 +123,7 @@ final class ScalarFunctions {
                 String slot = fact.families().get(i);
                 boolean unknown = origin.equals("unknown");
                 if (stringFallback && origin.equals("string_literal")) {
-                    if (!Set.of("text", "any", "bytea", "uuid", "date", "timestamp", "timestamptz", "interval", "json", "jsonb", "jsonpath").contains(slot)) { score = Integer.MAX_VALUE; break; }
+                    if (!Set.of("text", "any", "bytea", "uuid", "date", "time", "timestamp", "timestamptz", "interval", "json", "jsonb", "jsonpath").contains(slot)) { score = Integer.MAX_VALUE; break; }
                     unknown = true;
                 }
                 if (unknown || slot.equals("any") || family(type).equals(slot)) {
@@ -184,6 +184,7 @@ final class ScalarFunctions {
         if (name.equals("quote_literal") || name.equals("quote_nullable")) return SqlValue.ofText(TextQuotes.literal(first.asText()));
         if (name.equals("quote_ident")) return SqlValue.ofText(TextQuotes.identifier(first.asText()));
         if (name.equals("make_date")) return SqlValue.ofDate(Temporal.makeDate(a[0].asInteger(), a[1].asInteger(), a[2].asInteger()));
+        if (name.equals("make_time")) return SqlValue.ofTime(TimeOfDay.make(a[0].asInteger(), a[1].asInteger(), a[2].asFloat()));
         if (name.equals("make_interval")) return SqlValue.ofInterval(TemporalFunctions.makeInterval(a));
         if (name.equals("make_timestamp") || name.equals("make_timestamptz")) return TemporalFunctions.makeTimestamp(a, name.equals("make_timestamptz"), meter);
         if (name.equals("date_part")) return TemporalFunctions.extract(a[0].asText(), a[1], true, meter);

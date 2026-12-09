@@ -18,6 +18,8 @@ final class TemporalOps {
                 return SqlValue.ofInterval(IntervalScale.apply((a == SqlType.Kind.INTERVAL ? x : y).asInterval(), factor, op.equals("/")));
             });
         }
+        ScalarPlan.Expression time = time(op, left, right);
+        if (time != null) return time;
         if ((op.equals("+") || op.equals("-")) && a == SqlType.Kind.INTERVAL && b == a) result = SqlType.INTERVAL;
         else if ((op.equals("+") || op.equals("-")) && a == SqlType.Kind.DATE && right.type().isInteger()) result = SqlType.DATE;
         else if (op.equals("+") && left.type().isInteger() && b == SqlType.Kind.DATE) result = SqlType.DATE;
@@ -56,6 +58,33 @@ final class TemporalOps {
             SqlInterval delta = (a == SqlType.Kind.INTERVAL ? x : y).asInterval();
             long instant = base.type().kind() == SqlType.Kind.DATE ? dateTimestamp(base.asDate()) : base.asTimestamp();
             return SqlValue.ofTimestamp(target, shift(instant, delta, subtract, target.kind() == SqlType.Kind.TIMESTAMPTZ, meter));
+        });
+    }
+    /** time.md §6: time − time, time ± interval, interval + time, date + time, time + date. */
+    private static ScalarPlan.Expression time(String op, ScalarPlan.Expression left, ScalarPlan.Expression right) {
+        SqlType.Kind a = left.type().kind(), b = right.type().kind();
+        if (a != SqlType.Kind.TIME && b != SqlType.Kind.TIME) return null;
+        SqlType result;
+        if (op.equals("-") && a == SqlType.Kind.TIME && b == a) result = SqlType.INTERVAL;
+        else if ((op.equals("+") || op.equals("-")) && a == SqlType.Kind.TIME && b == SqlType.Kind.INTERVAL) result = SqlType.TIME;
+        else if (op.equals("+") && a == SqlType.Kind.INTERVAL && b == SqlType.Kind.TIME) result = SqlType.TIME;
+        else if (op.equals("+") && (a == SqlType.Kind.DATE && b == SqlType.Kind.TIME || a == SqlType.Kind.TIME && b == SqlType.Kind.DATE)) result = SqlType.TIMESTAMP;
+        else throw SqlException.typeMismatch("operator does not exist for time operands");
+        return new ScalarPlan.Expression(result, meter -> {
+            meter.operation();
+            SqlValue x = left.run(meter);
+            if (x.isNull()) return SqlValue.nullValue(result);
+            SqlValue y = right.run(meter);
+            if (y.isNull()) return SqlValue.nullValue(result);
+            if (result == SqlType.INTERVAL) return SqlValue.ofInterval(new SqlInterval(0, 0, x.asTime() - y.asTime()));
+            if (result == SqlType.TIME) {
+                if (a == SqlType.Kind.INTERVAL) return SqlValue.ofTime(TimeOfDay.add(y.asTime(), x.asInterval().micros()));
+                return SqlValue.ofTime(op.equals("-") ? TimeOfDay.subtract(x.asTime(), y.asInterval().micros()) : TimeOfDay.add(x.asTime(), y.asInterval().micros()));
+            }
+            int day = a == SqlType.Kind.DATE ? x.asDate() : y.asDate();
+            long time = a == SqlType.Kind.DATE ? y.asTime() : x.asTime();
+            if (infiniteDate(day)) return SqlValue.ofTimestamp(SqlType.TIMESTAMP, day == Integer.MIN_VALUE ? Long.MIN_VALUE : Long.MAX_VALUE);
+            return SqlValue.ofTimestamp(SqlType.TIMESTAMP, Temporal.assemble(day, time));
         });
     }
     static ScalarPlan.Expression negateInterval(ScalarPlan.Expression operand) {

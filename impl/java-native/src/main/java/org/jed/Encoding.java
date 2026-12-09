@@ -42,8 +42,10 @@ final class Encoding {
             case UUID -> out.raw(value.asUuid().toBytes());
             case DATE -> out.signed(value.asDate(), 4);
             case TIMESTAMP, TIMESTAMPTZ -> out.signed(value.asTimestamp(), 8);
+            case TIME -> out.signed(value.asTime(), 8);
             case INTERVAL -> { out.signed(value.asInterval().spanHigh(), 8); out.unsigned(value.asInterval().spanLow(), 8); }
             case TEXT -> terminated(out, SqlText.encode(value.asText()));
+            case BPCHAR -> terminated(out, SqlText.encode(Bpchar.strip(value.asText())));
             case BYTEA -> terminated(out, value.asBytes());
             case F32, F64 -> {
                 double number = value.asFloat();
@@ -145,8 +147,9 @@ final class Encoding {
             case UUID -> out.raw(value.asUuid().toBytes());
             case DATE -> out.signed(value.asDate(), 4);
             case TIMESTAMP, TIMESTAMPTZ -> out.signed(value.asTimestamp(), 8);
+            case TIME -> out.signed(value.asTime(), 8);
             case INTERVAL -> { out.unsigned(value.asInterval().months(), 4); out.unsigned(value.asInterval().days(), 4); out.unsigned(value.asInterval().micros(), 8); }
-            case TEXT -> out.sized(SqlText.encode(value.asText()));
+            case TEXT, BPCHAR -> out.sized(SqlText.encode(value.asText()));
             case BYTEA -> out.sized(value.asBytes());
             case F32 -> out.unsigned(Float.floatToIntBits((float) value.asFloat()), 4);
             case F64 -> out.unsigned(Double.doubleToLongBits(value.asFloat()), 8);
@@ -179,6 +182,12 @@ final class Encoding {
                     yield SqlValue.ofBoolean(value != 0);
                 }
                 case TEXT -> SqlValue.ofText(SqlText.decode(in.sized())).relabel(type);
+                case BPCHAR -> SqlValue.ofBpcharStored(type, SqlText.decode(in.sized()));
+                case TIME -> {
+                    long micros = in.signed(8);
+                    if (!TimeOfDay.valid(micros)) throw corrupt("time value out of range");
+                    yield SqlValue.ofTime(SqlType.TIME, micros).relabel(type);
+                }
                 case BYTEA -> SqlValue.ofBytes(in.sized());
                 case UUID -> SqlValue.ofUuid(SqlUuid.fromBytes(in.raw(16)));
                 case DATE -> SqlValue.ofDate((int) in.signed(4));
@@ -255,7 +264,7 @@ final class Encoding {
             case BOOLEAN -> 1;
             case I16 -> 2;
             case I32, F32, DATE -> 4;
-            case I64, F64, TIMESTAMP, TIMESTAMPTZ -> 8;
+            case I64, F64, TIMESTAMP, TIMESTAMPTZ, TIME -> 8;
             case UUID, INTERVAL -> 16;
             case DECIMAL -> type.precision() < 0 || type.precision() > 38 ? 0 : type.precision() <= 4 ? 2 : type.precision() <= 9 ? 4 : type.precision() <= 18 ? 8 : 16;
             default -> 0;

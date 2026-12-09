@@ -23,7 +23,7 @@ final class Corpus {
         "default_privileges", "grant", "revoke", "allow_ddl", "allow_temp_ddl", "work_mem", "set", "seed", "clock", "clock_advance");
     private static String resultType(SqlType type) {
         return switch (type.kind()) {
-            case DECIMAL -> "decimal"; case TEXT -> "text"; case TIMESTAMP -> "timestamp"; case TIMESTAMPTZ -> "timestamptz"; case INTERVAL -> "interval";
+            case DECIMAL -> "decimal"; case TEXT -> "text"; case TIMESTAMP -> "timestamp"; case TIMESTAMPTZ -> "timestamptz"; case INTERVAL -> "interval"; case TIME -> "time"; case BPCHAR -> "bpchar";
             case ARRAY -> resultType(type.element()) + "[]";
             default -> type.toString();
         };

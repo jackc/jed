@@ -45,7 +45,7 @@ final class MemoryAccount {
     static long payload(SqlValue value) {
         if (value.isNull()) return 0;
         return switch (value.type().kind()) {
-            case BOOLEAN, I16, I32, I64, F32, F64, UUID, DATE, TIMESTAMP, TIMESTAMPTZ, INTERVAL -> 0;
+            case BOOLEAN, I16, I32, I64, F32, F64, UUID, DATE, TIMESTAMP, TIMESTAMPTZ, TIME, INTERVAL -> 0;
             case JSONPATH -> SqlText.encodedLength(value.asJsonPath().toString());
             case JSON -> SqlText.encodedLength(value.asJson());
             case JSONB -> JsonCodec.memory(value.asJsonb()) - MemorySchedule.VALUE;

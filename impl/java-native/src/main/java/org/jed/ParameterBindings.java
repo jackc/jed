@@ -55,7 +55,7 @@ final class ParameterBindings {
             return SqlValue.ofArray(target, new SqlArray(value.asArray().dims(), value.asArray().lowerBounds(), elements));
         }
         boolean allowed = source.kind() == target.kind() || source.isInteger() && (target.isInteger() || target == SqlType.DECIMAL || target.isFloat()) || (source.isFloat() || source == SqlType.DECIMAL) && target.isFloat()
-            || source.kind() == SqlType.Kind.TEXT && (target.kind() == SqlType.Kind.ARRAY || target.kind() == SqlType.Kind.RANGE || target.isComposite() || List.of(SqlType.Kind.BYTEA, SqlType.Kind.UUID, SqlType.Kind.DATE, SqlType.Kind.TIMESTAMP, SqlType.Kind.TIMESTAMPTZ, SqlType.Kind.INTERVAL, SqlType.Kind.JSON, SqlType.Kind.JSONB, SqlType.Kind.JSONPATH).contains(target.kind()));
+            || source.kind() == SqlType.Kind.TEXT && (target.kind() == SqlType.Kind.ARRAY || target.kind() == SqlType.Kind.RANGE || target.isComposite() || List.of(SqlType.Kind.BYTEA, SqlType.Kind.UUID, SqlType.Kind.DATE, SqlType.Kind.TIME, SqlType.Kind.TIMESTAMP, SqlType.Kind.TIMESTAMPTZ, SqlType.Kind.INTERVAL, SqlType.Kind.JSON, SqlType.Kind.JSONB, SqlType.Kind.JSONPATH).contains(target.kind()));
         if (!allowed) throw SqlException.typeMismatch("parameter value is incompatible with " + target);
         return SqlCasts.cast(value, target, meter);
     }

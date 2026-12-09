@@ -34,6 +34,11 @@ public final class SqlValue {
         }
         return new SqlValue(type, false, 0, value);
     }
+    /** A bpchar value exactly as given (its padding kept); the typmod rules are the caller's (bpchar.md §3). */
+    public static SqlValue ofBpcharStored(SqlType type, String value) {
+        if (type.kind() != SqlType.Kind.BPCHAR) throw SqlException.typeMismatch("expected bpchar type");
+        return new SqlValue(type, false, 0, SqlText.validate(value));
+    }
     public static SqlValue ofDecimal(Decimal value) {
         return new SqlValue(SqlType.DECIMAL, false, 0, Objects.requireNonNull(value, "value").checked());
     }
@@ -68,6 +73,12 @@ public final class SqlValue {
         if (type.kind() != SqlType.Kind.TIMESTAMP && type.kind() != SqlType.Kind.TIMESTAMPTZ) throw SqlException.typeMismatch("expected timestamp type");
         return bits;
     }
+    public static SqlValue ofTime(long micros) { return ofTime(SqlType.TIME, micros); }
+    public static SqlValue ofTime(SqlType type, long micros) {
+        if (type.kind() != SqlType.Kind.TIME) throw SqlException.typeMismatch("expected time type");
+        return new SqlValue(type, false, type.precision() < 0 ? micros : TimeOfDay.round(micros, type.precision()), null);
+    }
+    public long asTime() { require(SqlType.Kind.TIME); return bits; }
     public static SqlValue ofInterval(SqlInterval value) { return new SqlValue(SqlType.INTERVAL, false, 0, Objects.requireNonNull(value, "value")); }
     public static SqlValue ofInterval(SqlType type, SqlInterval value) {
         if (type.kind() != SqlType.Kind.INTERVAL) throw SqlException.typeMismatch("expected interval type");
@@ -134,7 +145,11 @@ public final class SqlValue {
         if (!type.isInteger()) throw SqlException.typeMismatch("expected integer, got " + type);
         return bits;
     }
-    public String asText() { require(SqlType.Kind.TEXT); return (String) payload; }
+    public String asText() {
+        if (isNull) throw new SqlException("22004", "SQL NULL has no payload");
+        if (type.kind() != SqlType.Kind.TEXT && type.kind() != SqlType.Kind.BPCHAR) throw SqlException.typeMismatch("expected TEXT, got " + type);
+        return (String) payload;
+    }
     public Decimal asDecimal() { require(SqlType.Kind.DECIMAL); return (Decimal) payload; }
     public double asFloat() {
         if (isNull) throw new SqlException("22004", "SQL NULL has no payload");
@@ -150,7 +165,7 @@ public final class SqlValue {
             case BOOLEAN -> bits != 0;
             case I16 -> (short) bits;
             case I32 -> (int) bits;
-            case I64, TIMESTAMP, TIMESTAMPTZ -> bits;
+            case I64, TIMESTAMP, TIMESTAMPTZ, TIME -> bits;
             case DATE -> (int) bits;
             case F32 -> (float) Double.longBitsToDouble(bits);
             case F64 -> Double.longBitsToDouble(bits);
@@ -166,6 +181,7 @@ public final class SqlValue {
             case BOOLEAN -> bits != 0 ? "true" : "false";
             case I16, I32, I64 -> Long.toString(bits);
             case DATE -> Temporal.renderDate((int) bits);
+            case TIME -> TimeOfDay.render(bits);
             case TIMESTAMP, TIMESTAMPTZ -> Temporal.renderTimestamp(bits, type.kind() == SqlType.Kind.TIMESTAMPTZ);
             case F32 -> SqlFloat.render(Double.longBitsToDouble(bits), true);
             case F64 -> SqlFloat.render(Double.longBitsToDouble(bits), false);
@@ -182,12 +198,14 @@ public final class SqlValue {
             return a == b || (Double.isNaN(a) && Double.isNaN(b));
         }
         if (type.kind() == SqlType.Kind.BYTEA) return Arrays.equals((byte[]) payload, (byte[]) value.payload);
+        if (type.kind() == SqlType.Kind.BPCHAR) return Bpchar.strip((String) payload).equals(Bpchar.strip((String) value.payload));
         return bits == value.bits && Objects.equals(payload, value.payload);
     }
 
     @Override public int hashCode() {
         if (isNull) return type.hashCode();
-        int payloadHash = type.kind() == SqlType.Kind.BYTEA ? Arrays.hashCode((byte[]) payload) : Objects.hashCode(payload);
+        int payloadHash = type.kind() == SqlType.Kind.BYTEA ? Arrays.hashCode((byte[]) payload)
+            : type.kind() == SqlType.Kind.BPCHAR ? Bpchar.strip((String) payload).hashCode() : Objects.hashCode(payload);
         long hashBits = bits;
         if (type.isFloat()) {
             double number = asFloat();

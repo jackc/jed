@@ -330,7 +330,7 @@ final class ScalarPlan implements QueryPlan {
                         ? SqlCasts.cast(SqlValue.ofDecimal(Decimal.parse(literal.text())), context)
                         : SqlValue.ofDecimal(Decimal.parse(literal.text())));
                     case STRING -> context == SqlType.DATE && Temporal.clockDate(literal.text()) ? Temporal.dateLiteral(literal.text()) : constant(context != null && switch (context.kind()) {
-                        case BYTEA, UUID, DATE, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, JSONPATH, ARRAY, RANGE, COMPOSITE -> true;
+                        case BYTEA, UUID, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, JSONPATH, ARRAY, RANGE, COMPOSITE -> true;
                         default -> false;
                     } ? SqlCasts.literal(literal.text(), context, environment == null ? null : environment.meter()) : SqlValue.ofText(literal.text()));
                     case WORD -> constant(literal.text().equals("null") ? SqlValue.nullValue(context == null ? SqlType.UNKNOWN : context) : SqlValue.ofBoolean(literal.text().equals("true")));
@@ -364,7 +364,7 @@ final class ScalarPlan implements QueryPlan {
                 // A bind parameter cast to a non-numeric, non-boolean scalar declares the parameter's
                 // type (api.md §5): the parameter is the operand itself, with no cast node to charge.
                 if (cast.value() instanceof SqlParser.Parameter bound && bound.index() <= arguments.length && (target.equals(SqlType.TEXT) || switch (target.kind()) {
-                        case BYTEA, UUID, JSON, JSONB, JSONPATH, DATE, TIMESTAMP, TIMESTAMPTZ, INTERVAL -> true;
+                        case BYTEA, UUID, JSON, JSONB, JSONPATH, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL -> true;
                         default -> false; })) {
                     Expression parameter = resolve(cast.value(), target);
                     if (parameter.type.equals(target)) return parameter;
@@ -527,6 +527,8 @@ final class ScalarPlan implements QueryPlan {
                 if (result.kind() == SqlType.Kind.DECIMAL) result = SqlType.decimal(type.precision(), type.scale());
                 else if (result.kind() == SqlType.Kind.TEXT) result = SqlType.varchar(type.precision());
                 else if (result.kind() == SqlType.Kind.TIMESTAMP || result.kind() == SqlType.Kind.TIMESTAMPTZ) result = SqlType.timestamp(result.kind() == SqlType.Kind.TIMESTAMPTZ, type.precision());
+                else if (result.kind() == SqlType.Kind.TIME) result = SqlType.time(type.precision());
+                else if (result.kind() == SqlType.Kind.BPCHAR) result = SqlType.bpchar(type.precision());
                 else throw new SqlException("0A000", "type modifier is not implemented yet");
             }
             if (type.dimensions() != 0) result = SqlType.array(result);
@@ -701,8 +703,8 @@ final class ScalarPlan implements QueryPlan {
             }
             Expression temporal = TemporalOps.resolve(op, left, right);
             if (temporal != null) return temporal;
-            if (List.of(SqlType.Kind.DATE, SqlType.Kind.TIMESTAMP, SqlType.Kind.TIMESTAMPTZ, SqlType.Kind.INTERVAL).contains(left.type.kind())
-                || List.of(SqlType.Kind.DATE, SqlType.Kind.TIMESTAMP, SqlType.Kind.TIMESTAMPTZ, SqlType.Kind.INTERVAL).contains(right.type.kind())) throw SqlException.typeMismatch("unsupported temporal operands");
+            if (List.of(SqlType.Kind.DATE, SqlType.Kind.TIME, SqlType.Kind.TIMESTAMP, SqlType.Kind.TIMESTAMPTZ, SqlType.Kind.INTERVAL).contains(left.type.kind())
+                || List.of(SqlType.Kind.DATE, SqlType.Kind.TIME, SqlType.Kind.TIMESTAMP, SqlType.Kind.TIMESTAMPTZ, SqlType.Kind.INTERVAL).contains(right.type.kind())) throw SqlException.typeMismatch("unsupported temporal operands");
             if (!left.type.isNumeric() || !right.type.isNumeric()) throw SqlException.typeMismatch("arithmetic requires numeric operands");
             SqlType result = numeric(left.type, right.type);
             return new Expression(result, meter -> {
@@ -722,7 +724,7 @@ final class ScalarPlan implements QueryPlan {
         }
 
         private static boolean temporalStringContext(String op, SqlParser.Expr syntax, SqlType sibling) {
-            return op.equals("+") && (sibling.kind() == SqlType.Kind.TIMESTAMP || sibling.kind() == SqlType.Kind.TIMESTAMPTZ)
+            return op.equals("+") && (sibling.kind() == SqlType.Kind.TIMESTAMP || sibling.kind() == SqlType.Kind.TIMESTAMPTZ || sibling.kind() == SqlType.Kind.TIME)
                 && syntax instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING;
         }
 
@@ -958,6 +960,7 @@ final class ScalarPlan implements QueryPlan {
         if (a.type() == SqlType.BOOLEAN) return Boolean.compare(a.asBoolean(), b.asBoolean());
         if (a.type() == SqlType.UUID) return a.asUuid().compareTo(b.asUuid());
         if (a.type() == SqlType.DATE) return Integer.compare(a.asDate(), b.asDate());
+        if (a.type().kind() == SqlType.Kind.TIME) return Long.compare(a.asTime(), b.asTime());
         if (a.type().kind() == SqlType.Kind.INTERVAL) return a.asInterval().compareTo(b.asInterval());
         if (a.type().kind() == SqlType.Kind.TIMESTAMP || a.type().kind() == SqlType.Kind.TIMESTAMPTZ) return Long.compare(a.asTimestamp(), b.asTimestamp());
         if (a.type().kind() == SqlType.Kind.TEXT) {
@@ -995,7 +998,7 @@ final class ScalarPlan implements QueryPlan {
         if (syntax instanceof SqlParser.Between between) return constantSyntax(between.subject(), cache) && constantSyntax(between.lower(), cache) && constantSyntax(between.upper(), cache);
         if (syntax instanceof SqlParser.In in) return in.query() == null && constantSyntax(in.subject(), cache) && in.values().stream().allMatch(item -> constantSyntax(item, cache));
         if (syntax instanceof SqlParser.Call call) return call.args().stream().allMatch(item -> constantSyntax(item, cache))
-            && !List.of("now", "clock_timestamp", "current_timestamp", "current_date", "localtimestamp", "uuidv4", "gen_random_uuid", "uuidv7", "nextval", "setval", "currval", "lastval").contains(call.name());
+            && !List.of("now", "clock_timestamp", "current_timestamp", "current_date", "localtime", "localtimestamp", "uuidv4", "gen_random_uuid", "uuidv7", "nextval", "setval", "currval", "lastval").contains(call.name());
         if (syntax instanceof SqlParser.Conditional branch) return (branch.input() == null || constantSyntax(branch.input(), cache))
             && branch.conditions().stream().allMatch(item -> constantSyntax(item, cache))
             && branch.results().stream().allMatch(item -> constantSyntax(item, cache)) && constantSyntax(branch.otherwise(), cache);

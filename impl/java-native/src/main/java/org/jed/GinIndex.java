@@ -19,7 +19,7 @@ final class GinIndex {
         // json has no equality, so array containment cannot compare its elements (PostgreSQL's 42883).
         if(element.kind()==SqlType.Kind.JSON)throw new SqlException("42883","could not identify a comparison function for type json");
         boolean admitted=switch(element.kind()) {
-            case I16,I32,I64,BOOLEAN,UUID,DATE,TIMESTAMP,TIMESTAMPTZ,F32,F64,INTERVAL,TEXT,BYTEA,DECIMAL,JSONB -> true;
+            case I16,I32,I64,BOOLEAN,UUID,DATE,TIME,TIMESTAMP,TIMESTAMPTZ,F32,F64,INTERVAL,TEXT,BPCHAR,BYTEA,DECIMAL,JSONB -> true;
             // A keyable composite: every field, recursively, a key type (gin.md §3/§4.6).
             case COMPOSITE -> keyable(element);
             default -> false;

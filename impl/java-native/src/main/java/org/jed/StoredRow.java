@@ -55,7 +55,7 @@ final class StoredRow implements PersistentTree.Record {
         boolean[] elided = new boolean[cells.size()];
         for (int column : primaryKey) {
             boolean derivable = switch (cells.get(column).type.kind()) {
-                case I16, I32, I64, BOOLEAN, UUID, DATE, TIMESTAMP, TIMESTAMPTZ -> true;
+                case I16, I32, I64, BOOLEAN, UUID, DATE, TIMESTAMP, TIMESTAMPTZ, TIME -> true;
                 default -> false;
             };
             if (!derivable) break;
@@ -166,13 +166,15 @@ final class StoredRow implements PersistentTree.Record {
         static Cell plain(SqlValue value) {
             if (value.isNull() || Encoding.fixedWidth(value.type()) != 0) return new Cell(value.type(), value, 0, null, 0, 0, 0, null, 0);
             byte[] content;
-            if (value.type().kind() == SqlType.Kind.TEXT) content = SqlText.encode(value.asText());
+            if (value.type().kind() == SqlType.Kind.TEXT || value.type().kind() == SqlType.Kind.BPCHAR) content = SqlText.encode(value.asText());
             else if (value.type().kind() == SqlType.Kind.JSON) content = SqlText.encode(value.asJson());
             else if (value.type().kind() == SqlType.Kind.JSONPATH) content = SqlText.encode(value.asJsonPath().toString());
             else if (value.type().kind() == SqlType.Kind.BYTEA) content = value.asBytes();
             else { Encoding.Sink sink = new Encoding.Sink(); Encoding.body(sink, value); content = sink.bytes(); }
             return new Cell(value.type(), value, 0, content, 0, content.length, content.length, null, 0);
         }
+        /** A fixed-width body decoded on first touch, so one malformed value fails only its reader (time.md §5). */
+        static Cell deferredFixed(SqlType type, byte[] body) { return new Cell(type, null, 0, body, 0, body.length, body.length, null, 0); }
         boolean spillable() { return Encoding.fixedWidth(type) == 0 && (immediate == null || !immediate.isNull()); }
         boolean compressed() { return tag == 3 || tag == 4; }
         boolean external() { return tag == 2 || tag == 4; }
@@ -254,6 +256,7 @@ final class StoredRow implements PersistentTree.Record {
                 }
                 if (compressed()) bytes = Lz4.decompress(bytes, rawLength, rawLength);
                 if (type.kind() == SqlType.Kind.TEXT) return SqlValue.ofText(type, SqlText.decode(bytes));
+                if (type.kind() == SqlType.Kind.BPCHAR) return SqlValue.ofBpcharStored(type, SqlText.decode(bytes));
                 if (type.kind() == SqlType.Kind.JSON) return SqlValue.ofJson(SqlText.decode(bytes));
                 if (type.kind() == SqlType.Kind.JSONPATH) return SqlValue.ofJsonPath(JsonPath.compile(SqlText.decode(bytes)));
                 if (type.kind() == SqlType.Kind.BYTEA) return SqlValue.ofBytes(bytes);
@@ -273,5 +276,5 @@ final class StoredRow implements PersistentTree.Record {
             return pages;
         }
     }
-    private static boolean shortText(SqlType type) { return type.kind() == SqlType.Kind.TEXT || type.kind() == SqlType.Kind.BYTEA || type.kind() == SqlType.Kind.JSON || type.kind() == SqlType.Kind.JSONPATH; }
+    private static boolean shortText(SqlType type) { return type.kind() == SqlType.Kind.TEXT || type.kind() == SqlType.Kind.BPCHAR || type.kind() == SqlType.Kind.BYTEA || type.kind() == SqlType.Kind.JSON || type.kind() == SqlType.Kind.JSONPATH; }
 }

@@ -1337,7 +1337,21 @@ final class SqlParser {
             expect("from"); Expr source = expression(0); expect(")");
             return new Call("extract", List.of(new Literal(Lexer.Kind.STRING, unit), source));
         }
-        if (is("current_timestamp") && !ahead(1, "(")) { at++; return new Call("now", List.of()); }
+        if (is("current_time") && peek().kind() == Lexer.Kind.WORD) throw new SqlException("0A000", "CURRENT_TIME returns time with time zone, which is not supported");
+        for (String clock : List.of("current_timestamp", "localtime", "localtimestamp")) {
+            if (!is(clock) || peek().kind() != Lexer.Kind.WORD) continue;
+            String function = clock.equals("current_timestamp") ? "now" : clock;
+            if (!ahead(1, "(")) { at++; return new Call(function, List.of()); }
+            if (ahead(2, ")")) break;
+            at += 2;
+            if (peek().kind() != Lexer.Kind.INTEGER) throw syntax("clock precision must be an unsigned integer literal");
+            int precision;
+            try { precision = Integer.parseInt(tokens.get(at++).text()); }
+            catch (NumberFormatException e) { throw new SqlException("22003", "type modifier out of range"); }
+            expect(")");
+            String type = clock.equals("current_timestamp") ? "timestamptz" : clock.equals("localtime") ? "time" : "timestamp";
+            return new Cast(new Call(function, List.of()), new TypeName(type, precision, 0, 0));
+        }
         if (is("current_date") && !ahead(1, "(")) { at++; return new Call("current_date", List.of()); }
         if (take("default")) return new Default();
         if (take("null") || take("true") || take("false")) return new Literal(Lexer.Kind.WORD, tokens.get(at - 1).text());
@@ -1359,6 +1373,21 @@ final class SqlParser {
                 Lexer.Token value = tokens.get(at++);
                 return new Cast(new Literal(value.kind(), value.text()), target);
             }
+            if (token.kind() == Lexer.Kind.WORD && name.equals("time") && is("(") && tokens.get(Math.min(at + 1, tokens.size() - 1)).kind() == Lexer.Kind.INTEGER
+                    && ahead(2, ")") && (ahead(3, "with") || ahead(3, "without"))) {
+                at = nameAt;
+                TypeName target = typeName();
+                if (peek().kind() != Lexer.Kind.STRING) throw syntax("time typed literal requires string");
+                Lexer.Token value = tokens.get(at++);
+                return new Cast(new Literal(value.kind(), value.text()), target);
+            }
+            if (token.kind() == Lexer.Kind.WORD && name.equals("time") && (is("with") || is("without"))) {
+                boolean with = take("with"); if (!with) expect("without"); expect("time"); expect("zone");
+                if (with) throw new SqlException("0A000", "time with time zone is not supported");
+                if (peek().kind() != Lexer.Kind.STRING) throw syntax("time typed literal requires string");
+            }
+            if (name.equals("timetz") && peek().kind() == Lexer.Kind.STRING) throw new SqlException("0A000", "time with time zone is not supported");
+            if (token.kind() == Lexer.Kind.WORD && List.of("char", "character", "nchar").contains(name) && peek().kind() == Lexer.Kind.STRING) name = "bpchar";
             if (token.kind() == Lexer.Kind.WORD && name.equals("timestamp") && (is("with") || is("without"))) {
                 boolean with = take("with"); if (!with) expect("without"); expect("time"); expect("zone");
                 if (peek().kind() != Lexer.Kind.STRING) throw syntax("timestamp typed literal requires string");
@@ -1483,14 +1512,22 @@ final class SqlParser {
         boolean bare = peek().kind() == Lexer.Kind.WORD;
         String name = identifier();
         if (bare && name.equals("double") && take("precision")) name = "double precision";
-        else if (bare && name.equals("character") && take("varying")) name = "character varying";
+        else if (bare && name.equals("national") && (take("char") || take("character"))) name = take("varying") ? "character varying" : "char";
+        else if (bare && (name.equals("character") || name.equals("char") || name.equals("nchar")) && take("varying")) name = "character varying";
+        if (name.equals("timetz")) throw new SqlException("0A000", "time with time zone is not supported");
+        boolean blankPadded = bare && (name.equals("char") || name.equals("character") || name.equals("nchar"));
+        if (blankPadded) name = "bpchar";
         int precision = -1, scale = -1;
         if (take("(")) {
             precision = typeNumber();
-            if (precision < 0 && List.of("timestamp", "timestamptz", "interval").contains(name)) throw syntax("temporal precision must be non-negative");
+            if (name.equals("bpchar")) {
+                SqlType.bpchar(precision);
+                if (is(",")) throw syntax("type modifier for char accepts one length");
+            }
+            if (precision < 0 && List.of("timestamp", "timestamptz", "interval", "time").contains(name)) throw syntax("temporal precision must be non-negative");
             if (precision < 0 && bare && List.of("decimal", "numeric", "dec").contains(name)) throw new SqlException("22023", "NUMERIC precision " + precision + " must be between 1 and 1000");
             boolean second = take(",");
-            if (second && (name.equals("timestamp") || name.equals("timestamptz") || name.equals("interval"))) throw syntax("temporal type accepts only one precision modifier");
+            if (second && (name.equals("timestamp") || name.equals("timestamptz") || name.equals("interval") || name.equals("time"))) throw syntax("temporal type accepts only one precision modifier");
             scale = second ? typeNumber() : 0;
             expect(")");
         }
@@ -1500,6 +1537,13 @@ final class SqlParser {
             expect("time"); expect("zone");
             name = with ? "timestamptz" : "timestamp";
         }
+        if (bare && name.equals("time") && (is("with") || is("without"))) {
+            boolean with = take("with");
+            if (!with) expect("without");
+            expect("time"); expect("zone");
+            if (with) throw new SqlException("0A000", "time with time zone is not supported");
+        }
+        if (blankPadded && precision == -1) precision = 1;
         TypeName result = new TypeName(name, precision, scale, 0);
         if (name.equals("interval")) result = intervalQualifier(result);
         int dimensions = 0;

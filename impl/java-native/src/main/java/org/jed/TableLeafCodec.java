@@ -39,7 +39,7 @@ final class TableLeafCodec implements LeafCodec {
         for (int ordinal : primaryKey) {
             SqlType type = types.get(ordinal);
             boolean derivable = switch (type.kind()) {
-                case I16, I32, I64, BOOLEAN, UUID, DATE, TIMESTAMP, TIMESTAMPTZ -> true;
+                case I16, I32, I64, BOOLEAN, UUID, DATE, TIMESTAMP, TIMESTAMPTZ, TIME -> true;
                 default -> false;
             };
             if (eliding && derivable) keyOffsets[ordinal] = keyWidth;
@@ -240,7 +240,7 @@ final class TableLeafCodec implements LeafCodec {
     private static boolean boolClass(SqlType type) { return type.kind() == SqlType.Kind.BOOLEAN; }
     /** Base plus offsets (kinds 1 and 6): integer-like slots of 2, 4 or 8 bytes, never v61's 16-byte decimal slot. */
     private static boolean offsettable(SqlType type, int width) {
-        return width <= 8 && switch (type.kind()) { case I16, I32, I64, DATE, TIMESTAMP, TIMESTAMPTZ, DECIMAL -> true; default -> false; };
+        return width <= 8 && switch (type.kind()) { case I16, I32, I64, DATE, TIMESTAMP, TIMESTAMPTZ, TIME, DECIMAL -> true; default -> false; };
     }
     /** A decimal slot: the unscaled integer's two's-complement body at {@code width} bytes, sign bit flipped. */
     private static byte[] slot(java.math.BigInteger unscaled, int width) {
@@ -257,7 +257,7 @@ final class TableLeafCodec implements LeafCodec {
     }
     /** An array element of an integer layout class takes the packed element region (kind 4; temporal since v68). */
     private static boolean integerClass(SqlType type) {
-        return switch (type.kind()) { case I16, I32, I64, DATE, TIMESTAMP, TIMESTAMPTZ -> true; default -> false; };
+        return switch (type.kind()) { case I16, I32, I64, DATE, TIMESTAMP, TIMESTAMPTZ, TIME -> true; default -> false; };
     }
 
     /**
@@ -498,7 +498,8 @@ final class TableLeafCodec implements LeafCodec {
                 else if (type.kind() == SqlType.Kind.DECIMAL) {
                     java.math.BigInteger coefficient = unscaled(body);
                     rows[i][column] = StoredRow.Cell.plain(SqlValue.ofDecimal(Decimal.parse(coefficient.toString() + "e" + (-type.scale()))));
-                } else rows[i][column] = StoredRow.Cell.plain(Encoding.readBody(new Encoding.Reader(body), type));
+                } else if (type.kind() == SqlType.Kind.TIME) rows[i][column] = StoredRow.Cell.deferredFixed(type, body);
+                else rows[i][column] = StoredRow.Cell.plain(Encoding.readBody(new Encoding.Reader(body), type));
             }
         } else if (kind == 4 && type.kind() == SqlType.Kind.ARRAY && integerClass(type.element())) {
             byte[] counts = in.raw(count); int elementWidth = Encoding.fixedWidth(type.element());
@@ -551,5 +552,5 @@ final class TableLeafCodec implements LeafCodec {
         }
         in.end();
     }
-    private static boolean shortText(SqlType type) { return type.kind() == SqlType.Kind.TEXT || type.kind() == SqlType.Kind.BYTEA || type.kind() == SqlType.Kind.JSON || type.kind() == SqlType.Kind.JSONPATH; }
+    private static boolean shortText(SqlType type) { return type.kind() == SqlType.Kind.TEXT || type.kind() == SqlType.Kind.BPCHAR || type.kind() == SqlType.Kind.BYTEA || type.kind() == SqlType.Kind.JSON || type.kind() == SqlType.Kind.JSONPATH; }
 }

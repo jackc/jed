@@ -301,7 +301,7 @@ final class ForeignKeys {
             return null;
         }
         private boolean fixed(SqlType type) {
-            return switch (type.kind()) { case I16, I32, I64, F32, F64, BOOLEAN, UUID, DATE, TIMESTAMP, TIMESTAMPTZ, INTERVAL -> true; default -> false; };
+            return switch (type.kind()) { case I16, I32, I64, F32, F64, BOOLEAN, UUID, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL -> true; default -> false; };
         }
         private final class ActionScan implements AutoCloseable {
             final Engine.Table child;
