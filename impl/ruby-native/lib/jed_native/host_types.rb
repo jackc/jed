@@ -1,0 +1,334 @@
+# frozen_string_literal: true
+
+require_relative "type_directory"
+
+module JedNative
+  # Host types (spec/design/host-types.md): a host registers a scalar type of a layout class on the
+  # immutable Environment. Its values compare by the class (or by a custom key, §2.3); jed stores
+  # them by the class's byte rules and knows only the type's identity.
+  class HostType
+    CLASS_CODES = { 'varbytes' => TypeDirectory::CLASS_VARBYTES, 'bool' => TypeDirectory::CLASS_BOOL,
+                    'int16' => TypeDirectory::CLASS_INT16, 'int32' => TypeDirectory::CLASS_INT32,
+                    'int64' => TypeDirectory::CLASS_INT64 }.freeze
+    INT_RANGES = { TypeDirectory::CLASS_INT16 => [-32_768, 32_767], TypeDirectory::CLASS_INT32 => [-(1 << 31), (1 << 31) - 1],
+                   TypeDirectory::CLASS_INT64 => [-(1 << 63), (1 << 63) - 1] }.freeze
+    INT_NAMES = { TypeDirectory::CLASS_INT16 => 'i16', TypeDirectory::CLASS_INT32 => 'i32', TypeDirectory::CLASS_INT64 => 'i64' }.freeze
+
+    attr_reader :name, :component_id, :version, :cls, :width, :input, :output, :category, :preferred,
+                :key, :typmod_in, :typmod_out, :typmod_apply, :class_rule, :gist
+
+    # layout: "varbytes" (default), "bool", "int16", "int32", "int64" or "bytes(n)".
+    # typmod: { in:, out:, apply:, class_of: } (class_of optional, returning a layout string).
+    def initialize(name, component_id, input:, output:, version: 0, layout: 'varbytes', category: 'U',
+                   preferred: false, key: nil, comparable: true, typmod: nil, gist: nil)
+      @name = String(name).dup.freeze
+      @component_id = String(component_id).dup.freeze
+      @version = version
+      @cls, @width = HostType.parse_layout(layout)
+      @input, @output = input, output
+      @category, @preferred = category, !!preferred
+      @key = key
+      @comparable = comparable
+      if typmod
+        @typmod_in, @typmod_out, @typmod_apply = typmod[:in], typmod[:out], typmod[:apply]
+        @class_rule = typmod[:class_of]
+      end
+      @gist = gist
+      freeze
+    end
+
+    def self.parse_layout(layout)
+      text = layout.to_s
+      return [CLASS_CODES[text], nil] if CLASS_CODES.key?(text)
+      if (m = /\Abytes\((\d+)\)\z/.match(text))
+        n = m[1].to_i
+        raise Error.new('22023', "host type bytes width #{n} is outside 1 … 255") unless n.between?(1, 255)
+        return [TypeDirectory::CLASS_BYTES, n]
+      end
+      raise Error.new('22023', "unknown host type class #{text}")
+    end
+
+    def self.layout_name(cls, width)
+      return "bytes(#{width})" if cls == TypeDirectory::CLASS_BYTES
+      CLASS_CODES.key(cls) || "class #{cls}"
+    end
+
+    def with_gist(opclass)
+      HostType.new(@name, @component_id, input: @input, output: @output, version: @version,
+                   layout: HostType.layout_name(@cls, @width), category: @category, preferred: @preferred,
+                   key: @key, comparable: @comparable, gist: opclass,
+                   typmod: @typmod_in && { in: @typmod_in, out: @typmod_out, apply: @typmod_apply, class_of: @class_rule })
+    end
+
+    def comparable? = @comparable != false
+    def custom_key? = !@key.nil?
+    def typmod? = !@typmod_in.nil?
+    def form = HostType.form_of(@cls)
+    def self.form_of(cls) = INT_RANGES.key?(cls) ? :int : (cls == TypeDirectory::CLASS_BOOL ? :bool : :bytes)
+    def fixed_key_width?(cls = @cls) = cls != TypeDirectory::CLASS_VARBYTES
+
+    # kind flags of the directory entry: custom key 0x07, not comparable 0x18.
+    def kind_flags
+      return TypeDirectory::HOST_KIND_CUSTOM_KEY if custom_key?
+      return TypeDirectory::HOST_KIND_NOT_COMPARABLE unless comparable?
+      0
+    end
+
+    def identity
+      { name: @name, component: @component_id, version: @version, cls: @cls, width: @width,
+        flags: kind_flags | (@gist ? TypeDirectory::HOST_FLAG_GIST : 0) }
+    end
+
+    # The class of a use with typmod (−1: none): rule(typmod) for a class-rule type.
+    def use_class(typmod)
+      return [@cls, @width] unless @class_rule && typmod && typmod >= 0
+      layout = @class_rule.call(typmod)
+      begin
+        cls, width = HostType.parse_layout(layout)
+      rescue Error
+        raise Error.new('22023', "class rule for type #{@name} returned class #{layout}")
+      end
+      if HostType.form_of(cls) != form || cls == TypeDirectory::CLASS_BOOL
+        raise Error.new('22023', "class rule for type #{@name} returned class #{layout}")
+      end
+      [cls, width]
+    end
+
+    # Checks a lane value against a class (the registered one by default): §2.1's errors.
+    def check_lane(lane, cls = @cls, width = @width, typmod_name: nil)
+      case HostType.form_of(cls)
+      when :int
+        raise Error.new('22000', "a value of host type #{@name} must be built from an integer") unless lane.is_a?(Integer)
+        lo, hi = INT_RANGES[cls]
+        raise Error.new('22003', "value out of range for type #{typmod_name || @name}") unless lane.between?(lo, hi)
+      when :bool
+        raise Error.new('22000', "a value of host type #{@name} must be built from a boolean") unless lane == true || lane == false
+      else
+        raise Error.new('22000', "a value of host type #{@name} must be built from bytes") unless lane.is_a?(String)
+        if cls == TypeDirectory::CLASS_BYTES && lane.bytesize != width
+          raise Error.new('22000', "a value of host type #{@name} must be #{width} bytes, not #{lane.bytesize}")
+        end
+      end
+      lane
+    end
+
+    # text → value (the type's input). A host error that is a jed error stands; any other is 22P02.
+    def parse(text)
+      text = text.to_s
+      lane = begin
+        @input.call(text)
+      rescue Error
+        raise
+      rescue StandardError
+        raise Error.new('22P02', "invalid input syntax for type #{@name}: \"#{text}\"")
+      end
+      lane = lane.b if lane.is_a?(String)
+      check_lane(lane)
+      value(lane)
+    end
+
+    def value(lane)
+      lane = lane.b.freeze if lane.is_a?(String) && !(lane.frozen? && lane.encoding == Encoding::BINARY)
+      HostValue.new(@name, lane, type: self, form: form)
+    end
+
+    def render(lane) = @output.call(lane.is_a?(String) ? lane.dup : lane).to_s
+
+    def key_of(lane)
+      return lane unless @key
+      @key.call(lane.dup).b
+    end
+
+    def typmod_text(typmod) = typmod.nil? || typmod.negative? ? '' : @typmod_out.call(typmod).to_s
+  end
+
+  # A host value: its type and its lane value (a binary body for the bytes classes, an Integer for
+  # the integer classes, true/false for bool). Built by name (HostValue.new / .int / .bool); the engine
+  # binds a value a kernel built by name to the registered type.
+  class HostValue
+    include Comparable
+    attr_reader :type_name, :lane, :form, :host_type, :sort_key
+
+    def initialize(type_name, body, type: nil, form: :bytes)
+      @type_name = String(type_name).dup.freeze
+      @form = form
+      @lane = form == :bytes && body.is_a?(String) ? (body.frozen? && body.encoding == Encoding::BINARY ? body : body.b.freeze) : body
+      @host_type = type
+      @sort_key = if type&.custom_key? && @lane.is_a?(String) then type.key_of(@lane).freeze
+                  elsif @lane == true then 1
+                  elsif @lane == false then 0
+                  else @lane
+                  end
+      freeze
+    end
+
+    def self.int(type_name, value) = new(type_name, value, form: :int)
+    def self.bool(type_name, value) = new(type_name, value, form: :bool)
+
+    def body = @form == :bytes ? @lane : nil
+    def int = @form == :int ? @lane : nil
+    def bool = @form == :bool ? @lane : nil
+    def sql_type = @type_name
+    def host_value? = true
+
+    def <=>(other)
+      return nil unless other.is_a?(HostValue) && other.type_name == @type_name
+      if @host_type && !@host_type.comparable?
+        raise Error.new('42883', "could not identify an ordering operator for type #{@type_name}")
+      end
+      a, b = @sort_key, other.sort_key
+      return a <=> b if a.class == b.class
+      nil
+    end
+
+    def ==(other) = other.is_a?(HostValue) && other.type_name == @type_name && other.sort_key == @sort_key
+    def eql?(other) = self == other
+    def hash = [@type_name, @sort_key].hash
+    def to_s = @host_type ? @host_type.render(@lane) : (@lane.is_a?(String) ? @lane.unpack1('H*') : @lane.to_s)
+    def inspect = "#<HostValue #{@type_name} #{@lane.inspect}>"
+    def bytesize = @lane.is_a?(String) ? @lane.bytesize : (@form == :bool ? 1 : 8)
+  end
+
+  # A GiST operator class of a host type (§7).
+  class HostGistOpclass
+    attr_reader :name, :operators, :leaf_key, :union, :consistent
+    def initialize(name:, operators:, union:, consistent:, leaf_key: nil)
+      @name = name.to_s.dup.freeze
+      @operators = operators.map { |symbol, right| [symbol.to_s.freeze, Types.normalize(right).freeze].freeze }.freeze
+      @leaf_key, @union, @consistent = leaf_key, union, consistent
+      freeze
+    end
+    def leaf(body) = @leaf_key ? @leaf_key.call(body.dup).b : body.b
+  end
+
+  HostCast = Struct.new(:source, :target, :function, :context, keyword_init: true)
+  HostOperator = Struct.new(:symbol, :function, :left, :right, keyword_init: true)
+
+  # The host part of an Environment: every registered type, cast, operator, GiST opclass and
+  # aggregate. Immutable; each registration builds a new registry.
+  class HostRegistry
+    attr_reader :types, :casts, :operators, :aggregates
+    def initialize(types: {}, casts: {}, operators: {}, aggregates: {})
+      @types, @casts, @operators, @aggregates = types.freeze, casts.freeze, operators.freeze, aggregates.freeze
+      @stand_ins = {}
+      freeze
+    end
+    EMPTY = new
+
+    def with(**changes)
+      HostRegistry.new(types: changes.fetch(:types, @types), casts: changes.fetch(:casts, @casts),
+                       operators: changes.fetch(:operators, @operators), aggregates: changes.fetch(:aggregates, @aggregates))
+    end
+
+    def empty? = @types.empty? && @casts.empty? && @operators.empty? && @aggregates.empty?
+
+    # The stand-in of a type string (a host type, or an array of one, with an optional typmod), or nil.
+    def stand_in(type, typmod = nil)
+      return nil if @types.empty? || !type.is_a?(String)
+      key = [type, typmod]
+      cached = @stand_ins[key]
+      return cached unless cached.nil?
+      array = type.end_with?('[]')
+      base = array ? type[0...-2] : type
+      host = @types[base.sub(/\(.*\)\z/, '')]
+      @stand_ins[key] = host ? HostStandIn.for_type(host, typmod, array: array) : false
+    end
+    def type(name) = @types[name]
+    def type?(name) = @types.key?(name)
+    def cast(source, target) = @casts[[source, target]]
+    def operators_for(symbol) = @operators.fetch(symbol, [])
+
+    # The registry of the statement running on this thread (Types-level casts and parses need it).
+    def self.current = Thread.current[:jed_native_host_registry] || EMPTY
+
+    def self.with_current(registry)
+      previous = Thread.current[:jed_native_host_registry]
+      Thread.current[:jed_native_host_registry] = registry
+      yield
+    ensure
+      Thread.current[:jed_native_host_registry] = previous
+    end
+  end
+
+  # Names a host type may not take (§2): every built-in type name and alias, and record.
+  HOST_RESERVED_TYPE_NAMES = (Types::BUILTIN_NAMES + %w[record time bpchar char character int2 int4 int8 float4 float8 json jsonb jsonpath
+                                                      smallint integer int bigint real float double\ precision bool boolean numeric dec decimal
+                                                      varchar string text bytea uuid date timestamp timestamptz interval
+                                                      i16 i32 i64 f32 f64 timetz anyelement anyarray anyrange]).uniq.freeze
+
+  # A host type use as the file format sees it: the built-in type of its class (bytea for varbytes, the
+  # integer of an integer class, boolean for bool, uuid for bytes(16), the integer of width n for
+  # bytes(2/4/8), else the generic `bytes(n)`), carrying the use's descriptor in #host — every byte rule
+  # follows the class; only the type reference names the host type (host-types.md §8).
+  class HostStandIn < String
+    attr_reader :host
+
+    def self.make(type, host)
+      value = new(type)
+      value.instance_variable_set(:@host, host)
+      value.freeze
+    end
+
+    def self.array_of(elem) = elem.is_a?(HostStandIn) ? make("#{elem}[]", elem.host) : "#{elem}[]"
+    def element = HostStandIn.make(self[0...-2], @host)
+
+    def self.class_type(cls, width)
+      case cls
+      when TypeDirectory::CLASS_VARBYTES then 'bytea'
+      when TypeDirectory::CLASS_BOOL then 'boolean'
+      when TypeDirectory::CLASS_INT16 then 'i16'
+      when TypeDirectory::CLASS_INT32 then 'i32'
+      when TypeDirectory::CLASS_INT64 then 'i64'
+      else { 16 => 'uuid', 2 => 'i16', 4 => 'i32', 8 => 'i64' }.fetch(width, "bytes(#{width})")
+      end
+    end
+
+    # The stand-in of a registered type's use with typmod (nil: none).
+    def self.for_type(type, typmod = nil, array: false)
+      cls, width = type.use_class(typmod)
+      host = { name: type.name, ident: type.identity, typmod: typmod, cls: cls, width: width }.freeze
+      make(class_type(cls, width) + (array ? '[]' : ''), host)
+    end
+
+    # The stand-in a decoded reference names: its slot and typmod (−1: none).
+    def self.from_slot(slot, typmod)
+      cls, width = typmod >= 0 && slot[:pairs][typmod] || [slot[:cls], slot[:width]]
+      ident = { name: slot[:name], component: slot[:component], version: slot[:version], cls: slot[:cls],
+                width: slot[:width], flags: slot[:flags] }
+      host = { name: slot[:name], ident: ident, typmod: typmod >= 0 ? typmod : nil, cls: cls, width: width, slot: slot }
+      make(class_type(cls, width), host)
+    end
+
+    # A host value → the stand-in's storage form.
+    def self.to_storage(stand_in, value)
+      lane = value.lane
+      case stand_in.to_s
+      when 'bytea' then Bytea.new(lane)
+      when 'boolean' then lane
+      when 'uuid'
+        h = lane.unpack1('H*')
+        "#{h[0, 8]}-#{h[8, 4]}-#{h[12, 4]}-#{h[16, 4]}-#{h[20, 12]}"
+      when 'i16', 'i32', 'i64'
+        return lane if lane.is_a?(Integer)
+        w = lane.bytesize
+        u = lane.unpack1(w == 2 ? 'n' : (w == 4 ? 'N' : 'Q>'))
+        u - (1 << (8 * w - 1))
+      else lane
+      end
+    end
+
+    # The stand-in's storage form → a lane of the host's form (:int, :bool or :bytes).
+    def self.lane_from_storage(stand_in, raw, form)
+      case stand_in.to_s
+      when 'uuid' then [raw.to_s.delete('-')].pack('H*')
+      when 'i16', 'i32', 'i64'
+        return raw if form == :int
+        w = { 'i16' => 2, 'i32' => 4, 'i64' => 8 }[stand_in.to_s]
+        u = raw + (1 << (8 * w - 1))
+        [u].pack(w == 2 ? 'n' : (w == 4 ? 'N' : 'Q>'))
+      when 'boolean' then raw
+      else raw.is_a?(String) ? raw.b : raw
+      end
+    end
+  end
+end

@@ -53,17 +53,18 @@ module JedNative
   end
 
   class Environment
-    attr_reader :clock, :random, :timezones, :collations, :unicode_properties, :functions, :key_seed
-    def initialize(clock: WallClock.new, random: OSRandom.new, timezones: {}, collations: {}, unicode_properties: nil, functions: [], key_seed: nil)
+    attr_reader :clock, :random, :timezones, :collations, :unicode_properties, :functions, :key_seed, :host
+    def initialize(clock: WallClock.new, random: OSRandom.new, timezones: {}, collations: {}, unicode_properties: nil, functions: [], key_seed: nil, host: HostRegistry::EMPTY)
       @clock, @random, @timezones = clock, random, timezones.dup.freeze
       @collations, @unicode_properties = collations.dup.freeze, unicode_properties
       @functions = functions.dup.freeze
+      @host = host
       raise Error.new('22023', 'key_seed must be an integer') unless key_seed.nil? || key_seed.is_a?(Integer)
       @key_seed = key_seed
       freeze
     end
-    def with(clock: @clock, random: @random, timezones: @timezones, collations: @collations, unicode_properties: @unicode_properties, functions: @functions, key_seed: @key_seed)
-      self.class.new(clock: clock, random: random, timezones: timezones, collations: collations, unicode_properties: unicode_properties, functions: functions, key_seed: key_seed)
+    def with(clock: @clock, random: @random, timezones: @timezones, collations: @collations, unicode_properties: @unicode_properties, functions: @functions, key_seed: @key_seed, host: @host)
+      self.class.new(clock: clock, random: random, timezones: timezones, collations: collations, unicode_properties: unicode_properties, functions: functions, key_seed: key_seed, host: host)
     end
 
     # Encrypted databases draw key material and nonces from an INSECURE splitmix64 stream seeded with

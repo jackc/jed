@@ -53,9 +53,17 @@ module JedNative
     # types its references name; while one is decoded, @read_dir holds its group-10 entries in index
     # order. A reference to a preloaded type is scalar_ref; `m` carries the member's typmod fields.
     def scalar_ref(type, m = {})
+      host = type.is_a?(HostStandIn) ? type.host : (m.is_a?(Hash) && m[:host])
+      return host_ref(host) if host
       id = TypeDirectory::PRELOADED.fetch(type) { raise "no preloaded type #{type}" }
       tdir.ref(id, TypeDirectory.pack_typmod(type, m))
     end
+
+    # A host type use's reference (host-types.md §8): its identity, its typmod, the class it stores in.
+    def host_ref(h) = tdir.ref(h[:ident], h[:typmod] || -1, h[:cls], h[:width])
+
+    # The generic host bytes(n) type's width (n raw bytes, an unframed key), or nil.
+    def bytes_n_width(type) = type.is_a?(String) && type.start_with?("bytes(") && type =~ /\Abytes\((\d+)\)\z/ ? Regexp.last_match(1).to_i : nil
 
     def tdir
       @tdir or raise "no type directory is being written"
@@ -93,6 +101,7 @@ module JedNative
 
       slot[:used] = true
       slot[:typmods] << typmod if typmod >= 0
+      return [HostStandIn.from_slot(slot, typmod), TypeDirectory::NO_TYPMOD, slot, pos] unless slot[:preloaded] || slot[:component].empty?
       if slot[:preloaded]
         return [slot[:name], TypeDirectory.unpack_typmod(slot[:name], typmod), slot, pos]
       end
@@ -132,7 +141,7 @@ module JedNative
 
     # An array (T[]) column type is the element type's string with a trailing "[]" (spec/design/array.md
     # §2 — structural, no catalog object). `array_elem("i32[]")` => "i32"; nil for a non-array type.
-    def array_elem(type) = type.is_a?(String) && type.end_with?("[]") ? type[0...-2] : nil
+    def array_elem(type) = type.is_a?(String) && type.end_with?("[]") ? (type.is_a?(HostStandIn) ? type.element : type[0...-2]) : nil
 
     # The six built-in range types map to their element (subtype) string (spec/design/ranges.md §1 —
     # structural, no catalog object). `range_elem("i32range")` => "i32"; nil for a non-range type. The
@@ -401,6 +410,8 @@ module JedNative
       v = v.sub(/ +\z/, "") if type == "bpchar"
       return collated_sort_key(collation, v) if collation && %w[text bpchar].include?(type)
 
+      return v.b if bytes_n_width(type) # a host bytes(n): the n bytes, unframed (host-types.md §8)
+
       case type
       when "uuid" then uuid_to_bytes(v)
       when "boolean" then (v ? "\x01".b : "\x00".b)
@@ -584,6 +595,10 @@ module JedNative
         "\x00".b + encode_decimal(v)
       when "uuid"
         "\x00".b + uuid_to_bytes(v) # fixed 16 bytes, NO length prefix
+      when ->(t) { bytes_n_width(t) }
+        raise "a bytes(n) value of the wrong width" unless v.bytesize == bytes_n_width(type)
+
+        "\x00".b + v.b # a host bytes(n): n raw bytes, NO length prefix (host-types.md §8)
       when "interval"
         # fixed 16 bytes: i32 months, i32 days, i64 micros — big-endian two's-complement, no
         # sign-flip (a value codec, not a key). v is [months, days, micros].
@@ -2045,8 +2060,8 @@ module JedNative
                       "timestamp" => 8, "timestamptz" => 8, "time" => 8, "date" => 4, "interval" => 16,
                       "f64" => 8, "f32" => 4 }.freeze
     def fixed_width(col)
-      return STORAGE_WIDTH[col] if col.is_a?(String)
-      STORAGE_WIDTH[col[:type]] || fixed_decimal_width(col)
+      return STORAGE_WIDTH[col] || bytes_n_width(col) if col.is_a?(String)
+      STORAGE_WIDTH[col[:type]] || bytes_n_width(col[:type]) || fixed_decimal_width(col)
     end
 
     def fixed_decimal_width(col)
@@ -2132,10 +2147,10 @@ module JedNative
       at = 0
       pk.each do |ci|
         c = out[ci]
-        break unless c && KEY_DERIVABLE_TYPES.include?(c[:type])
+        break unless c && (KEY_DERIVABLE_TYPES.include?(c[:type]) || bytes_n_width(c[:type]))
 
         c[:key_at] = at
-        at += STORAGE_WIDTH.fetch(c[:type])
+        at += STORAGE_WIDTH[c[:type]] || bytes_n_width(c[:type])
       end
       out
     end
@@ -2154,7 +2169,7 @@ module JedNative
       return table[:columns].first[:tree_fixed_key] if table[:columns].first&.key?(:tree_fixed_key)
       return false if table[:columns].empty?
 
-      pk_order(table).all? { |i| FIXED_KEY_TYPES.include?(table[:columns][i][:type]) }
+      pk_order(table).all? { |i| FIXED_KEY_TYPES.include?(table[:columns][i][:type]) || bytes_n_width(table[:columns][i][:type]) }
     end
 
     def string_col?(c) = STRING_TYPES.include?(c[:type])
@@ -3378,7 +3393,7 @@ module JedNative
           # An array-typed field (spec/design/array.md §12): the element-type descriptor (inverse of
           # the code-15 branch above), then (below) the flags byte. The type string carries the "[]".
           elem, elem_tm, pos = read_array_element_type(buf, pos)
-          type = "#{elem}[]"
+          type = HostStandIn.array_of(elem)
         elsif code == 17
           # A range-typed field (v41): the element's reference, then (below) the flags byte.
           type, pos = read_range_elem(buf, pos)
@@ -3482,7 +3497,7 @@ module JedNative
             cb, pos = take(buf, pos, cl.unpack1("n"))
             collation = cb.force_encoding("UTF-8")
           end
-          columns << { name: cname, type: "#{elem_type}[]", pk: false, not_null: (af & 0b10) != 0,
+          columns << { name: cname, type: HostStandIn.array_of(elem_type), pk: false, not_null: (af & 0b10) != 0,
                        precision: etm[:precision], scale: etm[:scale], varchar_len: etm[:varchar_len], default: :none,
                        default_expr: agenerated, identity: nil, collation: collation, temporal: etm[:temporal],
                        generated: !agenerated.nil? }.merge((af & 0b1) != 0 ? { virtual: true } : {}).merge(elem_domain ? { domain: "#{elem_type}[]" } : {})
@@ -3861,6 +3876,9 @@ module JedNative
       when "uuid"
         ub, pos = take(buf, pos, 16) # fixed 16 bytes, no length prefix
         [uuid_from_bytes(ub), pos]
+      when ->(t) { bytes_n_width(t) }
+        bb, pos = take(buf, pos, bytes_n_width(type)) # a host bytes(n): n raw bytes
+        [bb.b, pos]
       when "json", "jsonpath"
         len, pos = take(buf, pos, 2) # verbatim text, length-prefixed like text (spec/design/json.md §4)
         sb, pos = take(buf, pos, len.unpack1("n"))

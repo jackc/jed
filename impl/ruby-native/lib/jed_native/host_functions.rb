@@ -5,25 +5,26 @@ module JedNative
   # functions, but cannot register code or obtain arbitrary Ruby dispatch.
   class HostFunction
     attr_reader :name, :args, :result, :cost, :volatility, :cross_core,
-                :component_id, :semantic_version, :kernel, :batch_kernel, :result_bounds
+                :component_id, :semantic_version, :kernel, :batch_kernel, :result_bounds, :lane_kernel
     def initialize(name, args:, returns:, cost: 1, volatility: :volatile,
                    cross_core: false, component_id: nil, semantic_version: 0,
-                   kernel: nil, batch_kernel: nil, &block)
+                   kernel: nil, batch_kernel: nil, lane_kernel: nil, &block)
       @name = String(name).dup.freeze
       @args = args.map { |type| Types.normalize(type).freeze }.freeze
       @result = Types.normalize(returns).freeze
-      unless (@args + [@result]).all? { |type| TypeDirectory.preloaded?(type) }
+      unless (@args + [@result]).all? { |type| TypeDirectory.preloaded?(type) || type.match?(/\A[a-z_][a-z0-9_]*\z/) && !Types::BUILTIN_NAMES.include?(type) }
         raise Error.new('42704', 'host functions require existing scalar types')
       end
       raise Error.new('22023', 'host function cost must be nonnegative') unless cost.is_a?(Integer) && cost >= 0
       raise Error.new('22023', 'invalid host function volatility') unless %i[immutable stable volatile].include?(volatility)
       raise Error.new('22023', 'semantic version must fit u32') unless semantic_version.is_a?(Integer) && semantic_version.between?(0, (1 << 32) - 1)
       @kernel, @batch_kernel = kernel || block, batch_kernel
-      raise Error.new('22023', 'supply one scalar or batch kernel') unless !!@kernel ^ !!@batch_kernel
+      raise Error.new('22023', 'supply one scalar or batch kernel') unless [@kernel, @batch_kernel, lane_kernel].count(&:itself) == 1
       @cost, @volatility, @cross_core = cost, volatility, !!cross_core
       @component_id = component_id && String(component_id).dup.freeze
       @semantic_version = semantic_version
       @result_bounds = Types::INTEGER_BOUNDS[@result]
+      @lane_kernel = lane_kernel
       freeze
     end
     def dependency
@@ -56,6 +57,9 @@ module JedNative
       raise Error.new('22023', 'expected HostFunction') unless function.is_a?(HostFunction)
       if @functions.any? { |entry| entry.name == function.name && entry.args == function.args }
         raise Error.new('42723', 'host function signature is already registered')
+      end
+      (function.args + [function.result]).each do |type|
+        raise Error.new('42704', "type \"#{type}\" does not exist") unless TypeDirectory.preloaded?(type) || @host.type?(type)
       end
       with(functions: @functions + [function])
     end

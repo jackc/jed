@@ -124,8 +124,8 @@ class NativeCorpus
   ROOT = File.expand_path('../../..', __dir__)
   DIAGNOSTIC_BYTES = 64 * 1024
   FAILURE_DETAIL_BYTES = 4 * 1024 * 1024
-  SUPPORTED = %w[format set requires names types cost max_cost params max_scalar_bytes max_sql_length lifetime_max_cost clock clock_advance seed attach timezone load-timezone load-collation collation unicode allow_ddl allow_temp_ddl default_privileges grant revoke max_query_memory_bytes fixture upgrade-collations work_mem max_storage_bytes max_temp_storage_bytes].freeze
-  DIRECTIVES = %w[requires names types cost max_cost format fixture params clock clock_advance seed timezone collation unicode attach lifetime_max_cost max_query_memory_bytes max_scalar_bytes max_sql_length max_storage_bytes max_temp_storage_bytes work_mem allow_ddl allow_temp_ddl default_privileges grant revoke set load-collation load-timezone upgrade-collations].freeze
+  SUPPORTED = %w[load-extension format set requires names types cost max_cost params max_scalar_bytes max_sql_length lifetime_max_cost clock clock_advance seed attach timezone load-timezone load-collation collation unicode allow_ddl allow_temp_ddl default_privileges grant revoke max_query_memory_bytes fixture upgrade-collations work_mem max_storage_bytes max_temp_storage_bytes].freeze
+  DIRECTIVES = %w[load-extension requires names types cost max_cost format fixture params clock clock_advance seed timezone collation unicode attach lifetime_max_cost max_query_memory_bytes max_scalar_bytes max_sql_length max_storage_bytes max_temp_storage_bytes work_mem allow_ddl allow_temp_ddl default_privileges grant revoke set load-collation load-timezone upgrade-collations].freeze
   attr_reader :summary
 
   # The corpus's encrypted mode (spec/design/conformance.md §3; JED_CONFORMANCE_ENCRYPTED=1 or
@@ -265,6 +265,9 @@ class NativeCorpus
     environment = JedNative::Environment.new(clock: clock, random: random)
     environment = environment.load_time_zone_data(File.binread(File.join(ROOT, 'spec/tz/fixtures/tzdata.jtz'))) if contents.match?(/^#\s*load-timezone:/)
     environment = environment.load_unicode_data(File.binread(File.join(ROOT, 'spec/collation/fixtures/unicode.jucd'))) if contents.match?(/^#\s*load-collation:/)
+    contents.scan(/^#\s*load-extension:\s*(\S+)/).flatten.each do |name|
+      environment = JedNative::HostExt.load(name, environment)
+    end
     fixture = contents[/^#\s*fixture:\s*(.+)$/, 1]
     if fixture
       fixture_path, expected_error = fixture.split(/\s+error\s+/, 2)
