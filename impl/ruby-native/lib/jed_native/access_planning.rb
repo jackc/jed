@@ -454,14 +454,21 @@ module JedNative
       end
     end
 
-    def pk_plan_readable?(expression)
-      case expression.kind
-      when :literal, :param, :column then true
-      when :query_membership
-        !!expression.extra&.dig(:rows) && !expression.extra[:native_unfolded] && pk_plan_readable?(expression.args[0])
-      when :binary, :unary, :quantified, :array, :cast then (expression.args || []).all? { |argument| pk_plan_readable?(argument) }
-      else false
+    # An explicit stack: a long IN list's OR chain must not recurse per element (planner.md §3.6).
+    def pk_plan_readable?(root)
+      pending = [root]
+      until pending.empty?
+        expression = pending.pop
+        case expression.kind
+        when :literal, :param, :column then next
+        when :query_membership
+          return false unless expression.extra&.dig(:rows) && !expression.extra[:native_unfolded]
+          pending << expression.args[0]
+        when :binary, :unary, :quantified, :array, :cast then pending.concat(expression.args || [])
+        else return false
+        end
       end
+      true
     end
 
     def pk_plan_intervals(stored, predicate, access)
