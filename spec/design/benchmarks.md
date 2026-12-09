@@ -2721,6 +2721,11 @@ every core; Go `setop_pushdown_pk_residual` +7.1% on the minimum (+3% median) an
 `setop_pushdown_pk` +7.6% on the minimum (equal medians) — set operations are untouched by this
 change, and the first lane read +9% / noise in the two records above.
 
+Host operands of built-in operators and aggregates, against `6788ec9b6`, same lanes: medians flat in
+every core; TS `text_union` +7.5% and `setop_pushdown_pk` +6.9% on the minimum come from one fast base
+run each (medians +1.2% and +1.9%); the new step runs only when the operands decline, and TS and Rust
+skip it entirely when no implicit host → built-in cast is registered.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
