@@ -225,12 +225,19 @@ structEq a b = case (exNode a, exNode b) of
   (NOuter x, NOuter y) -> structEq x y
   (NParam i _, NParam j _) -> i == j
   _ -> case (exFolded a, exFolded b) of
-    (Just v, Just w) -> tKind (vType v) == tKind (vType w) && not (isNull v) && not (isNull w) && compareValues v w == EQ || (isNull v && isNull w)
+    (Just v, Just w) -> tKind (vType v) == tKind (vType w) && not (isNull v) && not (isNull w) && compareValues v w == EQ && sameInterval (vDatum v) (vDatum w) || (isNull v && isNull w)
     _ -> case (exNode a, exNode b) of
       (NCompare o1 x1 y1, NCompare o2 x2 y2) -> o1 == o2 && structEq x1 x2 && structEq y1 y2
       (NAdmitted k1 xs, NAdmitted k2 ys) -> k1 == k2 && length xs == length ys && and (zipWith structEq xs ys)
       (NCall n1 xs, NCall n2 ys) -> n1 == n2 && length xs == length ys && and (zipWith structEq xs ys)
       _ -> False
+
+-- | Interval literals are canonically equal only as the same value: '3 days' and '72:00:00' compare
+-- equal but stay two IN-list elements (estimator.md §7).
+sameInterval :: Datum -> Datum -> Bool
+sameInterval a b = case (a, b) of
+  (DInterval x, DInterval y) -> (ivMonths x, ivDays x, ivMicros x) == (ivMonths y, ivDays y, ivMicros y)
+  _ -> True
 
 literalCmp :: Expression -> Expression -> Maybe Ordering
 literalCmp a b = do
