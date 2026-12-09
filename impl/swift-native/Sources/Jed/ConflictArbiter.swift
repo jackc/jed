@@ -5,72 +5,107 @@ internal enum ConflictArbiter {
 
     static func resolve(_ syntax: SQLConflict, relation: MutationExecutor.Relation,
                         indexes: [StoredIndexPlan], exclusions: [ExclusionValidation],
-                        resolver: ExpressionResolver) throws -> ConflictArbiter {
+                        resolver: ExpressionResolver) throws -> [ConflictArbiter] {
         if let name = syntax.constraint {
             guard relation.view == nil else { throw JedError("42704", "constraint does not exist on view: \(name)") }
             let primaryName = CatalogSQL.objectName(relation.table.name, label: "pkey")
-            if !relation.table.primaryKey.isEmpty, name == primaryName { return .primary }
-            if let index = indexes.firstIndex(where: { $0.index.name == name && $0.index.unique && $0.index.isConstraint }) { return .index(index) }
+            if !relation.table.primaryKey.isEmpty, name == primaryName { return [.primary] }
+            if let index = indexes.firstIndex(where: { $0.index.name == name && $0.index.unique && $0.index.isConstraint }) { return [.index(index)] }
             if let exclusion = exclusions.firstIndex(where: { $0.definition.name == name }) {
                 guard syntax.doNothing else { throw JedError("42809", "ON CONFLICT DO UPDATE not supported with exclusion constraints") }
-                return .exclusion(exclusion)
+                return [.exclusion(exclusion)]
             }
             throw JedError("42704", "constraint does not exist: \(name)")
         }
         if syntax.columns.isEmpty {
             guard syntax.doNothing else { throw JedError("42601", "ON CONFLICT DO UPDATE requires inference specification or constraint name") }
-            return .all
+            return [.all]
         }
-        var columns: [Int?] = [], decorated = true
-        // Names/decorations are resolved in list order; a readonly view output
-        // merely prevents inference after every name has been checked.
+        struct Element { var column: Int?; var expression: ResolvedExpression?; var collation: SQLText?; var opclass: String? }
+        var elements: [Element] = [], decorated = true
+        let previousAggregate = resolver.resolveAggregate, previousWindow = resolver.resolveWindow
+        resolver.resolveAggregate = AggregateQueryPlan.forbidden; resolver.resolveWindow = WindowQueryBuilder.forbidden
+        defer { resolver.resolveAggregate = previousAggregate; resolver.resolveWindow = previousWindow }
+        // A view's elements are written in its columns and denote their base
+        // columns or read-only select items (views.md §15.7).
+        func base(_ expression: ResolvedExpression) -> ResolvedExpression {
+            guard let view = relation.view else { return expression }
+            return view.baseExpression(expression)
+        }
+        // Names/decorations are resolved in list order; the index search runs
+        // only after every element and the WHERE resolve.
         for item in syntax.columns {
             guard item.descending == nil, item.nullsFirst == nil else { throw noMatch() }
-            let visible = try relation.view?.column(item.name) ?? relation.column(item.name)
-            let column: Int?
-            if let view = relation.view { column = try? view.baseColumn(layer: 0, column: visible) }
-            else { column = visible }
-            columns.append(column)
-            if let name = item.collation { _ = try resolver.unicode.resolve(name) }
-            var requested: String?
+            var element = Element()
+            if let syntax = item.expression {
+                try CatalogExpressionPolicy.validate(syntax, isDefault: false)
+                let resolved: ResolvedExpression = ConstantFolding.fold(base(try resolver.resolve(syntax)), unicode: resolver.unicode)
+                if case .column(let index) = resolved.node { element.column = index } else { element.expression = resolved }
+            } else {
+                let visible = try relation.view?.column(item.name, position: item.position) ?? relation.column(item.name, position: item.position)
+                if relation.view != nil {
+                    let expression = base(ResolvedExpression(type: nil, node: .column(visible), position: 0))
+                    if case .column(let index) = expression.node { element.column = index }
+                    else { let folded: ResolvedExpression = ConstantFolding.fold(expression, unicode: resolver.unicode); element.expression = folded }
+                } else { element.column = visible }
+            }
+            if let name = item.collation {
+                if name.description != "C" { _ = try resolver.unicode.resolve(name) }
+                element.collation = name
+            }
             if let name = item.operatorClass {
                 let spelling = name.description == "varchar_ops" ? "text_ops" : name.description
                 guard classes.contains(spelling) else { throw JedError("42704", "operator class does not exist for access method btree: \(name)") }
-                requested = spelling
+                element.opclass = spelling
             }
-            if let column {
+            if let column = element.column {
                 let type = relation.types[column]
-                if let name = item.collation {
+                if let name = element.collation {
                     decorated = decorated && ExpressionCollation.collatable(type.type)
                         && (type.collation ?? SQLText(validatedUTF8: [67])) == name
                 }
-                if let requested { decorated = decorated && opclass(type.type) == requested }
-            } else { decorated = false }
+                if let requested = element.opclass { decorated = decorated && opclass(type.type) == requested }
+            } else if let requested = element.opclass, let type = element.expression?.type?.type {
+                decorated = decorated && opclass(type) == requested
+            }
+            elements.append(element)
         }
         var premise: ResolvedExpression?
         if let predicate = syntax.predicate {
-            guard relation.view == nil else { throw JedError("0A000", "partial index inference through a view is not supported") }
             try CatalogExpressionPolicy.validate(predicate, isDefault: false)
-            premise = try resolver.resolve(predicate)
+            let resolvedPremise: ResolvedExpression = base(try resolver.resolve(predicate))
+            let foldedPremise: ResolvedExpression = ConstantFolding.fold(resolvedPremise, unicode: resolver.unicode)
+            premise = foldedPremise
         }
-        guard decorated, columns.allSatisfy({ $0 != nil }) else { throw noMatch() }
-        let wanted = Set(columns.compactMap { $0 })
-        if !relation.table.primaryKey.isEmpty, Set(relation.table.primaryKey) == wanted { return .primary }
-        var partials: [Int] = []
-        for ordinal in indexes.indices where indexes[ordinal].index.unique {
-            let index = indexes[ordinal]
-            var keyed: [Int] = []
-            for key in index.index.keys { if case .column(let column) = key { keyed.append(column) } }
-            guard keyed.count == index.index.keys.count, Set(keyed) == wanted else { continue }
-            if index.ordered.predicate == nil { return .index(ordinal) }
-            partials.append(ordinal)
-        }
-        if let premise {
-            for ordinal in partials {
-                if PredicateImplication.implies([premise], predicate: indexes[ordinal].ordered.predicate!) { return .index(ordinal) }
+        guard decorated else { throw noMatch() }
+        let wanted = Set(elements.compactMap(\.column))
+        let expressions = elements.filter { $0.expression != nil }
+        var result: [ConflictArbiter] = []
+        if !relation.table.primaryKey.isEmpty, expressions.isEmpty, Set(relation.table.primaryKey) == wanted { result.append(.primary) }
+        for ordinal in indexes.indices where indexes[ordinal].index.unique && indexes[ordinal].index.kind == 0 {
+            let plan = indexes[ordinal].ordered
+            var keyed: Set<Int> = [], keys: [(ResolvedExpression, TypeDescriptor)] = []
+            for (position, key) in plan.index.keys.enumerated() {
+                if case .column(let column) = key { keyed.insert(column) } else { keys.append((plan.keys[position], plan.types[position])) }
             }
+            guard keyed == wanted else { continue }
+            let elementsMatch = expressions.allSatisfy { element in
+                keys.contains { key in
+                    guard ExpressionIdentity.sameIndexKey(key.0, element.expression!) else { return false }
+                    if let name = element.collation {
+                        guard ExpressionCollation.collatable(key.1.type), (key.1.collation ?? SQLText(validatedUTF8: [67])) == name else { return false }
+                    }
+                    return true
+                }
+            }
+            guard elementsMatch, keys.allSatisfy({ key in expressions.contains { ExpressionIdentity.sameIndexKey(key.0, $0.expression!) } }) else { continue }
+            if let required = plan.predicate {
+                guard let premise, PredicateImplication.implies([premise], predicate: required) else { continue }
+            }
+            result.append(.index(ordinal))
         }
-        throw noMatch()
+        guard !result.isEmpty else { throw noMatch() }
+        return result
     }
     private static func noMatch() -> JedError { JedError("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification") }
     private static let classes: Set<String> = Set(GeneratedSpec.scalars.compactMap {

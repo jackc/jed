@@ -737,7 +737,17 @@ extension SQLParser {
         var constraint: SQLText?; var predicate: SQLExpression?
         if eatSymbol("(") {
             repeat {
-                var column = SQLConflictColumn(name: try identifier())
+                let start = cursor
+                var column: SQLConflictColumn
+                if symbol("(") || isIdentifier() && symbol("(", 1) {
+                    let key: SQLExpression
+                    if eatSymbol("(") { key = try expression(); try expectSymbol(")") } else { key = try primary() }
+                    var inner = key
+                    while case .parenthesized(let child) = inner.kind { inner = child }
+                    if case .column(nil, let name) = inner.kind { column = SQLConflictColumn(name: name) }
+                    else { column = SQLConflictColumn(name: SQLText(validatedUTF8: []), expression: key) }
+                } else { column = SQLConflictColumn(name: try identifier()) }
+                column.position = span(start).position
                 if eat("collate") { column.collation = try quotedCollation() }
                 if isIdentifier() && !["asc", "desc", "nulls"].contains(word()) { column.operatorClass = try identifier() }
                 if eat("asc") { column.descending = false } else if eat("desc") { column.descending = true }

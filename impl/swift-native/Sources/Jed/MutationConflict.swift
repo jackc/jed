@@ -1,6 +1,7 @@
 extension MutationExecutor {
     struct ConflictPlan {
-        let arbiter: ConflictArbiter
+        let arbiters: [ConflictArbiter]
+        var arbiter: ConflictArbiter { arbiters[0] }
         let doNothing: Bool
         let changes: [(Int, ResolvedExpression)]
         let predicate: ResolvedExpression?
@@ -20,7 +21,7 @@ extension MutationExecutor {
             defer { resolver.columns = previousColumns; resolver.referencedColumns = previousReferences }
             resolver.columns = relation.columns(qualifier: alias); resolver.referencedColumns = []
             if syntax.constraint != nil || !syntax.columns.isEmpty { try relation.requireSelect(inputSettings) }
-            arbiter = try ConflictArbiter.resolve(syntax, relation: relation, indexes: indexes, exclusions: exclusions, resolver: resolver)
+            arbiters = try ConflictArbiter.resolve(syntax, relation: relation, indexes: indexes, exclusions: exclusions, resolver: resolver)
             if syntax.doNothing { changes = []; predicate = nil; return }
             if let view = relation.view {
                 var privileges = inputSettings.privileges
@@ -115,7 +116,7 @@ extension MutationExecutor {
         try plan.prepare(relation: relation, context: context)
         let result = MutationResult(command: "INSERT", columns: returning.columns, hasAffectedRows: !returning.present, meter: context.meter)
         var store = snapshot.tables[relation.table.name] ?? relation.store, inserted: [ConflictRow] = [], updated: [ConflictRow] = []
-        var affected: Set<[UInt8]> = [], vacated: Set<[UInt8]> = []
+        var affected = Array(repeating: Set<[UInt8]>(), count: plan.arbiters.count), vacated: Set<[UInt8]> = []
         let compression = CostMeter(resources: context.meter.resources, cancellation: context.meter.cancellation)
         func skipped(_ values: [SQLValue]) throws -> Bool {
             switch plan.arbiter {
@@ -160,8 +161,17 @@ extension MutationExecutor {
             try relation.validateNotNull(Array(relation.types.indices), value: { values[$0] }, context: context)
             try validate(checks, relation: relation, value: { values[$0] }, context: context)
             if try skipped(values) { continue }
-            let key = try plan.arbiter.key(values, relation: relation, indexes: indexes, context: context)
-            let existing = try key.flatMap { try plan.arbiter.existing($0, relation: relation, indexes: indexes, snapshot: read, vacated: vacated) }
+            // The arbiters are visited in order; the first on which the row
+            // conflicts decides (upsert.md §3).
+            let keys = try plan.arbiters.map { try $0.key(values, relation: relation, indexes: indexes, context: context) }
+            var existing: PackedRecord?, affectedConflict = false
+            for ordinal in plan.arbiters.indices {
+                guard let key = keys[ordinal] else { continue }
+                if let old = try plan.arbiters[ordinal].existing(key, relation: relation, indexes: indexes, snapshot: read, vacated: vacated) {
+                    existing = old; break
+                }
+                if affected[ordinal].contains(key) { affectedConflict = true; break }
+            }
             if let old = existing {
                 if plan.doNothing { continue }
                 let oldRow = ScanRecord(old, types: store.tree.types, pager: store.tree.pool?.pager)
@@ -201,9 +211,11 @@ extension MutationExecutor {
                 updated.append(ConflictRow(old: old, record: record, values: changed,
                     prefixes: indexed.map(\.prefix), entries: indexed.map(\.entries)))
                 vacated.insert(old.key)
-                if let key = try plan.arbiter.key(changed, relation: relation, indexes: indexes, context: context) { affected.insert(key) }
+                for ordinal in plan.arbiters.indices {
+                    if let key = try plan.arbiters[ordinal].key(changed, relation: relation, indexes: indexes, context: context) { affected[ordinal].insert(key) }
+                }
             } else {
-                if let key, affected.contains(key) {
+                if affectedConflict {
                     if plan.doNothing { continue }
                     throw JedError("21000", "ON CONFLICT DO UPDATE command cannot affect row a second time")
                 }
@@ -214,7 +226,7 @@ extension MutationExecutor {
                 let indexed = try indexes.map { try $0.row({ values[$0] }, storageKey: record.key) }
                 inserted.append(ConflictRow(old: nil, record: record, values: values,
                     prefixes: indexed.map(\.prefix), entries: indexed.map(\.entries)))
-                if let key { affected.insert(key) }
+                for ordinal in plan.arbiters.indices { if let key = keys[ordinal] { affected[ordinal].insert(key) } }
             }
         }
         let changes = inserted + updated

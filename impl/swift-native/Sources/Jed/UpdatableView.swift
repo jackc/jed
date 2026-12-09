@@ -233,6 +233,15 @@ internal struct UpdatableView {
     }
     /// Only scan-recognized nodes need physical remapping. Other nodes stay
     /// opaque to BaseScanPlan; their execution still uses the original scope.
+    /// An expression over the view's columns, rewritten onto the base table:
+    /// each column denotes its select item, layer by layer.
+    func baseExpression(_ input: ResolvedExpression, level: Int = 0) -> ResolvedExpression {
+        guard level < layers.count else { return input }
+        return PushdownSafety.rewrite(input) { expression, index in
+            guard layers[level].projections.indices.contains(index) else { return expression }
+            return baseExpression(layers[level].projections[index], level: level + 1)
+        }
+    }
     func scanExpression(_ input: ResolvedExpression, level: Int = 0) -> ResolvedExpression {
         var output = input
         switch input.node {

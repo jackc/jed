@@ -397,6 +397,10 @@ internal struct SQLConflict: Sendable {
 }
 internal struct SQLConflictColumn: Sendable {
     var name: SQLText
+    /// An expression element (a bare call or a parenthesized expression); a
+    /// bare column leaves it nil (upsert.md §2).
+    var expression: SQLExpression?
+    var position = 0
     var collation: SQLText?
     var operatorClass: SQLText?
     var descending: Bool?
