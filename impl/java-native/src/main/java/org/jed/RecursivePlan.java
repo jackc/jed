@@ -70,22 +70,41 @@ final class RecursivePlan implements QueryPlan {
         return searchCycle.recursive((SqlParser.Select)term, name, scope);
     }
     private static SqlException invalid(String message) { return new SqlException("42P19", message); }
+    /** The recursive term's reference to the working table; it learns which columns the term reads. */
+    interface Working { void touch(boolean[] mask); }
     private QueryPlan workingReference() {
-        return new QueryPlan() {
+        abstract class Reference implements QueryPlan, Working {}
+        return new Reference() {
             RowSpool.Cursor cursor;
+            boolean[] touched;
+            MemoryAccount account; long copies;
+            public void touch(boolean[] mask) { touched = mask.clone(); }
             public List<String> names() { return names; }
             public List<SqlType> types() { return types; }
             public List<CollationDerivation> collations() { return collations; }
             public Row next(CostMeter meter) {
-                if (cursor == null) cursor = working.cursor();
+                if (cursor == null) { copy(meter); cursor = working.cursor(); }
                 List<SqlValue> values = cursor.next();
                 if (values == null) return null;
                 meter.charge(Costs.CTE_SCAN_ROW); meter.guard(); return new Row(names, values);
             }
-            public void close() { if (cursor != null) cursor.close(); }
+            /** The term takes a copy of the working table, its read columns only (memory.md §5.1). */
+            private void copy(CostMeter meter) {
+                account = meter.memory();
+                try (RowSpool.Cursor rows = working.cursor()) {
+                    List<SqlValue> values;
+                    while ((values = rows.next()) != null) {
+                        long bytes = MemorySchedule.ROW;
+                        for (int c = 0; c < values.size(); c++) bytes = MemoryAccount.add(bytes, touched == null || c < touched.length && touched[c] ? MemoryAccount.value(values.get(c)) : MemorySchedule.VALUE);
+                        account.reserve(bytes); copies += bytes;
+                    }
+                }
+            }
+            public void close() { if (cursor != null) cursor.close(); if (copies != 0) { account.release(copies); copies = 0; } }
         };
     }
     private RowSpool evaluate(QueryPlan plan, CostMeter meter, boolean seed) {
+        if (seen != null) return deduplicate(plan, meter, seed);
         RowSpool next = new RowSpool(types, 0, null, meter.memory());
         try (plan) {
             Row row;
@@ -107,6 +126,49 @@ final class RecursivePlan implements QueryPlan {
             }
             return next;
         } catch (RuntimeException | Error failure) { next.close(); throw failure; }
+    }
+    /**
+     * A UNION (distinct) term (memory.md §5.3 "Recursive UNION dedup drops"): its rows are taken in
+     * the order the term produced them; a duplicate is released at once, and a kept row reserves its
+     * dedup entry, then its result copy, and stays charged as the next working table.
+     */
+    private RowSpool deduplicate(QueryPlan plan, CostMeter meter, boolean seed) {
+        // The term's rows are charged once its plan has closed (and released its own buffers), one at a time.
+        RowSpool term = new RowSpool(types, 0, null, null), next = null;
+        MemoryAccount account = meter.memory(); long held = 0;
+        try {
+            try (plan) {
+                Row row;
+                while ((row = plan.next(meter)) != null) {
+                    List<SqlValue> values = new ArrayList<>();
+                    meter.guard();
+                    for (int i = 0; i < baseWidth; i++) values.add(SqlCasts.cast(row.get(i), types.get(i), meter));
+                    if (searchCycle != null) {
+                        if (!seed) values.addAll(row.values().subList(baseWidth, row.values().size()));
+                        List<SqlValue> generated = searchCycle.apply(values, seed, meter);
+                        if (generated == null) continue;
+                        values = generated;
+                    }
+                    term.append(values);
+                }
+            }
+            try (RowSpool.Cursor cursor = term.cursor()) {
+                List<SqlValue> values;
+                while ((values = cursor.next()) != null) { long bytes = MemoryAccount.row(values); account.reserve(bytes); held += bytes; }
+            }
+            next = new RowSpool(types, 0, null, account);
+            try (RowSpool.Cursor cursor = term.cursor()) {
+                List<SqlValue> values;
+                while ((values = cursor.next()) != null) {
+                    for (SqlValue value : values) meter.charge(MemoryAccount.payload(value) * Costs.HASH_KEY);
+                    meter.guard();
+                    long bytes = MemoryAccount.row(values);
+                    if (!seen.add(values)) { account.release(bytes); held -= bytes; continue; }
+                    account.release(bytes); held -= bytes; next.append(values); result.append(values);
+                }
+            }
+            RowSpool kept = next; next = null; return kept;
+        } finally { if (held != 0) account.release(held); term.close(); if (next != null) next.close(); }
     }
     @Override public List<String> names() { return names; }
     @Override public List<SqlType> types() { return types; }

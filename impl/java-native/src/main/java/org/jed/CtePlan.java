@@ -53,7 +53,10 @@ final class CtePlan implements AutoCloseable {
         if (sideEffectsOnly) throw new SqlException("0A000", "data-modifying CTE has no RETURNING clause");
         if (!materialized) {
             QueryPlan plan = prepared == null ? factory.get() : prepared; prepared = null;
-            return new QueryPlan() {
+            abstract class Reference implements QueryPlan, RecursivePlan.Working {}
+            return new Reference() {
+                public void touch(boolean[] mask) { if (plan instanceof RecursivePlan.Working working) working.touch(mask); }
+
                 public List<String> names() { return names; }
                 public List<SqlType> types() { return types; }
                 public List<CollationDerivation> collations() { return collations; }

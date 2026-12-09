@@ -229,7 +229,7 @@ final class RelationPlanner {
                 public List<ScalarPlan.Binding> bindings() { return List.copyOf(bindings); }
                 public List<String> names() { return bindings.stream().map(ScalarPlan.Binding::name).toList(); }
                 public List<SqlType> types() { return input.types(); }
-                public void touch(boolean[] mask) { }
+                public void touch(boolean[] mask) { if (input instanceof RecursivePlan.Working working) working.touch(mask); }
                 public boolean projectedResult() { return relationBody != null; }
                 public void collect(RowSpool target, CostMeter meter) {
                     if (referencePredicate != null) { RelationPlan.super.collect(target, meter); return; }
