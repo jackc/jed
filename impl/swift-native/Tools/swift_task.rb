@@ -31,6 +31,11 @@ module SwiftNativeTasks
     # The compiler-driven build system needs no Swift Build service IPC; this
     # also makes sandboxed Linux builds independent of local socket permission.
     command.concat(["--build-system", "native"]) if %w[build test run].include?(operation)
+    # `swift test` compiles a release build for `@testable import`; `swift build
+    # --build-tests` does so only in debug, so ask for it explicitly.
+    if operation == "build" && configuration == "release" && extra.include?("--build-tests")
+      command.concat(["-Xswiftc", "-enable-testing"])
+    end
     command.concat(extra)
     [env, command]
   end
