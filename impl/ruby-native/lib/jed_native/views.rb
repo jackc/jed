@@ -440,11 +440,24 @@ module JedNative
           item.merge(expr: rewrite_view_value(item[:expr], plan[:columns], qualifiers, label))
         end
       end
-      previous_checks = @view_write_checks
+      previous_checks, previous_visibility = @view_write_checks, @view_conflict_visibility
       @view_write_checks = plan[:checks].map { |node| compile_source_order_filter(relabel_view_targets(node, label), table_columns(table(plan[:table]), label)) }
+      @view_conflict_visibility =
+        if operation == :insert && statement.dig(:on_conflict, :action) == :update
+          plan[:visibility].map { |name, node| [name, compile_source_order_filter(relabel_view_targets(node, label), table_columns(table(plan[:table]), label))] }
+        end
       yield rewritten
     ensure
-      @view_write_checks = previous_checks
+      @view_write_checks, @view_conflict_visibility = previous_checks, previous_visibility
+    end
+
+    # views.md §15.7: the existing row a DO UPDATE through a view would update must be visible
+    # through every view of the chain, nearest the table first.
+    def validate_view_conflict_visibility(row)
+      (@view_conflict_visibility || []).each do |name, predicate|
+        next if evaluate(predicate, row) == true
+        raise Error.new('55000', %(conflicting row is not visible through view "#{name}"))
+      end
     end
 
     def view_checks_pending?
@@ -471,7 +484,7 @@ module JedNative
         base = table(source[:name])
         input_names = base[:columns].map { |column| column[:name] }
         child = { table: source[:name], columns: input_names.to_h { |name| [name, { kind: :column, name: name, view_target: true }] },
-                  writable: input_names.to_h { |name| [name, name] }, predicate: nil, checks: [], defaults: {} }
+                  writable: input_names.to_h { |name| [name, name] }, predicate: nil, checks: [], visibility: [], defaults: {} }
       end
       aliases = source[:columns] || []
       input_map = input_names.each_with_index.to_h { |name, index| [aliases[index] || name, child[:columns][name]] }
@@ -497,8 +510,9 @@ module JedNative
         condition = view[:check_option] == :local ? predicate : conjunction(child[:predicate], predicate)
         checks << condition if condition
       end
+      visibility = child[:visibility] + (predicate ? [[view[:name], predicate]] : [])
       { table: child[:table], columns: columns, writable: writable,
-        predicate: conjunction(child[:predicate], predicate), checks: checks, defaults: defaults }
+        predicate: conjunction(child[:predicate], predicate), checks: checks, visibility: visibility, defaults: defaults }
     end
 
     def writable_view_column(plan, name)
