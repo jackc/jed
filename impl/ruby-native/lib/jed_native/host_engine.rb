@@ -170,14 +170,75 @@ module JedNative
     end
 
     def validate_type(type, modifier = nil)
-      if (host = host_type(type))
-        if modifier && !host.typmod?
-          raise Error.new('0A000', "a type modifier is not supported for type #{host.name}")
-        end
+      base = type.is_a?(String) ? type.sub(/(\[\])+\z/, '') : type
+      if (host = host_type(base))
+        host_resolve_typmod(host, modifier) if modifier
         return
       end
-      if type.is_a?(String) && type.end_with?('[]') && (host = host_type(type.delete_suffix('[]').sub(/\[\]\z/, '')))
-        return
+      super
+    end
+
+    # --- type modifiers (host-types.md §2.5) ----------------------------------------------------------
+
+    # The typmod of a use written H(m…): typmod_in's, checked, memoized on the modifier hash.
+    def host_resolve_typmod(host, modifier)
+      return nil if modifier.nil?
+      raise Error.new('0A000', "a type modifier is not supported for type #{host.name}") unless host.typmod?
+      return modifier[:host] if modifier.is_a?(Hash) && modifier.key?(:host)
+      mods = modifier.is_a?(Hash) ? [modifier[:precision], modifier[:scale]].compact : Array(modifier).compact
+      typmod = begin
+        host.typmod_in.call(mods)
+      rescue Error
+        raise
+      rescue StandardError
+        raise Error.new('22023', "invalid type modifier for type #{host.name}")
+      end
+      raise Error.new('22023', "invalid type modifier for type #{host.name}") unless typmod.is_a?(Integer)
+      raise Error.new('22023', "typmod_in for type #{host.name} returned a negative typmod") if typmod.negative?
+      host.use_class(typmod)
+      modifier[:host] = typmod if modifier.is_a?(Hash) && !modifier.frozen?
+      typmod
+    end
+
+    def host_column_typmod(column)
+      return nil unless column.is_a?(Hash)
+      mod = column[:type_mod] || column[:typmod]
+      mod.is_a?(Hash) ? mod[:host] : nil
+    end
+
+    # The typmod an expression already has: a column declared with one, or a typmod coercion.
+    def host_expression_typmod(expression, columns)
+      return nil unless expression.is_a?(Expression)
+      case expression.kind
+      when :column then host_column_typmod(columns[expression.value]) if expression.value.is_a?(Integer)
+      when :host_typmod then expression.extra[:typmod]
+      end
+    end
+
+    # typmod_apply over a value (element-wise over an array), one operator_eval per call.
+    def host_apply_typmod(value, host, typmod, explicit, type_name: nil)
+      return nil if value.nil?
+      if value.is_a?(ArrayValue)
+        elements = value.map { |element| host_apply_typmod(element, host, typmod, explicit, type_name: type_name) }
+        return ArrayValue.new(elements, element_type: value.element_type, dimensions: value.dimensions, lower_bounds: value.lower_bounds)
+      end
+      return value unless value.is_a?(HostValue)
+      charge
+      lane = value.lane
+      result = host.typmod_apply.call(lane.is_a?(String) ? lane.dup : lane, typmod, explicit)
+      result = result.b if result.is_a?(String)
+      cls, width = host.use_class(typmod)
+      host.check_lane(result, cls, width, typmod_name: "#{host.name}#{host.typmod_text(typmod)}")
+      host.check_lane(result) if cls == host.cls
+      host.value(result)
+    end
+
+    def introspection_type(column)
+      base = column[:type].to_s.sub(/(\[\])+\z/, '')
+      if (host = host_type(base))
+        typmod = host_column_typmod(column)
+        return column[:type] unless typmod
+        return "#{host.name}#{host.typmod_text(typmod)}#{column[:type].to_s[base.length..]}"
       end
       super
     end
@@ -263,8 +324,13 @@ module JedNative
         return fallback if builtin_cast?(source_name, target_name)
         return host_cast_expression(cast, operand, target_array ? "#{target_name}[]" : target_name, target_array, node)
       end
-      if target_host && node[:type_mod] && !target_host.typmod?
-        raise Error.new('0A000', "a type modifier is not supported for type #{target_name}")
+      if target_host && node[:type_mod]
+        typmod = host_resolve_typmod(target_host, node[:type_mod])
+        inner = compile_host_cast(node.merge(type_mod: nil), columns)
+        inner = compile(inner, columns) unless inner.is_a?(Expression)
+        return inner if host_expression_typmod(inner, columns) == typmod
+        return Expression.new(kind: :host_typmod, type: inner.type, value: target_host, args: [inner],
+                              extra: { typmod: typmod, array: target_array })
       end
       target = target_array ? "#{target_name}[]" : target_name
       text_target = !target_array && %w[text bpchar varchar].include?(target_name)
@@ -278,7 +344,7 @@ module JedNative
         end
       end
       if source_name == target_name
-        return Expression.new(kind: :cast, type: target, args: [operand], extra: node.merge(host_identity: true))
+        return operand if operand.type == target
       end
       if (cast = registered_cast(source_name, target_name))
         return host_cast_expression(cast, operand, target, target_array, node)
@@ -313,6 +379,8 @@ module JedNative
         host_cast_call(function, value)
       when :host_call
         bind_host_result(expression.value, super)
+      when :host_typmod
+        host_apply_typmod(evaluate(expression.args[0], row, group), expression.value, expression.extra[:typmod], true)
       when :binary
         if HOST_VARLEN_COMPARISONS.include?(expression.value) && expression.args.any? { |arg| host_scalar_type?(arg.type) }
           charge
@@ -397,6 +465,12 @@ module JedNative
         if expression.extra.is_a?(Hash) && (op = expression.extra[:operator])
           return "#{op}(#{expression.args.map { |argument| plan_expression(argument) }.join(', ')})"
         end
+      when :host_typmod
+        inner = expression.args[0]
+        inner = inner.args[0] if inner.kind == :cast && inner.extra.is_a?(Hash) && inner.extra[:host_identity]
+        host = expression.value
+        suffix = expression.extra[:array] ? '[]' : ''
+        return "cast(#{plan_expression(inner)} as #{host.name}#{host.typmod_text(expression.extra[:typmod])}#{suffix})"
       when :host_cast
         inner = plan_expression(expression.args[0])
         return expression.extra[:array] ? "array_cast(#{inner})" : "#{expression.value.name}(#{inner})"
@@ -1031,10 +1105,30 @@ module JedNative
 
     def assign(value, column, source = nil)
       if source && (target = column[:type]).is_a?(String) && host_assignable?(Types.normalize(source.type).to_s, target)
-        value = host_convert_value(value, target) unless value.nil?
+        value = host_assign_value(value, Types.normalize(source.type).to_s, target) unless value.nil?
         source = Expression.new(kind: :source, type: target)
       end
-      super(value, column, source)
+      result = super(value, column, source)
+      if !result.nil? && (typmod = host_column_typmod(column)) && (host = host_type(column[:type].to_s.sub(/(\[\])+\z/, '')))
+        result = host_apply_typmod(result, host, typmod, false)
+      end
+      result
+    end
+
+    # A value through the registered cast from its static type (element-wise over an array).
+    def host_assign_value(value, source, target)
+      return nil if value.nil?
+      if source.end_with?('[]')
+        return value unless value.is_a?(ArrayValue)
+        elements = value.map { |element| host_assign_value(element, source[0...-2], target[0...-2]) }
+        return ArrayValue.new(elements, element_type: target[0...-2], dimensions: value.dimensions, lower_bounds: value.lower_bounds)
+      end
+      target_name = target.sub(/\(.*\)\z/, '')
+      return value if value.is_a?(HostValue) && value.type_name == target_name
+      source = value.type_name if value.is_a?(HostValue)
+      cast = registered_cast(source, target_name)
+      return value unless cast
+      host_cast_call(cast.function, value)
     end
 
     def host_assignable?(source, target)
@@ -1053,6 +1147,7 @@ module JedNative
     def fold_admitted?(expression)
       case expression.kind
       when :host_call, :host_cast then expression.value.volatility == :immutable
+      when :host_typmod then true
       when :cast
         type, source = expression.type.to_s, expression.args&.first&.type.to_s
         if host_involved?(type) || host_involved?(source)

@@ -219,6 +219,34 @@ module JedNative
     def leaf(body) = @leaf_key ? @leaf_key.call(body.dup).b : body.b
   end
 
+  # A lane kernel's (or lane step's) failure at row index (extensibility.md §4.2.1).
+  class HostLaneError < StandardError
+    attr_reader :index, :error
+    def initialize(index, error)
+      @index, @error = index, error
+      super(error.respond_to?(:message) ? error.message : error.to_s)
+    end
+  end
+
+  # A host aggregate (extensibility.md §4.2.3): a strict transition step (row or lane), an optional
+  # initial state and final.
+  class HostAggregate
+    attr_reader :name, :args, :state, :result, :step, :lane_step, :initial, :final, :cost, :component_id,
+                :semantic_version
+    def initialize(name:, args:, state:, result:, step: nil, lane_step: nil, initial: nil, final: nil,
+                   order_dependent: false, cost: 1, component_id: nil, semantic_version: 0)
+      @name = String(name).dup.freeze
+      @args = args.map { |type| Types.normalize(type).freeze }.freeze
+      @state, @result = Types.normalize(state).freeze, Types.normalize(result).freeze
+      @step, @lane_step, @initial, @final = step, lane_step, initial, final
+      @order_dependent, @cost = !!order_dependent, cost
+      @component_id = component_id && String(component_id).dup.freeze
+      @semantic_version = semantic_version
+      freeze
+    end
+    def order_dependent? = @order_dependent
+  end
+
   HostCast = Struct.new(:source, :target, :function, :context, keyword_init: true)
   HostOperator = Struct.new(:symbol, :function, :left, :right, keyword_init: true)
 

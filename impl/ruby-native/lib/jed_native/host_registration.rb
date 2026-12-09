@@ -86,6 +86,32 @@ module JedNative
       with(host: @host.with(operators: @host.operators.merge(symbol => (existing + [operator]).freeze)))
     end
 
+    # A host aggregate (extensibility.md §4.2.3).
+    def register_aggregate(aggregate)
+      raise Error.new('22023', 'expected HostAggregate') unless aggregate.is_a?(HostAggregate)
+      name = aggregate.name
+      (aggregate.args + [aggregate.state, aggregate.result]).each do |type|
+        raise Error.new('42704', "type \"#{type}\" does not exist") unless host_type_known?(type)
+      end
+      raise Error.new('22023', "host aggregate #{name}: a negative cost") unless aggregate.cost.is_a?(Integer) && aggregate.cost >= 0
+      raise Error.new('22023', "host aggregate #{name}: no argument types") if aggregate.args.empty?
+      raise Error.new('22023', "host aggregate #{name}: supply one step") unless [aggregate.step, aggregate.lane_step].count(&:itself) == 1
+      if !aggregate.final && aggregate.state != aggregate.result
+        raise Error.new('22023', "host aggregate #{name}: without a final the state type must be the result type")
+      end
+      if aggregate.initial.nil? && aggregate.args.first != aggregate.state
+        raise Error.new('22023', "host aggregate #{name}: without an initial state the first argument must be of the state type")
+      end
+      existing = @host.aggregates.fetch(name, [])
+      if existing.any? { |entry| entry.args == aggregate.args } || @functions.any? { |entry| entry.name == name }
+        raise Error.new('42723', "aggregate #{name} already exists")
+      end
+      if FunctionCatalog::SIGNATURES.key?(name) && !Functions.aggregate?(name)
+        raise Error.new('42723', "function #{name} already exists")
+      end
+      with(host: @host.with(aggregates: @host.aggregates.merge(name => (existing + [aggregate]).freeze)))
+    end
+
     def register_gist_opclass(type_name, opclass)
       type = @host.type(Types.normalize(type_name))
       raise Error.new('42704', "type \"#{type_name}\" does not exist") unless type
