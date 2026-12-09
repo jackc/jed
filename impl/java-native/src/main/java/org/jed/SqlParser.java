@@ -1224,6 +1224,7 @@ final class SqlParser {
     private Expr expression(int minimum, boolean stopSimilar) {
         enter();
         try {
+            int leftStart = at;
             Expr left = primary();
             boolean compared = false;
             while (true) {
@@ -1256,6 +1257,7 @@ final class SqlParser {
                 if (precedence < minimum) break;
                 if (precedence == 35 && compared) throw syntax("comparison operators do not associate");
                 if (precedence == 35) compared = true;
+                int operatorAt = at;
                 at += negated ? 2 : 1;
                 if (op.equals("is")) {
                     boolean not = take("not");
@@ -1281,10 +1283,10 @@ final class SqlParser {
                     expect("(");
                     Statement query = null; List<Expr> values = new ArrayList<>();
                     if (queryStart()) query = readQuery();
-                    else do {
-                        if (values.size() == 1000) throw new SqlException("54001", "IN list exceeds maximum length");
-                        values.add(expression(precedence + 1));
-                    } while (take(","));
+                    else do values.add(expression(precedence + 1)); while (take(","));
+                    // cost.md §7f: each element's `x = v` copies x, so operand tokens × elements is bounded.
+                    if (values.size() >= 2 && (long)(operatorAt - leftStart) * values.size() > 1048576L)
+                        throw new SqlException("54001", "statement too complex: IN list expansion exceeds 1048576");
                     expect(")"); left = new In(left, values, query, negated);
                 } else if (op.equals("like") || op.equals("ilike") || op.equals("similar")) {
                     if (op.equals("similar")) expect("to");
