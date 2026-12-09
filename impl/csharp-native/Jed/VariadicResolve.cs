@@ -16,6 +16,7 @@ internal static class VariadicResolve
         for (var i = 0; i < args.Length; i++)
         {
             var syntax = expression.Args[i]; args[i] = Resolve.Expr(syntax.Op == "variadic" ? syntax.Args[0] : syntax, i < fixedCount ? SqlType.Text : SqlType.Unknown);
+            if (i < fixedCount) args[i] = Resolve.BpcharToText(args[i]);
             if (i < fixedCount && args[i].Type != SqlType.Text) throw new SqlException(SqlStates.UndefinedFunction, "variadic fixed argument requires text");
         }
         if (arrayForm && args[^1].Type.Kind != SqlKind.Array) throw Errors.Type("VARIADIC requires an array");

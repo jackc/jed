@@ -260,7 +260,9 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                     args[i] = Expr(expression.Args[i]); BooleanOperand(args[i]); results.Add(expression.Args[i + 1]);
                 }
                 results.Add(expression.Args[^1]);
-                var unified = Unify(results.ToArray(), adaptFloatLiterals: false);
+                // bpchar.md §5: CASE considers its ELSE result first.
+                var rotated = Unify(results.Skip(results.Count - 1).Concat(results.Take(results.Count - 1)).ToArray(), adaptFloatLiterals: false);
+                var unified = rotated.Skip(1).Append(rotated[0]).ToArray();
                 for (var i = 0; i < unified.Length - 1; i++) args[i * 2 + 1] = unified[i];
                 args[^1] = unified[^1];
                 return Node("case", unified[0].Type, args);
@@ -270,7 +272,10 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             case "~": case "~*": case "!~": case "!~*": return RegexResolve.Binary(expression);
             case "in":
             {
-                var comparisons = expression.Args.Skip(1).Select(argument => Expr(new("=", "", [expression.Args[0], argument]))).ToArray();
+                // bpchar.md §5: a bpchar x reads each text element as bpchar.
+                var bpcharSubject = expression.Args.Length > 1 && Expr(expression.Args[0]).Type == SqlType.Bpchar;
+                var comparisons = expression.Args.Skip(1).Select(argument => Expr(new("=", "", [expression.Args[0],
+                    bpcharSubject && argument.Op is not ("text" or "null" or "parameter") && Expr(argument).Type == SqlType.Text ? new Expression("cast", "bpchar", [argument], Type: new TypeSpec(SqlType.Bpchar)) : argument]))).ToArray();
                 if (comparisons.Length != 0 && comparisons[0].Args[0].Op is "column" or "constant" && comparisons.All(item => item.Op == "=" && item.Args[1].Op == "constant" && Equivalent(item.Args[0], comparisons[0].Args[0])))
                     return new("in_list", SqlType.Boolean, default, new[] { comparisons[0].Args[0] }.Concat(comparisons.Select(item => item.Args[1])).ToArray(), Collation: comparisons[0].Collation);
                 Resolved? combined = null;
@@ -323,6 +328,15 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                     left.Type.Element != right.Type.Element && !(left.Type.Element!.IsInteger() && right.Type.Element!.IsInteger())) throw Errors.Type("incompatible array comparison types");
                 if (left.Type != right.Type && (left.Type.Kind == SqlKind.Enum && right.Type != SqlType.Unknown || right.Type.Kind == SqlKind.Enum && left.Type != SqlType.Unknown))
                     throw new SqlException(SqlStates.UndefinedFunction, $"operator does not exist: {left.Type.Name()} {expression.Op} {right.Type.Name()}");
+                // bpchar.md §5: bpchar against text compares as text, the bpchar side stripped;
+                // a LIKE subject keeps its padding (bpcharlike), its pattern is a text slot.
+                if (expression.Op is "=" or "<>" or "!=" or "<" or "<=" or ">" or ">=" or "distinct" or "not_distinct" && (left.Type == SqlType.Bpchar) != (right.Type == SqlType.Bpchar) && (left.Type == SqlType.Text || right.Type == SqlType.Text))
+                { left = BpcharToText(left); right = BpcharToText(right); }
+                if (expression.Op is "like" or "ilike")
+                {
+                    if (left.Type == SqlType.Bpchar) left = PaddedText(left);
+                    right = BpcharToText(right);
+                }
                 var common = Common(left.Type, right.Type);
                 if (common.Kind is SqlKind.Array or SqlKind.Composite)
                 {
@@ -395,8 +409,12 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             if (target == SqlType.Text && inner.Type == SqlType.Text && targetSpec.Length is null) return inner;
             return new("cast", target, default, [inner], Target: targetSpec);
         }
-    internal static bool ReadsStringLiteral(SqlType type) => type.Kind is SqlKind.Text or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Array or SqlKind.Range or SqlKind.Enum;
+    internal static bool ReadsStringLiteral(SqlType type) => type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Array or SqlKind.Range or SqlKind.Enum;
 
+    // bpchar.md §5, §11: the implicit bpchar → text cast (strips trailing spaces), one cast node.
+    internal static Resolved BpcharToText(Resolved value) => value.Type == SqlType.Bpchar ? CollationRules.Derive(new Resolved("cast", SqlType.Text, default, [value], Target: new(SqlType.Text))) : value;
+    // A bpchar read as text with its padding kept (LIKE / regex subject): one cast charge.
+    internal static Resolved PaddedText(Resolved value) => value.Type == SqlType.Bpchar ? CollationRules.Derive(new Resolved("bpchar_padded", SqlType.Text, default, [value])) : value;
     internal static Resolved Adapt(Expression source, Resolved resolved, SqlType hint)
     {
         if (source.Op is "integer" or "decimal" or "text" or "null" or "parameter") return Expr(source, hint);
@@ -449,6 +467,8 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         if (left == SqlType.Unknown) return right;
         if (right == SqlType.Unknown) return left;
         if (left == right) return left;
+        // bpchar.md §5: text and bpchar cast implicitly both ways; the first input's type wins.
+        if (left.Kind is SqlKind.Text or SqlKind.Bpchar && right.Kind is SqlKind.Text or SqlKind.Bpchar) return left;
         if (left.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range || right.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range) return OpenValue.Common(left, right);
         if (left.IsInteger() && right.IsInteger()) return SqlTypes.Fact(left).Rank >= SqlTypes.Fact(right).Rank ? left : right;
         if (left == SqlType.Decimal && right.IsInteger() || right == SqlType.Decimal && left.IsInteger()) return SqlType.Decimal;
@@ -470,7 +490,9 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         common = values.Aggregate(common, (type, value) => Common(type, value.Type));
         if (common == SqlType.Unknown) common = SqlType.Text;
         for (var i = 0; i < values.Length; i++) if (expressions[i].Op == "parameter" && common != SqlType.Unknown) values[i] = Expr(expressions[i], common);
-        return values.Select(v => v.Type == common ? v : Node(v.Type == SqlType.F32 && common == SqlType.F64 ? "float_widen" : "promote", common, v)).ToArray();
+        return values.Select(v => v.Type == common ? v : v.Type.Kind is SqlKind.Text or SqlKind.Bpchar && common.Kind is SqlKind.Text or SqlKind.Bpchar
+            ? CollationRules.Derive(new Resolved("cast", common, default, [v], Target: new(common)))
+            : Node(v.Type == SqlType.F32 && common == SqlType.F64 ? "float_widen" : "promote", common, v)).ToArray();
     }
     private static void BooleanOperand(Resolved value)
     {
@@ -489,6 +511,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
     internal static SqlValue ParseText(string text, SqlType target)
     {
         if (target == SqlType.Jsonpath) return SqlValue.Jsonpath(SqlJsonPath.Parse(text));
+        if (target == SqlType.Bpchar) return SqlValue.Bpchar(text);
         if (target.Kind == SqlKind.Enum) return target.EnumLabels!.Parse(text);
         if (target.Kind is SqlKind.Array or SqlKind.Range or SqlKind.Composite) return OpenInput.Parse(text, target);
         if (target == SqlType.Json) return SqlValue.Json(text);
@@ -526,6 +549,9 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
     {
         if (value.IsNull) return SqlValue.Null(target);
         if (value.Type == target) return value;
+        if (value.Type == SqlType.Bpchar && target.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range))
+            return target == SqlType.Text ? SqlValue.Text(value.ComparableText()) : Cast(SqlValue.Text(value.AsText()), target);
+        if (target == SqlType.Bpchar && value.Type.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range)) return SqlValue.Bpchar(value.Type == SqlType.Text ? value.AsText() : value.ToString());
         if (value.Type.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range || target.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range) return OpenValue.Cast(value, target);
         if (target.Kind == SqlKind.Enum) return value.Type == SqlType.Text ? target.EnumLabels!.Parse(value.AsText()) : throw new SqlException(SqlStates.CannotCoerce, $"cannot cast type {value.Type.Name()} to {target.Name()}");
         if (value.Type == SqlType.Json && target == SqlType.Jsonb) return SqlValue.Jsonb(JsonInput.Parse(value.AsJsonText()));
@@ -566,7 +592,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
     {
         if (value.IsNull || spec.Length is not { } length) return;
         if (value.Type.Kind == SqlKind.Array) { foreach (var item in value.AsArray().Values) CheckVarchar(item, spec); return; }
-        if (value.Type == SqlType.Text && value.AsText().EnumerateRunes().Skip(length).Any(rune => rune.Value != 32))
+        if (value.Type.Kind is SqlKind.Text or SqlKind.Bpchar && value.AsText().EnumerateRunes().Skip(length).Any(rune => rune.Value != 32))
             throw new SqlException(SqlStates.StringDataRightTruncation, "value exceeds varchar length");
     }
     internal static bool HasModifier(TypeSpec spec) => spec.Precision is not null || spec.Scale is not null || spec.Length is not null || spec.IntervalFields != 0;
@@ -584,6 +610,12 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             return SqlValue.Timestamp(TemporalValue.RoundTimestamp(value.AsTimestamp(), timePrecision), value.Type == SqlType.Timestamptz);
         if (value.Type == SqlType.Decimal && spec.Precision is {} precision)
             return SqlValue.Decimal(value.AsDecimal().Coerce(precision, spec.Scale ?? 0));
+        if (value.Type == SqlType.Bpchar && spec.Length is {} width)
+        {
+            var runes = value.AsText().EnumerateRunes().Count();
+            if (runes == width) return value;
+            return SqlValue.Bpchar(runes > width ? string.Concat(value.AsText().EnumerateRunes().Take(width).Select(r => r.ToString())) : value.AsText() + new string(' ', width - runes));
+        }
         if (value.Type == SqlType.Text && spec.Length is {} length)
             return SqlValue.Text(string.Concat(value.AsText().EnumerateRunes().Take(length).Select(r => r.ToString())));
         return value;

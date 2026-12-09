@@ -22,6 +22,7 @@ internal static class TextConcat
             catch (SqlException error) when (error.SqlState == SqlStates.DatatypeMismatch) { throw Missing(); }
             throw Missing();
         }
+        left = Jed.Resolve.BpcharToText(left); right = Jed.Resolve.BpcharToText(right);
         static bool TypedText(Expression syntax, Resolved value) => syntax.Op is not ("text" or "null" or "parameter") && value.Type == SqlType.Text;
         var special = left.Type == SqlType.Jsonb || right.Type == SqlType.Jsonb ? SqlType.Jsonb : left.Type == SqlType.Bytea || right.Type == SqlType.Bytea ? SqlType.Bytea : SqlType.Unknown;
         if (special != SqlType.Unknown && !TypedText(leftSyntax, left) && !TypedText(rightSyntax, right))

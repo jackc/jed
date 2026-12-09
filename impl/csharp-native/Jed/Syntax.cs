@@ -279,6 +279,10 @@ internal sealed partial class Parser
             var name = Name();
             if (!quoted && name == "double" && Eat("precision")) name += " precision";
             if (!quoted && name == "character" && Eat("varying")) name += " varying";
+            // bpchar.md §1: the char keywords; a typed literal without a length is unbounded.
+            if (!quoted && name == "national" && (Is("char") || Is("character"))) { Take(); name = "nchar"; }
+            if (!quoted && name is "char" or "nchar" && Eat("varying")) name = "varchar";
+            if (!quoted && name is "char" or "character" or "nchar" && (token.Kind == TokenKind.String || Is("(") && TypedLiteralModifierLength() > 0)) name = "bpchar";
             if (!quoted && name == "timestamp" && (Is("with") || Is("without")))
             {
                 var withZone = Eat("with"); if (!withZone) Expect("without"); Expect("time"); Expect("zone");
@@ -521,6 +525,13 @@ internal sealed partial class Parser
         var name = Name();
         if (!quoted && name == "character" && Eat("varying")) name += " varying";
         if (!quoted && name == "double" && Eat("precision")) name += " precision";
+        var bpchar = false;
+        if (!quoted && name == "national") { if (!Eat("char")) Expect("character"); name = "nchar"; }
+        if (!quoted && name is "char" or "character" or "nchar")
+        {
+            if (Eat("varying")) name = "varchar";
+            else { name = "bpchar"; bpchar = true; }
+        }
         if (Eat("("))
         {
             var modifiers = new List<string>();
@@ -532,6 +543,7 @@ internal sealed partial class Parser
             } while (Eat(","));
             Expect(")"); name += "(" + string.Join(',', modifiers) + ")";
         }
+        else if (bpchar) name = "bpchar(1)";
         if (name.StartsWith("timestamp", StringComparison.Ordinal) && (Is("with") || Is("without")))
         {
             var withZone = Eat("with"); if (!withZone) Expect("without"); Expect("time"); Expect("zone");

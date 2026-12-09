@@ -138,6 +138,7 @@ internal static class AggregateResolve
                 var name = expression.Text;
                 if (argument is null && (expression.AggregateOrder is { Length: > 0 } || expression.Op == "call_distinct")) throw Errors.Syntax("star aggregate cannot use DISTINCT or ORDER BY");
                 if (argument is null && name != "count") throw new SqlException(SqlStates.UndefinedFunction, "star requires count");
+                if (name == "string_agg" && argument is not null) argument = Resolve.BpcharToText(argument);
                 var type = argument?.Type ?? SqlType.Unknown;
                 if (name is "min" or "max" || expression.Op == "call_distinct") Resolve.RequireOrderable(type);
                 if (name is "sum" or "avg" && !type.IsNumeric()) throw new SqlException(SqlStates.UndefinedFunction, "numeric aggregate argument required");
@@ -151,7 +152,7 @@ internal static class AggregateResolve
                     argument = Resolve.Adapt(expression.Args[0], argument!, type);
                 }
                 if (name == "string_agg" && type.Kind is not (SqlKind.Text or SqlKind.Bytea)) throw new SqlException(SqlStates.UndefinedFunction, "string_agg requires text or bytea");
-                var extra = expression.Args.Skip(1).Select(arg => Resolve.Expr(arg, name == "string_agg" ? type : SqlType.Unknown)).ToArray();
+                var extra = expression.Args.Skip(1).Select(arg => name == "string_agg" ? Resolve.BpcharToText(Resolve.Expr(arg, type)) : Resolve.Expr(arg)).ToArray();
                 if ((AggregateMoments.Single(name) || AggregateMoments.Pair(name)) && (!type.IsNumeric() || extra.Any(arg => !arg.Type.IsNumeric())))
                     throw new SqlException(SqlStates.UndefinedFunction, "statistical aggregate requires numeric arguments");
                 if (name == "string_agg" && (type.Kind is not (SqlKind.Text or SqlKind.Bytea) || extra[0].Type != type)) throw new SqlException(SqlStates.UndefinedFunction, "string_agg requires matching text or bytea inputs");

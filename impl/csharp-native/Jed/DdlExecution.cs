@@ -75,6 +75,8 @@ internal static partial class StatementExecution
             throw new SqlException(SqlStates.CannotCoerce, "record value cannot be assigned to this composite type");
         if (source != target && source != SqlType.Unknown && !(source == SqlType.F32 && target == SqlType.F64) &&
             !(source == SqlType.Jsonb && target == SqlType.Json) &&
+            !(source.Kind is SqlKind.Text or SqlKind.Bpchar && target.Kind is SqlKind.Text or SqlKind.Bpchar) &&
+            !(source.Kind == SqlKind.Array && target.Kind == SqlKind.Array && source.Element!.Kind is SqlKind.Text or SqlKind.Bpchar && target.Element!.Kind is SqlKind.Text or SqlKind.Bpchar) &&
             !(source.IsInteger() && (target.IsInteger() || target == SqlType.Decimal)))
             throw Errors.Type($"cannot assign {source.Name()} to {target.Name()}");
     }

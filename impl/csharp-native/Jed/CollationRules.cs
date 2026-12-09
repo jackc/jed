@@ -20,15 +20,15 @@ internal static class CollationRules
             if (work != 0) { meter?.Charge(work * Costs.SortKey); meter?.Guard(); }
             return new(value, null);
         }
-        var values = value.Type == SqlType.Text ? new[] { value } : value.AsArray().Values;
+        var values = value.Type.Kind is SqlKind.Text or SqlKind.Bpchar ? new[] { value } : value.AsArray().Values;
         foreach (var element in values)
         {
             if (element.IsNull) continue;
-            meter?.Charge(element.AsText().EnumerateRunes().Count() * Costs.Collate); meter?.Guard();
+            meter?.Charge(element.ComparableText().EnumerateRunes().Count() * Costs.Collate); meter?.Guard();
         }
         return new(value, KeyEncoding.Encode(value, collation: table));
     }
-    internal static bool Collatable(SqlType type) => type == SqlType.Text || type.Kind == SqlKind.Array && type.Element == SqlType.Text;
+    internal static bool Collatable(SqlType type) => type.Kind is SqlKind.Text or SqlKind.Bpchar || type.Kind == SqlKind.Array && type.Element!.Kind is SqlKind.Text or SqlKind.Bpchar;
     internal static CollationDerivation? Merge(IEnumerable<Resolved> expressions) => Merge(expressions.Where(expression => Collatable(expression.Type)).Select(expression => expression.Collation));
     internal static CollationDerivation? Merge(IEnumerable<CollationDerivation?> derivations)
     {
@@ -71,10 +71,11 @@ internal static class CollationRules
         var table = Require(derivation)?.Table;
         if (table is null || !Collatable(left.Type)) return Evaluate.Compare(left, right, meter);
         if (left.IsNull || right.IsNull) return left.IsNull == right.IsNull ? 0 : left.IsNull ? 1 : -1;
-        if (left.Type == SqlType.Text)
+        if (left.Type.Kind is SqlKind.Text or SqlKind.Bpchar)
         {
-            meter?.Charge((left.AsText().EnumerateRunes().Count() + (long)right.AsText().EnumerateRunes().Count()) * Costs.Collate); meter?.Guard();
-            return table.SortKey(left.AsText()).AsSpan().SequenceCompareTo(table.SortKey(right.AsText()));
+            var first = left.ComparableText(); var second = right.ComparableText();
+            meter?.Charge((first.EnumerateRunes().Count() + (long)second.EnumerateRunes().Count()) * Costs.Collate); meter?.Guard();
+            return table.SortKey(first).AsSpan().SequenceCompareTo(table.SortKey(second));
         }
         var a = left.AsArray(); var b = right.AsArray();
         for (var i = 0; i < Math.Min(a.Count, b.Count); i++) { var order = Compare(a.Values[i], b.Values[i], derivation, meter); if (order != 0) return order; }

@@ -137,7 +137,7 @@ internal static class ScalarFunctions
             return SqlValue.Text(new Rune((int)cp).ToString());
         }
         if (name == "to_hex") return SqlValue.Text(unchecked((ulong)args[0].AsInteger()).ToString("x", CultureInfo.InvariantCulture));
-        if (args.Length > 0 && args[0].Type == SqlType.Text) return TextFunctions.Call(name, args, meter);
+        if (args.Length > 0 && args[0].Type.Kind is SqlKind.Text or SqlKind.Bpchar) return TextFunctions.Call(name, args, meter);
         throw Errors.Unsupported($"function {name}");
     }
 }

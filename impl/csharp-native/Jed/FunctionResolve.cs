@@ -84,6 +84,8 @@ internal static class FunctionResolve
                     var type = Initial(args[i]).Type;
                     if (Matches(type, family)) continue;
                     if (type.IsInteger() && family == "decimal") { score++; continue; }
+                    // bpchar.md §7: a bpchar argument reaches a text slot through the stripping cast.
+                    if (type == SqlType.Bpchar && family == "text") { score += 3; continue; }
                     if (args[i].Op is "integer" or "decimal" && family == "float") { score += 2; continue; }
                     valid = false; break;
                 }
@@ -113,6 +115,7 @@ internal static class FunctionResolve
             resolved[i] = arg.Op is "null" or "text" or "parameter" or "integer" or "decimal"
                 ? Resolve.Expr(arg, hint)
                 : Resolve.Adapt(arg, Initial(arg), hint);
+            if (family == "text" && resolved[i].Type == SqlType.Bpchar) resolved[i] = Resolve.BpcharToText(resolved[i]);
             if (family == "decimal" && resolved[i].Type.IsInteger())
                 resolved[i] = new("promote", SqlType.Decimal, default, [resolved[i]]);
         }

@@ -11,7 +11,7 @@ public readonly partial struct SqlValue
     private readonly object? payload;
     // Text has no numeric payload. Share that slot with its cached UTF-8 size
     // so an immutable value occupies three words without boxing scalar bits.
-    internal int TextBytes => type?.Kind is SqlKind.Text or SqlKind.Json or SqlKind.Jsonpath ? (int)integer : 0;
+    internal int TextBytes => type?.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Json or SqlKind.Jsonpath ? (int)integer : 0;
     private readonly SqlType? type;
     public SqlType Type => type ?? SqlType.Unknown;
     public bool IsNull => type is null || ReferenceEquals(payload, NullPayload);
@@ -22,7 +22,7 @@ public readonly partial struct SqlValue
     private SqlValue(SqlType type, bool present, long integer = 0, int textBytes = 0, object? payload = null)
     {
         this.type = type;
-        this.integer = type.Kind is SqlKind.Text or SqlKind.Json or SqlKind.Jsonpath ? textBytes : integer;
+        this.integer = type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Json or SqlKind.Jsonpath ? textBytes : integer;
         this.payload = present ? payload : NullPayload;
     }
 
@@ -126,6 +126,16 @@ public readonly partial struct SqlValue
         return new(SqlType.Text, true, payload: value, textBytes: bytes);
     }
 
+    // bpchar.md §2: a blank-padded string; it keeps its padding, and compares stripped.
+    public static SqlValue Bpchar(string value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        return new(SqlType.Bpchar, true, payload: value, textBytes: TextEncoding.ByteCount(value));
+    }
+    internal static string StripPadding(string value) => value.TrimEnd(' ');
+    // The string a comparison, key or text conversion reads: a bpchar's stripped value.
+    internal string ComparableText() => Type.Kind == SqlKind.Bpchar ? StripPadding(AsText()) : AsText();
+
     public long AsInteger()
     {
         RequireValue();
@@ -141,7 +151,7 @@ public readonly partial struct SqlValue
     public string AsText()
     {
         RequireValue();
-        if (Type != SqlType.Text) throw Errors.Type("value is not text");
+        if (Type.Kind is not (SqlKind.Text or SqlKind.Bpchar)) throw Errors.Type("value is not text");
         return (string)payload!;
     }
     private void RequireValue()
@@ -152,7 +162,7 @@ public readonly partial struct SqlValue
     public override string ToString() => IsNull ? "NULL" : Type.Kind switch
     {
         SqlKind.Boolean => integer == 0 ? "false" : "true",
-        SqlKind.Text or SqlKind.Json => (string)payload!,
+        SqlKind.Text or SqlKind.Bpchar or SqlKind.Json => (string)payload!,
         SqlKind.Jsonpath => ((SqlJsonPath)payload!).Text,
         SqlKind.Jsonb => ((SqlJsonNode)payload!).ToString(),
         SqlKind.Decimal => ((ExactDecimal)payload!).ToString(),

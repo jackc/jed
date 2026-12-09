@@ -20,7 +20,7 @@ internal static class RegexResolve
     }
     internal static Resolved Binary(Expression expression)
     {
-        var args = expression.Args.Select(arg => Resolve.Expr(arg, SqlType.Text)).ToArray();
+        var args = expression.Args.Select((arg, index) => index == 0 ? Resolve.PaddedText(Resolve.Expr(arg, SqlType.Text)) : Resolve.BpcharToText(Resolve.Expr(arg, SqlType.Text))).ToArray();
         if (args.Any(arg => arg.Type != SqlType.Text)) throw Errors.Type("regular expression operands require text");
         var flags = expression.Op.EndsWith('*') ? "i" : "";
         return new("regex", SqlType.Boolean, default, args, expression.Op, Regex: Descriptor(expression.Op, args, -1, flags, expression.Context?.Unicode));

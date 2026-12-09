@@ -48,7 +48,7 @@ internal static class StoredValues
 {
     internal static byte TypeCode(SqlType type) => type.Kind switch
     {
-        SqlKind.I16 => 1, SqlKind.I32 => 2, SqlKind.I64 => 3, SqlKind.Text => 4, SqlKind.Boolean => 5,
+        SqlKind.I16 => 1, SqlKind.I32 => 2, SqlKind.I64 => 3, SqlKind.Text => 4, SqlKind.Boolean => 5, SqlKind.Bpchar => 23,
         SqlKind.Decimal => 6, SqlKind.Bytea => 7, SqlKind.Uuid => 8, SqlKind.Timestamp => 9, SqlKind.Timestamptz => 10,
         SqlKind.Interval => 11, SqlKind.F64 => 12, SqlKind.F32 => 13, SqlKind.Composite => 14, SqlKind.Array => 15,
         SqlKind.Date => 16, SqlKind.Range => 17, SqlKind.Json => 18, SqlKind.Jsonb => 19, SqlKind.Jsonpath => 20,
@@ -60,7 +60,7 @@ internal static class StoredValues
         1 => SqlType.I16, 2 => SqlType.I32, 3 => SqlType.I64, 4 => SqlType.Text, 5 => SqlType.Boolean,
         6 => SqlType.Decimal, 7 => SqlType.Bytea, 8 => SqlType.Uuid, 9 => SqlType.Timestamp, 10 => SqlType.Timestamptz,
         11 => SqlType.Interval, 12 => SqlType.F64, 13 => SqlType.F32, 16 => SqlType.Date,
-        18 => SqlType.Json, 19 => SqlType.Jsonb, 20 => SqlType.Jsonpath,
+        18 => SqlType.Json, 19 => SqlType.Jsonb, 20 => SqlType.Jsonpath, 23 => SqlType.Bpchar,
         _ => throw StorageFormat.Corrupt("invalid scalar type code")
     };
     internal static int Width(TypeSpec spec) => spec.Type.Kind == SqlKind.Decimal && spec.Precision is > 0 and <= 18
@@ -92,7 +92,7 @@ internal static class StoredValues
             case SqlKind.F64:
                 writer.U64(double.IsNaN(value.AsFloat()) ? 0x7ff8000000000000UL : BitConverter.DoubleToUInt64Bits(value.AsFloat())); return;
             case SqlKind.Boolean: writer.Byte(value.AsBoolean() ? (byte)1 : (byte)0); return;
-            case SqlKind.Text: writer.String(value.AsText()); return;
+            case SqlKind.Text or SqlKind.Bpchar: writer.String(value.AsText()); return;
             case SqlKind.Json: writer.String(value.AsJsonText()); return;
             case SqlKind.Jsonpath: writer.String(value.AsJsonpath().Text); return;
             case SqlKind.Jsonb: JsonCodec.Write(writer, value.AsJsonb()); return;
@@ -134,6 +134,7 @@ internal static class StoredValues
             case SqlKind.Boolean:
                 return reader.Byte() switch { 0 => SqlValue.Boolean(false), 1 => SqlValue.Boolean(true), _ => throw StorageFormat.Corrupt("invalid boolean") };
             case SqlKind.Text: return SqlValue.Text(reader.String());
+            case SqlKind.Bpchar: return SqlValue.Bpchar(reader.String());
             case SqlKind.Json: return SqlValue.StoredJson(reader.String());
             case SqlKind.Jsonpath: return SqlValue.Jsonpath(SqlJsonPath.Parse(reader.String()));
             case SqlKind.Jsonb: return SqlValue.Jsonb(JsonCodec.Read(ref reader));
@@ -166,7 +167,7 @@ internal static class StoredValues
             var number = value.AsDecimal().Coerce(spec.Precision!.Value, spec.Scale!.Value);
             return KeyEncoding.Integer(number.ToUnscaledInt64(spec.Scale.Value), Width(spec));
         }
-        if (spec.Type.Kind is SqlKind.Text or SqlKind.Bytea or SqlKind.Json)
+        if (spec.Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Json)
         {
             var content = spec.Type == SqlType.Bytea ? value.AsBytes() : TextEncoding.Utf8.GetBytes(spec.Type == SqlType.Json ? value.AsJsonText() : value.AsText());
             return [5, .. content];
@@ -183,8 +184,8 @@ internal static class StoredValues
     {
         if (spec.Type == SqlType.Decimal && Width(spec) > 0)
             return SqlValue.Decimal(ExactDecimal.FromUnscaled(KeyEncoding.ReadInteger(bytes), spec.Scale!.Value));
-        if (spec.Type.Kind is SqlKind.Text or SqlKind.Bytea or SqlKind.Json && bytes.Length > 0 && bytes[0] == 5)
-            return spec.Type == SqlType.Bytea ? SqlValue.OwnedBytes(bytes[1..].ToArray()) : spec.Type == SqlType.Json ? SqlValue.StoredJson(WireReader.Utf8(bytes[1..])) : SqlValue.Text(WireReader.Utf8(bytes[1..]));
+        if (spec.Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Json && bytes.Length > 0 && bytes[0] == 5)
+            return spec.Type == SqlType.Bytea ? SqlValue.OwnedBytes(bytes[1..].ToArray()) : spec.Type == SqlType.Json ? SqlValue.StoredJson(WireReader.Utf8(bytes[1..])) : spec.Type == SqlType.Bpchar ? SqlValue.Bpchar(WireReader.Utf8(bytes[1..])) : SqlValue.Text(WireReader.Utf8(bytes[1..]));
         var reader = new WireReader(bytes);
         var value = Width(spec) > 0 ? ReadBody(ref reader, spec.Type) : Decode(ref reader, spec.Type);
         reader.Finish(); return value;
@@ -254,7 +255,7 @@ internal static class KeyEncoding
                     writer.U64((bits64 & 0x8000000000000000UL) != 0 ? ~bits64 : bits64 ^ 0x8000000000000000UL); break;
                 case SqlKind.Boolean: writer.Byte(value.AsBoolean() ? (byte)1 : (byte)0); break;
                 case SqlKind.Uuid: writer.Bytes(value.ByteSpan); break;
-                case SqlKind.Text: if (collation is null) Escape(writer, TextEncoding.Utf8.GetBytes(value.AsText())); else writer.Bytes(collation.SortKey(value.AsText())); break;
+                case SqlKind.Text or SqlKind.Bpchar: if (collation is null) Escape(writer, TextEncoding.Utf8.GetBytes(value.ComparableText())); else writer.Bytes(collation.SortKey(value.ComparableText())); break;
                 case SqlKind.Bytea: Escape(writer, value.ByteSpan); break;
                 case SqlKind.Decimal: writer.Bytes(Decimal(value.AsDecimal())); break;
                 case SqlKind.Array or SqlKind.Composite or SqlKind.Range: OpenCodec.Key(writer, value, collation); break;

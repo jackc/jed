@@ -149,7 +149,7 @@ public readonly partial struct SqlValue
         return Type.Kind switch
         {
             SqlKind.I16 or SqlKind.I32 or SqlKind.I64 => (object)AsInteger(), SqlKind.Boolean => (object)AsBoolean(),
-            SqlKind.F32 => (object)(float)AsFloat(), SqlKind.F64 => (object)AsFloat(), SqlKind.Text => (object)AsText(),
+            SqlKind.F32 => (object)(float)AsFloat(), SqlKind.F64 => (object)AsFloat(), SqlKind.Text or SqlKind.Bpchar => (object)AsText(),
             SqlKind.Bytea => (object)AsBytes(), SqlKind.Uuid => (object)new Guid(ByteSpan, bigEndian: true),
             SqlKind.Decimal => (object)AsDecimal(), SqlKind.Interval => (object)AsInterval(), SqlKind.Array => (object)AsArray(),
             SqlKind.Range => (object)AsRange(), SqlKind.Composite => (object)AsComposite(), _ => (object)this

@@ -55,7 +55,7 @@ internal static partial class Evaluate
             return best;
         }
         var left = Expr(expression.Args[0], meter, filter && expression.Op == "and", row);
-        if (expression.Op is "stable_date" or "extract" or "cast" or "is_boolean" or "is_null" or "is_not_null" or "not" or "neg")
+        if (expression.Op is "stable_date" or "extract" or "cast" or "bpchar_padded" or "is_boolean" or "is_null" or "is_not_null" or "not" or "neg")
             return Unary(expression, left, meter);
         if (expression.Op == "and" && ((!left.IsNull && !left.AsBoolean()) || filter && left.IsNull)) return left;
         if (expression.Op == "or" && !left.IsNull && left.AsBoolean()) return left;
@@ -155,6 +155,7 @@ internal static partial class Evaluate
         switch (expression.Op)
         {
             case "stable_date": return TemporalText.Date(left.AsText(), meter);
+            case "bpchar_padded": return left.IsNull ? SqlValue.Null(SqlType.Text) : SqlValue.Text(left.AsText());
             case "extract": return TemporalFunctions.Extract(expression.Text, left, meter);
             case "cast":
                 var cast = TemporalText.Cast(left, expression.Type, meter);
@@ -228,7 +229,7 @@ internal static partial class Evaluate
             if (left.Type == SqlType.Bytea) { meter?.Charge(Math.Max(0, Math.Min(left.ByteSpan.Length, right.ByteSpan.Length) - 1)); meter?.Guard(); }
             return left.ByteSpan.SequenceCompareTo(right.ByteSpan);
         }
-        var a = left.AsText(); var b = right.AsText();
+        var a = left.ComparableText(); var b = right.ComparableText();
         if (meter is not null)
         {
             var aLength = 0; var bLength = 0;

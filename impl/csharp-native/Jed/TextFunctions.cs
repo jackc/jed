@@ -12,7 +12,8 @@ internal static class TextFunctions
         string result;
         switch (name)
         {
-            case "length": case "char_length": case "character_length": return SqlValue.Integer(runes.Length, SqlType.I32);
+            case "length": case "char_length": case "character_length":
+                return SqlValue.Integer(args[0].Type == SqlType.Bpchar ? args[0].ComparableText().EnumerateRunes().Count() : runes.Length, SqlType.I32);
             case "octet_length": return SqlValue.Integer(args[0].TextBytes, SqlType.I32);
             case "bit_length": return SqlValue.Integer(args[0].TextBytes * 8L, SqlType.I32);
             case "ascii": return SqlValue.Integer(runes.Length == 0 ? 0 : runes[0].Value, SqlType.I32);

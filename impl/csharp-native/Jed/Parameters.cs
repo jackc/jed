@@ -43,6 +43,7 @@ internal sealed class ParameterSlot(int index)
             };
         if (value.Type.Kind == SqlKind.Array && target.Kind == SqlKind.Array && value.AsArray().Count == 0)
             return SqlValue.Array(new(target.Element!, []));
+        if (value.Type == SqlType.Text && target == SqlType.Bpchar) return SqlValue.Bpchar(value.AsText());
         if (value.Type == SqlType.Text && target.Kind is SqlKind.Text or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval or SqlKind.Array or SqlKind.Range or SqlKind.Composite or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath) return TemporalText.Parse(value.AsText(), target, temporal);
         if (value.Type == target) return value;
         if (value.Type.IsInteger() && (target.IsInteger() || target == SqlType.Decimal) || value.Type == SqlType.F32 && target == SqlType.F64 || target.IsFloat() && (value.Type.IsInteger() || value.Type == SqlType.Decimal))

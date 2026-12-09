@@ -10,7 +10,7 @@ internal static class ScratchValues
         if (value.IsNull) return;
         switch (value.Type.Kind)
         {
-            case SqlKind.Text: Blob(writer, TextEncoding.Utf8.GetBytes(value.AsText())); return;
+            case SqlKind.Text or SqlKind.Bpchar: Blob(writer, TextEncoding.Utf8.GetBytes(value.AsText())); return;
             case SqlKind.Bytea: Blob(writer, value.ByteSpan); return;
             case SqlKind.Json: Blob(writer, TextEncoding.Utf8.GetBytes(value.AsJsonText())); return;
             case SqlKind.Jsonpath: Blob(writer, TextEncoding.Utf8.GetBytes(value.AsJsonpath().Text)); return;
@@ -38,6 +38,7 @@ internal static class ScratchValues
         switch (type.Kind)
         {
             case SqlKind.Text: return SqlValue.Text(WireReader.Utf8(Blob(ref reader)));
+            case SqlKind.Bpchar: return SqlValue.Bpchar(WireReader.Utf8(Blob(ref reader)));
             case SqlKind.Bytea: return SqlValue.Bytes(Blob(ref reader));
             case SqlKind.Json: return SqlValue.StoredJson(WireReader.Utf8(Blob(ref reader)));
             case SqlKind.Jsonpath: return SqlValue.Jsonpath(SqlJsonPath.Parse(WireReader.Utf8(Blob(ref reader))));

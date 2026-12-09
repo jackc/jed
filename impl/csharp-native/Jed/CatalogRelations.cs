@@ -51,6 +51,7 @@ internal static class CatalogRelations
         if (type.Type.Kind == SqlKind.Array) return TypeName(type with { Type = type.Type.Element! }, intervalFields) + "[]";
         var name = type.Type.Name();
         if (type.Type == SqlType.Text && type.Length is { } length) return $"varchar({length})";
+        if (type.Type == SqlType.Bpchar && type.Length is { } width) return $"bpchar({width})";
         if (type.Type == SqlType.Decimal && type.Precision is { } precision) return $"decimal({precision},{type.Scale ?? 0})";
         if (type.Type == SqlType.Interval && (intervalFields != 0 || type.IntervalFields != 0))
             name += " " + DatetimeUnits.Qualifiers.First(item => item.Code == (intervalFields == 0 ? type.IntervalFields : intervalFields)).Name;

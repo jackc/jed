@@ -189,6 +189,13 @@ public static class SqlTypes
                 throw new SqlException(SqlStates.InvalidParameterValue, "invalid decimal precision or scale");
             return new(fact.Type, precision, scale);
         }
+        if (fact.Type == SqlType.Bpchar)
+        {
+            if (values.Length != 1) throw Errors.Syntax("bpchar takes one length modifier");
+            if (values[0] < 1) throw new SqlException(SqlStates.InvalidParameterValue, "length for type char must be at least 1");
+            if (values[0] > 10485760) throw new SqlException(SqlStates.InvalidParameterValue, "length for type char cannot exceed 10485760");
+            return new(fact.Type, Length: values[0]);
+        }
         if (fact.Type == SqlType.Text && values.Length == 1 && baseName != "text")
         {
             if (values[0] is < 1 or > 10485760) throw new SqlException(SqlStates.InvalidParameterValue, "invalid varchar length");

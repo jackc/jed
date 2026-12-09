@@ -49,7 +49,7 @@ internal static class OpenValue
         if (value.IsNull) return 0;
         return value.Type.Kind switch
         {
-            SqlKind.Text or SqlKind.Json or SqlKind.Jsonpath => value.TextBytes,
+            SqlKind.Text or SqlKind.Bpchar or SqlKind.Json or SqlKind.Jsonpath => value.TextBytes,
             SqlKind.Jsonb => value.AsJsonb().PayloadBytes - 32,
             SqlKind.Bytea => value.ByteSpan.Length,
             SqlKind.Decimal => 4L * value.AsDecimal().ExportBase10000().Length,

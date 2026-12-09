@@ -12,6 +12,13 @@ internal static class TemporalText
     internal static SqlValue Cast(SqlValue value, SqlType target, Meter meter)
     {
         if (value.IsNull) return SqlValue.Null(target);
+        // bpchar.md §6: bpchar → text strips; T → bpchar renders; bpchar → T reads the padded string.
+        if (value.Type == SqlType.Bpchar)
+        {
+            if (target == SqlType.Text) return SqlValue.Text(value.ComparableText());
+            if (target != SqlType.Bpchar) return Cast(SqlValue.Text(value.AsText()), target, meter);
+        }
+        if (target == SqlType.Bpchar) return value.Type == SqlType.Bpchar ? value : SqlValue.Bpchar(value.Type == SqlType.Text ? value.AsText() : TemporalRender.CastText(value, meter));
         if (target == SqlType.Text) return SqlValue.Text(TemporalRender.CastText(value, meter));
         if (value.Type == SqlType.Text && target == SqlType.Date) return Date(value.AsText(), meter);
         if (value.Type == SqlType.Text && target == SqlType.Timestamptz)

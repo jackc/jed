@@ -12,7 +12,7 @@ internal sealed record SpillPolicy(ScratchHost Host, long WorkMem, CatalogTable?
         foreach (var key in plan.Order ?? [])
         {
             if (SortPlan.Column(key.Expression) is not null) continue;
-            if (key.Expression.Type.Kind is SqlKind.Decimal or SqlKind.Text or SqlKind.Bytea or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Array or SqlKind.Composite or SqlKind.Range) return false;
+            if (key.Expression.Type.Kind is SqlKind.Decimal or SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Array or SqlKind.Composite or SqlKind.Range) return false;
             bytes = Estimate.Add(bytes, 40);
         }
         var touched = StorageTouchedColumns.Collect(plan);
@@ -25,7 +25,7 @@ internal sealed record SpillPolicy(ScratchHost Host, long WorkMem, CatalogTable?
                 if (type.Precision is not { } precision) return false;
                 bytes = Estimate.Add(bytes, 4L * ((precision + 3) / 4));
             }
-            else if (type.Type.Kind is SqlKind.Text or SqlKind.Bytea or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Array or SqlKind.Composite or SqlKind.Range) return false;
+            else if (type.Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Array or SqlKind.Composite or SqlKind.Range) return false;
         }
         return Estimate.Multiply(bytes, limit + plan.Offset) <= WorkMem;
     }

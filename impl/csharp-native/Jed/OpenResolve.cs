@@ -42,8 +42,8 @@ internal static class OpenResolve
         // Resolve this shared overload here as well: a fallback would resolve a nested call twice.
         if (expression.Text is "lower" or "upper" && resolved[0].Type.Kind != SqlKind.Range)
         {
-            if (resolved[0].Type.Kind is not (SqlKind.Text or SqlKind.Unknown)) throw Undefined();
-            result = Call(expression.Text, SqlType.Text, [Resolve.Adapt(expression.Args[0], resolved[0], SqlType.Text)], "propagates"); return true;
+            if (resolved[0].Type.Kind is not (SqlKind.Text or SqlKind.Bpchar or SqlKind.Unknown)) throw Undefined();
+            result = Call(expression.Text, SqlType.Text, [Resolve.BpcharToText(Resolve.Adapt(expression.Args[0], resolved[0], SqlType.Text))], "propagates"); return true;
         }
         SqlType? hint = null;
         for (var i = 0; i < resolved.Length; i++)

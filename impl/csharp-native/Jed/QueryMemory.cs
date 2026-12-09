@@ -23,7 +23,7 @@ internal static class MemorySize
         var bytes = MemorySchedule.Value;
         switch (value.Type.Kind)
         {
-            case SqlKind.Text: case SqlKind.Json: case SqlKind.Jsonpath: return bytes + value.TextBytes;
+            case SqlKind.Text: case SqlKind.Bpchar: case SqlKind.Json: case SqlKind.Jsonpath: return bytes + value.TextBytes;
             case SqlKind.Bytea: return bytes + value.ByteSpan.Length;
             case SqlKind.Decimal: return bytes + DecimalBytes(value.AsDecimal());
             case SqlKind.Jsonb: return JsonBytes(value.AsJsonb());
