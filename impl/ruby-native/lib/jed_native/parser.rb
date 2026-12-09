@@ -1606,11 +1606,14 @@ module JedNative
         parenthesized = at?('(')
         expr = expression
         syntax('index expression must be parenthesized') unless parenthesized || %i[column call].include?(expr[:kind])
+        opclass = identifier if identifier_token? && !%w[asc desc nulls].any? { |word| at?(word) }
         direction_explicit = at?('desc') || at?('asc')
         direction = accept('desc') ? :desc : (accept('asc'); :asc)
         nulls = nil
         nulls = accept('first') ? :first : (expect('last'); :last) if accept('nulls')
-        { expr: expr, direction: direction, direction_explicit: direction_explicit, nulls: nulls }
+        element = { expr: expr, direction: direction, direction_explicit: direction_explicit, nulls: nulls }
+        element[:opclass] = opclass if opclass
+        element
       end
       expect(')')
       include_columns = accept('include') ? name_list : []

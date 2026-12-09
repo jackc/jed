@@ -183,6 +183,9 @@ module JedNative
         left, right = term.args
         return ['any', left] if same_key_expression?(key, right) && scan_constant?(left)
       end
+      if kind == 'gist' && (opclass = host_gist_opclass_of(key.type))
+        return host_gist_term(term, key, opclass)
+      end
       return nil unless %i[binary json_operator].include?(term.kind)
       operator = term.value
       # array_ops contained-by (gin.md §2): `col <@ Q` / `Q @> col` gather Q's
@@ -210,6 +213,8 @@ module JedNative
       return nil if kind == 'gist' && operator == '@>' && Types::RANGES.key?(key.type) && !Types::RANGES.key?(right.type) && !%w[unknown text null].include?(right.type)
       [operator, right]
     end
+
+    def host_gist_opclass_of(_type) = nil
 
     def disjunction_terms(expression)
       expression.kind == :binary && expression.value == 'or' ? expression.args.flat_map { |arg| disjunction_terms(arg) } : [expression]

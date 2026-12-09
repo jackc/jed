@@ -129,6 +129,63 @@ module JedNative
 
     def decode_value(type, buf, pos, fetch = nil) = super(host_codec_type(type), buf, pos, fetch)
 
+    # --- host GiST operator classes (host-types.md §7) ---------------------------------------------
+
+    # The registered type a GiST key column's type names, when it takes a host opclass: one registered
+    # with an opclass, or a stand-in whose type this environment lacks (its bounds still decode).
+    def host_gist_column_type(type)
+      registry = HostRegistry.current
+      name = type.is_a?(HostStandIn) ? type.host[:name] : type.to_s.sub(/\(.*\)\z/, '')
+      return nil if name.end_with?('[]')
+      registered = registry.types.empty? ? nil : registry.type(name)
+      return registered if registered&.gist
+      return :missing if type.is_a?(HostStandIn) && type.host[:cls] == TypeDirectory::CLASS_VARBYTES && registered.nil?
+      nil
+    end
+
+    def gist_opclasses_for(table, ix)
+      ops = super
+      ix[:cols].each_with_index do |ci, k|
+        host = host_gist_column_type(table[:columns][ci][:type])
+        ops[k] = { kind: :host, opclass: host == :missing ? nil : host.gist } if host
+      end
+      ops
+    end
+
+    def gist_comp_leaf(op, v)
+      return super unless op[:kind] == :host
+      lane = v.is_a?(HostValue) ? v.lane : v.to_s.b
+      opclass = op[:opclass]
+      bound = opclass&.leaf_key ? opclass.leaf_key.call(lane).b : lane.b
+      if bound.bytesize > 1024
+        raise Error.new('54000', "index row size #{bound.bytesize} exceeds maximum 1024 for index")
+      end
+      bound
+    end
+
+    def gist_comp_union(op, a, b)
+      return super unless op[:kind] == :host
+      op[:opclass] ? op[:opclass].union.call(a, b).b : ''.b
+    end
+
+    def gist_encode_bound(ops, bound)
+      return super if bound.is_a?(String) || ops.none? { |op| op[:kind] == :host }
+      out = +''.b
+      ops.each_index do |k|
+        if ops[k][:kind] == :host
+          out << length16(bound[k]) << bound[k]
+        else
+          out << super([ops[k]], [bound[k]])
+        end
+      end
+      out
+    end
+
+    def gist_sortkey(ops, bound)
+      return super if ops.none? { |op| op[:kind] == :host }
+      ops.each_index.flat_map { |k| ops[k][:kind] == :host ? [bound[k]] : super([ops[k]], [bound[k]]) }
+    end
+
     INT_KEY_WIDTHS = { 'i16' => 2, 'i32' => 4 }.freeze
 
     def key_body(type, value, collation = nil)
@@ -877,7 +934,26 @@ module JedNative
       end
       arguments = adopt_host_slots([left, right], [operator.left, operator.right])
       Expression.new(kind: :host_call, type: operator.function.result, value: operator.function, args: arguments,
-                     extra: { operator: op })
+                     extra: { operator: op, operator_left: operator.left, operator_right: operator.right })
+    end
+
+    # The opclass of a GiST key column of a host type registered with one (host-types.md §7).
+    def host_gist_opclass_of(type)
+      host = host_type(type.to_s)
+      host&.gist
+    end
+
+    def gist_equality_class?(type) = super && host_gist_opclass_of(type).nil?
+
+    # A host GiST bound (host-types.md §7.2): `col SYMBOL q`, resolved to a host operator the opclass
+    # lists with `col` its uncast left operand and `q` a constant or parameter. The commuted form is a
+    # follow-on.
+    def host_gist_term(term, key, opclass)
+      return nil unless term.kind == :host_call && (symbol = term.extra[:operator])
+      left, right = term.args
+      return nil unless left && right && same_key_expression?(key, left) && scan_constant?(right)
+      return nil unless opclass.operators.any? { |entry_symbol, right_type| entry_symbol == symbol && right_type == term.extra[:operator_right] }
+      [symbol, right]
     end
 
     def host_text_concatenable?(left, right)
@@ -1475,8 +1551,31 @@ module JedNative
       end
     end
 
+    # EXCLUDE over a host type's GiST operator class is a follow-on (host-types.md §4, §7.2).
+    def validate_definition(table, *rest, **options)
+      (table[:constraints] || []).each do |constraint|
+        next unless constraint[:kind] == :exclude && constraint[:method].to_s == 'gist'
+        constraint[:elements].each do |element|
+          next unless element[:expr][:kind] == :column
+          column = table[:columns].find { |candidate| candidate[:name] == element[:expr][:name] }
+          if column && host_gist_opclass_of(column[:type])
+            raise Error.new('0A000', "EXCLUDE with a host operator on #{column[:type]} is not supported")
+          end
+        end
+      end
+      super
+    end
+
     def host_refuse_incomparable_index(statement)
       stored = @tables[statement[:table]] || @tables[statement[:table].to_s.sub(/\Amain\./, '')]
+      Array(statement[:elements]).each do |element|
+        next unless (name = element[:opclass])
+        method = statement[:method].to_s
+        column = stored.is_a?(Hash) && element[:expr][:kind] == :column && stored[:columns]&.find { |candidate| candidate[:name] == element[:expr][:name] }
+        opclass = column && method == 'gist' ? host_gist_opclass_of(column[:type]) : nil
+        next if opclass && opclass.name == name
+        raise Error.new('42704', "operator class \"#{name}\" does not exist for access method \"#{method}\"")
+      end
       return unless stored.is_a?(Hash) && stored[:columns]
       Array(statement[:columns]).each do |name|
         column = stored[:columns].find { |candidate| candidate[:name] == name }
@@ -1669,12 +1768,15 @@ module JedNative
           # A parameter beside a host operand takes the one slot type the operator's forms agree on.
           if host_param?(node[:right]) && @engine.host_involved?(left.type)
             slots = operators.select { |candidate| candidate.left == left.type }.map(&:right).uniq
+            # (T, T) for the other operand's type T is chosen outright (host-types.md §6.2).
+            slots = [left.type] if slots.include?(left.type)
             if slots.length == 1
               constrain(node[:right], slots.first)
               right = Expression.new(kind: :source, type: slots.first)
             end
           elsif host_param?(node[:left]) && @engine.host_involved?(right.type)
             slots = operators.select { |candidate| candidate.right == right.type }.map(&:left).uniq
+            slots = [right.type] if slots.include?(right.type)
             if slots.length == 1
               constrain(node[:left], slots.first)
               left = Expression.new(kind: :source, type: slots.first)

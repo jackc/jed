@@ -34,6 +34,10 @@ module JedNative
           if operation[:kind] == :range
             value, offset = decode_range_body(operation[:elem], bytes, offset)
             value
+          elsif operation[:kind] == :host
+            length, offset = take(bytes, offset, 2)
+            value, offset = take(bytes, offset, length.unpack1('n'))
+            value.b
           else
             2.times.map do
               length, offset = take(bytes, offset, 2)

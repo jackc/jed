@@ -286,6 +286,7 @@ module JedNative
       queries = values.each_with_index.map do |value, position|
         next nil if value.nil?
         op = metadata[:opclasses][position]
+        next value if op[:kind] == :host
         if op[:kind] == :range
           stored = statistics_value(metadata[:types][position], value)
           return nil if strategies[position] == '@>' && stored == :empty
@@ -300,7 +301,9 @@ module JedNative
           query = queries[i]
           next true if query.nil?
           op = metadata[:opclasses][i]
-          if op[:kind] == :scalar
+          if op[:kind] == :host
+            op[:opclass].consistent.call(bound, strategies[i], query)
+          elsif op[:kind] == :scalar
             leaf ? bound[0] == query : bound[0] <= query && query <= bound[1]
           elsif leaf && strategies[i] == '@>'
             gist_range_contains?(codec, op[:elem], bound, query)

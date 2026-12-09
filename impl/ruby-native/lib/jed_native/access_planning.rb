@@ -496,6 +496,9 @@ module JedNative
       [maximum, (target * (maximum + 1) + survivors) / (survivors + 1)].min
     end
 
+    # A GiST key column bounded by `=` (the scalar opclass) rather than by matching (range_ops, a host opclass).
+    def gist_equality_class?(type) = !Types::RANGES.key?(type)
+
     def candidate_selectivity(count, access, stored)
       case access[:kind]
       when :full then count
@@ -503,7 +506,7 @@ module JedNative
         parts = access[:arms].map do |position, operator, source|
           null = plan_constant_null?(source)
           metadata = stored[:native_auxiliary_indexes][access[:name]]
-          denominator = access[:kind] == :gist && !Types::RANGES.key?(metadata[:types][position]) ? 200 : 100
+          denominator = access[:kind] == :gist && gist_equality_class?(metadata[:types][position]) ? 200 : 100
           [null, denominator]
         end
         if access[:kind] == :gin && access[:combined]

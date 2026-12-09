@@ -1220,6 +1220,10 @@ module JedNative
         if op[:kind] == :range
           v, pos = codec.decode_range_body(op[:elem], raw, pos)
           v
+        elsif op[:kind] == :host
+          hl, pos = codec.take(raw, pos, 2)
+          hb, pos = codec.take(raw, pos, hl.unpack1('n'))
+          hb.b
         else
           ml, pos = codec.take(raw, pos, 2)
           min, pos = codec.take(raw, pos, ml.unpack1('n'))
