@@ -92,9 +92,11 @@ newResolver args bs frame outer hooks meter = do
   fold <- newIORef False
   frames <- newIORef []
   hc <- newIORef 0
+  memo <- newIORef Nothing
   pure
     Resolver
       { rHostCalls = hc
+      , rArgMemo = memo
       , rArgs = args
       , rBindings = bs
       , rFrame = frame
@@ -485,7 +487,15 @@ inParamClause r rank act = case rMeter r of
 
 -- | A function argument: a `$N` an earlier occurrence typed takes that type (functions.md §9.1).
 resolveArg :: Resolver -> Expr -> IO Expression
-resolveArg r a = case unwrap a of
+resolveArg r a = do
+  memo <- readIORef (rArgMemo r)
+  writeIORef (rArgMemo r) Nothing
+  case memo of
+    Just (k, e) | k == a -> pure e
+    _ -> resolveArg' r a
+
+resolveArg' :: Resolver -> Expr -> IO Expression
+resolveArg' r a = case unwrap a of
   Param i -> do
     fixed <- paramFixedType r i
     resolve r a fixed

@@ -9,6 +9,7 @@ module Jed.RangeFns
 
 import Control.Exception (throwIO)
 import Control.Monad (unless, when)
+import Data.IORef (writeIORef)
 import Jed.Ast
 import Jed.AstUtil
 import Jed.Arrays (arrayBinaryOn, containerOperands)
@@ -18,6 +19,7 @@ import Jed.Error
 import Jed.Expr
 import Jed.Meter
 import Jed.Resolve (resolve, resolveArg)
+import Data.IORef (writeIORef)
 import Jed.Types
 import Jed.Value
 import Jed.Verbose (spellBinary)
@@ -83,7 +85,8 @@ rangeCall r f = case fName f of
     when (untyped && n `notElem` ["lower", "upper"]) $
       throwIO (sqlError "42804" "could not determine polymorphic type because input has type unknown")
     if not (isRange (exType x))
-      then if n `elem` ["lower", "upper"] then pure Nothing else throwIO (notExist (n ++ "(" ++ typeName (exType x) ++ ")"))
+      -- the text lower/upper reuses this resolution of its argument (one probe per call)
+      then if n `elem` ["lower", "upper"] then writeIORef (rArgMemo r) (Just (a, x)) >> pure Nothing else throwIO (notExist (n ++ "(" ++ typeName (exType x) ++ ")"))
       else do
         let et = elemOf (exType x)
             rt = if n `elem` ["lower", "upper"] then et else tBool
