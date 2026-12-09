@@ -2,7 +2,9 @@ namespace Jed;
 
 internal sealed record HashJoinPlan(int[] Left, int[] Right, SqlType[] Types)
 {
-    internal static HashJoinPlan? Select(Resolved? predicate, int leftWidth, string kind, long? leftRows, long? rightRows, Resolved? residual)
+    // planner.md §3.5/§4: a costed candidate (two-relation and N-way search, MERGE) admits any
+    // gate-safe residual conjunct; the staged fixed choice keeps the leaf gate.
+    internal static HashJoinPlan? Select(Resolved? predicate, int leftWidth, string kind, long? leftRows, long? rightRows, Resolved? residual, bool costed = false)
     {
         if (predicate is null || kind is not ("inner" or "left")) return null;
         var left = new List<int>(); var right = new List<int>(); var types = new List<SqlType>();
@@ -14,7 +16,8 @@ internal sealed record HashJoinPlan(int[] Left, int[] Right, SqlType[] Types)
         };
         foreach (var term in PredicatePlan.Conjuncts(predicate))
         {
-            if (term.Op is not ("=" or "<>" or "!=") || !PredicatePlan.Safe(term) || term.Args.Any(arg => arg.Op is not ("column" or "constant"))) return null;
+            if (!PredicatePlan.Safe(term)) return null;
+            if (!costed && (term.Op is not ("=" or "<>" or "!=") || term.Args.Any(arg => arg.Op is not ("column" or "constant")))) return null;
             if (term.Op != "=" || term.Args[0].Op != "column" || term.Args[1].Op != "column") continue;
             var a = term.Args[0]; var b = term.Args[1];
             if (a.Slot >= leftWidth) (a, b) = (b, a);

@@ -152,7 +152,7 @@ internal static class NWayPlanning
                     var product = Estimate.Multiply(previous.Metadata.EstimatedRows ?? 0, inner.EstimatedRows ?? 0);
                     var work = Estimate.Multiply(product, on is null ? 0 : PredicatePlan.Nodes(on));
                     yield return new(sequence, slots, metadata, Estimate.Add(previous.Cost, Estimate.Add(access.EstimatedCost, work)), rows, access, previous, on, Kind: kind, Ordered: previous.Ordered);
-                    var hash = HashJoinPlan.Select(authored, previous.Slots.Length, kind, previous.Metadata.EstimatedRows, inner.EstimatedRows, on);
+                    var hash = HashJoinPlan.Select(authored, previous.Slots.Length, kind, previous.Metadata.EstimatedRows, inner.EstimatedRows, on, costed: true);
                     if (hash is not null)
                     {
                         work = HashJoinPlan.Work(previous.Metadata.EstimatedRows ?? 0, inner.EstimatedRows ?? 0, hash.Types, on);

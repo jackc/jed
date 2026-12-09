@@ -77,6 +77,7 @@ internal static partial class Estimate
             "is_null" => Fraction(count, "null_test"), "is_not_null" => count - Fraction(count, "null_test"),
             "like" or "ilike" or "~" or "~*" or "similar" => Fraction(count, "match"),
             "!~" or "!~*" => count - Fraction(count, "match"),
+            "regex" => predicate.Text.StartsWith('!') ? count - Fraction(count, "match") : Fraction(count, "match"),
             "not" => count - Rows(count, predicate.Args[0]),
             "column" when predicate.Type == SqlType.Boolean => Fraction(count, "boolean"),
             _ => Fraction(count, "opaque")

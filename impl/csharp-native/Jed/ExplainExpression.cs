@@ -68,6 +68,7 @@ internal static class ExplainExpression
             case "is_json": return "(" + Arg(0) + (expression.Json!.Negated ? " is not json " : " is json ") + expression.Json.Kind + (expression.Json.Unique ? " with unique keys" : "") + ")";
             case "json_binary": case "json_path_binary": case "open_predicate": case "range_set": return Binary(expression.Text);
             case "similar": return Binary("similar to");
+            case "regex": return Binary(expression.Text);
             case "+": case "-": case "*": case "/": case "%": case "^": case "||":
             case "=": case "<>": case "!=": case "<": case "<=": case ">": case ">=":
             case "and": case "or": case "like": case "ilike": case "~": case "~*": case "!~": case "!~*": return Binary(expression.Op);

@@ -34,7 +34,8 @@ internal static class RegexResolve
         if (constantFlags)
         {
             ValidateFlags(name, flags);
-            if (args[1].Op == "constant" && !args[1].Constant.IsNull) program = RegexProgram.Compile(args[1].Constant.AsText(), flags, unicode);
+            // regex.md §5: only a constant literal precompiles; a bound parameter compiles per row.
+            if (args[1].Op == "constant" && args[1].ParameterIndex == 0 && !args[1].Constant.IsNull) program = RegexProgram.Compile(args[1].Constant.AsText(), flags, unicode);
         }
         return new(name, flagsIndex, flags, program);
     }

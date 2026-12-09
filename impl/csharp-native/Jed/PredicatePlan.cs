@@ -47,11 +47,32 @@ internal static class PredicatePlan
             for (var i = 0; i < text.Length; i++) if (text[i] == '\\' && ++i == text.Length) return false;
             return true;
         }
+        // planner.md §3.5: a regex traps only when its pattern fails to compile.
+        if (expression.Op == "regex" && Value(expression.Args[0]))
+        {
+            if (expression.Regex?.Program is not null) return true;
+            if (expression.Args[1] is not { Op: "constant", ParameterUnbound: false } literal) return false;
+            if (literal.Constant.IsNull) return true;
+            if (expression.Regex is null || expression.Regex.Flags.Contains('i')) return false;
+            try { _ = RegexProgram.Compile(literal.Constant.AsText(), expression.Regex.Flags, null); return true; } catch (SqlException) { return false; }
+        }
+        if (expression.Op == "similar" && Value(expression.Args[0]))
+        {
+            if (expression.Similar?.Pattern is not null) return true;
+            if (expression.Args.Length != 2 || expression.Args[1] is not { Op: "constant", ParameterUnbound: false } literal) return false;
+            if (literal.Constant.IsNull) return true;
+            try { _ = SimilarPattern.Compile(SimilarPattern.Translate(literal.Constant.AsText(), "\\"), false); return true; } catch (SqlException) { return false; }
+        }
         return expression.Type == SqlType.Boolean && Value(expression);
     }
     private static bool Value(Resolved expression)
     {
         if (expression.Op is "column" or "constant") return true;
+        // An integer / or % traps only on a zero divisor and MIN / -1: a plan-time divisor
+        // that is NULL or outside {0, -1} proves neither.
+        if (expression.Op is "/" or "%" && expression.Type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 && expression.Args.Length == 2 &&
+            expression.Args[1] is { Op: "constant", ParameterUnbound: false } divisor && Value(expression.Args[0]))
+            return divisor.Constant.IsNull || divisor.Constant.AsInteger() is not (0 or -1);
         if (expression.Op is "cast" or "promote")
             return expression.Target?.Precision is null && (expression.Op == "promote" && expression.Type == expression.Args[0].Type || PlannerFacts.SafeCasts.Contains((expression.Args[0].Type, expression.Type))) && Value(expression.Args[0]);
         return expression.Function is { } function && PlannerFacts.SafeFunctions.Contains(function.Name, StringComparer.Ordinal) && expression.Args.All(Value);

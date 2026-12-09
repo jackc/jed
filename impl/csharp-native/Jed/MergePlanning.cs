@@ -18,7 +18,7 @@ internal sealed record MergePlanning(AccessPlan Probe, HashJoinPlan? Hash, Expla
         var probeCost = Estimate.Multiply(sourceRows, probe.EstimatedCost);
         var scanCost = Math.Max(0, probe.EstimatedCost - Estimate.Multiply(probe.EstimatedRows, PredicatePlan.Nodes(on)));
         HashJoinPlan? hash = null; long hashCost = 0;
-        if (probe.Kind == AccessKind.Full && HashJoinPlan.Select(on, width, "left", table.RowCount, sourceRows, on) is { } keys)
+        if (probe.Kind == AccessKind.Full && HashJoinPlan.Select(on, width, "left", table.RowCount, sourceRows, on, costed: true) is { } keys)
         {
             long keyWidth = 0;
             foreach (var type in keys.Types) keyWidth = Estimate.Add(keyWidth, type.Kind switch
