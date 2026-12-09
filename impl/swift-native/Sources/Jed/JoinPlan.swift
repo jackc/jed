@@ -125,6 +125,12 @@ internal struct JoinPlan {
     static func keyable(_ type: SQLType) -> Bool {
         switch type {
         case .scalar(let scalar): return ![.json, .jsonb, .jsonpath].contains(scalar)
+        // A host scalar keys by its class (layout-classes.md §13.3).
+        case .host: return true
+        // An array of a host type stays on the nested loop; uuid is the preloaded
+        // host type, and bytea keeps the hash join it had as a scalar element
+        // (layout-classes.md §13.7 item 7).
+        case .array(.scalar(.uuid)): return false
         case .array(.scalar(let scalar)), .range(.scalar(let scalar)): return ![.json, .jsonb, .jsonpath].contains(scalar)
         default: return false
         }

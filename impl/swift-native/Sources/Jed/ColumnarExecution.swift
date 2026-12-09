@@ -22,8 +22,20 @@ internal enum ColumnarExecution {
         for (key, column) in zip(aggregate.keys, aggregate.keyColumns) {
             // An integer layout class: the integers, date, time, timestamp
             // and timestamptz (layout-classes.md §3).
-            guard case .scalar(let scalar) = key.type?.type,
-                  ["int16", "int32", "int64"].compactMap(LayoutClass.code).contains(LayoutClass.of(scalar).code) else { return false }
+            switch key.type?.type {
+            case .scalar(let scalar):
+                guard ["int16", "int32", "int64"].compactMap(LayoutClass.code).contains(LayoutClass.of(scalar).code) else { return false }
+            case .host(let reference):
+                // A bare host column stores in its use class's carrier
+                // (layout-classes.md §13.7), so an integer class keys the
+                // lane as a built-in integer does; a host expression key does not.
+                guard case .column = key.node, column < aggregate.sourceWidth else { return false }
+                switch reference.useClass(typmod: key.type?.hostTypmod) {
+                case .int16, .int32, .int64: continue
+                default: return false
+                }
+            default: return false
+            }
             if case .column = key.node, column < aggregate.sourceWidth { continue }
             guard column >= aggregate.sourceWidth, discardSafe(key, foldedSubqueries: context.eagerSubqueries) else { return false }
         }
@@ -63,6 +75,9 @@ internal enum ColumnarExecution {
     /// differ (an exact-type membership keeps the eager path).
     static func discardSafe(_ expression: ResolvedExpression, foldedSubqueries: Bool = false) -> Bool {
         func scalar(_ type: SQLType?) -> Bool {
+            // A host type is a scalar: its I/O casts are plain scalar casts, while
+            // a registered cast resolves to a host call, rejected below.
+            if case .host = type { return true }
             guard case .scalar(let value) = type else { return false }
             return ![.json, .jsonb, .jsonpath].contains(value)
         }

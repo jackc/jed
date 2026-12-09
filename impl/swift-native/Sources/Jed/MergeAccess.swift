@@ -83,7 +83,7 @@ extension MergePreparation {
         var width: Int64 = 0
         for key in keys {
             let count: Int64
-            if let fixed = ValueCodec.fixedWidth(key.type.type) { count = Int64(fixed) }
+            if let fixed = ValueCodec.keyWidth(key.type) { count = Int64(fixed) }
             else if let facts = read.catalog.statistics.first(where: { $0.table == relation.table.name && $0.column == key.left }),
                     facts.analyzed > facts.nulls {
                 count = max(1, QueryEstimate.scale(facts.widthSum, numerator: 1, denominator: facts.analyzed - facts.nulls))

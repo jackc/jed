@@ -153,7 +153,7 @@ internal struct JoinAccessPlan {
     }
 
     private static func width(_ column: Int, type: TypeDescriptor, relation: RelationPlan) -> Int64 {
-        if let width = ValueCodec.fixedWidth(type.type) { return Int64(width) }
+        if let width = ValueCodec.keyWidth(type) { return Int64(width) }
         if let table = relation.baseTable, let facts = relation.sourceSnapshot?.catalog.statistics.first(where: {
             $0.table == table.name && $0.column == column
         }), facts.analyzed > facts.nulls {
@@ -190,7 +190,8 @@ internal struct JoinAccessPlan {
             let l = min(x, y), r = max(x, y)
             guard columns.indices.contains(l), columns.indices.contains(r), columns[l].type.type == columns[r].type.type,
                   JoinPlan.keyable(columns[l].type.type) else { continue }
-            keys.append(Key(outer: swapped ? r - boundary : l, inner: swapped ? l : r - boundary, type: columns[l].type))
+            // The key is typed by its outer column, whose use class sizes the estimate.
+            keys.append(Key(outer: swapped ? r - boundary : l, inner: swapped ? l : r - boundary, type: swapped ? columns[r].type : columns[l].type))
         }
         return keys.isEmpty ? nil : keys
     }

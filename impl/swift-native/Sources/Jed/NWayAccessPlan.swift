@@ -360,7 +360,7 @@ internal struct NWayAccessPlan {
         return step.onIndices.isEmpty ? "cross" : "inner"
     }
     private static func width(_ column: Int, type: TypeDescriptor, relation: RelationPlan) -> Int64 {
-        if let width = ValueCodec.fixedWidth(type.type) { return Int64(width) }
+        if let width = ValueCodec.keyWidth(type) { return Int64(width) }
         if let table = relation.baseTable, let facts = relation.sourceSnapshot?.catalog.statistics.first(where: {
             $0.table == table.name && $0.column == column
         }), facts.analyzed > facts.nulls {
@@ -399,7 +399,8 @@ internal struct NWayAccessPlan {
                 if owner(x) == ordinal, let other = owner(y), prefix.contains(other) { inner = x; outer = y }
                 else if owner(y) == ordinal, let other = owner(x), prefix.contains(other) { inner = y; outer = x }
                 else { continue }
-                guard a.type?.type == b.type?.type, let type = a.type, JoinPlan.keyable(type.type) else { continue }
+                // The key is typed by its outer column, whose use class sizes the estimate.
+                guard a.type?.type == b.type?.type, let type = outer == x ? a.type : b.type, JoinPlan.keyable(type.type) else { continue }
                 result.append(Key(outer: outer, inner: inner - input.offset, type: type))
             }
         }

@@ -927,8 +927,21 @@ internal extension SelectPlan {
               projections.contains(where: { if case .column = $0.node { return false }; return true }) else { return false }
         var callsHost = false
         StoredExpressionDependencies.walk(projections + (predicate.map { [$0] } ?? [])) { expression in
-            if case .call(let call) = expression.node, call.hostID != nil { callsHost = true }
+            switch expression.node {
+            case .call(let call) where call.hostID != nil: callsHost = true
+            // An element-wise array cast by a registered cast function calls
+            // that function per element (host-types.md §5.2).
+            case .cast(let child, let target, _), .convert(let child, let target):
+                if Self.registeredElementCast(from: child.type?.type, to: target.type) { callsHost = true }
+            default: break
+            }
         }
         return !callsHost
+    }
+
+    private static func registeredElementCast(from source: SQLType?, to target: SQLType) -> Bool {
+        guard case .array(let old) = source, case .array(let new) = target, old != new,
+              let registry = HostScope.registry else { return false }
+        return registry.cast(from: old, to: new) != nil
     }
 }

@@ -603,6 +603,13 @@ internal final class ExpressionResolver {
             ResolvedExpression(type: type, node: node, position: source.position)
         }
         if let text = stringLiteral(source) {
+            // A host target written with a typmod reads the literal by the type's
+            // input, then applies typmod_apply as a run-time cast (host-types.md §2.5).
+            if case .host = type.type, type.hostTypmod != nil {
+                var untyped = type; untyped.hostTypmod = nil
+                let base = try literalInput(text, type: untyped, position: source.position)
+                return result(type, .cast(base, type, .explicit))
+            }
             return try literalInput(text, type: type, position: source.position)
         }
         if nullLiteral(source) {

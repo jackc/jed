@@ -73,6 +73,20 @@ internal enum ValueCodec {
         guard micros >= 0, micros <= Temporal.microsPerDayValue else { throw JedError.corruption("time value out of range") }
         return .time(micros)
     }
+    /// A key's fixed width at its use: a host type keys in its use class
+    /// (the typmod's class rule, layout-classes.md §13.7), nil when variable.
+    static func keyWidth(_ descriptor: TypeDescriptor) -> Int? {
+        guard case .host(let reference) = descriptor.type else { return fixedWidth(descriptor.type) }
+        switch reference.useClass(typmod: descriptor.hostTypmod) {
+        case .varbytes: return nil
+        case .bytes(let width): return width
+        case .bool: return 1
+        case .int16: return 2
+        case .int32: return 4
+        case .int64: return 8
+        }
+    }
+
     static func fixedWidth(_ type: SQLType) -> Int? {
         switch type {
         case .scalar(.boolean): 1
