@@ -107,7 +107,10 @@ module JedNative
         return nil unless left.kind == :column
         # Facts read a plan-time literal or a parameter; any other operand (an
         # unrun subquery among them) keeps the structural rule (statistics.md §6).
-        return nil unless statistics_literal_operand?(right)
+        # A key bound's runtime source (an outer column) takes the NDV average
+        # for equality (statistics.md §6, estimator.md §8.1).
+        runtime_source = @native_bound_estimate && operator == '=' && right.kind == :outer
+        return nil unless statistics_literal_operand?(right) || runtime_source
         distribution = statistics_distribution(stored, left.value)
         return nil unless distribution && distribution[:ndv]
         value = statistics_operand(right, stored[:columns][left.value][:type])
@@ -146,7 +149,9 @@ module JedNative
         return nil unless distribution && distribution[:ndv]
         return statistics_comparison(distribution, stored, expression.value, '=', true)
       end
-      if expression.kind == :quantified && expression.args[0].kind == :column
+      # Only an array operand constant for the relation is read (estimator.md §7); a
+      # cast or other expression over one is opaque.
+      if expression.kind == :quantified && expression.args[0].kind == :column && estimator_array_operand?(expression.args[1])
         op, quantifier = expression.extra.values_at(:op, :quantifier)
         if op == '=' && quantifier != 'all' || op == '<>' && quantifier == 'all'
           column = expression.args[0]
@@ -172,6 +177,11 @@ module JedNative
       end
       gin = statistics_gin_predicate(expression, stored)
       gin && gin[:rows]
+    end
+
+    def estimator_array_operand?(source)
+      %i[literal param outer].include?(source.kind) ||
+        source.kind == :array && source.args.all? { |arg| %i[literal param outer].include?(arg.kind) }
     end
 
     def statistics_literal_operand?(expression)

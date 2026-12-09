@@ -18,7 +18,7 @@ module JedNative
         estimate_scan_candidate(stored, predicate, candidate, statement)
         candidates << candidate
       end
-      candidates.min_by { |candidate| [candidate[:pipeline_cost], AccessPlanning::ACCESS_RANK.fetch(candidate[:kind]), candidate[:name].to_s.b] }
+      candidates.min_by { |candidate| scan_candidate_rank(candidate) }
     end
 
     def scan_candidate_order(statement, stored, candidate)

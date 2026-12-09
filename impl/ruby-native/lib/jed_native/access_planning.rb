@@ -57,7 +57,13 @@ module JedNative
     def scan_access_plan(stored, predicate, statement = nil)
       candidates = scan_access_candidates(stored, predicate)
       candidates.each { |candidate| estimate_scan_candidate(stored, predicate, candidate, statement) }
-      candidates.min_by { |candidate| [candidate[:pipeline_cost], ACCESS_RANK.fetch(candidate[:kind]), candidate[:name].to_s.b] }
+      candidates.min_by { |candidate| scan_candidate_rank(candidate) }
+    end
+
+    # Minimum cost; on an exact tie a provably empty candidate wins, else the
+    # §9 inventory order (estimator.md §9.1).
+    def scan_candidate_rank(candidate)
+      [candidate[:pipeline_cost], candidate[:provably_empty] ? 0 : 1, ACCESS_RANK.fetch(candidate[:kind]), candidate[:name].to_s.b]
     end
 
     def scan_access_candidates(stored, predicate)
@@ -398,6 +404,9 @@ module JedNative
       # A streaming PK interval set starts only the intervals its prefix needs.
       probes = [probes, rows].min if order != :blocking && limit.is_a?(Integer) && access[:kind] == :primary_interval
       access[:point_probes] = probes
+      # A PK interval set whose readable sources build no interval reads nothing.
+      access[:provably_empty] = access[:kind] == :primary_interval && access[:terms].all? { |term| pk_plan_readable?(term) } &&
+        pk_plan_intervals(stored, predicate, access)&.empty? || false
       fetches += probes * CostSchedule::INDEX_FETCH
       access[:scan_rows] = rows
       access[:scan_cost] = [pages + fetches + rows + work, QueryPlans::MAX_ESTIMATE].min
@@ -510,7 +519,12 @@ module JedNative
         end
       else
         combined = access[:terms].uniq.reduce { |left, right| Expression.new(kind: :binary, type: 'boolean', value: 'and', args: [left, right]) }
-        rows = estimate_predicate(count, combined)
+        previous_bound, @native_bound_estimate = @native_bound_estimate, true
+        begin
+          rows = estimate_predicate(count, combined)
+        ensure
+          @native_bound_estimate = previous_bound
+        end
         if access[:unique] && access[:kind] == :primary || access[:unique] && access[:kind] == :secondary
           rows = [rows, 1].min
         end

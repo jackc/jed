@@ -56,8 +56,7 @@ module JedNative
       if expression&.kind == :quantified
         source = expression.args[1]
         readable = %i[literal param outer].include?(source.kind) ||
-          source.kind == :array && source.args.all? { |arg| %i[literal param outer].include?(arg.kind) } ||
-          source.kind == :cast && source.type.end_with?('[]') && source.args.first.kind == :array && source.args.first.args.all? { |arg| %i[literal param outer].include?(arg.kind) }
+          source.kind == :array && source.args.all? { |arg| %i[literal param outer].include?(arg.kind) }
         return (rows + 2) / 3 unless readable
       end
       super
