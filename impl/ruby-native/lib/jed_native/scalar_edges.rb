@@ -67,7 +67,7 @@ module JedNative
         raise Error.new('42883', 'range operators require identical range types') unless left == right
       elsif operator == '||' && !left.end_with?('[]') && !right.end_with?('[]')
         return 'bytea' if [left, right].include?('bytea') && [left, right].all? { |type| %w[bytea null unknown].include?(type) }
-        return 'text' if [left, right].any? { |type| %w[text null unknown].include?(type) }
+        return 'text' if [left, right].any? { |type| %w[text bpchar null unknown].include?(type) }
         return 'bytea' if left == 'bytea' && right == 'bytea'
         return 'jsonb' if left == 'jsonb' && right == 'jsonb'
         raise Error.new('42883', 'concatenation requires text, bytea, jsonb, or an array')

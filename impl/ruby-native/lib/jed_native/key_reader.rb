@@ -50,8 +50,8 @@ module JedNative
           finish += 1 while byte.call(finish) != terminator
           finish += 1
         end
-      elsif %w[text bytea].include?(type)
-        if collation && type == 'text'
+      elsif %w[text bpchar bytea].include?(type)
+        if collation && type != 'bytea'
           3.times do
             loop do
               a, b = byte.call(offset), byte.call(offset + 1)

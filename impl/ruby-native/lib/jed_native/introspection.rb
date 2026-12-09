@@ -230,6 +230,7 @@ module JedNative
       precision = modifier[:precision]
       case type
       when 'text' then precision ? "varchar(#{precision})" : type
+      when 'bpchar' then precision ? "bpchar(#{precision})" : type
       when 'decimal' then precision ? "decimal(#{precision},#{modifier[:scale] || 0})" : type
       when 'timestamp', 'timestamptz', 'time' then precision ? "#{type}(#{[precision, 6].min})" : type
       when 'interval'

@@ -958,6 +958,15 @@ module JedNative
       end
       reject_timetz(name, quoted) if current.kind == :string
       name = 'character varying' if !quoted && name == 'character' && accept('varying')
+      # char / character / nchar / national char[acter] (bpchar.md §1): a typed literal without a
+      # length is the unbounded bpchar; with one it is char(n).
+      if !quoted && name == 'national' && (at?('char') || at?('character'))
+        advance
+        name = 'nchar'
+      end
+      if !quoted && %w[char character nchar].include?(name)
+        name = accept('varying') ? 'character varying' : 'bpchar'
+      end
       if current.kind == :string && (quoted || !RESERVED_WORDS.key?(name))
         value = { kind: :cast, expr: literal(advance.value, 'text'), type: TYPE_ALIASES.fetch(name, name), type_mod: nil }
         value[:type_mod] = interval_modifier if name == 'interval' && interval_field?
@@ -1170,13 +1179,29 @@ module JedNative
       elsif !quoted && name == 'character' && accept('varying')
         name = 'character varying'
       end
+      if !quoted && name == 'national' && (at?('char') || at?('character'))
+        advance
+        name = 'nchar'
+      end
+      bare_char = false
+      if !quoted && %w[char character nchar].include?(name)
+        if accept('varying')
+          name = 'character varying'
+        else
+          name = 'bpchar'
+          bare_char = true
+        end
+      end
       modifier = nil
       if accept('(')
         precision = typmod_integer
         scale = accept(',') ? typmod_integer : nil
         expect(')')
+        syntax('bpchar takes one type modifier') if name == 'bpchar' && scale
         modifier = { precision: precision, scale: scale }
       end
+      # bare char / character / nchar means length 1 in every type position (bpchar.md §1)
+      modifier = { precision: 1, scale: nil } if bare_char && modifier.nil?
       if %w[timestamp time].include?(name) && (at?('with') || at?('without'))
         zone = advance.value
         expect('time')

@@ -201,7 +201,10 @@ module JedNative
         right = { kind: :call, name: 'similar_to_escape', args: [right, node[:escape]].compact } if similar
         op = similar ? (node[:op].start_with?('not') ? '!~' : '~') : node[:op]
         args = [compile(node[:left], columns), compile(right, columns)]
-        raise Error.new('42804', 'regular expression operands must be text') unless args.all? { |arg| %w[text unknown null].include?(arg.type) }
+        # a bpchar subject keeps its padding (bpcharregexeq); a bpchar pattern is stripped (bpchar.md §7)
+        args[0] = Expression.new(kind: :cast, type: 'bpchar', args: [args[0]]) if args[0].type == 'bpchar'
+        args[1] = Expression.new(kind: :cast, type: 'text', args: [args[1]]) if args[1].type == 'bpchar'
+        raise Error.new('42804', 'regular expression operands must be text') unless args.all? { |arg| %w[text bpchar unknown null].include?(arg.type) }
         if similar && args[1].kind == :call && args[1].args.all? { |arg| arg.kind == :literal && arg.value.is_a?(String) }
           # A constant pattern and escape translate now, so a translation
           # error surfaces at resolve and the pattern precompiles.
@@ -220,6 +223,10 @@ module JedNative
         raise Error.new('42883', 'set-returning regex functions require FROM')
       end
       expression = super
+      # every regex function argument is a text slot: a bpchar one is stripped (bpchar.md §7)
+      if expression.args.is_a?(Array) && expression.args.any? { |arg| arg.is_a?(Expression) && arg.type == 'bpchar' }
+        expression.args = expression.args.map { |arg| arg.is_a?(Expression) && arg.type == 'bpchar' ? Expression.new(kind: :cast, type: 'text', args: [arg]) : arg }
+      end
       name = node[:name]
       if name == 'substring'
         textual = expression.args[1..].all? { |arg| %w[text unknown null].include?(arg.type) }

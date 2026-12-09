@@ -23,13 +23,17 @@ module JedNative
       labels.first
     end
     def label(value)
-      return value.collation_label if value.is_a?(CollatedText)
+      return value.collation_label if value.is_a?(CollatedText) || value.is_a?(CollatedBpchar)
       return combine(value.map { |item| label(item) }) if value.is_a?(Array)
       nil
     end
     def wrap(value, label)
       return value unless label
-      if value.is_a?(String) && !value.is_a?(Bytea) && !value.is_a?(UUID)
+      if value.is_a?(Bpchar)
+        CollatedBpchar.new(value, label)
+      elsif value.is_a?(ArrayValue) && value.element_type == 'bpchar'
+        ArrayValue.new(value.map { |item| item && CollatedBpchar.new(item, label) }, element_type: 'bpchar', dimensions: value.dimensions, lower_bounds: value.lower_bounds)
+      elsif value.is_a?(String) && !value.is_a?(Bytea) && !value.is_a?(UUID)
         CollatedText.new(value, label)
       elsif value.is_a?(ArrayValue) && value.element_type == 'text'
         ArrayValue.new(value.map { |item| item && CollatedText.new(item, label) }, element_type: 'text', dimensions: value.dimensions, lower_bounds: value.lower_bounds)
@@ -101,7 +105,7 @@ module JedNative
       direction == :upper ? text.tr('a-z', 'A-Z') : text.tr('A-Z', 'a-z')
     end
 
-    def collatable_type?(type) = type == 'text' || type == 'text[]'
+    def collatable_type?(type) = %w[text text[] bpchar bpchar[]].include?(type)
     def table_columns(table, name = table[:name])
       super.each_with_index.map { |column, index| column.merge(collation: table[:columns][index][:collation]) }
     end
@@ -134,7 +138,7 @@ module JedNative
         return expression
       end
       expression = super
-      if expression.kind == :binary && expression.value.include?('like') && !expression.args.all? { |arg| %w[text null unknown].include?(arg.type) }
+      if expression.kind == :binary && expression.value.include?('like') && !expression.args.all? { |arg| %w[text bpchar null unknown].include?(arg.type) }
         raise Error.new('42804', 'LIKE operands must be text')
       end
       if expression.kind == :column

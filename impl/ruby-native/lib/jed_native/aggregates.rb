@@ -350,6 +350,9 @@ module JedNative
       elsif %w[bit_and bit_or bit_xor].include?(name) && types.any? { |type| !%w[i16 i32 i64 unknown null].include?(type) }
         raise Error.new('42883', "#{name} requires integer arguments")
       elsif name == 'string_agg'
+        # a bpchar argument takes the text slot through the stripping cast (bpchar.md §7)
+        expression.args = expression.args.map { |arg| Types.base(arg.type) == 'bpchar' ? Expression.new(kind: :cast, type: 'text', args: [arg]) : arg }
+        types = types.map { |type| type == 'bpchar' ? 'text' : type }
         if types.first == 'bytea' && expression.args[1].extra.is_a?(Hash) && expression.args[1].extra[:untyped]
           expression.args[1].type = 'bytea'
           expression.args[1].value = cast_value(expression.args[1].value, 'bytea')

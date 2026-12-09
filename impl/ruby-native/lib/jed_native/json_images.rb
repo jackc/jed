@@ -71,7 +71,7 @@ module JedNative
         text = Types.format(value, type).sub(' ', 'T')
         text += ':00' if type == 'timestamptz' && /[+-]\d\d\z/.match?(text)
         return JsonValue.escape(text)
-      elsif value.is_a?(DateValue) || value.is_a?(TimeValue) || value.is_a?(IntervalValue) || value.is_a?(UUID) || value.is_a?(Bytea) || value.is_a?(RangeValue) || value.is_a?(JsonPathValue)
+      elsif value.is_a?(DateValue) || value.is_a?(TimeValue) || value.is_a?(Bpchar) || value.is_a?(IntervalValue) || value.is_a?(UUID) || value.is_a?(Bytea) || value.is_a?(RangeValue) || value.is_a?(JsonPathValue)
         return JsonValue.escape(Types.format(value, type))
       end
       JsonValue.render(value, spaces: false)

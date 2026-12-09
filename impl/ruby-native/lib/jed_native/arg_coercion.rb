@@ -166,6 +166,8 @@ module JedNative
         next argument unless target
         type, mode = target
         if mode == :value
+          # bpchar → text strips the padding through a cast node (bpchar.md §7)
+          next Expression.new(kind: :cast, type: 'text', args: [argument]) if type == 'text' && Types.base(argument.type) == 'bpchar'
           next argument unless type == 'decimal' && Types::INTEGER_BITS.key?(Types.base(argument.type))
           next Expression.new(kind: :numeric_context, type: 'decimal', args: [argument])
         end

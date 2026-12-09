@@ -3476,7 +3476,7 @@ module JedNative
           # bit6 has_collation (v36): a text[] column's collation name follows the element descriptor.
           collation = nil
           if (af & 0b100_0000) != 0
-            raise "has_collation set on a non-text array column (v36)" unless elem_type == "text" || elem_domain
+            raise "has_collation set on a non-text array column (v36)" unless %w[text bpchar].include?(elem_type) || elem_domain
 
             cl, pos = take(buf, pos, 2)
             cb, pos = take(buf, pos, cl.unpack1("n"))

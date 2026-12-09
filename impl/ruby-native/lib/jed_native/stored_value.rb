@@ -36,7 +36,7 @@ module JedNative
       @first_page = 0
       @compressed_length = nil
       tag = pool.codec.encrypted? ? Crypto::TAG : 0
-      header = %w[text bytea json].include?(type) ? 3 : 1
+      header = %w[text bpchar bytea json jsonpath].include?(type) ? 3 : 1
       case @stored_bytes.getbyte(0)
       when 0
         raise Error.new('XX001', 'short inline value span') if @stored_bytes.bytesize < header
@@ -85,7 +85,7 @@ module JedNative
     def resolve
       value, finish = @pool.codec.decode_value(@type, @stored_bytes, 0, ->(page) { @pool.page(page) })
       raise Error.new('XX001', 'stored value has trailing bytes') unless finish == @stored_bytes.bytesize
-      if %w[text json].include?(@type) && !value.valid_encoding?
+      if %w[text bpchar json jsonpath].include?(@type) && !value.valid_encoding?
         raise Error.new('XX001', 'stored text is not valid UTF-8')
       end
       value

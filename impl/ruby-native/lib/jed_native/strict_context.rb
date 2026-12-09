@@ -2,7 +2,7 @@
 
 module JedNative
   module StrictContext
-    STRING_NATIVE = %w[f32 f64 bytea uuid date time timestamp timestamptz interval json jsonb jsonpath].freeze
+    STRING_NATIVE = %w[f32 f64 bpchar bytea uuid date time timestamp timestamptz interval json jsonb jsonpath].freeze
 
     def compile(node, columns)
       return node[:expression] if node[:kind] == :resolved_expression

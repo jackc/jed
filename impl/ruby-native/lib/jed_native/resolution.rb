@@ -148,6 +148,8 @@ module JedNative
       return value if value.nil? || modifier.nil?
       if type == 'text'
         value[0, modifier.is_a?(Hash) ? modifier[:precision] : Array(modifier).first]
+      elsif type == 'bpchar'
+        Types.bpchar_explicit(value, modifier.is_a?(Hash) ? modifier[:precision] : Array(modifier).first)
       elsif type == 'decimal'
         precision, scale = modifier.is_a?(Hash) ? [modifier[:precision], modifier[:scale]] : Array(modifier)
         Types.coerce_decimal(value, precision, scale)

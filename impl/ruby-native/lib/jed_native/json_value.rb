@@ -33,6 +33,7 @@ module JedNative
       return new(value.value, binary: binary) if value.is_a?(self)
       data = case value
              when nil, true, false, Integer, Decimal, String then value
+             when Bpchar then value.to_s
              when Float then value.finite? ? Decimal.parse(value.to_s) : Types.format(value)
              when CompositeValue
                value.each_with_index.to_h { |item, index| [(value.field_names || [])[index] || "f#{index + 1}", from_ruby(item).value] }

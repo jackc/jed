@@ -1,0 +1,218 @@
+# frozen_string_literal: true
+
+module JedNative
+  # Statement-level bpchar rules (spec/design/bpchar.md §3, §5): assignment pads or traps, a
+  # text/bpchar pair meets through an implicit conversion node.
+  module BpcharEngine
+    def assign(value, column, source = nil)
+      return super unless column[:type] == 'bpchar'
+
+      source_type = source&.type || Types.infer(value)
+      if value.is_a?(String) && %w[text bpchar unknown].include?(Types.base(source_type))
+        value = Bpchar.new(value) unless value.is_a?(Bpchar)
+        source = nil
+      end
+      mod = column[:type_mod] || column[:typmod]
+      result = super(value, column.merge(type_mod: nil, typmod: nil), source)
+      return nil if result.nil?
+
+      Types.bpchar_assign(Types.cast(result, 'bpchar'), mod.is_a?(Hash) ? mod[:precision] : Array(mod).first)
+    end
+
+    COMPARE_OPS = (Resolution::COMPARISONS + ['is distinct from', 'is not distinct from']).freeze
+    MATCH_OPS = ['like', 'ilike', 'not like', 'not ilike', 'similar to', 'not similar to', '~', '~*', '!~', '!~*'].freeze
+
+    def compile(node, columns)
+      if node[:kind] == :bpchar_in_item
+        # an IN-list element read as the bpchar subject's type (bpchar.md §5)
+        item = compile(node[:expr], columns)
+        return item unless item.type == 'text' && !bpchar_literal?(item)
+
+        return Expression.new(kind: :cast, type: 'bpchar', args: [item])
+      end
+      if node[:kind] == :cast && node[:type_mod] && Types.normalize(node[:type].to_s).delete_suffix('[]') == 'bpchar'
+        validate_type('bpchar', node[:type_mod])
+      end
+      if node[:kind] == :in && !node[:query] && (node[:values] || node[:list])
+        subject = node[:expr] || node[:left]
+        if subject.is_a?(Hash) && compile(subject, columns).type == 'bpchar'
+          key = node[:values] ? :values : :list
+          node = node.merge(key => node[key].map { |item| { kind: :bpchar_in_item, expr: item } })
+        end
+      end
+      expression = super
+      return expression unless expression.is_a?(Expression)
+
+      case expression.kind
+      when :binary then bpchar_binary(expression)
+      when :in then bpchar_in(expression)
+      when :call
+        if %w[coalesce greatest least nullif].include?(expression.value) && !expression.extra&.dig(:over)
+          bpchar_unify(expression, expression.args) { |args| expression.args = args }
+        end
+      when :case
+        operand, branches, fallback = expression.args
+        # CASE considers its ELSE result first (bpchar.md §5)
+        inputs = [fallback] + branches.map(&:last)
+        bpchar_unify(expression, inputs) do |args|
+          expression.args = [operand, branches.each_with_index.map { |(condition, _), index| [condition, args[index + 1]] }, args[0]]
+        end
+      when :array
+        bpchar_unify(expression, expression.args, array: true) { |args| expression.args = args }
+      end
+      expression
+    end
+
+    # A set operation or VALUES column's common type is its first non-literal input's: a string
+    # literal facing a bpchar input reads as bpchar (bpchar.md §5).
+    def select_set(stmt)
+      super(bpchar_set_literals(stmt))
+    end
+
+    def select_values(stmt, **options)
+      super(bpchar_values_literals(stmt), **options)
+    end
+
+    private
+
+    def bpchar_literal_node?(node)
+      node.is_a?(Hash) && node[:kind] == :literal && node[:untyped] && node[:value].is_a?(String)
+    end
+
+    def bpchar_literal_cast(node) = { kind: :cast, expr: node, type: 'bpchar', type_mod: nil }
+
+    def bpchar_set_literals(stmt)
+      left, right = stmt[:left], stmt[:right]
+      return stmt unless left.is_a?(Hash) && right.is_a?(Hash)
+
+      sides = [left, right].map { |side| side[:kind] == :select && side[:columns] ? side[:columns] : nil }
+      return stmt unless sides.any? { |columns| columns&.any? { |column| bpchar_literal_node?(column[:expr]) } }
+
+      types = [left, right].map do |side|
+        view_query_columns(side).map { |column| column[:type] }
+      rescue Error
+        nil
+      end
+      return stmt if types.any?(&:nil?)
+
+      rewritten = [left, right].each_with_index.map do |side, index|
+        columns = sides[index]
+        next side unless columns
+
+        other = types[1 - index]
+        changed = columns.each_with_index.map do |column, position|
+          next column unless bpchar_literal_node?(column[:expr]) && other[position] == 'bpchar'
+
+          column.merge(expr: bpchar_literal_cast(column[:expr]))
+        end
+        changed == columns ? side : side.merge(columns: changed)
+      end
+      rewritten == [left, right] ? stmt : stmt.merge(left: rewritten[0], right: rewritten[1])
+    end
+
+    def bpchar_values_literals(stmt)
+      rows = stmt[:rows]
+      return stmt unless rows.is_a?(Array) && rows.length > 1 && rows.all? { |row| row.is_a?(Array) }
+
+      width = rows.first.length
+      targets = (0...width).map do |index|
+        next nil unless rows.any? { |row| bpchar_literal_node?(row[index]) }
+
+        first = rows.map { |row| row[index] }.find { |cell| cell.is_a?(Hash) && !bpchar_literal_node?(cell) && !(cell[:kind] == :literal && cell[:value].nil?) }
+        next nil unless first
+
+        type = begin
+          compile(first, []).type
+        rescue Error
+          nil
+        end
+        type == 'bpchar'
+      end
+      return stmt unless targets.any?
+
+      stmt.merge(rows: rows.map do |row|
+        row.each_with_index.map { |cell, index| targets[index] && bpchar_literal_node?(cell) ? bpchar_literal_cast(cell) : cell }
+      end)
+    end
+
+    def bpchar_literal?(expression)
+      expression.kind == :literal && expression.extra.is_a?(Hash) && expression.extra[:untyped] && expression.value.is_a?(String)
+    end
+
+    def bpchar_to_text(expression) = Expression.new(kind: :cast, type: 'text', args: [expression])
+
+    def bpchar_adapt_literal(expression)
+      expression.value = Bpchar.new(expression.value)
+      expression.type = 'bpchar'
+      expression
+    end
+
+    def bpchar_binary(expression)
+      left, right = expression.args
+      return unless left.is_a?(Expression) && right.is_a?(Expression)
+
+      types = [left.type, right.type]
+      return unless types.include?('bpchar')
+
+      op = expression.value
+      if COMPARE_OPS.include?(op)
+        expression.args = [[left, right], [right, left]].map do |side, other|
+          next side unless other.type == 'bpchar'
+
+          if bpchar_literal?(side) then bpchar_adapt_literal(side)
+          elsif side.type == 'text' then side
+          else side
+          end
+        end
+        left, right = expression.args
+        if [left.type, right.type].sort == %w[bpchar text]
+          expression.args = expression.args.map { |side| side.type == 'bpchar' ? bpchar_to_text(side) : side }
+        end
+      elsif MATCH_OPS.include?(op)
+        # the subject keeps its padding (bpcharlike); a bpchar pattern is stripped
+        expression.args = [left.type == 'bpchar' ? Expression.new(kind: :cast, type: 'bpchar', args: [left]) : left,
+                           right.type == 'bpchar' ? bpchar_to_text(right) : right]
+      end
+    end
+
+    def bpchar_in(expression)
+      subject, *items = expression.args
+      return unless subject.is_a?(Expression) && items.all? { |item| item.is_a?(Expression) }
+      return unless ([subject] + items).any? { |item| item.type == 'bpchar' }
+
+      if subject.type == 'bpchar'
+        items = items.map do |item|
+          if bpchar_literal?(item) then bpchar_adapt_literal(item)
+          elsif item.type == 'text' then Expression.new(kind: :cast, type: 'bpchar', args: [item])
+          else item
+          end
+        end
+      elsif subject.type == 'text'
+        items = items.map { |item| item.type == 'bpchar' ? bpchar_to_text(item) : item }
+      end
+      expression.args = [subject] + items
+    end
+
+    # The common type of bpchar and text inputs is the first non-literal input's (bpchar.md §5).
+    def bpchar_unify(expression, inputs, array: false)
+      return unless inputs.all? { |input| input.is_a?(Expression) }
+      types = inputs.map(&:type)
+      return unless types.include?('bpchar') && types.all? { |type| %w[bpchar text unknown null].include?(type) }
+
+      first = inputs.find { |input| !bpchar_literal?(input) && %w[bpchar text].include?(input.type) }
+      target = first ? first.type : 'bpchar'
+      converted = inputs.map do |input|
+        if bpchar_literal?(input)
+          target == 'bpchar' ? bpchar_adapt_literal(input) : input
+        elsif input.type == target || !%w[bpchar text].include?(input.type)
+          input
+        else
+          Expression.new(kind: :cast, type: target, args: [input])
+        end
+      end
+      yield converted
+      expression.type = array ? "#{target}[]" : target
+    end
+  end
+  Engine.prepend(BpcharEngine)
+end

@@ -229,6 +229,8 @@ module JedNative
         first = args.first
         if first.type == 'unknown'
           first.type = 'text'
+        elsif first.type == 'bpchar'
+          args[0] = Expression.new(kind: :cast, type: 'text', args: [first])
         elsif first.type != 'text'
           raise Error.new('42883', 'text builder requires text first argument')
         end

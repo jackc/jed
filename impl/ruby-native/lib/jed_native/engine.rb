@@ -379,6 +379,9 @@ module JedNative
         Types.check_decimal_typmod(precision, scale)
       when 'text'
         raise Error.new('22023', 'invalid text length') unless precision && precision.between?(1, 10_485_760)
+      when 'bpchar'
+        raise Error.new('22023', 'length for type char must be at least 1') if precision < 1
+        raise Error.new('22023', 'length for type char cannot exceed 10485760') if precision > 10_485_760
       when 'timestamp', 'timestamptz', 'time', 'interval'
         raise Error.new('22023', 'invalid temporal precision') if precision && !precision.between?(0, 6)
       else raise Error.new('42601', "#{type} does not accept a type modifier")

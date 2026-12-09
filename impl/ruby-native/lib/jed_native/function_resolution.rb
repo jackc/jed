@@ -32,7 +32,7 @@ module JedNative
           elsif family == 'anyrange'
             Types::RANGES.key?(types[index])
           else
-            actual == family || promote && family == 'decimal' && actual == 'integer' && types.any? { |type| type == 'decimal' } ||
+            actual == family || actual == 'bpchar' && family == 'text' || promote && family == 'decimal' && actual == 'integer' && types.any? { |type| type == 'decimal' } ||
               promote && family == 'float' && arg[:kind] == :literal && arg[:untyped] && %w[integer decimal].include?(actual) && types.any? { |type| %w[f32 f64].include?(type) }
           end
         end

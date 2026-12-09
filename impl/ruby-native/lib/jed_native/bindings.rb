@@ -198,6 +198,7 @@ module JedNative
       when 'date' then value.is_a?(DateValue) || value.is_a?(String)
       when 'timestamp', 'timestamptz' then value.is_a?(TimestampValue) || value.is_a?(String)
       when 'time' then value.is_a?(TimeValue) || value.is_a?(String)
+      when 'bpchar' then value.is_a?(Bpchar) || value.is_a?(String) && !value.is_a?(Bytea) && !value.is_a?(UUID)
       when 'interval' then value.is_a?(IntervalValue) || value.is_a?(String)
       when 'json', 'jsonb' then value.is_a?(JsonValue) || value.is_a?(String)
       else Types::RANGES.key?(type) && (value.is_a?(RangeValue) || value.is_a?(String))
@@ -484,7 +485,7 @@ module JedNative
           expression(condition, scope, operand || 'boolean')
           value
         end
-        values << node[:else] if node[:else]
+        values.unshift(node[:else]) if node[:else] # CASE considers ELSE first (bpchar.md §5)
         unify(values, scope, wanted)
       when :in
         nodes = [node[:expr] || node[:left]] + (node[:values] || node[:list] || [])
@@ -542,7 +543,7 @@ module JedNative
           escape = expression(node[:escape], scope, 'text')
           raise Error.new('42883', 'LIKE ESCAPE requires text') if known?(escape) && escape != 'text'
         end
-        raise Error.new('42804', "#{op} requires #{target}") if types.any? { |type| known?(type) && type != target }
+        raise Error.new('42804', "#{op} requires #{target}") if types.any? { |type| known?(type) && type != target && !(target == 'text' && type == 'bpchar') }
         return 'boolean'
       end
       lt, rt = expression(left, scope), expression(right, scope)
@@ -607,6 +608,11 @@ module JedNative
         bare.each { |i| types[i] = chosen } if known?(chosen) && @engine.site_literal_target?(chosen)
       end
       type = types.reduce(wanted || UNKNOWN) { |a, b| common(a, b) }
+      # bpchar and text inputs take the first non-literal input's type (bpchar.md §5)
+      if types.include?('bpchar') && types.all? { |t| %w[bpchar text].include?(t) || !known?(t) }
+        first = nodes.each_index.find { |i| %w[bpchar text].include?(types[i]) && !(nodes[i][:kind] == :literal && nodes[i][:untyped]) }
+        type = first ? types[first] : 'bpchar'
+      end
       nodes.each { |node| expression(node, scope, type) } if @count.positive? && known?(type)
       type
     end
@@ -738,7 +744,7 @@ module JedNative
       return type.end_with?('[]') if %w[anyarray anycompatiblearray].include?(family)
       return Types::RANGES.key?(type) if family == 'anyrange'
       actual = Functions.family(type)
-      actual == family || promote && family == 'decimal' && actual == 'integer' && types.include?('decimal')
+      actual == family || actual == 'bpchar' && family == 'text' || promote && family == 'decimal' && actual == 'integer' && types.include?('decimal')
     end
 
     def window_expressions(window, scope)
