@@ -373,6 +373,7 @@ module JedNative
       if UNIFYING_KINDS.include?(node[:kind]) && (rebuilt = compile_unifying(node, columns))
         return super(rebuilt, columns)
       end
+      host_uuid_cast_gate(node, columns) if node[:kind] == :cast
       registry = host_registry
       return super if registry.empty?
       case node[:kind]
@@ -525,10 +526,38 @@ module JedNative
         return Expression.new(kind: :cast, type: target, args: [operand], extra: node)
       end
       return Expression.new(kind: :cast, type: Types.normalize(node[:type]), args: [operand], extra: node) if text_target
+      raise Error.new('42804', "cannot cast type #{operand.type} to #{target}") if target_name == 'boolean'
       raise Error.new('0A000', "casting from #{source_name} is not supported yet")
     end
 
     def builtin_cast?(source, target) = FunctionCatalog::CAST_MODES.key?([source, target])
+
+    # uuid is the preloaded type of the bytes(16) class and casts as a host type does
+    # (layout-classes.md §13.1): a typmod is 0A000, a cast to it from a type with no cast 42804, from
+    # it to boolean 42804 and to another built-in 0A000.
+    UUID_CAST_PEERS = %w[uuid text bpchar varchar bytea unknown null].freeze
+
+    def host_uuid_cast_gate(node, columns)
+      target = Types.normalize(node[:type]).to_s
+      target_name = target.sub(/(\[\])+\z/, '')
+      raise Error.new('0A000', 'a type modifier is not supported for type uuid') if target_name == 'uuid' && node[:type_mod]
+      expr = node[:expr]
+      return unless expr.is_a?(Hash)
+      literal_source = expr[:kind] == :literal && expr[:untyped] && expr[:value].is_a?(String)
+      return if literal_source || expr[:kind] == :null || expr[:kind] == :param
+      # Only operands that compile cheaply and without side effects are typed here.
+      return unless %i[column literal array].include?(expr[:kind]) && !host_subquery?(expr)
+      return unless target_name == 'uuid' || expr[:kind] == :column
+      source = compile(expr, columns).type.to_s
+      source_name = source.sub(/(\[\])+\z/, '')
+      return if source_name == target_name || (registered = !host_registry.empty? && registered_cast(source_name, target_name))
+      if target_name == 'uuid' && !UUID_CAST_PEERS.include?(source_name) && !host_type?(source_name)
+        raise Error.new('42804', "cannot cast type #{source} to #{target}")
+      end
+      if source_name == 'uuid' && !UUID_CAST_PEERS.include?(target_name) && !host_type?(target_name) && source.end_with?('[]') == target.end_with?('[]')
+        raise Error.new(target_name == 'boolean' ? '42804' : '0A000', "cannot cast type #{source} to #{target}")
+      end
+    end
 
     CATALOG_CAST_SCALARS = %w[boolean i16 i32 i64 f32 f64 decimal].freeze
 

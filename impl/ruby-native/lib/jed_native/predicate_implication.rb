@@ -150,6 +150,7 @@ module JedNative
 
     def compare(left, right)
       return left.to_r <=> right.to_r if left.is_a?(Decimal) || right.is_a?(Decimal)
+      return left <=> right if left.is_a?(HostValue) && right.is_a?(HostValue)
       Types.compare(left, right)
     end
 
@@ -213,6 +214,8 @@ module JedNative
 
     def literal_family(expression)
       return 'integer' if Types::INTEGER_BITS.key?(expression.type) && expression.value.is_a?(Integer)
+      # A host constant is ordered within its type by its class's order (layout-classes.md §13.7 8).
+      return "host:#{expression.value.type_name}" if expression.value.is_a?(HostValue) && expression.value.key_type&.comparable?
       FAMILIES[expression.type]
     end
 

@@ -143,6 +143,9 @@ module JedNative
             raise Error.new('0A000', 'type has no ordered keys') if %w[json jsonpath].include?(type)
           else
             auxiliary_type_gate('gist', type)
+            # A non-range's && has no opclass (42704); an operator other than && and = is 0A000.
+            raise Error.new('0A000', "exclusion constraint operator #{element[:op]} is not supported yet") unless %w[&& =].include?(element[:op])
+            raise Error.new('42704', "data type #{type} has no default operator class for access method gist that accepts operator &&") if element[:op] == '&&' && !Types::RANGES.key?(type)
             raise Error.new('42809', 'unsupported GiST exclusion operator') unless Types::RANGES.key?(type) ? element[:op] == '&&' : element[:op] == '='
           end
         end

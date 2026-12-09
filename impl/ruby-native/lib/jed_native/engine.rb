@@ -384,6 +384,7 @@ module JedNative
         raise Error.new('22023', 'length for type char cannot exceed 10485760') if precision > 10_485_760
       when 'timestamp', 'timestamptz', 'time', 'interval'
         raise Error.new('22023', 'invalid temporal precision') if precision && !precision.between?(0, 6)
+      when 'uuid' then raise Error.new('0A000', "a type modifier is not supported for type #{type}") # layout-classes.md §13.1
       else raise Error.new('42601', "#{type} does not accept a type modifier")
       end
     end
