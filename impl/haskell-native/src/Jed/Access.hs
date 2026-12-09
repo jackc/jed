@@ -34,8 +34,9 @@ import Jed.Env (emptyEnvironment)
 import Jed.Zone (utcZone)
 import Control.Monad.State.Strict (State, evalState, get, put)
 import qualified Data.ByteString as B
+import qualified Data.Set as S
 import Data.Int (Int64)
-import Data.List (groupBy, sortBy)
+import Data.List (groupBy, intercalate, sortBy)
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Ord (comparing)
 import Jed.Catalog
@@ -98,7 +99,8 @@ data Bound
   | BIndexScan Index -- ^ a full partial-index scan (indexes.md §9.2)
   | BPkSet Member [Spec] [Term]
   | BIndexSet Index Member [Spec] [Term]
-  | BGin Index [GinArm] -- ^ an OR of arms (one arm for a single accelerable conjunct)
+  | BGinMulti [(Index, GinArm)] -- ^ an OR whose arms resolve to several (index, key column) pairs (gin.md §6.3 BitmapOr)
+  | BGin Index Bool [GinArm] -- ^ an OR of arms (one arm for a single accelerable conjunct), or with True the AND of key columns' arms (gin.md §4.4)
   | BGist Index GStrategy SqlType Expression -- ^ the index, strategy, column type, query operand (gist.md §5/§6)
   | BFull
 
@@ -606,12 +608,21 @@ inventory off t ixPreds single sibling wh = case wh of
         usesSibling eqs rng = sib (concatMap mEqs eqs) || maybe False (sib . map tSrc . mTerms) rng
         specsSibling specs clip = sib (map tSrc (clip ++ concat [ts | Spec ts <- specs]) ++ [a | SpecArray a _ <- specs])
         gin =
-          [ Candidate AkGin (ixName ix) (BGin ix arms) (any (siblingSource . gaOperand) arms) off
+          [ Candidate AkGin (ixName ix) (BGin ix conj arms) (any (siblingSource . gaOperand) arms) off
           | (ix, p) <- ixPreds
           , ixKind ix == 1
           , partialImplied cs p
-          , Just arms <- [ginBound sibling off t ix cs]
+          , Just (conj, arms) <- [ginBound sibling off t ix cs]
           ]
+        -- with no other GIN candidate, the first OR whose every disjunct resolves to an (index, key
+        -- column) is a multi-arm bound (gin.md §6.3)
+        ginIndexes = [ix | (ix, p) <- ixPreds, ixKind ix == 1, partialImplied cs p]
+        ginMulti =
+          [ Candidate AkGin (intercalate ", " (distinctNames pairs)) (BGinMulti pairs) False off
+          | null gin
+          , Just pairs <- [ginMultiBound off t ginIndexes cs]
+          ]
+        distinctNames pairs = foldl (\acc (ix, _) -> if ixName ix `elem` acc then acc else acc ++ [ixName ix]) [] pairs
         gist =
           [ Candidate AkGist (ixName ix) (BGist ix strat ct q) (siblingSource q) off
           | (ix, Nothing) <- ixPreds
@@ -622,7 +633,7 @@ inventory off t ixPreds single sibling wh = case wh of
           , let ct = colType (tblColumns t !! ikColumn k)
           , Just (strat, q) <- [gistBound sibling (off + ikColumn k) ct cs]
           ]
-     in sortCandidates (pk ++ btree ++ partialScans ++ gist ++ gin ++ pkSet ++ pkTuple ++ ixSets) ++ [fullCandidate {cOffset = off}]
+     in sortCandidates (pk ++ btree ++ partialScans ++ gist ++ gin ++ ginMulti ++ pkSet ++ pkTuple ++ ixSets) ++ [fullCandidate {cOffset = off}]
 
 -- | The first AND-chain conjunct a GiST index on the column accelerates (gist.md §5/§6): range_ops
 -- `col && Q` (either side) or `col @> Q` (the column the container, Q a range); the scalar `=`
@@ -652,12 +663,15 @@ gistBound sibling col ct cs = firstJust (map one (concatMap andLeaves cs))
 
 -- | The GIN bound of an index (gin.md §4.4, §6, §6.3): the first key column, in key order, with an
 -- accelerable conjunct; failing any, the first with an OR whose every disjunct holds one.
-ginBound :: (Int -> Bool) -> Int -> Table -> Index -> [Expression] -> Maybe [GinArm]
+ginBound :: (Int -> Bool) -> Int -> Table -> Index -> [Expression] -> Maybe (Bool, [GinArm])
 ginBound sibling off t ix cs =
   case [a | (pos, k) <- keys, Just a <- [firstJust (map (ginArm sibling off t pos k) flat)]] of
-    (a : _) -> Just [a]
+    -- two or more key columns: one combined gather of their AND (gin.md §4.4); a sibling operand
+    -- tries each column alone
+    as@(a : _ : _) | not (any (siblingSource . gaOperand) as) -> Just (True, as)
+    (a : _) -> Just (False, [a])
     [] -> case [arms | (pos, k) <- keys, Just arms <- [firstJust [disjunction pos k c | c <- flat, isOr c]]] of
-      (arms : _) -> Just arms
+      (arms : _) -> Just (False, arms)
       [] -> Nothing
   where
     keys = zip [0 ..] (ixKeys ix)
@@ -675,6 +689,28 @@ ginBound sibling off t ix cs =
       NIn _ comps -> comps
       _ -> [e]
     disjunction pos k c = mapM (\d -> firstJust (map (ginArm sibling off t pos k) (andLeaves d))) (orLeaves c)
+
+-- | The multi-arm GIN bound (gin.md §6.3): the first OR conjunct whose every disjunct, flattened
+-- left to right, resolves to the first (index, key column) accepting it — indexes in name byte
+-- order, key columns in key order — over constant operands only.
+ginMultiBound :: Int -> Table -> [Index] -> [Expression] -> Maybe [(Index, GinArm)]
+ginMultiBound off t ixs cs = firstJust [mapM resolveArm (orLeaves c) | c <- flat, isOr c]
+  where
+    ordered = sortBy (comparing (encode . ixName)) ixs
+    flat = concatMap andLeaves cs
+    andLeaves e = case exNode e of
+      NAnd l r -> andLeaves l ++ andLeaves r
+      NChain xs -> concatMap andLeaves xs
+      _ -> [e]
+    isOr e = case exNode e of
+      NOr _ _ -> True
+      NIn _ _ -> True
+      _ -> False
+    orLeaves e = case exNode e of
+      NOr l r -> orLeaves l ++ orLeaves r
+      NIn _ comps -> comps
+      _ -> [e]
+    resolveArm d = firstJust [fmap ((,) ix) (firstJust (map (ginArm (const False) off t pos k) (andLeaves d))) | ix <- ordered, (pos, k) <- zip [0 ..] (ixKeys ix)]
 
 firstJust :: [Maybe a] -> Maybe a
 firstJust xs = case [x | Just x <- xs] of
@@ -860,7 +896,8 @@ candidateSel t ixPreds c = case cBound c of
   BIndexSet ix m specs clip -> partialExtra ix 1 (intervalSelS m specs clip (ixUnique ix && length (ixKeys ix) == 1))
   BPkTuple tms n _ -> tupleSelWith memberSelS tms n True
   BIndexTuple ix tms _ -> partialExtra ix (length tms) (tupleSelWith memberSelS tms (length (ixKeys ix)) (ixUnique ix))
-  BGin ix arms -> partialExtra ix 0 (orSels [SFrac fracMatching | _ <- arms])
+  BGinMulti pairs -> orSels [SFrac fracMatching | _ <- pairs]
+  BGin ix conj arms -> partialExtra ix 0 ((if conj then foldl1 SAnd else orSels) [SFrac fracMatching | _ <- arms])
   BGist _ strat _ _ -> SFrac (if strat == GEqual then fracEquality else fracMatching)
   where
     stat m = mCol m >>= columnStat t
@@ -944,11 +981,12 @@ estimateCandidates t ixPreds cands wh produces =
    in [ (c, Est (min outRows scanRows) n units)
       | (c, s) <- zip cands sels
       , let override = case cBound c of
-              BGin ix arms -> ginOverride t ix arms
+              BGin ix conj arms -> ginOverride t ix conj arms
+              BGinMulti pairs -> ginMultiOverride t pairs
               _ -> Nothing
             scanRows = maybe (estSel s n) (\(r, _, _) -> r) override
             accessName = case cBound c of
-              BGin ix _ -> Just (ixName ix)
+              BGin ix _ _ -> Just (ixName ix)
               _ -> candidateIndexName c
             (nodes, height) = case accessName of
               Just nm | Just tr <- indexTreeOf t nm -> (fromIntegral (scanPageCount tr), fromIntegral (treeHeight tr))
@@ -956,14 +994,50 @@ estimateCandidates t ixPreds cands wh produces =
             ginEntries = case override of
               Just (_, e, _) -> e
               Nothing -> if cKind c == AkGin then scanRows else if cKind c == AkGist then access else 0
+            -- a multi-arm bound's structural pages: per distinct index, the selectivity over its
+            -- node count clamped to [height, nodes], summed (gin.md §6.3)
+            multiPages = case cBound c of
+              BGinMulti pairs -> Just (foldl satAddE 0 [clampPages (estSel s (fromIntegral (scanPageCount (ixTree ix)))) (fromIntegral (scanPageCount (ixTree ix))) (fromIntegral (treeHeight (ixTree ix))) | ix <- distinctIx pairs])
+              _ -> Nothing
             access = case override of
               Just (_, _, p) -> p
+              Nothing | Just mp <- multiPages -> mp
               Nothing -> if cKind c == AkFull then nodes else clampPages (estSel s nodes) nodes height
             pages = if usesIndexFetch (cKind c) then satAddE access (satMulE scanRows tHeight) else access
             -- one index_fetch per table row a secondary-index candidate point-fetches (cost.md §3)
             fetches = if usesIndexFetch (cKind c) then scanRows else pkDescents t c s
             units = noUnits {uPage = pages, uRow = scanRows, uOps = satMulE scanRows filterNodes, uProduced = if produces then outRows else 0, uOther = ginEntries, uFetch = fetches}
       ]
+
+distinctIx :: [(Index, GinArm)] -> [Index]
+distinctIx = foldl (\acc (ix, _) -> if ixName ix `elem` map ixName acc then acc else acc ++ [ix]) []
+
+-- | A multi-arm bound priced from term facts (gin.md §6.3): every arm's own column estimate; rows and
+-- gin_entry summed (rows capped at the distinct arm columns' non-NULL rows, then the table's rows);
+-- each index's pages scale its own arms' entries over its own total term occurrences.
+ginMultiOverride :: Table -> [(Index, GinArm)] -> Maybe (Int64, Int64, Int64)
+ginMultiOverride t pairs = do
+  ests <- mapM armEst pairs
+  let rows0 = foldl satAddE 0 [r | (_, _, (r, _)) <- ests]
+      entries = foldl satAddE 0 [e | (_, _, (_, e)) <- ests]
+      cols = foldl (\acc (_, col, _) -> if col `elem` acc then acc else acc ++ [col]) [] ests
+      nonNull = foldl satAddE 0 [stNonNull cs | col <- cols, Just cs <- [columnStat t col]]
+      rows = min (fromIntegral (treeSize (tblRows t))) (min nonNull rows0)
+      pagesOf ix =
+        let es = foldl satAddE 0 [e | (ix', _, (_, e)) <- ests, ixName ix' == ixName ix]
+            keyCols = [ikColumn k | k <- ixKeys ix, ikColumn k >= 0]
+            total = foldl satAddE 0 [tot | col <- keyCols, Just cs <- [columnStat t col], Just tot <- [ginTermTotal cs]]
+            nodes = fromIntegral (scanPageCount (ixTree ix))
+            height = fromIntegral (treeHeight (ixTree ix))
+         in if es == 0 || nodes == 0 then 0 else max height (min nodes (Jed.Catalog.scaleCeil nodes es (max 1 total)))
+  pure (rows, entries, foldl satAddE 0 (map pagesOf (distinctIx pairs)))
+  where
+    armEst (ix, a) = do
+      let col = ikColumn (ixKeys ix !! gaPos a)
+      cs <- columnStat t col
+      v <- ginOperandValue (gaOperand a)
+      est <- ginTermEstimate cs (ginQuery (gaOp a) (gaElem a) v)
+      pure (ix, col, est)
 
 -- | A provably empty candidate (estimator.md §9.1): its access predicate's structural selectivity is
 -- zero, or it is a PK interval set whose plan-time readable sources build no interval. It wins an
@@ -1420,7 +1494,8 @@ runAccess m t c = case cBound c of
     blockFetch (sum (map fst parts)) (pkPointFetches tree ivs)
     pure (concatMap snd parts)
   BIndexTuple ix tms fixed -> indexTupleIntervals m tms fixed >>= indexIntervals ix
-  BGin ix arms -> ginGather m ix arms >>= gathered
+  BGinMulti pairs -> ginGatherMulti m pairs >>= gathered
+  BGin ix conj arms -> ginGather m ix conj arms >>= gathered
   BGist ix strat ct q -> gistGather m t ix strat ct q >>= gathered
   where
     gathered g = case g of
@@ -1475,7 +1550,8 @@ streamAccess m t c rev sink = case cBound c of
           _ -> pure ()
   BIndexScan ix -> walkIndex m t ix rev sink
   BGist ix strat ct q -> gistGather m t ix strat ct q >>= streamGathered
-  BGin ix arms -> ginGather m ix arms >>= streamGathered
+  BGinMulti pairs -> ginGatherMulti m pairs >>= streamGathered
+  BGin ix conj arms -> ginGather m ix conj arms >>= streamGathered
   BIndexSet ix mem specs clip -> do
     ivs <- canonicalSet m mem specs clip
     let go [] = pure ()
@@ -1556,7 +1632,8 @@ accessBlockOnly :: Meter -> Table -> Candidate -> IO ()
 accessBlockOnly m t c = case cBound c of
   BIndex {} -> indexBlock
   BIndexScan ix -> charge' (scanPageCount (ixTree ix))
-  BGin ix arms -> () <$ ginGather m ix arms
+  BGinMulti pairs -> () <$ ginGatherMulti m pairs
+  BGin ix conj arms -> () <$ ginGather m ix conj arms
   BGist ix strat ct q -> () <$ gistGather m t ix strat ct q
   BPkSet {} -> pure ()
   BIndexSet {} -> pure ()
@@ -1640,7 +1717,8 @@ candidateDetail c = prefix ++ case cBound c of
   BIndexSet ix _ specs _ -> "Index interval set: using " ++ ixName ix ++ "; intervals=" ++ show (length specs) ++ arraysNote specs
   BPkTuple tms _ _ -> let specs = concatMap (fromMaybe [] . tmSpecs) tms in "PK interval set: " ++ commaJoin (map (mName . tmMem) tms) ++ "; intervals=" ++ show (length specs) ++ arraysNote specs
   BIndexTuple ix tms _ -> let specs = concatMap (fromMaybe [] . tmSpecs) tms in "Index interval set: using " ++ ixName ix ++ " (" ++ commaJoin (map (mName . tmMem) tms) ++ "); intervals=" ++ show (length specs) ++ arraysNote specs
-  BGin ix _ -> "GIN bound: using " ++ ixName ix
+  BGin ix _ _ -> "GIN bound: using " ++ ixName ix
+  BGinMulti pairs -> "GIN bound: using " ++ intercalate ", " (map ixName (distinctIx pairs))
   BGist ix _ _ _ -> "GiST bound: using " ++ ixName ix
   where
     prefix = if cSibling c then "Index-nested-loop " else ""
@@ -1689,8 +1767,19 @@ gistGather m _ ix strat ct q = do
       (a : rest) -> a : dedupSorted rest
       [] -> []
 
-ginGather :: Meter -> Index -> [GinArm] -> IO (Maybe [B.ByteString])
-ginGather m ix arms = do
+ginGather :: Meter -> Index -> Bool -> [GinArm] -> IO (Maybe [B.ByteString])
+ginGather m ix True arms = do
+  -- the combined AND (gin.md §4.4): an empty column empties the bound, a column the index cannot
+  -- enumerate is left to the residual, every column falling back is the full scan
+  qs <- mapM (\a -> unmetered m (exRun (gaOperand a) m) >>= \v -> pure (armQuery a v)) arms
+  let isEmpty q = case q of GqEmpty -> True; _ -> False
+      trees = [mapTreeTerms (tagged True (gaPos a)) tr | (a, q) <- zip arms qs, Just tr <- [queryTree q]]
+  if any isEmpty qs
+    then pure (Just [])
+    else case trees of
+      [] -> pure Nothing
+      _ -> Just <$> gatherTree m (ixTree ix) (normalizeTree True trees)
+ginGather m ix False arms = do
   qs <- mapM (\a -> unmetered m (exRun (gaOperand a) m) >>= \v -> pure (armQuery a v)) arms
   if any (\q -> case q of GqFull -> True; _ -> False) qs
     then pure Nothing
@@ -1703,6 +1792,18 @@ ginGather m ix arms = do
   where
     multi = length (ixKeys ix) > 1
 
+-- | A multi-arm gather (gin.md §6.3): every arm's terms first, in source order; one arm the index
+-- cannot enumerate is the full scan; each arm gathers through its own index under its column tag,
+-- and the candidates are the union.
+ginGatherMulti :: Meter -> [(Index, GinArm)] -> IO (Maybe [B.ByteString])
+ginGatherMulti m pairs = do
+  qs <- mapM (\(_, a) -> unmetered m (exRun (gaOperand a) m) >>= \v -> pure (armQuery a v)) pairs
+  if any (\q -> case q of GqFull -> True; _ -> False) qs
+    then pure Nothing
+    else do
+      lists <- sequence [gatherTree m (ixTree ix) (mapTreeTerms (tagged (length (ixKeys ix) > 1) (gaPos a)) tr) | ((ix, a), q) <- zip pairs qs, Just tr <- [queryTree q]]
+      pure (Just (S.toAscList (S.fromList (concat lists))))
+
 armQuery :: GinArm -> Value -> GinQuery
 armQuery a = ginQuery (gaOp a) (gaElem a)
 
@@ -1710,15 +1811,21 @@ armQuery a = ginQuery (gaOp a) (gaElem a)
 -- and index pages; an OR of arms sums its arms (rows capped at the non-NULL rows), and any arm
 -- without a term estimate keeps the structural default. A multi-column index's total entries sum
 -- every key column's.
-ginOverride :: Table -> Index -> [GinArm] -> Maybe (Int64, Int64, Int64)
-ginOverride t ix arms = do
+ginOverride :: Table -> Index -> Bool -> [GinArm] -> Maybe (Int64, Int64, Int64)
+ginOverride t ix conj arms = do
   ests <- mapM armEst arms
   (cs0, _) <- case ests of
     (x : _) -> Just x
     [] -> Nothing
   let rows0 = foldl satAddE 0 [r | (_, (r, _)) <- ests]
       entries = foldl satAddE 0 [e | (_, (_, e)) <- ests]
-      rows = if length ests > 1 then min (stNonNull cs0) rows0 else rows0
+      -- the combined AND folds in key order: the first column's rows, each later one scales them
+      -- by its rows / N (statistics.md §6.1)
+      andRows = foldl (\acc (cs, (r, _)) -> scaleC acc r (stRows cs)) (fst (snd (head ests))) (tail ests)
+      rows
+        | conj = andRows
+        | length ests > 1 = min (stNonNull cs0) rows0
+        | otherwise = rows0
       keyCols = [ikColumn k | k <- ixKeys ix, ikColumn k >= 0]
       total
         | length (ixKeys ix) > 1 = foldl satAddE 0 [tot | col <- keyCols, Just cs <- [columnStat t col], Just tot <- [ginTermTotal cs]]

@@ -17,6 +17,8 @@ module Jed.Gin
   , jsonbTerms
   , jsonKeyTerm
   , tagged
+  , scaleC
+  , normalizeTree
   , Mode (..)
   , gatherTerms
   , gatherUnion
