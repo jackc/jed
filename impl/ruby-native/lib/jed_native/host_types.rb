@@ -393,6 +393,8 @@ module JedNative
       when 'uuid' then [raw.to_s.delete('-')].pack('H*')
       when 'i16', 'i32', 'i64'
         return raw if form == :int
+        # A resident (not re-decoded) leaf keeps a bytes(n) element in its lane form already.
+        return raw.b if raw.is_a?(String)
         w = { 'i16' => 2, 'i32' => 4, 'i64' => 8 }[stand_in.to_s]
         u = raw + (1 << (8 * w - 1))
         [u].pack(w == 2 ? 'n' : (w == 4 ? 'N' : 'Q>'))

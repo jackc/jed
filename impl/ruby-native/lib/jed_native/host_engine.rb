@@ -65,6 +65,20 @@ module JedNative
         return HostStorageValues.host_value_from(type, value)
       end
       registry = HostRegistry.current
+      # A composite's host field of a typmod stores in the class of its typmod (§2.5).
+      if !registry.types.empty? && (fields = composites[type]).is_a?(Array) && value.is_a?(Array)
+        typed = fields.map do |field|
+          mod = field[:type_mod]
+          name = field[:type].to_s
+          base = name.delete_suffix('[]')
+          next field[:type] unless mod.is_a?(Hash) && mod[:host] && (host = registry.type(base))
+          HostStandIn.for_type(host, mod[:host], array: name.end_with?('[]'))
+        end
+        unless typed.each_with_index.all? { |t, i| t.equal?(fields[i][:type]) }
+          return CompositeValue.new(typed.each_with_index.map { |t, i| from_storage_value(t, value[i], composites) },
+                                    type_name: type, field_names: fields.map { |field| field[:name] })
+        end
+      end
       if !registry.types.empty? && type.is_a?(String) && (registered = registry.type(type.sub(/\(.*\)\z/, '')))
         return registered.value(HostStandIn.lane_from_storage(HostStandIn.for_type(registered), value, registered.form))
       end

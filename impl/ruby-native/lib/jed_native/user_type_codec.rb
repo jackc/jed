@@ -269,6 +269,19 @@ module JedNative
 
     # After a catalog is read: every domain chain ends (no cycle, no dangling name), and every domain
     # use of a column or field is erased to its base with the base's typmod.
+    # A table entry decoded in the write path names a domain column by its domain; erase it to its
+    # base and typmod (as a catalog load does) against the types in scope.
+    def erase_domain_columns(columns)
+      return columns if (@dtypes || {}).empty?
+
+      columns.map do |m|
+        next m unless m[:domain] && m[:type] == m[:domain]
+
+        erased = erase_domain_decl(m[:domain]) or next m
+        m.merge(erased[1].compact).merge(type: erased[0])
+      end
+    end
+
     def erase_decoded_domains(types, tables)
       domains = @dtypes = types.select { |t| t[:domain] }.to_h { |t| [t[:name], t] }
       domains.each_key do |dn|

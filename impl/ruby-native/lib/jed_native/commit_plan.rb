@@ -72,7 +72,7 @@ module JedNative
         data_roots << data_root
         index_roots << roots
         metadata, = @codec.table_entry_round_trip(table, data_root, roots, table[:row_count] || table[:rows].length)
-        metadata[:columns] = @codec.leaf_table_cols(metadata)
+        metadata[:columns] = @codec.leaf_table_cols(metadata.merge(columns: @codec.erase_domain_columns(metadata[:columns])))
         fixed_key = @codec.tree_fixed_key?(metadata)
         metadata[:columns].each { |c| c[:tree_fixed_key] = fixed_key }
         metadata[:statistics] = table[:statistics] if table[:statistics]
