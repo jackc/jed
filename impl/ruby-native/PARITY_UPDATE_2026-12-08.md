@@ -1,12 +1,12 @@
 # Parity update (2026-12-08)
 
 The maintainer requested this refresh against supported-core source revision
-`c7d5df45b` (format v75). The previous semantic baseline was `637bd3e7a` (format v56,
+`6788ec9b6` (format v75). The previous semantic baseline was `637bd3e7a` (format v56,
 recorded by the [December 1 report](PARITY_UPDATE_2026-12-01.md)); that report and the
 historical performance measurements remain unchanged. Ruby remains an opt-in
 experiment, outside the Rust/Go/TypeScript differential set and automatic future
 feature maintenance. Every behavior-changing commit in
-`git log 637bd3e7a..c7d5df45b -- spec impl/rust impl/go impl/ts` was ported from the
+`git log 637bd3e7a..6788ec9b6 -- spec impl/rust impl/go impl/ts` (through `756a8a587`, flat `ARRAY[…]` elements unified by COALESCE's rule) was ported from the
 spec docs, with the supported cores used only as pattern references. Only
 `impl/ruby-native/` and this experiment's design doc changed.
 
@@ -83,21 +83,22 @@ Host API:
 
 ## Results
 
-On `3f171c024` (922 corpus files, all live), with the default 1 GiB worker cap and
+On the final source, rebased onto `6788ec9b6` (922 corpus files, all live), with the default 1 GiB worker cap and
 `JED_NATIVE_FILE_TIMEOUT=600`, every mode passes with no failures, timeouts,
 unsupported files or memory-limit terminations:
 
 | Mode | `execute` | `query` |
 |---|---|---|
-| memory | 27,471 / 27,471 | 27,471 / 27,471 |
-| disk (`JED_NATIVE_STORAGE=disk JED_NATIVE_LOCKING=exclusive`) | 24,849 / 24,849 | 24,849 / 24,849 |
-| disk, encrypted (`JED_NATIVE_ENCRYPTED=1`) | 24,814 / 24,814 | 24,814 / 24,814 |
+| memory | 27,517 / 27,517 | 27,517 / 27,517 |
+| disk (`JED_NATIVE_STORAGE=disk JED_NATIVE_LOCKING=exclusive`) | 24,895 / 24,895 | 24,895 / 24,895 |
+| disk, encrypted (`JED_NATIVE_ENCRYPTED=1`) | 24,860 / 24,860 | 24,860 / 24,860 |
 
 Before the refresh (the December 1 source against this corpus) the memory/`execute`
 run passed 23,553 records and failed 3,724 across 207 files, every one a new or
 changed corpus entry or a fixture at a newer format.
 
-All 81 host-test files pass (`mise run ruby-native:test`), including the new
+The process corpus and Go byte parity below ran on `3f171c024` (before the rebase; the
+rebase adds only the flat-ARRAY typing change). All 81 host-test files pass (`mise run ruby-native:test`), including the new
 `host_types_test`, `change_notifications_test` and `user_type_keys_test`. The process
 corpus passes all 306 pairings with the Ruby, Go and Rust actors
 (`JED_PROCESS_CORES=ruby-native,go,rust`), and `mise run ruby-native:go-byte-parity`

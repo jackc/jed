@@ -56,7 +56,7 @@ does not embed keep the interpreted path. It preserves experimental status and t
 historical benchmark evidence.
 
 The explicitly requested [December 8 refresh](../../impl/ruby-native/PARITY_UPDATE_2026-12-08.md)
-tracks `c7d5df45b`: format v75 (the per-file type directory and type references, v72
+tracks `6788ec9b6`: format v75 (the per-file type directory and type references, v72
 bool bit regions, v57–v67 enums, domains, array typmods, `char(n)`, wide decimals,
 virtual generated columns, materialized views, the GIN/GiST follow-ons, `time` and
 host types), the layout-classes host-type framework with the `inet` and `layouts`
