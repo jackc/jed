@@ -54,8 +54,14 @@ final class StatisticsEstimate {
             }
             return rows;
         }
-        if (expression instanceof SqlParser.Binary binary && binary.op().equals("or")) return Math.min(n, PlanEstimate.add(estimate(binary.left(), n, unique), estimate(binary.right(), n, unique)));
+        if (expression instanceof SqlParser.Binary binary && binary.op().equals("or")) {
+            long[] chain = equalityChain(expression);
+            if (chain != null) return scale(n, chain[0], population);
+            return Math.min(n, PlanEstimate.add(estimate(binary.left(), n, unique), estimate(binary.right(), n, unique)));
+        }
         if (expression instanceof SqlParser.Unary unary && unary.op().equals("not")) {
+            Long negated = negatedLeaf(DefaultExpression.unwrap(unary.value()));
+            if (negated != null) return scale(n, negated, population);
             Fact fact = subjectFact(unary.value());
             return Math.max(0, (fact == null ? n : scale(n, fact.nonnull(), population)) - estimate(unary.value(), n, unique));
         }
@@ -136,6 +142,59 @@ final class StatisticsEstimate {
         Long gin = GinEstimate.logical(table, names, alias, expression, constants, meter);
         return gin == null ? PlanEstimate.rows(expression, n, unique) : scale(n, gin, population);
     }
+    /**
+     * An OR chain of {@code column = literal} over one analyzed column: {matched rows, a NULL literal seen},
+     * matched summed over the analyzed population (de-duplicated, capped at the non-NULL rows); else null.
+     */
+    private long[] equalityChain(SqlParser.Expr expression) {
+        List<SqlParser.Expr> literals = new ArrayList<>(); Fact[] column = {null};
+        if (!collectEqualities(expression, literals, column) || column[0] == null) return null;
+        Fact fact = column[0]; long matched = 0, sawNull = 0; List<byte[]> seen = new ArrayList<>();
+        for (SqlParser.Expr item : literals) {
+            SqlValue value = known(item, fact.definition.type());
+            if (value == null) { if (item instanceof SqlParser.Parameter && fact.statistics.distinctCount() != null) { matched = Math.min(fact.nonnull(), PlanEstimate.add(matched, average(fact))); continue; } return null; }
+            if (value.isNull()) { sawNull = 1; continue; }
+            SqlValue converted = exact(value, fact.definition.type()); if (converted == null) continue;
+            byte[] key = ColumnStatistics.key(converted, fact.definition, meter); if (seen.stream().anyMatch(previous -> Arrays.equals(previous, key))) continue; seen.add(key);
+            matched = Math.min(fact.nonnull(), PlanEstimate.add(matched, equality(fact, converted)));
+        }
+        return new long[] {matched, sawNull};
+    }
+    private boolean collectEqualities(SqlParser.Expr expression, List<SqlParser.Expr> literals, Fact[] column) {
+        expression = DefaultExpression.unwrap(expression);
+        if (expression instanceof SqlParser.Binary binary && binary.op().equals("or")) return collectEqualities(binary.left(), literals, column) && collectEqualities(binary.right(), literals, column);
+        if (!(expression instanceof SqlParser.Binary binary) || !binary.op().equals("=")) return false;
+        SqlParser.Expr subject = binary.left(), value = binary.right();
+        if (fact(subject) == null || !literalSyntax(value)) { subject = binary.right(); value = binary.left(); }
+        Fact fact = fact(subject);
+        if (fact == null || fact.statistics.distinctCount() == null || !literalSyntax(value)) return false;
+        if (column[0] != null && column[0].definition != fact.definition) return false;
+        column[0] = fact; literals.add(value); return true;
+    }
+    /** The non-NULL complement of a statistics leaf, over the analyzed population (Go's negated-leaf rule), or null. */
+    private Long negatedLeaf(SqlParser.Expr expression) {
+        if (expression instanceof SqlParser.Binary binary && binary.op().equals("or")) {
+            long[] chain = equalityChain(expression);
+            return chain == null ? null : chain[1] != 0 ? 0L : columnFact(expression).nonnull() - chain[0];
+        }
+        if (expression instanceof SqlParser.In in && in.query() == null) {
+            Fact fact = fact(in.subject());
+            return fact == null || fact.statistics.distinctCount() == null ? null : in(fact, in.values(), !in.negated(), population);
+        }
+        if (expression instanceof SqlParser.Binary binary && List.of("=", "!=", "<>", "<", "<=", ">", ">=").contains(binary.op())) {
+            Fact fact = fact(binary.left()); SqlParser.Expr value = binary.right(); String op = binary.op();
+            if (fact == null) { fact = fact(binary.right()); value = binary.left(); op = reverse(op); }
+            if (fact == null || fact.statistics.distinctCount() == null) return null;
+            SqlValue literal = known(value, fact.definition.type());
+            if (literal != null && literal.isNull()) return 0L;
+            Long rows = compare(fact, op, value);
+            return rows == null ? null : Math.max(0, fact.nonnull() - rows);
+        }
+        Fact fact = fact(expression);
+        if (fact != null && fact.definition.type().equals(SqlType.BOOLEAN)) return Math.max(0, fact.nonnull() - equality(fact, SqlValue.ofBoolean(true)));
+        return null;
+    }
+    private Fact columnFact(SqlParser.Expr expression) { List<SqlParser.Expr> ignored = new ArrayList<>(); Fact[] column = {null}; collectEqualities(expression, ignored, column); return column[0]; }
     private Long paired(Fact fact, SqlParser.Binary lower, SqlParser.Binary upper) {
         if (fact.statistics.distinctCount() == null) return null;
         Long inside = interval(fact, lower.right(), lower.op().equals(">"), upper.right(), upper.op().equals("<="));

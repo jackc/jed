@@ -197,8 +197,22 @@ final class FilterRules {
         }
         if (expression instanceof SqlParser.Between between) return 3 + (between.negated() ? 1 : 0) + 2 * nodes(between.subject(), environment) + nodes(between.lower(), environment) + nodes(between.upper(), environment);
         long count = 1;
+        // A quantified comparison counts one node per element it compares when the elements are known (planner.md §3.0).
+        if (expression instanceof SqlParser.Quantified quantified && quantified.query() == null) count += knownLength(quantified.array(), environment);
         for (SqlParser.Expr child : DefaultExpression.children(expression)) count += nodes(child, environment);
         return count;
+    }
+    private static long knownLength(SqlParser.Expr array, QueryEnvironment environment) {
+        array = DefaultExpression.unwrap(array);
+        if (array instanceof SqlParser.ArrayConstructor constructor && constructor.query() == null) {
+            for (SqlParser.Expr value : constructor.values()) if (DefaultExpression.unwrap(value) instanceof SqlParser.ArrayConstructor) return 0;
+            return constructor.values().size();
+        }
+        SqlValue value = array instanceof SqlParser.StoredValue stored ? stored.value()
+            : array instanceof SqlParser.Parameter parameter && environment != null ? environment.argument(parameter.index()) : null;
+        if (value == null) return 0;
+        if (value.isNull()) return 0;
+        return value.type().kind() == SqlType.Kind.ARRAY ? value.asArray().elements().size() : 0;
     }
     private static void names(SqlParser.Expr expression, List<SqlParser.Name> names) {
         if (expression instanceof SqlParser.Name name) names.add(name);

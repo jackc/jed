@@ -166,6 +166,8 @@ final class QueryEnvironment implements AutoCloseable {
     }
     private final Planner planner;
     private final SqlValue[] args;
+    /** A bound parameter's value in a custom plan, or null. */
+    SqlValue argument(int index) { return args != null && index >= 1 && index <= args.length ? args[index - 1] : null; }
     boolean contradiction(SqlParser.Expr expression) { return Contradictions.proven(expression, args); }
     private final ScalarPlan.Resolver outer;
     private final Shared shared;
