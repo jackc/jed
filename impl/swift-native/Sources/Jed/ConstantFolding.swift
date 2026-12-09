@@ -170,7 +170,7 @@ internal enum ConstantFolding {
     /// arrays of those.
     static func inDomain(_ value: SQLValue) -> Bool {
         switch value {
-        case .null, .integer, .boolean, .text, .bpchar, .decimal, .bytea, .uuid, .f32, .f64, .date, .timestamp, .interval: return true
+        case .null, .integer, .boolean, .text, .decimal, .bytea, .uuid, .f32, .f64, .date, .timestamp, .interval: return true
         case .array(let array):
             return array.elements.allSatisfy {
                 if case .array = $0 { return false }

@@ -210,6 +210,22 @@ internal final class AggregateState {
     /// Only these two services are consulted while folding. Holding the whole
     /// expression context made every state construction copy it.
     private let meter: CostMeter
+    /// A MIN/MAX fold over text, bpchar or bytea meters each comparison as
+    /// GREATEST/LEAST does (cost.md §3 "varlen_compare", "collate").
+    private func chargeVarlenCompare(_ a: SQLValue, _ b: SQLValue, type: TypeDescriptor) throws {
+        switch (a, b) {
+        case (.bpchar(let x), .bpchar(let y)):
+            try chargeVarlenCompare(.text(x.strippedTrailingSpaces), .text(y.strippedTrailingSpaces), type: type)
+        case (.text(let x), .text(let y)):
+            if let name = type.collation, name.utf8 != [67] {
+                meter.charge(saturatingAdd(Int64(x.scalarCount), Int64(y.scalarCount)))
+            } else { meter.charge(Int64(max(0, min(x.scalarCount, y.scalarCount) - 1))) }
+            try meter.guardCost()
+        case (.bytea(let x), .bytea(let y)):
+            meter.charge(Int64(max(0, min(x.count, y.count) - 1))); try meter.guardCost()
+        default: break
+        }
+    }
     private let collatedKey: KeyEncoding.CollatedKey?
     private let shape: AggregateStateShape
     /// Read on every fold; copied out of the plan's box once.
@@ -419,6 +435,7 @@ internal final class AggregateState {
                 // Integer types order numerically; no descriptor is needed.
                 if minimum ? incoming < held : incoming > held { current = value }
             } else {
+                try chargeVarlenCompare(value, current, type: plan.inputTypes[0])
                 let comparison = try ValueComparison.total(value, current, type: plan.inputTypes[0], collatedKey: collatedKey)
                 if minimum ? comparison < 0 : comparison > 0 { current = value }
             }
