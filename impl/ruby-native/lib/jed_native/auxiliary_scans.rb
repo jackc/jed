@@ -208,8 +208,11 @@ module JedNative
       expression.kind == :binary && expression.value == 'or' ? expression.args.flat_map { |arg| disjunction_terms(arg) } : [expression]
     end
 
+    # A GIN/GiST query operand (gin.md §6/§6.1): a constant, or an expression
+    # that also reads outer columns (a correlated subquery's enclosing row, an
+    # index-nested-loop's earlier siblings), fixed for one scan opening.
     def scan_constant?(expression)
-      expression.kind == :outer || scan_constant_tree?(expression)
+      scan_constant_tree?(expression)
     end
 
     # An uncorrelated subquery is a constant operand (an initplan read when
@@ -218,10 +221,10 @@ module JedNative
       case value
       when Array then value.all? { |child| scan_constant_tree?(child) }
       when Expression
-        return true if value.kind == :initplan
-        return constant_expression?(value) unless initplan_inside?(value.args)
+        return true if value.kind == :initplan || value.kind == :outer
+        return constant_expression?(value) unless initplan_inside?(value.args) || expression_nodes(value).any? { |node| node.kind == :outer }
         case value.kind
-        when :column, :outer, :subquery, :exists, :array_query, :query_compare, :query_value, :query_membership, :row_query_compare then false
+        when :column, :subquery, :exists, :array_query, :query_compare, :query_value, :query_membership, :row_query_compare, :date_clock, :host_call then false
         when :call
           entries = FunctionCatalog::VOLATILITY[value.value]
           (!entries || entries.all? { |_, volatility| volatility == 'immutable' }) && scan_constant_tree?(value.args)
