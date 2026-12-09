@@ -86,8 +86,8 @@ final class ArrayConversions {
         Collation collation = resolver.meter() == null ? Collation.C : resolver.meter().environment().collation(collationName);
         ScalarPlan.Expression operand = left, thresholds = right;
         return new ScalarPlan.Expression(SqlType.I32, meter -> {
-            meter.operation(); SqlValue value = operand.run(meter); if (value.isNull()) return SqlValue.nullValue(SqlType.I32);
-            SqlValue source = thresholds.run(meter); if (source.isNull()) return SqlValue.nullValue(SqlType.I32);
+            meter.operation(); SqlValue value = operand.run(meter);
+            SqlValue source = thresholds.run(meter); if (value.isNull() || source.isNull()) return SqlValue.nullValue(SqlType.I32);
             SqlArray array = source.asArray(); if (array.dimensions() > 1) throw SqlArray.shape();
             for (SqlValue item : array.elements()) if (item.isNull()) throw new SqlException("22004", "thresholds cannot contain NULLs");
             int low = 0, high = array.size();

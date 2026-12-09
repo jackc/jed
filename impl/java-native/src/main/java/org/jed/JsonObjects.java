@@ -12,9 +12,10 @@ final class JsonObjects {
         for (SqlParser.Expr syntax : call.args()) { var expression = resolver.resolve(syntax, array); if (!expression.type().equals(array)) throw new SqlException("42883", "JSON object requires text arrays"); args.add(expression); }
         boolean binary = call.name().equals("jsonb_object"); SqlType type = binary ? SqlType.JSONB : SqlType.JSON;
         return new ScalarPlan.Expression(type, meter -> {
-            meter.operation(); SqlValue first = args.getFirst().run(meter); if (first.isNull()) return SqlValue.nullValue(type);
-            SqlArray a = first.asArray(), b = null;
-            if (args.size() == 2) { SqlValue second = args.get(1).run(meter); if (second.isNull()) return SqlValue.nullValue(type); b = second.asArray(); }
+            meter.operation(); SqlValue first = args.getFirst().run(meter);
+            SqlValue second = args.size() == 2 ? args.get(1).run(meter) : null;
+            if (first.isNull() || second != null && second.isNull()) return SqlValue.nullValue(type);
+            SqlArray a = first.asArray(), b = second == null ? null : second.asArray();
             if (b != null && (a.dimensions() > 1 || b.dimensions() > 1 || a.size() != b.size())) throw dimensions();
             if (b == null && (a.dimensions() > 2 || a.dimensions() == 2 && a.length(1) != 2 || a.size() % 2 != 0)) throw dimensions();
             var members = new ArrayList<JsonNode.Member>(); StringBuilder text = new StringBuilder("{"); int count = b == null ? a.size() / 2 : a.size();

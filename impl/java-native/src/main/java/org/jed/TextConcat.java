@@ -13,8 +13,8 @@ final class TextConcat {
         if (!textLike) return null;
         ScalarPlan.Expression left = argument(syntax.left(), a, resolver), right = argument(syntax.right(), b, resolver);
         return new ScalarPlan.Expression(SqlType.TEXT, meter -> {
-            meter.operation(); SqlValue x = left.run(meter); if (x.isNull()) return SqlValue.nullValue(SqlType.TEXT);
-            SqlValue y = right.run(meter); if (y.isNull()) return SqlValue.nullValue(SqlType.TEXT);
+            meter.operation(); SqlValue x = left.run(meter);
+            SqlValue y = right.run(meter); if (x.isNull() || y.isNull()) return SqlValue.nullValue(SqlType.TEXT);
             String output = x.asText() + y.asText();
             if (!left.constant() || !right.constant()) meter.scalarInput(SqlText.encodedLength(output));
             return SqlValue.ofText(output);

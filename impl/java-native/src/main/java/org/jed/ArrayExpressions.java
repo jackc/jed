@@ -109,9 +109,14 @@ final class ArrayExpressions {
         return new ScalarPlan.Expression(result, meter -> {
             meter.operation(); SqlValue source = base.run(meter); if (source.isNull()) return SqlValue.nullValue(result);
             long[] starts = new long[low.size()], ends = new long[low.size()];
+            SqlValue[] lows = new SqlValue[low.size()], highs = new SqlValue[low.size()]; boolean anyNull = false;
             for (int i = 0; i < low.size(); i++) {
-                SqlValue l = low.get(i) == null ? null : low.get(i).run(meter), h = high.get(i) == null ? null : high.get(i).run(meter);
-                if (l != null && l.isNull() || h != null && h.isNull()) return SqlValue.nullValue(result);
+                lows[i] = low.get(i) == null ? null : low.get(i).run(meter); highs[i] = high.get(i) == null ? null : high.get(i).run(meter);
+                anyNull |= lows[i] != null && lows[i].isNull() || highs[i] != null && highs[i].isNull();
+            }
+            if (anyNull) return SqlValue.nullValue(result);
+            for (int i = 0; i < low.size(); i++) {
+                SqlValue l = lows[i], h = highs[i];
                 starts[i] = l == null ? Long.MIN_VALUE : l.asInteger(); ends[i] = h == null ? Long.MAX_VALUE : h.asInteger();
                 if (slice && !syntax.subscripts().get(i).slice()) { ends[i] = starts[i]; starts[i] = 1; }
             }

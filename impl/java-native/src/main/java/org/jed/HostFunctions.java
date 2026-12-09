@@ -39,10 +39,10 @@ final class HostFunctions {
             HostBatch.Outcome cached = frame == null ? null : prefetched.get(frame.values);
             if (cached != null) { if (cached.error() != null) throw cached.error(); return checked(function, cached.value()); }
             var columns = new ArrayList<List<SqlValue>>(arguments.size());
-            for (int i = 0; i < arguments.size(); i++) {
-                SqlValue value = arguments.get(i).run(meter); if (value.isNull()) return SqlValue.nullValue(function.result());
-                columns.add(List.of(SqlCasts.cast(value, function.arguments().get(i), meter)));
-            }
+            var values = new ArrayList<SqlValue>(arguments.size()); boolean anyNull = false;
+            for (int i = 0; i < arguments.size(); i++) { SqlValue value = arguments.get(i).run(meter); anyNull |= value.isNull(); values.add(value); }
+            if (anyNull) return SqlValue.nullValue(function.result());
+            for (int i = 0; i < arguments.size(); i++) columns.add(List.of(SqlCasts.cast(values.get(i), function.arguments().get(i), meter)));
             Batch result = invoke(function, List.copyOf(columns), 1);
             if (result.error() != null && result.values().isEmpty()) throw result.error();
             return checked(function, result.values().getFirst());

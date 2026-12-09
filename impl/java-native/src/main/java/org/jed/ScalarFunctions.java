@@ -75,10 +75,12 @@ final class ScalarFunctions {
         return new ScalarPlan.Expression(result, meter -> {
             meter.operation();
             SqlValue[] values = new SqlValue[converted.size()];
+            boolean anyNull = false;
             for (int i = 0; i < values.length; i++) {
                 values[i] = converted.get(i).run(meter);
-                if (values[i].isNull() && !name.equals("quote_nullable")) return SqlValue.nullValue(result);
+                anyNull |= values[i].isNull();
             }
+            if (anyNull && !name.equals("quote_nullable")) return SqlValue.nullValue(result);
             SqlValue value = evaluate(name, values, result, meter);
             if (Set.of("encode", "overlay", "quote_literal", "quote_ident", "quote_nullable").contains(name) && !args.stream().allMatch(ScalarPlan.Expression::constant)) {
                 meter.scalarInput(value.type().kind() == SqlType.Kind.BYTEA ? value.asBytes().length : SqlText.encodedLength(value.asText()));

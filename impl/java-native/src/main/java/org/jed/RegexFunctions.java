@@ -43,7 +43,7 @@ final class RegexFunctions {
         SqlValue evaluate(CostMeter meter) { List<SqlValue> rows = execute(meter); if (rows == null) return SqlValue.nullValue(type); if (name.equals("regexp_split_to_array")) return SqlValue.ofArray(SqlType.array(SqlType.TEXT),SqlArray.vector(rows)); return rows.isEmpty() ? SqlValue.nullValue(type) : rows.getFirst(); }
         List<SqlValue> rows(CostMeter meter) { List<SqlValue> rows = execute(meter); return rows == null ? List.of() : rows; }
         private List<SqlValue> execute(CostMeter meter) {
-            meter.operation(); ArrayList<SqlValue> values = new ArrayList<>(); for (var argument : args) { SqlValue value = argument.run(meter); if (value.isNull()) return null; values.add(value); }
+            meter.operation(); ArrayList<SqlValue> values = new ArrayList<>(); boolean anyNull = false; for (var argument : args) { SqlValue value = argument.run(meter); anyNull |= value.isNull(); values.add(value); } if (anyNull) return null;
             String subject = values.get(0).asText(), pattern = values.get(1).asText(), flags = flagIndex >= 0 && flagIndex < values.size() ? values.get(flagIndex).asText() : "";
             validateFlags(name,flags);
             long start = 1, occurrence = 1, group = 0, endOption = 0;

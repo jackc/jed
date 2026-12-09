@@ -849,8 +849,8 @@ final class ScalarPlan implements QueryPlan {
                 if (!bytes && (left.type.kind() != SqlType.Kind.TEXT || right.type.kind() != SqlType.Kind.TEXT)) throw new SqlException("42883", "concatenation requires matching text or bytea operands");
                 SqlType result = bytes ? SqlType.BYTEA : SqlType.TEXT;
                 return new Expression(result, meter -> {
-                    meter.operation(); SqlValue x = left.run(meter); if (x.isNull()) return SqlValue.nullValue(result);
-                    SqlValue y = right.run(meter); if (y.isNull()) return SqlValue.nullValue(result);
+                    meter.operation(); SqlValue x = left.run(meter);
+                    SqlValue y = right.run(meter); if (x.isNull() || y.isNull()) return SqlValue.nullValue(result);
                     SqlValue value;
                     if (bytes) {
                         byte[] first = x.asBytes(), second = y.asBytes();
