@@ -358,13 +358,15 @@ module JedNative
       end
       @metadata_depth = stack_depth + 1
       scope = []
+      # A LATERAL body sees its FROM siblings at this level's depth, so its own columns shadow them.
+      sibling = ->(columns) { columns.map { |column| column[:binding_scope] ? column : column.merge(binding_scope: @scope_depth) } }
       (node[:from] || []).each_with_index do |source, index|
-        visible = source[:lateral] || %i[function join_group].include?(source[:kind]) ? scope + outer : outer
+        visible = source[:lateral] || %i[function join_group].include?(source[:kind]) ? sibling.call(scope) + outer : outer
         component = relation(source, visible)
         (node[:joins] || []).select { |join| (join[:from_index] || 0) == index }.each do |join|
           joined = join[:relation]
           @engine.send(:validate_query_lateral_join, joined, component, join[:kind], scope)
-          visible = joined[:lateral] || %i[function join_group].include?(joined[:kind]) ? component + scope + outer : outer
+          visible = joined[:lateral] || %i[function join_group].include?(joined[:kind]) ? sibling.call(component + scope) + outer : outer
           right = relation(joined, visible)
           expression(join[:on], component + right + outer, 'boolean') if join[:on]
           component = @engine.send(:query_join_columns, component, right, join)
@@ -606,6 +608,11 @@ module JedNative
       # constructors, so reuse its type for the same scope/hint/binding revision.
       @expression_types ||= {}.compare_by_identity if @count.positive?
       types = nodes.map { |node| expression(node, scope) }
+      # Categories first: an array beside a non-array is 42804, before two arrays' 42846 (types.md §4).
+      typed = types.select { |type| known?(type) && type != 'null' }
+      if typed.any? { |type| type.end_with?('[]') } && (scalar = typed.find { |type| !type.end_with?('[]') })
+        raise Error.new('42804', "array and #{scalar} cannot be matched")
+      end
       # A bare string literal takes the type the other inputs choose when that
       # type reads it (types.md §5 "At a common-type site").
       bare = nodes.each_index.select { |i| nodes[i][:kind] == :literal && nodes[i][:untyped] && nodes[i][:value].is_a?(String) }
