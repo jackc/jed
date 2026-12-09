@@ -883,9 +883,11 @@ rowConstructor r vals context explicit = do
     forM_ wanted $ \w -> unless (castAllowed (exType e) w) $ throwIO cannotCast
     -- an explicit cast's field-by-field conversion is one cast node per field (composite.md §8; a
     -- string literal reads as the field's type directly),
-    -- constant when its operand is; a range already of its type is the operand unchanged (ranges.md §5)
+    -- constant when its operand is; a range, array or unbounded text already of its type is the
+    -- operand unchanged, as the scalar cast's identity (ranges.md §5, types.md §5)
+    let identityCast w t = t == w && (tKind w `elem` [KRange, KArray] || (tKind w == KText && tMaxLength w < 0))
     e' <- case wanted of
-      Just w | explicit && exType e /= w && not (isStringLit v) ->
+      Just w | explicit && not (identityCast w (exType e)) && not (isStringLit v) ->
         foldWith r (mkExpr w (\m -> operation m >> exRun e m >>= \v -> castValue (Just m) v w)) {exConstant = exConstant e, exNode = NAdmitted "cast" [e]}
       _ -> pure e
     pure (e', TField ("f" ++ show (i + 1)) (fromMaybe (exType e) wanted) False)
@@ -1998,10 +2000,9 @@ planSrf r fc alias cols defs = do
       srfColl = if fname == "unnest" && length args == 1 then collAsColumn (exColl (head args)) else collNone
       bs = [(binding [label] nm t) {bScalarFunction = not named || length outCols == 1, bColl = if collatable t then srfColl else collNone} | (nm, (_, t)) <- zip names outCols]
       rows = if fname == "generate_series" then estimateSeries args else 1000
-  -- a plain EXPLAIN sees a regexp SRF's arguments as one call node (its operator_eval); planned
-  -- for execution (ANALYZE) they are folded (FINDINGS.md)
-  profiled <- maybe (pure False) (fmap isJust . readIORef . mStage) (rMeter r)
-  let regexCall = if fname `elem` ["regexp_matches", "regexp_split_to_table"] && not profiled then 1 else 0
+  -- a regexp SRF's single resolved argument is the regexp call node, one operator_eval; ANALYZE
+  -- renders the same planned estimate (estimator.md §8.3)
+  let regexCall = if fname `elem` ["regexp_matches", "regexp_split_to_table"] then 1 else 0
       est = Est rows rows noUnits {uOther = rows, uOps = regexCall + sum (map opNodes args)}
       node = leafNode ("SRF " ++ fname) "-" est
       run m sink = do

@@ -814,7 +814,8 @@ castTo r value target =
             else foldWith r (mkConst target (\m -> operation m >> pure v)) {exNode = NAdmitted "cast" [constExpr (nullOf tUnknown)]}
         else
           -- a parameter already of the target type is a leaf: no cast node (cost.md §3)
-          if (tKind target `elem` [KRange, KArray] || (isParamSyntax value && tKind target `elem` [KText, KBytea, KComposite])) && exType operand == target
+          -- text → text with no varchar length is the identity too (types.md §5)
+          if (tKind target `elem` [KRange, KArray] || (tKind target == KText && tMaxLength target < 0) || (isParamSyntax value && tKind target `elem` [KText, KBytea, KComposite])) && exType operand == target
             then pure operand
             else do
               let from = exType operand
