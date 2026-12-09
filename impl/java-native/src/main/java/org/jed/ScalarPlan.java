@@ -1082,7 +1082,7 @@ final class ScalarPlan implements QueryPlan {
                 for (int i = 0; i < args.size(); i++) if (args.get(i) == null && bareString(syntax.args().get(i))) {
                     Expression resolved = resolve(syntax.args().get(i), literalContext); args.set(i, resolved);
                     // A string literal beside a bpchar input adapts to it (bpchar.md §5: the first non-literal input wins).
-                    if (type != null && type.kind() == SqlType.Kind.BPCHAR && !nonLiteralText) continue;
+                    if (type != null && type.kind() == SqlType.Kind.BPCHAR && !nonLiteralText) { type = SqlType.BPCHAR; continue; }
                     type = type == null ? resolved.type : common(type, resolved.type);
                 }
                 for (int i = 0; i < args.size(); i++) if (args.get(i) == null) args.set(i, resolve(syntax.args().get(i), type));
