@@ -10,7 +10,11 @@ The core is pinned to `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, format v75. St
 | Plain file | not run | 812 passed, 0 failed, 110 inapplicable; 24,895 records |
 | Encrypted file | not run | 811 passed, 0 failed, 111 inapplicable; 24,860 records |
 
-`java-native:codegen --check` passes. The 14-gate acceptance below was not rerun for this step.
+`java-native:codegen --check` passes, and all 14 stable acceptance gates pass on source
+`fd1724f0c3b684c84f18ab1d02970dc175a3e7b29272090845430cccde3b8d3e` (commit `ed0a59c11`): the host suite, the
+three inventories above, stress (16,000 checks, checksum `f3e75496a3111181`), 544 process cases across
+16 pairings, 26/26 saved and 66/66 generated traces (57 exact, 9 intrinsic), and the review corpus and
+four review traces.
 
 ## Refresh to master c7d5df45b (2026-12-08)
 

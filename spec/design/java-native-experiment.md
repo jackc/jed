@@ -45,8 +45,8 @@ The Java core still has no integrity check (integrity-check.md); it is out of th
 verified surface. Counts are in `impl/java-native/PROGRESS.md` and `VERIFICATION.md`.
 Benchmarks were not rerun. The experiment stays frozen and opt-in.
 
-A follow-up refresh to `6788ec9b6` (two commits) ported 756a8a587: flat `ARRAY[…]` elements unify by COALESCE's rule, and an f32 element or COALESCE argument beside an f64 pays the ordinary widening cast. The three SQL inventories pass
-again at that pin; the acceptance gates last ran at `c7d5df45b`.
+A follow-up refresh to `6788ec9b6` (two commits) ported 756a8a587: flat `ARRAY[…]` elements unify by COALESCE's rule, and an f32 element or COALESCE argument beside an f64 pays the ordinary widening cast. All three SQL inventories and all 14
+acceptance gates pass again at that pin.
 
 ## Baseline and lifecycle
 

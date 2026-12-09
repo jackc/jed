@@ -15,7 +15,7 @@ folded constant stays free.
 - Encrypted: 811 of 811 (24,860 records).
 - `java-native:codegen --check` passes.
 
-The acceptance gates (host, process, simulation, stress) were not rerun for this two-commit step.
+The frozen stable acceptance passes all 14 gates at this pin (counts in VERIFICATION.md).
 
 ## 2026-12-08 — refresh to master `c7d5df45b` (format v75)
 

@@ -4,7 +4,7 @@ This matrix describes the authorized experiment, not supported-core promotion.
 Its baseline is `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, format v75 (refreshed
 2026-12-01 and 2026-12-08 from `3e5962f9affc06c768df1688765162a65a893848`, format v53). The
 acceptance column records the refreshed stable variant, with all 14 gates run on one
-`c7d5df45b` source (the follow-up pin `6788ec9b6` reran the three SQL inventories). The JDK 28 rows and the performance row are from the `3e5962f9a`
+`6788ec9b6` source. The JDK 28 rows and the performance row are from the `3e5962f9a`
 experiment unless stated.
 The [charter](java-native-experiment.md) controls scope; immutable run identities
 and limits belong in [VERIFICATION.md](../../impl/java-native/VERIFICATION.md).
