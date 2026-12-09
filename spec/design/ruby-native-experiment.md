@@ -55,6 +55,17 @@ encryption review fixes. Folded literals the runtime-compilation emitter
 does not embed keep the interpreted path. It preserves experimental status and the
 historical benchmark evidence.
 
+The explicitly requested [December 8 refresh](../../impl/ruby-native/PARITY_UPDATE_2026-12-08.md)
+tracks `c7d5df45b`: format v75 (the per-file type directory and type references, v72
+bool bit regions, v57–v67 enums, domains, array typmods, `char(n)`, wide decimals,
+virtual generated columns, materialized views, the GIN/GiST follow-ons, `time` and
+host types), the layout-classes host-type framework with the `inet` and `layouts`
+extensions, storable `jsonpath`, and the planner, expression, DDL/DML and host-API
+follow-ons (page-service protocol v2 and change notifications). The full live corpus
+passes in memory, disk and encrypted modes under both host APIs, with the runner's
+default 1 GiB worker cap. It preserves experimental status and the historical
+benchmark evidence.
+
 The cleaned integration history retains the implementation, opt-in tooling and
 readable reports. Generated evidence and run-specific drivers remain on the
 [original experiment branch](../../bench/ruby-native/ARCHIVE.md); both Ruby result
