@@ -17,7 +17,7 @@ internal final class SQLParser {
     /// Token index of the `(` of the most recent bare `(a, b, …)` row.
     var bareRowStart = -1
     static let maximumNesting = 256
-    static let maximumInElements = 1000
+    static let maximumInListExpansion = 1_048_576
     static let intervalQualifiers: Set<String> = {
         guard case .array(let rows) = GeneratedSpec.datetimeUnits["interval_qualifier"] else { return [] }
         return Set(rows.compactMap {

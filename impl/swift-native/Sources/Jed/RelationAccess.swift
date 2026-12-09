@@ -111,6 +111,8 @@ internal enum RelationAccess {
             guard let values = list(call.arguments) else { return nil }; call.arguments = values; result.node = .call(call)
         case .array(let values, let nested):
             guard let values = list(values) else { return nil }; result.node = .array(values, nested: nested)
+        case .inList(let values):
+            guard let values = list(values) else { return nil }; result.node = .inList(values)
         case .quantified(let op, let all, let a, let b, let type):
             guard let a = child(a), let b = child(b) else { return nil }; result.node = .quantified(op, all: all, a, b, type)
         case .rangeOperation(let op, let a, let b, let type):

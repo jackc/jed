@@ -58,7 +58,7 @@ internal enum StoredExpressionDependencies {
         case .binary(_, let a, let b, _), .distinct(let a, let b, _, _), .nullif(let a, let b, _),
              .rangeOperation(_, let a, let b, _), .quantified(_, _, let a, let b, _): return [a, b]
         case .conditional(let arms, let fallback): return arms.flatMap { [$0.0, $0.1] } + (fallback.map { [$0] } ?? [])
-        case .coalesce(let items), .row(let items), .extreme(let items, _), .array(let items, _): return items
+        case .coalesce(let items), .row(let items), .inList(let items), .extreme(let items, _), .array(let items, _): return items
         case .call(let call): return call.arguments
         case .subscriptValue(let value, let bounds): return [value] + bounds.flatMap { [$0.lower, $0.upper].compactMap { $0 } }
         case .json(let value): return [value.context] + (value.path.map { [$0] } ?? []) + value.passing.map(\.value)

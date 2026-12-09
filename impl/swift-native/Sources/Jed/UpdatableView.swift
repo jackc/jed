@@ -250,6 +250,7 @@ internal struct UpdatableView {
             return scanExpression(layers[level].projections[index], level: level + 1)
         case .binary(let operation, let a, let b, let type):
             output.node = .binary(operation, scanExpression(a, level: level), scanExpression(b, level: level), type)
+        case .inList(let items): output.node = .inList(items.map { scanExpression($0, level: level) })
         case .convert(let value, let type): output.node = .convert(scanExpression(value, level: level), type)
         case .domainCheck(let value, let plan): output.node = .domainCheck(scanExpression(value, level: level), plan)
         default: break

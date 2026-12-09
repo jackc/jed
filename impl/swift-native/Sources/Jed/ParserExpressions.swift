@@ -50,7 +50,7 @@ extension SQLParser {
         return try finishComparison(binaryChain(level: 3), start: start)
     }
     private func finishComparison(_ left: SQLExpression, start: Int) throws -> SQLExpression {
-        let position = sourcePosition(cursor)
+        let position = sourcePosition(cursor), operandTokens = cursor - start
         if eat("is") {
             let negated = eat("not")
             if eat("distinct") {
@@ -77,7 +77,11 @@ extension SQLParser {
             var elements = [try binaryChain(level: 3)]
             while eatSymbol(",") {
                 elements.append(try binaryChain(level: 3))
-                if elements.count > Self.maximumInElements { throw error("54001", "statement too complex: IN list exceeds the maximum of 1000 elements") }
+                // Each element's `x = v` holds its own copy of `x`: the left
+                // operand's tokens times the elements is bounded (cost.md §7f).
+                if operandTokens.multipliedReportingOverflow(by: elements.count).partialValue > Self.maximumInListExpansion {
+                    throw error("54001", "statement too complex: IN list expansion exceeds the maximum of 1048576")
+                }
             }
             try expectSymbol(")")
             return expressionNode(.member(left, elements, negated: negated), from: start, at: position)

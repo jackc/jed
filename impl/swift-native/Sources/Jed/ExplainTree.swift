@@ -105,7 +105,7 @@ internal final class ExplainTree {
         }
         if plan.orderedByScan, !plan.order.isEmpty {
             if let index = plan.chosenAccess?.orderedDefinition?.index.name {
-                node.attributes.append("ordered: index order: " + index.description)
+                node.attributes.append("ordered: index order: " + index.description + (plan.descending ? " (reverse)" : ""))
             } else {
                 node.attributes.append(plan.relation == nil ? "ordered: pk ordered" + (plan.descending ? " (reverse)" : "") : "ordered: join pk ordered")
             }
@@ -407,6 +407,7 @@ internal final class ExplainTree {
             switch expression.node {
             case .constant, .column, .outerColumn, .parameter, .convert: own = 0
             case .call(let call): own = saturatingAdd(call.cost, ["nextval", "setval", "timezone"].contains(call.name) ? 1 : 0)
+            case .inList(let items): own = Int64(items.count - 1)
             case .quantified(_, _, _, let array, _):
                 let model = PlanCardinality(table: nil, snapshot: nil, parameters: parameters, planningProbe: context.planningProbe)
                 if case .array(let value) = model.known(array) { own = saturatingAdd(1, Int64(value.elements.count)) }

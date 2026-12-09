@@ -1,6 +1,14 @@
 /// Structural identity ignores diagnostic positions. It is used for SQL92
 /// output-name disambiguation, never for evaluating or simplifying expressions.
 internal enum ExpressionIdentity {
+    /// The disjuncts of an OR chain's left spine, in order.
+    static func orSpine(_ expression: ResolvedExpression) -> [ResolvedExpression] {
+        var reversed: [ResolvedExpression] = [], node = expression
+        while case .binary("or", let left, let right, _) = node.node { reversed.append(right); node = left }
+        if case .inList(let items) = node.node { return items + reversed.reversed() }
+        reversed.append(node)
+        return reversed.reversed()
+    }
     static func same(_ a: ResolvedExpression, _ b: ResolvedExpression) -> Bool {
         same(a, b, columns: nil)
     }
@@ -68,7 +76,11 @@ internal enum ExpressionIdentity {
             return xn == yn && type(xt, yt, collation: false) && same(xa, ya) && same(xb, yb)
         case (.conditional(let x, let xf), .conditional(let y, let yf)):
             return x.count == y.count && zip(x, y).allSatisfy { same($0.0, $1.0) && same($0.1, $1.1) } && optional(xf, yf)
-        case (.coalesce(let x), .coalesce(let y)), (.row(let x), .row(let y)): return list(x, y)
+        case (.coalesce(let x), .coalesce(let y)), (.row(let x), .row(let y)), (.inList(let x), .inList(let y)): return list(x, y)
+        // Index-expression matching compares an OR chain and an IN list by
+        // their left spines (cost.md §7f); parsed-tree key matching does not.
+        case (.inList(let x), .binary("or", _, _, _)) where storageKey: return list(x, orSpine(b))
+        case (.binary("or", _, _, _), .inList(let y)) where storageKey: return list(orSpine(a), y)
         case (.extreme(let x, let xg), .extreme(let y, let yg)): return xg == yg && type(a.type, b.type) && list(x, y)
         case (.nullif(let xa, let xb, let xt), .nullif(let ya, let yb, let yt)):
             return type(xt, yt, collation: false) && same(xa, ya) && same(xb, yb)

@@ -111,10 +111,11 @@ internal struct PlanCardinality {
             }
             if let table, !table.primaryKey.isEmpty, table.primaryKey.allSatisfy(unique.contains) { result = min(result, 1) }
             return result
-        case .binary("or", _, _, _):
+        case .binary("or", _, _, _), .inList:
             var pending = [predicate], terms: [ResolvedExpression] = []
             while let expression = pending.popLast() {
                 if case .binary("or", let left, let right, _) = expression.node { pending.append(right); pending.append(left) }
+                else if case .inList(let items) = expression.node { pending.append(contentsOf: items.reversed()) }
                 else { terms.append(expression) }
             }
             var result: Int64 = 0, previous: [ResolvedExpression] = []
@@ -214,10 +215,11 @@ internal struct PlanCardinality {
         case .column(let slot):
             guard nonnull(slot) != nil else { return nil }
             return try original.rows(expression, input: population)
-        case .binary("or", _, _, _):
+        case .binary("or", _, _, _), .inList:
             var pending = [expression], common: Int?
             while let item = pending.popLast() {
                 if case .binary("or", let left, let right, _) = item.node { pending += [right, left]; continue }
+                if case .inList(let items) = item.node { pending += items.reversed(); continue }
                 guard let part = comparison(item), part.operation == "=", nonnull(part.slot) != nil else { return nil }
                 if let common, common != part.slot { return nil }
                 common = part.slot

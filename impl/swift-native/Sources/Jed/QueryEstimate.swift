@@ -25,6 +25,7 @@ internal enum QueryEstimate {
         switch expression.node {
         case .constant, .column, .outerColumn, .parameter, .convert: own = 0
         case .call(let call): own = call.cost
+        case .inList(let items): own = Int64(items.count - 1)
         default: own = 1
         }
         return StoredExpressionDependencies.children(expression).reduce(own) { saturatingAdd($0, self.expression($1)) }
@@ -36,6 +37,7 @@ internal enum QueryEstimate {
         case .constant(.null): return 0
         case .binary("and", let a, let b, _): return rows(b, input: rows(a, input: input))
         case .binary("or", let a, let b, _): return min(input, saturatingAdd(rows(a, input: input), rows(b, input: input)))
+        case .inList(let items): return items.reduce(Int64(0)) { min(input, saturatingAdd($0, rows($1, input: input))) }
         case .unary("not", let value): return input - rows(value, input: input)
         case .binary(let operation, let a, let b, _):
             if case .constant(.null) = a.node { return 0 }

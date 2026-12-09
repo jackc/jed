@@ -120,15 +120,27 @@ internal struct IntervalPlan {
         guard sawSet else { return nil }
         if index != nil {
             let suffix = members.indices.dropFirst().first { members[$0].set != nil || !members[$0].point } ?? members.count
-            guard types.dropFirst(suffix).allSatisfy({ scalarKey($0.type) }) else { return nil }
+            guard types.dropFirst(suffix).allSatisfy({ steppableKey($0.type) }) else { return nil }
             if members[0].clip.contains(where: { $0.operation != "=" }) ||
                 members[0].set?.contains(where: { $0.terms.contains { $0.operation != "=" } }) == true {
-                guard scalarKey(types[0].type) else { return nil }
+                guard steppableKey(types[0].type) else { return nil }
             }
         }
         return IntervalPlan(members: members, keyCount: columns.count, index: index,
             fixedWidth: types.allSatisfy { ValueCodec.fixedWidth($0.type) != nil },
             replacesContiguous: members.count > 1 || members.contains { $0.set != nil && !$0.clip.isEmpty })
+    }
+    /// A key element with a slot rule (indexes.md §5.1): every keyable type,
+    /// containers and enums stepped over by their structure; only the
+    /// unkeyed JSON types are not.
+    static func steppableKey(_ type: SQLType) -> Bool {
+        switch type {
+        case .scalar(let scalar): return ![.json, .jsonb, .jsonpath].contains(scalar)
+        case .enumType: return true
+        case .array(let element), .range(let element): return steppableKey(element)
+        case .composite(let composite): return composite.fields.allSatisfy { steppableKey($0.descriptor.type) }
+        case .record: return false
+        }
     }
     static func scalarKey(_ type: SQLType) -> Bool {
         guard case .scalar(let scalar) = type else { return false }
@@ -180,17 +192,22 @@ internal struct IntervalPlan {
               Self.column(operand) == column,
               (comparison.collation?.description ?? "C") == (type.collation?.description ?? "C"),
               case .array(let input) = value.type?.type else { return nil }
-        guard input == type.type || promoted(input) else { return nil }
+        // The float pair is an array-only promotion (cost.md §3 "OR / IN-list").
+        var floats = false
+        if case .scalar(let key) = type.type, case .scalar(let element) = input {
+            floats = (key == .f32 && element == .f64) || (key == .f64 && element == .f32)
+        }
+        guard input == type.type || promoted(input) || floats else { return nil }
         if source(value) { return .value(value) }
         if input == type.type, case .array(let elements, false) = value.node, elements.allSatisfy(source) { return .elements(elements) }
         return nil
     }
     private static func disjunction(_ expression: ResolvedExpression, column: Int, type: TypeDescriptor) -> [Disjunct]? {
         if let array = array(expression, column: column, type: type) { return [Disjunct(terms: [], array: array)] }
-        guard case .binary("or", _, _, _) = expression.node else { return nil }
+        guard expression.disjunctionParts != nil else { return nil }
         var pending = [expression], result: [Disjunct] = []
         while let item = pending.popLast() {
-            if case .binary("or", let left, let right, _) = item.node { pending += [right, left]; continue }
+            if let parts = item.disjunctionParts { pending += parts.reversed(); continue }
             var terms: [Term] = [], selectedArray: ArraySource?
             for leaf in QueryEstimate.conjuncts(item) {
                 if let term = comparison(leaf, column: column, type: type) { terms.append(term) }

@@ -26,8 +26,9 @@ internal struct ResolvedExpression {
     }
     private mutating func unique() -> Storage {
         if !isKnownUniquelyReferenced(&storage) {
-            storage = Storage(type: storage.type, node: storage.node, position: storage.position,
+            let copy = Storage(type: storage.type, node: storage.node, position: storage.position,
                 location: storage.location, collation: storage.collation, nonimmutable: storage.nonimmutable, rowPresence: storage.rowPresence)
+            storage = copy
         }
         return storage
     }
@@ -69,6 +70,9 @@ internal struct ResolvedExpression {
         case convert(ResolvedExpression, TypeDescriptor)
         case unary(String, ResolvedExpression)
         case binary(String, ResolvedExpression, ResolvedExpression, TypeDescriptor)
+        /// `x IN (v1, …, vn)`, n ≥ 2: the `x = vi` comparisons in list order. Every
+        /// observable is the left-deep chain `((x = v1 OR x = v2) OR …) OR x = vn` (cost.md §7f).
+        case inList([ResolvedExpression])
         case isNull(ResolvedExpression, Bool)
         case distinct(ResolvedExpression, ResolvedExpression, TypeDescriptor, Bool)
         case conditional([(ResolvedExpression, ResolvedExpression)], ResolvedExpression?)
@@ -280,6 +284,17 @@ internal struct ExpressionContext {
             meter.charge(1); try meter.step()
             return try evaluateBinary(op, left, right, expression)
         case .call(let function): meter.charge(function.cost); try meter.step()
+        case .inList(let items):
+            // The chain's n − 1 OR charges come before any operand; the
+            // operands then fold left to right by the Kleene OR (cost.md §7f).
+            for _ in 1..<items.count { meter.charge(1); try meter.step() }
+            var unknown = false
+            for item in items {
+                let value = try evaluate(item)
+                if case .boolean(true) = value { return value }
+                if value.isNull { unknown = true }
+            }
+            return unknown ? .null : .boolean(false)
         default: meter.charge(1); try meter.step()
         }
         switch node {
@@ -295,7 +310,7 @@ internal struct ExpressionContext {
             return try evaluateContainer(expression)
         case .json, .pattern, .call:
             return try evaluateDelegated(expression)
-        case .constant, .column, .parameter, .convert, .outerColumn, .subquery, .binary, .domainCheck: throw JedError("XX000", "invalid expression dispatch")
+        case .constant, .column, .parameter, .convert, .outerColumn, .subquery, .binary, .inList, .domainCheck: throw JedError("XX000", "invalid expression dispatch")
         }
     }
 
@@ -689,5 +704,15 @@ internal struct ExpressionContext {
             return try JSONFunctions.concatenate(left, right, constant: constant, meter: meter)
         }
         throw JedError("42883", "resolved operator is not connected")
+    }
+}
+
+extension ResolvedExpression {
+    /// An OR's two sides, or an IN list's operands in list order: the
+    /// disjuncts the chain `((x = v1 OR x = v2) OR …)` splits into (cost.md §7f).
+    var disjunctionParts: [ResolvedExpression]? {
+        if case .binary("or", let a, let b, _) = node { return [a, b] }
+        if case .inList(let items) = node { return items }
+        return nil
     }
 }

@@ -1,9 +1,12 @@
 /// Catalog-driven proof used only by the logical rewrite. Resource aborts retain
 /// their selected-plan timing; ordinary scalar errors may never be moved earlier.
 internal enum PushdownSafety {
-    static func value(_ expression: ResolvedExpression) -> Bool {
+    /// `outer` admits a depth-1 outer column as a value (MERGE's source side).
+    static func value(_ expression: ResolvedExpression, parameters: [SQLValue]? = nil, planningProbe: PlanningProbe? = nil, outer: Bool = false) -> Bool {
+        func value(_ child: ResolvedExpression) -> Bool { PushdownSafety.value(child, parameters: parameters, planningProbe: planningProbe, outer: outer) }
         switch expression.node {
         case .column, .parameter: return true
+        case .outerColumn(let reference): return outer && reference.depth == 1
         case .constant(let value): if case .composite = value { return false }; return true
         case .cast(let source, let target, _), .convert(let source, let target):
             return value(source) && cast(source.type, target, fact: "traps") == false
@@ -12,20 +15,62 @@ internal enum PushdownSafety {
             return function.hostID == nil && !FunctionResolver.strings(function.metadata.metadata, "arg_families").contains(where: { $0.hasPrefix("any") })
                 && function.metadata.metadata["traps"] == .boolean(false)
                 && function.arguments.allSatisfy(value)
+        case .binary(let op, let left, let right, let type):
+            // An integer `/` or `%` traps only on a zero divisor and on MIN / -1;
+            // a plan-time literal divisor outside {0, -1} (or NULL) is proven
+            // (planner.md §3.5).
+            guard op == "/" || op == "%", integer(type), integer(left.type), integer(right.type),
+                  value(left) else { return false }
+            guard let divisor = literal(right, parameters: parameters, planningProbe: planningProbe) else { return false }
+            switch divisor {
+            case .null: return true
+            case .integer(let v): return v != 0 && v != -1
+            default: return false
+            }
         default: return false
         }
     }
-    static func predicate(_ expression: ResolvedExpression, parameters: [SQLValue]? = nil, planningProbe: PlanningProbe? = nil) -> Bool {
+    private static func integer(_ type: TypeDescriptor?) -> Bool {
+        switch type?.type {
+        case .scalar(.i16), .scalar(.i32), .scalar(.i64): return true
+        default: return false
+        }
+    }
+    /// A literal, or a parameter read through the custom-plan frame (an
+    /// unbound one, or the probe frame, is never proven). An implicit
+    /// conversion of a literal is read through.
+    private static func literal(_ expression: ResolvedExpression, parameters: [SQLValue]?, planningProbe: PlanningProbe?) -> SQLValue? {
+        switch expression.node {
+        case .constant(let value): return value
+        case .parameter(let index): return PlanningProbe.parameter(index, parameters: parameters, probe: planningProbe)
+        default: return nil
+        }
+    }
+    static func predicate(_ expression: ResolvedExpression, parameters: [SQLValue]? = nil, planningProbe: PlanningProbe? = nil, outer: Bool = false) -> Bool {
         switch expression.node {
         case .binary(let op, let left, let right, let type):
-            if op == "and" || op == "or" { return predicate(left, parameters: parameters, planningProbe: planningProbe) && predicate(right, parameters: parameters, planningProbe: planningProbe) }
-            guard ["=", "<>", "!=", "<", "<=", ">", ">="].contains(op), value(left), value(right) else { return false }
+            if op == "and" || op == "or" { return predicate(left, parameters: parameters, planningProbe: planningProbe, outer: outer) && predicate(right, parameters: parameters, planningProbe: planningProbe, outer: outer) }
+            guard ["=", "<>", "!=", "<", "<=", ">", ">="].contains(op), value(left, parameters: parameters, planningProbe: planningProbe, outer: outer),
+                  value(right, parameters: parameters, planningProbe: planningProbe, outer: outer) else { return false }
             return ["=", "<>", "!="].contains(op) || (type.collation?.description ?? "C") == "C"
-        case .unary("not", let child): return predicate(child, parameters: parameters, planningProbe: planningProbe)
-        case .isNull(let child, _): return value(child)
-        case .distinct(let left, let right, _, _): return value(left) && value(right)
+        case .inList(let items): return items.allSatisfy { predicate($0, parameters: parameters, planningProbe: planningProbe, outer: outer) }
+        case .unary("not", let child): return predicate(child, parameters: parameters, planningProbe: planningProbe, outer: outer)
+        case .isNull(let child, _): return value(child, parameters: parameters, planningProbe: planningProbe, outer: outer)
+        case .distinct(let left, let right, _, _):
+            return value(left, parameters: parameters, planningProbe: planningProbe, outer: outer) && value(right, parameters: parameters, planningProbe: planningProbe, outer: outer)
         case .pattern(let pattern):
-            guard pattern.like && value(pattern.subject) else { return false }
+            guard value(pattern.subject, parameters: parameters, planningProbe: planningProbe, outer: outer) else { return false }
+            if !pattern.like {
+                // A regex traps only when its pattern fails to compile: proven
+                // when compiled at resolve, or for a case-sensitive plan-time
+                // literal that is NULL or compiles.
+                if pattern.program != nil { return true }
+                guard !pattern.insensitive,
+                      let input = literal(pattern.pattern, parameters: parameters, planningProbe: planningProbe) else { return false }
+                if input.isNull { return true }
+                guard case .text(let text) = input else { return false }
+                return (try? RegexProgram.compile(pattern: text, options: RegexOptions(ignoreCase: false, dotAll: pattern.similar))) != nil
+            }
             let literal: SQLValue
             switch pattern.pattern.node {
             case .constant(let input): literal = input
@@ -42,7 +87,7 @@ internal enum PushdownSafety {
                 else if byte == 92 { escaped = true }
             }
             return !escaped
-        default: return value(expression)
+        default: return value(expression, parameters: parameters, planningProbe: planningProbe, outer: outer)
         }
     }
     static func preservesEquality(_ expression: ResolvedExpression) -> Bool {
@@ -80,6 +125,7 @@ internal enum PushdownSafety {
         switch expression.node {
         case .column(let index): return column(expression, index)
         case .binary(let op, let a, let b, let type): result.node = .binary(op, child(a), child(b), type)
+        case .inList(let items): result.node = .inList(items.map(child))
         case .unary(let op, let input): result.node = .unary(op, child(input))
         case .isNull(let input, let negated): result.node = .isNull(child(input), negated)
         case .distinct(let a, let b, let type, let negated): result.node = .distinct(child(a), child(b), type, negated)

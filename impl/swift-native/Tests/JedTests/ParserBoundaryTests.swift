@@ -61,12 +61,14 @@ final class ParserBoundaryTests: XCTestCase {
     }
 
     func testFlatMembershipListHasIndependentExpansionLimit() throws {
-        let maximum = SQLParser.maximumInElements
+        // A three-token operand `(1)` takes floor(1048576 / 3) elements.
+        let maximum = SQLParser.maximumInListExpansion / 3
         let body = Array(repeating: "1", count: maximum).joined(separator: ",")
-        let parser = try SQLParser("1 IN (" + body + ")")
+        let parser = try SQLParser("(1) IN (" + body + ")")
         _ = try parser.parseExpressionOnly()
-        XCTAssertEqual(parser.maximumDepth, 1)
-        XCTAssertThrowsError(try SQLParser("1 IN (" + body + ",1)").parseExpressionOnly()) {
+        // The parenthesized operand is one level; the list adds none.
+        XCTAssertEqual(parser.maximumDepth, 2)
+        XCTAssertThrowsError(try SQLParser("(1) IN (" + body + ",1)").parseExpressionOnly()) {
             XCTAssertEqual(($0 as? JedError)?.code, "54001")
             XCTAssertNil(($0 as? JedError)?.position)
         }

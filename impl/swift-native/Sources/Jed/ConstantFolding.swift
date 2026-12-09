@@ -44,6 +44,8 @@ internal enum ConstantFolding {
         case .call(var function):
             function.arguments = function.arguments.map(f)
             output.node = .call(function)
+        case .inList(let items):
+            return foldList(expression, items.map(f), unicode: unicode)
         case .array(let children, let nested): output.node = .array(children.map(f), nested: nested)
         case .subscriptValue(let source, let subscripts):
             output.node = .subscriptValue(f(source), subscripts.map {
@@ -69,6 +71,32 @@ internal enum ConstantFolding {
             return folded
         }
         return prune(connective(output))
+    }
+
+    /// The flat IN list folds as its left-deep OR chain, bottom-up (cost.md
+    /// §7f): while the folded prefix is one operand, the next node folds as an
+    /// OR does; once the prefix is a chain, a node drops only a FALSE right
+    /// operand. A list folded to one operand is that operand.
+    private static func foldList(_ expression: ResolvedExpression, _ items: [ResolvedExpression],
+                                 unicode: UnicodeDatabase) -> ResolvedExpression {
+        var chain = [items[0]]
+        for item in items.dropFirst() {
+            if chain.count > 1 {
+                if case .constant(.boolean(false)) = item.node { continue }
+                chain.append(item); continue
+            }
+            var node = expression
+            node.node = .binary("or", chain[0], item, expression.type ?? TypeDescriptor(.scalar(.boolean)))
+            if operandsConstant(node), let value = evaluate(node, unicode: unicode), inDomain(value) {
+                node.node = .constant(value); chain = [node]; continue
+            }
+            let folded = connective(node)
+            if case .binary("or", let left, let right, _) = folded.node { chain = [left, right] } else { chain = [folded] }
+        }
+        if chain.count == 1 { return chain[0] }
+        var output = expression
+        output.node = .inList(chain)
+        return output
     }
 
     /// The output-size bound on a folded function call (planner.md §3.7).

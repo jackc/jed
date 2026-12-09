@@ -42,6 +42,11 @@ internal enum ExplainExpression {
                 else { pieces = [.text("cast("), .node(source), .text(" as \(SystemRelationPlan.typeText(expression.type ?? TypeDescriptor(.scalar(.text)))))")] }
             case .unary(let op, let source): pieces = [.text("(\(op) "), .node(source), .text(")")]
             case .binary(let op, let a, let b, _), .rangeOperation(let op, let a, let b, _): pieces = binary(op, a, b)
+            case .inList(let items):
+                // The left-deep chain's parenthesization (cost.md §7f).
+                var result: [Work] = [.text(String(repeating: "(", count: items.count - 1)), .node(items[0])]
+                for item in items.dropFirst() { result += [.text(" or "), .node(item), .text(")")] }
+                pieces = result
             case .isNull(let source, let negated): pieces = [.text("("), .node(source), .text(negated ? " is not null)" : " is null)")]
             case .distinct(let a, let b, _, let negated): pieces = binary(negated ? "is not distinct from" : "is distinct from", a, b)
             case .conditional(let arms, let fallback):
@@ -160,7 +165,7 @@ internal enum ExplainExpression {
     }
     static func literal(_ value: SQLValue, type: TypeDescriptor?) throws -> String {
         switch value {
-        case .null: return "null"
+        case .null: return "NULL"
         case .boolean(let value): return value ? "true" : "false"
         case .integer(let value): return String(value)
         case .decimal(let value): return value.description

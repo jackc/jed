@@ -158,10 +158,10 @@ internal struct GinScanPlan {
         guard let predicate else { return nil }
         let usable = indexes.filter { $0.0.kind == 1 && keyColumns($0.0).count == $0.0.keys.count }
         for conjunct in QueryEstimate.conjuncts(predicate) {
-            guard case .binary("or", _, _, _) = conjunct.node else { continue }
+            guard conjunct.disjunctionParts != nil else { continue }
             var pending = [conjunct], disjuncts: [ResolvedExpression] = []
             while let item = pending.popLast() {
-                if case .binary("or", let a, let b, _) = item.node { pending.append(b); pending.append(a) }
+                if let parts = item.disjunctionParts { pending.append(contentsOf: parts.reversed()) }
                 else { disjuncts.append(item) }
             }
             var parts: [Part] = []
@@ -213,10 +213,10 @@ internal struct GinScanPlan {
         guard !allowOuter else { return nil } // sibling disjunctions are outside the frozen INL grammar
         for ordinal in columns.indices {
             for conjunct in conjuncts {
-                guard case .binary("or", _, _, _) = conjunct.node else { continue }
+                guard conjunct.disjunctionParts != nil else { continue }
                 var pending = [conjunct], disjuncts: [ResolvedExpression] = []
                 while let item = pending.popLast() {
-                    if case .binary("or", let a, let b, _) = item.node { pending.append(b); pending.append(a) }
+                    if let parts = item.disjunctionParts { pending.append(contentsOf: parts.reversed()) }
                     else { disjuncts.append(item) }
                 }
                 var arms: [GinPredicate] = []

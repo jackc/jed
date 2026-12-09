@@ -393,7 +393,7 @@ internal enum FunctionResolver {
         case .pattern(let pattern): return pattern.isConstant
         case .cast(let child, _, _), .convert(let child, _), .unary(_, let child), .isNull(let child, _), .field(let child, _): return isConstant(child)
         case .binary(_, let a, let b, _), .distinct(let a, let b, _, _), .nullif(let a, let b, _): return isConstant(a) && isConstant(b)
-        case .coalesce(let children), .row(let children), .extreme(let children, _), .array(let children, _): return children.allSatisfy(isConstant)
+        case .coalesce(let children), .row(let children), .inList(let children), .extreme(let children, _), .array(let children, _): return children.allSatisfy(isConstant)
         case .rangeOperation(_, let a, let b, _), .quantified(_, _, let a, let b, _): return isConstant(a) && isConstant(b)
         case .subscriptValue(let child, let indices): return isConstant(child) && indices.allSatisfy { ($0.lower.map(isConstant) ?? true) && ($0.upper.map(isConstant) ?? true) }
         case .conditional(let arms, let fallback): return arms.allSatisfy { isConstant($0.0) && isConstant($0.1) } && (fallback.map(isConstant) ?? true)

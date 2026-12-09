@@ -289,6 +289,7 @@ internal enum MergeExecutor {
             if column >= relation.visibleCount { result.node = .outerColumn(OuterColumnReference(depth: 1, index: column - relation.visibleCount)) }
             else if let view = relation.view { return view.scanExpression(expression) }
         case .binary(let op, let a, let b, let type): result.node = .binary(op, probeExpression(a, relation: relation), probeExpression(b, relation: relation), type)
+        case .inList(let items): result.node = .inList(items.map { probeExpression($0, relation: relation) })
         case .convert(let value, let type): result.node = .convert(probeExpression(value, relation: relation), type)
         case .domainCheck(let value, let plan): result.node = .domainCheck(probeExpression(value, relation: relation), plan)
         default: break

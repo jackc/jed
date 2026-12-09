@@ -387,7 +387,8 @@ internal final class ExpressionResolver {
             let resolved = result(boolean, .binary("and", a, b, boolean))
             return negated ? result(boolean, .unary("not", resolved)) : resolved
         case .member(let source, let candidates, let negated):
-            var accumulated: ResolvedExpression?
+            var comparisons: [ResolvedExpression] = []
+            comparisons.reserveCapacity(candidates.count)
             // x IN (...) resolves by the common type with x first: a bpchar x
             // reads a text element as bpchar (bpchar.md §5).
             let bpcharSource = !adaptable(source) && (try? resolve(source))?.type?.type == .scalar(.bpchar)
@@ -397,10 +398,12 @@ internal final class ExpressionResolver {
                                               span: candidate.span, position: candidate.position)
                 }
                 let comparison = try resolve(SQLExpression(kind: .binary("=", source, candidate), span: syntax.span, position: syntax.position))
-                if let previous = accumulated { accumulated = result(boolean, .binary("or", previous, comparison, boolean)) }
-                else { accumulated = comparison }
+                comparisons.append(comparison)
             }
-            let value = accumulated ?? result(boolean, .constant(.boolean(false)))
+            // One flat node: the left-deep OR chain in every observable
+            // (cost.md §7f), so no walk descends once per element.
+            let value = comparisons.count > 1 ? result(boolean, .inList(comparisons))
+                : comparisons.first ?? result(boolean, .constant(.boolean(false)))
             return negated ? result(boolean, .unary("not", value)) : value
         case .quantified(let op, let operand, let all, let source):
             return try quantifiedExpression(op, operand, all: all, source: source, position: syntax.position)

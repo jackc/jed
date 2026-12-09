@@ -35,6 +35,9 @@ internal enum PredicateImplication {
                     pending.append(.conjunction(right)); pending.append(.visit(left))
                 case .binary("or", let left, let right, _):
                     pending.append(.disjunction(right)); pending.append(.visit(left))
+                case .inList(let items):
+                    for item in items.dropFirst().reversed() { pending.append(.disjunction(item)) }
+                    pending.append(.visit(items[0]))
                 case .binary(let operation, let left, let right, _) where ["=", "<>", "<", "<=", ">", ">="].contains(operation):
                     result = bare(left) || bare(right)
                 case .isNull(let child, true), .unary("not", let child): result = bare(child)
@@ -70,6 +73,7 @@ internal enum PredicateImplication {
             if same(x, p) { return true }
             switch p.node {
             case .binary("and", let a, let b, _), .binary("or", let a, let b, _): return mentions(a, x) || mentions(b, x)
+            case .inList(let items): return items.contains { mentions($0, x) }
             case .unary("not", let a): return mentions(a, x)
             case .binary(let op, let a, let b, _) where ["=", "<>", "<", "<=", ">", ">="].contains(op):
                 return same(x, a) || same(x, b) || same(x, PredicateImplication.integerOperand(a)) || same(x, PredicateImplication.integerOperand(b))
@@ -85,14 +89,14 @@ internal enum PredicateImplication {
             guard tick() else { return false }
             if let (a, b) = boolean(p, "and") { return conj(ws, a) && conj(ws, b) }
             for w in ws where clause(w, p) { return true }
-            if let (a, b) = boolean(p, "or") { return conj(ws, a) || conj(ws, b) }
+            if let ds = disjuncts(p) { return ds.contains { conj(ws, $0) } }
             if let q = negation(p) { return conjRefutes(ws, q) }
             return false
         }
         /// conj⁻(W, q)
         func conjRefutes(_ ws: [ResolvedExpression], _ q: ResolvedExpression) -> Bool {
             guard tick() else { return false }
-            if let (a, b) = boolean(q, "or") { return conjRefutes(ws, a) && conjRefutes(ws, b) }
+            if let ds = disjuncts(q) { return ds.allSatisfy { conjRefutes(ws, $0) } }
             for w in ws where clauseRefutes(w, q) { return true }
             if let (a, b) = boolean(q, "and") { return conjRefutes(ws, a) || conjRefutes(ws, b) }
             if let r = negation(q) { return conj(ws, r) }
@@ -103,14 +107,14 @@ internal enum PredicateImplication {
             guard tick() else { return false }
             if same(w, p) { return true }
             if let (a, b) = boolean(p, "and") { return clause(w, a) && clause(w, b) }
-            if let (a, b) = boolean(w, "or") { return clause(a, p) && clause(b, p) }
+            if let ds = disjuncts(w) { return ds.allSatisfy { clause($0, p) } }
             if let (a, b) = boolean(w, "and") { return clause(a, p) || clause(b, p) }
             if let atoms = quantified(w, read: reader(p)) {
                 guard !atoms.isEmpty else { return false }
                 for atom in atoms where !implies(atom, p) { return false }
                 return true
             }
-            if let (a, b) = boolean(p, "or"), clause(w, a) || clause(w, b) { return true }
+            if let ds = disjuncts(p), ds.contains(where: { clause(w, $0) }) { return true }
             if let q = negation(p), clauseRefutes(w, q) { return true }
             guard let atom = atom(w, read: reader(p)) else { return false }
             return implies(atom, p)
@@ -119,7 +123,7 @@ internal enum PredicateImplication {
         func implies(_ x: Atom, _ p: ResolvedExpression) -> Bool {
             guard tick() else { return false }
             if let (a, b) = boolean(p, "and") { return implies(x, a) && implies(x, b) }
-            if let (a, b) = boolean(p, "or") { return implies(x, a) || implies(x, b) }
+            if let ds = disjuncts(p) { return ds.contains { implies(x, $0) } }
             if case .isNull(let y, true) = p.node { return same(x.expression, y) }
             if let q = negation(p) { return refutes(x, q) }
             return compare(x, p, table: PredicateImplication.table)
@@ -127,10 +131,10 @@ internal enum PredicateImplication {
         /// clause⁻(w, q)
         func clauseRefutes(_ w: ResolvedExpression, _ q: ResolvedExpression) -> Bool {
             guard tick() else { return false }
-            if let (a, b) = boolean(q, "or") { return clauseRefutes(w, a) && clauseRefutes(w, b) }
+            if let ds = disjuncts(q) { return ds.allSatisfy { clauseRefutes(w, $0) } }
             if let (a, b) = boolean(q, "and") { return clauseRefutes(w, a) || clauseRefutes(w, b) }
             if let (a, b) = boolean(w, "and") { return clauseRefutes(a, q) || clauseRefutes(b, q) }
-            if let (a, b) = boolean(w, "or") { return clauseRefutes(a, q) && clauseRefutes(b, q) }
+            if let ds = disjuncts(w) { return ds.allSatisfy { clauseRefutes($0, q) } }
             if let r = negation(w), same(r, q) { return true }
             if case .isNull(let a, let x) = w.node, case .isNull(let b, let y) = q.node, x != y, same(a, b) { return true }
             if let atoms = quantified(w, read: reader(q)) {
@@ -145,7 +149,7 @@ internal enum PredicateImplication {
         /// atom⁻(x op₁ c₁, q)
         func refutes(_ x: Atom, _ q: ResolvedExpression) -> Bool {
             guard tick() else { return false }
-            if let (a, b) = boolean(q, "or") { return refutes(x, a) && refutes(x, b) }
+            if let ds = disjuncts(q) { return ds.allSatisfy { refutes(x, $0) } }
             if let (a, b) = boolean(q, "and") { return refutes(x, a) || refutes(x, b) }
             if case .isNull(let y, false) = q.node { return same(x.expression, y) }
             if let r = negation(q) { return implies(x, r) }
@@ -166,6 +170,13 @@ internal enum PredicateImplication {
     }
     private static func boolean(_ expression: ResolvedExpression, _ operation: String) -> (ResolvedExpression, ResolvedExpression)? {
         if case .binary(let op, let a, let b, _) = expression.node, op == operation { return (a, b) }; return nil
+    }
+    /// An OR's two sides, or an IN list's operands: the prover visits the
+    /// list as an n-ary OR, one step per element (indexes.md §9.1, cost.md §7f).
+    private static func disjuncts(_ expression: ResolvedExpression) -> [ResolvedExpression]? {
+        if case .binary("or", let a, let b, _) = expression.node { return [a, b] }
+        if case .inList(let items) = expression.node { return items }
+        return nil
     }
     private static func negation(_ expression: ResolvedExpression) -> ResolvedExpression? {
         if case .unary("not", let child) = expression.node { return child }; return nil
@@ -340,6 +351,11 @@ internal enum PredicateImplication {
             case (.binary(let x, let a1, let a2, let xt), .binary(let y, let b1, let b2, let yt)):
                 guard x == y, !ordering(x) || xt.collation == yt.collation else { return false }
                 work.append((a2, b2)); work.append((a1, b1))
+            case (.inList, .inList), (.inList, .binary("or", _, _, _)), (.binary("or", _, _, _), .inList):
+                // An OR chain and an IN list compare by their left spines (cost.md §7f).
+                let x = ExpressionIdentity.orSpine(a), y = ExpressionIdentity.orSpine(b)
+                guard x.count == y.count else { return false }
+                for pair in zip(x, y).reversed() { work.append(pair) }
             case (.unary(let x, let a), .unary(let y, let b)):
                 guard x == y else { return false }; work.append((a, b))
             case (.isNull(let a, let x), .isNull(let b, let y)):
