@@ -125,7 +125,11 @@ runSql h sql args = do
       when inBlock $ writeIORef (txFailed (hTx h)) True
       throwIO e
   env <- readIORef (dbEnv (hDb h))
-  meter <- newMeter (sesCost (hSession h)) (stMaxCost st) (stMaxQueryMemory st) (stMaxScalarBytes st) (stZone st) env (stVariables st)
+  meter0 <- newMeter (sesCost (hSession h)) (stMaxCost st) (stMaxQueryMemory st) (stMaxScalarBytes st) (stZone st) env (stVariables st)
+  -- a statement outside a block is its own transaction: it starts a fresh transaction clock
+  inBlock0 <- isJust <$> readIORef (txWorking (hTx h))
+  unless inBlock0 $ writeIORef (txClock (hTx h)) Nothing
+  let meter = meter0 {mStatementTime = txClock (hTx h)}
   -- the depth of each relation reference in the text, read (lazily) at a view reference
   writeIORef (mRefDepths meter) (maybe M.empty (M.fromListWith max . snd) (nestingOf False sql))
   let withCost act =

@@ -209,7 +209,7 @@ constantSyntax = \case
   Binary _ a b -> constantSyntax a && constantSyntax b
   Between s l h _ -> constantSyntax s && constantSyntax l && constantSyntax h
   In s vs Nothing _ -> constantSyntax s && all constantSyntax vs
-  Call f -> all constantSyntax (fArgs f) && fName f `notElem` ["now", "clock_timestamp", "current_timestamp", "current_date", "localtimestamp", "uuidv4", "gen_random_uuid", "uuidv7", "nextval", "setval", "currval", "lastval", "current_setting"]
+  Call f -> all constantSyntax (fArgs f) && fName f `notElem` ["now", "clock_timestamp", "current_timestamp", "current_date", "localtimestamp", "localtime", "uuidv4", "gen_random_uuid", "uuidv7", "nextval", "setval", "currval", "lastval", "current_setting"]
   Conditional i arms o -> maybe True constantSyntax i && all (constantSyntax . fst) arms && all (constantSyntax . snd) arms && constantSyntax o
   _ -> False
 

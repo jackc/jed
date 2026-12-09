@@ -186,13 +186,16 @@ castPure v t = castValue Nothing v t
 castValue :: Maybe Meter -> Value -> SqlType -> IO Value
 castValue meter source target = do
   let from = vType source
-  if tKind target == KRange && from /= target && tKind from /= KUnknown
+  if tKind target == KRange && from /= target && tKind from `notElem` [KUnknown, KText]
     then throwIO (featureNotSupported "runtime range casts are not supported")
     else pure ()
   if not (castAllowed from target) then throwIO (typeMismatch ("cannot cast type " ++ typeName from ++ " to " ++ typeName target)) else pure ()
   if isNull source
     then pure (nullOf target)
-    else castNonNull meter source target
+    else
+      if tKind target == KRange && tKind from == KText
+        then literalValue meter (textOf source) target
+        else castNonNull meter source target
 
 castNonNull :: Maybe Meter -> Value -> SqlType -> IO Value
 castNonNull meter source target = case tKind target of

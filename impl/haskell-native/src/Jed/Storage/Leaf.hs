@@ -43,7 +43,7 @@ tableCodec types pk =
   let go [] _ _ offs fixed width = (offs, fixed, width)
       go (o : os) eliding _ offs fixed width =
         let t = types !! o
-            derivable = tKind t `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz]
+            derivable = tKind t `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime]
             w = if tKind t == KDecimal then 0 else keyWidth t
             offs' = if eliding && derivable then setAt o width offs else offs
          in go os (eliding && derivable) () offs' (fixed && w /= 0) (width + w)
@@ -61,6 +61,7 @@ tableCodec types pk =
       KF64 -> 8
       KTimestamp -> 8
       KTimestamptz -> 8
+      KTime -> 8
       KUuid -> 16
       KInterval -> 16
       _ -> 0

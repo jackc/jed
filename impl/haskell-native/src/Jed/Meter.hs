@@ -30,6 +30,8 @@ module Jed.Meter
   , memTryReserve
   , meterCost
   , statementTime
+  , stmtClock
+  , noteClockRead
   , throwSql
   , satAdd
   , paramTypingError
@@ -85,7 +87,8 @@ data Meter = Meter
   , mScalarUsed :: IORef Int64
   , mZone :: Zone
   , mEnv :: Environment
-  , mStatementTime :: IORef (Maybe Int64)
+  , mStatementTime :: IORef (Maybe Int64) -- ^ the transaction clock (entropy.md §1), shared by a block's statements
+  , mStmtClock :: IORef (Maybe Int64) -- ^ the statement clock (uuidv7)
   , mUuidCounter :: IORef Int
   , mVariables :: M.Map String String
   , mRegexCompiles :: IORef [Int] -- ^ sites already charged their compile
@@ -112,6 +115,7 @@ newMeter sc limit memLimit scalarLimit zone env vars =
     <*> newIORef 0
     <*> pure zone
     <*> pure env
+    <*> newIORef Nothing
     <*> newIORef Nothing
     <*> newIORef 0
     <*> pure vars
@@ -439,7 +443,21 @@ statementTime m = do
   t <- readIORef (mStatementTime m)
   case t of
     Just v -> pure v
+    Nothing -> stmtClock m
+
+-- | The statement clock: read once per statement; the first clock read of a transaction also
+-- resolves its transaction clock (entropy.md §1).
+stmtClock :: Meter -> IO Int64
+stmtClock m = do
+  t <- readIORef (mStmtClock m)
+  case t of
+    Just v -> pure v
     Nothing -> do
       v <- envClock (mEnv m)
-      writeIORef (mStatementTime m) (Just v)
+      writeIORef (mStmtClock m) (Just v)
+      noteClockRead m v
       pure v
+
+-- | Any clock read resolves an unresolved transaction clock.
+noteClockRead :: Meter -> Int64 -> IO ()
+noteClockRead m v = modifyIORef' (mStatementTime m) (maybe (Just v) Just)

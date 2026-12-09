@@ -69,10 +69,11 @@ data TxState = TxState
   , txSavepoints :: IORef [(Name, Snapshot)]
   , txSavepointSeqs :: IORef [SeqHistory] -- ^ the currval/lastval history at each savepoint (transactions.md §11)
   , txSeqHistory :: IORef SeqHistory -- ^ the session's currval/lastval history
+  , txClock :: IORef (Maybe Int64) -- ^ the transaction clock (entropy.md §1)
   }
 
 newTxState :: IO TxState
-newTxState = TxState <$> newIORef Nothing <*> newIORef False <*> newIORef False <*> newIORef [] <*> newIORef [] <*> newIORef (M.empty, Nothing)
+newTxState = TxState <$> newIORef Nothing <*> newIORef False <*> newIORef False <*> newIORef [] <*> newIORef [] <*> newIORef (M.empty, Nothing) <*> newIORef Nothing
 
 pageSizeDefault :: Int
 pageSizeDefault = 8192
@@ -3005,7 +3006,7 @@ immutableCheck r what e0 = go e0
         _ -> pure ()
       case ex of
         Call f
-          | fName f `elem` ["concat", "concat_ws", "format", "now", "clock_timestamp", "current_date", "current_timestamp", "localtimestamp", "transaction_timestamp", "statement_timestamp", "uuidv4", "gen_random_uuid", "uuidv7", "random", "nextval", "setval", "currval", "lastval", "current_setting", "jsonb_path_exists_tz", "jsonb_path_match_tz", "jsonb_path_query_tz", "jsonb_path_query_array_tz", "jsonb_path_query_first_tz"] -> reject
+          | fName f `elem` ["concat", "concat_ws", "format", "now", "clock_timestamp", "current_date", "current_timestamp", "localtimestamp", "localtime", "transaction_timestamp", "statement_timestamp", "uuidv4", "gen_random_uuid", "uuidv7", "random", "nextval", "setval", "currval", "lastval", "current_setting", "jsonb_path_exists_tz", "jsonb_path_match_tz", "jsonb_path_query_tz", "jsonb_path_query_array_tz", "jsonb_path_query_first_tz"] -> reject
           | fName f == "age" -> do
               ts <- mapM typeOf (fArgs f)
               when (length ts == 1 || any isTz ts) reject

@@ -261,7 +261,7 @@ elidedColumns :: [SqlType] -> [Int] -> [Bool]
 elidedColumns types pk = [c `elem` run | c <- [0 .. length types - 1]]
   where
     run = takeWhile (\c -> derivable (types !! c)) pk
-    derivable t = tKind t `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz]
+    derivable t = tKind t `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime]
 
 data ReadCost = ReadCost {rcPages :: Int64, rcDecompressions :: Int64}
 

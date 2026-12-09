@@ -411,6 +411,9 @@ addRecursiveCte ctx cte = do
   forM_ (zip3 [1 :: Int ..] types (plTypes recPlan)) $ \(i, at, rt) -> do
     let unified = either (const Nothing) Just (common at rt)
         same = unified == Just at || (tKind rt == KUnknown) || (bareStrCol (i - 1) recSt' && literalAdapts at)
+    -- a bare literal term converts at plan time in the type the other term chooses (types.md §5)
+    when (bareStrCol (i - 1) recSt' && literalAdapts at) $ forM_ (bareStrTexts (i - 1) recSt') $ \txt -> literalValue (Just (qcMeter ctx)) txt at
+    when (bareStrCol (i - 1) anchorSt && literalAdapts rt && tKind at == KText) $ forM_ (bareStrTexts (i - 1) anchorSt) $ \txt -> literalValue (Just (qcMeter ctx)) txt rt
     unless same $ throwIO (typeMismatch ("recursive query \"" ++ name ++ "\" column " ++ show i ++ " has type " ++ typeName at ++ " in non-recursive term but type " ++ maybe (typeName rt) typeName unified ++ " overall"))
   rows <- newIORef Nothing
   let run m sink = do
@@ -4424,6 +4427,13 @@ bareStrCol i st = case st of
   SValues rows _ _ _ -> not (null rows) && all (\row -> case drop i row of { (e : _) -> isBareString e || isNullLit e; [] -> False }) rows && any (\row -> case drop i row of { (e : _) -> isBareString e; [] -> False }) rows
   _ -> False
 
+-- | The bare string literals of an arm's column.
+bareStrTexts :: Int -> Statement -> [String]
+bareStrTexts i st = case st of
+  SSelect sel -> [txt | (it : _) <- [drop i (selItems sel)], Lit LString txt <- [unwrap (itemExpr it)]]
+  SValues rows _ _ _ -> [txt | row <- rows, (e : _) <- [drop i row], Lit LString txt <- [unwrap e]]
+  _ -> []
+
 planSetOp :: QCtx -> Statement -> [Order] -> Maybe Expr -> Maybe Expr -> IO Plan
 planSetOp ctx stmt ords lim off = do
   p <- setOp stmt
@@ -4437,8 +4447,8 @@ planSetOp ctx stmt ords lim off = do
         -- an all-untyped-NULL column stays unknown (conformance.md §1); unknown literals resolve to text
         types <- forM (zip3 [0 :: Int ..] (plTypes lp) (plTypes rp)) $ \(i, a, b) -> do
           t <- case (bareStrCol i l, bareStrCol i r) of
-            (True, False) | literalAdapts b -> pure b
-            (False, True) | literalAdapts a -> pure a
+            (True, False) | literalAdapts b -> adoptLits i l b
+            (False, True) | literalAdapts a -> adoptLits i r a
             _ -> either throwIO pure (common a b)
           pure (if tKind t == KUnknown && not (allNullCol i s) then tText else t)
         -- an explicit COLLATE in an arm wins over an implicit one; two different implicit ones
@@ -4451,8 +4461,8 @@ planSetOp ctx stmt ords lim off = do
         -- every form but UNION ALL compares rows, so each column needs an equality operator
         unless (kind == "union" && al) $ forM_ types (either throwIO pure . requireComparable)
         let run m out = do
-              ls <- collectPlan lp m >>= mapM (convert types)
-              rs <- collectPlan rp m >>= mapM (convert types)
+              ls <- collectPlan lp m >>= mapM (convert m types)
+              rs <- collectPlan rp m >>= mapM (convert m types)
               unless (kind == "union" && al) $ mapM_ (\row -> mapM_ (\v -> let pl = payload v in when (pl > 0) (chargeN m (pl * costHashKey))) row) (ls ++ rs)
               let result = combine kind al ls rs
               -- the combine's dedup entries (memory.md §6.2): an INTERSECT / EXCEPT first builds the
@@ -4489,7 +4499,12 @@ planSetOp ctx stmt ords lim off = do
               pure (ENode label (if al then "all" else "distinct") (Est rows rows (addUnits (eUnits le) (eUnits re'))) [ln, rn])
         pure (Plan (plNames lp) types colls run node False)
       _ -> planStatement ctx s
-    convert types row = zipWithM (\t v -> castValue Nothing v t) types row
+    -- an adopted bare literal converts with the statement's clock ('today', types.md §5)
+    convert m types row = zipWithM (\t v -> castValue (if tKind (vType v) == KText && tKind t /= KText then Just m else Nothing) v t) types row
+    -- a bare literal arm converts at plan time, in the adopted type (types.md §5)
+    adoptLits i arm t = do
+      forM_ (bareStrTexts i arm) $ \txt -> literalValue (Just (qcMeter ctx)) txt t
+      pure t
     toUpperC c = if c >= 'a' && c <= 'z' then toEnum (fromEnum c - 32) else c
 
 -- | Multiset set operations over NULL-safe value-canonical row identity (grammar.md §25).

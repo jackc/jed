@@ -356,7 +356,7 @@ temporalCall r f = case fName f of
     unless (null (fArgs f)) $ throwIO (undefinedFunction ("function " ++ n ++ " does not exist"))
     pure . Just $ (mkExpr tTimestamptz $ \m -> do
       operation m
-      t <- if n == "clock_timestamp" then envClock (mEnv m) else statementTime m
+      t <- if n == "clock_timestamp" then envClock (mEnv m) >>= \c -> noteClockRead m c >> pure c else statementTime m
       pure (Value tTimestamptz (DTs t))) {exNode = NCall n []}
   n | n `elem` ["num_nulls", "num_nonnulls"] -> do
     -- VARIADIC "any" (array-functions.md §12): the spread form counts its arguments, the
@@ -421,7 +421,7 @@ temporalCall r f = case fName f of
       if any isNull vs
         then pure (nullOf tUuid)
         else do
-          now <- statementTime m
+          now <- stmtClock m
           shifted <- case vs of
             (iv : _) -> tstzPlus m now (intervalOf iv)
             [] -> pure now
