@@ -1,0 +1,337 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Codegen "middle path" (CLAUDE.md §5): generate the per-language engine-kernel catalog from
+# spec/functions/kernels.toml (builtin-registration.md §2, §3.2 item 5, D2, D3): each kernel's
+# public name, contract and declared facts. DATA only: the code that binds a kernel — the inlined
+# evaluation arm or node kind it shares with the built-in — is hand-written per core and looked up
+# by name (§5 forbids codegenning the evaluator). Each class slot also carries the built-in types it
+# admits, derived here from spec/types/scalars.toml (a type of the class whose min/max is the
+# class's whole range), so no core lists type names. Cost units are resolved to their weights from
+# spec/cost/schedule.toml. Coherence is spec/functions/verify.rb's (check 22). Build-time only.
+#
+#   ruby scripts/gen_kernels.rb            # (re)write the generated files
+#   ruby scripts/gen_kernels.rb --check    # fail if any checked-in file is stale
+#
+# The reasoning lives in spec/design/builtin-registration.md and spec/design/codegen.md.
+
+require "bundler/setup"
+require "toml-rb"
+
+REPO = File.expand_path("..", __dir__)
+KERNELS = File.join(REPO, "spec", "functions", "kernels.toml")
+CLASSES = File.join(REPO, "spec", "types", "layout_classes.toml")
+SCALARS = File.join(REPO, "spec", "types", "scalars.toml")
+SCHEDULE = File.join(REPO, "spec", "cost", "schedule.toml")
+
+TARGETS = [
+  ["impl/rust/src/kernels_gen.rs", :rust_file],
+  ["impl/go/kernels_gen.go",       :go_file],
+  ["impl/ts/src/kernels_gen.ts",   :ts_file],
+].freeze
+
+def fail!(msg)
+  warn "FAIL: #{msg}"
+  exit 1
+end
+
+def pascal(id) = id.split("_").map(&:capitalize).join
+
+def class_by_id
+  @class_by_id ||= TomlRB.load_file(CLASSES).fetch("class").to_h { |c| [c["id"], c] }
+end
+
+def scalars
+  @scalars ||= TomlRB.load_file(SCALARS).fetch("type")
+end
+
+def weights
+  @weights ||= TomlRB.load_file(SCHEDULE).fetch("unit").to_h { |u| [u["id"], u["weight"]] }
+end
+
+# The built-in types a slot admits: its listed types, or the types of its classes whose range is
+# the class's whole range (verify.rb's slot_admits?), in scalars.toml order.
+def slot_builtins(slot)
+  return slot["types"] if slot.key?("types")
+
+  scalars.select do |t|
+    cls = class_by_id[t["class"]]
+    next false unless cls && slot["classes"].include?(t["class"]) && cls["integer"]
+
+    bits = cls["body_width"] * 8
+    t.key?("min") && t.key?("max") && [t["min"], t["max"]] == [-(2**(bits - 1)), (2**(bits - 1)) - 1]
+  end.map { |t| t["id"] }
+end
+
+def kernels
+  @kernels ||= TomlRB.load_file(KERNELS).fetch("kernel").map do |k|
+    slot = lambda do |s|
+      { classes: s.fetch("classes", []), builtins: slot_builtins(s) }
+    end
+    unit = lambda do |u|
+      w = weights[u] or fail!("#{KERNELS}: kernel #{k['name']}: unknown cost unit #{u.inspect}")
+      w
+    end
+    {
+      name: k.fetch("name"),
+      args: k.fetch("args").map(&slot),
+      result: slot.(k.fetch("result")),
+      volatility: k.fetch("volatility"),
+      strict: k.fetch("strict"),
+      traps: k.fetch("traps"),
+      preserves_equality: k.fetch("preserves_equality"),
+      errors: k.fetch("errors"),
+      cost_unit: k.fetch("cost"),
+      cost: unit.(k.fetch("cost")),
+      byte_unit: k["result_byte_cost"] || "",
+      byte_cost: k["result_byte_cost"] ? unit.(k["result_byte_cost"]) : 0,
+    }
+  end
+end
+
+HEADER = <<~TXT
+  Engine kernels (spec/functions/kernels.toml), CLAUDE.md §5's codegen middle path: each kernel's
+  public name, contract (a slot's layout classes and the built-in types it admits) and declared
+  facts. DATA only: the binding of a kernel to its evaluation arm is hand-written
+  (spec/design/builtin-registration.md §2, D3). Regenerate with `mise run codegen`;
+  `mise run verify` fails if this file is stale.
+TXT
+
+def comment(prefix) = HEADER.lines.map { |l| "#{prefix} #{l}".rstrip + "\n" }.join
+
+def str_list(list) = list.map { |s| "\"#{s}\"" }.join(", ")
+
+def go_slot(s)
+  classes = s[:classes].map { |c| "layout#{pascal(c)}" }.join(", ")
+  "{classes: []layoutClass{#{classes}}, builtins: []string{#{str_list(s[:builtins])}}}"
+end
+
+def go_volatility(v) = "Volatility#{pascal(v)}"
+
+def go_file
+  rows = kernels.map do |k|
+    [
+      "\t{",
+      "\t\tname:              \"#{k[:name]}\",",
+      "\t\targs:              []engineKernelSlot{#{k[:args].map { |s| go_slot(s) }.join(', ')}},",
+      "\t\tresult:            engineKernelSlot#{go_slot(k[:result])},",
+      "\t\tvolatility:        #{go_volatility(k[:volatility])},",
+      "\t\tstrict:            #{k[:strict]},",
+      "\t\ttraps:             #{k[:traps]},",
+      "\t\tpreservesEquality: #{k[:preserves_equality]},",
+      "\t\terrors:            []string{#{str_list(k[:errors])}},",
+      "\t\tcostUnit:          \"#{k[:cost_unit]}\",",
+      "\t\tcost:              #{k[:cost]},",
+      "\t\tresultByteUnit:    \"#{k[:byte_unit]}\",",
+      "\t\tresultByteCost:    #{k[:byte_cost]},",
+      "\t},",
+    ].join("\n")
+  end.join("\n")
+  <<~GO
+    // Code generated by scripts/gen_kernels.rb. DO NOT EDIT.
+    //
+    #{comment('//').chomp}
+
+    package jed
+
+    // engineKernelSlot is one slot of an engine kernel's contract: a host type meets it when its
+    // layout class is one of classes; a built-in type when it is one of builtins.
+    type engineKernelSlot struct {
+    	classes  []layoutClass
+    	builtins []string
+    }
+
+    // engineKernelRow is one engine kernel: its name, contract and declared facts.
+    type engineKernelRow struct {
+    	name              string
+    	args              []engineKernelSlot
+    	result            engineKernelSlot
+    	volatility        Volatility
+    	strict            bool
+    	traps             bool
+    	preservesEquality bool
+    	errors            []string
+    	// costUnit is the unit charged once per call, cost its weight.
+    	costUnit string
+    	cost     int64
+    	// resultByteUnit is the unit charged per payload byte of the result ("" when none),
+    	// resultByteCost its weight.
+    	resultByteUnit string
+    	resultByteCost int64
+    }
+
+    // engineKernelRows is every engine kernel, in kernels.toml order.
+    var engineKernelRows = [...]engineKernelRow{
+    #{rows}
+    }
+  GO
+end
+
+# rust_slot is a slot's struct literal as rustfmt prints it at indent: one field per line.
+def rust_slot(s, indent)
+  classes = s[:classes].map { |c| "LayoutClass::#{pascal(c)}" }.join(", ")
+  pad = " " * indent
+  ["EngineKernelSlot {",
+   "#{pad}    classes: &[#{classes}],",
+   "#{pad}    builtins: &[#{str_list(s[:builtins])}],",
+   "#{pad}}"].join("\n")
+end
+
+def rust_file
+  rows = kernels.map do |k|
+    lines = ["    EngineKernelRow {", "        name: \"#{k[:name]}\","]
+    if k[:args].length == 1
+      # rustfmt hugs a lone struct literal in its slice.
+      lines << "        args: &[#{rust_slot(k[:args][0], 8)}],"
+    else
+      lines << "        args: &["
+      k[:args].each { |a| lines << "            #{rust_slot(a, 12)}," }
+      lines << "        ],"
+    end
+    lines += [
+      "        result: #{rust_slot(k[:result], 8)},",
+      "        volatility: \"#{k[:volatility]}\",",
+      "        strict: #{k[:strict]},",
+      "        traps: #{k[:traps]},",
+      "        preserves_equality: #{k[:preserves_equality]},",
+      "        errors: &[#{str_list(k[:errors])}],",
+      "        cost_unit: \"#{k[:cost_unit]}\",",
+      "        cost: #{k[:cost]},",
+      "        result_byte_unit: \"#{k[:byte_unit]}\",",
+      "        result_byte_cost: #{k[:byte_cost]},",
+      "    },",
+    ]
+    lines.join("\n")
+  end.join("\n")
+  <<~RS
+    // @generated by scripts/gen_kernels.rb — DO NOT EDIT.
+    //
+    #{comment('//').chomp}
+
+    use crate::layout_gen::LayoutClass;
+
+    /// One slot of an engine kernel's contract: a host type meets it when its layout class is one of
+    /// `classes`; a built-in type when it is one of `builtins`.
+    #[derive(Clone, Copy, Debug)]
+    pub struct EngineKernelSlot {
+        pub classes: &'static [LayoutClass],
+        pub builtins: &'static [&'static str],
+    }
+
+    /// One engine kernel: its name, contract and declared facts.
+    #[derive(Clone, Copy, Debug)]
+    pub struct EngineKernelRow {
+        pub name: &'static str,
+        pub args: &'static [EngineKernelSlot],
+        pub result: EngineKernelSlot,
+        /// "immutable", "stable" or "volatile".
+        pub volatility: &'static str,
+        pub strict: bool,
+        pub traps: bool,
+        pub preserves_equality: bool,
+        pub errors: &'static [&'static str],
+        /// The unit charged once per call, and its weight.
+        pub cost_unit: &'static str,
+        pub cost: i64,
+        /// The unit charged per payload byte of the result ("" when none), and its weight.
+        pub result_byte_unit: &'static str,
+        pub result_byte_cost: i64,
+    }
+
+    /// Every engine kernel, in kernels.toml order.
+    pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
+    #{rows}
+    ];
+  RS
+end
+
+def ts_slot(s)
+  "{ classes: [#{str_list(s[:classes])}], builtins: [#{str_list(s[:builtins])}] }"
+end
+
+def ts_file
+  rows = kernels.map do |k|
+    lines = ["  {", "    name: \"#{k[:name]}\","]
+    # One line for a single slot, as biome prints it (an array of several objects breaks).
+    one = "    args: [#{k[:args].map { |a| ts_slot(a) }.join(', ')}],"
+    if k[:args].length == 1 && one.length <= 100
+      lines << one
+    else
+      lines << "    args: ["
+      k[:args].each { |a| lines << "      #{ts_slot(a)}," }
+      lines << "    ],"
+    end
+    lines += [
+      "    result: #{ts_slot(k[:result])},",
+      "    volatility: \"#{k[:volatility]}\",",
+      "    strict: #{k[:strict]},",
+      "    traps: #{k[:traps]},",
+      "    preservesEquality: #{k[:preserves_equality]},",
+      "    errors: [#{str_list(k[:errors])}],",
+      "    costUnit: \"#{k[:cost_unit]}\",",
+      "    cost: #{k[:cost]},",
+      "    resultByteUnit: \"#{k[:byte_unit]}\",",
+      "    resultByteCost: #{k[:byte_cost]},",
+      "  },",
+    ]
+    lines.join("\n")
+  end.join("\n")
+  <<~TS
+    // @generated by scripts/gen_kernels.rb — DO NOT EDIT.
+    //
+    #{comment('//').chomp}
+
+    import type { LayoutClass } from "./layout_gen.js";
+
+    // One slot of an engine kernel's contract: a host type meets it when its layout class is one of
+    // `classes`; a built-in type when it is one of `builtins`.
+    export interface EngineKernelSlot {
+      readonly classes: readonly LayoutClass[];
+      readonly builtins: readonly string[];
+    }
+
+    // One engine kernel: its name, contract and declared facts.
+    export interface EngineKernelRow {
+      readonly name: string;
+      readonly args: readonly EngineKernelSlot[];
+      readonly result: EngineKernelSlot;
+      readonly volatility: "immutable" | "stable" | "volatile";
+      readonly strict: boolean;
+      readonly traps: boolean;
+      readonly preservesEquality: boolean;
+      readonly errors: readonly string[];
+      // The unit charged once per call, and its weight.
+      readonly costUnit: string;
+      readonly cost: number;
+      // The unit charged per payload byte of the result ("" when none), and its weight.
+      readonly resultByteUnit: string;
+      readonly resultByteCost: number;
+    }
+
+    // Every engine kernel, in kernels.toml order.
+    export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
+    #{rows}
+    ];
+  TS
+end
+
+def main
+  check = ARGV.include?("--check")
+  stale = []
+  TARGETS.each do |rel, builder|
+    path = File.join(REPO, rel)
+    content = send(builder)
+    if check
+      current = File.exist?(path) ? File.read(path) : nil
+      stale << rel unless current == content
+    else
+      File.write(path, content)
+      puts "wrote #{rel}"
+    end
+  end
+  return if stale.empty?
+
+  fail!("stale generated kernel files (run `mise run codegen`): #{stale.join(', ')}")
+end
+
+main

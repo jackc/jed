@@ -14,7 +14,9 @@
 // (builtin-registration.md §3.8, §3.3 item 8) — declared planner facts on ord_value and
 // flag_value (builtin-registration.md §3.3 item 1) — and seven functions over the kernel context,
 // non-strict registration and size-scaled cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3;
-// extensibility.md §4.2.4). It has no PostgreSQL counterpart.
+// extensibility.md §4.2.4) — and twelve functions naming engine kernels instead of callbacks, four of
+// them bound to operators (builtin-registration.md §3.2 item 5, D3; extensibility.md §4.2.5). It has
+// no PostgreSQL counterpart.
 package layouts
 
 import (
@@ -728,6 +730,40 @@ func zoneOffsets(ctx *jed.HostContext, args [][]jed.Value, out []jed.Value) ([]j
 	return out, nil
 }
 
+// kernelFunction is one of the functions registered after the context functions, each naming an
+// engine kernel (engineKernelFunctions).
+type kernelFunction struct {
+	name   string
+	args   []string
+	result string
+	kernel string
+	// stable declares the function STABLE, weaker than its immutable kernel.
+	stable bool
+}
+
+// engineKernelFunctions name engine kernels (extensibility.md §4.2.5), registered in this order
+// after the context functions: the integer kernels over ord64, ord16 and i64, three text kernels
+// over text, and ord_plus_stable, int64_add declared STABLE. ord_plus, ord_minus, ord_quot and
+// ord16_plus also back the operators `ord64 + ord64`, `ord64 - ord64`, `ord64 / ord64` and
+// `ord16 + ord16` (Register).
+func engineKernelFunctions() []kernelFunction {
+	o64 := []string{"ord64", "ord64"}
+	return []kernelFunction{
+		{name: "ord_plus", args: o64, result: "ord64", kernel: "int64_add"},
+		{name: "ord_minus", args: o64, result: "ord64", kernel: "int64_sub"},
+		{name: "ord_quot", args: o64, result: "ord64", kernel: "int64_div"},
+		{name: "ord_negate", args: []string{"ord64"}, result: "ord64", kernel: "int64_neg"},
+		{name: "ord_magnitude", args: []string{"ord64"}, result: "ord64", kernel: "int64_abs"},
+		{name: "ord16_plus", args: []string{"ord16", "ord16"}, result: "ord16", kernel: "int16_add"},
+		{name: "i64_plus", args: []string{"i64", "i64"}, result: "i64", kernel: "int64_add"},
+		{name: "ord_from_sum", args: []string{"i64", "i64"}, result: "ord64", kernel: "int64_add"},
+		{name: "shout", args: []string{"text"}, result: "text", kernel: "text_upper"},
+		{name: "glue", args: []string{"text", "text"}, result: "text", kernel: "text_concat"},
+		{name: "clip", args: []string{"text"}, result: "text", kernel: "text_btrim"},
+		{name: "ord_plus_stable", args: o64, result: "ord64", kernel: "int64_add", stable: true},
+	}
+}
+
 // componentOf is a function's component identity: the extension's, its name and its argument types.
 func componentOf(name string, args []string) string {
 	return ComponentID + "/" + name + "(" + strings.Join(args, ",") + ")"
@@ -738,7 +774,8 @@ func componentOf(name string, args []string) string {
 // i64/ord64, i64/step64 and boolean/flag casts, the implicit label → text cast, the boolean →
 // decimal and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`,
 // `ord64 ^ ord64`, `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six
-// lane-kernel functions, the six aggregates and the seven context functions to b.
+// lane-kernel functions, the six aggregates, the seven context functions, and the twelve
+// engine-kernel functions with their four operators to b.
 func Register(b *jed.EnvironmentBuilder) error {
 	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled} {
 		if err := b.RegisterType(t); err != nil {
@@ -836,6 +873,26 @@ func Register(b *jed.EnvironmentBuilder) error {
 			WithSizeCost(f.perByte).
 			WithComponentID(componentOf(f.name, f.args))
 		if err := b.RegisterFunction(hf); err != nil {
+			return err
+		}
+	}
+	for _, f := range engineKernelFunctions() {
+		hf := jed.NewEngineKernelFunction(f.name, f.args, f.result, f.kernel).
+			WithComponentID(componentOf(f.name, f.args))
+		if f.stable {
+			hf.WithVolatility(jed.VolatilityStable)
+		}
+		if err := b.RegisterFunction(hf); err != nil {
+			return err
+		}
+	}
+	for _, op := range []*jed.HostOperator{
+		jed.NewHostOperator("+", "ord_plus", "ord64", "ord64").WithCommutator("+"),
+		jed.NewHostOperator("-", "ord_minus", "ord64", "ord64"),
+		jed.NewHostOperator("/", "ord_quot", "ord64", "ord64"),
+		jed.NewHostOperator("+", "ord16_plus", "ord16", "ord16").WithCommutator("+"),
+	} {
+		if err := b.RegisterOperator(op); err != nil {
 			return err
 		}
 	}

@@ -49,7 +49,9 @@ func rexprChildren(node *rExpr) []*rExpr {
 // A call is a host-function node (reHostFunc: a call, a host operator or a registered scalar cast),
 // fn its function, or an element-wise array cast through a registered cast's function
 // (reArrayCast with hostElemCall), fn that function: the cast calls it on every element, so every
-// rule that reads calls reads it (host-types.md §5.2).
+// rule that reads calls reads it (host-types.md §5.2). A host function naming an engine kernel is
+// its built-in node with kreg set (engine_kernel.go), fn the function: it is a registration the
+// expression depends on, though it runs as the built-in does.
 func walkIndexExprHostFuncs(node *rExpr, visit func(n *rExpr, fn int) error) error {
 	if node == nil {
 		return nil
@@ -57,6 +59,10 @@ func walkIndexExprHostFuncs(node *rExpr, visit func(n *rExpr, fn int) error) err
 	switch {
 	case node.kind == reHostFunc:
 		if err := visit(node, node.index); err != nil {
+			return err
+		}
+	case node.kreg != nil:
+		if err := visit(node, node.kreg.fn); err != nil {
 			return err
 		}
 	case node.kind == reArrayCast && node.hostElemMode == hostElemCall:
@@ -77,6 +83,9 @@ func walkIndexExprHostFuncs(node *rExpr, visit func(n *rExpr, fn int) error) err
 func hostCallText(n *rExpr, hf *hostFuncEntry) string {
 	if n.kind == reHostFunc {
 		return n.cText
+	}
+	if n.kreg != nil {
+		return n.kreg.label
 	}
 	return hf.name
 }

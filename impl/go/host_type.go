@@ -1635,9 +1635,14 @@ func (e *hostTypeEntry) checkInt(n int64) error {
 		lo, hi = math.MinInt32, math.MaxInt32
 	}
 	if n < lo || n > hi {
-		return newError(NumericValueOutOfRange, "value out of range for type "+e.name)
+		return e.outOfRange()
 	}
 	return nil
+}
+
+// outOfRange is the 22003 of an integer the type's class cannot hold (checkInt).
+func (e *hostTypeEntry) outOfRange() error {
+	return newError(NumericValueOutOfRange, "value out of range for type "+e.name)
 }
 
 // checkHostUse is the class error of a value of ct's host type that the class its use stores in
@@ -2077,8 +2082,9 @@ func (b *EnvironmentBuilder) sigType(name string) (hostSigType, error) {
 // cast in the explicit and assignment contexts (layout-classes.md §13.9 item 4). A registered cast
 // replaces the text input/output cast of the same pair. It fails, checked in this order, with SQLSTATE
 // 42704 for an unknown type, 42P17 when the types are the same, 42883 when no such function is
-// registered, 42710 when the pair already has a cast (built-in or registered), and 0A000 for an
-// implicit cast between two built-in types.
+// registered, 0A000 when the function names an engine kernel ([NewEngineKernelFunction]), 42710 when
+// the pair already has a cast (built-in or registered), and 0A000 for an implicit cast between two
+// built-in types.
 func (b *EnvironmentBuilder) RegisterCast(source, target, function string, context CastContext) error {
 	src, err := b.sigType(source)
 	if err != nil {
@@ -2101,6 +2107,11 @@ func (b *EnvironmentBuilder) RegisterCast(source, target, function string, conte
 	}
 	if fn < 0 {
 		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) returning %s does not exist", function, src.CanonicalName(), dst.CanonicalName()))
+	}
+	if b.functions[fn].ekernel != nil {
+		// A cast's value loops call its function per value; a kernel-named cast is
+		// builtin-registration.md §3.5 item 3's, not built.
+		return newError(FeatureNotSupported, fmt.Sprintf("function %s names an engine kernel, which cannot back a registered cast yet", function))
 	}
 	exists := false
 	if _, ok := preloadedCasts[castKeyOf(src, dst)]; ok {

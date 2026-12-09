@@ -214,12 +214,18 @@ type HostFunction struct {
 	// the version it was built against; a mismatch on reopen forces a rebuild, never a silent stale-key
 	// read. Default 0.
 	semanticVersion uint32
-	// Exactly one of kernel / batchKernel / laneKernel is set — any shape serves every evaluation
-	// (§4.2.1): a single-row kernel is looped over a batch, and a batch or lane kernel is handed a
-	// one-row batch for a lone call.
-	kernel      HostKernel
-	batchKernel HostBatchKernel
-	laneKernel  HostLaneKernel
+	// Exactly one of kernel / batchKernel / laneKernel / engineKernel is set — any callback shape
+	// serves every evaluation (§4.2.1): a single-row kernel is looped over a batch, and a batch or
+	// lane kernel is handed a one-row batch for a lone call. engineKernel names an engine kernel
+	// (NewEngineKernelFunction, which sets namesKernel), bound as the built-in that uses it.
+	kernel       HostKernel
+	batchKernel  HostBatchKernel
+	laneKernel   HostLaneKernel
+	engineKernel string
+	namesKernel  bool
+	// declared records which facts a With method set (declVolatility, …), so a function naming an
+	// engine kernel takes the kernel's value for the rest.
+	declared uint8
 }
 
 // NewHostFunction returns a host function named name that takes arguments of argTypes, returns
@@ -270,8 +276,39 @@ func NewHostLaneFunction(name string, argTypes []string, resultType string, kern
 	}
 }
 
+// NewEngineKernelFunction returns a host function named name that takes arguments of argTypes,
+// returns resultType, and computes its result with the engine kernel named kernel — code compiled
+// into jed, listed by [EngineKernels] — instead of a Go callback. The call is evaluated exactly as
+// the built-in that uses the kernel: NewEngineKernelFunction("money_add", []string{"money",
+// "money"}, "money", "int64_add") adds two values of an int64-class host type as `i64 + i64` adds,
+// at the same cost, and raises money's own out-of-range error on overflow.
+//
+// The function takes its volatility, strictness and planner facts from the kernel. It may declare a
+// weaker volatility or fact with the With methods (VolatilityStable on an immutable kernel,
+// WithTraps(true) on one that cannot fail), which then governs the call, but not a stronger one:
+// registering it fails with SQLSTATE 22023, as it does when an argument or the result type does not
+// meet the kernel's contract, the argument count differs from the kernel's, or the function
+// declares a cost (WithCost, WithSizeCost) — the kernel charges its own. An unknown kernel name
+// fails with SQLSTATE 42883. A function naming a kernel cannot back a registered cast (0A000).
+func NewEngineKernelFunction(name string, argTypes []string, resultType string, kernel string) *HostFunction {
+	return &HostFunction{
+		name:         name,
+		argTypeNames: argTypes,
+		resultName:   resultType,
+		volatility:   VolatilityVolatile,
+		cost:         1,
+		traps:        true,
+		strict:       true,
+		engineKernel: kernel,
+		namesKernel:  true,
+	}
+}
+
 // WithVolatility sets the function's volatility (default VolatilityVolatile) and returns f.
-func (f *HostFunction) WithVolatility(v Volatility) *HostFunction { f.volatility = v; return f }
+func (f *HostFunction) WithVolatility(v Volatility) *HostFunction {
+	f.volatility, f.declared = v, f.declared|declVolatility
+	return f
+}
 
 // WithTraps declares whether the function may raise an error (default true) and returns f.
 // WithTraps(false) asserts that the kernel raises nothing for any argument values of its declared
@@ -281,7 +318,10 @@ func (f *HostFunction) WithVolatility(v Volatility) *HostFunction { f.volatility
 // whatever it declares. The declaration also covers the function's use as a registered cast or
 // operator. jed trusts it: a function declared WithTraps(false) that raises may raise an error the
 // query as written avoids.
-func (f *HostFunction) WithTraps(traps bool) *HostFunction { f.traps = traps; return f }
+func (f *HostFunction) WithTraps(traps bool) *HostFunction {
+	f.traps, f.declared = traps, f.declared|declTraps
+	return f
+}
 
 // WithPreservesEquality declares whether equal arguments always give equal results (default false)
 // and returns f. Equal means equal by the argument and result types' own equality, so a function
@@ -290,13 +330,16 @@ func (f *HostFunction) WithTraps(traps bool) *HostFunction { f.traps = traps; re
 // query, where a function that can separate equal values could split rows that should match; it is
 // read only together with WithTraps(false). jed trusts it as declared.
 func (f *HostFunction) WithPreservesEquality(preserves bool) *HostFunction {
-	f.preservesEquality = preserves
+	f.preservesEquality, f.declared = preserves, f.declared|declPreservesEquality
 	return f
 }
 
 // WithCost sets the cost charged to the statement's execution-cost meter for each call (default
 // 1) and returns f. A negative cost fails at registration with SQLSTATE 22023.
-func (f *HostFunction) WithCost(c int64) *HostFunction { f.cost = c; return f }
+func (f *HostFunction) WithCost(c int64) *HostFunction {
+	f.cost, f.declared = c, f.declared|declCost
+	return f
+}
 
 // WithSizeCost declares a cost that scales with the size of the arguments and returns f: each call
 // also charges perByte units for every byte of its arguments' values — a text's UTF-8 bytes, a
@@ -305,14 +348,20 @@ func (f *HostFunction) WithCost(c int64) *HostFunction { f.cost = c; return f }
 // against the cost ceiling before the kernel runs, so a call over a large value stops without
 // running it. The default, 0, declares none. A negative value fails at registration with SQLSTATE
 // 22023. A kernel can also charge as it works, through [HostContext.Charge].
-func (f *HostFunction) WithSizeCost(perByte int64) *HostFunction { f.perByte = perByte; return f }
+func (f *HostFunction) WithSizeCost(perByte int64) *HostFunction {
+	f.perByte, f.declared = perByte, f.declared|declSizeCost
+	return f
+}
 
 // WithStrict sets whether the function is strict (default true) and returns f. A strict function,
 // PostgreSQL's RETURNS NULL ON NULL INPUT, returns NULL for a NULL argument without calling its
 // kernel. WithStrict(false) is PostgreSQL's CALLED ON NULL INPUT: the kernel receives NULL arguments
 // and decides the result. A registered cast never calls its function for a NULL value, whatever it
 // declares: a NULL casts to NULL.
-func (f *HostFunction) WithStrict(strict bool) *HostFunction { f.strict = strict; return f }
+func (f *HostFunction) WithStrict(strict bool) *HostFunction {
+	f.strict, f.declared = strict, f.declared|declStrict
+	return f
+}
 
 // WithComponentID sets the function's component identity and returns f. The identity is a stable
 // string naming the implementation independently of its SQL name, such as
@@ -353,6 +402,9 @@ type hostFuncEntry struct {
 	kernel          HostKernel      // the single-row kernel, or nil
 	batchKernel     HostBatchKernel // the batch kernel, or nil
 	laneKernel      HostLaneKernel  // the lane kernel, or nil
+	// ekernel is the engine kernel the function names (NewEngineKernelFunction), or nil: its calls
+	// bind to the built-in node that runs it (engineKernelCallNode), never to a callback path.
+	ekernel *engineKernelRow
 	// laneArgs and laneResult are a lane kernel's lane forms, one per argument and the result,
 	// fixed at registration (extensibility.md §4.2.1 "Lane kernels"); nil/zero otherwise.
 	laneArgs   []laneForm
@@ -1074,7 +1126,7 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 			return hostFuncEntry{}, err
 		}
 	}
-	return hostFuncEntry{
+	entry := hostFuncEntry{
 		name:              f.name,
 		argTypes:          argTypes,
 		result:            result,
@@ -1091,7 +1143,13 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 		laneKernel:        f.laneKernel,
 		laneArgs:          laneArgs,
 		laneResult:        laneResult,
-	}, nil
+	}
+	if f.namesKernel {
+		if err := resolveEngineKernel(f, &entry); err != nil {
+			return hostFuncEntry{}, err
+		}
+	}
+	return entry, nil
 }
 
 // hasFunction reports whether any registered host function has this (exact) name — the

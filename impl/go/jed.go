@@ -809,6 +809,8 @@ var supportedCapabilities = []string{
 	// The host kernel context, non-strict registration and size-scaled cost
 	// (builtin-registration.md §3.2 items 1–2, §3.1 item 3).
 	"host.kernel_context",
+	// Host functions naming engine kernels (builtin-registration.md §3.2 item 5, D3).
+	"host.engine_kernels",
 	"func.local_clock",
 	"grammar.datetime_typmod_zone_literal",
 	// interval ± interval → interval and unary minus (interval.md §5).

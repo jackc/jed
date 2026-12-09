@@ -1233,8 +1233,8 @@ functions (`jed.example/layouts/<name>(<argument types>)`, e.g. `jed.example/lay
 
 Seven **context functions** ([extensibility.md §4.2.4](extensibility.md); corpus
 `types/host_context_jed.test`) exercise the kernel context, a non-strict registration and a
-size-scaled cost. They are registered last, in this order, each with the extension's component id
-and the default static cost of 1:
+size-scaled cost. They are registered after the aggregates, in this order, each with the
+extension's component id and the default static cost of 1:
 
 | Function | Kernel | Declared | Result |
 |---|---|---|---|
@@ -1245,6 +1245,30 @@ and the default static cost of 1:
 | `random_i64()` → `i64` | row | **volatile** | eight bytes of the random source, read big-endian as an `i64` |
 | `zone_offset_immutable(timestamptz)` → `i64` | batch | immutable | `zone_offset`'s kernel; its read of the zone fails with `38004` |
 | `sized_len(text)` → `i64` | batch | immutable, **size cost 1** | the text's length in bytes |
+
+Twelve **engine-kernel functions** ([extensibility.md §4.2.5](extensibility.md); corpus
+`types/host_engine_kernels_jed.test`) name an engine kernel instead of supplying a callback. They are
+registered after the context functions, in this order, each with the extension's component id and
+no declared fact except where the table says so (each takes its kernel's facts):
+
+| Function | Engine kernel | Declared |
+|---|---|---|
+| `ord_plus(ord64, ord64)` → `ord64` | `int64_add` | |
+| `ord_minus(ord64, ord64)` → `ord64` | `int64_sub` | |
+| `ord_quot(ord64, ord64)` → `ord64` | `int64_div` | |
+| `ord_negate(ord64)` → `ord64` | `int64_neg` | |
+| `ord_magnitude(ord64)` → `ord64` | `int64_abs` | |
+| `ord16_plus(ord16, ord16)` → `ord16` | `int16_add` | |
+| `i64_plus(i64, i64)` → `i64` | `int64_add` | |
+| `ord_from_sum(i64, i64)` → `ord64` | `int64_add` | |
+| `shout(text)` → `text` | `text_upper` | |
+| `glue(text, text)` → `text` | `text_concat` | |
+| `clip(text)` → `text` | `text_btrim` | |
+| `ord_plus_stable(ord64, ord64)` → `ord64` | `int64_add` | **stable** (weaker than the kernel's immutable) |
+
+Then four operators over them, in this order: `+ (ord64, ord64)` → `ord_plus` (its own commutator),
+`- (ord64, ord64)` → `ord_minus`, `/ (ord64, ord64)` → `ord_quot`, and `+ (ord16, ord16)` →
+`ord16_plus` (its own commutator).
 
 ## 12. Follow-ons
 

@@ -268,6 +268,18 @@ field EngineError.Message string
 field EngineError.Position int32
 field EngineError.State SQLState
 field EngineError.TableName string
+field EngineKernelInfo.Args []EngineKernelSlot
+field EngineKernelInfo.Cost int64
+field EngineKernelInfo.Errors []string
+field EngineKernelInfo.Name string
+field EngineKernelInfo.PreservesEquality bool
+field EngineKernelInfo.Result EngineKernelSlot
+field EngineKernelInfo.ResultByteCost int64
+field EngineKernelInfo.Strict bool
+field EngineKernelInfo.Traps bool
+field EngineKernelInfo.Volatility Volatility
+field EngineKernelSlot.Classes []string
+field EngineKernelSlot.Types []string
 field HostGistOpclass.Consistent func(bound []byte, symbol string, query Value) bool
 field HostGistOpclass.LeafKey func(body []byte) []byte
 field HostGistOpclass.Name string
@@ -384,6 +396,7 @@ func DateValue(int32) Value
 func DecimalValue(Decimal) Value
 func DefaultArgon2Params() Argon2Params
 func Deserialize([]byte, DeserializeOptions) (*Database, error)
+func EngineKernels() []EngineKernelInfo
 func Float32Value(float32) Value
 func Float64Value(float64) Value
 func HostBoolValue(string, bool) Value
@@ -401,6 +414,7 @@ func JSONValue(string) Value
 func KeyCredential([32]byte) *Credential
 func MapRows[T any](*Rows, func(*Rows) (T, error)) iter.Seq2[T, error]
 func NewAdvancingClock(int64, int64) *AdvancingClock
+func NewEngineKernelFunction(string, []string, string, string) *HostFunction
 func NewEnvironment() *Environment
 func NewEnvironmentBuilder() *EnvironmentBuilder
 func NewHostAggregate(string, []string, string, string, HostAggregateStep) *HostAggregate
@@ -671,6 +685,8 @@ type Database struct
 type Decimal struct
 type DeserializeOptions struct
 type EngineError struct
+type EngineKernelInfo struct
+type EngineKernelSlot struct
 type Environment struct
 type EnvironmentBuilder struct
 type HostAggregate struct

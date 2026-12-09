@@ -27,9 +27,14 @@ func (db *engine) hostRegistry() *hostRegistry {
 }
 
 // hostCallNode builds the call node of host function id: a function call named label, or (op) a
-// host operator spelled label.
+// host operator spelled label. A function naming an engine kernel binds to the kernel's built-in
+// node (engineKernelCallNode).
 func hostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bool) (*rExpr, resolvedType) {
 	fn := reg.function(id)
+	if fn.ekernel != nil {
+		// A function naming an engine kernel is the built-in node that runs the kernel.
+		return engineKernelCallNode(reg, id, label, rargs, op)
+	}
 	node := &rExpr{
 		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: fn.result.scalar, hostOp: op, hostArgs: fn.argTypes,
 		hostVolatile: fn.volatility == VolatilityVolatile, trap: hostTrapClass(fn), hostCost: fn.cost,

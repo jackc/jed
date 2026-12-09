@@ -73,6 +73,14 @@
 #      and a boolean result; its row has the same arg_families and a boolean result. SYMBOL-level.
 #  21. OPTIONAL selectivity (estimator.md §4): "match" | "matching" | "opaque", only on a boolean
 #      operator. NAME-level.
+#  22. The engine-kernel catalog, kernels.toml (builtin-registration.md §3.2 item 5, D2, D3): names
+#      unique and snake_case; each slot has exactly one non-empty `classes` (layout_classes.toml ids)
+#      or `types` (scalars.toml ids); the facts are well-formed (traps = false needs errors = [] and
+#      immutable; preserves_equality needs traps = false; errors in registry.toml; cost units in
+#      ../cost/schedule.toml). Each `builtin` signature names a catalog row of that name and arity
+#      whose arg_families admit its types, whose facts equal the kernel's (volatility, traps,
+#      preserves_equality, strict ⇔ null = "propagates", errors, cost), and whose argument types and
+#      result type meet the kernel's contract.
 #
 # Exit 0 = catalog is internally coherent and cross-references resolve; nonzero =
 # the offending problem.
@@ -504,7 +512,10 @@ def main
   casts = TomlRB.load_file(File.join(SPEC_DIR, "types", "casts.toml"))
   coercions = check_arg_coercion(compare, scalars, casts)
 
-  puts "OK: #{operators.length} operators, #{aggregates.length} aggregates, #{set_returning.length} set-returning, #{windows.length} window, #{coercions.length} argument coercions — catalog coherent"
+  # (22) the engine-kernel catalog and its cross-check against the built-in rows
+  kernels = check_kernels(operators, scalars, error_codes)
+
+  puts "OK: #{operators.length} operators, #{aggregates.length} aggregates, #{set_returning.length} set-returning, #{windows.length} window, #{coercions.length} argument coercions, #{kernels.length} engine kernels — catalog coherent"
 end
 
 # The literal sources of the [[arg_coercion]] table and the family each belongs to (its default
@@ -579,6 +590,125 @@ def check_arg_coercion(compare, scalars, casts)
     fail!("arg_coercion: a row entering the float family must cost more than every other row")
   end
   rows
+end
+
+# (22) the engine-kernel catalog (kernels.toml).
+KERNEL_FIELDS = %w[name args result volatility strict traps preserves_equality errors cost builtin].freeze
+KERNEL_OPTIONAL = %w[result_byte_cost].freeze
+
+# The value range an integer layout class holds: a two's-complement integer of its body width.
+def class_range(cls)
+  bits = cls["body_width"] * 8
+  [-(2**(bits - 1)), (2**(bits - 1)) - 1]
+end
+
+# Whether built-in type `ty` meets kernel slot `slot`: one of its listed types, or a type of one of
+# its classes whose scalars.toml range is the class's whole range (a type with a value invariant —
+# date, the timestamps — is not).
+def slot_admits?(slot, ty, scalar_by_id, class_by_id)
+  return slot["types"].include?(ty) if slot.key?("types")
+
+  t = scalar_by_id.fetch(ty)
+  cls = class_by_id[t["class"]]
+  return false unless cls && slot["classes"].include?(t["class"])
+  return false unless cls["integer"]
+
+  t.key?("min") && t.key?("max") && [t["min"], t["max"]] == class_range(cls)
+end
+
+def check_kernel_slot(id, what, slot, scalar_ids, class_by_id)
+  fail!("kernel #{id}: #{what} must be a table") unless slot.is_a?(Hash)
+  fail!("kernel #{id}: #{what} needs exactly one of classes / types") unless slot.keys.length == 1 && (slot.key?("classes") || slot.key?("types"))
+  list = slot.values.first
+  fail!("kernel #{id}: #{what} lists nothing") unless list.is_a?(Array) && !list.empty? && list.uniq.length == list.length
+  if slot.key?("classes")
+    list.each { |c| fail!("kernel #{id}: #{what} names unknown layout class #{c.inspect}") unless class_by_id.key?(c) }
+  else
+    list.each { |t| fail!("kernel #{id}: #{what} names unknown type #{t.inspect}") unless scalar_ids.include?(t) }
+  end
+end
+
+def check_kernels(operators, scalars, error_codes)
+  doc = TomlRB.load_file(File.join(FUNC_DIR, "kernels.toml"))
+  fail!("kernels.toml: schema_version must be 1") unless doc["schema_version"] == 1
+  kernels = doc["kernel"] || []
+  fail!("kernels.toml: no [[kernel]] entries") if kernels.empty?
+  classes = TomlRB.load_file(File.join(SPEC_DIR, "types", "layout_classes.toml"))["class"]
+  class_by_id = classes.to_h { |c| [c["id"], c] }
+  scalar_by_id = (scalars["type"] || []).to_h { |t| [t["id"], t] }
+  scalar_ids = scalar_by_id.keys.to_set
+  units = TomlRB.load_file(File.join(SPEC_DIR, "cost", "schedule.toml"))["unit"].map { |u| u["id"] }.to_set
+  dup = kernels.map { |k| k["name"] }.tally.select { |_, n| n > 1 }.keys
+  fail!("kernels.toml: duplicate kernel name #{dup.join(', ')}") unless dup.empty?
+
+  kernels.each do |k|
+    id = k["name"] || "(unnamed)"
+    KERNEL_FIELDS.each { |f| fail!("kernel #{id}: missing field `#{f}`") unless k.key?(f) }
+    extra = k.keys - KERNEL_FIELDS - KERNEL_OPTIONAL
+    fail!("kernel #{id}: unknown field(s) #{extra.join(', ')}") unless extra.empty?
+    fail!("kernel #{id}: name must be lowercase snake_case") unless id.match?(/\A[a-z][a-z0-9]*(_[a-z0-9]+)+\z/)
+    fail!("kernel #{id}: args must be an array") unless k["args"].is_a?(Array)
+    k["args"].each_with_index { |s, i| check_kernel_slot(id, "argument #{i + 1}", s, scalar_ids, class_by_id) }
+    check_kernel_slot(id, "result", k["result"], scalar_ids, class_by_id)
+    fail!("kernel #{id}: volatility must be immutable|stable|volatile") unless VOLATILITIES.include?(k["volatility"])
+    %w[strict traps preserves_equality].each do |f|
+      fail!("kernel #{id}: #{f} must be a boolean") unless [true, false].include?(k[f])
+    end
+    errors = k["errors"]
+    fail!("kernel #{id}: errors must be a sorted array of codes") unless errors.is_a?(Array) && errors == errors.sort.uniq
+    errors.each { |c| fail!("kernel #{id}: error code #{c.inspect} is not in registry.toml") unless error_codes.include?(c) }
+    if !k["traps"] && (!errors.empty? || k["volatility"] != "immutable")
+      fail!("kernel #{id}: traps = false requires errors = [] and volatility = \"immutable\"")
+    end
+    fail!("kernel #{id}: preserves_equality requires traps = false") if k["preserves_equality"] && k["traps"]
+    fail!("kernel #{id}: cost #{k['cost'].inspect} is not a schedule.toml unit") unless units.include?(k["cost"])
+    if k.key?("result_byte_cost") && !units.include?(k["result_byte_cost"])
+      fail!("kernel #{id}: result_byte_cost #{k['result_byte_cost'].inspect} is not a schedule.toml unit")
+    end
+    fail!("kernel #{id}: builtin must be an array") unless k["builtin"].is_a?(Array)
+    k["builtin"].each { |b| check_kernel_builtin(k, b, operators, scalar_by_id, class_by_id) }
+  end
+  kernels
+end
+
+# One `builtin` signature of kernel k against the catalog row it names.
+def check_kernel_builtin(k, b, operators, scalar_by_id, class_by_id)
+  id = k["name"]
+  sig = "#{b['name']}(#{Array(b['args']).join(', ')})"
+  fail!("kernel #{id}: builtin #{b.inspect} needs exactly name and args") unless b.is_a?(Hash) && b.keys.sort == %w[args name]
+  args = b["args"]
+  fail!("kernel #{id}: builtin #{sig}: arity #{args.length} != the kernel's #{k['args'].length}") unless args.length == k["args"].length
+  args.each { |t| fail!("kernel #{id}: builtin #{sig}: unknown type #{t.inspect}") unless scalar_by_id.key?(t) }
+  rows = operators.select do |o|
+    o["name"] == b["name"] && o["arity"] == args.length &&
+      o["arg_families"].zip(args).all? { |fam, t| fam == "any" || fam == scalar_by_id[t]["family"] }
+  end
+  fail!("kernel #{id}: builtin #{sig}: no catalog row of that name admits those types") if rows.empty?
+  fail!("kernel #{id}: builtin #{sig}: more than one catalog row admits those types") if rows.length > 1
+  row = rows.first
+  result = row["result"]
+  if result == "promoted"
+    fail!("kernel #{id}: builtin #{sig}: a promoted result needs one argument type") unless args.uniq.length == 1
+    result = args.first
+  end
+  fail!("kernel #{id}: builtin #{sig}: result #{result.inspect} is not a scalar id") unless scalar_by_id.key?(result)
+  args.each_with_index do |t, i|
+    fail!("kernel #{id}: builtin #{sig}: argument #{i + 1} (#{t}) does not meet the kernel's contract") unless slot_admits?(k["args"][i], t, scalar_by_id, class_by_id)
+  end
+  fail!("kernel #{id}: builtin #{sig}: result #{result} does not meet the kernel's contract") unless slot_admits?(k["result"], result, scalar_by_id, class_by_id)
+  facts = {
+    "volatility" => row["volatility"],
+    "traps" => row.fetch("traps", true),
+    "preserves_equality" => row.fetch("preserves_equality", false),
+    "strict" => row["null"] == "propagates",
+    "errors" => row["errors"].sort,
+  }
+  facts.each do |f, v|
+    fail!("kernel #{id}: builtin #{sig}: #{f} #{k[f].inspect} differs from the catalog row's #{v.inspect}") unless k[f] == v
+  end
+  return if !row.key?("cost") && k["cost"] == "operator_eval"
+
+  fail!("kernel #{id}: builtin #{sig}: the catalog row's cost #{row['cost'].inspect} differs from the kernel's #{k['cost']}")
 end
 
 main

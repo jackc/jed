@@ -1,0 +1,343 @@
+package jed
+
+import (
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// Host functions naming engine kernels (builtin-registration.md §3.2 item 5, D2, D3; extensibility.md
+// §4.2.5): what the corpus (types/host_engine_kernels_jed.test) cannot express — the registration's
+// rejections, the public enumeration, the facts a registration takes from the catalog, and that the
+// binding is the built-in's node.
+
+// kernelTypesBuilder is a builder with two int64-class host types (money, cents) and one int16-class
+// host type (small).
+func kernelTypesBuilder(t *testing.T) *EnvironmentBuilder {
+	t.Helper()
+	b := NewEnvironmentBuilder()
+	in := func(text string) (int64, error) { return strconv.ParseInt(strings.TrimPrefix(text, "$"), 10, 64) }
+	out := func(v int64) string { return "$" + strconv.FormatInt(v, 10) }
+	for _, ty := range []*HostType{
+		NewHostIntType("money", "test/money", HostInt64, in, out),
+		NewHostIntType("cents", "test/cents", HostInt64, in, out),
+		NewHostIntType("small", "test/small", HostInt16, in, out),
+	} {
+		if err := b.RegisterType(ty); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return b
+}
+
+// The hand-written binders bind exactly the kernels the shared catalog lists.
+func TestEngineKernelBindersMatchCatalog(t *testing.T) {
+	t.Parallel()
+	var catalog, bound []string
+	for _, k := range engineKernelRows {
+		catalog = append(catalog, k.name)
+	}
+	for name := range engineKernelBinders {
+		bound = append(bound, name)
+	}
+	slices.Sort(catalog)
+	slices.Sort(bound)
+	if !slices.Equal(catalog, bound) {
+		t.Fatalf("binders %v, catalog %v", bound, catalog)
+	}
+}
+
+// EngineKernels lists the generated catalog, row for row, as a fresh copy.
+func TestEngineKernelsEnumeration(t *testing.T) {
+	t.Parallel()
+	list := EngineKernels()
+	if len(list) != len(engineKernelRows) {
+		t.Fatalf("%d kernels listed, catalog has %d", len(list), len(engineKernelRows))
+	}
+	for i, info := range list {
+		k := &engineKernelRows[i]
+		if info.Name != k.name || len(info.Args) != len(k.args) || info.Volatility != k.volatility ||
+			info.Strict != k.strict || info.Traps != k.traps || info.PreservesEquality != k.preservesEquality ||
+			info.Cost != k.cost || info.ResultByteCost != k.resultByteCost || !slices.Equal(info.Errors, k.errors) {
+			t.Fatalf("kernel %d: listed %+v, catalog %+v", i, info, *k)
+		}
+		for j, s := range append(slices.Clone(info.Args), info.Result) {
+			want := k.result
+			if j < len(k.args) {
+				want = k.args[j]
+			}
+			if len(s.Classes) != len(want.classes) || !slices.Equal(s.Types, want.builtins) {
+				t.Fatalf("%s slot %d: listed %+v, catalog %+v", k.name, j, s, want)
+			}
+			for c, name := range s.Classes {
+				if layoutClasses[want.classes[c]].name != name {
+					t.Fatalf("%s slot %d: class %q, catalog %v", k.name, j, name, want.classes)
+				}
+			}
+		}
+	}
+	byName := map[string]EngineKernelInfo{}
+	for _, info := range list {
+		byName[info.Name] = info
+	}
+	add := byName["int64_add"]
+	if !slices.Equal(add.Args[0].Classes, []string{"int64"}) || !slices.Equal(add.Args[0].Types, []string{"i64"}) ||
+		!add.Traps || add.PreservesEquality || add.Volatility != VolatilityImmutable || !add.Strict ||
+		!slices.Equal(add.Errors, []string{"22003"}) || add.Cost != costs.OperatorEval {
+		t.Fatalf("int64_add: %+v", add)
+	}
+	upper := byName["text_upper"]
+	if len(upper.Args[0].Classes) != 0 || !slices.Equal(upper.Args[0].Types, []string{"text"}) || upper.Traps || !upper.PreservesEquality {
+		t.Fatalf("text_upper: %+v", upper)
+	}
+	if byName["text_concat"].ResultByteCost != costs.ScalarByte {
+		t.Fatalf("text_concat: %+v", byName["text_concat"])
+	}
+	// The list is a copy.
+	list[0].Args[0].Types[0] = "mutated"
+	list[0].Errors[0] = "mutated"
+	if again := EngineKernels(); again[0].Args[0].Types[0] == "mutated" || again[0].Errors[0] == "mutated" {
+		t.Fatal("EngineKernels shares the catalog's slices")
+	}
+}
+
+// A registration's argument count, argument types and result type must meet the kernel's contract
+// (22023 naming the kernel and the failing slot); an unknown kernel is 42883.
+func TestEngineKernelContract(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		args          []string
+		result        string
+		kernel        string
+		code, message string
+	}{
+		{[]string{"text", "money"}, "money", "int64_add", "22023", "engine kernel int64_add does not accept text as argument 1 (it takes a type of class int64)"},
+		{[]string{"money", "small"}, "money", "int64_add", "22023", "engine kernel int64_add does not accept small as argument 2"},
+		{[]string{"money", "i32"}, "money", "int64_add", "22023", "does not accept i32 as argument 2"},
+		{[]string{"money", "money"}, "i32", "int64_add", "22023", "engine kernel int64_add does not return i32 (it returns a type of class int64)"},
+		{[]string{"money", "money"}, "text", "int64_add", "22023", "does not return text"},
+		{[]string{"money"}, "money", "int64_add", "22023", "engine kernel int64_add takes 2 arguments, not 1"},
+		{[]string{"small", "small"}, "small", "int64_add", "22023", "does not accept small as argument 1"},
+		{[]string{"money", "money", "money"}, "money", "int64_add", "22023", "takes 2 arguments, not 3"},
+		{[]string{"money"}, "text", "text_upper", "22023", "engine kernel text_upper does not accept money as argument 1 (it takes text)"},
+		{[]string{"text"}, "money", "text_upper", "22023", "engine kernel text_upper does not return money (it returns text)"},
+		{[]string{"text"}, "i64", "text_length", "22023", "does not return i64 (it returns i32)"},
+		{[]string{"money", "money"}, "money", "int64_plus", "42883", `engine kernel "int64_plus" does not exist`},
+		{[]string{"money", "money"}, "money", "", "42883", `engine kernel "" does not exist`},
+	} {
+		b := kernelTypesBuilder(t)
+		err := b.RegisterFunction(NewEngineKernelFunction("f", c.args, c.result, c.kernel))
+		wantCode(t, err, c.code)
+		if !strings.Contains(err.Error(), c.message) {
+			t.Fatalf("%v → %s: message %q, want it to contain %q", c.args, c.result, err.Error(), c.message)
+		}
+	}
+	// Each width's class contract: an int16 kernel takes an int16-class host type and i16, not
+	// i64; the same kernel serves a built-in signature and a host one.
+	b := kernelTypesBuilder(t)
+	for _, f := range []*HostFunction{
+		NewEngineKernelFunction("s_add", []string{"small", "small"}, "small", "int16_add"),
+		NewEngineKernelFunction("s_add", []string{"i16", "i16"}, "i16", "int16_add"),
+		NewEngineKernelFunction("m_from", []string{"i64", "money"}, "cents", "int64_add"),
+		NewEngineKernelFunction("sub3", []string{"text", "i16", "i64"}, "text", "text_substr"),
+	} {
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatalf("%s: %v", f.name, err)
+		}
+	}
+	wantCode(t, b.RegisterFunction(NewEngineKernelFunction("s_add", []string{"i64", "i64"}, "i64", "int16_add")), "22023")
+}
+
+// A registration takes the kernel's facts for every fact it does not declare.
+func TestEngineKernelFactsDefaultFromCatalog(t *testing.T) {
+	t.Parallel()
+	b := kernelTypesBuilder(t)
+	for _, f := range []*HostFunction{
+		NewEngineKernelFunction("m_add", []string{"money", "money"}, "money", "int64_add"),
+		NewEngineKernelFunction("shout", []string{"text"}, "text", "text_upper"),
+		NewEngineKernelFunction("glue", []string{"text", "text"}, "text", "text_concat"),
+	} {
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := b.Build()
+	for i, name := range []string{"int64_add", "text_upper", "text_concat"} {
+		hf := env.hosts.function(i)
+		k, _ := engineKernelNamed(name)
+		if hf.ekernel != k || hf.volatility != k.volatility || hf.traps != k.traps ||
+			hf.preservesEquality != k.preservesEquality || hf.strict != k.strict || hf.cost != k.cost || hf.perByte != 0 {
+			t.Fatalf("%s: entry volatility %v traps %v preserves %v strict %v cost %d perByte %d, kernel %+v",
+				name, hf.volatility, hf.traps, hf.preservesEquality, hf.strict, hf.cost, hf.perByte, *k)
+		}
+	}
+}
+
+// A declared fact may be weaker than the kernel's, and governs the call; a stronger one, or any
+// declared cost, is 22023.
+func TestEngineKernelDeclaredFacts(t *testing.T) {
+	t.Parallel()
+	m2 := []string{"money", "money"}
+	for _, c := range []struct {
+		f       *HostFunction
+		message string
+	}{
+		{NewEngineKernelFunction("f", m2, "money", "int64_add").WithTraps(false), "may raise an error; the function cannot be declared not to trap"},
+		{NewEngineKernelFunction("f", m2, "money", "int64_add").WithPreservesEquality(true), "does not preserve equality; the function cannot be declared to"},
+		{NewEngineKernelFunction("f", m2, "money", "int64_add").WithStrict(false), "is strict; the function cannot be declared to receive NULL arguments"},
+		{NewEngineKernelFunction("f", m2, "money", "int64_add").WithCost(1), "charges its own cost"},
+		{NewEngineKernelFunction("f", []string{"text"}, "text", "text_upper").WithSizeCost(1), "charges its own cost"},
+	} {
+		b := kernelTypesBuilder(t)
+		err := b.RegisterFunction(c.f)
+		wantCode(t, err, "22023")
+		if !strings.Contains(err.Error(), c.message) {
+			t.Fatalf("message %q, want it to contain %q", err.Error(), c.message)
+		}
+	}
+	// Every kernel is immutable today, so no declared volatility is stronger than one; each weaker
+	// one is accepted and recorded, as are a trap on a kernel that cannot fail, no equality
+	// preservation on one that has it, and the kernel's own facts restated.
+	b := kernelTypesBuilder(t)
+	for _, f := range []*HostFunction{
+		NewEngineKernelFunction("v_add", m2, "money", "int64_add").WithVolatility(VolatilityVolatile),
+		NewEngineKernelFunction("s_add", m2, "money", "int64_add").WithVolatility(VolatilityStable),
+		NewEngineKernelFunction("i_add", m2, "money", "int64_add").WithVolatility(VolatilityImmutable).WithTraps(true).WithStrict(true).WithPreservesEquality(false),
+		NewEngineKernelFunction("t_upper", []string{"text"}, "text", "text_upper").WithTraps(true).WithPreservesEquality(false),
+	} {
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatalf("%s: %v", f.name, err)
+		}
+	}
+	env := b.Build()
+	if hf := env.hosts.function(0); hf.volatility != VolatilityVolatile {
+		t.Fatalf("v_add volatility %v", hf.volatility)
+	}
+	if hf := env.hosts.function(1); hf.volatility != VolatilityStable {
+		t.Fatalf("s_add volatility %v", hf.volatility)
+	}
+	if hf := env.hosts.function(3); !hf.traps || hf.preservesEquality {
+		t.Fatalf("t_upper traps %v preserves %v", hf.traps, hf.preservesEquality)
+	}
+	s := dbExt(t, env, "CREATE TABLE t (id i64 PRIMARY KEY, a money, s text)", "INSERT INTO t VALUES (1, '$2', 'x'), (2, '$3', 'y')")
+	// The volatile registration is not folded and not admitted to an index expression.
+	if got := explainText(t, s, "EXPLAIN (VERBOSE, COSTS FALSE) SELECT v_add('$1', '$2')"); !strings.Contains(got, "v_add('$1', '$2')") {
+		t.Fatalf("volatile kernel call folded: %s", got)
+	}
+	if got := explainText(t, s, "EXPLAIN (VERBOSE, COSTS FALSE) SELECT i_add('$1', '$2')"); !strings.Contains(got, "'$3'") {
+		t.Fatalf("immutable kernel call not folded: %s", got)
+	}
+	_, err := queryOutcome(s, "CREATE INDEX t_v ON t (v_add(a, a))", nil)
+	wantCode(t, err, "42P17")
+	if v := oneVal(t, s, "SELECT v_add(a, a) FROM t WHERE id = 2"); v.String() != "$6" {
+		t.Fatalf("v_add: %v", v)
+	}
+}
+
+// explainText is an EXPLAIN's rows, one cell per line.
+func explainText(t *testing.T, s *Session, sql string) string {
+	t.Helper()
+	var sb strings.Builder
+	for _, row := range hostRows(t, s, sql) {
+		for _, v := range row {
+			sb.WriteString(v.String())
+			sb.WriteByte('\n')
+		}
+	}
+	return sb.String()
+}
+
+// A call binds to the built-in's own node, with the registration on its kreg; a call naming a
+// callback does not.
+func TestEngineKernelBindsBuiltinNode(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		kernel string
+		args   []string
+		result string
+		kind   rExprKind
+	}{
+		{"int64_add", []string{"money", "money"}, "money", reArith},
+		{"int64_add", []string{"i64", "i64"}, "i64", reArith},
+		{"int64_neg", []string{"money"}, "money", reNeg},
+		{"int64_abs", []string{"money"}, "money", reScalarFunc},
+		{"text_upper", []string{"text"}, "text", reCasing},
+		{"text_concat", []string{"text", "text"}, "text", reScalarFunc},
+	} {
+		b := kernelTypesBuilder(t)
+		if err := b.RegisterFunction(NewEngineKernelFunction("f", c.args, c.result, c.kernel)); err != nil {
+			t.Fatal(err)
+		}
+		env := b.Build()
+		args := make([]*rExpr, len(c.args))
+		for i := range args {
+			args[i] = &rExpr{kind: reColumn, index: i}
+		}
+		node, ty := hostCallNode(env.hosts, 0, "f", args, false)
+		if node.kind != c.kind || node.kreg == nil || node.kreg.fn != 0 || node.kreg.label != "f" {
+			t.Fatalf("%s: node kind %v kreg %+v", c.kernel, node.kind, node.kreg)
+		}
+		if (node.kreg.hostResult != nil) != (c.result == "money") || (ty.kind == rtHost) != (c.result == "money") {
+			t.Fatalf("%s: host result %v, type %+v", c.kernel, node.kreg.hostResult, ty)
+		}
+		if node.kreg.weakened {
+			t.Fatalf("%s: the kernel's own facts marked weakened", c.kernel)
+		}
+	}
+}
+
+// Overflow over a host result is the result type's own 22003; over a built-in result, the
+// built-in's.
+func TestEngineKernelResultRange(t *testing.T) {
+	t.Parallel()
+	b := kernelTypesBuilder(t)
+	for _, f := range []*HostFunction{
+		NewEngineKernelFunction("m_add", []string{"money", "money"}, "money", "int64_add"),
+		NewEngineKernelFunction("to_cents", []string{"i64", "i64"}, "cents", "int64_add"),
+		NewEngineKernelFunction("s_add", []string{"small", "small"}, "small", "int16_add"),
+		NewEngineKernelFunction("s_neg", []string{"small"}, "small", "int16_neg"),
+		NewEngineKernelFunction("s_abs", []string{"small"}, "small", "int16_abs"),
+		NewEngineKernelFunction("i_add", []string{"i16", "i16"}, "i16", "int16_add"),
+	} {
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := dbExt(t, b.Build(), "CREATE TABLE t (id i64 PRIMARY KEY, m money, x i64, p small, q i16)",
+		"INSERT INTO t VALUES (1, '$9223372036854775807', 9223372036854775807, '$32767', 32767), (2, '$1', 1, '$-32768', -32768)")
+	for _, c := range []struct{ sql, message string }{
+		{"SELECT m_add(m, m) FROM t WHERE id = 1", "value out of range for type money"},
+		{"SELECT to_cents(x, x) FROM t WHERE id = 1", "value out of range for type cents"},
+		{"SELECT s_add(p, p) FROM t WHERE id = 1", "value out of range for type small"},
+		{"SELECT s_neg(p) FROM t WHERE id = 2", "value out of range for type small"},
+		{"SELECT s_abs(p) FROM t WHERE id = 2", "value out of range for type small"},
+		{"SELECT i_add(q, q) FROM t WHERE id = 1", "value out of range for type i16"},
+	} {
+		_, err := queryOutcome(s, c.sql, nil)
+		wantCode(t, err, "22003")
+		if err.Error() != c.message && !strings.HasSuffix(err.Error(), c.message) {
+			t.Fatalf("%s: %q, want %q", c.sql, err.Error(), c.message)
+		}
+	}
+	for _, c := range []struct{ sql, want string }{
+		{"SELECT m_add(m, m) FROM t WHERE id = 2", "$2"},
+		{"SELECT s_add(p, '$1') FROM t WHERE id = 2", "$-32767"},
+		{"SELECT s_abs(s_add(p, '$1')) FROM t WHERE id = 2", "$32767"},
+		{"SELECT s_neg(s_add(p, '$1')) FROM t WHERE id = 2", "$32767"},
+	} {
+		if v := oneVal(t, s, c.sql); v.String() != c.want {
+			t.Fatalf("%s: %v, want %s", c.sql, v, c.want)
+		}
+	}
+}
+
+// A function naming an engine kernel cannot back a registered cast (0A000).
+func TestEngineKernelCastRejected(t *testing.T) {
+	t.Parallel()
+	b := kernelTypesBuilder(t)
+	if err := b.RegisterFunction(NewEngineKernelFunction("m_abs", []string{"money"}, "cents", "int64_abs")); err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, b.RegisterCast("money", "cents", "m_abs", CastExplicit), "0A000")
+}

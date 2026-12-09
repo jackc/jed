@@ -15,6 +15,13 @@ Operator *result types* (e.g. the type of `i32 + i32`) live here, not in
 `functions/` defines what operators do with them, **referencing** `types/` rather than
 restating it.
 
+[kernels.toml](kernels.toml) is the **engine-kernel catalog** (builtin-registration.md D3,
+[../design/extensibility.md](../design/extensibility.md) §4.2.5): the named routines a host
+function may name as its kernel instead of a callback — the integer arithmetic per width and the
+text functions — each with its public name, contract (layout classes or built-in types) and facts.
+It is codegen'd per core (`kernels_gen.{rs,go,ts}`, `scripts/gen_kernels.rb`), and verify.rb checks
+each kernel against the built-in catalog row it computes. Its names are public API.
+
 ## Covered entries
 
 The catalog has grown well past the original operator set. Authored kinds:

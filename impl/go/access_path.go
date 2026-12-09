@@ -2376,6 +2376,10 @@ func rexprAvailable(e *rExpr, colOK func(int) bool, outer bool) bool {
 	if e == nil {
 		return true
 	}
+	if e.kreg != nil && e.kreg.volatility == VolatilityVolatile {
+		// A registration naming an engine kernel that declares itself volatile.
+		return false
+	}
 	switch e.kind {
 	case reColumn:
 		return colOK(e.index)
@@ -3971,7 +3975,7 @@ func rexprEqShifted(a, b *rExpr, offset int) bool {
 		}
 		return true
 	}
-	if a.kind != b.kind {
+	if a.kind != b.kind || !kregEqual(a.kreg, b.kreg) {
 		return false
 	}
 	switch a.kind {
@@ -4631,7 +4635,12 @@ func projectsOnlyColumns(plan *selectPlan) bool {
 // callsHostFunction reports whether the plan's projections or WHERE call a host function, by the
 // walk index dependencies use (walkIndexExprHostFuncs).
 func callsHostFunction(plan *selectPlan) bool {
-	found := func(*rExpr, int) error { return errHostCallFound }
+	found := func(n *rExpr, _ int) error {
+		if n.kreg != nil {
+			return nil // an engine kernel's call runs as the built-in does: no batched kernel to feed
+		}
+		return errHostCallFound
+	}
 	if plan.filter != nil && walkIndexExprHostFuncs(plan.filter, found) != nil {
 		return true
 	}

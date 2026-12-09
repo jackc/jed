@@ -1444,6 +1444,15 @@ func renderRExpr(e *rExpr) string {
 		return "NULL"
 	}
 	binary := func(op string) string { return "(" + renderRExpr(e.lhs) + " " + op + " " + renderRExpr(e.rhs) + ")" }
+	if e.kreg != nil {
+		// A host registration naming an engine kernel renders as its call is spelled, as a callback's
+		// does (reHostFunc below): an operator infix with its symbol, a function by its name.
+		args := kernelArgs(e)
+		if e.kreg.op && len(args) == 2 {
+			return hostOperatorText(e.kreg.label, renderRExpr(args[0]), renderRExpr(args[1]))
+		}
+		return explainExprCall(e.kreg.label, args)
+	}
 	switch e.kind {
 	case reColumn:
 		return fmt.Sprintf("#%d", e.index)

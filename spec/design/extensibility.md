@@ -969,6 +969,75 @@ function, and so to a host operator and a registered cast (a cast loop charges i
 estimator counts the static part only: like a built-in's size extras it is zero without value-size
 facts (estimator.md §8.2).
 
+### 4.2.5 Engine kernels — a host function computed by jed's own code ([builtin-registration.md](builtin-registration.md) §2, §3.2 item 5, D2, D3; step 2b, built in the Go core 2026-12-09, Rust and TypeScript following)
+
+A host function's kernel is a callback (row, batch or lane, §4.2.1) or the **name of an engine
+kernel**: code compiled into jed that the built-in functions and operators run. A host type of a
+built-in's layout class can then reuse the built-in's inlined arithmetic or text routine instead of
+re-implementing it behind the call path — `money + money` named `int64_add` adds as `i64 + i64`
+does.
+
+**The catalog** is shared data, [`spec/functions/kernels.toml`](../functions/kernels.toml),
+codegen'd into every core (`scripts/gen_kernels.rb` → `kernels_gen.{go,rs,ts}`) and cross-checked
+against the built-in catalog by `spec/functions/verify.rb` (check 22: each kernel's contract admits
+the built-in signature it names in `builtin`, and its facts are that row's). Each kernel has a
+public name, a contract and facts:
+
+| Field | Meaning |
+|---|---|
+| `name` | the public name a registration names (`int64_add`, `text_upper`) — public API: renaming or retiring one is a compatibility change |
+| `args`, `result` | the contract: one **slot** per argument and one for the result, each `{ classes = [...] }` or `{ types = [...] }` |
+| `volatility`, `strict`, `traps`, `preserves_equality`, `errors` | the kernel's facts, a registration's defaults |
+| `cost`, `result_byte_cost` | what one call charges (a schedule unit), and per byte of a result it builds |
+| `builtin` | the built-in signature(s) the kernel computes, for the cross-check |
+
+The first kernels are the integer arithmetic per width — `int16_*`, `int32_*`, `int64_*` for `add`,
+`sub`, `mul`, `div`, `mod`, `neg`, `abs` — and the text functions `text_lower`, `text_upper`,
+`text_length`, `text_concat` (`||`), `text_btrim`, `text_ltrim`, `text_rtrim` and `text_substr`.
+No comparison is a kernel: host comparisons come from the type's order (§4.3).
+
+**The contract.** A `classes` slot admits a host type of any listed layout class
+([layout-classes.md](layout-classes.md)) and the built-in types whose values are exactly that class's
+range — `int64` admits `i64` but not `date` or `timestamp`, which share its storage but not its
+values. A `types` slot admits exactly the built-in types listed and no host type: `text`'s kernels
+rely on valid UTF-8, which no host type's class guarantees. Argument count must equal the kernel's.
+An integer kernel computes at its class's width and range-checks there, so a host result type gets
+its own out-of-range error: `ord16_plus` over `int16_add` raises *value out of range for type ord16*
+(`22003`), never the carrier's.
+
+**Registering** (Go `NewEngineKernelFunction(name, argTypes, resultType, kernel)`; the With methods
+apply as to any host function). At `RegisterFunction`:
+
+- an unknown kernel name is **`42883`** (*host function F: engine kernel "x" does not exist*);
+- an argument count, argument type or result type the contract does not admit is **`22023`**,
+  naming the kernel and the failing slot (*host function F: engine kernel int64_add does not accept
+  small as argument 2 (it takes a type of class int64)*, *… does not return text (it returns a type
+  of class int64)*, *… takes 2 arguments, not 1*);
+- each fact the function does not declare is the kernel's (D2). A declared fact may be **weaker**
+  than the kernel's, and then governs the call; a **stronger** one is `22023`. Stronger means: a more
+  stable volatility (`immutable` over `stable` over `volatile`), `traps = false` on a kernel that
+  traps, `preserves_equality = true` on one that does not, and non-strict on a strict kernel (a
+  strict kernel never sees a NULL);
+- a declared cost (`WithCost`, `WithSizeCost`) is `22023`: the kernel charges its own cost, the
+  built-in's, which the function cannot change;
+- a registered cast cannot name such a function yet (`0A000`; casts through engine kernels are
+  builtin-registration.md §3.5 item 3).
+
+**Binding.** A call — spelled as the function or through a host operator bound to it (§4.2.2) — is
+resolved as any host call, then bound to **the built-in's own node**: `int64_add` is the node
+`i64 + i64` produces, `text_upper` the node of `upper(text)`. It evaluates, charges, folds (planner.md
+§3.7, an immutable call over constants), runs in the lanes and estimates exactly as the built-in;
+it never takes the callback path. The registration rides on the node: EXPLAIN renders the call as
+it is spelled (`ord_plus(#1, #2)`, or `(#1 + #2)` for an operator), a persisted expression treats
+it as a host call (an index or `CHECK` records the function as a dependency, §7.1, §8.1; a `DEFAULT`
+resolves it by name), an expression index matches only the same function's call, and a declared weaker fact is read in place of the built-in
+node's (a `stable` registration does not fold and cannot back an index, `42P17`). A generation
+expression calling one is `0A000`, as for any host function.
+
+**Enumeration.** `jed.EngineKernels() []EngineKernelInfo` lists every kernel in catalog order — its
+name, argument and result slots (`EngineKernelSlot{Classes, Types}`), volatility, strictness, traps
+and the SQLSTATEs it may raise, preserves-equality, and its cost and result byte cost in units.
+
 ### 4.3 Host-defined core (scalar) types — reasonable; climb the §3 ladder, the host picks how high
 
 The hard case: the host supplies text/bin/compare/key directly; jed derives nothing. Host scalar

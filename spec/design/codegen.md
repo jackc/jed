@@ -131,6 +131,14 @@ eval *logic* they dispatch to stays hand-written (§2).
   key and body widths. Each core maps its hand-written scalar enum onto the rows by canonical id and
   answers every layout question from the class ([layout-classes.md](layout-classes.md) §3); the
   questions themselves stay hand-written.
+- **Engine kernels — done** ([../../scripts/gen_kernels.rb](../../scripts/gen_kernels.rb)). The
+  public kernel catalog [../functions/kernels.toml](../functions/kernels.toml)
+  ([extensibility.md](extensibility.md) §4.2.5) is generated per core as `kernels_gen.{rs,go,ts}`
+  (`ENGINE_KERNEL_ROWS` / `engineKernelRows`): each kernel's name, contract slots (layout classes,
+  plus the built-in types derived for each class from `scalars.toml`'s ranges, or the listed types)
+  and facts, with the cost units resolved from the schedule. `spec/functions/verify.rb` cross-checks
+  each kernel against the built-in catalog row it names. Binding a kernel name to the node that runs
+  it stays hand-written per core, with a test that the two name sets agree.
 - **Scalar types — remaining.** Extend the generator to the scalar set, replacing its hand-mirror
   (§1 option 2). Harder than errors: `scalars.toml` is ragged (integer-only / decimal-only /
   text-only fields) and `ScalarType`'s variant identity is threaded through the codec/comparator,

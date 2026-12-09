@@ -1008,6 +1008,9 @@ other datetime casts, `timestamptz` → `text` in the session zone) keep their t
 left as written ([planner.md](planner.md) §3.7, [builtin-registration.md](builtin-registration.md)
 D7). A host function, operator or registered cast declares the same two facts on its function
 (extensibility.md §4.2), with the same defaults, and the planner reads them as it reads these rows.
+An engine kernel ([../functions/kernels.toml](../functions/kernels.toml), extensibility.md §4.2.5)
+records the facts of the built-in row it computes — verify.rb checks they agree — and a host
+function naming it takes them unless it declares weaker ones.
 
 Beyond the classification, one predicate is proven safe at plan time from a literal operand: a LIKE
 whose pattern has no unpaired trailing escape (planner.md §3.5), read through the custom-plan frame

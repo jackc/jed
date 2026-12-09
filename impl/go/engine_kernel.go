@@ -1,0 +1,328 @@
+package jed
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// Engine kernels (spec/design/builtin-registration.md §2, §3.2 item 5, D2, D3; extensibility.md
+// §4.2.5): code compiled into the core that a host registration names as its kernel instead of
+// supplying a callback. The catalog — each kernel's name, contract and facts — is shared data
+// (spec/functions/kernels.toml → kernels_gen.go); binding a kernel to the built-in node kind and
+// evaluation arm that runs it is this file's, by name.
+//
+// A registration naming a kernel resolves to the built-in's own node (reArith for int64_add,
+// reCasing for text_lower, …), so it is evaluated, charged, folded, planned, estimated and run in
+// the lanes exactly as the built-in call is: it pays no callback path. What the registration adds
+// rides on the node's kreg: its identity (a persisted expression's dependency, EXPLAIN's label), a
+// host result type (an integer kernel over a host type of its class) and any facts it declares
+// weaker than the kernel's.
+
+// EngineKernelSlot is one slot of an engine kernel's contract: the types an argument or the result
+// of a registration naming the kernel may have. A host type meets it when its layout class is one
+// of Classes; a built-in type when it is one of Types.
+type EngineKernelSlot struct {
+	// Classes are the layout classes ("int64", "varbytes", …) whose host types the slot admits,
+	// empty when the kernel relies on a value invariant no class guarantees.
+	Classes []string
+	// Types are the built-in types the slot admits, by canonical name ("i64", "text").
+	Types []string
+}
+
+// EngineKernelInfo describes one engine kernel, as [EngineKernels] lists it: the name a host
+// function names it by ([NewEngineKernelFunction]), its contract and its facts, which a function
+// naming it takes as its defaults.
+type EngineKernelInfo struct {
+	// Name is the kernel's public name, such as "int64_add" or "text_lower".
+	Name string
+	// Args holds one slot per argument; the kernel's arity is its length.
+	Args []EngineKernelSlot
+	// Result is the result's slot.
+	Result EngineKernelSlot
+	// Volatility is the kernel's own (every kernel listed today is VolatilityImmutable).
+	Volatility Volatility
+	// Strict reports that a NULL argument gives NULL without running the kernel.
+	Strict bool
+	// Traps reports that the kernel may raise an error; Errors lists the SQLSTATEs it may raise.
+	Traps  bool
+	Errors []string
+	// PreservesEquality reports that equal arguments give equal results.
+	PreservesEquality bool
+	// Cost is the units the kernel charges to the statement's cost meter per call, before its
+	// arguments; ResultByteCost the units per byte of a result it builds (0 when none).
+	Cost           int64
+	ResultByteCost int64
+}
+
+// EngineKernels returns every engine kernel a host function may name, in a fixed order. The names,
+// contracts and facts are jed's public API: a name, once listed, is renamed or retired only as a
+// compatibility change. The result is a fresh copy.
+func EngineKernels() []EngineKernelInfo {
+	out := make([]EngineKernelInfo, len(engineKernelRows))
+	for i := range engineKernelRows {
+		k := &engineKernelRows[i]
+		args := make([]EngineKernelSlot, len(k.args))
+		for j, s := range k.args {
+			args[j] = s.info()
+		}
+		out[i] = EngineKernelInfo{
+			Name: k.name, Args: args, Result: k.result.info(), Volatility: k.volatility, Strict: k.strict,
+			Traps: k.traps, Errors: append([]string(nil), k.errors...), PreservesEquality: k.preservesEquality,
+			Cost: k.cost, ResultByteCost: k.resultByteCost,
+		}
+	}
+	return out
+}
+
+func (s engineKernelSlot) info() EngineKernelSlot {
+	classes := make([]string, len(s.classes))
+	for i, c := range s.classes {
+		classes[i] = layoutClasses[c].name
+	}
+	return EngineKernelSlot{Classes: classes, Types: append([]string(nil), s.builtins...)}
+}
+
+// describe is the slot's contract for a message: "a type of class int64", "text".
+func (s engineKernelSlot) describe() string {
+	var parts []string
+	for _, c := range s.classes {
+		parts = append(parts, "a type of class "+layoutClasses[c].name)
+	}
+	if len(s.classes) == 0 {
+		parts = append(parts, s.builtins...)
+	}
+	return strings.Join(parts, " or ")
+}
+
+// admits reports whether signature type t meets the slot: a host type of one of its classes, or one
+// of its built-in types.
+func (s engineKernelSlot) admits(t hostSigType) bool {
+	if t.isHost() {
+		for _, c := range s.classes {
+			if t.host.class() == c {
+				return true
+			}
+		}
+		return false
+	}
+	name := t.CanonicalName()
+	for _, b := range s.builtins {
+		if b == name {
+			return true
+		}
+	}
+	return false
+}
+
+// engineKernelNamed is the kernel catalog row named name.
+func engineKernelNamed(name string) (*engineKernelRow, bool) {
+	for i := range engineKernelRows {
+		if engineKernelRows[i].name == name {
+			return &engineKernelRows[i], true
+		}
+	}
+	return nil, false
+}
+
+// kernelBinder builds the built-in node that runs a kernel over the resolved arguments; carrier is
+// the integer scalar the result is computed and range-checked at (an integer kernel's class), and
+// is unused by a kernel whose result is a built-in type of its own.
+type kernelBinder func(args []*rExpr, carrier scalarType) *rExpr
+
+// engineKernelBinders binds every kernel of kernels.toml by name. A test checks the two agree.
+var engineKernelBinders = func() map[string]kernelBinder {
+	arith := func(op binaryOp) kernelBinder {
+		return func(a []*rExpr, carrier scalarType) *rExpr {
+			return &rExpr{kind: reArith, op: op, lhs: a[0], rhs: a[1], result: carrier}
+		}
+	}
+	scalar := func(sf scalarFunc, result scalarType) kernelBinder {
+		return func(a []*rExpr, carrier scalarType) *rExpr {
+			if result == scalarNone {
+				result = carrier
+			}
+			return &rExpr{kind: reScalarFunc, sfunc: sf, sargs: a, result: result, immutableCall: true}
+		}
+	}
+	casing := func(upper bool) kernelBinder {
+		return func(a []*rExpr, _ scalarType) *rExpr {
+			return &rExpr{kind: reCasing, operand: a[0], casingUpper: upper}
+		}
+	}
+	m := map[string]kernelBinder{
+		"text_lower":  casing(false),
+		"text_upper":  casing(true),
+		"text_length": scalar(sfLength, scalarInt32),
+		"text_concat": scalar(sfTextConcat, scalarText),
+		"text_btrim":  scalar(sfBtrim, scalarText),
+		"text_ltrim":  scalar(sfLtrim, scalarText),
+		"text_rtrim":  scalar(sfRtrim, scalarText),
+		"text_substr": scalar(sfSubstr, scalarText),
+	}
+	for _, class := range []string{"int16", "int32", "int64"} {
+		m[class+"_add"] = arith(opAdd)
+		m[class+"_sub"] = arith(opSub)
+		m[class+"_mul"] = arith(opMul)
+		m[class+"_div"] = arith(opDiv)
+		m[class+"_mod"] = arith(opMod)
+		m[class+"_neg"] = func(a []*rExpr, carrier scalarType) *rExpr {
+			return &rExpr{kind: reNeg, operand: a[0], result: carrier}
+		}
+		m[class+"_abs"] = scalar(sfAbs, scalarNone)
+	}
+	return m
+}()
+
+// kernelBinding is what a host registration naming an engine kernel adds to the built-in node it
+// binds to (rExpr.kreg).
+type kernelBinding struct {
+	// fn is the host function's id in the frozen registry: a persisted expression records it as a
+	// dependency, and the index, CHECK and generation-expression rules read its declarations.
+	fn int
+	// label is the call's spelling — the function name, or an operator's symbol when op — which
+	// EXPLAIN renders as it renders a callback's call.
+	label string
+	op    bool
+	// hostResult is the declared result type when it is a host type: the node computes at the
+	// class's carrier and binds the value to it, with the type's own out-of-range error.
+	hostResult *hostTypeEntry
+	// volatility is the registration's: the kernel's, or a weaker one it declared.
+	volatility Volatility
+	// weakened reports declared facts weaker than the kernel's (a less stable volatility, traps
+	// where the kernel cannot, no equality preservation where it has it); trap is then the
+	// registration's declared trap class, which the planner reads in place of the built-in node's.
+	weakened bool
+	trap     trapClass
+}
+
+// engineKernelCallNode binds a call of host function id, which names an engine kernel, to the
+// built-in node that runs the kernel (hostCallNode's form for such a function).
+func engineKernelCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bool) (*rExpr, resolvedType) {
+	fn := reg.function(id)
+	carrier := scalarNone
+	if fn.result.isHost() {
+		carrier = hostClassCarrier(fn.result.host.class())
+	} else if fn.result.scalar.IsInteger() {
+		carrier = fn.result.scalar
+	}
+	node := engineKernelBinders[fn.ekernel.name](rargs, carrier)
+	k := &kernelBinding{fn: id, label: label, op: op, volatility: fn.volatility}
+	if fn.result.isHost() {
+		k.hostResult = fn.result.host
+	}
+	if fn.volatility != fn.ekernel.volatility || fn.traps != fn.ekernel.traps || fn.preservesEquality != fn.ekernel.preservesEquality {
+		k.weakened, k.trap = true, hostTrapClass(fn)
+	}
+	node.kreg = k
+	return node, fn.result.resolved()
+}
+
+// intResult is an integer kernel's result as the node's declared type: v itself for a built-in
+// integer, else v's value bound to the host result type — whose own out-of-range error replaces
+// the class carrier's (22003), as the type's class check reports it (host-types.md §2.1).
+func (k *kernelBinding) intResult(v Value, err error) (Value, error) {
+	if err != nil {
+		var ee *EngineError
+		if errors.As(err, &ee) && ee.State == NumericValueOutOfRange {
+			return Value{}, k.hostResult.outOfRange()
+		}
+		return Value{}, err
+	}
+	return hostIntValueOf(k.hostResult, v.num), nil
+}
+
+// kregEqual reports whether two nodes' kernel bindings are the same registration (or both absent),
+// so an index expression over one host function's kernel call never matches another's.
+func kregEqual(a, b *kernelBinding) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.fn == b.fn
+}
+
+// The fact bits a HostFunction records as declared (HostFunction.declared), so a registration
+// naming an engine kernel takes the kernel's value for each fact it leaves undeclared.
+const (
+	declVolatility uint8 = 1 << iota
+	declTraps
+	declPreservesEquality
+	declStrict
+	declCost
+	declSizeCost
+)
+
+// volatilityName is a volatility as SQL spells it, for a message.
+func volatilityName(v Volatility) string {
+	switch v {
+	case VolatilityImmutable:
+		return "IMMUTABLE"
+	case VolatilityStable:
+		return "STABLE"
+	}
+	return "VOLATILE"
+}
+
+// resolveEngineKernel checks host function f, which names an engine kernel, against the kernel's
+// contract and facts and fills entry's facts from them (builtin-registration.md D2, D3): an unknown
+// kernel is 42883; an arity, argument or result type the contract does not admit, a fact declared
+// stronger than the kernel's, or a declared cost is 22023. argTypes and result are f's resolved
+// types.
+func resolveEngineKernel(f *HostFunction, entry *hostFuncEntry) error {
+	k, ok := engineKernelNamed(f.engineKernel)
+	if !ok {
+		return newError(UndefinedFunction, fmt.Sprintf("host function %s: engine kernel %q does not exist", f.name, f.engineKernel))
+	}
+	fail := func(format string, args ...any) error {
+		return newError(InvalidParameterValue, fmt.Sprintf("host function %s: engine kernel %s ", f.name, k.name)+fmt.Sprintf(format, args...))
+	}
+	if len(entry.argTypes) != len(k.args) {
+		return fail("takes %d arguments, not %d", len(k.args), len(entry.argTypes))
+	}
+	for i, t := range entry.argTypes {
+		if !k.args[i].admits(t) {
+			return fail("does not accept %s as argument %d (it takes %s)", t.CanonicalName(), i+1, k.args[i].describe())
+		}
+	}
+	if !k.result.admits(entry.result) {
+		return fail("does not return %s (it returns %s)", entry.result.CanonicalName(), k.result.describe())
+	}
+	if f.declared&(declCost|declSizeCost) != 0 {
+		return fail("charges its own cost; a function naming it declares none")
+	}
+	if f.declared&declVolatility == 0 {
+		entry.volatility = k.volatility
+	} else if f.volatility < k.volatility {
+		return fail("is %s; the function cannot be declared %s", volatilityName(k.volatility), volatilityName(f.volatility))
+	}
+	if f.declared&declTraps == 0 {
+		entry.traps = k.traps
+	} else if !f.traps && k.traps {
+		return fail("may raise an error; the function cannot be declared not to trap")
+	}
+	if f.declared&declPreservesEquality == 0 {
+		entry.preservesEquality = k.preservesEquality
+	} else if f.preservesEquality && !k.preservesEquality {
+		return fail("does not preserve equality; the function cannot be declared to")
+	}
+	if f.declared&declStrict == 0 {
+		entry.strict = k.strict
+	} else if !f.strict && k.strict {
+		return fail("is strict; the function cannot be declared to receive NULL arguments")
+	}
+	entry.cost, entry.perByte = k.cost, 0
+	entry.ekernel = k
+	return nil
+}
+
+// kernelArgs is a kernel-bound node's arguments in call order: an operator node's operands, a
+// unary node's operand, a function node's arguments.
+func kernelArgs(e *rExpr) []*rExpr {
+	switch {
+	case e.lhs != nil:
+		return []*rExpr{e.lhs, e.rhs}
+	case e.operand != nil:
+		return []*rExpr{e.operand}
+	}
+	return e.sargs
+}

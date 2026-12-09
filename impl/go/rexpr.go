@@ -1534,6 +1534,12 @@ type rExpr struct {
 	// reEnumFunc: the support function and the enum type's label table captured at resolve.
 	efunc  enumFunc
 	enumTy *enumType
+	// kreg marks a built-in node kind (reArith, reNeg, reScalarFunc, reCasing) bound from a host
+	// registration that names an engine kernel (engine_kernel.go; builtin-registration.md D3): the
+	// node evaluates exactly as the built-in's, and kreg carries what the registration adds — its
+	// identity (dependencies, EXPLAIN), a host result type and any weaker declared facts. nil on
+	// every built-in call.
+	kreg *kernelBinding
 }
 
 // initPlan is an uncorrelated subquery's once-per-statement state (grammar.md §26, cost.md §3

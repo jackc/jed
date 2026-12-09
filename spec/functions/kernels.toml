@@ -1,0 +1,454 @@
+# Engine kernels — CANONICAL DATA (CLAUDE.md §5).
+#
+# The public catalog of named engine kernels (../design/builtin-registration.md §2, §3.2 item 5,
+# D2, D3; ../design/extensibility.md §4.2.5): code compiled into every core that a registration —
+# a host's today, jed's own registerBuiltins in step 6 — names as its kernel instead of supplying a
+# callback. The engine binds a registration naming a kernel exactly as it binds the built-in that
+# uses it: the same inlined evaluation arm and node kind, so the call pays nothing a built-in does
+# not. A kernel's NAME, CONTRACT and FACTS are public API: renaming or retiring one is a
+# compatibility change, as renaming a function is.
+#
+# Build-time input to per-language codegen (scripts/gen_kernels.rb → kernels_gen.{rs,go,ts});
+# never parsed at runtime. Each core binds a kernel by name in hand-written code (a kernel is
+# evaluation code, which CLAUDE.md §5 never codegens); a core test checks that every kernel here
+# has a binder and no binder lacks a row. Coherence with catalog.toml is checked by verify.rb.
+
+schema_version = 1
+
+# --- fields ------------------------------------------------------------------
+# name            the public kernel name: lowercase snake_case, <operand domain>_<operation>
+#                 (int64_add, text_lower). Unique.
+# args            one SLOT per argument, in order; the kernel's arity is its length.
+# result          the result's SLOT. A slot is a table with exactly one of:
+#                   classes = [layout class ids]   (../types/layout_classes.toml) — the kernel reads
+#                       or writes only the class's lane value, so the slot admits every type whose
+#                       values are exactly its class's values: every host type of one of the
+#                       classes (a result is checked against the type's class on return), and every
+#                       built-in type of one of them whose ../types/scalars.toml range (min, max) is
+#                       its class's whole range (i16, i32, i64 — not date, time, timestamp or
+#                       timestamptz, whose values carry an invariant no class guarantees).
+#                   types = [scalar ids]           (../types/scalars.toml) — the kernel relies on a
+#                       value invariant no class guarantees (text_lower reads valid UTF-8), so the
+#                       slot admits exactly these types. No host type's input is known to guarantee
+#                       such an invariant, so no host type meets a types slot.
+#                 A registration's argument and result types must each meet their slot, and its
+#                 arity the kernel's (22023 at registration otherwise, naming the kernel and slot).
+# volatility      immutable | stable | volatile — PostgreSQL's provolatile.
+# strict          true: a NULL argument gives NULL without running the kernel (RETURNS NULL ON
+#                 NULL INPUT).
+# traps           false asserts the kernel raises no error for any argument values its contract
+#                 admits (cost and memory guardrail aborts are not traps); false requires
+#                 errors = [] and volatility = "immutable".
+# preserves_equality  true asserts equal arguments give equal results; true requires traps = false
+#                 (catalog.toml's rule, functions.md §15).
+# errors          the SQLSTATEs (../errors/registry.toml) the kernel may raise, sorted.
+# cost            the cost unit (../cost/schedule.toml) charged once per call, before the
+#                 arguments are evaluated.
+# result_byte_cost  OPTIONAL: a unit charged per payload byte of the result once it is built,
+#                 unless every argument is a constant (a growth kernel, ../design/cost.md §8.1).
+# builtin         the built-in signatures (catalog.toml rows) this kernel implements, each
+#                 { name, args } with args the built-in argument types (scalar ids) at which the
+#                 row runs this kernel. verify.rb checks each: a catalog row of that name and
+#                 arity admits the types, its facts equal the kernel's (volatility, traps,
+#                 preserves_equality, strict ⇔ null = "propagates", errors, cost), and the
+#                 argument types and the row's result type meet the kernel's contract. This is what
+#                 lets registerBuiltins name the kernel (builtin-registration.md §7 step 6).
+#
+# A registration naming a kernel takes these facts as its defaults; a claim STRONGER than the
+# kernel's is 22023 at registration (builtin-registration.md D2): a more stable volatility
+# (immutable on a stable kernel), traps = false on a trapping kernel, preserves_equality = true on
+# a kernel without it, non-strict on a strict kernel. A weaker claim is allowed and governs the call
+# (folding, index admission, plan-time constants, conjunct movement), as any registration's does.
+# The cost is the kernel's alone: a registration naming a kernel declares none (22023).
+# -----------------------------------------------------------------------------
+
+# --- integer arithmetic ----------------------------------------------------
+# One kernel per operation and integer class: the arms of the built-in integer operators
+# (`+ - * / %`, unary `-`) and abs(). Each computes over the class's lane value and checks the
+# result against the class's range (22003 outside it): over a host type of the class the error is
+# the type's own ("value out of range for type money"), over a built-in integer the built-in's
+# ("bigint out of range").
+
+# int16_add: the sum.
+[[kernel]]
+name = "int16_add"
+args = [{ classes = ["int16"] }, { classes = ["int16"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = [{ name = "add", args = ["i16", "i16"] }]
+
+# int16_sub: the difference.
+[[kernel]]
+name = "int16_sub"
+args = [{ classes = ["int16"] }, { classes = ["int16"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = [{ name = "sub", args = ["i16", "i16"] }]
+
+# int16_mul: the product.
+[[kernel]]
+name = "int16_mul"
+args = [{ classes = ["int16"] }, { classes = ["int16"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = [{ name = "mul", args = ["i16", "i16"] }]
+
+# int16_div: the quotient truncated toward zero; 22012 for a zero divisor.
+[[kernel]]
+name = "int16_div"
+args = [{ classes = ["int16"] }, { classes = ["int16"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "22012"]
+cost = "operator_eval"
+builtin = [{ name = "div", args = ["i16", "i16"] }]
+
+# int16_mod: the remainder, with the dividend's sign; 22012 for a zero divisor.
+[[kernel]]
+name = "int16_mod"
+args = [{ classes = ["int16"] }, { classes = ["int16"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "22012"]
+cost = "operator_eval"
+builtin = [{ name = "mod", args = ["i16", "i16"] }]
+
+# int16_neg: unary minus.
+[[kernel]]
+name = "int16_neg"
+args = [{ classes = ["int16"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = [{ name = "neg", args = ["i16"] }]
+
+# int16_abs: the absolute value.
+[[kernel]]
+name = "int16_abs"
+args = [{ classes = ["int16"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = [{ name = "abs", args = ["i16"] }]
+
+# int32_add: the sum.
+[[kernel]]
+name = "int32_add"
+args = [{ classes = ["int32"] }, { classes = ["int32"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = [{ name = "add", args = ["i32", "i32"] }]
+
+# int32_sub: the difference.
+[[kernel]]
+name = "int32_sub"
+args = [{ classes = ["int32"] }, { classes = ["int32"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = [{ name = "sub", args = ["i32", "i32"] }]
+
+# int32_mul: the product.
+[[kernel]]
+name = "int32_mul"
+args = [{ classes = ["int32"] }, { classes = ["int32"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = [{ name = "mul", args = ["i32", "i32"] }]
+
+# int32_div: the quotient truncated toward zero; 22012 for a zero divisor.
+[[kernel]]
+name = "int32_div"
+args = [{ classes = ["int32"] }, { classes = ["int32"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "22012"]
+cost = "operator_eval"
+builtin = [{ name = "div", args = ["i32", "i32"] }]
+
+# int32_mod: the remainder, with the dividend's sign; 22012 for a zero divisor.
+[[kernel]]
+name = "int32_mod"
+args = [{ classes = ["int32"] }, { classes = ["int32"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "22012"]
+cost = "operator_eval"
+builtin = [{ name = "mod", args = ["i32", "i32"] }]
+
+# int32_neg: unary minus.
+[[kernel]]
+name = "int32_neg"
+args = [{ classes = ["int32"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = [{ name = "neg", args = ["i32"] }]
+
+# int32_abs: the absolute value.
+[[kernel]]
+name = "int32_abs"
+args = [{ classes = ["int32"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = [{ name = "abs", args = ["i32"] }]
+
+# int64_add: the sum.
+[[kernel]]
+name = "int64_add"
+args = [{ classes = ["int64"] }, { classes = ["int64"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = [{ name = "add", args = ["i64", "i64"] }]
+
+# int64_sub: the difference.
+[[kernel]]
+name = "int64_sub"
+args = [{ classes = ["int64"] }, { classes = ["int64"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = [{ name = "sub", args = ["i64", "i64"] }]
+
+# int64_mul: the product.
+[[kernel]]
+name = "int64_mul"
+args = [{ classes = ["int64"] }, { classes = ["int64"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = [{ name = "mul", args = ["i64", "i64"] }]
+
+# int64_div: the quotient truncated toward zero; 22012 for a zero divisor.
+[[kernel]]
+name = "int64_div"
+args = [{ classes = ["int64"] }, { classes = ["int64"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "22012"]
+cost = "operator_eval"
+builtin = [{ name = "div", args = ["i64", "i64"] }]
+
+# int64_mod: the remainder, with the dividend's sign; 22012 for a zero divisor.
+[[kernel]]
+name = "int64_mod"
+args = [{ classes = ["int64"] }, { classes = ["int64"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "22012"]
+cost = "operator_eval"
+builtin = [{ name = "mod", args = ["i64", "i64"] }]
+
+# int64_neg: unary minus.
+[[kernel]]
+name = "int64_neg"
+args = [{ classes = ["int64"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = [{ name = "neg", args = ["i64"] }]
+
+# int64_abs: the absolute value.
+[[kernel]]
+name = "int64_abs"
+args = [{ classes = ["int64"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = [{ name = "abs", args = ["i64"] }]
+
+# --- text ------------------------------------------------------------------
+# The text functions: each reads valid UTF-8, an invariant of text's input that no layout class
+# guarantees, so their slots name the type.
+
+# text_lower: lower(text): Unicode simple lowercase under the environment's casing tables (collation.md §16).
+[[kernel]]
+name = "text_lower"
+args = [{ types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "lower", args = ["text"] }]
+
+# text_upper: upper(text): Unicode simple uppercase, as text_lower.
+[[kernel]]
+name = "text_upper"
+args = [{ types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "upper", args = ["text"] }]
+
+# text_length: length(text): the number of characters (code points).
+[[kernel]]
+name = "text_length"
+args = [{ types = ["text"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "length", args = ["text"] }]
+
+# text_concat: text || text: the characters appended; a growth kernel (cost.md §8.1).
+[[kernel]]
+name = "text_concat"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+builtin = [{ name = "concat", args = ["text", "text"] }]
+
+# text_btrim: btrim(text): the text without its leading and trailing spaces.
+[[kernel]]
+name = "text_btrim"
+args = [{ types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "btrim", args = ["text"] }]
+
+# text_ltrim: ltrim(text): the text without its leading spaces.
+[[kernel]]
+name = "text_ltrim"
+args = [{ types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "ltrim", args = ["text"] }]
+
+# text_rtrim: rtrim(text): the text without its trailing spaces.
+[[kernel]]
+name = "text_rtrim"
+args = [{ types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "rtrim", args = ["text"] }]
+
+# text_substr: substr(text, start, count): the window of count characters from start (1-based; a
+# start before the first character clips the window); 22011 for a negative count. Its start and
+# count are read as integers of any width.
+[[kernel]]
+name = "text_substr"
+args = [{ types = ["text"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22011"]
+cost = "operator_eval"
+builtin = [{ name = "substr", args = ["text", "i32", "i32"] }]

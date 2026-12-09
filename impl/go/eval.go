@@ -1817,14 +1817,16 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			}
 			return DecimalValue(v.decimal().negate()), nil
 		}
-		if v.num == math.MinInt64 { // negating i64's minimum overflows i64
+		if v.num == math.MinInt64 || !e.result.InRange(-v.num) { // negating i64's minimum overflows i64
+			if e.kreg != nil && e.kreg.hostResult != nil {
+				return e.kreg.intResult(Value{}, overflowErr(e.result))
+			}
 			return Value{}, overflowErr(e.result)
 		}
-		n := -v.num
-		if !e.result.InRange(n) {
-			return Value{}, overflowErr(e.result)
+		if e.kreg != nil && e.kreg.hostResult != nil {
+			return e.kreg.intResult(IntValue(-v.num), nil)
 		}
-		return IntValue(n), nil
+		return IntValue(-v.num), nil
 	case reNot:
 		m.Charge(operatorCost("not"))
 		v, err := e.operand.eval(row, env, m)
@@ -1955,6 +1957,11 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 				return Value{}, err
 			}
 			return evalDecimalArith(e.op, da, db)
+		}
+		if e.kreg != nil && e.kreg.hostResult != nil {
+			// An integer engine kernel over a host type of its class (engine_kernel.go): the
+			// operands' lane values, the result bound to the type.
+			return e.kreg.intResult(evalArith(e.op, a.num, b.num, e.result))
 		}
 		return evalArith(e.op, a.num, b.num, e.result)
 	case reCompare:
@@ -3070,18 +3077,25 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		}
 		switch e.sfunc {
 		case sfAbs:
-			if vals[0].kind == ValInt {
+			if vals[0].kind == ValInt || vals[0].kind == ValHost {
 				// abs over an integer: |x| then range-check at the result type's boundary
-				// (abs(i16 -32768) → 22003), exactly like reNeg.
+				// (abs(i16 -32768) → 22003), exactly like reNeg. A host operand is an integer engine
+				// kernel's over a host type of its class (engine_kernel.go).
 				n := vals[0].num
+				var err error
 				if n == math.MinInt64 {
-					return Value{}, overflowErr(e.result)
-				}
-				if n < 0 {
+					err = overflowErr(e.result)
+				} else if n < 0 {
 					n = -n
 				}
-				if !e.result.InRange(n) {
-					return Value{}, overflowErr(e.result)
+				if err == nil && !e.result.InRange(n) {
+					err = overflowErr(e.result)
+				}
+				if e.kreg != nil && e.kreg.hostResult != nil {
+					return e.kreg.intResult(IntValue(n), err)
+				}
+				if err != nil {
+					return Value{}, err
 				}
 				return IntValue(n), nil
 			}
