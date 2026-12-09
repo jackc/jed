@@ -703,8 +703,7 @@ ginArm sibling off t pos k e
       _ -> Nothing
   where
     ct = colType (tblColumns t !! ikColumn k)
-    et = maybe tUnknown id (tElement ct)
-    arm op q = Just (GinArm op pos et q)
+    arm op q = Just (GinArm op pos ct q)
     isCol x = case exNode x of
       NColumn i -> i == off + ikColumn k && isNothing (exFolded x)
       _ -> False

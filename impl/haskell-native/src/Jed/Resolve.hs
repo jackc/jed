@@ -1870,7 +1870,18 @@ foldExpression env e = do
       attempt x operands False
   where
     attempt x operands call = do
-      let allConst = all (maybe False inFoldDomain . exFolded) operands
+      -- bpchar is outside the fold domain (planner.md §3.7 lists text, not bpchar): a bpchar
+      -- constant is an operand, but a node producing one (or a bpchar array) stays as written,
+      -- except a literal's own cast to bpchar, which is the constant itself
+      let bpcharIn v = case vDatum v of
+            DArray a -> any bpcharIn (arrElems a)
+            _ -> tKind (vType v) == KBpchar
+          literalCast = case exNode x of
+            NAdmitted "cast" [o] -> (case exNode o of NConst -> True; _ -> False) && tKind (exType o) `elem` [KText, KUnknown] && tKind (exType x) == KBpchar
+            _ -> False
+          operandOk v = inFoldDomain v && not (tKind (vType v) == KArray && bpcharIn v)
+          resultOk v = inFoldDomain v && (not (bpcharIn v) || literalCast)
+          allConst = all (maybe False operandOk . exFolded) operands
       folded <-
         if allConst
           then do
@@ -1879,7 +1890,7 @@ foldExpression env e = do
             res <- try (exRun x fm) :: IO (Either SqlError Value)
             case res of
               -- a function call's output is bounded at 1024 payload bytes (planner.md §3.7)
-              Right v | inFoldDomain v, not call || payload v <= 1024 -> pure (Just ((constExpr v) {exType = exType x, exColl = exColl x}))
+              Right v | resultOk v, not call || payload v <= 1024 -> pure (Just ((constExpr v) {exType = exType x, exColl = exColl x}))
               _ -> pure Nothing
           else pure Nothing
       case folded of

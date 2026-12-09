@@ -885,7 +885,7 @@ rowConstructor r vals context explicit = do
     -- string literal reads as the field's type directly),
     -- constant when its operand is; a range already of its type is the operand unchanged (ranges.md §5)
     e' <- case wanted of
-      Just w | explicit && not (tKind w == KRange && exType e == w) && not (isStringLit v) ->
+      Just w | explicit && exType e /= w && not (isStringLit v) ->
         foldWith r (mkExpr w (\m -> operation m >> exRun e m >>= \v -> castValue (Just m) v w)) {exConstant = exConstant e, exNode = NAdmitted "cast" [e]}
       _ -> pure e
     pure (e', TField ("f" ++ show (i + 1)) (fromMaybe (exType e) wanted) False)
@@ -898,7 +898,8 @@ rowConstructor r vals context explicit = do
           v <- exRun e m
           castValue (Just m) v (fieldType f)
         pure (vRow ty vs))
-      {exConstant = all exConstant es}
+      -- a row constructor is never folded (composites are outside the fold domain): one node
+      {exConstant = all exConstant es, exNode = NAdmitted "row" es}
 
 isStringLit :: Expr -> Bool
 isStringLit e = case e of

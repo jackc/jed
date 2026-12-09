@@ -37,7 +37,7 @@ import Control.Exception (throwIO)
 import Control.Monad (foldM, forM_, when)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.Int (Int64)
-import Data.Maybe (isNothing)
+import Data.Maybe (fromMaybe, isNothing)
 import Jed.Decimal (decFromInteger, decToIntegerExact)
 import Jed.Expr (ColStat (..), TermFacts (..))
 import qualified Data.ByteString as B
@@ -558,12 +558,12 @@ queryTree q = case q of
   GqTree t -> Just t
   _ -> Nothing
 
--- | The query of one strategy (gin.md §2, §2.1, §2.2, §6 step 1): the operator, the element type
--- (the column type for jsonb_ops), and the operand's value.
+-- | The query of one strategy (gin.md §2, §2.1, §2.2, §6 step 1): the operator, the indexed
+-- column's type (jsonb for jsonb_ops, an array for array_ops), and the operand's value.
 ginQuery :: String -> SqlType -> Value -> GinQuery
-ginQuery op et v
+ginQuery op ct v
   | isNull v = GqEmpty
-  | tKind et == KJsonb = case (op, vDatum v) of
+  | tKind ct == KJsonb = case (op, vDatum v) of
       ("@>", DJsonb q) -> case jsonbTerms q of
         [] -> GqFull
         ts -> GqTerms ModeAll ts
@@ -577,6 +577,11 @@ ginQuery op et v
         ts -> GqTerms ModeAll ts
       _ -> GqFull
   | otherwise = case op of
+      -- an anonymous record keys as the stored element only when every field is of the field's
+      -- type (an integer within its width); otherwise the full scan, the residual decides (§4.6)
+      "=any" | DRow fs <- vDatum v, tKind et == KComposite -> case recordAs fs of
+        Just r -> maybe GqFull (\t -> GqTerms ModeAll [cat t]) (elementTerm r)
+        Nothing -> GqFull
       "=any" -> maybe GqEmpty (\t -> GqTerms ModeAll [cat t]) (toElem v >>= elementTerm)
       "&&" -> case [cat t | e <- elems, not (isNull e), Just t <- [toElem e >>= elementTerm]] of
         [] -> GqEmpty
@@ -601,6 +606,17 @@ ginQuery op et v
       | otherwise = GqTerms ModeAll [cat t | Just e <- converted, Just t <- [elementTerm e]]
     toElem x = elementEqual x et
     cat = B.cons 0x00
+    et = fromMaybe tUnknown (tElement ct)
+    recordAs fs
+      | length fs /= length (tFields et) = Nothing
+      | otherwise = Value et . DRow <$> sequence (zipWith fieldAs fs (map fieldType (tFields et)))
+    fieldAs x ft
+      | isNull x = Just x {vType = ft}
+      | isInteger ft && isInteger (vType x) = case vDatum x of
+          DInt i | toInteger i >= ginIntMin ft && toInteger i <= ginIntMax ft -> Just (Value ft (DInt i))
+          _ -> Nothing
+      | tKind (vType x) == tKind ft = Just x {vType = ft}
+      | otherwise = Nothing
 
 -- | A value's exact equal in the element type (gin.md §2 float/numeric terms).
 elementEqual :: Value -> SqlType -> Maybe Value

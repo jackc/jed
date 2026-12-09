@@ -54,7 +54,7 @@ distributionEligible t = tKind t `notElem` [KComposite, KRecord, KArray, KJson, 
 
 -- | A column with a GIN operator class (§4.5): an array of a GIN-admissible element type.
 termEligible :: SqlType -> Bool
-termEligible t = tKind t == KJsonb || tKind t == KArray && maybe False (\et -> tKind et `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KF32, KF64, KInterval, KText, KBytea, KDecimal]) (tElement t)
+termEligible t = tKind t == KJsonb || tKind t == KArray && maybe False (\et -> tKind et `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KF32, KF64, KInterval, KText, KBytea, KDecimal, KBpchar, KEnum, KJsonb, KComposite]) (tElement t)
 
 -- | One sampled row: (priority, ordinal) orders it; a retained non-NULL value carries its key.
 data Sample = Sample {smNonNull :: Bool, smOversized :: Bool, smRetained :: Maybe (Value, B.ByteString)}

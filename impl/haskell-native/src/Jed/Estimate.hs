@@ -976,8 +976,7 @@ ginLeafSel e = do
   if not jsonb && (op `elem` ["?", "?|", "?&", "@?", "@@"] || tKind ct /= KArray) then Nothing else Just ()
   if jsonb && op `elem` ["&&", "=any"] then Nothing else Just ()
   v <- ginOperandValue q
-  let et = if jsonb then ct else fromMaybe tUnknown (tElement ct)
-  (rows, _) <- ginTermEstimate cs (ginQuery op et v)
+  (rows, _) <- ginTermEstimate cs (ginQuery op ct v)
   pure (statSel rows (stRows cs))
   where
     isCol x = case exNode x of
