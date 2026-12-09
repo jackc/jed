@@ -71,10 +71,10 @@ public final class PersistentTree {
     private record Point(int chosen, int largestLeft) { }
 
     public record Prepared(long root, PageAllocator allocator, List<ManifestEncoder.Write> writes,
-                           List<PlaintextRecovery.Remap> remaps, Set<Long> retiredPages, byte[] rootTag) {
+                           List<PlaintextRecovery.Remap> remaps, Set<Long> retiredPages, byte[] rootTag, Set<Long> keptPages) {
         public Prepared {
             allocator = allocator.copy(); writes = List.copyOf(writes);
-            remaps = List.copyOf(remaps); retiredPages = Set.copyOf(retiredPages); rootTag = rootTag.clone();
+            remaps = List.copyOf(remaps); retiredPages = Set.copyOf(retiredPages); rootTag = rootTag.clone(); keptPages = Set.copyOf(keptPages);
         }
         @Override public PageAllocator allocator() { return allocator.copy(); }
         @Override public byte[] rootTag() { return rootTag.clone(); }
@@ -471,7 +471,7 @@ public final class PersistentTree {
         }
 
         Prepared result(PagePointer rootPage) throws IOException {
-            if (fresh) return new Prepared(rootPage.page(), allocator, writes, List.of(), Set.of(), rootPage.tag());
+            if (fresh) return new Prepared(rootPage.page(), allocator, writes, List.of(), Set.of(), rootPage.tag(), Set.of());
             if (codec.mayReferencePages() && pager != null) {
                 Set<Long> orphaned = new HashSet<>();
                 for (var retiredRef : dropped.values()) {
@@ -487,7 +487,9 @@ public final class PersistentTree {
             List<PlaintextRecovery.Remap> result = new ArrayList<>();
             for (var entry : mapping.entrySet()) result.add(new PlaintextRecovery.Remap(entry.getKey().parent,
                 entry.getKey().slot, entry.getValue().page(), entry.getValue().tag()));
-            return new Prepared(rootPage.page(), allocator, writes, result, dropped.keySet(), rootPage.tag());
+            // keptPages: the existing chains the rewritten leaves still reference. A table rewrite's new
+            // tree keeps them although the replaced tree's pages retire wholesale (large-values.md §15.2).
+            return new Prepared(rootPage.page(), allocator, writes, result, dropped.keySet(), rootPage.tag(), keptExternal);
         }
 
         PagePointer writeLeaf(Node node) throws IOException {

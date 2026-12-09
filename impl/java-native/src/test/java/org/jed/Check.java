@@ -27,6 +27,7 @@ public final class Check {
                 HostDependenciesTest.main(new String[0]);
                 PreparedStatementTest.main(new String[0]);
                 ChangeNotificationTest.main(new String[0]);
+                ChainSharingTest.main(new String[0]);
                 PageProtocolTest.main(new String[] { Path.of(args.length == 2 ? args[1] : "spec", "pageservice/fixtures.toml").toString() });
                 ScratchDeviceTest.main(new String[0]);
                 CredentialChangeTest.main(new String[0]);

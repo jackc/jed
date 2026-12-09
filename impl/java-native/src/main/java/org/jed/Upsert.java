@@ -20,6 +20,11 @@ final class Upsert implements AutoCloseable {
     private final List<Integer> targets = new ArrayList<>();
     private final List<ScalarPlan.Expression> assignments = new ArrayList<>();
     private final GeneratedColumns generation;
+    /**
+     * The columns DO UPDATE writes: assigned, recomputed generated, or a primary-key member. Any other
+     * column keeps its stored form and chain (large-values.md §15.2).
+     */
+    private final boolean[] written;
     private final ScalarPlan.Expression where;
     private final List<Arbiter> arbiters = new ArrayList<>();
     private final List<ExclusionArbiter> exclusions = new ArrayList<>();
@@ -101,6 +106,9 @@ final class Upsert implements AutoCloseable {
         boolean[] assigned = new boolean[table.columns().size()];
         for (int target : targets) assigned[target] = true;
         generation = GeneratedColumns.forUpdate(table, environment, assigned);
+        written = assigned.clone();
+        for (int c = 0; c < written.length; c++) written[c] |= generation.computes(c);
+        for (int column : table.primaryKey()) written[column] = true;
         if (label.equals("excluded")) ambiguous(syntax.where());
         where = syntax.where() == null ? null : resolver.writtenPredicate(syntax.where());
         if (where != null && where.type() != SqlType.BOOLEAN) throw SqlException.typeMismatch("WHERE requires boolean");
@@ -197,11 +205,24 @@ final class Upsert implements AutoCloseable {
         if (existing == null && affected) throw new SqlException("21000", "conflict update cannot affect a row twice");
         List<SqlValue> values = proposed, old = null; byte[] oldKey = null;
         if (existing != null) {
-            old = Encoding.row(existing, table.types()); List<SqlValue> scope = new ArrayList<>(old); scope.addAll(proposed); frame.values = scope;
+            // The existing row's large values stay deferred: an expression reads one through the demand
+            // fault, and an unwritten one keeps its stored form (large-values.md §15.2).
+            List<SqlValue> stored = Encoding.row(existing, table.types()); old = stored;
+            frame.values = new java.util.AbstractList<>() {
+                public int size() { return stored.size() + proposed.size(); }
+                public SqlValue get(int index) { return index < stored.size() ? stored.get(index) : proposed.get(index - stored.size()); }
+            };
             if (where != null) { SqlValue condition = where.run(meter); if (condition.isNull() || !condition.asBoolean()) return; }
-            values = new ArrayList<>(old);
-            for (int i = 0; i < targets.size(); i++) values.set(targets.get(i), assignments.get(i).run(meter));
-            values = generation.apply(values, meter);
+            SqlValue[] set = new SqlValue[stored.size()]; boolean[] isSet = new boolean[stored.size()];
+            for (int i = 0; i < targets.size(); i++) { set[targets.get(i)] = assignments.get(i).run(meter); isSet[targets.get(i)] = true; }
+            values = new java.util.AbstractList<>() {
+                public int size() { return set.length; }
+                public SqlValue get(int index) { return isSet[index] ? set[index] : stored.get(index); }
+            };
+            if (generation.any()) {
+                List<SqlValue> computed = generation.apply(values, meter);
+                for (int c = 0; c < set.length; c++) if (generation.computes(c)) { set[c] = computed.get(c); isSet[c] = true; }
+            }
             Engine.validate(table, table.rows(), values, existing.key(), checks, meter);
             oldKey = existing.key(); remaining = remaining.remove(oldKey);
         }
@@ -209,7 +230,10 @@ final class Upsert implements AutoCloseable {
         byte[] newKey = table.primaryKey().length == 0 && oldKey != null ? oldKey : Engine.key(table, values, rowId, database.environment());
         if (oldKey != null && !Arrays.equals(oldKey, newKey)) rekeyed = true;
         if (oldKey == null && table.primaryKey().length == 0) { if (rowId == Long.MAX_VALUE) throw SqlException.numericOverflow(); rowId++; }
-        List<SqlValue> staged = new ArrayList<>(values); staged.add(oldKey == null ? SqlValue.nullValue(SqlType.BYTEA) : SqlValue.ofBytes(oldKey)); staged.add(SqlValue.ofBytes(newKey));
+        List<SqlValue> staged = new ArrayList<>(values.size() + 2);
+        // An unwritten column of an updated row is staged as a placeholder: finish() keeps its stored cell.
+        for (int c = 0; c < values.size(); c++) staged.add(oldKey == null || written[c] ? values.get(c) : SqlValue.nullValue(table.types().get(c)));
+        staged.add(oldKey == null ? SqlValue.nullValue(SqlType.BYTEA) : SqlValue.ofBytes(oldKey)); staged.add(SqlValue.ofBytes(newKey));
         (oldKey == null ? inserts : updates).append(staged);
         indexes.add(old, oldKey, values, newKey);
         references.record(old, values);
@@ -231,7 +255,10 @@ final class Upsert implements AutoCloseable {
                 byte[] key = staged.getLast().asBytes();
                 if (tree.getEntry(key) != null) throw new SqlException("23505", "duplicate primary key");
                 List<SqlValue> values = staged.subList(0, table.columns().size());
-                PersistentTree.Entry entry = Encoding.entry(key, values, null, null, database.pageLayout(), meter, table.primaryKey());
+                // An updated row settles under its new key as an UPDATE's does, keeping each unwritten cell.
+                PersistentTree.Entry previous = spool == updates ? table.rows().getEntry(staged.get(staged.size() - 2).asBytes()) : null;
+                if (spool == updates && previous == null) throw new SqlException("XX001", "a conflicting row is missing from its table");
+                PersistentTree.Entry entry = Encoding.entry(key, values, previous, previous == null ? null : written, database.pageLayout(), meter, table.primaryKey());
                 tree = tree.put(entry); physical = physical.put(entry);
             }
         }

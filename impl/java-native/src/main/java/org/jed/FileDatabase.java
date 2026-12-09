@@ -656,11 +656,11 @@ final class FileDatabase implements AutoCloseable {
     static volatile boolean verifyLiveForTesting;
     private void verifyLive(Pager planned, Plan plan, CatalogPlan catalog, PlaintextRecovery.Meta meta, Engine.Snapshot next, long live) throws IOException {
         Set<Long> reachable = new HashSet<>(PersistentTree.open(planned, catalog.prepared().root(), catalog.entries().size(), meta.pageCount(), meta.remaps(),
-            CatalogTree.codec(pager, meta.pageCount()), catalog.prepared().rootTag()).physicalPages());
+            CatalogTree.codec(planned, meta.pageCount()), catalog.prepared().rootTag()).physicalPages());
         for (Engine.Table table : next.tables().values()) {
             var root = plan.roots.get(table.name());
             reachable.addAll(PersistentTree.open(planned, root.page(), table.rows().size(), meta.pageCount(), meta.remaps(),
-                new TableLeafCodec(table.types(), table.primaryKey(), pager, meta.pageCount()), root.tag()).physicalPages());
+                new TableLeafCodec(table.types(), table.primaryKey(), planned, meta.pageCount()), root.tag()).physicalPages());
             for (Engine.Index index : table.indexes()) {
                 var pointer = plan.roots.get(index.name());
                 if (index.kind() == 2) reachable.addAll(GistTree.open(planned, pointer, meta.pageCount(), index.keys().stream().map(Engine.IndexKey::type).toList()).tree().physicalPages());
@@ -744,9 +744,10 @@ final class FileDatabase implements AutoCloseable {
             for (Engine.Index index : old.indexes()) if (retainedTrees.stream().noneMatch(index.entries()::sharesTreeHistory)) retired.addAll(index.physicalPages());
         }
         remaps = remaps.stream().filter(remap -> !retired.contains(remap.parent())).toList();
+        Set<Long> kept = new HashSet<>();
         for (Engine.Table table : CatalogCodec.ordered(next)) {
             var tree = table.rows().prepare(allocator, txid, remaps, fold, encoder, migrateHint());
-            allocator = tree.allocator(); writes.addAll(tree.writes()); remaps = tree.remaps(); retired.addAll(tree.retiredPages()); roots.put(table.name(), new PagePointer(tree.root(), tree.rootTag()));
+            allocator = tree.allocator(); writes.addAll(tree.writes()); remaps = tree.remaps(); retired.addAll(tree.retiredPages()); kept.addAll(tree.keptPages()); roots.put(table.name(), new PagePointer(tree.root(), tree.rootTag()));
             for (Engine.Index index : CatalogCodec.orderedIndexes(table)) {
                 if (index.kind() == 2) {
                     GistTree gist = index.gist() == null ? GistTree.build(index.keys().stream().map(Engine.IndexKey::type).toList(), index.entries(), null) : index.gist();
@@ -757,6 +758,8 @@ final class FileDatabase implements AutoCloseable {
                 allocator = prepared.allocator(); writes.addAll(prepared.writes()); remaps = prepared.remaps(); retired.addAll(prepared.retiredPages()); roots.put(index.name(), new PagePointer(prepared.root(), prepared.rootTag()));
             }
         }
+        // A chain a rewritten row keeps stays live although the tree it was written under retired.
+        retired.removeAll(kept);
         return new Plan(allocator, writes, remaps, retired, roots);
     }
     private record FinalPlan(byte[] meta, List<ManifestEncoder.Write> writes, long freeHead, Set<Long> remaining) { }

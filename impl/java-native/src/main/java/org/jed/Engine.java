@@ -901,10 +901,10 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                     if (column.isGenerated()) {
                         ScalarPlan.Frame generationFrame = new ScalarPlan.Frame();
                         ScalarPlan.Expression generation = assignment(environment.resolver(before.bindings(null), generationFrame), column.generated(), column.type());
-                        conversions.add(row -> { List<SqlValue> values = new ArrayList<>(row); generationFrame.values = row; values.add(generation.run(environment.meter())); return values; });
+                        conversions.add(row -> { List<SqlValue> values = LazyRow.copy(row); generationFrame.values = row; values.add(generation.run(environment.meter())); return values; });
                     } else {
                         ScalarPlan.Expression value = assignment(environment.resolver(), defaultOf(column), column.type());
-                        conversions.add(row -> { List<SqlValue> values = new ArrayList<>(row); values.add(value.run(environment.meter())); return values; });
+                        conversions.add(row -> { List<SqlValue> values = LazyRow.copy(row); values.add(value.run(environment.meter())); return values; });
                     }
                     table = rewritten; rewriteRows = true;
                 }
@@ -958,7 +958,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                     freshRowIds |= dropPrimary;
                     List<int[]> unique = new ArrayList<>();
                     for (int[] key : table.unique()) if (Arrays.stream(key).noneMatch(c -> c == removed)) unique.add(Arrays.stream(key).map(c -> c > removed ? c - 1 : c).toArray());
-                    conversions.add(row -> { List<SqlValue> values = new ArrayList<>(row); values.remove(removed); return values; });
+                    conversions.add(row -> { List<SqlValue> values = LazyRow.copy(row); values.remove(removed); return values; });
                     table = new Table(table.name(), columns, primary, unique, table.rows(), table.nextRowId(), checks, Indexes.dropColumn(table, removed, environment), table.foreignKeys(), table.exclusions(), Map.of()); rewriteRows = true;
                     java.util.Set<String> keptIndexes = new java.util.HashSet<>(); for (Index kept : table.indexes()) keptIndexes.add(kept.name());
                     table = table.withExclusions(table.exclusions().stream().filter(e -> keptIndexes.contains(e.index())).map(e -> new Exclusion(e.name(), e.index(), e.columns().stream().map(c -> c > removed ? c - 1 : c).toList(), e.operators())).toList());
@@ -992,7 +992,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                         List<SqlParser.SequenceOption> options = List.of(sequenceType(type), new SqlParser.SequenceOption("minimum", sequence.minimum() == oldMin ? newMin : sequence.minimum(), null), new SqlParser.SequenceOption("maximum", sequence.maximum() == oldMax ? newMax : sequence.maximum(), null));
                         Sequence edited = Sequences.definition(sequenceName, sequence, options, environment.resolver()); snapshot = snapshot.putSequence(edited); environment.sequences().install(mutationDomain, edited);
                     }
-                    conversions.add(row -> { frame.values = row; List<SqlValue> values = new ArrayList<>(row); values.set(index, conversion.run(environment.meter())); return values; });
+                    conversions.add(row -> { frame.values = row; List<SqlValue> values = LazyRow.copy(row); values.set(index, conversion.run(environment.meter())); return values; });
                     table = new Table(table.name(), columns, table.primaryKey(), table.unique(), table.rows(), table.nextRowId(), table.checks(), table.indexes(), table.foreignKeys(), table.exclusions(), Map.of()); rewriteRows = true;
                     for (int key : table.primaryKey()) if (!Indexes.keyable(table.columns().get(key).type())) throw unsupported("primary key type " + table.columns().get(key).type());
 
@@ -1116,7 +1116,9 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 PersistentTree.Entry entry;
                 while ((entry = scan.next()) != null) {
                     environment.meter().charge(Costs.STORAGE_ROW_READ); environment.meter().guard();
-                    List<SqlValue> values = Encoding.row(entry, original.types());
+                    // A copied large value stays deferred (large-values.md §15.2): a step reads it through
+                    // the demand fault, and one copied unchanged keeps its stored form and chain.
+                    List<SqlValue> values = rewriteRows ? LazyRow.over(Encoding.row(entry, original.types())) : Encoding.row(entry, original.types());
                     for (var conversion : conversions) values = conversion.apply(values);
                     validate(table, tree, values, rewriteRows ? null : entry.key(), checks, environment.meter());
                     byte[] finalKey = !rewriteRows || table.primaryKey().length == 0 && !freshRowIds ? entry.key() : key(table, values, nextRowId, storageDatabase().environment());
@@ -1124,7 +1126,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                         byte[] key = finalKey;
                         if (table.primaryKey().length == 0 && freshRowIds) nextRowId++;
                         if (tree.getEntry(key) != null) throw new SqlException("23505", "duplicate primary key");
-                        tree = tree.put(Encoding.entry(key, values, null, null, storageDatabase().pageLayout(), environment.meter(), table.primaryKey()));
+                        tree = tree.put(StoredRow.rewritten(key, values, entry, storageDatabase().pageLayout(), environment.meter(), table.primaryKey()));
                     }
                 }
             }

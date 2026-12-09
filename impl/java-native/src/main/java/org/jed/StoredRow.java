@@ -33,6 +33,25 @@ final class StoredRow implements PersistentTree.Record {
             boolean keep = old != null && changed != null && !changed[c];
             cells.add(keep ? old.cells.get(c) : Cell.plain(values.get(c)));
         }
+        return plan(key, cells, layout, meter, primaryKey);
+    }
+    /**
+     * A row a table rewrite copied (ALTER TABLE; large-values.md §15.2), settled under its new key and
+     * the new stored column types: a value copied unchanged from a column outside the new primary key
+     * keeps its stored cell where the new plan stores it in that form; any other value is planned anew.
+     */
+    static PersistentTree.Entry rewritten(byte[] key, List<SqlValue> values, PersistentTree.Entry previous, PageLayout layout, CostMeter meter, int[] primaryKey) {
+        StoredRow old = values instanceof LazyRow && previous != null && previous.record() instanceof StoredRow stored ? stored : null;
+        List<Cell> cells = new ArrayList<>(values.size());
+        for (int c = 0; c < values.size(); c++) {
+            int origin = old == null ? -1 : ((LazyRow) values).origin(c);
+            for (int member : primaryKey) if (member == c) origin = -1;
+            // A slot that still copies a stored column has that column's type: a type change replaces it.
+            cells.add(origin >= 0 ? old.cells.get(origin) : Cell.plain(values.get(c)));
+        }
+        return plan(key, cells, layout, meter, primaryKey);
+    }
+    private static PersistentTree.Entry plan(byte[] key, List<Cell> cells, PageLayout layout, CostMeter meter, int[] primaryKey) {
         boolean[] elided = new boolean[cells.size()];
         for (int column : primaryKey) {
             boolean derivable = switch (cells.get(column).type.kind()) {
