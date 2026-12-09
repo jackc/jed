@@ -2365,6 +2365,7 @@ operand m = exprBody m False
 exprBody :: Int -> Bool -> P Expr
 exprBody minimum' stopSimilar = do
   base <- getDepth
+  start <- getAt
   (left0, acc0) <- primaryA
   let step p counts = do
         let kept = [(q, c) | (q, c) <- counts, q <= p]
@@ -2428,7 +2429,7 @@ exprBody minimum' stopSimilar = do
                       when (prec == 35 && compared) $ syntax "syntax error: comparison operators do not associate"
                       setAt (a + if negated then 2 else 1)
                       counts' <- step prec counts
-                      l' <- infix' opText prec negated left
+                      l' <- infix' opText prec negated (a - start) left
                       loopA l' False (compared || prec == 35) counts'
   loopA left0 acc0 False []
 
@@ -2453,8 +2454,8 @@ subscripts = go []
           expect "]"
           go (Subscript lo hi slice : acc)
 
-infix' :: String -> Int -> Bool -> Expr -> P Expr
-infix' op prec negated left = case op of
+infix' :: String -> Int -> Bool -> Int -> Expr -> P Expr
+infix' op prec negated leftTokens left = case op of
   "is" -> do
     nt <- take' "not"
     nl <- take' "null"
@@ -2509,13 +2510,15 @@ infix' op prec negated left = case op of
         expect ")"
         pure (In left [] (Just q) negated)
       else do
-        let loop n acc = do
-              when (n == (1000 :: Int)) $ failP (sqlError "54001" "IN list exceeds the maximum of 1000 elements")
+        let loop acc = do
               v <- operand (prec + 1)
               more <- take' ","
-              if more then loop (n + 1) (v : acc) else pure (reverse (v : acc))
-        vs <- loop 0 []
+              if more then loop (v : acc) else pure (reverse (v : acc))
+        vs <- loop []
         expect ")"
+        -- each element copies the left operand: tokens × elements is bounded (cost.md §7f)
+        when (length vs >= 2 && toInteger leftTokens * toInteger (length vs) > 1048576) $
+          failP (sqlError "54001" "IN list expansion exceeds the maximum of 1048576")
         pure (In left vs Nothing negated)
   _
     | op `elem` ["like", "ilike", "similar"] -> do
