@@ -27,6 +27,8 @@ internal enum MutationExecutor {
         let namespace: TypeNamespace
         /// Per-column domain check plans (domain.md §4), built on first use.
         let domainPlans = DomainPlanCache()
+        /// Resolved virtual NOT NULL columns (generated-columns.md §3.1 step 3).
+        let virtualNotNull = VirtualNotNullCache()
         init(_ name: SQLName, snapshot: DomainSnapshot, tableOverride: CatalogTable? = nil, view: UpdatableView? = nil, domain: SQLText = DomainNames.main) throws {
             guard name.database == nil || name.database == domain,
                   let table = tableOverride ?? snapshot.catalog.tables.first(where: { $0.name == name.name }),
@@ -44,10 +46,10 @@ internal enum MutationExecutor {
                         collation: layer.projections[$0.offset].collation?.asColumn, qualifiedOnly: qualifiedOnly, catalogName: layer.view.name)
                 }
             }
-            return table.columns.enumerated().map {
+            return VirtualColumn.attach(table.columns.enumerated().map {
                 ExpressionColumn(name: $0.element.name, qualifier: qualifier ?? table.name, type: types[$0.offset],
                                  index: offset + $0.offset, qualifiedOnly: qualifiedOnly, catalogName: table.name)
-            }
+            }, table: table)
         }
         func physicalColumns(_ columns: Set<Int>) -> Set<Int> { view?.physicalColumns(columns) ?? columns }
         func row(_ base: @escaping (Int) throws -> SQLValue, context: ExpressionContext) -> ExpressionContext {
@@ -82,8 +84,21 @@ internal enum MutationExecutor {
             return stored
         }
         func validateNotNull(_ columns: [Int], value: (Int) throws -> SQLValue, context: ExpressionContext) throws {
-            for column in columns where table.columns[column].notNull || table.primaryKey.contains(column) {
-                if try value(column).isNull { throw JedError("23502", "null value in column \(table.columns[column].name) violates not-null constraint")
+            var checked = columns
+            for (index, column) in table.columns.enumerated() where column.generatedVirtual && column.notNull && !checked.contains(index) {
+                checked.append(index)
+            }
+            checked.sort()
+            for column in checked where table.columns[column].notNull || table.primaryKey.contains(column) {
+                var current = try value(column)
+                if table.columns[column].generatedVirtual {
+                    let expression = try virtualNotNull.expression(column, relation: self, context: context)
+                    current = try withoutActuallyEscaping(value) { read in
+                        var row = context; row.column = read
+                        return try row.evaluate(expression)
+                    }
+                }
+                if current.isNull { throw JedError("23502", "null value in column \(table.columns[column].name) violates not-null constraint")
                     .object(table: table.name, column: table.columns[column].name, detail: context.errorDetail?.row(table, types: types, value: value)) }
             }
         }
@@ -195,6 +210,7 @@ internal enum MutationExecutor {
                     guard !selected.isEmpty else { throw JedError("42P01", "RETURNING wildcard has no matching relation") }
                     for column in selected {
                         columns.append(ResultColumn(name: column.name, type: column.type))
+                        if let expansion = try resolver.starExpansion(column, position: item.span.position) { expressions.append(expansion); continue }
                         expressions.append(ResolvedExpression(type: column.type, node: .column(column.index), position: item.span.position))
                         resolver.referencedColumns.insert(column.index)
                     }

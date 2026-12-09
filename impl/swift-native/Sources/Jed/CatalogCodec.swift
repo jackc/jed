@@ -97,6 +97,7 @@ internal enum CatalogCodec {
             // v55: bit7 is_generated, always with bit3; the text takes the
             // expression-default slot.
             if column.generated != nil { flags |= 8 | 128 }
+            if column.generatedVirtual { flags |= 1 }
         }
         w.u8(flags)
         if !field { try typeRest(column.type, column.type.type, dir, &w) }
@@ -125,7 +126,7 @@ internal enum CatalogCodec {
             return column
         }
         let generated = flags & 128 != 0
-        guard flags & 0x01 == 0, flags & 12 != 12,
+        guard flags & 0x01 == 0 || generated, flags & 12 != 12,
               flags & 32 == 0 || flags & 16 != 0,
               !generated || (flags & 8 != 0 && flags & 20 == 0) else { throw JedError.corruption("invalid column flags") }
         switch raw {
@@ -134,12 +135,12 @@ internal enum CatalogCodec {
         case .domain:
             guard flags & ~202 == 0 else { throw JedError.corruption("invalid domain column flags") }
         case .array(let element):
-            guard flags & ~202 == 0, flags & 64 == 0 || element == .scalar(.text) || element == .scalar(.bpchar),
+            guard flags & ~203 == 0, flags & 64 == 0 || element == .scalar(.text) || element == .scalar(.bpchar),
                   (flags & 8 != 0) == generated else {
                 throw JedError.corruption("invalid array column flags")
             }
         case .range:
-            guard flags & ~138 == 0, (flags & 8 != 0) == generated else { throw JedError.corruption("invalid range column flags") }
+            guard flags & ~139 == 0, (flags & 8 != 0) == generated else { throw JedError.corruption("invalid range column flags") }
         case .scalar(let scalar):
             guard flags & 64 == 0 || scalar == .text || scalar == .bpchar else { throw JedError.corruption("collation on a non-text column") }
             if flags & 16 != 0 {
@@ -153,7 +154,7 @@ internal enum CatalogCodec {
             column.defaultValue = .constant(present == 1 ? .null : try ValueCodec.readBody(&r, type: type.resolve([:])))
         } else if flags & 8 != 0 {
             let text = CatalogExpression(try short(&r))
-            if generated { column.generated = text } else { column.defaultValue = .expression(text) }
+            if generated { column.generated = text; column.generatedVirtual = flags & 1 != 0 } else { column.defaultValue = .expression(text) }
         }
         if flags & 64 != 0 { column.type.collation = try short(&r) }
         return column

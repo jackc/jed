@@ -25,6 +25,10 @@ extension CatalogDDL {
             if case .parenthesized(let child) = expression.kind { return unwrapped(child) }
             return expression
         }
+        if definition.keys.contains(where: { GeneratedColumns.readsVirtual($0.expression, table: table) })
+            || definition.predicate.map({ GeneratedColumns.readsVirtual($0, table: table) }) == true {
+            throw GeneratedColumns.virtualUse("indexes")
+        }
         for key in definition.keys {
             let expression = unwrapped(key.expression)
             if kind != 0, key.indexExpression { throw JedError("0A000", "an expression key on a \(method) index is not supported yet") }

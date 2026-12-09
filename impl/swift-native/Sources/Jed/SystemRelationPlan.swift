@@ -30,7 +30,7 @@ internal struct SystemRelationPlan {
         case .tables: definition = [("name", text)]
         case .columns: definition = [("table_name", text), ("name", text), ("ordinal", i32), ("type", text),
             ("not_null", bool), ("pk_ordinal", i32), ("column_default", text), ("identity_generation", text),
-            ("generation_expression", text)]
+            ("generation_expression", text), ("generation_kind", text)]
         case .indexes: definition = [("name", text), ("table_name", text), ("columns", .array(text)), ("is_unique", bool),
             ("method", text), ("predicate", text), ("descending", .array(bool)), ("nulls_first", .array(bool))]
         case .constraints: definition = [("name", text), ("table_name", text), ("type", text), ("columns", .array(text)),
@@ -76,7 +76,8 @@ internal struct SystemRelationPlan {
                         Self.text(Self.typeText(types[index])), .boolean(column.notNull || pk != nil),
                         pk.map { .integer(Int64($0 + 1)) } ?? .null, try defaultText(column, type: types[index]),
                         column.identity.map { Self.text($0 ? "ALWAYS" : "BY DEFAULT") } ?? .null,
-                        optional(column.generated?.text)])
+                        optional(column.generated?.text),
+                        column.generated == nil ? .null : Self.text(column.generatedVirtual ? "VIRTUAL" : "STORED")])
                 }
             }
             // Attached catalog views are inspectable, but their definitions
@@ -97,7 +98,7 @@ internal struct SystemRelationPlan {
                 for (index, column) in view.columns.enumerated() {
                     var type = plan.columns[index].type ?? TypeDescriptor(.scalar(.text))
                     try row([.text(view.name), .text(column.name), .integer(Int64(index + 1)), Self.text(Self.typeText(type)),
-                        .boolean(false), .null, optional(column.defaultText), .null, .null])
+                        .boolean(false), .null, optional(column.defaultText), .null, .null, .null])
                 }
             }
         case .indexes:

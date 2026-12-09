@@ -24,6 +24,10 @@ extension CatalogDDL {
         case "gin": throw JedError("0A000", "access method gin does not support exclusion constraints")
         default: throw JedError("42704", "access method does not exist: \(method!)")
         }
+        for element in elements where GeneratedColumns.readsVirtual(element.expression, table: table) {
+            throw GeneratedColumns.virtualUse("unique constraints")
+        }
+        if let predicate, GeneratedColumns.readsVirtual(predicate, table: table) { throw GeneratedColumns.virtualUse("unique constraints") }
         var resolved: [CatalogExclusion.Element] = []
         for element in elements {
             guard case .column(let qualifier, let name) = element.expression.kind, qualifier == nil else {

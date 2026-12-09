@@ -27,6 +27,51 @@ internal struct ExpressionColumn {
     var rowName: SQLText? = nil
     var rowNotNull = false
     var rowNullable = false
+    /// A VIRTUAL generated column: a reference resolves to its expansion
+    /// (generated-columns.md §5).
+    var virtual: VirtualColumn? = nil
+}
+
+/// A virtual generated column's expansion over its own relation instance.
+internal final class VirtualColumn {
+    let name: SQLText
+    let syntax: SQLExpression?
+    let target: TypeDescriptor
+    /// The relation's columns under their catalog names (same row indices).
+    let siblings: [ExpressionColumn]
+    /// The first NOT NULL non-virtual column (the §5.3 presence guard).
+    let presence: Int?
+    /// The column's row index when attached; a relation that later shifts
+    /// its row (a join side) shifts every sibling by the same delta.
+    let baseIndex: Int
+    init(name: SQLText, syntax: SQLExpression?, target: TypeDescriptor, siblings: [ExpressionColumn], presence: Int?, baseIndex: Int) {
+        self.name = name; self.syntax = syntax; self.target = target; self.siblings = siblings; self.presence = presence; self.baseIndex = baseIndex
+    }
+    /// The relation's columns with each virtual one's expansion attached.
+    static func attach(_ columns: [ExpressionColumn], table: CatalogTable) -> [ExpressionColumn] {
+        guard table.columns.contains(where: \.generatedVirtual) else { return columns }
+        let siblings = table.columns.enumerated().map { ordinal, column in
+            ExpressionColumn(name: column.name, qualifier: nil, type: columns[ordinal].type, index: columns[ordinal].index)
+        }
+        let presence = table.columns.indices.first { table.columns[$0].notNull && !table.columns[$0].generatedVirtual }.map { columns[$0].index }
+        var output = columns
+        for (ordinal, column) in table.columns.enumerated() where column.generatedVirtual && ordinal < output.count {
+            output[ordinal].virtual = VirtualColumn(name: column.name, syntax: column.generated?.parsed,
+                target: columns[ordinal].type, siblings: siblings, presence: presence, baseIndex: columns[ordinal].index)
+        }
+        return output
+    }
+    /// §5.3's syntactic null-propagation rule.
+    static func nullPropagating(_ expression: SQLExpression) -> Bool {
+        switch expression.kind {
+        case .column: return true
+        case .parenthesized(let child), .cast(let child, _): return nullPropagating(child)
+        case .unary(let op, let child): return (op == "-" || op == "+") && nullPropagating(child)
+        case .binary(let op, let a, let b):
+            return ["+", "-", "*", "/", "%", "=", "<>", "!=", "<", "<=", ">", ">="].contains(op) && (nullPropagating(a) || nullPropagating(b))
+        default: return false
+        }
+    }
 }
 
 /// One resolver per statement. Parameter inference is shared across every
@@ -50,6 +95,9 @@ internal final class ExpressionResolver {
     var unicode = UnicodeDatabase()
     var storageCollation = false
     var referencedColumns: Set<Int> = []
+    /// Admission of a generation expression resolves generated columns as
+    /// themselves (generated-columns.md §2.3 step 2).
+    var expandsVirtual = true
     var checkFunction: ((SQLText) throws -> Void)?
     var viewExpansion = ViewExpansionState()
     var queryScope: SubqueryScope?
@@ -187,7 +235,21 @@ internal final class ExpressionResolver {
             guard !candidates.isEmpty else { throw JedError("42703", "column does not exist: \(name)") }
             if candidates[0].lateralDenied { throw JedError("42P10", "invalid reference to FROM-clause entry in a lateral outer join").detailed(ErrorHints.lateralDetail) }
             guard candidates.count == 1 else { throw JedError("42702", "column reference is ambiguous: \(name)") }
-            referencedColumns.insert(candidates[0].index)
+            // A virtual column's slot is never read: its expansion's columns are.
+            if candidates[0].virtual == nil || !expandsVirtual { referencedColumns.insert(candidates[0].index) }
+            if let virtual = candidates[0].virtual, expandsVirtual {
+                let expansion = try expandVirtual(virtual, delta: candidates[0].index - virtual.baseIndex, nullable: candidates[0].rowNullable, position: syntax.position)
+                // §5.4: in a grouped scope the column is grouped as itself —
+                // a GROUP BY key naming it, or its table's primary key.
+                if let grouped = groupedColumns, !grouped.contains(candidates[0].index) {
+                    let rewritten = try rewriteResolved?(expansion) ?? expansion
+                    guard !ExpressionIdentity.same(rewritten, expansion) else {
+                        throw JedError("42803", "column \"\(name)\" must appear in the GROUP BY clause or be used in an aggregate function").at(syntax.position)
+                    }
+                    return rewritten
+                }
+                return expansion
+            }
             var value = result(candidates[0].unresolved ? nil : candidates[0].type, .column(candidates[0].index))
             if ExpressionCollation.collatable(value.type?.type) {
                 value.collation = candidates[0].collation ?? .implicit(candidates[0].type.collation ?? SQLText(validatedUTF8: [67]))
@@ -597,6 +659,49 @@ internal final class ExpressionResolver {
         let resolved = try resolve(expression, expected: target)
         plan.projections[index] = resolved
         plan.columns[index] = ResultColumn(name: plan.columns[index].name, type: resolved.type)
+    }
+    /// A star-expanded column: a virtual one reads as its expansion.
+    func starExpansion(_ column: ExpressionColumn, position: Int) throws -> ResolvedExpression? {
+        guard let virtual = column.virtual, expandsVirtual else { return nil }
+        return try expandVirtual(virtual, delta: column.index - virtual.baseIndex, nullable: column.rowNullable, position: position)
+    }
+    /// A virtual column reference: its generation expression over the same
+    /// row, assignment-coerced to the column type (generated-columns.md §5).
+    func expandVirtual(_ virtual: VirtualColumn, delta: Int, nullable: Bool, position: Int, depth: Int = 0) throws -> ResolvedExpression {
+        guard let syntax = virtual.syntax else { throw JedError("XX003", "stored generation expression cannot be parsed") }
+        let savedColumns = columns, savedGrouped = groupedColumns, savedOuter = outerScopes
+        let savedRewrite = rewriteResolved
+        let siblings = virtual.siblings.map { ExpressionColumn(name: $0.name, qualifier: nil, type: $0.type, index: $0.index + delta) }
+        if depth == 0 { columns = siblings }
+        else { columns = []; outerScopes = Array(repeating: [], count: depth - 1) + [siblings] }
+        groupedColumns = nil; rewriteResolved = nil
+        // The expansion's own column reads stay referenced: a scan must
+        // read every column the expansion reads.
+        defer { columns = savedColumns; groupedColumns = savedGrouped; rewriteResolved = savedRewrite; outerScopes = savedOuter }
+        var expression = try AssignmentValues.resolve(syntax, to: virtual.target, resolver: self)
+        let target = virtual.target
+        if expression.type?.type != target.type || target.decimal != nil || target.textLimit != nil || target.temporal != nil {
+            expression = ResolvedExpression(type: target, node: .cast(expression, target, .assignment), position: position)
+        }
+        expression.position = position
+        if nullable && !VirtualColumn.nullPropagating(syntax) {
+            guard let presence = virtual.presence.map({ $0 + delta }) else {
+                throw JedError("0A000", "cannot read virtual generated column \"\(virtual.name)\" of a relation an outer join may NULL-extend")
+                    .hinted("Declare a NOT NULL column on the table, or read the column below the join.")
+            }
+            let boolean = TypeDescriptor(.scalar(.boolean))
+            let presenceType = virtual.siblings.first { $0.index + delta == presence }?.type
+            let column: ResolvedExpression
+            if depth == 0 { column = ResolvedExpression(type: presenceType, node: .column(presence), position: position) }
+            else {
+                let reference = OuterColumnReference(depth: depth, index: presence)
+                outerReferences.insert(reference)
+                column = ResolvedExpression(type: presenceType, node: .outerColumn(reference), position: position)
+            }
+            let test = ResolvedExpression(type: boolean, node: .isNull(column, false), position: position)
+            expression = ResolvedExpression(type: target, node: .conditional([(test, ResolvedExpression(type: target, node: .constant(.null), position: position))], expression), position: position)
+        }
+        return expression
     }
     private func stringLiteral(_ expression: SQLExpression) -> SQLText? {
         switch expression.kind { case .string(let text): text; case .parenthesized(let child): stringLiteral(child); default: nil }

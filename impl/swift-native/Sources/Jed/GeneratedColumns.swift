@@ -35,8 +35,9 @@ internal enum GeneratedColumns {
                       target: TypeDescriptor, resolver: ExpressionResolver, environment: Environment,
                       source: SQLText) throws -> CatalogExpression {
         try validate(syntax)
-        let saved = resolver.referencedColumns; resolver.referencedColumns = []
-        defer { resolver.referencedColumns = saved }
+        let saved = resolver.referencedColumns, savedExpands = resolver.expandsVirtual
+        resolver.referencedColumns = []; resolver.expandsVirtual = false
+        defer { resolver.referencedColumns = saved; resolver.expandsVirtual = savedExpands }
         let resolved: ResolvedExpression
         do { resolved = try AssignmentValues.resolve(syntax, to: target, resolver: resolver) }
         catch let error as JedError where error.code == "42804" && resolver.referencedColumns.isDisjoint(with: generated) {
@@ -51,11 +52,66 @@ internal enum GeneratedColumns {
         let facts: IndexDependencies.Facts
         do { facts = try IndexDependencies.resolve([resolved], environment: environment) }
         catch let error as JedError where error.code == "42P17" { throw JedError("42P17", "generation expression is not immutable") }
-        guard facts.hosts.isEmpty else { throw JedError("0A000", "host functions are not supported in column generation expressions") }
+        if table.columns[ordinal].generatedVirtual {
+            if !facts.hosts.isEmpty {
+                throw JedError("0A000", "generation expression uses user-defined function")
+                    .detailed("Virtual generated columns that make use of user-defined functions are not yet supported.")
+            }
+            if try usesUserType(syntax, table: table, resolver: resolver) {
+                throw JedError("0A000", "generation expression uses user-defined type").detailed(userTypeDetail)
+            }
+        }
+        guard facts.hosts.isEmpty else { throw JedError("0A000", "a host function in a column generation expression is not supported yet") }
         guard facts.zones.isEmpty, !facts.dynamicZones else {
             throw JedError("0A000", "timezone-dependent column generation expressions are not supported")
         }
         return try CatalogSQL.expression(syntax, source: source)
+    }
+
+    static let userTypeDetail = "Virtual generated columns that make use of user-defined types are not yet supported."
+
+    /// §2.1: a virtual column's declared type may not be (or contain) a
+    /// user-defined type.
+    static func checkVirtualType(_ name: SQLText, _ descriptor: TypeDescriptor, types: TypeNamespace) throws {
+        if descriptor.domain != nil { throw JedError("0A000", "virtual generated column \"\(name)\" cannot have a domain type") }
+        try checkVirtualType(name, descriptor.type)
+    }
+    private static func checkVirtualType(_ name: SQLText, _ type: SQLType) throws {
+        switch type {
+        case .composite(let composite):
+            for field in composite.fields {
+                if field.descriptor.domain != nil { throw JedError("0A000", "virtual generated column \"\(field.name)\" cannot have a domain type") }
+                try checkVirtualType(field.name, field.descriptor.type)
+            }
+        case .array(let element), .range(let element): try checkVirtualType(name, element)
+        default: break
+        }
+        switch type {
+        case .composite, .enumType:
+            throw JedError("0A000", "virtual generated column \"\(name)\" cannot have a user-defined type").detailed(userTypeDetail)
+        default: break
+        }
+    }
+    static func userDefined(_ descriptor: TypeDescriptor) -> Bool {
+        if descriptor.domain != nil { return true }
+        var type = descriptor.type
+        while case .array(let element) = type { type = element }
+        switch type { case .composite, .enumType: return true; default: return false }
+    }
+    /// §2.3 step 5's type walk over the expression's syntax.
+    static func usesUserType(_ syntax: SQLExpression, table: CatalogTable, resolver: ExpressionResolver) throws -> Bool {
+        var pending = [syntax]
+        while let expression = pending.popLast() {
+            switch expression.kind {
+            case .column(_, let name):
+                if let column = resolver.columns.first(where: { $0.name == name }), userDefined(column.type) { return true }
+            case .cast(_, let type), .typedString(let type, _):
+                if let descriptor = try? TypeRules.resolve(type, composites: resolver.composites), userDefined(descriptor) { return true }
+            default: break
+            }
+            pending.append(contentsOf: CatalogExpressionPolicy.children(expression))
+        }
+        return false
     }
 
     /// One generated column of a write target, resolved for computation.
@@ -73,8 +129,11 @@ internal enum GeneratedColumns {
         let old = resolver.columns, references = resolver.referencedColumns
         resolver.columns = relation.columns(physical: true)
         defer { resolver.columns = old; resolver.referencedColumns = references }
+        let saveExpands = resolver.expandsVirtual
+        resolver.expandsVirtual = false
+        defer { resolver.expandsVirtual = saveExpands }
         for (column, definition) in relation.table.columns.enumerated() {
-            guard let generated = definition.generated else { continue }
+            guard let generated = definition.generated, !definition.generatedVirtual else { continue }
             guard let syntax = generated.parsed else {
                 output.append(Plan(column: column, expression: nil, references: [])); continue
             }

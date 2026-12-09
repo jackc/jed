@@ -112,8 +112,9 @@ extension CatalogDDL {
             case .dropDefault(let name):
                 let ordinal = try column(name)
                 guard table.columns[ordinal].generated == nil else {
-                    throw JedError("42601", "column \"\(name)\" of relation \"\(table.name)\" is a generated column")
-                        .hinted("Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead.")
+                    let error = JedError("42601", "column \"\(name)\" of relation \"\(table.name)\" is a generated column")
+                    if table.columns[ordinal].generatedVirtual { throw error }
+                    throw error.hinted("Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead.")
                 }
                 guard table.columns[ordinal].identity == nil else { throw JedError("42601", "identity column cannot drop its default") }
                 table.columns[ordinal].defaultValue = nil
@@ -122,6 +123,10 @@ extension CatalogDDL {
                 if !enabled {
                     guard table.columns[ordinal].identity == nil else { throw JedError("42601", "identity column cannot drop not null") }
                     guard !table.primaryKey.contains(ordinal) else { throw JedError("42P16", "column is in a primary key") }
+                }
+                if enabled && !table.columns[ordinal].notNull && table.columns[ordinal].generatedVirtual {
+                    // A virtual column checks its rows by evaluating the expression (§4.1).
+                    steps.append(.convert(ordinal, ResolvedExpression(type: try table.columns[ordinal].type.resolve(snapshot.types), node: .constant(.null), position: 0)))
                 }
                 table.columns[ordinal].notNull = enabled
             case .addIdentity(let name, let identity):
@@ -145,11 +150,44 @@ extension CatalogDDL {
                 // The column becomes ordinary and keeps its stored values
                 // (generated-columns.md §4.2): a catalog-only change.
                 let ordinal = try column(name)
+                if table.columns[ordinal].generatedVirtual {
+                    throw JedError("0A000", "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns")
+                        .detailed("Column \"\(name)\" of relation \"\(table.name)\" is a virtual generated column.")
+                }
                 if table.columns[ordinal].generated == nil {
                     if ifExists { continue }
                     throw JedError("55000", "column \"\(name)\" of relation \"\(table.name)\" is not a generated column")
                 }
                 table.columns[ordinal].generated = nil
+            case .setExpression(let name, let expression):
+                let ordinal = try column(name)
+                guard table.columns[ordinal].generated != nil else {
+                    throw JedError("55000", "column \"\(name)\" of relation \"\(table.name)\" is not a generated column")
+                }
+                let virtual = table.columns[ordinal].generatedVirtual
+                if !virtual, image.tables.contains(where: { $0.foreignKeys.contains { $0.referencedTable == table.name && $0.referencedColumns.contains(ordinal) } })
+                    || table.foreignKeys.contains(where: { $0.referencedTable == table.name && $0.referencedColumns.contains(ordinal) }) {
+                    throw JedError("0A000", "SET EXPRESSION on a column a foreign key references is not supported yet")
+                }
+                if virtual && !table.checks.isEmpty {
+                    throw JedError("0A000", "ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints")
+                        .detailed("Column \"\(name)\" of relation \"\(table.name)\" is a virtual generated column.")
+                }
+                let target = try table.columns[ordinal].type.resolve(snapshot.types)
+                let generated = Set(table.columns.indices.filter { table.columns[$0].generated != nil })
+                let admissionResolver = try resolver(snapshot: snapshot, settings: settings, context: context, table: table)
+                table.columns[ordinal].generated = try GeneratedColumns.admit(expression, ordinal: ordinal, table: table,
+                    generated: generated, target: target, resolver: admissionResolver, environment: settings.environment, source: source)
+                if virtual {
+                    if table.columns[ordinal].notNull { steps.append(.convert(ordinal, ResolvedExpression(type: target, node: .constant(.null), position: 0))) }
+                } else {
+                    let valueResolver = try resolver(snapshot: snapshot, settings: settings, context: context, table: table)
+                    valueResolver.expandsVirtual = false
+                    steps.append(.convert(ordinal, try AssignmentValues.resolve(expression, to: target, resolver: valueResolver)))
+                    clearStatistics = true
+                    addedConstraints.formUnion(table.checks.map(\.name)); addedConstraints.formUnion(table.indexes.map(\.name))
+                    addedConstraints.formUnion(table.foreignKeys.map(\.name)); addedConstraints.formUnion(table.exclusions.map(\.name))
+                }
             case .dropIdentity(let name, let ifExists):
                 let ordinal = try column(name)
                 if table.columns[ordinal].identity == nil {
@@ -243,7 +281,16 @@ extension CatalogDDL {
                 let ordinal = try column(name)
                 if table.columns[ordinal].generated != nil {
                     if using != nil { throw JedError("42611", "cannot specify USING when altering type of generated column").detailed("Column \"\(name)\" is a generated column.") }
-                    throw JedError("0A000", "ALTER COLUMN ... TYPE of a generated column is not supported")
+                    // §6.4: the expression must coerce to the new type.
+                    let newType = try TypeRules.resolve(target, composites: snapshot.types)
+                    if table.columns[ordinal].generatedVirtual { try GeneratedColumns.checkVirtualType(name, newType, types: snapshot.types) }
+                    guard let syntax = table.columns[ordinal].generated?.parsed else { throw JedError("XX003", "stored generation expression cannot be parsed") }
+                    let coercion = try resolver(snapshot: snapshot, settings: settings, context: context, table: table)
+                    coercion.expandsVirtual = false
+                    do { _ = try AssignmentValues.resolve(syntax, to: newType, resolver: coercion) }
+                    catch let error as JedError where error.code == "42804" {
+                        throw JedError("42804", "generation expression for column \"\(name)\" cannot be cast automatically to type \(newType.type.name)")
+                    }
                 }
                 for other in table.columns where other.generated != nil {
                     if try AlterColumnDDL.uses(other.generated!, column: name, table: table.name) {
@@ -251,8 +298,11 @@ extension CatalogDDL {
                             .detailed("Column \"\(name)\" is used by generated column \"\(other.name)\".")
                     }
                 }
-                let value = try AlterColumnType.apply(ordinal, target: target, using: using, table: &table,
+                var value = try AlterColumnType.apply(ordinal, target: target, using: using, table: &table,
                     image: &image, source: source, snapshot: snapshot, settings: settings, context: context, preparationCost: &preparationCost)
+                if table.columns[ordinal].generatedVirtual {
+                    value = ResolvedExpression(type: try table.columns[ordinal].type.resolve(snapshot.types), node: .constant(.null), position: 0)
+                }
                 changedTypes.insert(ordinal); clearStatistics = true; steps.append(.convert(ordinal, value))
                 addedConstraints.formUnion(table.checks.map(\.name)); addedConstraints.formUnion(table.indexes.map(\.name))
                 addedConstraints.formUnion(table.foreignKeys.map(\.name)); addedConstraints.formUnion(table.exclusions.map(\.name))
@@ -288,7 +338,7 @@ extension CatalogDDL {
         // The frozen contract validates newly NOT NULL original columns with a
         // second original-row scan even if a preceding rewrite checked its rows.
         let notNull = table.columns.indices.compactMap { index -> (Int, SQLText)? in
-            guard table.columns[index].notNull, case .original(let ordinal) = sources[index], !original.columns[ordinal].notNull else { return nil }
+            guard table.columns[index].notNull, !table.columns[index].generatedVirtual, case .original(let ordinal) = sources[index], !original.columns[ordinal].notNull else { return nil }
             return (ordinal, table.columns[index].name)
         }
         if !notNull.isEmpty {

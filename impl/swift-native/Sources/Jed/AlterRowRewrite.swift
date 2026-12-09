@@ -15,6 +15,7 @@ internal enum AlterRowRewrite {
                        context: ExpressionContext, table: CatalogTable? = nil) throws -> AlterRowStep {
         let type = try column.type.resolve(snapshot.types)
         let expression: ResolvedExpression
+        if column.generatedVirtual { return .append(column, type, ResolvedExpression(type: type, node: .constant(.null), position: 0)) }
         if let generated = column.generated, let table {
             guard let syntax = generated.parsed else { throw JedError("XX003", "stored generation expression cannot be parsed") }
             let resolver = try CatalogDDL.resolver(snapshot: snapshot, settings: settings, context: context, table: table)
@@ -47,6 +48,9 @@ internal enum AlterRowRewrite {
                                     nextRowID: rekey && table.primaryKey.isEmpty ? 0 : original.nextRowID)
         var rows: [Row] = [], keys: Set<[UInt8]> = []
         let plans = DomainPlanCache()
+        let virtualNotNull = try table.columns.indices.filter { table.columns[$0].generatedVirtual && table.columns[$0].notNull }.map {
+            ($0, try VirtualColumn.resolveOver(table, types: types, column: $0, namespace: snapshot.types, context: context))
+        }
         let compression = CostMeter(resources: context.meter.resources, cancellation: context.meter.cancellation)
         try ScanCost.charge(original, touched: Array(original.tree.types.indices), meter: context.meter)
         var cursor = original.cursor(); defer { cursor.close() }
@@ -64,7 +68,7 @@ internal enum AlterRowRewrite {
                     if let plan = try plans.plan(stepIndex, type: type, namespace: snapshot.types, context: context) {
                         try plan.apply(value, context: context)
                     }
-                    if column.notNull && value.isNull { throw JedError("23502", "column \(column.name) contains null values").object(table: table.name, column: column.name) }
+                    if column.notNull && !column.generatedVirtual && value.isNull { throw JedError("23502", "column \(column.name) contains null values").object(table: table.name, column: column.name) }
                     values.append(value)
                 case .remove(let ordinal): values.remove(at: ordinal)
                 case .convert(let ordinal, let expression):
@@ -73,7 +77,13 @@ internal enum AlterRowRewrite {
                     values[ordinal] = try execution.evaluate(expression)
                 }
             }
-            for index in table.columns.indices where table.columns[index].notNull && values[index].isNull {
+            for (index, expression) in virtualNotNull {
+                var row = context; let stable = values; row.column = { stable[$0] }
+                if try row.evaluate(expression).isNull {
+                    throw JedError("23502", "column \(table.columns[index].name) contains null values").object(table: table.name, column: table.columns[index].name)
+                }
+            }
+            for index in table.columns.indices where table.columns[index].notNull && !table.columns[index].generatedVirtual && values[index].isNull {
                 throw JedError("23502", "column \(table.columns[index].name) contains null values").object(table: table.name, column: table.columns[index].name)
             }
             let key: [UInt8]

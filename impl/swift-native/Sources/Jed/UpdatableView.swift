@@ -41,6 +41,13 @@ internal struct UpdatableView {
         if operation != "delete from",
            !select.items.contains(where: { $0.star || $0.expression.map(isColumn) == true }) { throw reject() }
     }
+    private static func columnName(_ expression: SQLExpression) -> SQLText? {
+        switch expression.kind {
+        case .column(_, let name): name
+        case .parenthesized(let inner): columnName(inner)
+        default: nil
+        }
+    }
     private static func isColumn(_ expression: SQLExpression) -> Bool {
         switch expression.kind {
         case .column: true
@@ -85,6 +92,13 @@ internal struct UpdatableView {
                     throw JedError("XX003", "stored view contains an unfrozen wildcard")
                 }
                 if let expression = item.expression, isColumn(expression), case .column(let index) = plan.projections[ordinal].node { mapping.append(index) }
+                else if let expression = item.expression, isColumn(expression), let name = Self.columnName(expression),
+                        let table = selected.snapshot.catalog.tables.first(where: { $0.name == base.name }),
+                        let index = table.columns.firstIndex(where: { $0.name == name && $0.generatedVirtual }) {
+                    // A virtual base column reads as its expansion but is
+                    // still the base column for a write (generated-columns.md §3.3).
+                    mapping.append(index)
+                }
                 else { mapping.append(nil) }
                 ordinal += 1
             }

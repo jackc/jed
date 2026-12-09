@@ -171,6 +171,7 @@ internal enum CatalogDDL {
         var constraints: [Constraint] = [], names: Set<SQLText> = [], columnPrimary: Set<Int> = []
         let emptyResolver = try resolver(snapshot: snapshot, settings: settings, context: context)
         var generations: [(Int, SQLExpression, TypeDescriptor)] = []
+        var virtualTypes: [(SQLText, TypeDescriptor)] = []
         for (index, column) in definition.columns.enumerated() {
             guard names.insert(column.name).inserted else { throw JedError("42701", "column \(column.name) specified more than once") }
             let serial = SequenceDefinition.serialType(column.type)
@@ -183,7 +184,7 @@ internal enum CatalogDDL {
             guard !hasDefault || serial == nil && identities.isEmpty else { throw JedError("42601", "multiple default values or both default and identity specified for column \(column.name)") }
             guard serial == nil || identities.isEmpty else { throw JedError("42601", "both default and identity specified for column \(column.name)") }
             let generation = column.constraints.compactMap { constraint -> SQLExpression? in
-                if case .generated(let expression) = constraint.kind { expression } else { nil }
+                if case .generated(let expression, _) = constraint.kind { expression } else { nil }
             }
             if !generation.isEmpty {
                 let label = "column \"\(column.name)\" of table \"\(name)\""
@@ -208,7 +209,9 @@ internal enum CatalogDDL {
                     output.defaultValue = try defaultValue(expression, target: descriptor, source: source,
                                                            resolver: emptyResolver, context: context)
                 case .identity: break // synthesized after the complete column definition
-                case .generated(let expression): generations.append((index, expression, descriptor))
+                case .generated(let expression, let stored):
+                    generations.append((index, expression, descriptor))
+                    if !stored { output.generatedVirtual = true; virtualTypes.append((column.name, descriptor)) }
                 default: constraints.append(Constraint(syntax: constraint, column: index))
                 }
             }
@@ -227,6 +230,9 @@ internal enum CatalogDDL {
         }
         // Every column is in scope of a generation expression (§2), including
         // later ones; a reference to a generated column is 42P17.
+        for (columnName, descriptor) in virtualTypes {
+            try GeneratedColumns.checkVirtualType(columnName, descriptor, types: snapshot.types)
+        }
         if !generations.isEmpty {
             let generationResolver = try resolver(snapshot: snapshot, settings: settings, context: context, table: table)
             let generatedColumns = Set(generations.map(\.0))
@@ -314,6 +320,7 @@ internal enum CatalogDDL {
                 let actions = ["no action": UInt8(0), "restrict": 1, "cascade": 2, "set null": 3, "set default": 4]
                 guard let onDelete = actions[reference.onDelete], let onUpdate = actions[reference.onUpdate] else { throw JedError("XX000", "unresolved foreign-key action") }
                 try GeneratedColumns.validateForeignKey(local, table: table, onDelete: onDelete, onUpdate: onUpdate)
+                if GeneratedColumns.anyVirtual(local, table: table) { throw GeneratedColumns.virtualUse("foreign key constraints") }
                 table.foreignKeys.append(CatalogForeignKey(name: foreignName, columns: local, referencedTable: parentName,
                     referencedColumns: remote, onDelete: onDelete, onUpdate: onUpdate, matchFull: reference.match == "full"))
             default: break
@@ -364,9 +371,9 @@ internal enum CatalogDDL {
                          table: CatalogTable? = nil) throws -> ExpressionResolver {
         let scope: [ExpressionColumn] = try table.map { table in
             let types = try snapshot.tableTypes(table)
-            return table.columns.enumerated().map { index, column in
+            return VirtualColumn.attach(table.columns.enumerated().map { index, column in
                 ExpressionColumn(name: column.name, qualifier: table.name, type: types[index], index: index)
-            }
+            }, table: table)
         } ?? []
         var scalar = context.scalar; scalar.meter = nil
         let result = ExpressionResolver(columns: scope, composites: snapshot.types, scalar: scalar)
@@ -412,6 +419,10 @@ internal enum CatalogDDL {
             guard let index = table.columns.firstIndex(where: { $0.name == name }) else { throw JedError("42703", "column \(name) named in key does not exist") }
             guard !result.contains(index) else { throw JedError("42701", "column \(name) appears twice in \(kind) constraint") }
             if keyable { try KeyEncoding.validateType(table.columns[index].type.resolve(types).type) }
+            if table.columns[index].generatedVirtual {
+                if kind == "primary key" { throw GeneratedColumns.virtualUse("primary keys") }
+                if kind == "unique" { throw GeneratedColumns.virtualUse("unique constraints") }
+            }
             result.append(index)
         }
         return result

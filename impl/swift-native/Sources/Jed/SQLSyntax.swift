@@ -255,8 +255,9 @@ internal struct SQLConstraint: Sendable {
     enum Kind: Sendable {
         case primaryKey([SQLText]), notNull, unique([SQLText]), check(SQLExpression)
         case `default`(SQLExpression), collate(SQLText), identity(SQLIdentity)
-        /// GENERATED ALWAYS AS (expr) STORED (generated-columns.md §1).
-        case generated(SQLExpression)
+        /// GENERATED ALWAYS AS (expr) [STORED | VIRTUAL] (generated-columns.md §1);
+        /// the bare form is VIRTUAL.
+        case generated(SQLExpression, stored: Bool)
         case foreignKey(columns: [SQLText], SQLReferences)
         case exclude(method: SQLText?, elements: [SQLExcludeElement], predicate: SQLExpression?)
     }
@@ -340,6 +341,7 @@ internal enum SQLAlterTableAction: Sendable {
     case addIdentity(SQLText, SQLIdentity), alterIdentity(SQLText, always: Bool?, [SQLSequenceOption])
     case dropIdentity(SQLText, ifExists: Bool)
     case dropExpression(SQLText, ifExists: Bool)
+    case setExpression(SQLText, SQLExpression)
 }
 internal struct SQLViewOption: Sendable { var name: SQLText; var value: SQLText? }
 internal struct SQLCreateView: Sendable {

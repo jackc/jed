@@ -15,7 +15,7 @@ internal enum AlterColumnDDL {
             throw JedError("42601", "conflicting default or identity specifications")
         }
         let generation = syntax.constraints.compactMap { constraint -> SQLExpression? in
-            if case .generated(let expression) = constraint.kind { expression } else { nil }
+            if case .generated(let expression, _) = constraint.kind { expression } else { nil }
         }
         if !generation.isEmpty {
             let label = "column \"\(syntax.name)\" of table \"\(table.name)\""
@@ -33,6 +33,11 @@ internal enum AlterColumnDDL {
                 _ = try settings.environment.unicode.resolve(name); descriptor.collation = name; column.type.collation = name
             case .default(let value):
                 column.defaultValue = try CatalogDDL.defaultValue(value, target: descriptor, source: source, resolver: resolver, context: context)
+            case .generated(_, let stored):
+                if !stored {
+                    column.generatedVirtual = true
+                    try GeneratedColumns.checkVirtualType(syntax.name, descriptor, types: snapshot.types)
+                }
             default: break
             }
         }
@@ -54,13 +59,11 @@ internal enum AlterColumnDDL {
             let tableResolver = try CatalogDDL.resolver(snapshot: snapshot, settings: settings, context: context, table: scope)
             column.generated = try GeneratedColumns.admit(expression, ordinal: ordinal, table: scope, generated: generated,
                 target: descriptor, resolver: tableResolver, environment: settings.environment, source: source)
-            for name in earlier.sorted() where try uses(column.generated!, column: name, table: table.name) {
-                throw JedError("0A000", "a generation expression cannot reference a column added by the same statement")
-            }
             table.columns[ordinal] = column
         }
         let primaries = syntax.constraints.filter { if case .primaryKey = $0.kind { true } else { false } }
         guard primaries.count <= 1, primaries.isEmpty || table.primaryKey.isEmpty else { throw JedError("42P16", "multiple primary keys are not allowed") }
+        if !primaries.isEmpty, column.generatedVirtual { throw GeneratedColumns.virtualUse("primary keys") }
         if !primaries.isEmpty { try KeyEncoding.validateType(descriptor.type); table.primaryKey = [ordinal] }
         for constraint in syntax.constraints {
             var normalized = constraint

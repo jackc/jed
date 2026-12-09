@@ -320,10 +320,10 @@ internal struct SelectPlan {
         if primaryKey.contains(where: { !CatalogEnvironment.collationMatches(table.columns[$0].type.collation,
             image: owner.catalog, environment: settings.environment) }) { primaryKey = [] }
         let types = try owner.tableTypes(table)
-        scope = table.columns.enumerated().map { index, column in
+        scope = VirtualColumn.attach(table.columns.enumerated().map { index, column in
             ExpressionColumn(name: index < from.columnAliases.count ? from.columnAliases[index] : column.name,
                              qualifier: from.alias ?? table.name, type: types[index], index: index, catalogName: table.name, rowName: column.name, rowNotNull: column.notNull)
-        }
+        }, table: table)
         return ResolvedInput(source: source, scope: scope, primaryKey: primaryKey, sourceDomain: sourceDomain,
             sourceSnapshot: sourceSnapshot, sourceTable: sourceTable, functionalKey: functionalKey, relation: nil)
     }
@@ -370,9 +370,13 @@ internal struct SelectPlan {
                 if item.qualifier != nil { selected.sort { $0.index < $1.index } }
                 guard !selected.isEmpty else { throw JedError(item.qualifier == nil ? "42601" : "42P01", "wildcard has no matching relation") }
                 for column in selected {
+                    if let expansion = try resolver.starExpansion(column, position: item.span.position) {
+                        projections.append(expansion)
+                    } else {
                     resolver.referencedColumns.insert(column.index)
                     projections.append(ResolvedExpression(type: column.unresolved ? nil : column.type, node: .column(column.index), position: item.span.position,
                         collation: ExpressionCollation.collatable(column.type.type) ? .implicit(column.type.collation ?? SQLText(validatedUTF8: [67])) : nil))
+                    }
                     columns.append(ResultColumn(name: column.name, type: column.unresolved ? nil : column.type))
                     projectionSyntax.append(nil)
                 }

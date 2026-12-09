@@ -100,6 +100,8 @@ internal struct CatalogColumn: Sendable {
     /// A stored generated column's expression (generated-columns.md §6). A
     /// generated column has no default.
     var generated: CatalogExpression?
+    /// v62: a VIRTUAL generated column; its slot is always NULL.
+    var generatedVirtual = false
 }
 
 internal struct CatalogDomainType: Sendable {

@@ -50,9 +50,9 @@ internal enum CatalogEnvironment {
         // calls a host kernel. Fresh nominal IDs cannot escape this check.
         let types = try image.resolvedTypes(catalogID: 0, borrowedTypes: borrowedTypes)
         let stored = try rowTypes ?? table.columns.map { try $0.type.resolve(types) }
-        let columns = try table.columns.enumerated().map {
+        let columns = VirtualColumn.attach(try table.columns.enumerated().map {
             ExpressionColumn(name: $0.element.name, qualifier: table.name, type: stored[$0.offset], index: $0.offset)
-        }
+        }, table: table)
         let resolver = ExpressionResolver(columns: columns, composites: types)
         resolver.hostFunctions = environment.signatures; resolver.unicode = environment.unicode; resolver.storageCollation = true
         var expressions: [ResolvedExpression] = []

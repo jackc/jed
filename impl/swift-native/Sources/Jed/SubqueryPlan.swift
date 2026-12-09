@@ -57,6 +57,9 @@ extension ExpressionResolver {
                     if column.lateralDenied { throw JedError("42P10", "invalid reference to FROM-clause entry in a lateral outer join").detailed(ErrorHints.lateralDetail) }
                     guard matches.count == 1 else { throw JedError("42702", "column reference is ambiguous: \(name)") }
                     if column.ungroupedAncestor { throw JedError("42803", "subquery uses ungrouped column \(name) from outer query") }
+                    if let virtual = column.virtual, expandsVirtual {
+                        return try expandVirtual(virtual, delta: column.index - virtual.baseIndex, nullable: column.rowNullable, position: position, depth: level + 1)
+                    }
                     let reference = OuterColumnReference(depth: level + 1, index: column.index)
                     outerReferences.insert(reference)
                     return ResolvedExpression(type: column.unresolved ? nil : column.type, node: .outerColumn(reference), position: position,
@@ -79,7 +82,10 @@ extension ExpressionResolver {
                 if !scalar && matches.contains(where: { $0.rowNullable }) && presence == nil {
                     throw JedError("0A000", "NULL-extendable whole-row reference has no NOT NULL column")
                 }
-                let fields = matches.map { column -> ResolvedExpression in
+                let fields = try matches.map { column -> ResolvedExpression in
+                    if let virtual = column.virtual, expandsVirtual {
+                        return try expandVirtual(virtual, delta: column.index - virtual.baseIndex, nullable: column.rowNullable, position: position, depth: level)
+                    }
                     let node: ResolvedExpression.Node
                     if level == 0 { referencedColumns.insert(column.index); node = .column(column.index) }
                     else {

@@ -269,9 +269,9 @@ extension SQLParser {
                 if generation {
                     guard eat("always") else { throw syntax("for a generated column, GENERATED ALWAYS must be specified") }
                     try expect("as"); try expectSymbol("("); let value = try expression(); try expectSymbol(")")
-                    if eat("virtual") { throw error("0A000", "virtual generated columns are not supported") }
-                    guard eat("stored") else { throw error("0A000", "virtual generated columns are not supported") }
-                    kind = .generated(value)
+                    let stored = eat("stored")
+                    if !stored { eat("virtual") }
+                    kind = .generated(value, stored: stored)
                 } else {
                     if column.constraints.contains(where: { if case .identity = $0.kind { return true }; return false }) {
                         throw syntax("multiple identity specifications for column \(name)")
@@ -446,8 +446,8 @@ extension SQLParser {
         if eat("set") {
             if eat("default") { return .setDefault(column, try expression()) }
             if eat("expression") {
-                try expect("as"); try expectSymbol("("); _ = try expression(); try expectSymbol(")")
-                throw error("0A000", "ALTER COLUMN ... SET EXPRESSION is not supported")
+                try expect("as"); try expectSymbol("("); let value = try expression(); try expectSymbol(")")
+                return .setExpression(column, value)
             }
             if eat("not") { try expect("null"); return .setNotNull(column, true) }
             if eat("data") {

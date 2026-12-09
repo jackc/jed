@@ -250,6 +250,15 @@ internal final class StatementPrivileges {
         var pending = reads + writeTargets
         var visited: Set<ViewKey> = []
         while let read = pending.popLast() {
+            // A virtual column's functions run when its table is read
+            // (generated-columns.md §5.6), referenced or not.
+            if let owner = try? domains.relation(read),
+               let table = owner.snapshot.catalog.tables.first(where: { $0.name == read.name }) {
+                for column in table.columns where column.generatedVirtual {
+                    if let parsed = column.generated?.parsed { expression(parsed) }
+                }
+                continue
+            }
             guard let owner = try? domains.relation(read), !DomainNames.isAttachment(owner.name),
                   visited.insert(ViewKey(domain: owner.name, name: read.name)).inserted,
                   let view = owner.snapshot.catalog.views.first(where: { $0.name == read.name }),

@@ -63,6 +63,7 @@ extension CatalogDDL {
             guard let onDelete = actions[reference.onDelete], let onUpdate = actions[reference.onUpdate] else {
                 throw JedError("XX000", "unresolved foreign-key action")
             }
+            if GeneratedColumns.anyVirtual(local, table: table) { throw GeneratedColumns.virtualUse("foreign key constraints") }
             table.foreignKeys.append(CatalogForeignKey(name: chosen, columns: local, referencedTable: parentName,
                 referencedColumns: remote, onDelete: onDelete, onUpdate: onUpdate, matchFull: reference.match == "full"))
             return chosen

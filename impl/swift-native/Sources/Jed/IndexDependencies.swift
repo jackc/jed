@@ -43,6 +43,13 @@ internal enum IndexDependencies {
                 let from = source.type?.type, to = target.type
                 if from == .scalar(.text) && ([.scalar(.date), .scalar(.timestamp), .scalar(.interval), .scalar(.time)].contains(to) || containsInstant(to)) { throw nonimmutable() }
                 if to == .scalar(.text) && containsInstant(from) { throw nonimmutable() }
+                // enum.md §6: the text <-> enum casts (and their arrays) are stable.
+                func enumBase(_ type: SQLType?) -> Bool {
+                    var type = type
+                    while case .array(let element)? = type { type = element }
+                    if case .enumType? = type { return true }; return false
+                }
+                if let from, enumBase(from) != enumBase(to) { throw nonimmutable() }
                 if from == .scalar(.timestamptz) && [.scalar(.date), .scalar(.timestamp), .scalar(.time)].contains(to)
                     || to == .scalar(.timestamptz) && [.scalar(.date), .scalar(.timestamp)].contains(from) { throw nonimmutable() }
             case .binary(let op, let a, let b, _) where ["+", "-"].contains(op):

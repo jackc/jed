@@ -71,7 +71,7 @@ internal final class RelationPlan {
                 unresolved: column.unresolved, scalarFunction: column.scalarFunction, hiddenFromStar: column.hiddenFromStar,
                 ambiguousRelation: column.ambiguousRelation, lateralDenied: column.lateralDenied,
                 ungroupedAncestor: column.ungroupedAncestor, catalogName: column.catalogName,
-                hintSubrelation: column.hintSubrelation, hintQualifiedOnly: column.hintQualifiedOnly, hintSkipHidden: column.hintSkipHidden, rowName: column.rowName, rowNotNull: column.rowNotNull, rowNullable: column.rowNullable)
+                hintSubrelation: column.hintSubrelation, hintQualifiedOnly: column.hintQualifiedOnly, hintSkipHidden: column.hintSkipHidden, rowName: column.rowName, rowNotNull: column.rowNotNull, rowNullable: column.rowNullable, virtual: column.virtual)
         }
         func source(_ input: SQLFrom, preceding: [ExpressionColumn] = [], predicateOffset: Int = 0) throws -> RelationPlan {
             let result: RelationPlan
@@ -107,7 +107,7 @@ internal final class RelationPlan {
                     qualifiedOnly: old.qualifiedOnly, unresolved: old.unresolved,
                     scalarFunction: old.scalarFunction, hiddenFromStar: old.hiddenFromStar,
                     catalogName: old.catalogName, hintSubrelation: old.hintSubrelation,
-                    hintQualifiedOnly: old.hintQualifiedOnly, hintSkipHidden: old.hintSkipHidden, rowName: old.rowName, rowNotNull: old.rowNotNull, rowNullable: old.rowNullable)
+                    hintQualifiedOnly: old.hintQualifiedOnly, hintSkipHidden: old.hintSkipHidden, rowName: old.rowName, rowNotNull: old.rowNotNull, rowNullable: old.rowNullable, virtual: old.virtual)
             }
             var combined = RelationPlan(body: result.body, columns: columns, functionalDependencies: result.functionalDependencies, baseTable: result.baseTable,
                 lateralColumns: result.lateralColumns, precedingWidth: result.precedingWidth,
@@ -120,7 +120,7 @@ internal final class RelationPlan {
                         index: preceding.count + column.index, collation: column.collation, qualifiedOnly: column.qualifiedOnly,
                         unresolved: column.unresolved, scalarFunction: column.scalarFunction, hiddenFromStar: column.hiddenFromStar,
                         lateralDenied: denied, catalogName: column.catalogName, hintSubrelation: column.hintSubrelation,
-                        hintQualifiedOnly: denied && (joinOrdinal > 0 || column.hintSubrelation), hintSkipHidden: column.hintSkipHidden, rowName: column.rowName, rowNotNull: column.rowNotNull, rowNullable: column.rowNullable)
+                        hintQualifiedOnly: denied && (joinOrdinal > 0 || column.hintSubrelation), hintSkipHidden: column.hintSkipHidden, rowName: column.rowName, rowNotNull: column.rowNotNull, rowNullable: column.rowNullable, virtual: column.virtual)
                 }
                 combined = try combine(combined, source(join.right, preceding: scope), kind: join.kind, syntax: join.condition,
                     natural: join.natural, using: join.using, precedingWidth: preceding.count, predicateOffset: predicateOffset, unseen: Array(preceding.dropFirst(hintFrameWidth)))
@@ -176,8 +176,8 @@ internal final class RelationPlan {
                 }
                 if selected.name != DomainNames.temporary { try settings.privileges.require(.select, on: table.name) }
                 let types = try owner.tableTypes(table)
-                let columns = table.columns.enumerated().map { ExpressionColumn(name: $0.element.name,
-                    qualifier: input.alias ?? table.name, type: types[$0.offset], index: $0.offset, catalogName: table.name, rowName: $0.element.name, rowNotNull: $0.element.notNull) }
+                let columns = VirtualColumn.attach(table.columns.enumerated().map { ExpressionColumn(name: $0.element.name,
+                    qualifier: input.alias ?? table.name, type: types[$0.offset], index: $0.offset, catalogName: table.name, rowName: $0.element.name, rowNotNull: $0.element.notNull) }, table: table)
                 result = RelationPlan(body: .base(store), columns: columns,
                     functionalDependencies: [(primaryKey: table.primaryKey, columns: Array(columns.indices))], baseTable: table,
                     sourceDomain: selected.name, sourceSnapshot: owner, sourceSettings: settings)
@@ -279,7 +279,7 @@ internal final class RelationPlan {
                     index: left.columns.count + column.index, collation: column.collation, qualifiedOnly: column.qualifiedOnly, unresolved: column.unresolved,
                     scalarFunction: column.scalarFunction, hiddenFromStar: column.hiddenFromStar,
                     catalogName: column.catalogName, hintSubrelation: column.hintSubrelation,
-                    hintQualifiedOnly: column.hintQualifiedOnly, hintSkipHidden: column.hintSkipHidden, rowName: column.rowName, rowNotNull: column.rowNotNull, rowNullable: column.rowNullable))
+                    hintQualifiedOnly: column.hintQualifiedOnly, hintSkipHidden: column.hintSkipHidden, rowName: column.rowName, rowNotNull: column.rowNotNull, rowNullable: column.rowNullable, virtual: column.virtual))
             }
             for index in columns.indices {
                 if index < left.columns.count ? (kind == "right" || kind == "full") : (kind == "left" || kind == "full") {
@@ -311,6 +311,9 @@ internal final class RelationPlan {
                 guard !a.isEmpty, !b.isEmpty else { throw JedError("42703", "column specified in USING clause does not exist: \(name)") }
                 guard a.count == 1, b.count == 1 else { throw JedError("42702", "common column name appears more than once: \(name)") }
                 let lhs = a[0], rhs = b[0]
+                if lhs.virtual != nil || rhs.virtual != nil {
+                    throw JedError("0A000", "a USING or NATURAL join on virtual generated column \"\(name)\" is not supported yet")
+                }
                 func expression(_ column: ExpressionColumn, offset: Int = 0) -> ResolvedExpression {
                     ResolvedExpression(type: column.unresolved ? nil : column.type, node: .column(column.index + offset + predicateOffset), position: 0,
                         collation: column.collation ?? (ExpressionCollation.collatable(column.type.type)

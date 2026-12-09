@@ -67,9 +67,9 @@ extension IntegrityChecker {
         do { try StoredExpressionDependencies.validateHosts(definition.hosts, environment: environment) }
         catch let error as JedError where error.code == "XX002" { return (nil, "missing_host_function") }
         let context = try freshContext()
-        let columns = table.columns.enumerated().map {
+        let columns = VirtualColumn.attach(table.columns.enumerated().map {
             ExpressionColumn(name: $0.element.name, qualifier: table.name, type: types[$0.offset], index: $0.offset)
-        }
+        }, table: table)
         let resolver = ExpressionResolver(columns: columns, composites: snapshot.types, scalar: context.scalar)
         resolver.hostFunctions = environment.signatures; resolver.unicode = environment.unicode
         resolver.resolveAggregate = AggregateQueryPlan.forbidden

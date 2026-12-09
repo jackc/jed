@@ -262,7 +262,7 @@ internal enum MergeExecutor {
     static func shifted(_ columns: [ExpressionColumn], by offset: Int) -> [ExpressionColumn] {
         columns.map { ExpressionColumn(name: $0.name, qualifier: $0.qualifier, type: $0.type, index: $0.index + offset,
             collation: $0.collation, qualifiedOnly: $0.qualifiedOnly, unresolved: $0.unresolved,
-            scalarFunction: $0.scalarFunction, hiddenFromStar: $0.hiddenFromStar, ambiguousRelation: $0.ambiguousRelation) }
+            scalarFunction: $0.scalarFunction, hiddenFromStar: $0.hiddenFromStar, ambiguousRelation: $0.ambiguousRelation, virtual: $0.virtual) }
     }
     static func ambiguous(_ columns: [ExpressionColumn], target: SQLText, source: [ExpressionColumn]) -> [ExpressionColumn] {
         guard source.contains(where: { $0.qualifier == target }) else { return columns }
