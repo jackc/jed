@@ -2114,7 +2114,7 @@ callBuiltin' r f = do
              foldWith r e {exNode = NAdmitted "coalesce" args}
       | fName f `elem` ["row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value"] ->
           throwIO (sqlError "42809" ("window function " ++ fName f ++ " requires an OVER clause"))
-      | fName f `elem` ["count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "string_agg", "array_agg"] ->
+      | fName f `elem` ["count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "string_agg", "array_agg"] || fName f `elem` hostAggNames (hostRegistry r) ->
           throwIO (sqlError "42803" ("aggregate function " ++ fName f ++ "() is not allowed in this context"))
       | fDistinct f || fStar f || not (null (fOrder f)) || isJust (fFilter f) ->
           throwIO (sqlError "42809" (fName f ++ " is not an aggregate function"))

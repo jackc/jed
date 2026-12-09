@@ -1647,23 +1647,62 @@ isObjectAgg n = "_object_agg" `isInfixOfL` n
     isInfixOfL a b = any (\k -> take (length a) (drop k b) == a) [0 .. length b - length a]
 
 isAggregateCall :: Expr -> Bool
-isAggregateCall (Call f) = fName f `elem` aggregateNames || fName f `elem` osaNames || (fWithinGroup f && fName f `elem` hypotheticalNames)
-isAggregateCall _ = False
+isAggregateCall = isAggregateCallWith []
+
+-- | With the environment's host aggregate names (extensibility.md §4.2.3: detection is by name).
+isAggregateCallWith :: [String] -> Expr -> Bool
+isAggregateCallWith hosts (Call f) = fName f `elem` aggregateNames || fName f `elem` hosts || fName f `elem` osaNames || (fWithinGroup f && fName f `elem` hypotheticalNames)
+isAggregateCallWith _ _ = False
 
 -- | Aggregate calls in an expression, outermost first, not descending into subqueries.
 collectAggregates :: Expr -> [Expr]
-collectAggregates e
-  | isAggregateCall e = [e]
+collectAggregates = collectAggregatesWith []
+
+collectAggregatesWith :: [String] -> Expr -> [Expr]
+collectAggregatesWith hosts e
+  | isAggregateCallWith hosts e = [e]
   | otherwise = case e of
       Subquery _ -> []
       Exists _ -> []
-      In s vs (Just _) _ -> collectAggregates s ++ concatMap collectAggregates vs
+      In s vs (Just _) _ -> go s ++ concatMap go vs
       -- BETWEEN is `s >= lo AND s <= hi`: an aggregate subject is two aggregate calls, each
       -- accumulated and charged (grammar.md §21)
-      Between s lo hi _ -> concatMap collectAggregates [s, lo, s, hi]
+      Between s lo hi _ -> concatMap go [s, lo, s, hi]
       -- an inline window's keys belong to the query's grouped row (window.md §5.1)
-      WindowCall _ (Just w) _ -> concatMap collectAggregates (children e ++ wsPartition w ++ map oExpr (wsOrder w))
-      _ -> concatMap collectAggregates (children e)
+      WindowCall _ (Just w) _ -> concatMap go (children e ++ wsPartition w ++ map oExpr (wsOrder w))
+      _ -> concatMap go (children e)
+  where
+    go = collectAggregatesWith hosts
+
+-- | The statement environment's host aggregate names.
+hostAggs :: QCtx -> [String]
+hostAggs ctx = hostAggNames (envHost (mEnv (qcMeter ctx)))
+
+-- | A host aggregate by its spec name (`host:<index>`).
+hostAggOf :: Meter -> String -> Maybe HostAgg
+hostAggOf m n
+  | take 5 n == "host:", [(i, "")] <- reads (drop 5 n), i >= 0, i < length aggs = Just (aggs !! i)
+  | otherwise = Nothing
+  where
+    aggs = hrAggs (envHost (mEnv m))
+
+-- | An aggregate's result type: the built-in aggregate first, then a host aggregate of that name and
+-- argument type (extensibility.md §4.2.3 "Resolution"). The spec name is `host:<index>` for a host one.
+resolveAggType :: Meter -> String -> SqlType -> IO (String, SqlType)
+resolveAggType m name t = do
+  builtin <- if name `elem` aggregateNames then (Right <$> aggResultType name t) `catch` (\(e :: SqlError) -> pure (Left e)) else pure (Left (undefinedFunction ("function " ++ name ++ "(" ++ typeName t ++ ") does not exist")))
+  case builtin of
+    Right rt -> pure (name, rt)
+    Left err -> case [(i, h) | (i, h) <- zip [0 :: Int ..] (hrAggs (envHost (mEnv m))), haName h == name, [slot] <- [haArgs h], fits slot] of
+      ((i, h) : _) -> pure ("host:" ++ show i, haResult h)
+      [] -> throwIO err
+  where
+    -- the exact type, or an integer into a wider integer slot (arg-coercion.md §3)
+    fits slot = withoutModifiers slot == withoutModifiers t || (isInteger t && isInteger slot && integerRank t <= integerRank slot)
+    integerRank x = case tKind x of
+      KI16 -> 1 :: Int
+      KI32 -> 2
+      _ -> 3
 
 -- | Expand `*` and `t.*` against the FROM bindings.
 expandItems :: [Binding] -> [Item] -> IO [Item]
@@ -1858,7 +1897,8 @@ planSelectIn ctx sel = do
       -- a WINDOW clause entry's aggregates are computed only when a window function uses it
       usedWindows = usedWindowNames sel
       usedWindowExprs = concat [wsPartition w ++ map oExpr (wsOrder w) | (n, w) <- selWindows sel, n `elem` usedWindows]
-      aggExprsAll = concatMap (collectAggregates . itemExpr) items ++ maybe [] collectAggregates (selHaving sel) ++ concatMap (collectAggregates . orderTarget) (selOrder sel) ++ concatMap collectAggregates usedWindowExprs
+      collectA = collectAggregatesWith (hostAggs ctx)
+      aggExprsAll = concatMap (collectA . itemExpr) items ++ maybe [] collectA (selHaving sel) ++ concatMap (collectA . orderTarget) (selOrder sel) ++ concatMap collectA usedWindowExprs
       -- an ORDER BY ordinal or output name collects its item's aggregates again, as a key written
       -- out in full does (each is its own aggregate)
       orderTarget o = case oExpr o of
@@ -1866,14 +1906,14 @@ planSelectIn ctx sel = do
         ColName [nm] | [i] <- [i | (i, n) <- zip [0 :: Int ..] names, n == nm] -> itemExpr (items !! i)
         e -> e
       aggExprs = aggExprsAll
-      anyWindowAgg = not (null (concatMap collectAggregates (windowClauseExprs sel)))
+      anyWindowAgg = not (null (concatMap collectA (windowClauseExprs sel)))
       hasGroupingCall e = case e of
         Call f | fName f == "grouping" -> True
         Subquery _ -> False
         Exists _ -> False
         _ -> any hasGroupingCall (children e)
       isAgg = selHasGroup sel || isJust (selHaving sel) || not (null aggExprs) || anyWindowAgg || any (hasGroupingCall . itemExpr) items
-  forM_ (selWhere sel) $ \w -> unless (null (collectAggregates w)) $ throwIO (sqlError "42803" "aggregate functions are not allowed in WHERE")
+  forM_ (selWhere sel) $ \w -> unless (null (collectAggregatesWith (hostAggs ctx) w)) $ throwIO (sqlError "42803" "aggregate functions are not allowed in WHERE")
   -- parameter typing follows the spec's clause order (functions.md §9.1): a WHERE function argument
   -- sees a parameter GROUP BY, the select list or HAVING typed, which this core resolves later, so
   -- those clauses are looked at first (errors there are left to their own resolution)
@@ -3433,6 +3473,18 @@ accumulate' m spec st v extra firstFold = case agName spec of
   "count" -> pure st {asCount = asCount st + (if isNull v then 0 else 1)}
   "array_agg" -> pure st {asList = asList st ++ [v]}
   _ | isNull v -> pure st
+  -- a host aggregate's strict transition (extensibility.md §4.2.3 "Folding")
+  n | Just h <- hostAggOf m n ->
+    if asCount st == 0 && isNothing (haInitial h)
+      then pure st {asValue = Just v, asCount = 1}
+      else case if asCount st == 0 then haInitial h else asValue st of
+        Nothing -> pure st {asCount = 1, asValue = Nothing}
+        Just s0 | isNull s0 -> pure st {asCount = 1, asValue = Nothing}
+        Just s0 -> do
+          chargeN m (fromIntegral (haCost h))
+          guard m
+          ns <- either (\(c, msg) -> throwIO (sqlError c msg)) pure (haStep h s0 [v] >>= hostResultCheck)
+          pure st {asCount = 1, asValue = if isNull ns then Nothing else Just ns}
   "sum" -> do
     nv <- case asValue st of
       Nothing -> firstFold (agType spec)
@@ -3531,6 +3583,22 @@ finalizeAggM m spec st0 = do
       else do
         sorted <- sortRows m (map fst (agOrder spec)) (map snd (agOrder spec)) [(ks, v, x) | (ks, v, x) <- asBuf st0]
         foldM (\acc (_, v, x) -> accumulate m spec acc v x) st0 {asBuf = []} sorted
+  case hostAggOf m (agName spec) of
+    Just h -> do
+      let state = if asCount st == 0 then haInitial h else asValue st
+      case state of
+        Just sv | not (isNull sv) -> case haFinal h of
+          Just f -> either (\(c, msg) -> throwIO (sqlError c msg)) pure (f sv >>= hostResultCheck)
+          Nothing -> pure sv
+        _ -> pure (nullOf (haResult h))
+    Nothing -> finalizeNonHost m spec st
+
+-- | A host kernel's value checked as a host function's result is (host-types.md §2.1).
+hostResultCheck :: Value -> Either (String, String) Value
+hostResultCheck v = if isHost (vType v) && not (isNull v) then hostCheck v else Right v
+
+finalizeNonHost :: Meter -> AggSpec -> AggState -> IO Value
+finalizeNonHost m spec st =
   if agName spec `elem` jsonAggregates
     then do
       -- the aggregate nests each input one level deeper (json.md §6.4)
@@ -3872,7 +3940,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
       when (hyp && length (fOrder f) /= length (fArgs f)) $ throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
       when (name == "mode" && not (null (fArgs f))) $ throwIO (undefinedFunction "function mode does not exist")
       when (name /= "mode" && not hyp && length (fArgs f) /= 1) $ throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
-      forM_ (fArgs f ++ map oExpr (fOrder f)) $ \a -> unless (null (collectAggregates a)) $ throwIO (sqlError "42803" "aggregate function calls cannot be nested")
+      forM_ (fArgs f ++ map oExpr (fOrder f)) $ \a -> unless (null (collectAggregatesWith (hostAggs ctx) a)) $ throwIO (sqlError "42803" "aggregate function calls cannot be nested")
       keys <- forM (fOrder f) $ \o -> do
         ke <- resolve r (oExpr o) Nothing >>= textIfUnknown r (oExpr o)
         sortTarget ke
@@ -3894,7 +3962,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         _ -> pure tF64
       pure (AggSpec name Nothing False filt t Nothing keys)
     Call f -> do
-      forM_ (fArgs f) $ \a -> unless (null (collectAggregates a)) $ throwIO (sqlError "42803" "aggregate function calls cannot be nested")
+      forM_ (fArgs f) $ \a -> unless (null (collectAggregatesWith (hostAggs ctx) a)) $ throwIO (sqlError "42803" "aggregate function calls cannot be nested")
       (arg, extra) <-
         if fStar f
           then do
@@ -3902,7 +3970,11 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
             pure (Nothing, Nothing)
           else case fArgs f of
             [a] | fName f /= "string_agg" && not (isObjectAgg (fName f)) && fName f `notElem` statTwo -> do
-              e <- resolve r a Nothing >>= textIfUnknown r a
+              -- an unknown argument of a host aggregate's name takes its one slot type (§4.2.3)
+              let hostSlots = [head (haArgs h) | h <- hrAggs (envHost (mEnv (qcMeter ctx))), haName h == fName f, length (haArgs h) == 1]
+              e <- case hostSlots of
+                [slot] | isBareString a && fName f `notElem` aggregateNames -> resolve r a (Just slot)
+                _ -> resolve r a Nothing >>= textIfUnknown r a
               when (fName f `elem` ["json_agg", "json_agg_strict"] && fDistinct f && tKind (exType e) == KJson) $
                 throwIO (undefinedFunction "could not identify an equality operator for type json")
               pure (Just e, Nothing)
@@ -3935,7 +4007,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         e <- resolve r fe (Just tBool)
         when (exType e /= tBool) $ throwIO (typeMismatch "argument of FILTER must be type boolean")
         pure e
-      t <- maybe (pure tI64) (\a -> aggResultType (fName f) (exType a)) arg
+      (specName, t) <- maybe (pure (fName f, tI64)) (\a -> resolveAggType (qcMeter ctx) (fName f) (exType a)) arg
       -- DISTINCT compares the argument values, so its type needs an equality operator
       when (fDistinct f) $ forM_ arg $ \a -> either throwIO pure (requireComparable (exType a))
       when (fDistinct f) $ forM_ (fOrder f) $ \o ->
@@ -3950,7 +4022,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         pure (ke, o)
       -- min/max compare under the argument's collation: a conflicted one is 42P22 (collation.md §1)
       when (fName f `elem` ["min", "max"]) $ forM_ arg $ \a -> throwR (collRequire (exColl a))
-      pure (AggSpec (fName f) arg (fDistinct f) filt t extra ords)
+      pure (AggSpec specName arg (fDistinct f) filt t extra ords)
     _ -> throwIO (sqlError "XX000" "internal: aggregate expected")
   -- an outer-column key read back under another spelling (`x` / `o.x`) is the same grouped key
   let outerSlot e = case exNode e of
@@ -4044,8 +4116,8 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
   projections <- forM items $ \it -> inParamClause pr 2 (resolveFolded pr (fullSub (itemExpr it)) Nothing)
   checkWindowClauseExprs sel (\e -> () <$ resolve gr (substitute subTable e) Nothing)
   -- a HAVING aggregate reads its own aggregate slot (the list orders items, then HAVING)
-  let itemAggs = length (concatMap (collectAggregates . itemExpr) items)
-      havingOwn h = [(a, ColName ["$agg", "a" ++ show (itemAggs + j)]) | (j, a) <- zip [0 :: Int ..] (collectAggregates h), itemAggs + j < length aggList]
+  let itemAggs = length (concatMap (collectAggregatesWith (hostAggs ctx) . itemExpr) items)
+      havingOwn h = [(a, ColName ["$agg", "a" ++ show (itemAggs + j)]) | (j, a) <- zip [0 :: Int ..] (collectAggregatesWith (hostAggs ctx) h), itemAggs + j < length aggList]
   having <- forM (selHaving sel) $ \h -> inParamClause gr 3 $ do
     e <- resolveFoldedPredicate gr (substitute (havingOwn h ++ subTable) h)
     when (exType e /= tBool) $ throwIO (typeMismatch "argument of HAVING must be type boolean")
@@ -4702,7 +4774,8 @@ resolveWindow sel r call = case call of
     -- an ordered-set or hypothetical-set aggregate as a window function is not supported (0A000)
     when (fWithinGroup f || name `elem` osaNames) $
       throwIO (featureNotSupported (name ++ " is not supported as a window function"))
-    unless (name `elem` windowFunctions || name `elem` aggregateNames) $
+    let hostNames = maybe [] (hostAggNames . envHost . mEnv) (rMeter r)
+    unless (name `elem` windowFunctions || name `elem` aggregateNames || name `elem` hostNames) $
       throwIO (sqlError "42P20" ("OVER specified, but " ++ name ++ " is not a window function nor an aggregate function"))
     -- a window key may not reference an enclosing query's column (deferred, 0A000)
     outerBefore <- readIORef (rOuterReference r)
@@ -4762,7 +4835,7 @@ resolveWindow sel r call = case call of
       pure (wfMode fr, s, e, wfExclude fr)
     args <- forM (fArgs f) $ \a -> resolve r a Nothing
     (agg, t) <-
-      if name `elem` aggregateNames
+      if name `elem` aggregateNames || name `elem` hostNames
         then do
           (arg, extra) <- case (fStar f, args) of
             (True, _) -> pure (Nothing, Nothing)
@@ -4770,9 +4843,12 @@ resolveWindow sel r call = case call of
             (_, [a, d]) -> pure (Just a, Just d)
             _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
           filt <- forM (fFilter f) $ \fe -> resolve r fe (Just tBool)
-          rt <- maybe (pure tI64) (\a -> aggResultType name (exType a)) arg
+          (specName, rt) <- case (arg, rMeter r) of
+            (Nothing, _) -> pure (name, tI64)
+            (Just a, Just m) -> resolveAggType m name (exType a)
+            (Just a, Nothing) -> (,) name <$> aggResultType name (exType a)
           when (name `elem` ["min", "max"]) $ forM_ arg $ \a -> throwR (collRequire (exColl a))
-          pure (Just (AggSpec name arg (fDistinct f) filt rt extra []), rt)
+          pure (Just (AggSpec specName arg (fDistinct f) filt rt extra []), rt)
         else do
           rt <- case name of
             _ | name `elem` ["row_number", "rank", "dense_rank", "ntile"] -> pure tI64

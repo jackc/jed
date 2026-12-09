@@ -331,6 +331,7 @@ inetRegistry =
         ]
     , hrOps = ops
     , hrGist = [gist "inet", gist "cidr"]
+    , hrAggs = []
     }
   where
     pick n as = head [f | f <- funcs, hfName f == n, hfArgs f == as]

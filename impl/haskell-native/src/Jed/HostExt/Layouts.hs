@@ -6,6 +6,7 @@ module Jed.HostExt.Layouts
   ) where
 
 import qualified Data.ByteString as B
+import Data.Bits (xor)
 import Data.Word (Word8)
 import Data.Char (isDigit, isHexDigit, digitToInt, intToDigit)
 import Jed.Decimal (decFromInteger)
@@ -204,6 +205,26 @@ operators = [HostOp "+" tOrd64 tI64 (pick "ord_add" [tOrd64, tI64])]
 pick :: String -> [SqlType] -> HostFunc
 pick n as = head [f | f <- functions, hfName f == n, hfArgs f == as]
 
+-- | The six aggregates (host-types.md §11.1), registered after everything else.
+aggregates :: [HostAgg]
+aggregates =
+  [ HostAgg "ord_sum" [tOrd64] tOrd64 tOrd64 Nothing (sumStep tOrd64 "ord64") Nothing 1
+  , HostAgg "sum" [tOrd32] tOrd64 tOrd64 (Just (asInt tOrd64 0)) (sumStep tOrd64 "ord64") Nothing 1
+  , HostAgg "lane_sumsq" [tI64] tI64 tI64 (Just (Value tI64 (DInt 0))) (\s [v] -> intResult tI64 "lane_sumsq" (intOfV s + intOfV v * intOfV v)) Nothing 1
+  , HostAgg "hex_xor" [tHex8] tHex8 tHex8 Nothing (\s [v] -> Right (Value tHex8 (DBytes (B.pack (B.zipWith xor (bytesOfV s) (bytesOfV v)))))) Nothing 1
+  , HostAgg "label_join" [tLabel] tLabel tText (Just (Value tLabel (DBytes B.empty))) joinStep (Just (\s -> Right (vText ("[" ++ U.decode (bytesOfV s) ++ "]")))) 1
+  , HostAgg "sum_until_neg" [tI64] tI64 tI64 (Just (Value tI64 (DInt 0))) (\s [v] -> if intOfV v < 0 then Right (nullOf tI64) else intResult tI64 "sum_until_neg" (intOfV s + intOfV v)) Nothing 1
+  ]
+  where
+    sumStep t name s vs = case vs of
+      [v] -> intResult t name (intOfV s + intOfV v)
+      _ -> Left ("XX000", "arity")
+    joinStep s vs = case vs of
+      [v] ->
+        let cur = bytesOfV s
+         in Right (Value tLabel (DBytes (if B.null cur then bytesOfV v else cur <> B.singleton 44 <> bytesOfV v)))
+      _ -> Left ("XX000", "arity")
+
 layoutsRegistry :: HostRegistry
 layoutsRegistry =
   HostRegistry
@@ -212,4 +233,5 @@ layoutsRegistry =
     , hrCasts = casts
     , hrOps = operators
     , hrGist = []
+    , hrAggs = aggregates
     }
