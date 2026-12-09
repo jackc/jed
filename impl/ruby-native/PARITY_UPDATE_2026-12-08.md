@@ -97,8 +97,7 @@ Before the refresh (the December 1 source against this corpus) the memory/`execu
 run passed 23,553 records and failed 3,724 across 207 files, every one a new or
 changed corpus entry or a fixture at a newer format.
 
-The process corpus and Go byte parity below ran on `3f171c024` (before the rebase; the
-rebase adds only the flat-ARRAY typing change). All 81 host-test files pass (`mise run ruby-native:test`), including the new
+All 81 host-test files pass (`mise run ruby-native:test`), including the new
 `host_types_test`, `change_notifications_test` and `user_type_keys_test`. The process
 corpus passes all 306 pairings with the Ruby, Go and Rust actors
 (`JED_PROCESS_CORES=ruby-native,go,rust`), and `mise run ruby-native:go-byte-parity`
