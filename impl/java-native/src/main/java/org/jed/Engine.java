@@ -12,18 +12,30 @@ import org.jed.storage.TreeCapacityException;
 /** Relational ownership over immutable table roots; all table access stays at the tree seam. */
 final class Engine {
     /** A stored generated column has no default; its generation expression lives in {@code generated} (generated-columns.md §6). */
-    record Column(String name, SqlType type, boolean notNull, SqlParser.Expr defaultValue, int identity, String collation, SqlParser.StoredExpression generated, boolean virtual) {
-        Column(String name, SqlType type, boolean notNull, SqlParser.Expr defaultValue, int identity, String collation, SqlParser.StoredExpression generated) { this(name, type, notNull, defaultValue, identity, collation, generated, false); }
+    /**
+     * A table column. {@code type} is always erased (domain.md §2); {@code domainType} keeps a
+     * declared domain use ({@code d} or {@code d[]}) and is what the catalog persists.
+     */
+    record Column(String name, SqlType type, boolean notNull, SqlParser.Expr defaultValue, int identity, String collation, SqlParser.StoredExpression generated, boolean virtual, SqlType domainType) {
+        Column {
+            if (domainType == null && type.hasDomain()) domainType = type;
+            if (domainType != null && !domainType.hasDomain()) domainType = null;
+            if (domainType != null) type = domainType.erased();
+        }
+        Column(String name, SqlType type, boolean notNull, SqlParser.Expr defaultValue, int identity, String collation, SqlParser.StoredExpression generated, boolean virtual) { this(name, type, notNull, defaultValue, identity, collation, generated, virtual, null); }
+        Column(String name, SqlType type, boolean notNull, SqlParser.Expr defaultValue, int identity, String collation, SqlParser.StoredExpression generated) { this(name, type, notNull, defaultValue, identity, collation, generated, false, null); }
         Column(String name, SqlType type, boolean notNull, SqlParser.Expr defaultValue, int identity, String collation) { this(name, type, notNull, defaultValue, identity, collation, null); }
         /** A virtual generated column (generated-columns.md §5): never stored, every reference reads its expansion. */
         boolean isVirtual() { return generated != null && virtual; }
+        /** The declared type: the domain use when there is one, else the type. */
+        SqlType declaredType() { return domainType == null ? type : domainType; }
         Column(String name, SqlType type, boolean notNull, SqlParser.Expr defaultValue, int identity) { this(name, type, notNull, defaultValue, identity, "C"); }
         boolean isGenerated() { return generated != null; }
-        Column withNotNull(boolean value) { return new Column(name, type, value, defaultValue, identity, collation, generated, virtual); }
-        Column withName(String value) { return new Column(value, type, notNull, defaultValue, identity, collation, generated, virtual); }
-        Column withGenerated(SqlParser.StoredExpression value) { return new Column(name, type, notNull, defaultValue, identity, collation, value, virtual && value != null); }
-        Column withType(SqlType value) { return new Column(name, value, notNull, defaultValue, identity, collation, generated, virtual); }
-        Column stored() { return virtual ? new Column(name, type, notNull, defaultValue, identity, collation, generated, false) : this; }
+        Column withNotNull(boolean value) { return new Column(name, type, value, defaultValue, identity, collation, generated, virtual, domainType); }
+        Column withName(String value) { return new Column(value, type, notNull, defaultValue, identity, collation, generated, virtual, domainType); }
+        Column withGenerated(SqlParser.StoredExpression value) { return new Column(name, type, notNull, defaultValue, identity, collation, value, virtual && value != null, domainType); }
+        Column withType(SqlType value) { return new Column(name, value, notNull, defaultValue, identity, collation, generated, virtual, null); }
+        Column stored() { return virtual ? new Column(name, type, notNull, defaultValue, identity, collation, generated, false, domainType) : this; }
         Column(String name, SqlType type, boolean notNull, SqlParser.Expr defaultValue) { this(name, type, notNull, defaultValue, 0); }
     }
     record Check(String name, SqlParser.StoredExpression expression, List<HostDependencies.Dependency> hostDependencies) {
@@ -334,7 +346,7 @@ final class Engine {
                 }
             }
             if (route.statement() instanceof SqlParser.DropType drop && snapshot.domains().containsKey("temp"))
-                for (SqlParser.Name type : drop.names()) if (snapshot.domain("temp").tables().values().stream().anyMatch(table -> table.columns().stream().anyMatch(column -> dependsOn(column.type(), name(type))))) throw new SqlException("2BP01", "type has temporary dependent columns");
+                for (SqlParser.Name type : drop.names()) if (snapshot.domain("temp").tables().values().stream().anyMatch(table -> table.columns().stream().anyMatch(column -> dependsOn(column.declaredType(), name(type))))) throw new SqlException("2BP01", "type has temporary dependent columns");
             Snapshot original = local;
             boolean includeTempViews = route.domain().equals("main") && (statement instanceof SqlParser.DropTable || statement instanceof SqlParser.DropView || statement instanceof SqlParser.DropSequence || statement instanceof SqlParser.AlterTable || statement instanceof SqlParser.AlterSequence);
             java.util.Set<String> temporaryViews = includeTempViews ? snapshot.domain("temp").views().keySet() : java.util.Set.of();
@@ -350,7 +362,15 @@ final class Engine {
                     pending = input.snapshot(); staged = pending.domain(route.domain());
                     result = new MutationResult(createFromPlan(create, staged, environment, input.result()), emptyPlan());
                 } else result = new MutationResult(createFromPlan(create, staged, environment, read(with, snapshot, args, environment.shape())), emptyPlan());
-            } else result = mutateLocal(route.statement(), local, staged, args, meter, environment, expanded.checks());
+            } else {
+                ddlTemp = route.domain().equals("main") && pending.domains().containsKey("temp") ? pending.domain("temp") : null;
+                try { result = mutateLocal(route.statement(), local, staged, args, meter, environment, expanded.checks()); } finally { ddlTemp = null; }
+            }
+            if (route.statement() instanceof SqlParser.AlterDomain renamed && renamed.action().equals("rename") && result.snapshot() != staged && pending.domains().containsKey("temp")) {
+                Snapshot temp = pending.domain("temp"); Map<String, Table> tables = new TreeMap<>(); boolean changed = false;
+                for (var entry : temp.tables().entrySet()) { Table table = DomainDdl.renameColumns(entry.getValue(), name(renamed.name()), renamed.newName()); changed |= table != entry.getValue(); tables.put(entry.getKey(), table); }
+                if (changed) pending = pending.withDomain("temp", new Snapshot(tables, temp.types(), temp.views(), temp.sequences(), temp.version(), temp.collations(), Map.of(), temp.tempActions()));
+            }
             if (route.statement() instanceof SqlParser.AlterTable alter)
                 revalidateViews(local, result.snapshot(), name(alter.table()), local.views().containsKey(name(alter.table())) ? 1 : 0, false, environment);
             else if (route.statement() instanceof SqlParser.CreateView create && create.replace() && local.views().containsKey(name(create.name())))
@@ -403,8 +423,11 @@ final class Engine {
             }
             else if (statement instanceof SqlParser.AlterTable alter) changed = alter(alter, snapshot, args, environment);
             else if (statement instanceof SqlParser.CreateType create) changed = createType(create, snapshot, environment);
-            else if (statement instanceof SqlParser.DropType drop) changed = dropType(drop, snapshot);
+            else if (statement instanceof SqlParser.DropType drop) changed = DomainDdl.withTemp(ddlTemp, () -> DomainDdl.drop(drop.names(), drop.ifExists(), drop.cascade(), false, snapshot, this));
             else if (statement instanceof SqlParser.CreateEnum create) changed = EnumDdl.create(create, snapshot);
+            else if (statement instanceof SqlParser.CreateDomain create) changed = DomainDdl.create(create, snapshot, environment);
+            else if (statement instanceof SqlParser.AlterDomain alter) changed = DomainDdl.withTemp(ddlTemp, () -> DomainDdl.alter(alter, snapshot, environment));
+            else if (statement instanceof SqlParser.DropDomain drop) changed = DomainDdl.withTemp(ddlTemp, () -> DomainDdl.drop(drop.names(), drop.ifExists(), drop.cascade(), true, snapshot, this));
             else if (statement instanceof SqlParser.AlterType alter) changed = EnumDdl.alter(alter, snapshot);
             else if (statement instanceof SqlParser.DropTable drop) changed = drop(drop, snapshot);
 
@@ -600,7 +623,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         for (SqlParser.Column syntax : command.columns()) {
             if (columns.stream().anyMatch(c -> c.name.equals(syntax.name()))) throw new SqlException("42701", "duplicate column: " + syntax.name());
             SqlType serialType = Sequences.serialType(syntax.type());
-            SqlType type = serialType == null ? resolver.type(syntax.type()) : serialType;
+            SqlType type = serialType == null ? resolver.declaredType(syntax.type()) : serialType;
             storable(type);
             if (syntax.collation() != null) { if (!CollationDerivation.collatable(type)) throw SqlException.typeMismatch("COLLATE requires text or text array"); snapshot = snapshot.useCollation(storageDatabase().environment().collation(syntax.collation())); }
             boolean notNull = serialType != null; SqlParser.Expr defaultValue = null; SqlParser.StoredExpression generation = null; boolean virtual = false;
@@ -617,7 +640,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             }
             if (serialType != null || syntax.identity() != null) {
                 if (defaultValue != null || serialType != null && syntax.identity() != null) throw new SqlException("42601", "multiple defaults for serial column");
-                if (!type.isInteger()) throw new SqlException("22023", "identity column must have integer type");
+                if (!type.isInteger() || type.hasDomain()) throw new SqlException("22023", "identity column type must be smallint, integer, or bigint");
                 String sequenceName = syntax.identity() == null || syntax.identity().sequenceName() == null ? Sequences.autoName(snapshot, name, syntax.name(), "seq", reservedNames) : syntax.identity().sequenceName();
                 if (sequenceName.startsWith("jed_") && syntax.identity() != null && syntax.identity().sequenceName() != null) throw new SqlException("42939", "reserved sequence name");
                 if (sequenceName.equals(name) || relationTaken(snapshot, sequenceName)) throw new SqlException("42P07", "sequence name already exists");
@@ -903,8 +926,8 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                     if (old.identity() != 0 && List.of("set_default", "drop_default", "drop_not_null").contains(action.action())) throw new SqlException("42601", "identity column cannot change its default or nullability");
                     if (old.isGenerated() && List.of("set_default", "drop_default").contains(action.action())) throw new SqlException("42601", "column \"" + old.name() + "\" of relation \"" + table.name() + "\" is a generated column");
                     Column replacement = switch (action.action()) {
-                        case "set_default" -> new Column(old.name(), old.type(), old.notNull(), defaultValue(action.expression(), old.type(), environment), old.identity(), old.collation());
-                        case "drop_default" -> new Column(old.name(), old.type(), old.notNull(), null, old.identity(), old.collation());
+                        case "set_default" -> new Column(old.name(), old.declaredType(), old.notNull(), defaultValue(action.expression(), old.declaredType(), environment), old.identity(), old.collation());
+                        case "drop_default" -> new Column(old.name(), old.declaredType(), old.notNull(), null, old.identity(), old.collation());
                         case "set_not_null" -> old.withNotNull(true);
                         case "drop_not_null" -> {
                             for (int key : table.primaryKey()) if (key == index) throw new SqlException("42P16", "primary key column cannot drop NOT NULL");
@@ -986,10 +1009,10 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                         conversions.add(row -> { List<SqlValue> values = new ArrayList<>(row); values.add(slot); return values; });
                     } else if (column.isGenerated()) {
                         ScalarPlan.Frame generationFrame = new ScalarPlan.Frame();
-                        ScalarPlan.Expression generation = assignment(environment.resolver(before.rawBindings(null), generationFrame), column.generated(), column.type());
+                        ScalarPlan.Expression generation = assignment(environment.resolver(before.rawBindings(null), generationFrame), column.generated(), column.declaredType());
                         conversions.add(row -> { List<SqlValue> values = LazyRow.copy(row); generationFrame.values = row; values.add(generation.run(environment.meter())); return values; });
                     } else {
-                        ScalarPlan.Expression value = assignment(environment.resolver(), defaultOf(column, environment), column.type());
+                        ScalarPlan.Expression value = assignment(environment.resolver(), defaultOf(column, environment), column.declaredType());
                         conversions.add(row -> { List<SqlValue> values = LazyRow.copy(row); values.add(value.run(environment.meter())); return values; });
                     }
                     table = rewritten; rewriteRows = true;
@@ -1056,8 +1079,8 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                         && GeneratedColumns.references(table, columns.get(c).generated(), environment)[index])
                         throw new SqlException("0A000", "cannot alter type of a column used by a generated column");
 
-                    SqlType type = environment.resolver().type(action.type()); storable(type);
-                    if (old.identity() != 0 && !type.isInteger()) throw new SqlException("22023", "identity column must have integer type");
+                    SqlType type = environment.resolver().declaredType(action.type()); storable(type);
+                    if (old.identity() != 0 && (!type.isInteger() || type.hasDomain())) throw new SqlException("22023", "identity column must have integer type");
                     if (old.isVirtual()) GeneratedColumns.checkVirtualType(old.name(), type);
                     if (old.isGenerated()) {
                         StoredDefinitions.require(old.generated(), "generation expression of column \"" + old.name() + "\" of table \"" + table.name() + "\"");
@@ -1070,7 +1093,13 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                     SqlParser.Expr input = action.expression() == null ? new SqlParser.Name(List.of(old.name())) : action.expression();
                     ScalarPlan.Expression conversion = old.isVirtual() ? ScalarPlan.constant(SqlValue.nullValue(type)) : resolver.resolve(new SqlParser.Cast(input, action.type()), type);
                     SqlParser.Expr defaultExpression = old.defaultValue();
-                    if (defaultExpression instanceof SqlParser.StoredValue value) defaultExpression = new SqlParser.StoredValue(environment.resolver().resolve(new SqlParser.Cast(value, action.type()), type).run(environment.meter()));
+                    if (defaultExpression instanceof SqlParser.StoredValue value && type.hasDomain()) {
+                        // A domain column's default is an expression (format.md), checked when applied, not here (domain.md §4).
+                        SqlValue converted = SqlCasts.cast(value.value(), type.erased());
+                        String text = converted.isNull() ? "NULL" : converted.type().isNumeric() || converted.type() == SqlType.BOOLEAN ? converted.toString() : "'" + SqlCasts.cast(converted, SqlType.TEXT).asText().replace("'", "''") + "'";
+                        defaultExpression = CatalogCodec.storedExpression(text, "default");
+                    }
+                    else if (defaultExpression instanceof SqlParser.StoredValue value) defaultExpression = new SqlParser.StoredValue(environment.resolver().resolve(new SqlParser.Cast(value, action.type()), type).run(environment.meter()));
                     else if (defaultExpression != null) {
                         defaultExpression = defaultValue(defaultExpression, type, environment);
                         // An expression default is kept as cast ( old as type ), in the canonical token
@@ -1120,12 +1149,12 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                         if (action.action().equals("drop_identity")) {
                             for (View view : snapshot.views().values()) if (view.dependencies().stream().anyMatch(dep -> dep.kind() == 2 && dep.name().equals(sequenceName))) throw new SqlException("2BP01", "identity sequence has dependent view");
                             snapshot = snapshot.dropSequence(sequenceName);
-                            columns.set(index, new Column(column.name(), column.type(), column.notNull(), null, 0, column.collation()));
+                            columns.set(index, new Column(column.name(), column.declaredType(), column.notNull(), null, 0, column.collation()));
                         } else {
                             List<SqlParser.SequenceOption> options = new ArrayList<>(action.sequenceOptions()); options.add(sequenceType(column.type()));
                             Sequence edited = Sequences.definition(sequenceName, sequence, options, environment.resolver());
                             snapshot = snapshot.putSequence(edited); environment.sequences().install(mutationDomain, edited);
-                            columns.set(index, new Column(column.name(), column.type(), column.notNull(), column.defaultValue(), action.generated() == null ? column.identity() : action.generated() ? 2 : 1, column.collation()));
+                            columns.set(index, new Column(column.name(), column.declaredType(), column.notNull(), column.defaultValue(), action.generated() == null ? column.identity() : action.generated() ? 2 : 1, column.collation()));
                         }
                     }
                     table = new Table(table.name(), columns, table.primaryKey(), table.unique(), table.rows(), table.nextRowId(), table.checks(), table.indexes(), table.foreignKeys(), table.exclusions(), table.statistics());
@@ -1333,7 +1362,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 List<Column> columns = new ArrayList<>(); boolean changed = false;
                 for (Column column : table.columns()) {
                     SqlParser.Expr value = Sequences.renameReferences(column.defaultValue(), name, newName); changed |= value != column.defaultValue();
-                    columns.add(new Column(column.name(), column.type(), column.notNull(), value, column.identity(), column.collation()));
+                    columns.add(new Column(column.name(), column.declaredType(), column.notNull(), value, column.identity(), column.collation()));
                 }
                 if (changed) snapshot = snapshot.put(new Table(table.name(), columns, table.primaryKey(), table.unique(), table.rows(), table.nextRowId(), table.checks(), table.indexes(), table.foreignKeys(), table.exclusions(), table.statistics()));
             }
@@ -1767,6 +1796,9 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 && (dependency.name().equals(start) || viewCycle(snapshot, start, dependency.name(), visited))) return true;
         return false;
     }
+    /** The temporary domain while a main-domain DDL statement runs (domain.md §5, §6), else null. */
+    private Snapshot ddlTemp;
+    Snapshot dropViews(List<String> names, Snapshot snapshot) { return dropView(new SqlParser.DropView(names.stream().map(n -> new SqlParser.Name(List.of(n))).toList(), false, true), snapshot); }
     private Snapshot dropView(SqlParser.DropView command, Snapshot snapshot) {
         java.util.Set<String> drops = new java.util.HashSet<>();
         for (SqlParser.Name syntax : command.names()) {
@@ -1799,7 +1831,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 if (constraint.kind().equals("not_null")) notNull = true;
                 else if (!constraint.kind().equals("null")) throw unsupported("composite field constraint");
             }
-            fields.add(new SqlType.Field(column.name(), resolver.type(column.type()), notNull));
+            fields.add(new SqlType.Field(column.name(), resolver.declaredType(column.type()), notNull));
         }
         SqlType type = SqlType.composite(name, fields);
         if (compositeDepth(type) > 32) throw new SqlException("54001", "composite nesting exceeds 32");
@@ -1817,7 +1849,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         if (type.kind() == SqlType.Kind.DOMAIN) return type.definition() != null && dependsOn(type.definition().base(), name);
         if (type.kind() != SqlType.Kind.COMPOSITE) return false;
         if (type.name().equals(name)) return true;
-        return type.fields().stream().anyMatch(field -> dependsOn(field.type(), name));
+        return type.fields().stream().anyMatch(field -> dependsOn(field.declaredType(), name));
     }
     private Snapshot dropType(SqlParser.DropType command, Snapshot snapshot) {
         for (SqlParser.Name syntax : command.names()) {
@@ -1888,9 +1920,9 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 Column c = table.columns.get(targets[i]);
                 boolean generated = syntax.get(i) instanceof SqlParser.Default || c.identity() != 0 && "user".equals(command.overriding());
                 if (c.identity() == 2 && !generated && !"system".equals(command.overriding())) throw new SqlException("428C9", "cannot insert explicit value in GENERATED ALWAYS column");
-                expressions.set(targets[i], assignment(resolver, generated ? defaultOf(c, environment) : syntax.get(i), c.type));
+                expressions.set(targets[i], assignment(resolver, generated ? defaultOf(c, environment) : syntax.get(i), c.declaredType()));
             }
-            for (int i = 0; i < expressions.size(); i++) if (expressions.get(i) == null) expressions.set(i, assignment(resolver, defaultOf(table.columns.get(i), environment), table.columns.get(i).type));
+            for (int i = 0; i < expressions.size(); i++) if (expressions.get(i) == null) expressions.set(i, assignment(resolver, defaultOf(table.columns.get(i), environment), table.columns.get(i).declaredType()));
             inputs.add(expressions);
         }
         try (RowSpool candidates = new RowSpool(table.types(), 0, null, command.query() == null ? null : meter.memory()); IndexMutation indexes = new IndexMutation(table, environment, session.workMem(), storageDatabase().scratchDirectory()).insertOnly();
@@ -1908,11 +1940,11 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                         Column column = table.columns.get(targets[c]); boolean generated = column.identity() != 0 && "user".equals(command.overriding());
                         if (column.identity() == 2 && !generated && !"system".equals(command.overriding())) throw new SqlException("428C9", "cannot insert explicit value in GENERATED ALWAYS column");
                         SqlParser.Literal literal = generated ? null : AssignmentSources.stringLiteral(command.query(), c);
-                        projection.set(targets[c], generated ? assignment(resolver, defaultOf(column, environment), column.type())
+                        projection.set(targets[c], generated ? assignment(resolver, defaultOf(column, environment), column.declaredType())
                             : literal != null && AssignmentSources.stringNative(column.type()) ? ScalarPlan.constant(SqlCasts.literal(literal.text(), column.type(), meter))
-                            : assignment(sourceResolver, new SqlParser.Name(List.of("column" + c)), column.type()));
+                            : assignment(sourceResolver, new SqlParser.Name(List.of("column" + c)), column.declaredType()));
                     }
-                    for (int c = 0; c < projection.size(); c++) if (projection.get(c) == null) projection.set(c, assignment(resolver, defaultOf(table.columns.get(c), environment), table.columns.get(c).type));
+                    for (int c = 0; c < projection.size(); c++) if (projection.get(c) == null) projection.set(c, assignment(resolver, defaultOf(table.columns.get(c), environment), table.columns.get(c).declaredType()));
                     Row row;
                     while ((row = source.next(meter)) != null) {
                         frame.values = row.values();
@@ -1978,7 +2010,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             }
             targets.add(column);
             if (c.identity() == 2 && !(assignment.expression() instanceof SqlParser.Default)) throw new SqlException("428C9", "GENERATED ALWAYS column can only be updated to DEFAULT");
-            assignments.add(assignment(resolver, assignment.expression() instanceof SqlParser.Default ? defaultOf(c, environment) : assignment.expression(), c.type));
+            assignments.add(assignment(resolver, assignment.expression() instanceof SqlParser.Default ? defaultOf(c, environment) : assignment.expression(), c.declaredType()));
         }
         boolean[] assignedColumns = new boolean[table.columns.size()];
         for (int target : targets) assignedColumns[target] = true;
@@ -2399,7 +2431,28 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         for (SqlParser.Item item : select.items()) literals.add(item.expression() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING);
         return literals;
     }
-    static ScalarPlan.Expression assignment(ScalarPlan.Resolver resolver, SqlParser.Expr syntax, SqlType target) {
+    /** The placeholder {@link #defaultOf} gives a column with no default of its own: its domain's default, else NULL (domain.md §4). */
+    static final SqlParser.Literal DOMAIN_DEFAULT = new SqlParser.Literal(Lexer.Kind.WORD, "null");
+    /**
+     * An assignment of {@code syntax} to a slot declared {@code declared}: the assignment conversion to
+     * the erased type, then the declared type's domain check plan, if any (domain.md §3, §4).
+     */
+    static ScalarPlan.Expression assignment(ScalarPlan.Resolver resolver, SqlParser.Expr syntax, SqlType declared) {
+        SqlType target = declared.erased();
+        QueryEnvironment environment = resolver.environment();
+        DomainChecks.Plan plan = environment == null ? null : DomainChecks.plan(declared, environment);
+        if (syntax == DOMAIN_DEFAULT && declared.domain() != null && environment != null) {
+            SqlParser.StoredExpression inherited = DomainChecks.chain(declared.domain(), environment).getFirst().defaultValue();
+            if (inherited != null) {
+                StoredDefinitions.require(inherited, "default of domain \"" + declared.domain() + "\"");
+                syntax = inherited;
+            }
+        }
+        ScalarPlan.Expression base = baseAssignment(resolver, syntax, target);
+        if (plan == null) return base;
+        return new ScalarPlan.Expression(target, meter -> { SqlValue value = base.run(meter); plan.apply(value, meter); return value; }, false, base.collation());
+    }
+    private static ScalarPlan.Expression baseAssignment(ScalarPlan.Resolver resolver, SqlParser.Expr syntax, SqlType target) {
         SqlParser.Expr unwrapped = DefaultExpression.unwrap(syntax);
         SqlType context = target.isComposite() && !(unwrapped instanceof SqlParser.RowConstructor || unwrapped instanceof SqlParser.Literal || unwrapped instanceof SqlParser.Parameter) ? null : target;
         // A char(n)[] target reads its source unbounded, then pads each element or traps 22001 (bpchar.md §3).
@@ -2432,7 +2485,10 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             return SqlCasts.assign(value, target, meter);
         }, source.constant());
     }
-    static SqlParser.Expr defaultOf(Column column) { return column.defaultValue == null ? new SqlParser.Literal(Lexer.Kind.WORD, "null") : column.defaultValue; }
+    static SqlParser.Expr defaultOf(Column column) {
+        if (column.defaultValue != null) return column.defaultValue;
+        return column.domainType() != null && column.domainType().domain() != null ? DOMAIN_DEFAULT : new SqlParser.Literal(Lexer.Kind.WORD, "null");
+    }
     /** A column DEFAULT as a statement resolves it: folded (planner.md §3.7), never in what is stored. */
     static SqlParser.Expr defaultOf(Column column, QueryEnvironment environment) { return ConstantFolding.stored(defaultOf(column), environment); }
     private static ScalarPlan.Expression predicate(ScalarPlan.Resolver resolver, SqlParser.Expr syntax) {

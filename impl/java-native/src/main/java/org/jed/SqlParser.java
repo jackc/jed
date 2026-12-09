@@ -11,7 +11,7 @@ import java.util.HashMap;
 
 /** Syntax only: no value evaluation or host-dependent coercion during parsing. */
 final class SqlParser {
-    sealed interface Statement permits Analyze, Merge, Reindex, CreateSequence, AlterSequence, DropSequence, Select, Values, CreateTable, DropTable, CreateView, DropView, CreateType, DropType, CreateEnum, AlterType, Insert, Update, Delete, Transaction, CreateIndex, DropIndex, AlterTable, Explain, SetOperation, QueryTail, With, RefreshMatview {}
+    sealed interface Statement permits Analyze, Merge, Reindex, CreateSequence, AlterSequence, DropSequence, Select, Values, CreateTable, DropTable, CreateView, DropView, CreateType, DropType, CreateEnum, AlterType, Insert, Update, Delete, Transaction, CreateIndex, DropIndex, AlterTable, Explain, SetOperation, QueryTail, With, RefreshMatview, CreateDomain, AlterDomain, DropDomain {}
     record Analyze(Name table, List<String> columns) implements Statement { Analyze { columns = List.copyOf(columns); } }
     sealed interface Expr permits Extrema, JsonSql, Window, ColumnSlot, Literal, Name, Parameter, Unary, Binary, Cast, Call, Conditional, Star, Default, StoredValue, StoredExpression, UnparsedExpression, Subquery, Exists, In, Between, Quantified, ArrayConstructor, RowConstructor, Access, Field, Collate, NamedArgument, Assigned {}
     /** A virtual generated column's coerced expansion (generated-columns.md §5.2): {@code value} assigned to {@code type}. Never parsed. */
@@ -167,6 +167,15 @@ final class SqlParser {
     record DropSequence(List<Name> names, boolean ifExists, boolean cascade) implements Statement { DropSequence { names = List.copyOf(names); } }
     record CreateType(Name name, List<Column> fields) implements Statement { CreateType { fields = List.copyOf(fields); } }
     record DropType(List<Name> names, boolean ifExists, boolean cascade) implements Statement { DropType { names = List.copyOf(names); } }
+    /** A CREATE DOMAIN / ALTER DOMAIN ADD constraint: kind not_null or check (domain.md §1). */
+    record DomainConstraint(String name, String kind, StoredExpression check, boolean notValid) {}
+    /** CREATE DOMAIN name [AS] base [COLLATE c] [DEFAULT e] [constraints] (domain.md §1). */
+    record CreateDomain(Name name, TypeName base, String collation, StoredExpression defaultValue, List<DomainConstraint> constraints) implements Statement {
+        CreateDomain { constraints = List.copyOf(constraints); }
+    }
+    /** ALTER DOMAIN (domain.md §5); {@code action} names the form. */
+    record AlterDomain(Name name, String action, DomainConstraint constraint, StoredExpression defaultValue, String target, String newName, boolean ifExists) implements Statement {}
+    record DropDomain(List<Name> names, boolean ifExists, boolean cascade) implements Statement { DropDomain { names = List.copyOf(names); } }
     /** CREATE TYPE name AS ENUM (labels…) (enum.md §1). */
     record CreateEnum(Name name, List<String> labels) implements Statement { CreateEnum { labels = List.copyOf(labels); } }
     /** ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'label' [BEFORE | AFTER 'neighbor'] (enum.md §1.1); {@code action} names any other form (0A000). */
@@ -749,6 +758,7 @@ final class SqlParser {
         if (take("table")) return createTable(temporary);
         if (temporary) throw syntax("expected TABLE after TEMP");
         if (take("sequence")) { boolean exists = ifNotExists(); Name name = name(); return new CreateSequence(name, exists, sequenceOptions(false)); }
+        if (take("domain")) return createDomain();
         if (take("type")) {
             Name name = name(); expect("as");
             if (take("enum")) {
@@ -773,6 +783,56 @@ final class SqlParser {
         String definition = SqlTokens.render(tokens.subList(start, at)); boolean withData = true;
         if (take("with")) { withData = !take("no"); expect("data"); }
         return new CreateView(name, false, false, ifNotExists, columns, query, definition, 0, List.of(), true, withData);
+    }
+    private CreateDomain createDomain() {
+        Name name = name(); take("as"); TypeName base = typeName();
+        String collation = null; StoredExpression defaultValue = null; List<DomainConstraint> constraints = new ArrayList<>();
+        boolean sawNull = false, sawNotNull = false;
+        while (true) {
+            if (take("collate")) { if (collation != null) throw syntax("multiple COLLATE clauses not allowed"); collation = identifier(); continue; }
+            if (take("default")) { if (defaultValue != null) throw syntax("multiple default expressions"); defaultValue = storedExpression(); continue; }
+            String constraintName = take("constraint") ? identifier() : null;
+            if (take("not")) {
+                expect("null");
+                if (sawNull) throw syntax("conflicting NULL/NOT NULL constraints");
+                if (sawNotNull) throw new SqlException("42P17", "redundant NOT NULL constraint definition");
+                sawNotNull = true; constraints.add(new DomainConstraint(constraintName, "not_null", null, false)); continue;
+            }
+            if (take("null")) { if (sawNotNull) throw syntax("conflicting NULL/NOT NULL constraints"); sawNull = true; continue; }
+            if (take("check")) { expect("("); StoredExpression check = storedExpression(); expect(")"); constraints.add(new DomainConstraint(constraintName, "check", check, false)); continue; }
+            if (constraintName != null) throw syntax("expected a domain constraint");
+            break;
+        }
+        return new CreateDomain(name, base, collation, defaultValue, constraints);
+    }
+    private AlterDomain alterDomain() {
+        Name name = name();
+        if (take("set")) {
+            if (take("default")) return new AlterDomain(name, "set_default", null, storedExpression(), null, null, false);
+            if (take("not")) { expect("null"); return new AlterDomain(name, "set_not_null", null, null, null, null, false); }
+            expect("schema"); identifier(); return new AlterDomain(name, "unsupported", null, null, null, null, false);
+        }
+        if (take("drop")) {
+            if (take("default")) return new AlterDomain(name, "drop_default", null, null, null, null, false);
+            if (take("not")) { expect("null"); return new AlterDomain(name, "drop_not_null", null, null, null, null, false); }
+            expect("constraint"); boolean exists = ifExists(); String target = identifier(); if (!take("cascade")) take("restrict");
+            return new AlterDomain(name, "drop_constraint", null, null, target, null, exists);
+        }
+        if (take("add")) {
+            String constraintName = take("constraint") ? identifier() : null;
+            String kind; StoredExpression check = null;
+            if (take("not")) { expect("null"); kind = "not_null"; }
+            else { expect("check"); expect("("); check = storedExpression(); expect(")"); kind = "check"; }
+            boolean notValid = false; if (take("not")) { expect("valid"); notValid = true; }
+            return new AlterDomain(name, "add", new DomainConstraint(constraintName, kind, check, notValid), null, null, null, false);
+        }
+        if (take("validate")) { expect("constraint"); return new AlterDomain(name, "validate", null, null, identifier(), null, false); }
+        if (take("rename")) {
+            if (take("constraint")) { String target = identifier(); expect("to"); return new AlterDomain(name, "rename_constraint", null, null, target, identifier(), false); }
+            expect("to"); return new AlterDomain(name, "rename", null, null, null, identifier(), false);
+        }
+        if (take("owner")) { expect("to"); identifier(); return new AlterDomain(name, "unsupported", null, null, null, null, false); }
+        throw syntax("unknown ALTER DOMAIN form");
     }
     private CreateView createView(boolean temporary, boolean replace, boolean recursive) {
         boolean ifNotExists = ifNotExists();
@@ -973,6 +1033,12 @@ final class SqlParser {
         expect("default"); return "set_default";
     }
     private Statement drop() {
+        if (take("domain")) {
+            boolean exists = ifExists(); List<Name> names = new ArrayList<>();
+            do { names.add(name()); } while (take(","));
+            boolean cascade = take("cascade"); if (!cascade) take("restrict");
+            return new DropDomain(names, exists, cascade);
+        }
         boolean materialized = take("materialized"); if (materialized) expect("view");
         boolean sequence = !materialized && take("sequence"), type = !sequence && !materialized && take("type"), table = !sequence && !type && !materialized && take("table"), view = materialized || !sequence && !type && !table && take("view");
         if (!sequence && !table && !type && !view && !take("index")) throw new SqlException("0A000", "DROP object kind is not implemented yet");
@@ -1142,6 +1208,7 @@ final class SqlParser {
     }
     private String stringLiteral() { if (peek().kind() != Lexer.Kind.STRING) throw syntax("expected a string literal"); return tokens.get(at++).text(); }
     private Statement alter() {
+        if (take("domain")) return alterDomain();
         if (take("type")) {
             Name name = name();
             if (take("add")) {

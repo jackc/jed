@@ -103,7 +103,7 @@ final class Upsert implements AutoCloseable {
             if (column.identity() == 2 && !(assignment.expression() instanceof SqlParser.Default)) throw new SqlException("428C9", "GENERATED ALWAYS column can only be updated to DEFAULT");
             SqlParser.Expr value = assignment.expression() instanceof SqlParser.Default ? Engine.defaultOf(column, environment) : assignment.expression();
             if (label.equals("excluded")) ambiguous(value);
-            targets.add(ordinal); assignments.add(Engine.assignment(resolver, value, column.type()));
+            targets.add(ordinal); assignments.add(Engine.assignment(resolver, value, column.declaredType()));
         }
         boolean[] assigned = new boolean[table.columns().size()];
         for (int target : targets) assigned[target] = true;

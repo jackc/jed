@@ -385,7 +385,7 @@ final class ForeignKeys {
             PersistentTree tree = child.rows(), replacements = PersistentTree.empty(database.pageSize(), new TableLeafCodec(child.types(), child.primaryKey()), database.pageCodec());
             Engine.CheckEvaluator checks = new Engine.CheckEvaluator(child, environment);
             List<ScalarPlan.Expression> defaults = new ArrayList<>();
-            if (key.onDelete() == 4 || key.onUpdate() == 4) for (int ordinal : key.local()) defaults.add(Engine.assignment(environment.resolver(), Engine.defaultOf(child.columns().get(ordinal), environment), child.columns().get(ordinal).type()));
+            if (key.onDelete() == 4 || key.onUpdate() == 4) for (int ordinal : key.local()) defaults.add(Engine.assignment(environment.resolver(), Engine.defaultOf(child.columns().get(ordinal), environment), child.columns().get(ordinal).declaredType()));
             Batch generated = new Batch(child, database, environment, workMem, snapshot); closure.owned.add(generated);
             List<SqlType> parentTypes = key.referenced().stream().map(i -> original.columns().get(i).type()).toList();
             try (HashRows mappings = new HashRows(database.scratchDirectory(), workMem, meter.memory(), parentTypes.size() + 1);

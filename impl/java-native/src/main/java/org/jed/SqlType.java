@@ -16,9 +16,23 @@ public final class SqlType {
         DOMAIN
     }
 
-    public record Field(String name, SqlType type, boolean notNull) {
+    /**
+     * A composite field. {@code type} is always erased (domain.md §2); {@code domainType} keeps the
+     * declared domain use when there is one, and is not part of equality.
+     */
+    public record Field(String name, SqlType type, boolean notNull, SqlType domainType) {
         public Field(String name, SqlType type) { this(name, type, false); }
-        public Field { SqlText.validate(name); Objects.requireNonNull(type, "type"); }
+        public Field(String name, SqlType type, boolean notNull) { this(name, type, notNull, null); }
+        public Field {
+            SqlText.validate(name); Objects.requireNonNull(type, "type");
+            if (domainType == null && type.hasDomain()) domainType = type;
+            if (domainType != null && !domainType.hasDomain()) domainType = null;
+            if (domainType != null) type = domainType.erased();
+        }
+        /** The declared type: the domain use when there is one, else the type. */
+        SqlType declaredType() { return domainType == null ? type : domainType; }
+        @Override public boolean equals(Object other) { return other instanceof Field f && name.equals(f.name) && type.equals(f.type) && notNull == f.notNull; }
+        @Override public int hashCode() { return Objects.hash(name, type, notNull); }
     }
 
     public static final SqlType UNKNOWN = scalar(Kind.UNKNOWN);
@@ -55,6 +69,8 @@ public final class SqlType {
     private final String domain;
     /** A DOMAIN catalog entry's definition. */
     private final DomainDefinition definition;
+    /** For an annotated type, the same type without its top-level annotation (kept canonical for identity tests). */
+    private final SqlType bare;
 
     private SqlType(Kind kind, int precision, int scale, int maxLength,
                     SqlType element, String name, List<Field> fields) {
@@ -62,6 +78,12 @@ public final class SqlType {
     }
     private SqlType(Kind kind, int precision, int scale, int maxLength,
                     SqlType element, String name, List<Field> fields, EnumLabels labels, String domain, DomainDefinition definition) {
+        this(kind, precision, scale, maxLength, element, name, fields, labels, domain, definition,
+            domain == null ? null : new SqlType(kind, precision, scale, maxLength, element, name, fields, labels, null, definition, null));
+    }
+    private SqlType(Kind kind, int precision, int scale, int maxLength,
+                    SqlType element, String name, List<Field> fields, EnumLabels labels, String domain, DomainDefinition definition, SqlType bare) {
+        this.bare = bare;
         this.kind = kind;
         this.precision = precision;
         this.scale = scale;
@@ -90,13 +112,13 @@ public final class SqlType {
     String domain() { return domain; }
     /** This type as a Direct use of domain {@code name}. */
     SqlType withDomain(String name) {
-        return new SqlType(kind, precision, scale, maxLength, element, this.name, fields, labels, name, definition);
+        return new SqlType(kind, precision, scale, maxLength, element, this.name, fields, labels, name, definition, erased());
     }
     /** The type with every domain annotation removed at its top level and on array elements (domain.md §2). */
     SqlType erased() {
-        if (domain == null && (kind != Kind.ARRAY || !element.hasDomain())) return this;
-        SqlType bare = kind == Kind.ARRAY ? array(element.erased()) : new SqlType(kind, precision, scale, maxLength, element, name, fields, labels, null, definition);
-        return bare;
+        if (domain != null) return bare;
+        if (kind != Kind.ARRAY || !element.hasDomain()) return this;
+        return array(element.erased());
     }
     /** This type with every use of enum {@code replacement}'s name re-resolved to it (enum.md §4). */
     SqlType replacingEnum(SqlType replacement) {
@@ -108,12 +130,34 @@ public final class SqlType {
             }
             case COMPOSITE, RECORD -> {
                 List<Field> next = new java.util.ArrayList<>(); boolean changed = false;
-                for (Field field : fields) { SqlType type = field.type().replacingEnum(replacement); changed |= type != field.type(); next.add(new Field(field.name(), type, field.notNull())); }
+                for (Field field : fields) { SqlType type = field.declaredType().replacingEnum(replacement); changed |= type != field.declaredType(); next.add(new Field(field.name(), type, field.notNull())); }
                 return changed ? new SqlType(kind, precision, scale, maxLength, element, name, next, labels, domain, definition) : this;
             }
             case DOMAIN -> {
                 DomainDefinition d = definition; SqlType base = d.base().replacingEnum(replacement);
                 return base == d.base() ? this : domainDefinition(new DomainDefinition(d.name(), base, d.notNullName(), d.defaultValue(), d.collation(), d.checks()));
+            }
+            default -> { return this; }
+        }
+    }
+    /** This type with every reference to domain {@code from} renamed {@code to} (domain.md §5 RENAME TO). */
+    SqlType renamingDomain(String from, String to) {
+        if (domain != null) {
+            SqlType inner = bare.renamingDomain(from, to);
+            String renamed = domain.equals(from) ? to : domain;
+            return inner == bare && renamed.equals(domain) ? this : inner.withDomain(renamed);
+        }
+        switch (kind) {
+            case ARRAY -> { SqlType next = element.renamingDomain(from, to); return next == element ? this : array(next); }
+            case COMPOSITE -> {
+                List<Field> next = new java.util.ArrayList<>(); boolean changed = false;
+                for (Field field : fields) { SqlType type = field.declaredType().renamingDomain(from, to); changed |= type != field.declaredType(); next.add(new Field(field.name(), type, field.notNull())); }
+                return changed ? composite(name, next) : this;
+            }
+            case DOMAIN -> {
+                DomainDefinition d = definition; SqlType base = d.base().renamingDomain(from, to);
+                if (base == d.base() && !d.name().equals(from)) return this;
+                return domainDefinition(new DomainDefinition(d.name().equals(from) ? to : d.name(), base, d.notNullName(), d.defaultValue(), d.collation(), d.checks()));
             }
             default -> { return this; }
         }

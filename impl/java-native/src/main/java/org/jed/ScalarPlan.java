@@ -400,54 +400,13 @@ final class ScalarPlan implements QueryPlan {
                 return constant(value);
             }
             if (syntax instanceof SqlParser.Cast cast) {
-                SqlType target = type(cast.target());
-                if (target == SqlType.DATE && cast.value() instanceof SqlParser.Literal text && text.kind() == Lexer.Kind.STRING && Temporal.clockDate(text.text())) return Temporal.dateLiteral(text.text());
-                if (target.isComposite() && cast.value() instanceof SqlParser.RowConstructor row) {
-                    Expression value = CompositeExpressions.constructor(row, target, this, true);
-                    // Each scalar field takes an explicit cast, free when it folds (planner.md §3.7).
-                    long casts = CompositeExpressions.fieldCasts(row, target, this);
-                    return new Expression(target, meter -> { if (casts != 0) { meter.charge(casts * Costs.OPERATOR_EVAL); meter.guard(); } return value.run(meter); }, value.constant());
-                }
-                // A bind parameter cast to a non-numeric, non-boolean scalar declares the parameter's
-                // type (api.md §5): the parameter is the operand itself, with no cast node to charge.
-                if (cast.value() instanceof SqlParser.Parameter bound && bound.index() <= arguments.length && (target.equals(SqlType.TEXT) || switch (target.kind()) {
-                        case BYTEA, UUID, JSON, JSONB, JSONPATH, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL -> true;
-                        default -> false; })) {
-                    Expression parameter = resolve(cast.value(), target);
-                    if (parameter.type.equals(target)) return parameter;
-                    if (!SqlCasts.allowed(parameter.type, target)) throw new SqlException(target == SqlType.JSONPATH ? "42846" : "42804", "cannot cast " + parameter.type + " to " + target);
-                    SqlValue source = arguments[bound.index() - 1];
-                    return constant(source.isNull() ? SqlValue.nullValue(target) : SqlCasts.cast(source, target));
-                }
-                SqlType inputContext = target.isInteger() || unknown(cast.value()) || target.kind() == SqlType.Kind.ARRAY && cast.value() instanceof SqlParser.ArrayConstructor array && ArrayExpressions.needsContext(array) ? target
-                    : target == SqlType.BOOLEAN && integerLiteral(cast.value()) ? SqlType.I32 : null;
-                Expression operand = resolve(cast.value(), inputContext);
-                if (unknown(cast.value())) {
-                    SqlValue value = SqlValue.nullValue(target);
-                    if (target.kind() == SqlType.Kind.ARRAY || target.kind() == SqlType.Kind.RANGE || target.isComposite() || target.kind() == SqlType.Kind.TEXT || target == SqlType.JSONPATH) return constant(value);
-                    return new Expression(target, meter -> { meter.operation(); return value; }, true);
-                }
-                if ((target.kind() == SqlType.Kind.RANGE || target.kind() == SqlType.Kind.ARRAY) && operand.type.equals(target)) return operand;
-                if (operand.type.kind() == SqlType.Kind.RECORD && target.kind() == SqlType.Kind.COMPOSITE || !SqlCasts.allowed(operand.type, target) && (operand.type.isComposite() || target.isComposite())) throw CompositeValues.cannotCast();
-                if (!SqlCasts.allowed(operand.type, target)) throw new SqlException(SqlCasts.coercionError(operand.type, target) ? "42846" : "42804", "cannot cast " + operand.type + " to " + target);
-                if (cast.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) {
-                    SqlValue parsed = SqlCasts.literal(literal.text(), target, environment == null ? null : environment.meter());
-                    if (target.isComposite()) return new Expression(target, meter -> { meter.operation(); return parsed; }, true);
-                    return constant(parsed);
-                }
-                return new Expression(target, meter -> {
-                    meter.operation(); SqlValue source = operand.run(meter);
-                    SqlValue result = SqlCasts.cast(source, target, meter);
-                    if (!operand.constant && !result.isNull()) {
-                        if (target.kind() == SqlType.Kind.TEXT) {
-                            if (operand.type == SqlType.JSONB) meter.scalarInput(source.asJsonb().renderedBytes());
-                            else if (operand.type == SqlType.BYTEA) meter.scalarInput(2L + 2L * source.asBytes().length);
-                            else if (operand.type.kind() == SqlType.Kind.ARRAY || operand.type.isComposite()) meter.scalarInput(SqlText.encodedLength(Temporal.renderValue(source, meter.zone())));
-                        } else if (target == SqlType.JSON && operand.type == SqlType.JSONB) meter.scalarInput(source.asJsonb().renderedBytes());
-                        else if (target.kind() == SqlType.Kind.ARRAY && target.element().kind() == SqlType.Kind.TEXT && operand.type.kind() == SqlType.Kind.ARRAY && operand.type.element() == SqlType.BYTEA) meter.scalarInput(MemoryAccount.payload(result));
-                    }
-                    return result;
-                });
+                SqlType declared = declaredType(cast.target());
+                DomainChecks.Plan plan = environment == null ? null : DomainChecks.plan(declared, environment);
+                Expression base = cast(cast, declared.erased());
+                if (plan == null) return base;
+                // A cast to a domain is one more node (one operator_eval), then the plan (domain.md §3).
+                boolean domainCast = declared.hasDomain();
+                return new Expression(base.type, meter -> { SqlValue value = base.run(meter); if (domainCast) meter.operation(); plan.apply(value, meter); return value; }, false, base.collation());
             }
             if (syntax instanceof SqlParser.Unary unary) return unary(unary);
             if (syntax instanceof SqlParser.Binary binary) return binary(binary, false);
@@ -696,10 +655,71 @@ final class ScalarPlan implements QueryPlan {
             return new Expression(SqlType.BOOLEAN, meter -> { meter.operation(); SqlValue value = operand.run(meter); return value.isNull() ? value : SqlValue.ofBoolean(!value.asBoolean()); });
         }
 
-        SqlType type(SqlParser.TypeName type) {
+        private Expression cast(SqlParser.Cast cast, SqlType target) {
+            if (target == SqlType.DATE && cast.value() instanceof SqlParser.Literal text && text.kind() == Lexer.Kind.STRING && Temporal.clockDate(text.text())) return Temporal.dateLiteral(text.text());
+            if (target.isComposite() && cast.value() instanceof SqlParser.RowConstructor row) {
+                Expression value = CompositeExpressions.constructor(row, target, this, true);
+                // Each scalar field takes an explicit cast, free when it folds (planner.md §3.7).
+                long casts = CompositeExpressions.fieldCasts(row, target, this);
+                return new Expression(target, meter -> { if (casts != 0) { meter.charge(casts * Costs.OPERATOR_EVAL); meter.guard(); } return value.run(meter); }, value.constant());
+            }
+            // A bind parameter cast to a non-numeric, non-boolean scalar declares the parameter's
+            // type (api.md §5): the parameter is the operand itself, with no cast node to charge.
+            if (cast.value() instanceof SqlParser.Parameter bound && bound.index() <= arguments.length && (target.equals(SqlType.TEXT) || switch (target.kind()) {
+                    case BYTEA, UUID, JSON, JSONB, JSONPATH, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL -> true;
+                    default -> false; })) {
+                Expression parameter = resolve(cast.value(), target);
+                if (parameter.type.equals(target)) return parameter;
+                if (!SqlCasts.allowed(parameter.type, target)) throw new SqlException(target == SqlType.JSONPATH ? "42846" : "42804", "cannot cast " + parameter.type + " to " + target);
+                SqlValue source = arguments[bound.index() - 1];
+                return constant(source.isNull() ? SqlValue.nullValue(target) : SqlCasts.cast(source, target));
+            }
+            SqlType inputContext = target.isInteger() || unknown(cast.value()) || target.kind() == SqlType.Kind.ARRAY && cast.value() instanceof SqlParser.ArrayConstructor array && ArrayExpressions.needsContext(array) ? target
+                : target == SqlType.BOOLEAN && integerLiteral(cast.value()) ? SqlType.I32 : null;
+            Expression operand = resolve(cast.value(), inputContext);
+            if (unknown(cast.value())) {
+                SqlValue value = SqlValue.nullValue(target);
+                if (target.kind() == SqlType.Kind.ARRAY || target.kind() == SqlType.Kind.RANGE || target.isComposite() || target.kind() == SqlType.Kind.TEXT || target == SqlType.JSONPATH) return constant(value);
+                return new Expression(target, meter -> { meter.operation(); return value; }, true);
+            }
+            if ((target.kind() == SqlType.Kind.RANGE || target.kind() == SqlType.Kind.ARRAY) && operand.type.equals(target)) return operand;
+            if (operand.type.kind() == SqlType.Kind.RECORD && target.kind() == SqlType.Kind.COMPOSITE || !SqlCasts.allowed(operand.type, target) && (operand.type.isComposite() || target.isComposite())) throw CompositeValues.cannotCast();
+            if (!SqlCasts.allowed(operand.type, target)) throw new SqlException(SqlCasts.coercionError(operand.type, target) ? "42846" : "42804", "cannot cast " + operand.type + " to " + target);
+            if (cast.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) {
+                SqlValue parsed = SqlCasts.literal(literal.text(), target, environment == null ? null : environment.meter());
+                if (target.isComposite()) return new Expression(target, meter -> { meter.operation(); return parsed; }, true);
+                return constant(parsed);
+            }
+            return new Expression(target, meter -> {
+                meter.operation(); SqlValue source = operand.run(meter);
+                SqlValue result = SqlCasts.cast(source, target, meter);
+                if (!operand.constant && !result.isNull()) {
+                    if (target.kind() == SqlType.Kind.TEXT) {
+                        if (operand.type == SqlType.JSONB) meter.scalarInput(source.asJsonb().renderedBytes());
+                        else if (operand.type == SqlType.BYTEA) meter.scalarInput(2L + 2L * source.asBytes().length);
+                        else if (operand.type.kind() == SqlType.Kind.ARRAY || operand.type.isComposite()) meter.scalarInput(SqlText.encodedLength(Temporal.renderValue(source, meter.zone())));
+                    } else if (target == SqlType.JSON && operand.type == SqlType.JSONB) meter.scalarInput(source.asJsonb().renderedBytes());
+                    else if (target.kind() == SqlType.Kind.ARRAY && target.element().kind() == SqlType.Kind.TEXT && operand.type.kind() == SqlType.Kind.ARRAY && operand.type.element() == SqlType.BYTEA) meter.scalarInput(MemoryAccount.payload(result));
+                }
+                return result;
+            });
+        }
+
+        QueryEnvironment environment() { return environment; }
+        /** The type a type name denotes in an expression: a domain reads as its erased base (domain.md §2). */
+        SqlType type(SqlParser.TypeName type) { return declaredType(type).erased(); }
+        /** The type a type name declares, keeping a domain use ({@code d} or {@code d[]}) for a declaration site. */
+        SqlType declaredType(SqlParser.TypeName type) {
             SqlType result;
             try { result = SqlType.named(type.name()); }
             catch (SqlException failure) { result = environment == null ? null : environment.namedType(type.name()); if (result == null) throw failure; }
+            if (result.kind() == SqlType.Kind.DOMAIN) {
+                if (type.precision() != -1 || type.intervalFields() != 0) throw new SqlException("42601", "type modifier is not allowed for type \"" + result.name() + "\"");
+                SqlType use = result.definition().use();
+                if (type.dimensions() == 0) return use;
+                if (use.kind() == SqlType.Kind.ARRAY) throw new SqlException("0A000", "an array of domain \"" + result.name() + "\" over an array type is not supported");
+                return SqlType.array(use);
+            }
             if (result.kind() == SqlType.Kind.INTERVAL) {
                 if (type.intervalFields() != 0 || type.precision() >= 0) result = SqlType.interval(type.intervalFields(), type.precision());
                 if (type.dimensions() != 0 && type.intervalFields() != 0) throw new SqlException("0A000", "qualified interval arrays are not supported");

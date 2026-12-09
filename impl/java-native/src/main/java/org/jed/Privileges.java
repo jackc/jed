@@ -108,7 +108,8 @@ final class Privileges {
             } else if (node instanceof SqlParser.DropIndex drop) { for (SqlParser.Name name : drop.names()) ddl(temp(name)); }
             else if (node instanceof SqlParser.AlterSequence alter) ddl(temp(alter.name()));
             else if (node instanceof SqlParser.DropSequence drop) { for (SqlParser.Name name : drop.names()) ddl(temp(name)); }
-            else if (node instanceof SqlParser.CreateType || node instanceof SqlParser.DropType || node instanceof SqlParser.CreateSequence || node instanceof SqlParser.CreateEnum || node instanceof SqlParser.AlterType) ddl(false);
+            else if (node instanceof SqlParser.CreateType || node instanceof SqlParser.DropType || node instanceof SqlParser.CreateSequence || node instanceof SqlParser.CreateEnum || node instanceof SqlParser.AlterType
+                || node instanceof SqlParser.CreateDomain || node instanceof SqlParser.AlterDomain || node instanceof SqlParser.DropDomain) ddl(false);
             for (Object child : SqlParser.depthChildren(node)) walk(child, ctes, tables);
         }
         void catalog(SqlParser.Statement statement, Set<String> ctes) {

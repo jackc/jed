@@ -25,7 +25,7 @@ final class GeneratedColumns {
             if (!column.isGenerated() || column.isVirtual() || need != null && !need[c]) continue;
             StoredDefinitions.require(column.generated(), "generation expression of column \"" + column.name() + "\" of table \"" + table.name() + "\"");
             if (resolver == null) resolver = environment.resolver(table.rawBindings(null), frame);
-            expressions[c] = Engine.assignment(resolver, column.generated(), column.type());
+            expressions[c] = Engine.assignment(resolver, column.generated(), column.declaredType());
             found = true;
         }
         any = found;
@@ -105,7 +105,7 @@ final class GeneratedColumns {
         }
         if (!HostDependencies.collect(expression, resolver, true).isEmpty()) throw new SqlException("0A000", "a host function in a column generation expression is not supported yet");
         if (zones.present()) throw new SqlException("0A000", "a time zone dependency in a column generation expression is not supported yet");
-        Engine.assignment(environment.resolver(table.rawBindings(null), new ScalarPlan.Frame()), expression, column.type());
+        Engine.assignment(environment.resolver(table.rawBindings(null), new ScalarPlan.Frame()), expression, column.declaredType());
     }
 
     /** A user-defined type for §2.1 / §2.3 step 5: a composite (an enum or domain once the core has them), or an array of one. */

@@ -70,9 +70,9 @@ final class EnumDdl {
     private static Engine.Table retable(Engine.Table table, SqlType replacement) {
         List<Engine.Column> columns = new ArrayList<>(); boolean changed = false;
         for (Engine.Column column : table.columns()) {
-            SqlType type = retype(column.type(), replacement);
-            changed |= type != column.type();
-            columns.add(type == column.type() ? column : new Engine.Column(column.name(), type, column.notNull(), column.defaultValue(), column.identity(), column.collation(), column.generated()));
+            SqlType type = retype(column.declaredType(), replacement);
+            changed |= type != column.declaredType();
+            columns.add(type == column.type() ? column : new Engine.Column(column.name(), type, column.notNull(), column.defaultValue(), column.identity(), column.collation(), column.generated(), column.virtual()));
         }
         if (!changed) return table;
         List<SqlType> types = columns.stream().map(Engine.Column::type).toList();

@@ -50,6 +50,7 @@ final class QueryEnvironment implements AutoCloseable {
         CostMeter meter;
         Sequences sequences;
         java.util.Map<String, SqlType> namedTypes = java.util.Map.of();
+        int domainDepth;
         final IdentityHashMap<SqlParser.Expr, Init> bySyntax = new IdentityHashMap<>();
         final List<Init> ordered = new ArrayList<>();
         final List<Init> ran = new ArrayList<>();
@@ -175,6 +176,10 @@ final class QueryEnvironment implements AutoCloseable {
     QueryEnvironment(Planner planner, SqlValue[] args, CostMeter meter) { this(planner, args); shared.meter = meter; }
     void namedTypes(java.util.Map<String, SqlType> types) { shared.namedTypes = java.util.Map.copyOf(types); }
     SqlType namedType(String name) { SqlType type = shared.namedTypes.get(name); if (type != null && viewDependencies != null) viewDependencies.put("3:" + name, new Engine.ViewDependency(3, name, List.of())); return type; }
+    /** A user-defined type definition by name, recording no view dependency (domain.md §3). */
+    SqlType typeDefinition(String name) { return shared.namedTypes.get(name); }
+    int domainDepth() { return shared.domainDepth; }
+    void domainDepth(int delta) { shared.domainDepth += delta; }
     CostMeter meter() { return shared.meter; }
     void meter(CostMeter meter) { shared.meter = meter; }
     boolean estimateCapture() { return shared.estimateCapture; }

@@ -413,11 +413,11 @@ final class CatalogCodec {
     static TypeDirectory.Writer directory(Engine.Snapshot snapshot) {
         TypeDirectory.Writer directory = new TypeDirectory.Writer();
         for (SqlType type : snapshot.types().values()) {
-            for (SqlType.Field field : type.fields()) directory.collect(field.type());
+            for (SqlType.Field field : type.fields()) directory.collect(field.declaredType());
             if (type.kind() == SqlType.Kind.DOMAIN) directory.collect(type.definition().base());
         }
         for (Engine.Table table : snapshot.tables().values()) {
-            for (Engine.Column column : table.columns()) directory.collect(column.type());
+            for (Engine.Column column : table.columns()) directory.collect(column.declaredType());
             for (Engine.Check check : table.checks()) collect(directory, check.hostDependencies());
             for (Engine.Index index : table.indexes()) collect(directory, index.hostDependencies());
         }
@@ -437,7 +437,7 @@ final class CatalogCodec {
         if (type.kind() != SqlType.Kind.COMPOSITE || type.fields().isEmpty()) throw new IllegalArgumentException("invalid named type definition");
         Encoding.Sink out = new Encoding.Sink(); out.u8(1); out.sized(SqlText.encode(type.name())); out.u16(type.fields().size());
         for (SqlType.Field field : type.fields()) {
-            out.sized(SqlText.encode(field.name())); directory.reference(out, field.type());
+            out.sized(SqlText.encode(field.name())); directory.reference(out, field.declaredType());
             out.u8(field.notNull() ? 1 : 0);
         }
         return out.bytes();
@@ -571,19 +571,20 @@ final class CatalogCodec {
         Encoding.Sink out = new Encoding.Sink(); out.u16(table.columns().size());
         for (Engine.Column column : table.columns()) {
             SqlType.Kind kind = column.type().kind();
-            boolean container = kind == SqlType.Kind.COMPOSITE || kind == SqlType.Kind.ARRAY || kind == SqlType.Kind.RANGE || kind == SqlType.Kind.ENUM || column.type().domain() != null;
+            SqlType declared = column.declaredType();
+            boolean container = kind == SqlType.Kind.COMPOSITE || kind == SqlType.Kind.ARRAY || kind == SqlType.Kind.RANGE || kind == SqlType.Kind.ENUM || declared.domain() != null;
             // A bare DEFAULT NULL on a composite, array or range column is the same as no default and records nothing.
             SqlParser.Expr defaultValue = container && bareNull(column.defaultValue()) ? null : column.defaultValue();
-            if ((kind == SqlType.Kind.ARRAY || kind == SqlType.Kind.RANGE) && column.type().domain() == null && defaultValue != null && !column.isGenerated()) throw unsupported("a DEFAULT on an array- or range-typed column");
+            if ((kind == SqlType.Kind.ARRAY || kind == SqlType.Kind.RANGE) && declared.domain() == null && defaultValue != null && !column.isGenerated()) throw unsupported("a DEFAULT on an array- or range-typed column");
             SqlParser.StoredExpression expression = column.isGenerated() ? column.generated() : defaultValue instanceof SqlParser.StoredExpression stored ? stored : null;
             SqlValue value = defaultValue == null || expression != null ? null : constant(defaultValue, column.type());
-            if ((column.type().kind() == SqlType.Kind.COMPOSITE || kind == SqlType.Kind.ENUM || column.type().domain() != null) && value != null) throw unsupported("composite, enum or domain default without retained expression text");
-            out.sized(SqlText.encode(column.name())); out.u8(code(column.type()));
+            if ((column.type().kind() == SqlType.Kind.COMPOSITE || kind == SqlType.Kind.ENUM || declared.domain() != null) && value != null) throw unsupported("composite, enum or domain default without retained expression text");
+            out.sized(SqlText.encode(column.name())); out.u8(code(declared));
             out.u8((column.notNull() ? 2 : 0) | (expression != null ? 8 : value == null ? 0 : 4) | (column.identity() == 0 ? 0 : column.identity() == 1 ? 16 : 48) | (column.collation().equals("C") ? 0 : 64) | (column.isGenerated() ? 128 : 0) | (column.isVirtual() ? 1 : 0));
             // v74: the flags byte sits between the reference's code and the rest of it.
-            if (column.type().domain() != null) out.sized(SqlText.encode(column.type().domain()));
+            if (declared.domain() != null) out.sized(SqlText.encode(declared.domain()));
             else switch (column.type().kind()) {
-                case ARRAY, RANGE -> directory.reference(out, column.type().element());
+                case ARRAY, RANGE -> directory.reference(out, declared.element());
                 case COMPOSITE, ENUM -> out.sized(SqlText.encode(column.type().name()));
                 default -> directory.rest(out, column.type());
             }
@@ -641,7 +642,7 @@ final class CatalogCodec {
         if (expression instanceof SqlParser.Literal literal) return literal(literal, target);
         throw unsupported("expression defaults without retained canonical token text");
     }
-    private static SqlParser.StoredExpression storedExpression(String text, String detail) {
+    static SqlParser.StoredExpression storedExpression(String text, String detail) {
         try {
             var query = new SqlParser("SELECT " + text).parse();
             if (query.items().size() != 1 || query.items().getFirst().alias() != null || !query.from().isEmpty() || query.where() != null

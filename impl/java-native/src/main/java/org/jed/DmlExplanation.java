@@ -29,7 +29,7 @@ final class DmlExplanation implements QueryPlan {
                 for (SqlParser.Assignment assignment : update.assignments()) {
                     if (!seen.add(assignment.column())) throw new SqlException("42701", "column assigned more than once");
                     Engine.Column column = column(assignment.column());
-                    if (!(assignment.expression() instanceof SqlParser.Default)) Engine.assignment(resolver, assignment.expression(), column.type());
+                    if (!(assignment.expression() instanceof SqlParser.Default)) Engine.assignment(resolver, assignment.expression(), column.declaredType());
                 }
             }
             if (statement instanceof SqlParser.Insert insert) {
@@ -39,7 +39,7 @@ final class DmlExplanation implements QueryPlan {
                     read = reader.apply(insert.query()); if (read.types().size() != columns.size()) throw new SqlException("42601", "insert source column count mismatch");
                 } else for (List<SqlParser.Expr> row : insert.values()) {
                     if (!row.isEmpty() && row.size() != columns.size()) throw new SqlException("42601", "insert values column count mismatch");
-                    for (int i = 0; i < row.size(); i++) if (!(row.get(i) instanceof SqlParser.Default)) Engine.assignment(environment.resolver(), row.get(i), columns.get(i).type());
+                    for (int i = 0; i < row.size(); i++) if (!(row.get(i) instanceof SqlParser.Default)) Engine.assignment(environment.resolver(), row.get(i), columns.get(i).declaredType());
                 }
             }
             try (Returning projection = new Returning(table, alias, items, oldAlias, newAlias, old, args, environment)) {
