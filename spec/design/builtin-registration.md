@@ -1,6 +1,6 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: proposed (2026-12-09); D3 revised, D4–D9 decided 2026-12-09, the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
+> **Status: proposed (2026-12-09); D3 revised, D4–D10 decided 2026-12-09, the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
 > Nothing here is built. The contract docs describe what the cores do today; §7's steps would
 > change them, each in the same change as its code.
 >
@@ -301,8 +301,11 @@ so.
 
 ### 3.8 Consistency fixes, independent of everything else
 
-1. A host function under a name a dedicated resolver, built-in aggregate or window function owns
-   is `42723` at registration (or the resolver falls through to it; §7 step 0 picks one).
+1. A host function under a built-in aggregate's or window function's name, and a host aggregate or
+   window function under a scalar or set-returning function's name, is `42723` at registration
+   (D10). A host overload of the same kind under a name a dedicated resolver owns (`lower(host_type)`)
+   is reachable: when the resolver declines, resolution falls through to the registry's later
+   overloads, as for any name (D1).
 2. `hand_resolved_functions` lists every FROM-only name (`json_to_record`, `jsonb_to_record`,
    `json[b]_populate_record`, `jsonb_path_query_tz`); `isSetReturningName` is read from data.
 3. `WithCrossCore` is recorded and never read; extensibility.md §10's taint is unbuilt. Either
@@ -442,8 +445,19 @@ marked; D4 is decided, the rest are not.
   unknown-argument call first, is D1's. Rejected: keeping two algorithms (a host overload set could
   never behave as a built-in one), and taking PostgreSQL's preferred types for every category now
   (a behavior change of its own; §8 item 4).
-- **D10. Aggregate and function names.** *Recommended: keep* jed's syntactic split (a name is an
-  aggregate's or a function's, never both; extensibility.md §4.2.3).
+- **D10. Aggregate and function names — decided 2026-12-09: one kind per name, fixed by its first
+  registration.** A name's kind (aggregate, window function, set-returning function or other
+  function) is set by the first registration under it, and `registerBuiltins` runs first, so every
+  built-in name keeps its kind. A later registration of another kind under the name is `42723`, in
+  both directions: today a host aggregate under a built-in function's name is `42723` but a host
+  function under a built-in aggregate's or window function's name is accepted and can never be
+  called (§1 finding 5). Overloads of the same kind stay open to every registrant (`sum(ord64)`).
+  Aggregate detection stays syntactic, before argument resolution, reading the name's kind from the
+  registry instead of the built-in name lists (extensibility.md §4.2.3). jed's catalog has no name
+  of two kinds, so no SQL changes. Rejected: PostgreSQL's type-based detection (a name may be an
+  aggregate for some argument types and a function for others), which would resolve every call
+  before deciding whether a query is grouped and restructure resolution and grouping in three cores
+  for no case jed or PostgreSQL's own catalog has.
 - **D11. New operator symbols.** *Recommended: keep them grammar-owned.* A symbol is lexed and has a
   precedence; a new one (`<<=` for `inet`) is an engine release.
 
@@ -478,9 +492,9 @@ marked; D4 is decided, the rest are not.
 Each step is independently testable, lands in all three cores, and changes no corpus result or
 cost unless it says so. Benchmarks per layout-classes' bar.
 
-0. **Consistency fixes** (§3.8, §3.3 items 2, 7, 8): unreachable host overloads, the reserved
-   function component, the FROM-only names, plan-time constants, collation by result type, the
-   `EXPLAIN` label. No new API beyond the label.
+0. **Consistency fixes** (§3.8, §3.3 items 2, 7, 8): unreachable host overloads and one kind per
+   name (D10), the reserved function component, the FROM-only names, plan-time constants,
+   collation by result type, the `EXPLAIN` label. No new API beyond the label.
 1. **Declared properties** (§3.3 items 1, 3–6; §3.5 item 1), with D2 and D7. The built-ins' values
    come from the catalog fields they already have. D7 changes planner.md §3.7's admitted kinds to
    every immutable call and re-pins the corpus costs and `EXPLAIN` output that folding moves, the
