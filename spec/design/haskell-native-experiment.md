@@ -63,14 +63,16 @@ regressions. Added:
 - **A built-in fix outside host types.** An integer literal in `COALESCE` is a no-context `i64`
   (grammar.md §51, types.md §6), so a virtual column over one carries its coercion node
   (`expr/generated_column_virtual_cost.test`, FINDINGS 55 resolved).
+- **The touched set after folding.** An `OR` whose left operand folds to TRUE, and an `IN` list's
+  elements after a prefix that folds to TRUE, no longer count their columns as touched
+  (planner.md §3.7; `query/in_list_flat_explain.test`).
 
-**Not yet done** (each a failing corpus file), both failing before this pass:
-- One LATERAL key-set cost (FINDINGS 60, left for the spec decision), `subquery/fold_bodies.test`.
-- `query/in_list_flat_explain.test`.
+**Not yet done:** one LATERAL key-set cost (FINDINGS 60, left for the spec decision),
+`subquery/fold_bodies.test`, failing before this pass.
 
 New findings: 62–66.
 
-Result at branch tip: 902 of 904 applicable corpus files pass in memory mode (913 files, 9 inapplicable; 27,335 of 27,337 records), up from 884 at the second pass.
+Result at branch tip: 903 of 904 applicable corpus files pass in memory mode (913 files, 9 inapplicable; 27,336 of 27,337 records), up from 884 at the second pass.
 
 ### Refresh toward `6788ec9b6`, 2026-12-08 (second pass)
 

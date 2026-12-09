@@ -398,7 +398,6 @@ resolveInner r syntax context = case syntax of
           _ -> do
             e <- resolve r c Nothing
             pure (if tKind (exType e) == KText then Cast c (TypeName "bpchar" (-1) (-1) 0 0 []) else c)
-    comps0 <- mapM (\c -> binary r "=" s c False) vs
     -- the list folds as its left-deep OR chain bottom-up (cost.md §7f, planner.md §3.7): while the
     -- folded prefix is one operand, `prefix OR o` folds as an OR does; once it is a chain, only a
     -- constant FALSE operand drops
@@ -421,7 +420,21 @@ resolveInner r syntax context = case syntax of
           _ -> case boolConst c of
             Just v | isFalse v -> acc
             _ -> acc ++ [c]
-        comps = case comps0 of
+    -- an element after a prefix that folded to TRUE is resolved but its columns are not read, as an
+    -- OR chain's dropped right operand (planner.md §3.7: the touched-set walk sees the folded tree)
+    folding <- readIORef (rFold r)
+    let decidedTrue acc = case acc of
+          [one] | Just v <- boolConst one -> isTrue v
+          _ -> False
+        resolveItems acc [] = pure (reverse acc)
+        resolveItems acc (c : cs) = do
+          before <- readIORef (rTouched r)
+          x <- binary r "=" s c False
+          let prefix = foldl step [head (reverse acc)] (drop 1 (reverse acc))
+          when (not (null acc) && decidedTrue prefix && folding) $ writeIORef (rTouched r) before
+          resolveItems (x : acc) cs
+    comps0 <- resolveItems [] vs
+    let comps = case comps0 of
           (c0 : rest) -> foldl step [c0] rest
           [] -> []
     let e =
@@ -1277,15 +1290,20 @@ binaryBuiltin r op a b filterCtx = do
                 Binary "and" x y | filterCtx -> binary r "and" x y True
                 _ -> resolve r a (Just tBool)
               undo <- hkInitMark (rHooks r)
+              touchedBefore <- readIORef (rTouched r)
               right <- case b of
                 Binary "and" x y | filterCtx -> binary r "and" x y True
                 _ -> resolve r b (Just tBool)
               -- a constant left operand that decides the connective drops the right operand's
               -- uncorrelated subqueries (planner.md §3.7)
+              -- and its columns are not read (explain.md touched set, planner.md §3.7: the touched-set
+              -- walk sees the folded tree)
+              folding <- readIORef (rFold r)
+              let dropRight = undo >> when folding (writeIORef (rTouched r) touchedBefore)
               case exFolded left of
                 Just x
-                  | tKind (vType x) == KBool && not (isNull x) && boolOf x == (op == "or") -> undo
-                  | op == "and" && filterCtx && isNull x -> undo
+                  | tKind (vType x) == KBool && not (isNull x) && boolOf x == (op == "or") -> dropRight
+                  | op == "and" && filterCtx && isNull x -> dropRight
                 _ -> pure ()
               when (exType left /= tBool || exType right /= tBool) $ throwIO (typeMismatch ("argument of " ++ (if op == "and" then "AND" else "OR") ++ " must be type boolean"))
               let e = mkExpr tBool $ \m -> do
