@@ -161,7 +161,8 @@ final class TableScan implements AutoCloseable {
         if (key == null) {
             Bounds bounds = bounds(table, names, alias == null ? table.name() : alias, predicate, constants, meter);
             if (bounds.empty) { done = true; return; }
-            meter.charge(table.rows().rangePageCount(bounds.lower, true, bounds.upper, false) * Costs.PAGE_READ); meter.guard();
+            // cost.md §3 "index_fetch": a whole-key PK point descent charges one, hit or miss.
+            meter.charge(table.rows().rangePageCount(bounds.lower, true, bounds.upper, false) * Costs.PAGE_READ + (bounds.point ? descentFetch() : 0)); meter.guard();
             cursor = open(table.rows(), bounds.lower, bounds.upper);
             if (touched != null) {
                 try { PersistentTree.Entry entry; while ((entry = cursor.next()) != null) charge(entry, touched, meter); }
@@ -186,10 +187,12 @@ final class TableScan implements AutoCloseable {
             point = bytes.bytes();
             Bounds clipped = bounds(table, names, alias == null ? table.name() : alias, predicate, constants, meter);
             if (clipped.empty || clipped.lower != null && Arrays.compareUnsigned(point, clipped.lower) < 0 || clipped.upper != null && Arrays.compareUnsigned(point, clipped.upper) >= 0) { point = null; done = true; return; }
-            meter.charge(table.rows().pointPageCount(point) * Costs.PAGE_READ); meter.guard();
+            meter.charge(table.rows().pointPageCount(point) * Costs.PAGE_READ + descentFetch()); meter.guard();
             if (touched != null) { PersistentTree.Entry entry = table.rows().getEntry(point); if (entry != null) charge(entry, touched, meter); }
         }
     }
+    /** cost.md §3 "index_fetch": a whole-key PK point descent charges one, except into a one-leaf tree. */
+    private long descentFetch() throws IOException { return table.rows().height() >= 2 ? Costs.INDEX_FETCH : 0; }
     private PersistentTree.Cursor open(PersistentTree tree, byte[] lower, byte[] upper) throws IOException {
         return reverse ? tree.reverseCursor(lower, true, upper, false) : tree.cursor(lower, true, upper, false);
     }
@@ -197,15 +200,17 @@ final class TableScan implements AutoCloseable {
         StoredRow.ReadCost cost = Encoding.readCost(entry, table.types(), touched, table.rows().layout());
         meter.charge(cost.pages() * Costs.PAGE_READ + cost.decompressions() * Costs.VALUE_DECOMPRESS); meter.guard();
     }
-    private record Bounds(byte[] lower, byte[] upper, boolean empty) {}
-    record PrimarySelection(SqlParser.Expr predicate, long rows, long pages, long cost) {}
+    private record Bounds(byte[] lower, byte[] upper, boolean empty, boolean point) {
+        Bounds(byte[] lower, byte[] upper, boolean empty) { this(lower, upper, empty, false); }
+    }
+    record PrimarySelection(SqlParser.Expr predicate, long rows, long pages, long cost, long fetches) {}
     static PrimarySelection primary(Engine.Table table, List<String> names, String alias, SqlParser.Expr predicate, ScalarPlan.Resolver constants, CostMeter meter) throws IOException {
         if (table.primaryKey().length == 0 || !CollationCompatibility.table(table, meter)) return null;
         List<SqlParser.Expr> terms = new ArrayList<>(); conjuncts(predicate, terms);
-        SqlParser.Expr access = null;
+        SqlParser.Expr access = null; int equalities = 0; boolean rangeTerms = false, impossible = false;
         for (int ordinal : table.primaryKey()) {
             String name = names.get(ordinal); Engine.Column definition = table.columns().get(ordinal);
-            SqlParser.Expr equal = null, ranges = null;
+            SqlParser.Expr equal = null, ranges = null; List<SqlValue> equalValues = new ArrayList<>();
             for (SqlParser.Expr term : terms) {
                 if (!(term instanceof SqlParser.Binary binary) || !List.of("=", "<", "<=", ">", ">=").contains(binary.op())) continue;
                 String op = binary.op(); SqlParser.Expr value;
@@ -216,22 +221,35 @@ final class TableScan implements AutoCloseable {
                 if (resolved == null || !keyCompatible(resolved.type(), definition.type())) continue;
                 if (!op.equals("=") && !CollationDerivation.merge(CollationDerivation.implicit(definition.collation()), resolved.collation()).require().equals(definition.collation())) continue;
                 SqlParser.Expr admitted = new SqlParser.Binary(op, new SqlParser.Name(List.of(alias, name)), value);
-                if (op.equals("=")) equal = admitted; else ranges = FilterRules.and(ranges, admitted);
+                if (op.equals("=")) {
+                    equal = admitted;
+                    if (value instanceof SqlParser.Literal && resolved.constant()) {
+                        SqlValue known = meter.unmetered(() -> resolved.run(meter));
+                        if (known.isNull() || definition.type().isInteger() && known.type().isInteger() && !definition.type().contains(known.asInteger())) impossible = true;
+                        else {
+                            for (SqlValue prior : equalValues) if (meter.unmetered(() -> ScalarPlan.compare(prior, known, null)) != 0) impossible = true;
+                            equalValues.add(known);
+                        }
+                    }
+                } else { ranges = FilterRules.and(ranges, admitted); rangeTerms = true; }
             }
             access = FilterRules.and(access, equal == null ? ranges : equal);
             if (equal == null) break;
+            equalities++;
         }
         if (access == null) return null;
         StatisticsEstimate statistics = new StatisticsEstimate(table, names, alias, constants, meter);
         List<String> unique = table.primaryKey().length == 1 ? List.of(names.get(table.primaryKey()[0])) : List.of();
         var facts = table.rows().structuralFacts(); long rows = statistics.rows(access, table.rows().size(), unique);
         long pages = rows == 0 ? 0 : Math.min(facts.nodeCount(), Math.max(facts.height(), statistics.rows(access, facts.nodeCount(), unique)));
-        return new PrimarySelection(access, rows, pages, PlanEstimate.add(pages, PlanEstimate.mul(rows, 1 + PlanEstimate.operations(predicate, constants, meter))));
+        // estimator.md §8.1: a whole-key equality bound is one PK point descent (one index_fetch).
+        long fetches = facts.height() >= 2 && equalities == table.primaryKey().length && !rangeTerms && !impossible ? 1 : 0;
+        return new PrimarySelection(access, rows, pages, PlanEstimate.add(PlanEstimate.add(pages, PlanEstimate.mul(fetches, Costs.INDEX_FETCH)), PlanEstimate.mul(rows, 1 + PlanEstimate.operations(predicate, constants, meter))), fetches);
     }
     private static Bounds bounds(Engine.Table table, List<String> names, String alias, SqlParser.Expr predicate, ScalarPlan.Resolver constants, CostMeter meter) {
         if (table.primaryKey().length == 0) return new Bounds(null, null, false);
         List<SqlParser.Expr> terms = new ArrayList<>(); conjuncts(predicate, terms);
-        byte[] prefix = new byte[0], lower = null, upper = null;
+        byte[] prefix = new byte[0], lower = null, upper = null; int equalities = 0;
         for (int column : table.primaryKey()) {
             byte[] equal = null, columnLower = null, columnUpper = null;
             String name = names.get(column);
@@ -277,14 +295,15 @@ final class TableScan implements AutoCloseable {
             }
             if (equal != null) {
                 if (columnLower != null && Arrays.compareUnsigned(equal, columnLower) < 0 || columnUpper != null && Arrays.compareUnsigned(equal, columnUpper) >= 0) return new Bounds(null, null, true);
-                prefix = equal; lower = equal; upper = successor(equal);
+                prefix = equal; lower = equal; upper = successor(equal); equalities++;
             } else {
                 if (columnLower != null) lower = columnLower;
                 if (columnUpper != null) upper = columnUpper;
                 break;
             }
         }
-        return new Bounds(lower, upper, lower != null && upper != null && Arrays.compareUnsigned(lower, upper) >= 0);
+        boolean empty = lower != null && upper != null && Arrays.compareUnsigned(lower, upper) >= 0;
+        return new Bounds(lower, upper, empty, !empty && equalities == table.primaryKey().length);
     }
     private static boolean column(SqlParser.Expr expression, String column, String alias) {
         return expression instanceof SqlParser.Name name && name.parts().getLast().equals(column)
@@ -321,7 +340,7 @@ final class TableScan implements AutoCloseable {
                 if (interval.point() != null) {
                     if (!intervalPointRead) {
                         intervalPointRead = true;
-                        if (!prepass) { meter.charge(table.rows().pointPageCount(interval.point()) * Costs.PAGE_READ); meter.guard(); }
+                        if (!prepass) { meter.charge(table.rows().pointPageCount(interval.point()) * Costs.PAGE_READ + descentFetch()); meter.guard(); }
                         PersistentTree.Entry entry = table.rows().getEntry(interval.point());
                         if (entry != null) return entry;
                     }

@@ -23,7 +23,7 @@ record AccessCandidate(int kind, Engine.Index index, SqlParser.Expr predicate, l
             List<AccessCandidate> result = new ArrayList<>();
             if (!fullOnly && predicate != null) {
                 TableScan.PrimarySelection pk = TableScan.primary(table, names, alias, predicate, constants, meter);
-                if (pk != null) result.add(new AccessCandidate(PK, null, pk.predicate(), pk.rows(), pk.pages(), 0));
+                if (pk != null) result.add(new AccessCandidate(PK, null, pk.predicate(), pk.rows(), pk.pages(), PlanEstimate.mul(pk.fetches(), Costs.INDEX_FETCH)));
                 for (IndexAccess.Selection index : IndexAccess.inventory(table, names, alias, predicate, meter, constants, false))
                     result.add(new AccessCandidate(IndexAccess.interval(index.predicate()) ? INDEX_SET : BTREE, index.index(), index.predicate(), index.rows(), index.pages(), 0));
                 for (Engine.Index index : table.indexes()) {
@@ -41,7 +41,7 @@ record AccessCandidate(int kind, Engine.Index index, SqlParser.Expr predicate, l
                     if (gin != null && gin.bound().multi()) result.add(new AccessCandidate(GIN, gin.bound().index(), gin.bound().predicate(), gin.rows(), gin.pages(), gin.entries(), gin.bound()));
                 }
                 KeySetEstimate.Selection set = KeySetEstimate.primary(table, names, alias, predicate, constants, meter);
-                if (set != null) result.add(new AccessCandidate(PK_SET, null, predicate, set.rows(), set.pages(), 0));
+                if (set != null) result.add(new AccessCandidate(PK_SET, null, predicate, set.rows(), set.pages(), PlanEstimate.mul(set.fetches(), Costs.INDEX_FETCH)));
             }
             result.add(new AccessCandidate(FULL, null, null, table.rows().size(), table.rows().structuralFacts().nodeCount(), 0));
             result.sort(AccessCandidate::compare); return List.copyOf(result);

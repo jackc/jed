@@ -41,7 +41,7 @@ final class TableExplanation {
             IndexAccess.Selection index = forceFull || storageOnly ? null : IndexAccess.select(table, names, alias, query.where(), meter, null, resolver, allowPartialFull);
             String detail = "Full scan"; long scanRows = n, pages = facts.nodeCount(), extra = 0;
             long incumbent = PlanEstimate.add(pages, PlanEstimate.mul(n, 1 + PlanEstimate.operations(query.where(), resolver, meter)));
-            boolean bounded = false; int rank = 6;
+            boolean bounded = false; int rank = 6; long pointFetches = 0;
             if (primary != null && primary.cost() <= incumbent) {
                 List<String> parts = new ArrayList<>();
                 for (SqlParser.Expr term : FilterRules.terms(primary.predicate())) {
@@ -54,20 +54,20 @@ final class TableExplanation {
                     if (authored.isEmpty()) authored.add(binary);
                     for (SqlParser.Binary bound : authored) parts.add(key + " " + bound.op() + " " + (outer(bound.right(), names, alias) ? "outer" : bound.right() instanceof SqlParser.Literal literal && literal.text().equals("null") ? "<value>" : printer.print(bound.right())));
                 }
-                detail = "PK bound: " + String.join(" and ", parts); scanRows = primary.rows(); pages = primary.pages(); incumbent = primary.cost(); bounded = true; rank = 0;
+                detail = "PK bound: " + String.join(" and ", parts); scanRows = primary.rows(); pages = primary.pages(); incumbent = primary.cost(); bounded = true; rank = 0; pointFetches = primary.fetches();
             }
             if (index != null && (index.cost() < incumbent || index.cost() == incumbent && !bounded)) {
                 detail = indexDetail(index, names);
-                scanRows = index.rows(); pages = index.pages(); incumbent = index.cost(); bounded = true; rank = IndexAccess.interval(index.predicate()) ? 5 : 1;
+                scanRows = index.rows(); pages = index.pages(); incumbent = index.cost(); bounded = true; rank = IndexAccess.interval(index.predicate()) ? 5 : 1; pointFetches = 0;
             } else index = null;
             GistEstimate.Selection gist = forceFull || storageOnly ? null : GistEstimate.select(table, names, alias, query.where(), resolver, meter, incumbent, rank > 2);
-            if (gist != null) { detail = "GiST bound: using " + gist.bound().index().name(); scanRows = gist.rows(); pages = gist.pages(); extra = gist.entries(); incumbent = gist.cost(); bounded = true; rank = 2; }
+            if (gist != null) { detail = "GiST bound: using " + gist.bound().index().name(); scanRows = gist.rows(); pages = gist.pages(); extra = gist.entries(); incumbent = gist.cost(); bounded = true; rank = 2; pointFetches = 0; }
             GinEstimate.Selection gin = forceFull || storageOnly ? null : GinEstimate.select(table, names, alias, query.where(), resolver, meter, incumbent, false, rank > 3);
-            if (gin != null) { detail = "GIN bound: using " + gin.bound().name(); scanRows = gin.rows(); pages = gin.pages(); extra = gin.entries(); incumbent = gin.cost(); bounded = true; rank = 3; }
+            if (gin != null) { detail = "GIN bound: using " + gin.bound().name(); scanRows = gin.rows(); pages = gin.pages(); extra = gin.entries(); incumbent = gin.cost(); bounded = true; rank = 3; pointFetches = 0; }
             KeySetEstimate.Selection keySet = forceFull ? null : KeySetEstimate.primary(table, names, alias, query.where(), resolver, meter);
             if (keySet != null && (keySet.cost() < incumbent || keySet.cost() == incumbent && rank > 4)) {
                 detail = "PK interval set: " + String.join(", ", keySet.columns()) + "; intervals=" + keySet.intervals() + (keySet.arrays() == 0 ? "" : "; arrays=" + keySet.arrays());
-                scanRows = keySet.rows(); pages = keySet.pages(); extra = 0; incumbent = keySet.cost(); bounded = true; rank = 4;
+                scanRows = keySet.rows(); pages = keySet.pages(); extra = 0; incumbent = keySet.cost(); bounded = true; rank = 4; pointFetches = keySet.fetches();
             }
             if (orderedIndex != null) {
                 IndexAccess.Selection orderedBound = IndexAccess.select(table, names, alias, query.where(), meter, orderedIndex, resolver, allowPartialFull);
@@ -84,14 +84,14 @@ final class TableExplanation {
                 }
                 scanRows = consumed;
                 long indexPages = orderedBound == null ? orderedIndex.entries().structuralFacts().nodeCount() : Math.max(0, orderedBound.pages() - PlanEstimate.mul(orderedBound.rows(), facts.height()));
-                pages = PlanEstimate.add(indexPages, PlanEstimate.mul(scanRows, facts.height())); extra = 0;
+                pages = PlanEstimate.add(indexPages, PlanEstimate.mul(scanRows, facts.height())); extra = 0; pointFetches = 0;
             }
             int touched = 0; boolean[] columns = resolver.touched(); for (int c = 0; c < Math.min(columns.length, table.columns().size()); c++) if (columns[c]) touched++;
             if (touched != 0) detail += "; touched=" + touched;
             if (!query.order().isEmpty() && !sort) detail += orderedIndex == null ? "; ordered: pk ordered" + (reverse ? " (reverse)" : "") : "; ordered: index order: " + orderedIndex.name();
             boolean contradiction = resolver.provenContradiction(query.where());
             long filtered = Math.min(scanRows, statistics.rows(query.where(), n, unique));
-            if (contradiction) { scanRows = 0; filtered = 0; pages = 0; extra = 0; }
+            if (contradiction) { scanRows = 0; filtered = 0; pages = 0; extra = 0; pointFetches = 0; }
             long offset = boundEstimate(query.offset(), 0, resolver, meter), limit = boundEstimate(query.limit(), Long.MAX_VALUE, resolver, meter);
             if (!sort && !distinct && orderedIndex == null && limit != Long.MAX_VALUE) {
                 // A streaming OFFSET + LIMIT prefix caps the scan at the least input count, within the
@@ -110,11 +110,13 @@ final class TableExplanation {
                 boolean fetching = rank == 1 || rank == 2 || rank == 3 || rank == 5;
                 if (fetching) pages = Math.max(0, pages - PlanEstimate.mul(scanRows - cap, facts.height()));
                 else pages = Math.min(pages, Math.max(facts.height(), cap));
+                // A streaming PK interval set starts only the point intervals the prefix needs.
+                if (rank == 4) pointFetches = Math.min(pointFetches, cap);
                 scanRows = cap;
             }
             if (scanRows == 0) pages = 0;
             boolean fetches = orderedIndex != null || rank == 1 || rank == 2 || rank == 3 || rank == 5;
-            PlanNode node = new PlanNode("Scan " + table.name(), detail, scanRows, PlanEstimate.add(extra, PlanEstimate.add(pages, PlanEstimate.mul(scanRows, fetches ? Costs.STORAGE_ROW_READ + Costs.INDEX_FETCH : Costs.STORAGE_ROW_READ))), List.of(), "streaming");
+            PlanNode node = new PlanNode("Scan " + table.name(), detail, scanRows, PlanEstimate.add(PlanEstimate.add(extra, PlanEstimate.mul(pointFetches, Costs.INDEX_FETCH)), PlanEstimate.add(pages, PlanEstimate.mul(scanRows, fetches ? Costs.STORAGE_ROW_READ + Costs.INDEX_FETCH : Costs.STORAGE_ROW_READ))), List.of(), "streaming");
             if (query.where() != null) node = node.wrap("Filter", (verbose ? "filter=" + printer.print(orderedPredicate(query.where(), resolver.queryEnvironment())) : "conjuncts=" + PlanEstimate.conjuncts(query.where())) + (contradiction ? "; contradiction" : ""), Math.min(filtered, scanRows), PlanEstimate.add(PlanEstimate.mul(scanRows, PlanEstimate.operations(query.where(), resolver, meter)), resolver.queryEnvironment() == null ? 0 : resolver.queryEnvironment().hiddenEstimate(query.where(), scanRows)));
             if (distinct) node = node.wrap("Distinct", "", statistics.groups(projections, node.rows()), 0);
             List<SqlParser.Order> orderTerms = distinctOn == null ? query.order() : distinctOn.order;

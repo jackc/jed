@@ -10,7 +10,7 @@ final class KeySetEstimate {
     private record Set(List<List<Term>> branches, long intervals, long arrays) {}
     private record Member(String name, SqlType type, List<List<Term>> branches, List<Term> clip,
                           long intervals, long arrays, boolean points) {}
-    record Selection(List<String> columns, long intervals, long arrays, long rows, long pages, long cost) {}
+    record Selection(List<String> columns, long intervals, long arrays, long rows, long pages, long cost, long fetches) {}
     private final Engine.Table table;
     private final List<String> names;
     private final String alias;
@@ -50,9 +50,50 @@ final class KeySetEstimate {
         long rows = rows(members, table.rows().size(), uniqueTuple, product);
         var facts = table.rows().structuralFacts();
         long pages = rows == 0 ? 0 : Math.min(facts.nodeCount(), Math.max(facts.height(), rows(members, facts.nodeCount(), uniqueTuple, product)));
+        long fetches = pointProbes(members, predicate);
         return new Selection(members.stream().map(Member::name).toList(), intervals, arrays, rows, pages,
-            PlanEstimate.add(pages, PlanEstimate.mul(rows, 1 + PlanEstimate.operations(predicate, resolver, meter))));
+            PlanEstimate.add(PlanEstimate.add(pages, PlanEstimate.mul(fetches, Costs.INDEX_FETCH)), PlanEstimate.mul(rows, 1 + PlanEstimate.operations(predicate, resolver, meter))), fetches);
     }
+    /** estimator.md §8.1: the PK point descents (index_fetch) the interval set will make. */
+    private long pointProbes(List<Member> members, SqlParser.Expr predicate) throws IOException {
+        if (table.rows().height() < 2) return 0;
+        List<KeyIntervals.Interval> exact = readableIntervals(members, predicate);
+        if (exact != null) return exact.stream().filter(interval -> interval.point() != null).count();
+        if (table.primaryKey().length == 1) {
+            Member member = members.getFirst(); if (member.branches() == null) return 0;
+            long count = 0;
+            for (List<Term> branch : member.branches()) {
+                if (branch.isEmpty() || !branch.stream().allMatch(term -> term.op().equals("="))) continue;
+                if (!empty(branch, member.type())) count++;
+            }
+            return count;
+        }
+        long product = 1;
+        for (Member member : members) {
+            if (!member.clip().isEmpty() && empty(member.clip(), member.type())) return 0;
+            long count = member.branches() == null ? 1 : member.branches().stream().filter(branch -> !empty(branch, member.type())).count();
+            if (count == 0) return 0;
+            if (!member.points()) return 0;
+            product = PlanEstimate.mul(product, count);
+        }
+        return members.size() == table.primaryKey().length ? product : 0;
+    }
+    /** estimator.md §8.1: every source readable at plan time builds the set's canonical intervals as execution does. */
+    private List<KeyIntervals.Interval> readableIntervals(List<Member> members, SqlParser.Expr predicate) {
+        for (Member member : members) {
+            if (member.branches() != null) for (List<Term> branch : member.branches()) for (Term term : branch) if (!readable(term)) return null;
+            for (Term term : member.clip()) if (!readable(term)) return null;
+        }
+        return meter.unmetered(() -> {
+            if (table.primaryKey().length == 1) {
+                int ordinal = table.primaryKey()[0];
+                return KeyIntervals.find(predicate, names.get(ordinal), alias, table.columns().get(ordinal).type(), resolver, meter, resolver.queryEnvironment(), table.columns().get(ordinal).collation());
+            }
+            KeyIntervals.Tuple tuple = KeyIntervals.tuple(predicate, table, names, alias, resolver, meter, resolver.queryEnvironment());
+            return tuple == null ? null : tuple.intervals();
+        });
+    }
+    private boolean readable(Term term) { return term.value() != null && known(term.value(), null) != null; }
     private long rows(List<Member> members, long n, boolean uniqueTuple, long product) {
         long rows = n;
         for (Member member : members) {
