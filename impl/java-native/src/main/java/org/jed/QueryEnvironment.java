@@ -28,6 +28,8 @@ final class QueryEnvironment implements AutoCloseable {
         RowSpool rows;
         boolean done;
         private boolean evaluating;
+        /** The body's estimate, kept once the plan has run (estimator.md §9.3: a marked body counts once). */
+        Long estimate;
         Init(QueryPlan plan, java.util.function.Supplier<QueryPlan> factory, List<Init> ran, boolean exists, SqlType type, boolean membership) { this.plan = plan; this.factory = factory; this.ran = ran; this.exists = exists; this.type = type; this.membership = membership; this.collation = exists ? CollationDerivation.NONE : plan.collations().getFirst().asColumn(); }
         void evaluate(CostMeter meter) {
             // A body's block may reach the same fold through another body's initializers while it runs.
@@ -35,6 +37,7 @@ final class QueryEnvironment implements AutoCloseable {
             if (plan == null) plan = factory.get();
             RowSpool collected = null;
             QueryPlan source = plan;
+            if (estimate == null) try { estimate = source.explain(false).cost(); } catch (SqlException unsupported) { /* no estimate */ }
             evaluating = true;
             try { collected = meter.metered(() -> collect(source, meter)); if (!membership) value = consume(collected, exists, type); rows = collected; collected = null; done = true; ran.add(this); }
             finally { evaluating = false; if (collected != null) collected.close(); source.close(); plan = null; }
@@ -215,7 +218,7 @@ final class QueryEnvironment implements AutoCloseable {
         while (shared.estimateOrigins.containsKey(resolved)) resolved = shared.estimateOrigins.get(resolved);
         Init init = shared.bySyntax.get(expression);
         if (init == null) init = shared.bySyntax.get(resolved);
-        if (init != null) return seen.put(init, Boolean.TRUE) == null && init.plan != null ? init.plan.explain(false).cost() : 0;
+        if (init != null) return seen.put(init, Boolean.TRUE) != null ? 0 : init.plan != null ? init.plan.explain(false).cost() : init.estimate != null ? init.estimate : 0;
         long cost = PlanEstimate.mul(shared.dynamicEstimates.getOrDefault(resolved, 0L), shared.dynamicOnce.containsKey(resolved) ? 1 : invocations);
         for (SqlParser.Expr child : DefaultExpression.children(expression)) cost = PlanEstimate.add(cost, hiddenEstimate(child, invocations, seen, outputStage));
         return cost;

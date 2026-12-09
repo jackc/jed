@@ -6,6 +6,11 @@ import java.util.List;
 
 /** Metadata for the resolved single-table pull pipeline. */
 final class TableExplanation {
+    /**
+     * Set while a DML EXPLAIN describes its target: its uncorrelated subqueries are marked run-once
+     * slots, so a subquery GIN operand is a constant query of unknown value (estimator.md §9.3).
+     */
+    static final ThreadLocal<Boolean> DML_TARGET = ThreadLocal.withInitial(() -> false);
     private TableExplanation() {}
     static PlanNode describe(SqlParser.Select query, Engine.Table table, List<String> names, String alias,
                              List<SqlParser.Expr> projections, List<ScalarPlan.Binding> bindings,
@@ -62,7 +67,7 @@ final class TableExplanation {
             } else index = null;
             GistEstimate.Selection gist = forceFull || storageOnly ? null : GistEstimate.select(table, names, alias, query.where(), resolver, meter, incumbent, rank > 2);
             if (gist != null) { detail = "GiST bound: using " + gist.bound().index().name(); scanRows = gist.rows(); pages = gist.pages(); extra = gist.entries(); incumbent = gist.cost(); bounded = true; rank = 2; pointFetches = 0; }
-            GinEstimate.Selection gin = forceFull || storageOnly ? null : GinEstimate.select(table, names, alias, query.where(), resolver, meter, incumbent, false, rank > 3);
+            GinEstimate.Selection gin = forceFull || storageOnly ? null : GinEstimate.select(table, names, alias, query.where(), resolver, meter, incumbent, DML_TARGET.get(), rank > 3);
             if (gin != null) { detail = "GIN bound: using " + gin.bound().name(); scanRows = gin.rows(); pages = gin.pages(); extra = gin.entries(); incumbent = gin.cost(); bounded = true; rank = 3; pointFetches = 0; }
             KeySetEstimate.Selection keySet = forceFull ? null : KeySetEstimate.primary(table, names, alias, query.where(), resolver, meter);
             if (keySet != null && (keySet.cost() < incumbent || keySet.cost() == incumbent && (rank > 4 || keySet.empty()))) {

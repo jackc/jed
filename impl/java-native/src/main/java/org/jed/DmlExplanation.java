@@ -69,7 +69,9 @@ final class DmlExplanation implements QueryPlan {
             kind = statement instanceof SqlParser.Update ? "Update" : "Delete";
             if (statement instanceof SqlParser.Update update) detail = "sets=" + update.assignments().size();
             var query = new SqlParser.Select(List.of(), predicate, List.of(), null, null, false);
-            child = TableExplanation.describe(query, table, table.columns().stream().map(Engine.Column::name).toList(), alias == null ? table.name() : alias, List.of(), table.bindings(alias), resolver, environment.meter(), false, false, false, verbose, false, true, null, null, DomainRouting.hostAttachment(DomainRouting.target(statement)));
+            TableExplanation.DML_TARGET.set(true);
+            try { child = TableExplanation.describe(query, table, table.columns().stream().map(Engine.Column::name).toList(), alias == null ? table.name() : alias, List.of(), table.bindings(alias), resolver, environment.meter(), false, false, false, verbose, false, true, null, null, DomainRouting.hostAttachment(DomainRouting.target(statement))); }
+            finally { TableExplanation.DML_TARGET.set(false); }
         }
         return new PlanNode(kind + " " + table.name(), detail, child.rows(), child.cost(), List.of(child), "buffered");
     }
