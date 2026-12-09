@@ -812,9 +812,13 @@ weakens the first and third.
 - A host that only wants Model B's shape keeps it unchanged through the preloaded tier.
 
 **Sub-questions to settle with D12.**
-- (a) Whether an extension's definitions are only preloaded, or may also be installed into a
-  database by a script (PostgreSQL's `CREATE EXTENSION`, with versions and `ALTER EXTENSION
-  UPDATE`). Recommended: preloaded only, first.
+- (a) *Settled 2026-12-09: preloaded only.* An extension's definitions reach a database by being
+  preloaded on the environment, as `RegisterFunction` does today. An application that wants
+  definitions in one database writes them in its own migrations (`CREATE FUNCTION … AS
+  'myapp.x'`), so no extension machinery is needed for that. `CREATE EXTENSION` stays `42601`.
+  Installable, versioned extension scripts (`CREATE EXTENSION`, `ALTER EXTENSION UPDATE`) are not
+  built; they can be added later without changing this, since an installed definition would be a
+  file definition with a version tag.
 - (b) The envelope capability's name and whether it carries a kernel allow-list.
 - (c) How jed's own facts are spelled in SQL. `traps = false` is close to PostgreSQL's `LEAKPROOF`:
   a function that raises for some inputs is not leakproof, and PostgreSQL marks `int8pl` and
@@ -834,7 +838,7 @@ weakens the first and third.
   and every extension in its file, contrary to D5, and an extension would need a script in every
   database.
 
-**Recommended: accept**, with sub-question (a) answered "preloaded only".
+**Recommended: accept.**
 
 ## 5. What stays different by nature
 
