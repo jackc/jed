@@ -84,7 +84,9 @@ final class TableExplanation {
                 SqlParser.Expr walkFilter = query.where() == null ? null : FilterRules.ordered(query.where(), resolver.queryEnvironment());
                 long consumed = PlanEstimate.pulled(wanted, maximum, statistics.rows(walkFilter, n, unique));
                 scanRows = consumed;
-                long indexPages = orderedBound == null ? orderedIndex.entries().structuralFacts().nodeCount() : Math.max(0, orderedBound.pages() - PlanEstimate.mul(orderedBound.rows(), facts.height()));
+                // An unbounded walk reads the index pages its pulled rows span (estimator.md: clamped to [height, nodes]).
+                org.jed.storage.PersistentTree.StructuralFacts indexFacts = orderedIndex.entries().structuralFacts();
+                long indexPages = orderedBound == null ? (scanRows == 0 || indexFacts.nodeCount() == 0 ? 0 : Math.min(indexFacts.nodeCount(), Math.max(indexFacts.height(), scanRows))) : Math.max(0, orderedBound.pages() - PlanEstimate.mul(orderedBound.rows(), facts.height()));
                 pages = PlanEstimate.add(indexPages, PlanEstimate.mul(scanRows, facts.height())); extra = 0; pointFetches = 0;
             }
             int touched = 0; boolean[] columns = resolver.touched(); for (int c = 0; c < Math.min(columns.length, table.columns().size()); c++) if (columns[c]) touched++;
