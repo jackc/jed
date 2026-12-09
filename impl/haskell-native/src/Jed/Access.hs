@@ -26,7 +26,11 @@ module Jed.Access
   , GinArm (..)
   ) where
 
+import Control.Exception (SomeException, try)
 import Control.Monad (foldM, forM)
+import System.IO.Unsafe (unsafePerformIO)
+import Jed.Env (emptyEnvironment)
+import Jed.Zone (utcZone)
 import Control.Monad.State.Strict (State, evalState, get, put)
 import qualified Data.ByteString as B
 import Data.Int (Int64)
@@ -858,9 +862,54 @@ estimateCandidates t ixPreds cands wh produces =
               Nothing -> if cKind c == AkFull then nodes else clampPages (estSel s nodes) nodes height
             pages = if usesIndexFetch (cKind c) then satAddE access (satMulE scanRows tHeight) else access
             -- one index_fetch per table row a secondary-index candidate point-fetches (cost.md §3)
-            fetches = if usesIndexFetch (cKind c) then scanRows else 0
+            fetches = if usesIndexFetch (cKind c) then scanRows else pkDescents t c s
             units = noUnits {uPage = pages, uRow = scanRows, uOps = satMulE scanRows filterNodes, uProduced = if produces then outRows else 0, uOther = ginEntries, uFetch = fetches}
       ]
+
+-- | The PK point descents a PK candidate estimates (estimator.md §8.1): one per whole-key point
+-- interval, none into a one-leaf tree.
+pkDescents :: Table -> Candidate -> Sel -> Int64
+pkDescents t c s
+  | treeHeight (tblRows t) < 2 = 0
+  | isZeroSel s = 0
+  | Just n <- exactDescents = n
+  | otherwise = case cBound c of
+      BPk eqs Nothing | length eqs == length (tblPrimaryKey t) -> 1
+      BPkSet m specs _ ->
+        fromIntegral (length [() | ts <- estimatorSpecs specs, not (null ts), all ((== "=") . tOp) ts, not (isZeroSel (rangeTermsSel (mType m) ts))])
+      BPkTuple tms n _
+        | length tms == n && all tmPoint' tms -> product [fromIntegral (memberPoints tm) | tm <- tms]
+      _ -> 0
+  where
+    -- every source readable at plan time: the exact canonical set's whole-key points (§8.1)
+    exactDescents = case cBound c of
+      BPkSet m specs clip
+        | length (tblPrimaryKey t) == 1, all readable (specSources specs ++ map tSrc clip) ->
+            planTime (fromIntegral . pkPointFetches (tblRows t) <$> canonicalSet planMeter m specs clip)
+      BPkTuple tms n allFixed
+        | all readable (concatMap tmSources tms) ->
+            planTime (fromIntegral . pkPointFetches (tblRows t) <$> pkTupleIntervals planMeter tms n allFixed)
+      _ -> Nothing
+    tmSources tm = maybe [] specSources (tmSpecs tm) ++ map tSrc (tmClip tm) ++ mEqs (tmMem tm) ++ map tSrc (mTerms (tmMem tm))
+    specSources = concatMap (\sp -> case sp of Spec ts -> map tSrc ts; SpecArray a ts -> a : map tSrc ts)
+    readable e = isJust (exFolded e) || case exNode e of NParam _ _ -> True; _ -> False
+    tmPoint' tm = tmPoint tm || maybe False (all (\ts -> not (null ts) && all ((== "=") . tOp) ts) . estimatorSpecs) (tmSpecs tm)
+    memberPoints tm = case tmSpecs tm of
+      Just specs -> length (estimatorSpecs specs)
+      Nothing -> 1 :: Int
+
+-- | Runs a plan-time interval computation over readable sources; any error falls back (Nothing).
+planTime :: IO Int64 -> Maybe Int64
+planTime act = unsafePerformIO $ do
+  r <- try act :: IO (Either SomeException Int64)
+  pure (either (const Nothing) Just r)
+{-# NOINLINE planTime #-}
+
+planMeter :: Meter
+planMeter = unsafePerformIO $ do
+  sc <- newSessionCost
+  newMeter sc maxBound 0 0 utcZone emptyEnvironment mempty
+{-# NOINLINE planMeter #-}
 
 -- | The selected scan's own node estimate: access work and row reads only; rows are scan rows,
 -- logical rows the table's row count (Go estimateSelectedScan).
@@ -1191,6 +1240,13 @@ bodyLength t bs = case tKind t of
       | B.index rest i == terminator = i + 1
       | otherwise = decTerm (i + 1) rest terminator
 
+-- | The PK point descents among a table bound's intervals (cost.md §3 "index_fetch"): each whole-key
+-- point interval is one descent, charged one index_fetch, except into a one-leaf tree.
+pkPointFetches :: Tree -> [Interval] -> Int
+pkPointFetches tree ivs
+  | treeHeight tree <= 1 = 0
+  | otherwise = length [() | (Just l, Just (h, True)) <- ivs, l == h]
+
 -- | Run an access path: charge its page block, then return the admitted table entries in the
 -- path's emission order (storage order, or the named index's order).
 runAccess :: Meter -> Table -> Candidate -> IO [Entry]
@@ -1213,7 +1269,7 @@ runAccess m t c = case cBound c of
   BPkSet mem specs clip -> do
     ivs <- canonicalSet m mem specs clip
     let parts = [(rangePageCount tree lo hi, treeRange tree lo hi) | iv <- ivs, let (lo, hi) = boundOf iv]
-    block (sum (map fst parts))
+    blockFetch (sum (map fst parts)) (pkPointFetches tree ivs)
     pure (concatMap snd parts)
   BIndex ix eqs rng -> do
     pre <- eqPrefix m eqs
@@ -1233,7 +1289,7 @@ runAccess m t c = case cBound c of
   BPkTuple tms n fixed -> do
     ivs <- pkTupleIntervals m tms n fixed
     let parts = [(rangePageCount tree lo hi, treeRange tree lo hi) | iv <- ivs, let (lo, hi) = boundOf iv]
-    block (sum (map fst parts))
+    blockFetch (sum (map fst parts)) (pkPointFetches tree ivs)
     pure (concatMap snd parts)
   BIndexTuple ix tms fixed -> indexTupleIntervals m tms fixed >>= indexIntervals ix
   BGin ix arms -> ginGather m ix arms >>= gathered
@@ -1257,7 +1313,7 @@ runAccess m t c = case cBound c of
     tableInterval iv = case iv of
       Just i | not (intervalEmpty i) -> do
         let (lo, hi) = boundOf i
-        block (rangePageCount tree lo hi)
+        blockFetch (rangePageCount tree lo hi) (pkPointFetches tree [i])
         pure (treeRange tree lo hi)
       _ -> pure []
     indexIntervals ix ivs = do
@@ -1322,7 +1378,8 @@ streamAccess m t c rev sink = case cBound c of
           go [] = pure ()
           go (iv : rest) = do
             let (lo, hi) = boundOf iv
-            block (rangePageCount tree lo hi)
+            chargeN m (fromIntegral (rangePageCount tree lo hi) * costPageRead + fromIntegral (pkPointFetches tree [iv]) * costIndexFetch)
+            guard m
             more <- each (orient (treeRange tree lo hi))
             if more then go rest else pure ()
       go (orient ivs)

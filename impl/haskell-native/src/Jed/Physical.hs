@@ -254,7 +254,9 @@ estimatePipeline ph sh =
           then
             let target = satAddE (maybe 0 id (shLimit sh)) (maybe 0 id (shOffset sh))
                 cap = case shWhere sh of
-                  Just w -> requiredInput (predSel w) target (eRows scan0)
+                  Just w ->
+                    let n = eRows scan0
+                     in orderStatistic n (min n (estSel (predSel w) (eLogical scan0))) target
                   Nothing -> target
              in capScan cap scan0
           else scan0
@@ -271,7 +273,7 @@ estimatePipeline ph sh =
               | otherwise = min (uPage u) (clampPages cap (fromIntegral (scanPageCount (tblRows t))) height)
             -- a streaming prefix fetches only the rows it reads (estimator.md §7)
             fetches
-              | cKind (phCand ph) `elem` [AkBtree, AkGin, AkGist, AkIndexSet] && not (isFullBound (phCand ph)) = min cap (uFetch u)
+              | cKind (phCand ph) `elem` [AkBtree, AkGin, AkGist, AkIndexSet, AkPkSet] && not (isFullBound (phCand ph)) = min cap (uFetch u)
               | OrdIndex _ <- phOrder ph, isFullBound (phCand ph) = cap
               | otherwise = uFetch u
          in if cap == old then e else e {eRows = cap, eUnits = u {uRow = cap, uPage = pages, uFetch = fetches}}

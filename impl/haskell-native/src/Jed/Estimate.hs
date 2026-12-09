@@ -46,6 +46,7 @@ module Jed.Estimate
   , ENode (ENodeP, ENode, enLabel, enDetail, enEst, enKids, enProbe, enVerbose, enExtra, enOutput)
   , leafNode
   , requiredInput
+  , orderStatistic
   , windowRows
   , clampPages
   , boundsContradict
@@ -899,6 +900,19 @@ leafNode :: String -> String -> Est -> ENode
 leafNode l d e = ENode l d e []
 
 -- | The smallest input count whose selectivity reaches the target (Go requiredEstimateInput).
+-- | Rows a filtered stream pulls to reach its T-th survivor (estimator.md §8.3): the T-th of S
+-- survivors placed at random among N rows, min(N, ceil(T(N+1)/(S+1))); S < T pulls all N.
+orderStatistic :: Int64 -> Int64 -> Int64 -> Int64
+orderStatistic n0 s0 t0
+  | t <= 0 || n <= 0 = 0
+  | s < t = n
+  | otherwise = fromInteger (min (toInteger n) (ceilDiv (toInteger t * (toInteger n + 1)) (toInteger s + 1)))
+  where
+    n = clampE n0
+    s = clampE s0
+    t = clampE t0
+    ceilDiv a b = (a + b - 1) `div` b
+
 requiredInput :: Sel -> Int64 -> Int64 -> Int64
 requiredInput s target0 maximum0
   | target == 0 || maximum' == 0 = 0

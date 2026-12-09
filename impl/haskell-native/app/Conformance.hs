@@ -299,7 +299,7 @@ runRecord h r = do
         unless (length expected == length actual) $ failH ("value count: expected " ++ show (length expected) ++ ", got " ++ show (length actual) ++ "\n    got: " ++ take 300 (show (take 12 actual)))
         forM_ (zip3 [0 :: Int ..] expected actual) $ \(i, e, a) ->
           unless (e == a || (tags !! (i `mod` width) == 'R' && realEqual e a)) $
-            failH ("cell " ++ show i ++ ": expected " ++ e ++ ", got " ++ a)
+            failH ("cell " ++ show i ++ ": expected " ++ e ++ ", got " ++ a ++ "\n    got: " ++ unwords actual)
   where
     toLowerC c = if c >= 'A' && c <= 'Z' then toEnum (fromEnum c + 32) else c
     checkCost actual = case M.lookup "cost" (recDirectives r) of
