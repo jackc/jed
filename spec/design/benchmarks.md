@@ -2726,6 +2726,12 @@ every core; TS `text_union` +7.5% and `setop_pushdown_pk` +6.9% on the minimum c
 run each (medians +1.2% and +1.9%); the new step runs only when the operands decline, and TS and Rust
 skip it entirely when no implicit host → built-in cast is registered.
 
+Host arguments of resolver-routed functions, against `5b0909383`, the same lanes with
+plus `lateral_top_n_per_group` (a FROM `generate_series`):
+every median within ±3% in every core (the minima within +3.6%, TS `text_distinct` and
+`setop_pushdown_pk`); the retry runs only when a call as written declines, behind the same
+registered-cast check.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
