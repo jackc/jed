@@ -76,7 +76,8 @@ final class GinAccess {
                     if(!expression.constant() && !(operand instanceof SqlParser.Name) && !available(operand,constants))continue;
                     if(unknown) {
                         // Plan time: an operand read only at execution (a correlated outer column) estimates as an unknown value.
-                        if(!correlated)continue;
+                        // So does a constant holding an uncorrelated subquery, which runs on first use, never at planning.
+                        if(!correlated && !(expression.constant() && subquery(operand)))continue;
                         return new Bound(index,List.of(),List.of("&&","?|","<@").contains(strategy),List.of(),false).withPredicate(conjunct);
                     }
                     SqlValue value=meter.unmetered(()->expression.run(meter));boolean any=List.of("&&","?|","<@").contains(strategy);
@@ -174,6 +175,14 @@ final class GinAccess {
             if(arms!=null)return new Bound(arms.getFirst().index(),List.of(),true,arms,arms.stream().anyMatch(Bound::fullScan),conjunct,false,true);
         }
         return null;
+    }
+    /** Whether an expression holds a subquery. */
+    static boolean subquery(SqlParser.Expr expression) {
+        if(expression==null)return false;
+        if(expression instanceof SqlParser.Subquery || expression instanceof SqlParser.Exists || expression instanceof SqlParser.In in && in.query()!=null
+            || expression instanceof SqlParser.Quantified q && q.query()!=null || expression instanceof SqlParser.ArrayConstructor a && a.query()!=null)return true;
+        for(SqlParser.Expr child:DefaultExpression.children(expression))if(subquery(child))return true;
+        return false;
     }
     /** An operand with no subquery, volatile built-in, clock read, or host function call (gin.md §6). */
     static boolean available(SqlParser.Expr expression,ScalarPlan.Resolver constants) {

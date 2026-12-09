@@ -13,10 +13,15 @@ final class GistEstimate {
     }
     static Selection select(Engine.Table table, List<String> names, String alias, SqlParser.Expr predicate,
                             ScalarPlan.Resolver constants, CostMeter meter, long incumbent, boolean allowTie) throws IOException {
+        return select(table, names, alias, predicate, constants, meter, incumbent, allowTie, false);
+    }
+    /** {@code evaluate}: the scan is opening and its operand may run (see GistAccess.find). */
+    static Selection select(Engine.Table table, List<String> names, String alias, SqlParser.Expr predicate,
+                            ScalarPlan.Resolver constants, CostMeter meter, long incumbent, boolean allowTie, boolean evaluate) throws IOException {
         Selection selected = null;
         for (Engine.Index index : table.indexes().stream().filter(value -> value.kind() == 2).sorted((a, b) -> SqlText.compare(a.name(), b.name())).toList()) {
             GistAccess.Bound bound;
-            try { bound = GistAccess.find(table.withIndexes(List.of(index)), names, alias, predicate, constants, meter); }
+            try { bound = GistAccess.find(table.withIndexes(List.of(index)), names, alias, predicate, constants, meter, evaluate); }
             catch (SqlException failure) { if (failure.sqlState().equals("42P02")) continue; throw failure; }
             if (bound == null) continue;
             // The frozen estimator admits the table skeleton for GiST descent pricing.

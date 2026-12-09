@@ -8,6 +8,13 @@ final class GistAccess {
     record Bound(Engine.Index index, SqlValue query, String strategy) {}
     private GistAccess() {}
     static Bound find(Engine.Table table, List<String> names, String alias, SqlParser.Expr predicate, ScalarPlan.Resolver constants, CostMeter meter) {
+        return find(table, names, alias, predicate, constants, meter, true);
+    }
+    /**
+     * {@code evaluate} false is plan time: an operand holding an uncorrelated subquery is a constant the
+     * statement runs on first use, so planning estimates it as an unknown value without running it.
+     */
+    static Bound find(Engine.Table table, List<String> names, String alias, SqlParser.Expr predicate, ScalarPlan.Resolver constants, CostMeter meter, boolean evaluate) {
         for (Engine.Index index : table.indexes().stream().filter(value -> StoredDefinitions.parsed(value) && value.kind() == 2 && value.keys().size() == 1 && value.predicate() == null).sorted((a, b) -> SqlText.compare(a.name(), b.name())).toList()) {
             Engine.IndexKey key = index.keys().getFirst(); String name = names.get(key.column()); boolean range = key.type().kind() == SqlType.Kind.RANGE;
             for (SqlParser.Expr term : FilterRules.terms(predicate)) {
@@ -21,6 +28,7 @@ final class GistAccess {
                 try { expression = constants.resolve(operand, key.type()); }
                 catch (SqlException failure) { if (List.of("42703", "42P01").contains(failure.sqlState())) continue; throw failure; }
                 if (!expression.constant() && !(operand instanceof SqlParser.Name)) continue;
+                if (!evaluate && GinAccess.subquery(operand)) return new Bound(index, null, strategy);
                 SqlValue query = meter.unmetered(() -> expression.run(meter));
                 if (range && !query.isNull() && query.type().kind() != SqlType.Kind.RANGE) continue;
                 if (range && !query.isNull() && query.asRange().isEmpty() && strategy.equals("@>")) continue;

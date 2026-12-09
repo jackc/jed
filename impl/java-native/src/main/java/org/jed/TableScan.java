@@ -132,7 +132,7 @@ final class TableScan implements AutoCloseable {
             IndexAccess.Bound bound = IndexAccess.find(table, names, alias == null ? table.name() : alias, predicate, constants, meter, null, allowPartialFull);
             long incumbent = bound == null ? PlanEstimate.add(table.rows().structuralFacts().nodeCount(), PlanEstimate.mul(table.rows().size(), 1 + PlanEstimate.operations(predicate, constants, meter))) : PlanEstimate.add(bound.pages(), PlanEstimate.mul(bound.rows(), 1 + Costs.INDEX_FETCH + PlanEstimate.operations(predicate, constants, meter)));
             if (primary != null && primary.cost() <= incumbent) { bound = null; incumbent = primary.cost(); }
-            GistEstimate.Selection gist = GistEstimate.select(table, names, alias == null ? table.name() : alias, predicate, constants, meter, incumbent, bound == null && primary == null);
+            GistEstimate.Selection gist = GistEstimate.select(table, names, alias == null ? table.name() : alias, predicate, constants, meter, incumbent, bound == null && primary == null, true);
             if (gist != null) incumbent = gist.cost();
             GinEstimate.Selection gin = GinEstimate.select(table, names, alias == null ? table.name() : alias, predicate, constants, meter, incumbent, true, bound == null && primary == null && gist == null);
             if (gin != null && gin.bound().fullScan()) {
