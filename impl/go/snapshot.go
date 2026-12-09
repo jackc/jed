@@ -79,6 +79,12 @@ type snapshot struct {
 	// functions holds the function definitions (funcdef.go, builtin-registration.md D12), keyed by
 	// name(identity). A funcDef is never mutated in place, so clone copies the map shallowly.
 	functions map[string]*funcDef
+	// operators, aggregates and casts hold the operator, aggregate and cast definitions (opdef.go,
+	// builtin-registration.md D12 item 7), keyed as their catalog entries are. Never mutated in place,
+	// so clone copies the maps shallowly.
+	operators  map[string]*operDef
+	aggregates map[string]*aggDef
+	casts      map[string]*castDef
 	// fnReg caches the snapshot's view of the host registry with its definitions (funcRegistry).
 	// Never cloned.
 	fnReg fnRegHolder
@@ -231,7 +237,7 @@ func (s *snapshot) clone() *snapshot {
 		}
 		statistics[table] = copyColumns
 	}
-	return &snapshot{txid: s.txid, catGen: s.catGen, dataGen: s.dataGen, seqGen: s.seqGen, estimatorIdentity: s.estimatorIdentity, estimatorBaseRevision: s.estimatorBaseRevision, estimatorRevisions: estimatorRevisions, statistics: statistics, tables: tables, types: types, enums: enums, domains: domains, stores: stores, indexStores: indexStores, sequences: sequences, views: views, functions: functions, collations: collations, defaultCollation: s.defaultCollation, gistTrees: gistTrees, storePaging: s.storePaging, env: s.env, catSync: s.catSync}
+	return &snapshot{txid: s.txid, catGen: s.catGen, dataGen: s.dataGen, seqGen: s.seqGen, estimatorIdentity: s.estimatorIdentity, estimatorBaseRevision: s.estimatorBaseRevision, estimatorRevisions: estimatorRevisions, statistics: statistics, tables: tables, types: types, enums: enums, domains: domains, stores: stores, indexStores: indexStores, sequences: sequences, views: views, functions: functions, operators: cloneDefs(s.operators), aggregates: cloneDefs(s.aggregates), casts: cloneDefs(s.casts), collations: collations, defaultCollation: s.defaultCollation, gistTrees: gistTrees, storePaging: s.storePaging, env: s.env, catSync: s.catSync}
 }
 
 // changedSince refines candidate dirty domains without reading rows or serializing. A cloned

@@ -74,6 +74,9 @@ type catSync struct {
 	sequences        map[string]*sequenceDef
 	views            map[string]*viewDef
 	functions        map[string]*funcDef
+	operators        map[string]*operDef
+	aggregates       map[string]*aggDef
+	casts            map[string]*castDef
 	collations       map[string]*compiledCollation
 	stats            map[string]map[int]*columnStatistics
 	defaultCollation string
@@ -287,6 +290,7 @@ func (s *snapshot) catAllEntriesWith(w *typeDirWriter, dirEntries []catEntry, ke
 	for _, d := range s.functionsSorted() {
 		out = append(out, catEntry{key: catKey(catGroupFunction, d.key()), body: funcEntryBody(d)})
 	}
+	out = append(out, s.catDefEntries()...)
 	out = append(out, dirEntries...)
 	sort.SliceStable(out, func(i, j int) bool { return bytes.Compare(out[i].key, out[j].key) < 0 })
 	return out, nil
@@ -427,6 +431,7 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 		// snapshot once one differs. No map of a catSync is written after the sync is built.
 		out.types, out.enums, out.sequences, out.views = sync.types, sync.enums, sync.sequences, sync.views
 		out.domains, out.functions = sync.domains, sync.functions
+		out.operators, out.aggregates, out.casts = sync.operators, sync.aggregates, sync.casts
 		out.tables, out.collations, out.stats, out.state = sync.tables, sync.collations, sync.stats, sync.state
 		typesChanged, seqsChanged, viewsChanged, statsChanged := len(sync.types) != len(s.types), len(sync.sequences) != len(s.sequences), len(sync.views) != len(s.views), false
 		// candidate compares the tree's entries under prefix with want.
@@ -530,6 +535,22 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 			for k, v := range s.functions {
 				out.functions[k] = v
 			}
+		}
+		// Operator, aggregate and cast definitions (format v77).
+		if changed, err := syncDefs(catGroupOperator, sync.operators, s.operators, operEntryBody, one); err != nil {
+			return nil, err
+		} else if changed {
+			out.operators = cloneDefs(s.operators)
+		}
+		if changed, err := syncDefs(catGroupAggregate, sync.aggregates, s.aggregates, aggEntryBody, one); err != nil {
+			return nil, err
+		} else if changed {
+			out.aggregates = cloneDefs(s.aggregates)
+		}
+		if changed, err := syncDefs(catGroupCast, sync.casts, s.casts, castEntryBody, one); err != nil {
+			return nil, err
+		} else if changed {
+			out.casts = cloneDefs(s.casts)
 		}
 		for name, sq := range s.sequences {
 			if sync.sequences[name] != sq {
@@ -753,6 +774,7 @@ func (c *catSync) fill(s *snapshot, types, sequences, views, tables, collations,
 		for k, v := range s.functions {
 			c.functions[k] = v
 		}
+		c.operators, c.aggregates, c.casts = cloneDefs(s.operators), cloneDefs(s.aggregates), cloneDefs(s.casts)
 	}
 	if sequences {
 		c.sequences = make(map[string]*sequenceDef, len(s.sequences))
@@ -957,6 +979,9 @@ type catLoaded struct {
 	directory []catEntry
 	// functions is the function entries (group 11, v76) in key order, installed once every type is.
 	functions []catEntry
+	// definitions is the operator, aggregate and cast entries (groups 12–14, v77) in key order,
+	// installed after the functions.
+	definitions []catEntry
 }
 
 // loadCatalogTree reads the catalog tree rooted at root.
@@ -1040,6 +1065,9 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 		case catGroupFunction:
 			out.functions = append(out.functions, e)
 			continue
+		case catGroupOperator, catGroupAggregate, catGroupCast:
+			out.definitions = append(out.definitions, e)
+			continue
 		case catGroupType:
 			entry = append(append([]byte{1}, named...), e.body...)
 		case catGroupSequence:
@@ -1079,7 +1107,7 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 }
 
 // catSplitKey splits a catalog key (format.md *Catalog*, *Keys*) into its group, the name its
-// name_key encodes (empty for the database entry) and its suffix. A group above 9, a malformed or
+// name_key encodes (empty for the database entry) and its suffix. A group above 14, a malformed or
 // unterminated name_key, a suffix of the wrong length for the group, or a name that is not valid
 // UTF-8 is corruption.
 func catSplitKey(key []byte) (group byte, name string, suffix []byte, err error) {
@@ -1090,7 +1118,7 @@ func catSplitKey(key []byte) (group byte, name string, suffix []byte, err error)
 		return bad("empty catalog key")
 	}
 	group = key[0]
-	if group > catGroupFunction {
+	if group > catGroupMax {
 		return bad("unknown catalog entry group")
 	}
 	if group == catGroupDatabase {

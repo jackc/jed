@@ -1779,7 +1779,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 					src := q.columnTypes[p]
 					// A host source of another type stores through a registered assignment (or
 					// implicit) cast (host-types.md §5.2), applied per row below.
-					if c := hostStoreCast(db.session.env.hosts, src, resolvedTypeOfCol(col.Type, db.readSnap())); c != nil {
+					if c := hostStoreCast(db.hostRegistry(), src, resolvedTypeOfCol(col.Type, db.readSnap())); c != nil {
 						storeCasts = append(storeCasts, hostStoreCastAt{pos: p, cast: c})
 						continue
 					}
@@ -1815,7 +1815,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 				// A host source stores through a registered assignment (or implicit) cast
 				// (host-types.md §5.2), applied per row below; the store then coerces it to the
 				// column's type modifier.
-				if c := hostStoreCast(db.session.env.hosts, q.columnTypes[p], resolvedTypeOf(col.Type.ScalarTy())); c != nil {
+				if c := hostStoreCast(db.hostRegistry(), q.columnTypes[p], resolvedTypeOf(col.Type.ScalarTy())); c != nil {
 					storeCasts = append(storeCasts, hostStoreCastAt{pos: p, cast: c})
 					continue
 				}
@@ -1874,7 +1874,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 				}
 			}
 		}
-		hostLiteralSlots(db.session.env.hosts, values, table.Columns, provided)
+		hostLiteralSlots(db.hostRegistry(), values, table.Columns, provided)
 		rowExprs, err := db.resolveInsertRowExprs(values, table.Columns, provided, ctx.bindings, ptypes)
 		if err != nil {
 			return outcome{}, err
@@ -2322,7 +2322,7 @@ func (db *engine) resolveInsertValuesPlan(ins *insert, ctx cteCtx, vw *viewWrite
 				}
 			}
 		}
-		hostLiteralSlots(db.session.env.hosts, values, table.Columns, provided)
+		hostLiteralSlots(db.hostRegistry(), values, table.Columns, provided)
 		rowExprs, err := db.resolveInsertRowExprs(values, table.Columns, provided, ctx.bindings, ptypes)
 		if err != nil {
 			return nil, err

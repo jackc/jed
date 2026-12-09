@@ -663,7 +663,7 @@ func (db *engine) materializeRecursive(ci int, rt *recursiveTerm,
 		if rt.convert != nil {
 			var reg *hostRegistry
 			if db.session.env != nil {
-				reg = db.session.env.hosts
+				reg = db.hostRegistry()
 			}
 			env := &evalEnv{exec: db, params: params, outer: outer, rng: db.session.statementRng(), ctes: ctx}
 			meter := db.session.newMeter()
@@ -2436,7 +2436,7 @@ func (db *engine) unifyHostSetopColumn(op setOpKind, lhs, rhs queryExpr, i int, 
 	}
 	var reg *hostRegistry
 	if db.session.env != nil {
-		reg = db.session.env.hosts
+		reg = db.hostRegistry()
 	}
 	common, fail := selectHostCommonType(reg, types, literal, withArrayRule(commonType))
 	if fail != nil {
@@ -2594,7 +2594,7 @@ func (db *engine) execSetOpPlan(plan *setOpPlan, outer []storedRow, params []Val
 	if plan.lhsConvert != nil {
 		var reg *hostRegistry
 		if db.session.env != nil {
-			reg = db.session.env.hosts
+			reg = db.hostRegistry()
 		}
 		env := &evalEnv{exec: db, params: params, outer: outer, rng: db.session.statementRng(), ctes: ctes}
 		if err := applySetopConverts(reg, plan.lhsConvert, left.rows, env, meter); err != nil {

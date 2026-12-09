@@ -236,7 +236,7 @@ func foldHostRegistry(db *engine) *hostRegistry {
 	if db == nil || db.session.env == nil {
 		return nil
 	}
-	return db.session.env.hosts
+	return db.hostRegistry()
 }
 
 // foldReservedScalar reports whether a fold evaluation reserved against the scalar-byte allowance

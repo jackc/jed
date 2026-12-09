@@ -124,6 +124,9 @@ type hostAggEntry struct {
 	orderDependent bool
 	cost           int64
 	componentID    *string
+	// def is the database's aggregate definition this entry binds (opdef.go), nil for a preloaded
+	// one: its step and final call the functions the definition names.
+	def *aggDef
 }
 
 // RegisterAggregate adds the host aggregate a, callable from SQL by its name wherever a built-in

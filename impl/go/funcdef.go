@@ -517,7 +517,7 @@ type funcRegCache struct {
 // definitions, else base's preloaded functions followed by its definitions in key order (ids from
 // base.fileBase), built once per catalog generation.
 func (s *snapshot) funcRegistry(base *hostRegistry) *hostRegistry {
-	if s == nil || len(s.functions) == 0 || base == nil {
+	if s == nil || base == nil || !s.hasDefinitions() {
 		return base
 	}
 	if c := s.fnReg.Load(); c != nil && c.base == base && c.gen == s.catGen {
@@ -531,6 +531,8 @@ func (s *snapshot) funcRegistry(base *hostRegistry) *hostRegistry {
 			r.functions = append(r.functions, e)
 		}
 	}
+	// The operators, aggregates and casts follow, bound to the functions above (opdef.go).
+	s.bindDefinitions(&r)
 	s.fnReg.Store(&funcRegCache{base: base, gen: s.catGen, reg: &r})
 	return &r
 }

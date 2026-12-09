@@ -26,6 +26,14 @@ type statement struct {
 	CreateFunction *createFunction
 	DropFunction   *dropFunction
 	AlterFunction  *alterFunction
+	// CreateOperator … DropCast are the operator, aggregate and cast definition statements
+	// (builtin-registration.md D12 item 7, opdef_parse.go).
+	CreateOperator  *createOperator
+	DropOperator    *dropOperator
+	CreateAggregate *createAggregate
+	DropAggregate   *dropAggregate
+	CreateCast      *createCast
+	DropCast        *dropCast
 	// CreateSequence/AlterSequence/DropSequence are the sequence DDL statements
 	// (spec/design/sequences.md): a named, persisted i64 generator. Non-nil only for that statement.
 	CreateSequence *createSequence

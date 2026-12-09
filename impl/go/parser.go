@@ -286,6 +286,28 @@ func (p *parser) parseStatement() (statement, error) {
 			}
 			return statement{CreateFunction: cf}, nil
 		}
+		// CREATE OPERATOR / AGGREGATE / CAST (builtin-registration.md D12 item 7): positional.
+		if p.peekKeywordAt(1) == "operator" {
+			co, err := p.parseCreateOperator()
+			if err != nil {
+				return statement{}, err
+			}
+			return statement{CreateOperator: co}, nil
+		}
+		if p.atCreateAggregate() {
+			ca, err := p.parseCreateAggregate()
+			if err != nil {
+				return statement{}, err
+			}
+			return statement{CreateAggregate: ca}, nil
+		}
+		if p.peekKeywordAt(1) == "cast" {
+			cc, err := p.parseCreateCast()
+			if err != nil {
+				return statement{}, err
+			}
+			return statement{CreateCast: cc}, nil
+		}
 		// CREATE / ALTER / DROP DOMAIN (domain.md §1) — DOMAIN is recognized positionally.
 		if p.peekKeywordAt(1) == "domain" {
 			cd, err := p.parseCreateDomain()
@@ -351,6 +373,26 @@ func (p *parser) parseStatement() (statement, error) {
 			}
 			return statement{DropFunction: df}, nil
 		}
+		switch p.peekKeywordAt(1) {
+		case "operator":
+			do, err := p.parseDropOperator()
+			if err != nil {
+				return statement{}, err
+			}
+			return statement{DropOperator: do}, nil
+		case "aggregate":
+			da, err := p.parseDropAggregate()
+			if err != nil {
+				return statement{}, err
+			}
+			return statement{DropAggregate: da}, nil
+		case "cast":
+			dc, err := p.parseDropCast()
+			if err != nil {
+				return statement{}, err
+			}
+			return statement{DropCast: dc}, nil
+		}
 		if p.peekKeywordAt(1) == "domain" {
 			dd, err := p.parseDropDomain()
 			if err != nil {
@@ -395,6 +437,9 @@ func (p *parser) parseStatement() (statement, error) {
 				return statement{}, err
 			}
 			return statement{AlterFunction: af}, nil
+		}
+		if k := p.peekKeywordAt(1); k == "operator" || k == "aggregate" {
+			return statement{}, newError(FeatureNotSupported, "ALTER "+strings.ToUpper(k)+" is not supported")
 		}
 		if p.peekKeywordAt(1) == "domain" {
 			ad, err := p.parseAlterDomain()

@@ -2005,6 +2005,12 @@ const (
 	// srfJedFunctions is the jed_functions catalog relation (introspection.md §5.6) — one row per
 	// function definition of the qualified database, in catalog key order.
 	srfJedFunctions
+	// srfJedOperators, srfJedAggregates and srfJedCasts are the jed_operators, jed_aggregates and
+	// jed_casts catalog relations (introspection.md §5.7–§5.9) — one row per operator, aggregate or
+	// cast definition of the qualified database, in catalog key order.
+	srfJedOperators
+	srfJedAggregates
+	srfJedCasts
 )
 
 // isCatalog reports whether the kind is a built-in catalog relation (introspection.md §5) rather
@@ -2012,7 +2018,8 @@ const (
 func (k srfKind) isCatalog() bool {
 	switch k {
 	case srfJedTables, srfJedColumns, srfJedIndexes, srfJedConstraints, srfJedStatistics,
-		srfJedSequences, srfJedTypes, srfJedTypeFields, srfJedViews, srfJedMatviews, srfJedFunctions:
+		srfJedSequences, srfJedTypes, srfJedTypeFields, srfJedViews, srfJedMatviews, srfJedFunctions,
+		srfJedOperators, srfJedAggregates, srfJedCasts:
 		return true
 	}
 	return false

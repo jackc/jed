@@ -2166,7 +2166,7 @@ func (db *engine) buildGistBoundForIndex(filter *rExpr, idx indexDef, rel scopeR
 			if g == nil || colTy.Host.entry.unavailable != "" {
 				return nil
 			}
-			_, sym, ok := gistHostMatch(db.session.env.hosts, filter, colGlobal, g)
+			_, sym, ok := gistHostMatch(db.hostRegistry(), filter, colGlobal, g)
 			if !ok {
 				return nil
 			}

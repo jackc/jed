@@ -255,6 +255,18 @@ func stmtKind(stmt statement) string {
 		return "DROP FUNCTION"
 	case stmt.AlterFunction != nil:
 		return "ALTER FUNCTION"
+	case stmt.CreateOperator != nil:
+		return "CREATE OPERATOR"
+	case stmt.DropOperator != nil:
+		return "DROP OPERATOR"
+	case stmt.CreateAggregate != nil:
+		return "CREATE AGGREGATE"
+	case stmt.DropAggregate != nil:
+		return "DROP AGGREGATE"
+	case stmt.CreateCast != nil:
+		return "CREATE CAST"
+	case stmt.DropCast != nil:
+		return "DROP CAST"
 	case stmt.CreateDomain != nil:
 		return "CREATE DOMAIN"
 	case stmt.AlterDomain != nil:
@@ -461,6 +473,12 @@ func (db *engine) dispatchStmtTarget(stmt statement, params []Value, ic *insertS
 			return outcome{}, err
 		}
 		return db.executeAlterFunction(stmt.AlterFunction)
+	case stmt.CreateOperator != nil, stmt.DropOperator != nil, stmt.CreateAggregate != nil,
+		stmt.DropAggregate != nil, stmt.CreateCast != nil, stmt.DropCast != nil:
+		if err := rejectParamsForDDL(params); err != nil {
+			return outcome{}, err
+		}
+		return db.executeDefinitionStmt(stmt)
 	case stmt.CreateDomain != nil:
 		if err := rejectParamsForDDL(params); err != nil {
 			return outcome{}, err

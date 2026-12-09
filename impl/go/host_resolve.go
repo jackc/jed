@@ -295,6 +295,37 @@ func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx
 	return nil, resolvedType{}, false, nil
 }
 
+// resolveHostPrefixOperator resolves a prefix operator over a database's prefix operators of sym
+// (CREATE OPERATOR without LEFTARG, builtin-registration.md D12 item 7) as a one-argument call of
+// their functions: an exact match, then implicit coercion, then an unknown-typed operand's adoption
+// (PostgreSQL's oper_select_candidate over the prefix candidates). ok=false when none applies.
+func resolveHostPrefixOperator(s *scope, sym string, operand exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	reg := hostRegistryOf(s)
+	var ids []int
+	for _, o := range reg.prefixOperatorsFor(sym) {
+		ids = append(ids, o.fn)
+	}
+	forms := plainForms(reg, ids)
+	fc := &funcCallExpr{Name: sym, Args: []*exprNode{&operand}}
+	r0, t0, err := resolveArg(s, operand, nil, ag, params)
+	if err != nil {
+		return nil, resolvedType{}, false, err
+	}
+	rargs, tys := []*rExpr{r0}, []resolvedType{t0}
+	if id, ok := hostExactMatch(reg, ids, tys); ok {
+		noteHostCall(params, reg, id)
+		r, t := hostCallNode(reg, id, sym, rargs, true)
+		return r, t, true, completeHostCall(s, params, r, fc.Args)
+	}
+	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, false, true, rargs, tys, ag, params); err != nil || ok {
+		return r, t, ok, err
+	}
+	if literals := bareStringLiterals(fc.Args); literals != nil {
+		return resolveHostLiteralCall(s, fc, forms, rargs, tys, literals, true, ag, params)
+	}
+	return nil, resolvedType{}, false, nil
+}
+
 // resolveBinary resolves a binary operator: the built-in resolution first, then, for an
 // overloadable symbol with host operators registered, the host operators, then the built-in
 // resolution over the host operands converted through their implicit casts (extensibility.md
@@ -359,6 +390,14 @@ func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rE
 // one is always 42883.
 func resolveGenericOperator(s *scope, sym string, lhs *exprNode, rhs exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	if lhs == nil {
+		if reg := hostRegistryOf(s); reg != nil && len(reg.prefixOperatorsFor(sym)) > 0 {
+			m := markProbe(ag, params)
+			r, t, ok, err := resolveHostPrefixOperator(s, sym, rhs, ag, params)
+			if err != nil || ok {
+				return r, t, err
+			}
+			rewindProbe(ag, params, m)
+		}
 		_, t, err := resolve(s, rhs, nil, ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
@@ -1027,7 +1066,7 @@ func hostStoreCast(reg *hostRegistry, from, to resolvedType) *hostCastEntry {
 // the function's declared cost per non-NULL value, as a call would. The rows are in hand, so each
 // column's run prefetches in chunks (extensibility.md §4.2.1 "per-value cast loops").
 func applyHostStoreCasts(db *engine, casts []hostStoreCastAt, rows [][]Value, m *costMeter) error {
-	reg := db.session.env.hosts
+	reg := db.hostRegistry()
 	for _, c := range casts {
 		hf := reg.function(c.cast.fn)
 		run := newHostValueRun(hf, db)
@@ -1064,7 +1103,7 @@ func convertMembershipValues(db *engine, e *rExpr, vals []Value) (int64, error) 
 	if e.hostElemMode != hostElemCall {
 		return 0, nil
 	}
-	hf := db.session.env.hosts.function(e.hostElemFn)
+	hf := db.hostRegistry().function(e.hostElemFn)
 	run := newHostValueRun(hf, db)
 	at := func(k int) Value { return vals[k] }
 	// The summed cost is charged by the caller, so nothing here can abort mid-run: the run's meter
@@ -1166,7 +1205,7 @@ func hostCallElements(db *engine, hf *hostFuncEntry, v Value, m *costMeter) (Val
 // evalHostArrayCast converts every present element of an array by the node's host element mode.
 func (e *rExpr) evalHostArrayCast(v Value, env *evalEnv, m *costMeter) (Value, error) {
 	if e.hostElemMode == hostElemCall {
-		return hostCallElements(env.exec, env.exec.session.env.hosts.function(e.hostElemFn), v, m)
+		return hostCallElements(env.exec, env.exec.hostRegistry().function(e.hostElemFn), v, m)
 	}
 	src := v.arrayVal()
 	out := make([]Value, len(src.Elements))

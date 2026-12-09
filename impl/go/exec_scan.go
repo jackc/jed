@@ -2359,6 +2359,8 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 			rows, err = db.jedMatviewsRows(rel.srf, meter)
 		case srfJedFunctions:
 			rows, err = db.jedFunctionsRows(rel.srf, meter)
+		case srfJedOperators, srfJedAggregates, srfJedCasts:
+			rows, err = db.jedDefinitionRows(rel.srf, meter)
 		}
 		if err != nil {
 			return nil, err

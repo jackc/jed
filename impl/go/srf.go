@@ -863,6 +863,12 @@ func catalogRelKind(name string) (srfKind, bool) {
 		return srfJedMatviews, true
 	case "jed_functions":
 		return srfJedFunctions, true
+	case "jed_operators":
+		return srfJedOperators, true
+	case "jed_aggregates":
+		return srfJedAggregates, true
+	case "jed_casts":
+		return srfJedCasts, true
 	}
 	return 0, false
 }
@@ -1007,6 +1013,35 @@ func catalogRelTable(kind srfKind) *catTable {
 			{Name: "arguments", Type: scalarT(scalarText), NotNull: true},
 			{Name: "result", Type: scalarT(scalarText), NotNull: true},
 			{Name: "kernel", Type: scalarT(scalarText), NotNull: true},
+			{Name: "definition", Type: scalarT(scalarText), NotNull: true},
+		}}
+	case srfJedOperators:
+		return &catTable{Name: "jed_operators", Columns: []catColumn{
+			{Name: "name", Type: scalarT(scalarText), NotNull: true},
+			{Name: "left_type", Type: scalarT(scalarText)},
+			{Name: "right_type", Type: scalarT(scalarText), NotNull: true},
+			{Name: "function", Type: scalarT(scalarText), NotNull: true},
+			{Name: "commutator", Type: scalarT(scalarText)},
+			{Name: "negator", Type: scalarT(scalarText)},
+			{Name: "restrict", Type: scalarT(scalarText), NotNull: true},
+			{Name: "definition", Type: scalarT(scalarText), NotNull: true},
+		}}
+	case srfJedAggregates:
+		return &catTable{Name: "jed_aggregates", Columns: []catColumn{
+			{Name: "name", Type: scalarT(scalarText), NotNull: true},
+			{Name: "arguments", Type: scalarT(scalarText), NotNull: true},
+			{Name: "transition_function", Type: scalarT(scalarText), NotNull: true},
+			{Name: "state_type", Type: scalarT(scalarText), NotNull: true},
+			{Name: "final_function", Type: scalarT(scalarText)},
+			{Name: "initial_condition", Type: scalarT(scalarText)},
+			{Name: "definition", Type: scalarT(scalarText), NotNull: true},
+		}}
+	case srfJedCasts:
+		return &catTable{Name: "jed_casts", Columns: []catColumn{
+			{Name: "source", Type: scalarT(scalarText), NotNull: true},
+			{Name: "target", Type: scalarT(scalarText), NotNull: true},
+			{Name: "function", Type: scalarT(scalarText), NotNull: true},
+			{Name: "context", Type: scalarT(scalarText), NotNull: true},
 			{Name: "definition", Type: scalarT(scalarText), NotNull: true},
 		}}
 	case srfJedMatviews:
@@ -1650,6 +1685,60 @@ func (db *engine) jedFunctionsRows(sp *srfPlan, m *costMeter) ([]storedRow, erro
 		})
 	}
 	return out, nil
+}
+
+// textOrNull is s as a text value, NULL when empty.
+func textOrNull(s string) Value {
+	if s == "" {
+		return NullValue()
+	}
+	return TextValue(s)
+}
+
+// jedDefinitionRows generates the rows of the jed_operators, jed_aggregates or jed_casts catalog
+// relation (introspection.md §5.7–§5.9): one row per definition of the qualified database, in
+// catalog key order, its definition column a statement that recreates it.
+func (db *engine) jedDefinitionRows(sp *srfPlan, m *costMeter) ([]storedRow, error) {
+	snap := db.snapForScope(sp.introspectScope)
+	if snap == nil {
+		return nil, newError(UndefinedTable, `database "`+sp.introspectScope+`" is not attached`)
+	}
+	var rows []storedRow
+	switch sp.kind {
+	case srfJedOperators:
+		for _, d := range snap.operatorsSorted() {
+			rows = append(rows, storedRow{
+				TextValue(d.Name), textOrNull(d.Left), TextValue(d.Right), TextValue(d.Function),
+				textOrNull(d.Commutator), textOrNull(d.Negator), TextValue(d.Restrict.class()),
+				TextValue(d.createStatement()),
+			})
+		}
+	case srfJedAggregates:
+		for _, d := range snap.aggregatesSorted() {
+			init := NullValue()
+			if d.InitCond != nil {
+				init = TextValue(*d.InitCond)
+			}
+			rows = append(rows, storedRow{
+				TextValue(d.Name), TextValue(strings.Join(d.Args, ", ")), TextValue(d.SFunc),
+				TextValue(d.SType), textOrNull(d.FinalFunc), init, TextValue(d.createStatement()),
+			})
+		}
+	case srfJedCasts:
+		for _, d := range snap.castsSorted() {
+			rows = append(rows, storedRow{
+				TextValue(d.Source), TextValue(d.Target), TextValue(d.Function),
+				TextValue(d.contextWord()), TextValue(d.createStatement()),
+			})
+		}
+	}
+	for range rows {
+		if err := m.Step(); err != nil {
+			return nil, err
+		}
+		m.Charge(costs.GeneratedRow)
+	}
+	return rows, nil
 }
 
 // generateSeriesRows generates the rows of a generate_series(start, stop[, step]) FROM-clause

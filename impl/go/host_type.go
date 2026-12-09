@@ -1876,6 +1876,11 @@ type hostOperatorEntry struct {
 	commutator  string
 	negator     string
 	selectivity Selectivity
+	// prefix marks a prefix operator (left unset): a database's CREATE OPERATOR without LEFTARG
+	// (builtin-registration.md D12 item 7); the host API registers binary operators only.
+	prefix bool
+	// def is the database's operator definition this entry binds (opdef.go), nil for a preloaded one.
+	def *operDef
 }
 
 // isHostTypeName reports whether name is a valid host type name: a lowercase identifier of at most
@@ -2421,14 +2426,23 @@ func (r *hostRegistry) operatorOf(symbol string, fn int) *hostOperatorEntry {
 	return nil
 }
 
-// operatorsFor lists the host operators registered for symbol, in registration order.
+// operatorsFor lists the binary host operators registered for symbol, in registration order.
 func (r *hostRegistry) operatorsFor(symbol string) []*hostOperatorEntry {
+	return r.operatorsOfArity(symbol, false)
+}
+
+// prefixOperatorsFor lists the prefix operators of symbol (a database's, opdef.go), in order.
+func (r *hostRegistry) prefixOperatorsFor(symbol string) []*hostOperatorEntry {
+	return r.operatorsOfArity(symbol, true)
+}
+
+func (r *hostRegistry) operatorsOfArity(symbol string, prefix bool) []*hostOperatorEntry {
 	if r == nil {
 		return nil
 	}
 	var out []*hostOperatorEntry
 	for i := range r.operators {
-		if r.operators[i].symbol == symbol {
+		if r.operators[i].symbol == symbol && r.operators[i].prefix == prefix {
 			out = append(out, &r.operators[i])
 		}
 	}

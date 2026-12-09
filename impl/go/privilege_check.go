@@ -26,6 +26,8 @@ func stmtIsWrite(stmt statement) bool {
 		stmt.CreateType != nil || stmt.DropType != nil || stmt.AlterType != nil ||
 		stmt.CreateDomain != nil || stmt.AlterDomain != nil || stmt.DropDomain != nil ||
 		stmt.CreateFunction != nil || stmt.DropFunction != nil || stmt.AlterFunction != nil ||
+		stmt.CreateOperator != nil || stmt.DropOperator != nil || stmt.CreateAggregate != nil ||
+		stmt.DropAggregate != nil || stmt.CreateCast != nil || stmt.DropCast != nil ||
 		stmt.CreateSequence != nil || stmt.AlterSequence != nil || stmt.DropSequence != nil ||
 		stmt.CreateView != nil || stmt.DropView != nil || stmt.AlterView != nil || stmt.RefreshMatView != nil ||
 		stmt.Insert != nil || stmt.Update != nil || stmt.Delete != nil || stmt.Merge != nil {
@@ -961,6 +963,8 @@ func collectStmtPrivs(stmt statement, req *privReq) {
 		stmt.CreateType != nil, stmt.DropType != nil, stmt.AlterType != nil, stmt.CreateSequence != nil, stmt.DropSequence != nil,
 		stmt.CreateDomain != nil, stmt.AlterDomain != nil, stmt.DropDomain != nil,
 		stmt.CreateFunction != nil, stmt.DropFunction != nil, stmt.AlterFunction != nil,
+		stmt.CreateOperator != nil, stmt.DropOperator != nil, stmt.CreateAggregate != nil,
+		stmt.DropAggregate != nil, stmt.CreateCast != nil, stmt.DropCast != nil,
 		stmt.AlterSequence != nil, stmt.DropView != nil, stmt.AlterView != nil:
 		req.isDDL = true
 	case stmt.CreateView != nil:

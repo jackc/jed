@@ -1,0 +1,59 @@
+# CREATE / DROP OPERATOR (spec/design/builtin-registration.md D12 item 7, step D12b; grammar.md
+# §63): a database's operator binds a symbol over two operand types (or one, a prefix operator) to a
+# function — a definition of the database (CREATE FUNCTION) or one of the environment's preloaded
+# functions — with the operator's own facts: a commutator, a negator and a restriction selectivity
+# class. Disk mode reopens before every record, so every use below reads the operator back from
+# the file. jed-only: the functions are jed's kernels (int64_add for PostgreSQL's int8pl); the query
+# blocks marked "oracle-checkable" give PostgreSQL 18's rows for the same definitions over int8pl,
+# int8eq and int8ne (checked by hand against the jed_oracle cluster, 2026-12-09: each block's rows
+# match).
+# requires: ddl.create_operator, ddl.create_function, ddl.create_table, ddl.check, ddl.view, dml.insert, query.select, query.select_no_from, query.explain, query.order_by, types.i64, types.boolean, types.text
+
+statement ok
+CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement ok
+CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR = ###)
+
+# oracle-checkable (CREATE FUNCTION add8(int8, int8) RETURNS int8 LANGUAGE internal AS 'int8pl';
+# CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = int8, RIGHTARG = int8, COMMUTATOR = ###)).
+# types: i64, i64
+query II nosort
+SELECT 1 ### 2, 40::i64 ### 2
+----
+3
+42
+
+# An i32 operand converts to the operator's i64, as for a function's argument.
+# types: i64
+query I nosort
+SELECT 1::i32 ### 2::i32
+----
+3
+
+# The function's own error.
+statement error 22003
+SELECT 9223372036854775807 ### 1
+
+# A prefix operator: no LEFTARG.
+statement ok
+CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'
+
+statement ok
+CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64)
+
+# oracle-checkable (CREATE FUNCTION neg8(int8) RETURNS int8 LANGUAGE internal AS 'int8um';
+# CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = int8)).
+# types: i64, i64
+query II nosort
+SELECT !! 5, !! (2 ### 3)
+----
+-5
+-5
+
+# EXPLAIN renders a binary operator infix and a prefix operator before its operand.
+query T nosort
+EXPLAIN (VERBOSE) SELECT 1 ### 2, !! 5
+----
+Result  (cost=0.00..0.01 rows=1 width=16)
+  Output: (1 ### 2), (!! 5)

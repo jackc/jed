@@ -30,6 +30,9 @@ func (db *engine) executeCreateFunction(cf *createFunction) (outcome, error) {
 	if base.isAggregate(cf.Name) {
 		return outcome{}, newError(DuplicateFunction, "function "+cf.Name+": a host aggregate has this name")
 	}
+	if db.readSnap().aggregateNamed(cf.Name) {
+		return outcome{}, newError(DuplicateFunction, "function "+cf.Name+": an aggregate has this name")
+	}
 	snap := db.readSnap()
 	d := &funcDef{Name: cf.Name}
 	for _, p := range cf.Params {
@@ -90,6 +93,20 @@ func (db *engine) executeCreateFunction(cf *createFunction) (outcome, error) {
 	entry, err := funcEntryOf(base, d, args, result, k, "")
 	if err != nil {
 		return outcome{}, err
+	}
+	// OR REPLACE keeps what an aggregate or cast needs of its function (opdef.go).
+	if old := snap.functions[d.key()]; old != nil {
+		deps := snap.definitionsUsing(old)
+		why := ""
+		if len(deps.aggs) > 0 {
+			why = aggFunctionUsable(&entry)
+		}
+		if why == "" && len(deps.casts) > 0 {
+			why = castFunctionUsable(&entry)
+		}
+		if why != "" {
+			return outcome{}, newError(FeatureNotSupported, "cannot replace function "+old.display()+": an aggregate or cast uses it, and "+why)
+		}
 	}
 	for i, p := range d.Params {
 		if p.Default == nil {
@@ -261,17 +278,29 @@ func (db *engine) resolveFuncRef(r funcRef) (*funcDef, error) {
 		if d := snap.functions[funcDefKey(r.Name, types)]; d != nil {
 			return d, nil
 		}
+		if snap.aggregates[funcDefKey(r.Name, types)] != nil {
+			return nil, aggregateNotFunction(r.Name)
+		}
 		return nil, newError(UndefinedFunction, "function "+r.Name+"("+strings.Join(types, ", ")+") does not exist")
 	}
 	defs := snap.functionsNamed(r.Name)
 	switch len(defs) {
 	case 0:
+		if snap.aggregateNamed(r.Name) {
+			return nil, aggregateNotFunction(r.Name)
+		}
 		return nil, newError(UndefinedFunction, fmt.Sprintf("could not find a function named %q", r.Name))
 	case 1:
 		return defs[0], nil
 	}
 	return nil, newError(AmbiguousFunction, fmt.Sprintf("function name %q is not unique", r.Name)).
 		withHint("Specify the argument list to select the function unambiguously.")
+}
+
+// aggregateNotFunction is DROP or ALTER FUNCTION naming an aggregate (PostgreSQL's 42809).
+func aggregateNotFunction(name string) error {
+	return newError(WrongObjectType, fmt.Sprintf("%q is an aggregate function", name)).
+		withHint("Use DROP AGGREGATE to drop aggregate functions.")
 }
 
 // executeDropFunction runs DROP FUNCTION. A function some object uses is 2BP01 unless CASCADE, which
@@ -312,6 +341,8 @@ type funcUse struct {
 	// (dropped by CASCADE); neither for a stored expression (0A000 under CASCADE).
 	view string
 	def  *funcDef
+	// set is an operator, aggregate or cast whose function this is (opdef.go), dropped by CASCADE.
+	set defSet
 }
 
 // exprCallsName reports whether a stored expression calls a function named name (stored text this
@@ -391,6 +422,17 @@ func (db *engine) funcUses(d *funcDef, dropping []*funcDef) []funcUse {
 			out = append(out, funcUse{desc: db.viewKindWord(v.Name) + " " + quoteIdentifier(v.Name), view: v.Name})
 		}
 	}
+	// The operators, aggregates and casts this definition computes (by its exact signature).
+	deps := db.readSnap().definitionsUsing(d)
+	for _, o := range deps.ops {
+		out = append(out, funcUse{desc: "operator " + o.display(), set: defSet{ops: []*operDef{o}}})
+	}
+	for _, a := range deps.aggs {
+		out = append(out, funcUse{desc: "function " + a.display(), set: defSet{aggs: []*aggDef{a}}})
+	}
+	for _, c := range deps.casts {
+		out = append(out, funcUse{desc: c.display(), set: defSet{casts: []*castDef{c}}})
+	}
 	for _, o := range db.readSnap().functionsSorted() {
 		if o == d || slices.Contains(dropping, o) {
 			continue
@@ -408,6 +450,7 @@ func (db *engine) funcUses(d *funcDef, dropping []*funcDef) []funcUse {
 // dropFunctions drops definitions, with their users under CASCADE.
 func (db *engine) dropFunctions(drop []*funcDef, cascade bool) error {
 	var views []string
+	var defs defSet
 	seen := map[*funcDef]bool{}
 	for i := 0; i < len(drop); i++ {
 		d := drop[i]
@@ -434,10 +477,21 @@ func (db *engine) dropFunctions(drop []*funcDef, cascade bool) error {
 				views = append(views, u.view)
 			case u.def != nil:
 				drop = append(drop, u.def)
+			case !u.set.empty():
+				defs.ops = append(defs.ops, u.set.ops...)
+				defs.aggs = append(defs.aggs, u.set.aggs...)
+				defs.casts = append(defs.casts, u.set.casts...)
 			default:
 				return newError(FeatureNotSupported,
 					"DROP FUNCTION ... CASCADE of a function a stored expression uses is not supported: "+u.desc)
 			}
+		}
+	}
+	if !defs.empty() {
+		// The operators, aggregates and casts go first, with their own users (CASCADE).
+		defs.dedupe()
+		if err := db.dropDefinitions(defs, true); err != nil {
+			return err
 		}
 	}
 	if len(views) > 0 {
@@ -592,6 +646,9 @@ func (db *engine) executeAlterFunction(af *alterFunction) (outcome, error) {
 	}
 	if k := builtinFuncKind(af.NewName); k != funcKindNone && k != funcKindScalar {
 		return outcome{}, newError(DuplicateFunction, "function "+af.NewName+": a built-in "+k.describe()+" has this name")
+	}
+	if db.readSnap().aggregateNamed(af.NewName) || db.session.env.hosts.isAggregate(af.NewName) {
+		return outcome{}, newError(DuplicateFunction, "function "+af.NewName+": an aggregate has this name")
 	}
 	nd := *d
 	nd.Name = af.NewName

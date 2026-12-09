@@ -1451,6 +1451,9 @@ func renderRExpr(e *rExpr) string {
 		if e.kreg.op && len(args) == 2 {
 			return hostOperatorText(e.kreg.label, renderRExpr(args[0]), renderRExpr(args[1]))
 		}
+		if e.kreg.op && len(args) == 1 {
+			return "(" + e.kreg.label + " " + renderRExpr(args[0]) + ")"
+		}
 		return explainExprCall(e.kreg.label, args)
 	}
 	switch e.kind {
@@ -1665,6 +1668,10 @@ func renderRExpr(e *rExpr) string {
 		// built-in operator does (extensibility.md §4.2.2).
 		if e.hostOp && len(e.sargs) == 2 {
 			return hostOperatorText(e.cText, renderRExpr(e.sargs[0]), renderRExpr(e.sargs[1]))
+		}
+		if e.hostOp && len(e.sargs) == 1 {
+			// A database's prefix operator (opdef.go) renders prefix, as unary minus does.
+			return "(" + e.cText + " " + renderRExpr(e.sargs[0]) + ")"
 		}
 		return explainExprCall(e.cText, e.sargs)
 	case reArrayFunc:
