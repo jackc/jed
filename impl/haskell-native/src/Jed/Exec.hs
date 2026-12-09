@@ -632,10 +632,8 @@ createTableAs ctx snap st = do
       let names = ctColumnNames st ++ drop (length (ctColumnNames st)) (plNames p)
       forM_ (zip [0 :: Int ..] names) $ \(i, n) -> when (n `elem` take i names) $ throwIO (sqlError "42701" ("column \"" ++ n ++ "\" specified more than once"))
       cols <- forM (zip3 names (plTypes p) (plColls p)) $ \(n, t0, c) -> do
-        -- an array keeps no element typmod (§5)
-        let strip e = e {tPrecision = -1, tScale = -1, tMaxLength = -1}
-            t1 = if tKind t0 == KArray then t0 {tElement = fmap strip (tElement t0)} else t0
-            t = if tKind t1 == KUnknown then tText else t1
+        -- an array keeps its element typmod (create-table-as.md §2)
+        let t = if tKind t0 == KUnknown then tText else t0
         when (tKind t == KRecord) $ throwIO (sqlError "42P16" ("column \"" ++ n ++ "\" has pseudo-type record"))
         when (tKind t == KArray && fmap tKind (tElement t) == Just KRecord) $ throwIO (sqlError "42P16" ("column \"" ++ n ++ "\" has pseudo-type record[]"))
         storable t

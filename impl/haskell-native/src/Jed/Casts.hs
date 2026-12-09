@@ -977,10 +977,16 @@ arrayShape text = do
     boundsPrefix s acc = case s of
       ('[' : r) -> do
         if length acc >= 6 then Left arrayInvalid else pure ()
-        (start, r1) <- num r
-        r2 <- expectC ':' r1
-        (end, r3) <- num r2
-        r4 <- expectC ']' r3
+        -- [u] or [l:u], no whitespace inside the brackets (array.md §7)
+        (first, r1) <- num r
+        (start, end, r3) <- case r1 of
+          (':' : r2) -> do
+            (e, r3') <- num r2
+            Right (first, e, r3')
+          _ -> Right (1, first, r1)
+        r4 <- case r3 of
+          (']' : x) -> Right x
+          _ -> Left arrayInvalid
         let len = toInteger end - toInteger start + 1
         if len <= 0 then Left (sqlError "2202E" "upper bound cannot be less than lower bound") else pure ()
         if len > 2147483647 || end == 2147483647 then Left (sqlError "54000" "array bound out of range") else pure ()
@@ -989,13 +995,13 @@ arrayShape text = do
         r <- expectC '=' s
         Right (acc, r)
     num s = do
-      let s1 = skipWs s
+      let s1 = s
           (sg, s2) = case s1 of (c : x) | c == '-' || c == '+' -> ([c], x); _ -> ("", s1)
           (ds, s3) = span isDigit s2
       if null ds then Left arrayInvalid else pure ()
       let v = read (if sg == "-" then '-' : ds else ds) :: Integer
       if v < -2147483648 || v > 2147483647 then Left (sqlError "54000" "array bound out of range") else pure ()
-      Right (fromInteger v, skipWs s3)
+      Right (fromInteger v, s3)
     expectC c s = case skipWs s of
       (x : r) | x == c -> Right r
       _ -> Left arrayInvalid
