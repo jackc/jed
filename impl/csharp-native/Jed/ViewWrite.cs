@@ -22,6 +22,9 @@ internal static partial class StatementExecution
             throw new SqlException(SqlStates.ObjectNotInPrerequisiteState, "view is not automatically updatable");
         if (CatalogRelations.IsCatalogName(DatabaseDomains.Name(source.Name).Local))
             throw new SqlException(SqlStates.ObjectNotInPrerequisiteState, "catalog-backed view is not automatically updatable");
+        // materialized-views.md §6: a materialized view is not an updatable base.
+        if ((pending.Catalog.Scope?.Resolve(source.Name).Catalog ?? pending.Catalog).Views?.Any(item => item.Name == DatabaseDomains.Name(source.Name).Local && item.Materialized) == true)
+            throw new SqlException(SqlStates.ObjectNotInPrerequisiteState, $"cannot {operation} view \"{view.Name}\"");
         _ = RelationExecution.Query(body, database, pending.Before, pending, pending.Catalog, meter, token);
         ViewWritePlan? parent = null; CatalogTable table; Resolved[] inputs; Resolved[] writeInputs; BoundColumn[] columns;
         if ((pending.Catalog.Scope?.View(source.Name)?.View ?? (pending.Catalog.Views ?? []).FirstOrDefault(item => item.Name == source.Name)) is { } baseView)

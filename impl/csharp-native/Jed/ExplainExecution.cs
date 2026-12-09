@@ -10,7 +10,7 @@ internal static class ExplainExecution
         PendingDatabase? pending, Catalog catalog, Meter meter, CancellationToken token, QueryScope? scope = null)
     {
         var target = statement switch { InsertSyntax insertTarget => insertTarget.Table, UpdateSyntax updateTarget => updateTarget.Table, DeleteSyntax deleteTarget => deleteTarget.Table, _ => null };
-        if (target is not null && (catalog.Scope?.View(target)?.View ?? (catalog.Views ?? []).FirstOrDefault(view => view.Name == target)) is { } view)
+        if (target is not null && (catalog.Scope?.View(target)?.View ?? (catalog.Views ?? []).FirstOrDefault(view => view.Name == target && !view.Materialized)) is { } view)
         {
             var execution = pending ?? new PendingDatabase(snapshot) { Catalog = catalog };
             var rewritten = StatementExecution.RewriteView(database, execution, statement, view, meter, token);
@@ -53,6 +53,15 @@ internal static class ExplainExecution
             if (StatementExecution.CreateTableAsExists(create, catalog))
                 return new(body.Root, "buffered", () => ValueTask.FromResult(0L), Empty: true);
             return Mutation(statement, body.Root, body.Query);
+        }
+        if (statement is CreateViewSyntax { Materialized: true } matview)
+        {
+            // materialized-views.md §7: the body's plan, after §2 steps 1–4.
+            var execution = pending ?? new PendingDatabase(snapshot) { Catalog = catalog };
+            if (StatementExecution.PrepareMatview(database, execution, matview, meter, token) is null)
+                return new(new ExplainNode("Result", "", 0, 0), "buffered", () => ValueTask.FromResult(0L), Empty: true);
+            var body = Prepare(matview.Query, database, snapshot, pending, catalog, meter, token, scope);
+            return Mutation(statement, body.Root);
         }
         if (statement is MergeSyntax merge)
         {

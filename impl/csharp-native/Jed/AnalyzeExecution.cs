@@ -8,7 +8,7 @@ internal static partial class StatementExecution
         var table = pending.Catalog.Tables.FirstOrDefault(table => table.Name == statement.Table);
         if (table is null)
         {
-            if ((pending.Catalog.Views ?? []).Any(view => view.Name == statement.Table)) return new([], [], 0);
+            if ((pending.Catalog.Views ?? []).Any(view => view.Name == statement.Table && !view.Materialized)) return new([], [], 0);
             if (RelationExists(pending.Catalog, statement.Table)) throw new SqlException(SqlStates.WrongObjectType, "ANALYZE requires a table");
             throw new SqlException(SqlStates.UndefinedTable, "table does not exist");
         }

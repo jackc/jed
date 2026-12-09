@@ -60,7 +60,7 @@ internal static class SequenceExecution
                 case TableRelation table:
                 {
                     if (visible.Contains(table.Name)) return false;
-                    var view = (catalog.Views ?? []).FirstOrDefault(view => view.Name == table.Name);
+                    var view = (catalog.Views ?? []).FirstOrDefault(view => view.Name == table.Name && !view.Materialized);
                     if (view is null) return false;
                     if (!activeViews.Add(view.Name)) throw new SqlException(SqlStates.InvalidObjectDefinition, "recursive view definition");
                     if (++expandedViews > 1024) throw new SqlException(SqlStates.StatementTooComplex, "view expansion exceeds 1024 references");

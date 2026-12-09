@@ -328,7 +328,7 @@ internal static partial class StatementExecution
                     exclusions.Add(new(name, name, ordinals, operators)); break;
                 }
                 case "foreign":
-                    if (definition.Parent != table.Name && !catalog.Tables.Any(item => item.Name == definition.Parent) && RelationExists(catalog, definition.Parent!))
+                    if (definition.Parent != table.Name && (!catalog.Tables.Any(item => item.Name == definition.Parent) && RelationExists(catalog, definition.Parent!) || (catalog.Views ?? []).Any(view => view.Name == definition.Parent && view.Materialized)))
                         throw new SqlException(SqlStates.WrongObjectType, "foreign key parent is not a table");
                     var parent = definition.Parent == table.Name ? table : Table(catalog, definition.Parent!);
                     var referenced = definition.ParentColumns is null ? parent.PrimaryKey : definition.ParentColumns.Select(c => ColumnIndex(parent, c)).ToArray();

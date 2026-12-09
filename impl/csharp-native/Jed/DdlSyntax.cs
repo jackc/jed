@@ -64,10 +64,14 @@ internal sealed partial class Parser
     private StatementSyntax CreateDefinition()
     {
         var replaceView = Eat("or"); if (replaceView) Expect("replace");
-        if (Eat("unlogged")) throw Errors.Unsupported("unlogged tables");
+        if (Eat("unlogged")) throw Errors.Unsupported(Is("materialized") ? "materialized views cannot be unlogged" : "unlogged tables");
         var temporary = Eat("temp") || Eat("temporary");
         if (temporary && !Is("table") && !Is("view") && !Is("recursive")) throw Errors.Syntax("expected TABLE or VIEW after TEMP");
-        if (Eat("materialized")) throw Errors.Unsupported("materialized views");
+        if (Is("materialized") && Peek().Text == "view")
+        {
+            if (replaceView) throw Errors.Syntax("CREATE OR REPLACE MATERIALIZED VIEW is not supported");
+            Take(); Expect("view"); return CreateMatview();
+        }
         var recursiveView = Eat("recursive");
         if (Eat("view")) return CreateView(replaceView, temporary, recursiveView);
         if (recursiveView) throw Errors.Syntax("expected VIEW after RECURSIVE");
@@ -333,6 +337,7 @@ internal sealed partial class Parser
             return new AlterEnumSyntax(typeName, label, ifNotExists, neighbor, before);
         }
         if (Eat("view")) return AlterView();
+        if (Is("materialized") && Peek().Text == "view") { Take(); Take(); return AlterView(true); }
         if (Eat("sequence")) return AlterSequence();
         Expect("table"); var optional = Is("if") && Peek().Text == "exists" && Eat("if"); if (optional) Expect("exists");
         var table = QualifiedName();

@@ -19,7 +19,7 @@ internal static partial class StatementExecution
             owner.Catalog = domains.BindCatalog(home);
             return PrepareMerge(home.Database, owner, (MergeSyntax)DomainExecution.Local(syntax, home.Name, domains), meter, token, context?.ForDomain(home.Name), true);
         }
-        if ((pending.Catalog.Views ?? []).FirstOrDefault(view => view.Name == syntax.Table) is { } namedView)
+        if ((pending.Catalog.Views ?? []).FirstOrDefault(view => view.Name == syntax.Table && !view.Materialized) is { } namedView)
             return PrepareMerge(database, pending, (MergeSyntax)RewriteView(database, pending, syntax, namedView, meter, token), meter, token, context);
         var table = Table(pending.Catalog, syntax.Table); var read = context?.Read ?? pending.Fork();
         var target = table with { Name = syntax.Alias ?? table.Name };

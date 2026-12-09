@@ -4,7 +4,7 @@ namespace Jed;
 
 internal static class CatalogRelations
 {
-    internal static bool IsCatalogName(string name) => DatabaseDomains.Name(name).Local is "jed_tables" or "jed_columns" or "jed_indexes" or "jed_constraints" or "jed_sequences" or "jed_types" or "jed_type_fields" or "jed_views" or "jed_statistics";
+    internal static bool IsCatalogName(string name) => DatabaseDomains.Name(name).Local is "jed_tables" or "jed_columns" or "jed_indexes" or "jed_constraints" or "jed_sequences" or "jed_types" or "jed_type_fields" or "jed_views" or "jed_matviews" or "jed_statistics";
     internal static PreparedRelation Prepare(TableRelation relation, Database database, DatabaseSnapshot snapshot, PendingDatabase? pending,
         Catalog catalog, Meter meter, CancellationToken token)
     {
@@ -29,6 +29,7 @@ internal static class CatalogRelations
             "jed_sequences" => Schema(("name", text, false), ("start_value", wide, false), ("min_value", wide, false), ("max_value", wide, false), ("increment_by", wide, false), ("cycle", boolean, false), ("cache_size", wide, false), ("last_value", wide, true), ("owned_by_table", text, true), ("owned_by_column", text, true)),
             "jed_types" => Schema(("name", text, false), ("kind", text, false)),
             "jed_type_fields" => Schema(("type_name", text, false), ("name", text, false), ("ordinal", integer, false), ("type", text, false), ("not_null", boolean, false)),
+            "jed_matviews" => Schema(("name", text, false), ("definition", text, false), ("columns", texts, false), ("populated", boolean, false)),
             "jed_views" => Schema(("name", text, false), ("definition", text, false), ("columns", texts, false), ("check_option", text, false), ("security_barrier", boolean, false), ("security_invoker", boolean, false)),
             "jed_statistics" => Schema(("table_name", text, false), ("column_name", text, false), ("analyzed_rows", wide, false), ("is_stale", boolean, false), ("null_count", wide, false), ("distinct_count", wide, true), ("sample_rows", wide, false), ("average_width", wide, true), ("mcv_count", integer, false), ("histogram_count", integer, false), ("term_count", integer, true)),
             _ => throw new InvalidOperationException("unknown catalog relation")
@@ -85,7 +86,7 @@ internal static class CatalogRelations
         var tables = catalog.Tables.OrderBy(table => table.Name, Utf8NameComparer.Instance);
         switch (name)
         {
-            case "jed_tables": foreach (var table in tables) yield return [T(table.Name)]; break;
+            case "jed_tables": foreach (var table in tables) if (!(catalog.Views ?? []).Any(view => view.Materialized && view.Name == table.Name)) yield return [T(table.Name)]; break;
             case "jed_columns":
                 foreach (var table in tables)
                     for (var i = 0; i < table.Columns.Length; i++)
@@ -93,7 +94,7 @@ internal static class CatalogRelations
                         var column = table.Columns[i]; var pk = Array.IndexOf(table.PrimaryKey, i);
                         yield return [T(table.Name), T(column.Name), I(i + 1), T(TypeName(column.Type, column.IntervalFields)), B(column.NotNull || pk >= 0), pk < 0 ? SqlValue.Null(SqlType.I32) : I(pk + 1), T(Default(column)), T(column.Identity ? column.IdentityAlways ? "ALWAYS" : "BY DEFAULT" : null), T(column.Generated), T(column.Generated is null ? null : column.Virtual ? "VIRTUAL" : "STORED")];
                     }
-                foreach (var view in (catalog.Views ?? []).OrderBy(view => view.Name, Utf8NameComparer.Instance))
+                foreach (var view in (catalog.Views ?? []).Where(view => !view.Materialized).OrderBy(view => view.Name, Utf8NameComparer.Instance))
                 {
                     var query = StatementExecution.ViewQuery(view);
                     var output = RelationExecution.Query(query, context.Database, context.Snapshot, context.Pending, catalog, meter, token);
@@ -134,8 +135,12 @@ internal static class CatalogRelations
                     for (var i = 0; i < type.Fields.Length; i++)
                     { var field = type.Fields[i]; yield return [T(type.Name), T(field.Name), I(i + 1), T(TypeName(field.Type, field.IntervalFields)), B(field.NotNull)]; }
                 break;
+            case "jed_matviews":
+                foreach (var view in (catalog.Views ?? []).Where(view => view.Materialized).OrderBy(view => view.Name, Utf8NameComparer.Instance))
+                    yield return [T(view.Name), T(view.Definition), A(view.Columns.Select(column => column.Name)), B(view.Populated)];
+                break;
             case "jed_views":
-                foreach (var view in (catalog.Views ?? []).OrderBy(view => view.Name, Utf8NameComparer.Instance))
+                foreach (var view in (catalog.Views ?? []).Where(view => !view.Materialized).OrderBy(view => view.Name, Utf8NameComparer.Instance))
                     yield return [T(view.Name), T(view.Definition), A(view.Columns.Select(column => column.Name)), T(view.CheckOption switch { 1 => "LOCAL", 2 => "CASCADED", _ => "NONE" }), B(view.SecurityBarrier), B(view.SecurityInvoker)];
                 break;
             case "jed_statistics":

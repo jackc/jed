@@ -10,7 +10,7 @@ internal static class DomainExecution
         CreateTableSyntax value => value.Name, CreateTableAsSyntax value => value.Name, DropTableSyntax value => value.Name, DropTablesSyntax value => value.Names[0],
         CreateIndexSyntax value => value.Table, DropIndexSyntax value => value.Name,
         AlterTableSyntax value => value.Table, AlterBatchSyntax value => value.Actions[0].Table,
-        CreateViewSyntax value => value.Name, AlterViewSyntax value => value.Name, DropViewSyntax value => value.Names[0],
+        CreateViewSyntax value => value.Name, AlterViewSyntax value => value.Name, DropViewSyntax value => value.Names[0], RefreshMatviewSyntax value => value.Name,
         CreateSequenceSyntax value => value.Name, AlterSequenceSyntax value => value.Name, DropSequenceSyntax value => value.Names[0],
         CreateTypeSyntax value => value.Name, DropTypeSyntax value => value.Name, CreateEnumSyntax value => value.Name, AlterEnumSyntax value => value.Name,
         CreateDomainSyntax value => value.Name, AlterDomainSyntax value => value.Name, _ => null
@@ -20,6 +20,7 @@ internal static class DomainExecution
     internal static DatabaseDomain ResolveTarget(StatementSyntax statement, DatabaseDomains domains)
     {
         var target = Target(statement)!;
+        if (statement is CreateViewSyntax { Materialized: true } && DatabaseDomains.Name(target).Domain is null) return domains.Get("main");
         if (statement is CreateViewSyntax view && DatabaseDomains.Name(target).Domain is null)
         {
             if (view.Replace && (domains.Get("temp").Catalog.Views ?? []).Any(item => item.Name == target)) return domains.Get("temp");
@@ -72,6 +73,7 @@ internal static class DomainExecution
             CreateIndexSyntax value => value with { Table = Name(value.Table), Name = value.Name is null ? null : Name(value.Name) }, DropIndexSyntax value => value with { Name = Name(value.Name) },
             AlterTableSyntax value => Alter(value), AlterBatchSyntax value => value with { Actions = value.Actions.Select(Alter).ToArray() },
             CreateViewSyntax value => value with { Name = Name(value.Name) }, AlterViewSyntax value => value with { Name = Name(value.Name) }, DropViewSyntax value => value with { Names = value.Names.Select(Name).ToArray() },
+            RefreshMatviewSyntax value => value with { Name = Name(value.Name) },
             CreateSequenceSyntax value => value with { Name = Name(value.Name) }, AlterSequenceSyntax value => value with { Name = Name(value.Name) }, DropSequenceSyntax value => value with { Names = value.Names.Select(Name).ToArray() },
             CreateTypeSyntax value => value with { Name = Name(value.Name) }, DropTypeSyntax value => value with { Name = Name(value.Name), More = value.More?.Select(Name).ToArray() },
             CreateEnumSyntax value => value with { Name = Name(value.Name) }, AlterEnumSyntax value => value with { Name = Name(value.Name) },
@@ -99,11 +101,26 @@ internal static partial class StatementExecution
     {
         var domains = pending.Catalog.Scope!; var target = DomainExecution.Target(statement);
         if (target is null) return await ExecuteLocal(database, pending, statement, meter, token, context).ConfigureAwait(false);
+        if (statement is CreateViewSyntax { Materialized: true } or RefreshMatviewSyntax or AlterViewSyntax { Materialized: true } or DropViewSyntax { Materialized: true }
+            && DatabaseDomains.Name(target).Domain is { } qualifier and not "main")
+        {
+            // materialized-views.md §1 Scope.
+            if (qualifier == "temp")
+            {
+                if (statement is CreateViewSyntax) throw new SqlException(SqlStates.FeatureNotSupported, "materialized views cannot be temporary");
+            }
+            else
+            {
+                if (!domains.TryGet(qualifier, out var attached)) throw new SqlException(SqlStates.UndefinedTable, $"database \"{qualifier}\" is not attached");
+                if (statement is RefreshMatviewSyntax && !RelationExists(attached.Catalog, DatabaseDomains.Name(target).Local)) throw new SqlException(SqlStates.UndefinedTable, $"relation \"{target}\" does not exist");
+                throw new SqlException(SqlStates.FeatureNotSupported, "materialized views in an attached database are not supported");
+            }
+        }
         var domain = DomainExecution.ResolveTarget(statement, domains);
         if (domain.ReadOnly || domain.Pending is null) throw new SqlException(SqlStates.ReadOnlySqlTransaction, "database domain is read-only");
         var alreadyExists = RelationExists(domain.Catalog, DatabaseDomains.Name(target).Local);
         if (alreadyExists && statement is CreateTableSyntax { IfNotExists: true }) return new([], []);
-        if (statement is DropViewSyntax dropping)
+        if (statement is DropViewSyntax { Materialized: false } dropping)
             foreach (var name in dropping.Names)
             {
                 var home = domains.Resolve(name); var localName = DatabaseDomains.Name(name).Local;

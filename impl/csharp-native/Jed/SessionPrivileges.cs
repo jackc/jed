@@ -33,6 +33,11 @@ public sealed partial class Session
     }
     private void CheckPrivileges(StatementSyntax statement, Catalog catalog)
     {
+        CheckPrivilegesOnly(statement, catalog);
+        MatviewGate.Check(statement, catalog);
+    }
+    private void CheckPrivilegesOnly(StatementSyntax statement, Catalog catalog)
+    {
         if (defaultPrivileges == TablePrivileges.All && tableRevokes.Count == 0 && functionRevokes.Count == 0) return;
         new PrivilegeDiscovery(
         catalog, (name, required) =>
@@ -49,6 +54,8 @@ internal sealed class PrivilegeDiscovery(Catalog catalog, Action<string, TablePr
 {
     private readonly HashSet<string> activeViews = new(StringComparer.Ordinal);
     private int expandedViews;
+    // Every relation reference the walk resolves, whether or not table privileges are checked (materialized-views.md §4).
+    internal Action<Catalog, string>? RelationSeen { get; init; }
     internal void Statement(StatementSyntax statement, HashSet<string> visible, bool tables, int depth)
     {
         if (depth > 256) throw new SqlException(SqlStates.StatementTooComplex, "privilege discovery nesting exceeds 256");
@@ -67,6 +74,12 @@ internal sealed class PrivilegeDiscovery(Catalog catalog, Action<string, TablePr
                 Statement(with.Body, names, tables, depth + 1); break;
             case CreateTableAsSyntax create when create.WithData: Query(create.Query, visible, tables, depth + 1); break;
             case CreateViewSyntax create: Query(create.Query, visible, tables, depth + 1); break;
+            // materialized-views.md §8: EXECUTE on the stored body's functions, not SELECT on what it reads.
+            case RefreshMatviewSyntax refresh:
+                var refreshed = Lookup(refresh.Name);
+                if ((refreshed.Local.Views ?? []).FirstOrDefault(item => item.Name == refreshed.Name && item.Materialized) is { } matview)
+                    Query(StatementExecution.ViewQuery(matview), visible, false, depth + 1);
+                break;
             case AlterViewSyntax alter:
                 var altered = Lookup(alter.Name);
                 if ((altered.Local.Views ?? []).FirstOrDefault(view => view.Name == altered.Name) is { } previous)
@@ -136,7 +149,8 @@ internal sealed class PrivilegeDiscovery(Catalog catalog, Action<string, TablePr
     {
         if (depth > 256) throw new SqlException(SqlStates.StatementTooComplex, "view privilege nesting exceeds 256");
         var found = Lookup(name); var table = found.Local.Tables.FirstOrDefault(item => item.Name == found.Name);
-        var view = (found.Local.Views ?? []).FirstOrDefault(item => item.Name == found.Name);
+        RelationSeen?.Invoke(found.Local, found.Name);
+        var view = (found.Local.Views ?? []).FirstOrDefault(item => item.Name == found.Name && !item.Materialized);
         if (table is null && view is null) throw new SqlException(SqlStates.UndefinedTable, "table does not exist: " + found.Name);
         if (tables) tableCheck(found.Key, required);
         if (view is not null)
@@ -147,7 +161,7 @@ internal sealed class PrivilegeDiscovery(Catalog catalog, Action<string, TablePr
             if (query.Relation is TableRelation relation)
             {
                 var baseStatement = MapViewWrite(statement, view, query, relation, found.Local, visible, depth);
-                var next = new PrivilegeDiscovery(found.Local, tableCheck, functionCheck);
+                var next = new PrivilegeDiscovery(found.Local, tableCheck, functionCheck) { RelationSeen = RelationSeen };
                 next.Target(relation.Name, required | (statement is not InsertSyntax && query.Filter is not null ? TablePrivileges.Select : 0), baseStatement,
                     visible, tables && view.SecurityInvoker, depth + 1);
             }
@@ -290,7 +304,8 @@ internal sealed class PrivilegeDiscovery(Catalog catalog, Action<string, TablePr
         {
             case TableRelation table when !visible.Contains(table.Name):
                 var found = Lookup(table.Name);
-                var view = (found.Local.Views ?? []).FirstOrDefault(item => item.Name == found.Name);
+                RelationSeen?.Invoke(found.Local, found.Name);
+                var view = (found.Local.Views ?? []).FirstOrDefault(item => item.Name == found.Name && !item.Materialized);
                 if (view is null && !found.Local.Tables.Any(item => item.Name == found.Name) && !CatalogRelations.IsCatalogName(table.Name))
                     throw new SqlException(SqlStates.UndefinedTable, "table does not exist: " + found.Name);
                 if (tables) tableCheck(found.Key, TablePrivileges.Select);

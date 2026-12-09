@@ -89,7 +89,7 @@ internal static partial class StatementExecution
                     var home = catalog.Scope?.Resolve(named.Name).Catalog ?? catalog;
                     if (home.Tables.FirstOrDefault(table => table.Name == local) is { } table)
                         return Alias(table.Columns.Select(column => new TypeColumn(column.Name, null, column.Type with { Domain = null, Plan = null })).ToArray(), named.Alias ?? local, named.ColumnAliases);
-                    if ((home.Views ?? []).FirstOrDefault(view => view.Name == local) is { } view)
+                    if ((home.Views ?? []).FirstOrDefault(view => view.Name == local && !view.Materialized) is { } view)
                     {
                         var columns = QueryTypeColumns(ViewQuery(view), home, depth: depth + 1);
                         columns = Alias(columns, local, view.Columns.Select(column => column.Name).ToArray());

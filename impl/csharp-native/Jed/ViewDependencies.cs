@@ -26,7 +26,8 @@ internal static partial class StatementExecution
     {
         var dependencies = new Dictionary<(byte Kind, string Name), HashSet<string>>();
         Catalog Home(string name) => catalog.Scope?.Resolve(name).Catalog ?? catalog;
-        CatalogTable? SourceTable(string name) => Home(name).Tables.FirstOrDefault(table => table.Name == DatabaseDomains.Name(name).Local);
+        CatalogTable? SourceTable(string name) => (Home(name).Views ?? []).Any(view => view.Materialized && view.Name == DatabaseDomains.Name(name).Local) ? null
+            : Home(name).Tables.FirstOrDefault(table => table.Name == DatabaseDomains.Name(name).Local);
         void Add(byte kind, string name, string? column = null)
         {
             if (!dependencies.TryGetValue((kind, name), out var columns)) dependencies.Add((kind, name), columns = new(StringComparer.Ordinal));
@@ -99,8 +100,8 @@ internal static partial class StatementExecution
                     scope.Add((table.Alias ?? local, table.Name, table.ColumnAliases));
                     var home = Home(table.Name);
                     if (catalog.Scope?.Resolve(table.Name).Name is { } domain && domain is not ("main" or "temp")) throw Errors.Unsupported("view body references an attached database");
-                    if (home.Tables.Any(item => item.Name == local)) Add(0, local);
-                    else if ((home.Views ?? []).Any(item => item.Name == local)) Add(1, local);
+                    if ((home.Views ?? []).Any(item => item.Name == local)) Add(1, local);
+                    else if (home.Tables.Any(item => item.Name == local)) Add(0, local);
                     break;
                 }
                 case DerivedRelation derived: Query(derived.Query, [], ctes); break;
@@ -145,20 +146,24 @@ internal static partial class StatementExecution
         return dependencies.OrderBy(pair => pair.Key.Name, Utf8NameComparer.Instance).ThenBy(pair => pair.Key.Kind)
             .Select(pair => new CatalogViewDependency(pair.Key.Kind, pair.Key.Name, pair.Value.Order(Utf8NameComparer.Instance).ToArray())).ToArray();
     }
-    private static StatementResult AlterView(Database database, PendingDatabase pending, AlterViewSyntax alter, Meter meter, CancellationToken token)
+    private static async ValueTask<StatementResult> AlterView(Database database, PendingDatabase pending, AlterViewSyntax alter, Meter meter, CancellationToken token)
     {
         if (alter.Actions is { } actions)
         {
-            foreach (var action in actions) AlterView(database, pending, action with { Name = alter.Name }, meter, token);
+            foreach (var action in actions) await AlterView(database, pending, action with { Name = alter.Name }, meter, token).ConfigureAwait(false);
             return new([], []);
         }
         var view = (pending.Catalog.Views ?? []).FirstOrDefault(view => view.Name == alter.Name);
+        // materialized-views.md §6: each statement names its own kind, not suppressed by IF EXISTS.
+        if (view is not null && view.Materialized != alter.Materialized || view is null && alter.Materialized && (RelationExists(pending.Catalog, alter.Name) || CatalogRelations.IsCatalogName(alter.Name)))
+            throw new SqlException(SqlStates.WrongObjectType, alter.Materialized ? $"\"{alter.Name}\" is not a materialized view" : $"\"{alter.Name}\" is not a view");
         if (view is null && alter.IfExists && !RelationExists(pending.Catalog, alter.Name)) return new([], []);
         if (view is null) throw new SqlException(RelationExists(pending.Catalog, alter.Name) ? SqlStates.WrongObjectType : SqlStates.UndefinedTable, "view does not exist");
         if (alter.Operation == "rename")
         {
-            if (RelationExistsAnywhere(pending.Catalog, alter.Value!)) throw new SqlException(SqlStates.DuplicateTable, "relation already exists");
             if (alter.Value!.StartsWith("jed_", StringComparison.Ordinal)) throw new SqlException(SqlStates.ReservedName, "reserved view name");
+            if (RelationExistsAnywhere(pending.Catalog, alter.Value!)) throw new SqlException(SqlStates.DuplicateTable, "relation already exists");
+            if (view.Materialized) await AlterFrame(database, pending, [new AlterTableSyntax(view.Name, "rename", Name: alter.Value)], meter, token, matviewHalf: true).ConfigureAwait(false);
             RenameViews(pending, view.Name, alter.Value!, 1);
             pending.Catalog = pending.Catalog with { Views = (pending.Catalog.Views ?? []).Select(item => item.Name == view.Name ? item with { Name = alter.Value! } : item).ToArray() };
             pending.Changed = true; RevalidateViews(database, pending, alter.Value!, 1, meter, token); return new([], []);
@@ -171,6 +176,7 @@ internal static partial class StatementExecution
             if (alter.Operation == "rename_column")
             {
                 if (columns.Any(column => column.Name == alter.Value)) throw new SqlException(SqlStates.DuplicateColumn, "view column already exists");
+                if (view.Materialized) await AlterFrame(database, pending, [new AlterTableSyntax(view.Name, "rename_column", alter.Column, alter.Value)], meter, token, matviewHalf: true).ConfigureAwait(false);
                 RenameViews(pending, view.Name, view.Name, 1, columns.Select(column => column.Name).ToArray(), index, alter.Value!);
                 columns[index] = columns[index] with { Name = alter.Value! };
             }

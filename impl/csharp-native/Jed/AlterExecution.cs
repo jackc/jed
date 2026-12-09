@@ -21,10 +21,21 @@ internal static partial class StatementExecution
         Resolve.CheckVarchar(value, column.Type);
         return DomainPlan.Apply(column.Type, Resolve.ApplyModifier(value, column.Type), meter, catalog);
     }
-    private static async ValueTask<StatementResult> AlterFrame(Database database, PendingDatabase pending, AlterTableSyntax[] actions, Meter meter, CancellationToken token)
+    private static async ValueTask<StatementResult> AlterFrame(Database database, PendingDatabase pending, AlterTableSyntax[] actions, Meter meter, CancellationToken token, bool matviewHalf = false)
     {
         if (actions[0].TableIfExists && !RelationExists(pending.Catalog, actions[0].Table)) return new([], []);
-        if ((pending.Catalog.Views ?? []).Any(view => view.Name == actions[0].Table))
+        if (!matviewHalf && (pending.Catalog.Views ?? []).FirstOrDefault(view => view.Name == actions[0].Table) is { Materialized: true } matview)
+        {
+            // materialized-views.md §6: only the rename forms apply to a materialized view.
+            foreach (var action in actions)
+            {
+                if (action.Operation is not ("rename" or "rename_column"))
+                    throw new SqlException(SqlStates.WrongObjectType, $"ALTER action cannot be performed on relation \"{matview.Name}\"");
+                await AlterView(database, pending, new AlterViewSyntax(action.Table, action.Operation, action.Column, action.Name) { Materialized = true }, meter, token).ConfigureAwait(false);
+            }
+            return new([], []);
+        }
+        if (!matviewHalf && (pending.Catalog.Views ?? []).Any(view => view.Name == actions[0].Table))
         {
             foreach (var action in actions)
             {
@@ -36,7 +47,7 @@ internal static partial class StatementExecution
                     "rename_column" => new AlterViewSyntax(action.Table, "rename_column", action.Column, action.Name),
                     _ => throw new SqlException(SqlStates.WrongObjectType, "ALTER TABLE action requires a table")
                 };
-                _ = AlterView(database, pending, viewAction, meter, token);
+                _ = await AlterView(database, pending, viewAction, meter, token).ConfigureAwait(false);
             }
             return new([], []);
         }

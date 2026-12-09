@@ -13,10 +13,10 @@ public sealed partial class Session
         readTransaction?.CheckRole();
         var catalog = (transaction?.Catalog ?? readTransaction?.Snapshot.Catalog ?? pin.Snapshot.Catalog).BindCollations(outerMeter.Unicode, outerMeter.Temporal.Data, outerMeter.Temporal.Environment);
         StatementExecution.ValidateCatalogTarget(syntax.Inner);
-        CheckPrivileges(syntax.Inner, catalog);
+        CheckPrivilegesOnly(syntax.Inner, catalog); MatviewGate.Check(syntax, catalog);
         var writes = syntax.Analyze && ExplainExecution.Writes(syntax.Inner, catalog);
         if (writes && (readTransaction is not null || hostReadSession)) throw new SqlException(SqlStates.ReadOnlySqlTransaction, "EXPLAIN ANALYZE writes in a read-only session");
-        if (writes || syntax.Inner is CreateTableAsSyntax) CheckDdl(syntax.Inner, false);
+        if (writes || syntax.Inner is CreateTableAsSyntax or CreateViewSyntax { Materialized: true }) CheckDdl(syntax.Inner, false);
         var automatic = writes && transaction is null;
         var pending = writes ? automatic ? await db.BeginWriteAsync(token).ConfigureAwait(false) : transaction!.Fork() : transaction;
         try

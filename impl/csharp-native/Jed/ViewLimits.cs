@@ -41,7 +41,7 @@ internal static class ViewLimits
                         var domain = home.Scope?.Resolve(table.Name);
                         var nextHome = domain?.Catalog ?? home;
                         var name = DatabaseDomains.Name(table.Name).Local;
-                        var view = (nextHome.Views ?? []).FirstOrDefault(view => view.Name == name);
+                        var view = (nextHome.Views ?? []).FirstOrDefault(view => view.Name == name && !view.Materialized);
                         if (view is null) break;
                         if (!active.Add(view)) throw new SqlException(SqlStates.InvalidObjectDefinition, "recursive view expansion");
                         try

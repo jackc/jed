@@ -18,11 +18,11 @@ public sealed partial class Session
             BindDomainCollations(scope, outerMeter.Unicode, outerMeter.Temporal.Data, outerMeter.Temporal.Environment);
             var main = scope.Get("main"); var catalog = scope.BindCatalog(main);
             StatementExecution.ValidateCatalogTarget(syntax.Inner);
-            CheckPrivileges(syntax.Inner, catalog);
+            CheckPrivilegesOnly(syntax.Inner, catalog); MatviewGate.Check(syntax, catalog);
             var writes = syntax.Analyze && ExplainExecution.Writes(syntax.Inner, catalog);
             if (writes && (domainReadOnly || hostReadSession))
                 throw new SqlException(SqlStates.ReadOnlySqlTransaction, "EXPLAIN ANALYZE writes in a read-only session");
-            if (writes || syntax.Inner is CreateTableAsSyntax)
+            if (writes || syntax.Inner is CreateTableAsSyntax or CreateViewSyntax { Materialized: true })
                 CheckDdl(syntax.Inner, DomainExecution.Target(syntax.Inner) is { } target && scope.Resolve(target,
                     DomainExecution.Creation(syntax.Inner), DomainExecution.Temporary(syntax.Inner)).Name == "temp");
             if (writes)

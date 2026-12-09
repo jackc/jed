@@ -9,7 +9,11 @@ internal sealed record ColumnSyntax(string Name, string Type, bool NotNull, bool
 internal sealed record CreateTableSyntax(string Name, ColumnSyntax[] Columns, string[] PrimaryKey, bool IfNotExists, ConstraintSyntax[]? Constraints = null, bool Temporary = false, byte OnCommit = 0) : StatementSyntax;
 internal sealed record DropTablesSyntax(string[] Names, bool IfExists, bool Cascade = false) : StatementSyntax;
 internal sealed record DropTableSyntax(string Name, bool IfExists, bool Cascade = false) : StatementSyntax;
-internal sealed record InsertSyntax(string Table, string[]? Columns, Expression[][] Values, SelectItem[] Returning, SelectSyntax? Source = null, string? Overriding = null, ConflictSyntax? Conflict = null, string? Alias = null, Expression[]? ViewChecks = null, ViewBinding? ViewBinding = null, Dictionary<int, Expression>? ViewDefaults = null, ReturningAliases? ReturningAliases = null) : StatementSyntax;
+internal sealed record InsertSyntax(string Table, string[]? Columns, Expression[][] Values, SelectItem[] Returning, SelectSyntax? Source = null, string? Overriding = null, ConflictSyntax? Conflict = null, string? Alias = null, Expression[]? ViewChecks = null, ViewBinding? ViewBinding = null, Dictionary<int, Expression>? ViewDefaults = null, ReturningAliases? ReturningAliases = null) : StatementSyntax
+{
+    // materialized-views.md §3.1: the fill's own INSERT, the one writer of a table half.
+    internal bool MatviewFill { get; init; }
+}
 internal sealed record ReturningAliases(string? Old, string? New);
 internal sealed record AssignmentSyntax(string Column, Expression Value);
 internal sealed record UpdateSyntax(string Table, AssignmentSyntax[] Assignments, Expression? Filter, SelectItem[] Returning, Expression[]? ViewChecks = null, ViewBinding? ViewBinding = null, ReturningAliases? ReturningAliases = null) : StatementSyntax;
@@ -24,11 +28,13 @@ internal sealed partial class Parser
         if (Eat("explain")) return ExplainStatement();
         if (Eat("analyze")) return AnalyzeStatement();
         if (Eat("reindex")) return ReindexStatement();
+        if (Is("refresh") && Peek().Text == "materialized") { Take(); return RefreshMatview(); }
         if (Eat("create")) return CreateDefinition();
         if (Eat("alter")) return AlterDefinition();
         if (Eat("drop"))
         {
             if (Eat("view")) return DropView();
+            if (Is("materialized") && Peek().Text == "view") { Take(); Take(); return DropView() with { Materialized = true }; }
             if (Eat("sequence")) return DropSequence();
             var dropDomain = Eat("domain");
             if (dropDomain || Eat("type"))

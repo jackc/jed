@@ -146,7 +146,7 @@ internal sealed class Parameters
         if (pending is not null && statement is WithStatementSyntax wrapped)
             return WritableCteExecution.Prepare(database, pending, wrapped.Definitions, wrapped.Recursive, wrapped.Body, meter, token).Columns;
         var target = statement switch { InsertSyntax insert => insert.Table, UpdateSyntax update => update.Table, DeleteSyntax delete => delete.Table, _ => null };
-        if ((catalog.Views ?? []).FirstOrDefault(view => view.Name == target) is { } view)
+        if ((catalog.Views ?? []).FirstOrDefault(view => view.Name == target && !view.Materialized) is { } view)
             statement = StatementExecution.RewriteView(database, pending ?? new PendingDatabase(snapshot) { Catalog = catalog }, statement, view, meter, token);
         CatalogTable TargetTable(string name) => localDomain && DatabaseDomains.Name(name).Domain is null ? StatementExecution.Table(catalog, name) : StatementExecution.ResolveTable(catalog, name);
         BoundColumn[] Query(SelectSyntax query) => RelationExecution.Query(query, database, snapshot, pending, catalog, meter, token, scope: scope).Columns;

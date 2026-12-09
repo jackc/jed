@@ -64,10 +64,23 @@ internal static partial class StatementExecution
     private static async ValueTask<StatementResult> ExecuteLocal(Database database, PendingDatabase pending, StatementSyntax statement,
         Meter meter, CancellationToken cancellationToken, StatementContext? context = null)
     {
+        var matviews = (pending.Catalog.Views ?? []).Where(view => view.Materialized).Select(view => view.Name).ToArray();
+        var result = await ExecuteLocalCore(database, pending, statement, meter, cancellationToken, context).ConfigureAwait(false);
+        // materialized-views.md §9: a materialized view the statement dropped (directly or by CASCADE) takes its table half with it.
+        foreach (var name in matviews)
+            if (!(pending.Catalog.Views ?? []).Any(view => view.Name == name) && pending.Catalog.Tables.Any(table => table.Name == name))
+                await ExecuteLocalCore(database, pending, new DropTableSyntax(name, false, false), meter, cancellationToken).ConfigureAwait(false);
+        return result;
+    }
+    private static async ValueTask<StatementResult> ExecuteLocalCore(Database database, PendingDatabase pending, StatementSyntax statement,
+        Meter meter, CancellationToken cancellationToken, StatementContext? context = null)
+    {
         if (pending.Catalog.Scope is null && (statement is CreateTableSyntax { Temporary: true } || statement is CreateTableAsSyntax { Temporary: true }))
             throw Errors.Unsupported("temporary tables require a session domain");
         var target = statement switch { InsertSyntax insert => insert.Table, UpdateSyntax update => update.Table, DeleteSyntax delete => delete.Table, MergeSyntax merge => merge.Table, _ => null };
-        if (target is not null && (pending.Catalog.Views ?? []).FirstOrDefault(view => view.Name == target) is { } view)
+        if (target is not null && statement is not InsertSyntax { MatviewFill: true } && (pending.Catalog.Views ?? []).Any(view => view.Name == target && view.Materialized))
+            throw new SqlException(SqlStates.WrongObjectType, $"cannot change materialized view \"{target}\"");
+        if (target is not null && (pending.Catalog.Views ?? []).FirstOrDefault(view => view.Name == target && !view.Materialized) is { } view)
             return await WriteView(database, pending, statement, view, meter, cancellationToken, context).ConfigureAwait(false);
         if (target is not null)
         {
@@ -81,9 +94,11 @@ internal static partial class StatementExecution
                 return await WritableCteExecution.Prepare(database, pending, wrapped.Definitions, wrapped.Recursive, wrapped.Body, meter, cancellationToken).Run().ConfigureAwait(false);
             case ReindexSyntax reindex: return await Reindex(database, pending, reindex, meter, cancellationToken).ConfigureAwait(false);
             case AnalyzeSyntax analyze: return await Analyze(database, pending, analyze, meter, cancellationToken).ConfigureAwait(false);
+            case CreateViewSyntax { Materialized: true } create: return await CreateMatview(database, pending, create, meter, cancellationToken).ConfigureAwait(false);
             case CreateViewSyntax create: return CreateView(database, pending, create, meter, cancellationToken);
+            case RefreshMatviewSyntax refresh: return await RefreshMatview(database, pending, refresh, meter, cancellationToken).ConfigureAwait(false);
             case DropViewSyntax drop: return DropView(pending, drop);
-            case AlterViewSyntax alter: return AlterView(database, pending, alter, meter, cancellationToken);
+            case AlterViewSyntax alter: return await AlterView(database, pending, alter, meter, cancellationToken).ConfigureAwait(false);
             case CreateSequenceSyntax create: return CreateSequence(pending, create);
             case AlterSequenceSyntax alter: return AlterSequence(pending, alter, meter);
             case DropSequenceSyntax drop: return DropSequence(pending, drop, meter);
@@ -104,6 +119,7 @@ internal static partial class StatementExecution
                 var names = drops.Names.ToHashSet(StringComparer.Ordinal);
                 foreach (var name in names)
                 {
+                    RejectMatviewDrop(pending.Catalog, name, "table");
                     if (!pending.Catalog.Tables.Any(table => table.Name == name) && RelationExists(pending.Catalog, name))
                         throw new SqlException(SqlStates.WrongObjectType, "relation is not a table");
                     if (!pending.Catalog.Tables.Any(table => table.Name == name) && !drops.IfExists)
@@ -117,6 +133,7 @@ internal static partial class StatementExecution
             }
             case DropTableSyntax drop:
             {
+                RejectMatviewDrop(pending.Catalog, drop.Name, "table");
                 var table = pending.Catalog.Tables.FirstOrDefault(t => t.Name == drop.Name);
                 if (table is null) { if (RelationExists(pending.Catalog, drop.Name)) throw new SqlException(SqlStates.WrongObjectType, "relation is not a table"); if (!drop.IfExists) throw new SqlException(SqlStates.UndefinedTable, "table does not exist"); return new([], []); }
                 DropDependentViews(pending, table.Name, 0, drop.Cascade);

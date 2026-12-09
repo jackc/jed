@@ -56,6 +56,6 @@ internal sealed class DatabaseDomains
     internal (CatalogView View, DatabaseDomain Domain)? View(string name)
     {
         var domain = Resolve(name); var local = Name(name).Local;
-        return (domain.Catalog.Views ?? []).FirstOrDefault(view => view.Name == local) is { } view ? (view, domain) : null;
+        return (domain.Catalog.Views ?? []).FirstOrDefault(view => view.Name == local && !view.Materialized) is { } view ? (view, domain) : null;
     }
 }

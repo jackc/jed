@@ -41,6 +41,8 @@ internal static partial class StatementExecution
     {
         if (create.Name.StartsWith("jed_", StringComparison.Ordinal)) throw new SqlException(SqlStates.ReservedName, "reserved view name");
         if (create.IfNotExists && RelationExists(pending.Catalog, create.Name)) return new([], []);
+        if (create.Replace && (pending.Catalog.Views ?? []).Any(view => view.Name == create.Name && view.Materialized))
+            throw new SqlException(SqlStates.WrongObjectType, $"\"{create.Name}\" is not a view");
         ViewLimits.Validate(create.Query, pending.Catalog, baseDepth: 1);
         _ = ViewDependencies(create.Query, pending.Catalog);
         var query = RelationExecution.Query(create.Query, database, pending.Before, pending, pending.Catalog, meter, token);
@@ -219,14 +221,22 @@ internal static partial class StatementExecution
         if (!cascade) throw new SqlException(SqlStates.DependentObjectsStillExist, "dependent view exists");
         EditScopedViews(pending, views => views.Where(view => !dependents.Contains(view.Name)).ToArray());
     }
+    // materialized-views.md §6: DROP TABLE / DROP VIEW of a materialized view is 42809, IF EXISTS or not.
+    private static void RejectMatviewDrop(Catalog catalog, string name, string kind)
+    {
+        if ((catalog.Views ?? []).Any(view => view.Name == name && view.Materialized))
+            throw new SqlException(SqlStates.WrongObjectType, $"\"{name}\" is not a {kind}");
+    }
     private static StatementResult DropView(PendingDatabase pending, DropViewSyntax drop)
     {
         var names = new HashSet<string>(StringComparer.Ordinal);
         foreach (var name in drop.Names)
         {
-            if ((pending.Catalog.Views ?? []).Any(view => view.Name == name)) names.Add(name);
-            else if (RelationExists(pending.Catalog, name)) throw new SqlException(SqlStates.WrongObjectType, "relation is not a view");
-            else if (!drop.IfExists) throw new SqlException(SqlStates.UndefinedTable, "view does not exist");
+            if (!drop.Materialized) RejectMatviewDrop(pending.Catalog, name, "view");
+            if ((pending.Catalog.Views ?? []).Any(view => view.Name == name && view.Materialized == drop.Materialized)) names.Add(name);
+            else if (RelationExists(pending.Catalog, name) || drop.Materialized && (pending.Catalog.Views ?? []).Any(view => view.Name == name))
+                throw new SqlException(SqlStates.WrongObjectType, drop.Materialized ? $"\"{name}\" is not a materialized view" : "relation is not a view");
+            else if (!drop.IfExists) throw new SqlException(SqlStates.UndefinedTable, drop.Materialized ? $"materialized view \"{name}\" does not exist" : "view does not exist");
         }
         var dependents = DependentViews(pending.Catalog, names, 1); dependents.ExceptWith(names);
         if (dependents.Count != 0 && !drop.Cascade) throw new SqlException(SqlStates.DependentObjectsStillExist, "dependent view exists");

@@ -108,7 +108,7 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                     columns = columns.Select(column => column with { RowName = column.Name, Collation = column.Collation?.Implicit() }).ToArray();
                     return ExplainPlanning.Wrapper(body with { Columns = Alias(columns, named.Alias ?? scopedView.View.Name, named.ColumnAliases) }, "Subquery " + (named.Alias ?? scopedView.View.Name), meter);
                 }
-                if (catalog.Scope is null && (catalog.Views ?? []).FirstOrDefault(view => view.Name == StatementExecution.LocalMainName(named.Name)) is { } view)
+                if (catalog.Scope is null && (catalog.Views ?? []).FirstOrDefault(view => view.Name == StatementExecution.LocalMainName(named.Name) && !view.Materialized) is { } view)
                 {
                     var body = Query(StatementExecution.ViewQuery(view), database, snapshot, pending, catalog, meter, cancellationToken, derived: true);
                     var columns = Alias(body.Columns, view.Name, view.Columns.Select(column => column.Name).ToArray());
@@ -443,7 +443,7 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
         }
         var subqueries = new List<SubqueryCell>();
         SelectPlan plan; PreparedRelation? preparedInput = null; BaseRelationAccess? baseInput = null; OuterFrame frame; OuterFrame[] inputDependencies = []; Func<ValueTask>? inputConstants = null;
-        if (query.Table is not null && !CatalogRelations.IsCatalogName(query.Table) && !(scope?.TryGet(query.Table, out _) ?? false) && (catalog.Scope is { } domains ? domains.View(query.Table) is null : !(catalog.Views ?? []).Any(view => view.Name == StatementExecution.LocalMainName(query.Table))))
+        if (query.Table is not null && !CatalogRelations.IsCatalogName(query.Table) && !(scope?.TryGet(query.Table, out _) ?? false) && (catalog.Scope is { } domains ? domains.View(query.Table) is null : !(catalog.Views ?? []).Any(view => view.Name == StatementExecution.LocalMainName(query.Table) && !view.Materialized)))
         {
             var table = StatementExecution.ResolveTable(catalog, query.Table);
             var columns = StatementExecution.Columns(table, query.TableAlias); frame = new(columns);

@@ -12,7 +12,12 @@ internal sealed record CatalogCollation(string Name, string UnicodeVersion, stri
 internal sealed record CatalogViewColumn(string Name, string? DefaultExpression = null);
 internal sealed record CatalogViewDependency(byte Kind, string Name, string[] Columns);
 internal sealed record CatalogView(string Name, CatalogViewColumn[] Columns, string Definition, CatalogViewDependency[] Dependencies,
-    byte CheckOption = 0, bool SecurityBarrier = false, bool SecurityInvoker = false);
+    byte CheckOption = 0, bool SecurityBarrier = false, bool SecurityInvoker = false)
+{
+    // materialized-views.md §5: the view half of a materialized view; its rows are the same-named table.
+    internal bool Materialized { get; init; }
+    internal bool Populated { get; init; }
+}
 internal sealed record CatalogStatistic(byte Kind, string Table, int Column, byte Flags = 0, long AnalyzedRows = 0,
     long NullCount = 0, long WidthSum = 0, long DistinctCount = 0, uint SampleRows = 0, uint SampleNonnullRows = 0,
     int McvCount = 0, int HistogramCount = 0, long TermOccurrences = 0, long UntrackedTermRows = 0, int TermCount = 0,
@@ -96,8 +101,12 @@ internal static class CatalogObjectCodec
                     dependencies[i] = new(dependencyKind, dependencyName, referenced);
                 }
                 var check = reader.Byte(); var viewFlags = reader.Byte();
-                if (check > 2 || (viewFlags & ~3) != 0) throw StorageFormat.Corrupt("invalid view options");
-                builder.Views.Add(new(name, columns, definition, dependencies, check, (viewFlags & 1) != 0, (viewFlags & 2) != 0)); break;
+                if (check > 2 || (viewFlags & ~15) != 0) throw StorageFormat.Corrupt("invalid view options");
+                var materialized = (viewFlags & 4) != 0;
+                if ((viewFlags & 8) != 0 && !materialized) throw StorageFormat.Corrupt("a populated view that is not materialized");
+                if (materialized && ((viewFlags & 3) != 0 || check != 0 || columns.Any(column => column.DefaultExpression is not null)))
+                    throw StorageFormat.Corrupt("a materialized view with a view option or default");
+                builder.Views.Add(new(name, columns, definition, dependencies, check, (viewFlags & 1) != 0, (viewFlags & 2) != 0) { Materialized = materialized, Populated = (viewFlags & 8) != 0 }); break;
             }
             case 8:
             {
@@ -188,7 +197,7 @@ internal static class CatalogObjectCodec
                 writer.Byte(dependency.Kind); writer.String(dependency.Name); CatalogTableCodec.Count(writer, dependency.Columns.Length);
                 foreach (var column in dependency.Columns.Order(Utf8NameComparer.Instance)) writer.String(column);
             }
-            writer.Byte(view.CheckOption); writer.Byte((byte)((view.SecurityBarrier ? 1 : 0) | (view.SecurityInvoker ? 2 : 0)));
+            writer.Byte(view.CheckOption); writer.Byte((byte)((view.SecurityBarrier ? 1 : 0) | (view.SecurityInvoker ? 2 : 0) | (view.Materialized ? 4 : 0) | (view.Populated ? 8 : 0)));
             entries.Add(new(CatalogTree.Key(7, view.Name), writer.ToArray()));
         }
         foreach (var definition in catalog.Enums ?? [])

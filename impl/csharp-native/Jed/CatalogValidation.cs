@@ -50,12 +50,14 @@ internal static class CatalogValidation
             if (depth > 128) throw StorageFormat.Corrupt("view dependency nesting limit");
             if (visited.Contains(name)) return;
             if (!visiting.Add(name)) throw StorageFormat.Corrupt("cyclic view dependency");
-            if (tables.ContainsKey(name)) throw StorageFormat.Corrupt("table and view share name");
+            if (views[name].Materialized) { if ((catalog.Views ?? []).Any(view => view.Name == name)) MatviewTable(views[name]); }
+            else if (tables.ContainsKey(name)) throw StorageFormat.Corrupt("table and view share name");
             foreach (var dependency in views[name].Dependencies)
             {
                 switch (dependency.Kind)
                 {
                     case 0:
+                        if (views.TryGetValue(dependency.Name, out var dependedView) && dependedView.Materialized) throw StorageFormat.Corrupt("a view records a table dependency on a materialized view");
                         var table = tables.GetValueOrDefault(dependency.Name) ?? catalog.TypeParent?.Tables.FirstOrDefault(item => item.Name == dependency.Name);
                         if (table is null || dependency.Columns.Any(column => !table.Columns.Any(c => c.Name == column)))
                             throw StorageFormat.Corrupt("missing view table or column dependency");
@@ -73,6 +75,16 @@ internal static class CatalogValidation
             visiting.Remove(name); visited.Add(name);
         }
         foreach (var name in views.Keys) View(name, 0);
+        void MatviewTable(CatalogView view)
+        {
+            if (!tables.TryGetValue(view.Name, out var table)) throw StorageFormat.Corrupt("a materialized view has no table");
+            if (table.Columns.Length != view.Columns.Length || table.Columns.Where((column, i) => column.Name != view.Columns[i].Name).Any())
+                throw StorageFormat.Corrupt("a materialized view's columns differ from its table's");
+            if (table.Columns.Any(column => column.NotNull || column.DefaultExpression is not null || column.Default is not null || column.Identity || column.Generated is not null || column.Type.Domain is not null)
+                || table.PrimaryKey.Length != 0 || (table.Checks ?? []).Length != 0 || (table.ForeignKeys ?? []).Length != 0 || (table.Exclusions ?? []).Length != 0)
+                throw StorageFormat.Corrupt("a materialized view's table has a constraint");
+            if (!view.Populated && table.RowCount != 0) throw StorageFormat.Corrupt("an unpopulated materialized view holds rows");
+        }
         Statistics(catalog.Statistics ?? [], tables);
     }
 
