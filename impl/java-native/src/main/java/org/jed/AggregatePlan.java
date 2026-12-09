@@ -18,9 +18,10 @@ final class AggregatePlan implements QueryPlan {
         "array_agg", "string_agg", "json_agg", "jsonb_agg", "json_agg_strict", "jsonb_agg_strict", "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp",
         "corr", "covar_pop", "covar_samp", "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy", "regr_slope", "regr_intercept", "regr_r2");
     record Fold(String name, ScalarPlan.Expression input, ScalarPlan.Expression filter, SqlType type, boolean distinct,
-                List<SqlParser.Order> order, List<ScalarPlan.Expression> orderKeys, OrderedSet orderedSet) {
-        Fold(String name, ScalarPlan.Expression input, ScalarPlan.Expression filter, SqlType type, boolean distinct, List<SqlParser.Order> order, List<ScalarPlan.Expression> orderKeys) { this(name, input, filter, type, distinct, order, orderKeys, null); }
-        Fold unordered() { return new Fold(name, input, filter, type, distinct, List.of(), List.of()); }
+                List<SqlParser.Order> order, List<ScalarPlan.Expression> orderKeys, OrderedSet orderedSet, HostAggregate host) {
+        Fold(String name, ScalarPlan.Expression input, ScalarPlan.Expression filter, SqlType type, boolean distinct, List<SqlParser.Order> order, List<ScalarPlan.Expression> orderKeys, OrderedSet orderedSet) { this(name, input, filter, type, distinct, order, orderKeys, orderedSet, null); }
+        Fold(String name, ScalarPlan.Expression input, ScalarPlan.Expression filter, SqlType type, boolean distinct, List<SqlParser.Order> order, List<ScalarPlan.Expression> orderKeys) { this(name, input, filter, type, distinct, order, orderKeys, null, null); }
+        Fold unordered() { return new Fold(name, input, filter, type, distinct, List.of(), List.of(), null, host); }
     }
     private record Group(List<SqlValue> keys, List<State> states, int set) implements SpillKeyState.Encodable {
         @Override public byte[] encode() { return AggregatePlan.encode(this); }
@@ -84,7 +85,7 @@ final class AggregatePlan implements QueryPlan {
 
     private static boolean objectFold(String name) { return name.startsWith("json_object_agg") || name.startsWith("jsonb_object_agg"); }
     static boolean collectionFold(String name) { return name.equals("string_agg") || objectFold(name) || name.equals("array_agg") || name.equals("json_agg") || name.equals("jsonb_agg") || name.equals("json_agg_strict") || name.equals("jsonb_agg_strict"); }
-    static boolean aggregateName(String name) { return NAMES.contains(name) || OrderedSet.NAMES.contains(name); }
+    static boolean aggregateName(String name) { return NAMES.contains(name) || OrderedSet.NAMES.contains(name) || !HostAggregates.named(name).isEmpty(); }
     static boolean needed(SqlParser.Select query) {
         return !query.group().isEmpty() || query.items().stream().anyMatch(item -> contains(item.expression())) || query.having() != null
             || query.order().stream().anyMatch(item -> contains(item.expression())) || query.distinctOn().stream().anyMatch(AggregatePlan::contains);
@@ -360,7 +361,7 @@ final class AggregatePlan implements QueryPlan {
                 Fold fold = OrderedSet.resolve(call, input, resolver(arguments, bindings, outputFrame), direct);
                 int index = folds.size(); folds.add(fold); foldMetadata.add(call); return new SqlParser.Name(List.of("$aggregate" + index));
             }
-            if (NAMES.contains(call.name())) {
+            if (NAMES.contains(call.name()) || !HostAggregates.named(call.name()).isEmpty()) {
                 int index = folds.size(); folds.add(resolve(call, input)); foldMetadata.add(call);
                 return new SqlParser.Name(List.of("$aggregate" + index));
             }
@@ -383,13 +384,23 @@ final class AggregatePlan implements QueryPlan {
         if (expression instanceof SqlParser.Collate collate) return new SqlParser.Collate(rewrite(collate.value(), input), collate.name());
         return expression;
     }
+    /** extensibility.md §4.2.3: the built-in aggregates first, then the host aggregates of the name. */
     static Fold resolve(SqlParser.Call call, ScalarPlan.Resolver input) {
+        List<HostAggregate> hosts = HostAggregates.named(call.name());
+        if (hosts.isEmpty()) return resolve(call, input, null);
+        if (!NAMES.contains(call.name())) return resolve(call, input, hosts);
+        try { return resolve(call, input, null); }
+        catch (SqlException failure) { if (!failure.sqlState().equals("42883") || call.withinGroup()) throw failure; return resolve(call, input, hosts); }
+    }
+    private static Fold resolve(SqlParser.Call call, ScalarPlan.Resolver input, List<HostAggregate> hosts) {
         if (call.args().stream().anyMatch(WindowSyntax::contains) || WindowSyntax.contains(call.filter())) throw new SqlException("42803", "aggregate cannot contain a window function");
         if (call.args().stream().anyMatch(AggregatePlan::contains) || contains(call.filter())) throw new SqlException("42803", "nested aggregate");
-        if (call.star() && !call.name().equals("count") || !call.star() && call.args().size() != (objectFold(call.name()) || call.name().equals("string_agg") || AggregateStatistics.binary(call.name()) ? 2 : 1)) throw new SqlException("42883", "aggregate argument count");
+        if (hosts == null && (call.star() && !call.name().equals("count") || !call.star() && call.args().size() != (objectFold(call.name()) || call.name().equals("string_agg") || AggregateStatistics.binary(call.name()) ? 2 : 1))) throw new SqlException("42883", "aggregate argument count");
         long[] usage = input.referenceUsage();
+        HostAggregates.Resolved host = hosts == null ? null : HostAggregates.resolve(call, input, hosts);
         ScalarPlan.Expression operand;
-        if (AggregateStatistics.binary(call.name())) {
+        if (host != null) operand = host.operand();
+        else if (AggregateStatistics.binary(call.name())) {
             ScalarPlan.Expression y = input.resolve(call.args().get(0), SqlType.F64), x = input.resolve(call.args().get(1), SqlType.F64);
             if (!y.type().isNumeric() || !x.type().isNumeric()) throw new SqlException("42883", "statistical aggregate requires numeric arguments");
             SqlType tuple = SqlType.record(List.of(new SqlType.Field("y", SqlType.F64), new SqlType.Field("x", SqlType.F64)));
@@ -422,7 +433,7 @@ final class AggregatePlan implements QueryPlan {
         SqlType type = operand == null ? SqlType.I64 : operand.type();
         if (call.distinct() && type == SqlType.JSON) throw new SqlException("42883", "json has no equality operator");
         if (call.distinct() && !HostTypes.comparable(type)) throw new SqlException("42883", "could not identify an equality operator for type " + type);
-        SqlType result = switch (call.name()) {
+        SqlType result = host != null ? host.aggregate().result() : switch (call.name()) {
             case "count", "regr_count" -> SqlType.I64;
             case "corr", "covar_pop", "covar_samp", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy", "regr_slope", "regr_intercept", "regr_r2" -> SqlType.F64;
             case "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp" -> { if (!type.isNumeric()) throw new SqlException("42883", "statistical aggregate requires numeric input"); yield type.isFloat() ? SqlType.F64 : SqlType.DECIMAL; }
@@ -441,7 +452,7 @@ final class AggregatePlan implements QueryPlan {
             default -> throw new SqlException("0A000", "aggregate is not implemented: " + call.name());
         };
         if (operand != null && (call.distinct() || call.name().equals("min") || call.name().equals("max"))) operand.collation().require();
-        return new Fold(call.name(), operand, filter, result, call.distinct(), call.order(), orderKeys);
+        return new Fold(call.name(), operand, filter, result, call.distinct(), call.order(), orderKeys, null, host == null ? null : host.aggregate());
     }
     private final PlanMetrics metrics = new PlanMetrics();
     private boolean analyzed;
@@ -743,7 +754,8 @@ final class AggregatePlan implements QueryPlan {
         // memory.md §5.4: one integer key, a bare column or an allowlisted expression; a HAVING is part of the shape.
         if (!grouping.isEmpty() && (!integerLayout(keys.getFirst().type()) || !discardSafe(grouping.getFirst()))) return false;
         if (query.having() != null) { havingCheck = true; try { if (!discardSafe(query.having())) return false; } finally { havingCheck = false; } }
-        for (Fold fold : folds) if (!Set.of("count", "sum", "avg", "min", "max").contains(fold.name) || fold.distinct || fold.filter != null || !fold.order.isEmpty()) return false;
+        // A host aggregate never takes the columnar lane (extensibility.md §4.2.3).
+        for (Fold fold : folds) if (fold.host != null || !Set.of("count", "sum", "avg", "min", "max").contains(fold.name) || fold.distinct || fold.filter != null || !fold.order.isEmpty()) return false;
         return true;
     }
     private int compare(List<SqlValue> left, List<SqlValue> right, int start) {
@@ -926,9 +938,14 @@ final class AggregatePlan implements QueryPlan {
         boolean truth, nan, positiveInfinity, negativeInfinity, collectionSeen;
         double floating;
         final AggregateStatistics statistics;
-        State(Fold fold) { this.fold = fold; statistics = AggregateStatistics.accepts(fold.name) ? new AggregateStatistics(fold.name, fold.type) : null; }
+        /** A host aggregate's state and whether it has begun (extensibility.md §4.2.3). */
+        SqlValue hostState; final boolean[] hostStarted = new boolean[1];
+        State(Fold fold) {
+            this.fold = fold; statistics = fold.host == null && AggregateStatistics.accepts(fold.name) ? new AggregateStatistics(fold.name, fold.type) : null;
+            if (fold.host != null) { hostState = fold.host.initialState() == null ? SqlValue.nullValue(fold.host.stateType()) : fold.host.initialState(); hostStarted[0] = fold.host.initialState() != null; }
+        }
         State(State original) {
-            fold = original.fold;
+            fold = original.fold; hostState = original.hostState; hostStarted[0] = original.hostStarted[0];
             statistics = original.statistics == null ? null : new AggregateStatistics(original.statistics);
             count = original.count; integer = original.integer; retainedLogicalBytes = original.retainedLogicalBytes;
             sum = original.sum; extremum = original.extremum; truth = original.truth; floating = original.floating;
@@ -948,6 +965,7 @@ final class AggregatePlan implements QueryPlan {
             try { count = Math.incrementExact(count); }
             catch (ArithmeticException error) { throw SqlException.numericOverflow(); }
             if (!fold.order.isEmpty()) { List<SqlValue> row = new ArrayList<>(keys); if (fold.orderedSet == null) row.add(value); ordered.add(count - 1, row); return; }
+            if (fold.host != null) { hostState = HostAggregates.fold(fold.host, hostState, hostStarted, value, meter); return; }
             if (statistics != null) { statistics.add(value, count, meter); return; }
             long inputBytes = value == null ? 0 : objectFold(fold.name) || fold.name.equals("string_agg") ? MemoryAccount.payload(value) : MemoryAccount.value(value);
             if (collectionFold(fold.name)) collectionSeen = true;
@@ -1020,12 +1038,14 @@ final class AggregatePlan implements QueryPlan {
             SpillRows.write(out, List.of(extremum == null ? SqlValue.nullValue(fold.type) : extremum));
             out.writeBoolean(truth); out.writeDouble(floating); out.writeBoolean(nan); out.writeBoolean(positiveInfinity); out.writeBoolean(negativeInfinity); out.writeBoolean(collectionSeen);
             if (collectionFold(fold.name)) { out.writeInt(collection == null ? retained.size() : -1); if (collection == null) for (SqlValue value : retained) SpillRows.write(out, List.of(value)); }
+            if (fold.host != null) { SpillRows.write(out, List.of(hostState)); out.writeBoolean(hostStarted[0]); }
         }
         void read(DataInputStream in) throws IOException {
             count = in.readLong(); if (statistics != null) statistics.read(in); integer = in.readLong(); sum = Decimal.readState(in);
             SqlValue value = SpillRows.read(in, 1).getFirst(); extremum = value.isNull() ? null : value;
             truth = in.readBoolean(); floating = in.readDouble(); nan = in.readBoolean(); positiveInfinity = in.readBoolean(); negativeInfinity = in.readBoolean(); collectionSeen = in.readBoolean();
             if (collectionFold(fold.name)) { int size = in.readInt(); if (size < -1) throw new IOException("invalid aggregate state"); for (int i = 0; i < size; i++) retained.add(SpillRows.read(in, 1).getFirst()); }
+            if (fold.host != null) { hostState = SpillRows.read(in, 1).getFirst(); hostStarted[0] = in.readBoolean(); }
         }
         long retainedBytes() { if (collectionFold(fold.name)) return retainedLogicalBytes; long bytes = 0; for (SqlValue value : retained) bytes = MemoryAccount.add(bytes, MemoryAccount.value(value)); return bytes; }
         long collectionPayload(SqlValue image) {
@@ -1040,6 +1060,8 @@ final class AggregatePlan implements QueryPlan {
         long packedBytes() {
             if (statistics != null) return statistics.packedBytes();
             if (!fold.order.isEmpty()) return 0;
+            // [state or NULL, started] (extensibility.md §4.2.3).
+            if (fold.host != null) return MemoryAccount.add(MemoryAccount.value(hostState), MemorySchedule.VALUE);
             if (collectionFold(fold.name)) {
                 long slots = 1; // seen
                 if (fold.name.equals("array_agg") && fold.input.type().kind() == SqlType.Kind.ARRAY)
@@ -1056,6 +1078,7 @@ final class AggregatePlan implements QueryPlan {
         }
         private static long decimalBytes(Decimal value) { return value.isZero() ? 0 : ((value.precision() + 3L) / 4) * MemorySchedule.DECIMAL_GROUP; }
         SqlValue finish() {
+            if (fold.host != null) return HostAggregates.finish(fold.host, hostState);
             if (statistics != null) return statistics.finish(count);
             if (fold.name.equals("count")) return SqlValue.ofInteger(count);
             if (count == 0 && !(collectionSeen && fold.name.startsWith("json"))) return SqlValue.nullValue(fold.type);
