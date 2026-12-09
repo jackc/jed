@@ -1036,10 +1036,16 @@ final class ScalarPlan implements QueryPlan {
                 default -> false;
             };
         }
+        private SqlType softCommon(SqlType hint, SqlType armType) {
+            try { return common(hint, armType); } catch (SqlException failure) { if (!failure.sqlState().equals("42804") && !failure.sqlState().equals("42846")) throw failure; return armType; }
+        }
         private Expression conditional(SqlParser.Conditional syntax, SqlType context) {
             Expression input = syntax.input() == null ? null : resolve(syntax.input(), null);
             List<Expression> conditions = new ArrayList<>(), results = new ArrayList<>();
             SqlType resultType = context;
+            // A host-typed assignment context only hints the arms: the first typed arm that cannot meet it
+            // chooses the CASE type, and the assignment casts afterwards (host-types.md §5.2–§5.3).
+            boolean soft = context != null && context.containsHost();
             if (resultType == null) { List<SqlParser.Expr> members = new ArrayList<>(syntax.results()); members.add(syntax.otherwise()); resultType = enumHint(members); }
             for (int i = 0; i < syntax.conditions().size(); i++) {
                 Expression condition = resolve(syntax.conditions().get(i), input == null ? SqlType.BOOLEAN : input.type);
@@ -1050,11 +1056,11 @@ final class ScalarPlan implements QueryPlan {
                 // A bare string takes no part in choosing the type (types.md §5); it is read below.
                 if (bareString(syntax.results().get(i))) { results.add(null); continue; }
                 Expression result = resolve(syntax.results().get(i), resultType);
-                if (!unknown(syntax.results().get(i))) resultType = resultType == null ? result.type : common(resultType, result.type);
+                if (!unknown(syntax.results().get(i))) { resultType = soft ? softCommon(resultType, result.type) : resultType == null ? result.type : common(resultType, result.type); soft = false; }
                 results.add(result);
             }
             Expression otherwise = bareString(syntax.otherwise()) ? null : resolve(syntax.otherwise(), resultType);
-            if (otherwise != null && !unknown(syntax.otherwise())) resultType = resultType == null ? otherwise.type : common(resultType, otherwise.type);
+            if (otherwise != null && !unknown(syntax.otherwise())) { resultType = soft ? softCommon(resultType, otherwise.type) : resultType == null ? otherwise.type : common(resultType, otherwise.type); soft = false; }
             SqlType literalContext = literalContext(resultType);
             for (int i = 0; i < results.size(); i++) if (results.get(i) == null) {
                 Expression result = resolve(syntax.results().get(i), literalContext); results.set(i, result);
