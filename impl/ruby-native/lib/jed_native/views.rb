@@ -161,6 +161,7 @@ module JedNative
     end
 
     def drop_sequence(statement)
+      drop_sequence_preflight(statement)
       drop_catalog_view_dependencies(:sequence_dependencies, statement[:names] || [statement[:name]], statement[:cascade])
       super
     end

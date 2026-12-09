@@ -91,11 +91,29 @@ module JedNative
       Result.new
     end
 
+    # Every name resolves first (42P01), then an identity column's sequence is refused before any
+    # other dependency (sequences.md §12.3). Returns the names that exist.
+    def drop_sequence_preflight(stmt)
+      names = (stmt[:names] || [stmt[:name]]).select do |name|
+        next true if @sequences[name]
+        raise Error.new('42P01', 'sequence does not exist') unless stmt[:if_exists]
+        false
+      end
+      # An identity column's sequence is internal to it: refused first, under CASCADE too
+      # (sequences.md §12.3).
+      names.each do |name|
+        table_name, ordinal = @sequences[name][:owned_by]
+        column = table_name && @tables[table_name]&.dig(:columns, ordinal)
+        next unless column && column[:identity]
+        raise Error.new('2BP01', "cannot drop sequence #{name} because column #{column[:name]} of table #{table_name} requires it")
+      end
+      names
+    end
+
     def drop_sequence(stmt)
-      (stmt[:names] || [stmt[:name]]).each do |name|
+      names = drop_sequence_preflight(stmt)
+      names.each do |name|
         sequence = @sequences[name]
-        next if !sequence && stmt[:if_exists]
-        raise Error.new('42P01', 'sequence does not exist') unless sequence
         raise Error.new(stmt[:cascade] ? '0A000' : '2BP01', 'owned sequence depends on its column') if sequence[:owned_by]
         # A column DEFAULT naming the sequence in a constant nextval / currval / setval argument depends
         # on it (sequences.md §1): 2BP01, as in PostgreSQL; its CASCADE is not supported.
