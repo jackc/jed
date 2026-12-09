@@ -369,7 +369,54 @@ conj ws p0 = let p = normP p0 in stepP `andM` case andParts p of
   Just (a, b) -> conj ws a `andM` conj ws b
   Nothing -> anyM [clause w p | w <- ws] `orM` case orParts p of
     Just (a, b) -> conj ws a `orM` conj ws b
-    Nothing -> pure False
+    Nothing -> maybe (pure False) (conjN ws) (notOf p)
+
+-- | conj⁻: the WHERE makes q FALSE (indexes.md §9.1 step 2).
+conjN :: [Expression] -> Expression -> Prove Bool
+conjN ws q0 = let q = normP q0 in stepP `andM` case orParts q of
+  Just (a, b) -> conjN ws a `andM` conjN ws b
+  Nothing -> anyM [clauseN w q | w <- ws] `orM` case andParts q of
+    Just (a, b) -> conjN ws a `orM` conjN ws b
+    Nothing -> maybe (pure False) (conj ws) (notOf q)
+
+notOf :: Expression -> Maybe Expression
+notOf e = case exNode e of
+  NAdmitted "not" [x] -> Just x
+  _ -> Nothing
+
+-- | clause⁻(w, q): w makes q FALSE (step 5).
+clauseN :: Expression -> Expression -> Prove Bool
+clauseN w0 q0 = let w = normP w0; q = normP q0 in stepP `andM` case (orParts q, andParts q) of
+  (Just (a, b), _) -> clauseN w a `andM` clauseN w b
+  (_, Just (a, b)) -> clauseN w a `orM` clauseN w b
+  _ -> case (andParts w, orParts w) of
+    (Just (a, b), _) -> clauseN a q `orM` clauseN b q
+    (_, Just (a, b)) -> clauseN a q `andM` clauseN b q
+    _
+      | maybe False (`structEq` q) (notOf w) -> pure True
+      | nullPair w q || nullPair q w -> pure True
+      | otherwise -> case anyPremise w of
+          Just (x, elems, coll) -> if null [() | Just _ <- elems] then pure False else allM [atomN (x, "=", c, coll) q | Just c <- elems]
+          Nothing -> maybe (pure False) (clause w) (notOf q) `orM` maybe (pure False) (`atomN` q) (compAtom w)
+  where
+    nullPair a b = case (exNode a, exNode b) of
+      (NAdmitted "isnull" [x], NAdmitted "isnotnull" [y]) -> structEq x y
+      _ -> False
+
+-- | atom⁻(x op c, q): the comparison makes q FALSE (step 6, the refutation table).
+atomN :: (Expression, String, Value, Coll) -> Expression -> Prove Bool
+atomN a@(x, op1, c1, coll1) q0 = let q = normP q0 in stepP `andM` case (orParts q, andParts q) of
+  (Just (l, r), _) -> atomN a l `andM` atomN a r
+  (_, Just (l, r)) -> atomN a l `orM` atomN a r
+  _ -> case exNode q of
+    NAdmitted "isnull" [y] -> pure (structEq x y)
+    _ -> case notOf q of
+      Just r | isNothing (compAtom q) -> atom a r
+      _ -> pure $ case compAtom q of
+        Just (y, op2, c2, coll2)
+          | structEq x y, Just o <- orderConsts c1 c2, not (ordering op1 || ordering op2) || (plainColl coll1 && plainColl coll2) ->
+              refute op1 op2 o
+        _ -> False
 
 clause :: Expression -> Expression -> Prove Bool
 clause w0 p0 = clause' (normP w0) (normP p0)
@@ -385,7 +432,9 @@ clause' w p = stepP `andM` (if structEq w p then pure True else rest)
         Just (x, elems, coll) -> if null [() | Just _ <- elems] then pure False else allM [atom (x, "=", c, coll) p | Just c <- elems]
         Nothing -> (case orParts p of
           Just (a, b) -> clause w a `orM` clause w b
-          Nothing -> pure False) `orM` maybe (pure False) (`atom` p) (compAtom w)
+          Nothing -> pure False) `orM` (case notOf p of
+          Just q | isNothing (compAtom p) -> clauseN w q
+          _ -> pure False) `orM` maybe (pure False) (`atom` p) (compAtom w)
 
 -- | `x = ANY(array)` over a constant array or a one-dimensional ARRAY[…] of at most 100 elements,
 -- each NULL or a prover constant: its subject, elements (Nothing = NULL) and collation.
@@ -394,7 +443,7 @@ anyPremise w = case exNode w of
   NCall "=any" [x, arr] -> do
     elems <- case arrayOperand arr of
       ArrCtor es -> mapM elemOf es
-      ArrLiteral v | not (isNull v) && length (arrDims (arrOf v)) <= 1 && isNothing (paramOf arr) -> mapM (\e -> if isNull e then Just Nothing else if proverFamily e then Just (Just e) else Nothing) (arrElems (arrOf v))
+      ArrLiteral v | not (isNull v) && length (arrDims (arrOf v)) <= 1 -> mapM (\e -> if isNull e then Just Nothing else if proverFamily e then Just (Just e) else Nothing) (arrElems (arrOf v))
       _ -> Nothing
     if length elems > 100 then Nothing else Just (x, elems, exColl w)
   _ -> Nothing
@@ -403,7 +452,9 @@ anyPremise w = case exNode w of
       Just v -> Just (Just v)
       Nothing -> case exFolded e of
         Just v | isNull v -> Just Nothing
-        _ -> Nothing
+        _ -> case exNode e of
+          NParam _ v | isNull v && not (isUnboundParam v) -> Just Nothing
+          _ -> Nothing
 
 paramOf :: Expression -> Maybe Int
 paramOf e = case exNode e of
@@ -414,12 +465,16 @@ paramOf e = case exNode e of
 proverConst :: Expression -> Maybe Value
 proverConst e = case (exNode e, exFolded e) of
   (NConst, Just v) | not (isNull v) && proverFamily v -> Just v
+  -- a bound parameter reads as the literal its value is (indexes.md §9.1 "Parameters")
+  (NParam _ v, _) | not (isNull v) && proverFamily v -> Just v
   _ -> Nothing
 
 proverFamily :: Value -> Bool
 proverFamily v = isInteger (vType v) || tKind (vType v) `elem` [KText, KDecimal, KDate, KTimestamp, KTimestamptz, KTime, KBool, KUuid]
 
--- | A comparison with a prover constant, normalized to `x op c` (the right side tried first).
+-- | A comparison atom (indexes.md §9.1), normalized to `x op c` (the right side tried first): a
+-- comparison with a prover constant, NOT of one (its operator negated), a bare boolean column
+-- (`x = true`) and NOT of one (`x = false`).
 compAtom :: Expression -> Maybe (Expression, String, Value, Coll)
 compAtom e = case exNode e of
   NCompare op x y
@@ -427,23 +482,61 @@ compAtom e = case exNode e of
         (Just c, _) -> Just (x, op, c, exColl e)
         (_, Just c) -> Just (y, flipOp op, c, exColl e)
         _ -> Nothing
+  NColumn _ | tKind (exType e) == KBool && isNothing (exFolded e) -> Just (e, "=", vBool True, collNone)
+  NAdmitted "not" [x] -> case exNode x of
+    NColumn _ | tKind (exType x) == KBool && isNothing (exFolded x) -> Just (x, "=", vBool False, collNone)
+    NCompare {} -> (\(y, op, c, cl) -> (y, negOp op, c, cl)) <$> compAtom x
+    _ -> Nothing
   _ -> Nothing
+  where
+    negOp o = case o of
+      "=" -> "<>"
+      "<>" -> "="
+      "<" -> ">="
+      ">=" -> "<"
+      ">" -> "<="
+      "<=" -> ">"
+      _ -> o
+
+ordering :: String -> Bool
+ordering o = o `elem` ["<", "<=", ">", ">="]
+
+plainColl :: Coll -> Bool
+plainColl c = maybe True (== "C") (E.cName c)
+
+-- | The order of two prover constants of one family, or an integer against a decimal by value.
+orderConsts :: Value -> Value -> Maybe Ordering
+orderConsts u v
+  | isInteger (vType u) && isInteger (vType v) = Just (compareValues u v)
+  | isInteger (vType u) && tKind (vType v) == KDecimal = Just (compare (decFromInteger (toInteger (intOf u))) (decOf v))
+  | tKind (vType u) == KDecimal && isInteger (vType v) = Just (compare (decOf u) (decFromInteger (toInteger (intOf v))))
+  | tKind (vType u) == tKind (vType v) = Just (compareValues u v)
+  | otherwise = Nothing
+
+-- | PostgreSQL's BT_refute_table: `x op1 c1` makes `x op2 c2` FALSE given c1 vs c2.
+refute :: String -> String -> Ordering -> Bool
+refute op1 op2 o = case op1 of
+  "=" -> not (implic "=" op2 o)
+  "<" -> op2 `elem` ["=", ">=", ">"] && o /= GT
+  "<=" -> (op2 `elem` ["=", ">="] && o == LT) || (op2 == ">" && o /= GT)
+  ">" -> op2 `elem` ["<", "<=", "="] && o /= LT
+  ">=" -> (op2 `elem` ["<=", "="] && o == GT) || (op2 == "<" && o /= LT)
+  "<>" -> op2 == "=" && o == EQ
+  _ -> False
 
 atom :: (Expression, String, Value, Coll) -> Expression -> Prove Bool
 atom a@(x, op1, c1, coll1) p0 = let p = normP p0 in stepP `andM` case (andParts p, orParts p) of
   (Just (l, r), _) -> atom a l `andM` atom a r
   (_, Just (l, r)) -> atom a l `orM` atom a r
-  _ -> pure $ case exNode p of
-    NAdmitted "isnotnull" [y] -> structEq x y
-    _ -> case compAtom p of
-      Just (y, op2, c2, coll2)
-        | structEq x y && sameFamily c1 c2 && (not (ordering op1 || ordering op2) || (plain coll1 && plain coll2)) ->
-            implic op1 op2 (compareValues c1 c2)
-      _ -> False
-  where
-    ordering o = o `elem` ["<", "<=", ">", ">="]
-    plain c = maybe True (== "C") (E.cName c)
-    sameFamily u v = (isInteger (vType u) && isInteger (vType v)) || tKind (vType u) == tKind (vType v)
+  _ -> case exNode p of
+    NAdmitted "isnotnull" [y] -> pure (structEq x y)
+    _ -> case notOf p of
+      Just q | isNothing (compAtom p) -> atomN a q
+      _ -> pure $ case compAtom p of
+        Just (y, op2, c2, coll2)
+          | structEq x y, Just o <- orderConsts c1 c2, not (ordering op1 || ordering op2) || (plainColl coll1 && plainColl coll2) ->
+              implic op1 op2 o
+        _ -> False
 
 -- | PostgreSQL's BT_implic_table: `x op1 c1` implies `x op2 c2` given c1 vs c2.
 implic :: String -> String -> Ordering -> Bool

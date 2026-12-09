@@ -42,6 +42,8 @@ spell e = case exFolded e of
       NAdmitted "nullif" xs -> spellCall "nullif" xs
       NAdmitted "coalesce" xs -> spellCall "coalesce" xs
       NAdmitted "array" xs -> "array[" ++ intercalate ", " (map spell xs) ++ "]"
+      -- array and range containment/overlap operators print as their kernel functions
+      NCall n [x, y] | Just k <- containerOp n x y -> spellCall k [x, y]
       NCall n [x, y] | n `elem` binaryCalls -> spellBinary n x y
       NCall n xs -> spellCall (callName n) xs
       NOuter x -> maybe "outer" id (exSpell x)
@@ -105,3 +107,15 @@ quoteExplain s = "'" ++ concatMap esc s ++ "'"
       '\r' -> "\\r"
       '\t' -> "\\t"
       _ -> [c]
+
+-- | The kernel function an array or range operator prints as in EXPLAIN (VERBOSE).
+containerOp :: String -> Expression -> Expression -> Maybe String
+containerOp n x y
+  | isArr x || isArr y = lookup n [("@>", "contains"), ("<@", "contained_by"), ("&&", "overlaps")]
+  | isRng x && isRng y = lookup n [("@>", "contains"), ("<@", "contained_by"), ("&&", "overlaps"), ("<<", "before"), (">>", "after"), ("&<", "overleft"), ("&>", "overright"), ("-|-", "adjacent")]
+  | isRng x = lookup n [("@>", "contains_elem")]
+  | isRng y = lookup n [("<@", "elem_contained_by")]
+  | otherwise = Nothing
+  where
+    isArr e = tKind (exType e) == KArray
+    isRng e = tKind (exType e) == KRange

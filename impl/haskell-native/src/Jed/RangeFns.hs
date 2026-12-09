@@ -17,7 +17,7 @@ import Jed.Compare
 import Jed.Error
 import Jed.Expr
 import Jed.Meter
-import Jed.Resolve (resolve)
+import Jed.Resolve (resolve, resolveArg)
 import Jed.Types
 import Jed.Value
 import Jed.Verbose (spellBinary)
@@ -78,8 +78,8 @@ rangeCall r f = case fName f of
       rg <- throwR (rangeCreate et (head vals) (vals !! 1) li ui)
       pure (Value rt (DRange rg))
   n | n `elem` ["lower", "upper", "isempty", "lower_inc", "upper_inc", "lower_inf", "upper_inf"], [a] <- fArgs f -> do
-    x <- resolve r a Nothing
-    let untyped = tKind (exType x) == KUnknown || (case unwrap a of Param _ -> True; _ -> False)
+    x <- resolveArg r a
+    let untyped = tKind (exType x) == KUnknown || ((case unwrap a of Param _ -> True; _ -> False) && not (isRange (exType x)))
     when (untyped && n `notElem` ["lower", "upper"]) $
       throwIO (sqlError "42804" "could not determine polymorphic type because input has type unknown")
     if not (isRange (exType x))

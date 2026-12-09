@@ -581,7 +581,7 @@ arrayCall r f
   | otherwise = pure Nothing
   where
     name = fName f
-    argsWith = forM (fArgs f) $ \a -> resolve r a Nothing
+    argsWith = forM (fArgs f) (resolveArg r)
     one k = do
       args <- argsWith
       case args of

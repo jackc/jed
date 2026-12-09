@@ -9,6 +9,7 @@ module Jed.Resolve
   ( newResolver
   , childResolver
   , resolve
+  , resolveArg
   , resolveFolded
   , resolveType
   , predicate
@@ -418,15 +419,17 @@ dateLiteralExpr text = mkExpr tDate $ \m -> do
   operation m
   castValue (Just m) (vText text) tDate
 
+-- | A function argument: a `$N` an earlier occurrence typed takes that type (functions.md §9.1).
+resolveArg :: Resolver -> Expr -> IO Expression
+resolveArg r a = case unwrap a of
+  Param i -> do
+    fixed <- maybe (pure Nothing) (\m -> MS.lookup i <$> readIORef (mParamFixed m)) (rMeter r)
+    resolve r a fixed
+  _ -> resolve r a Nothing
+
 parameter :: Resolver -> Int -> Maybe SqlType -> IO Expression
-parameter r i context0 = do
-  -- an occurrence earlier in resolution order that typed $N types a context-free one (functions.md §9.1)
-  fixed <- maybe (pure Nothing) (\m -> MS.lookup i <$> readIORef (mParamFixed m)) (rMeter r)
-  let context = case context0 of
-        Nothing -> fixed
-        Just t | tKind t == KUnknown -> maybe context0 Just fixed
-        _ -> context0
-      typed = maybe False ((/= KUnknown) . tKind) context
+parameter r i context = do
+  let typed = maybe False ((/= KUnknown) . tKind) context
   forM_ (rMeter r) $ \m -> modifyIORef' (mParamUse m) (MS.insertWith (\_ (u, f) -> (u + 1, f)) i (1, 0))
   forM_ (rMeter r) $ \m -> forM_ context $ \t -> when (tKind t `notElem` [KUnknown, KRecord]) $
     modifyIORef' (mParamFixed m) (MS.insertWith (\_ old -> old) i t)
@@ -985,7 +988,10 @@ binary r op a0 b0 filterCtx
       -- the chain is cost-ordered (planner.md §3.0)
       keys <- forM (zip3 [0 :: Int ..] terms exprs) $ \(i, t, e) -> do
         corr <- exprCorrelated r t
-        pure ((if corr then 1 else 0 :: Int, exprNodesE e (virtualSyntax r t)), i)
+        n <- case exFolded e of
+          Just _ -> pure 0
+          Nothing -> exprNodesIO r (virtualSyntax r t)
+        pure ((if corr then 1 else 0 :: Int, n), i)
       let order = map snd (sortBy (comparing fst) keys)
           changed = order /= [0 .. length terms - 1]
       let tagged = [x {exSyntax = Just t} | (t, x) <- zip terms exprs]
@@ -1731,7 +1737,7 @@ callExpr r f = do
           -- a parameter an earlier occurrence typed is a typed argument (functions.md §9.1)
           fixedMap <- maybe (pure MS.empty) (readIORef . mParamFixed) (rMeter r)
           let origins = [case unwrap a of Param i | MS.member i fixedMap -> "value"; _ -> o | (a, o) <- zip (fArgs f') (callOrigins (fArgs f'))]
-          args <- mapM (\a -> resolve r a Nothing) (fArgs f')
+          args <- mapM (resolveArg r) (fArgs f')
           res <- scalarCall (fName f') args origins
           case res of
             Just e -> foldWith r (case exNode e of
@@ -1895,6 +1901,57 @@ exprNodes = \case
   In s vs Nothing neg -> fromIntegral (max 0 (length vs - 1)) + fromIntegral (length vs) * (1 + exprNodes s) + (if neg then 1 else 0) + sum (map exprNodes vs)
   Between s lo hi neg -> 3 + (if neg then 1 else 0) + 2 * exprNodes s + exprNodes lo + exprNodes hi
   e -> 1 + sum (map exprNodes (children e))
+
+-- | The node count on the folded tree (planner.md §3.0): a constant-shaped subtree of the admitted
+-- kinds counts no node when its plan-time fold succeeds, and keeps its nodes when the fold fails.
+exprNodesIO :: Resolver -> Expr -> IO Int64
+exprNodesIO r = go
+  where
+    go e
+      | constantShape e = do
+          ok <- folds e
+          if ok then pure 0 else structural e
+      | otherwise = structural e
+    structural = \case
+      Lit _ _ -> pure 0
+      ColName _ -> pure 0
+      Param _ -> pure 0
+      Star _ -> pure 0
+      Stored _ e -> go e
+      Subquery _ -> pure 1
+      Exists _ -> pure 1
+      In s _ (Just _) _ -> (1 +) <$> go s
+      In s vs Nothing neg -> do
+        ns <- go s
+        vn <- sum <$> mapM go vs
+        pure (fromIntegral (max 0 (length vs - 1)) + fromIntegral (length vs) * (1 + ns) + (if neg then 1 else 0) + vn)
+      Between s lo hi neg -> do
+        ns <- go s
+        l <- go lo
+        h <- go hi
+        pure (3 + (if neg then 1 else 0) + 2 * ns + l + h)
+      e -> (1 +) . sum <$> mapM go (children e)
+    folds e = case rMeter r of
+      Nothing -> pure (foldsToConstant e)
+      Just m -> do
+        res <- try (unmetered m (resolve r e Nothing))
+        pure $ case res of
+          Right x -> isJust (exFolded x)
+          Left (_ :: SqlError) -> False
+
+-- | Syntax built only from literals through the kinds the plan-time fold admits (planner.md §3.7).
+constantShape :: Expr -> Bool
+constantShape = \case
+  Lit _ _ -> True
+  Unary op x -> op `elem` ["-", "+", "not", "is null", "is not null"] && constantShape x
+  Binary op a b -> op `elem` ["+", "-", "*", "/", "%", "=", "<>", "<", "<=", ">", ">=", "and", "or", "||"] && constantShape a && constantShape b
+  Paren x -> constantShape x
+  Cast x _ -> constantShape x
+  ArrayCtor es Nothing -> all constantShape es
+  Conditional subj arms els -> maybe True constantShape subj && all (\(c, v) -> constantShape c && constantShape v) arms && constantShape els
+  Extrema _ es -> all constantShape es
+  Call f | fName f == "coalesce" && not (fStar f) && null (fOrder f) && isNothing (fFilter f) -> all constantShape (fArgs f)
+  _ -> False
 
 -- | Syntax that the plan-time fold reduces to a constant: literals under signs, arithmetic, casts,
 -- parentheses and ARRAY[…] constructors.
