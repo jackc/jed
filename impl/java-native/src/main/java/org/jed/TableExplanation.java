@@ -72,7 +72,8 @@ final class TableExplanation {
             if (orderedIndex != null) {
                 IndexAccess.Selection orderedBound = IndexAccess.select(table, names, alias, query.where(), meter, orderedIndex, resolver, allowPartialFull);
                 detail = orderedBound == null ? "Full scan" : indexDetail(orderedBound, names);
-                long wanted = PlanEstimate.add(boundEstimate(query.limit(), Long.MAX_VALUE, resolver, meter), boundEstimate(query.offset(), 0, resolver, meter));
+                // A DISTINCT ON walk is estimated without its LIMIT (planner.md §4).
+                long wanted = distinctOn != null ? Long.MAX_VALUE : PlanEstimate.add(boundEstimate(query.limit(), Long.MAX_VALUE, resolver, meter), boundEstimate(query.offset(), 0, resolver, meter));
                 // The walk's prefix cap is taken within the bound's estimated rows (estimator.md).
                 long maximum = orderedBound == null ? n : orderedBound.rows();
                 SqlParser.Expr walkFilter = query.where() == null ? null : FilterRules.ordered(query.where(), resolver.queryEnvironment());
@@ -88,7 +89,7 @@ final class TableExplanation {
             long filtered = Math.min(scanRows, statistics.rows(query.where(), n, unique));
             if (contradiction) { scanRows = 0; filtered = 0; pages = 0; extra = 0; pointFetches = 0; }
             long offset = boundEstimate(query.offset(), 0, resolver, meter), limit = boundEstimate(query.limit(), Long.MAX_VALUE, resolver, meter);
-            if (!sort && !distinct && orderedIndex == null && limit != Long.MAX_VALUE) {
+            if (!sort && !distinct && distinctOn == null && orderedIndex == null && limit != Long.MAX_VALUE) {
                 // A streaming OFFSET + LIMIT prefix caps the scan at the least input count, within the
                 // candidate's estimated rows, whose filter estimate reaches it (estimator.md); an
                 // index-fetching candidate drops the capped rows' fetch pages and fetches.

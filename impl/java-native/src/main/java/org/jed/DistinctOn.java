@@ -66,5 +66,13 @@ final class DistinctOn {
         for (int i = 0; equal && i < key.size(); i++) { SqlValue a = key.get(i), b = previous.get(i); equal = a.isNull() || b.isNull() ? a.isNull() == b.isNull() : ScalarPlan.compare(a, b, null) == 0; }
         if (equal) return false; previous = List.copyOf(key); return true;
     }
+    int prefix() { return prefix; }
+    /** A streamed row's key is its own columns; the compare is unmetered, as after a sort. */
+    boolean acceptStreaming(List<SqlValue> row, int[] columns) {
+        List<SqlValue> key = new ArrayList<>(columns.length);
+        for (int column : columns) key.add(row.get(column));
+        List<SqlValue> extended = new ArrayList<>(row.size() + key.size()); extended.addAll(row); extended.addAll(key);
+        return accept(extended, row.size());
+    }
     private static SqlException mismatch() { return new SqlException("42P10", "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"); }
 }

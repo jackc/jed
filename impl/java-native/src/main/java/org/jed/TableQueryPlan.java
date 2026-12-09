@@ -26,7 +26,9 @@ final class TableQueryPlan implements QueryPlan {
     private final QueryEnvironment environment;
     private final long workMem;
     private final Path scratch;
-    private final boolean sort, reverse;
+    private final boolean reverse;
+    private boolean sort;
+    private int[] streamKeys;
     private final Engine.Index orderedIndex;
     private final boolean storageOrder;
     private final boolean hostAttachment;
@@ -163,12 +165,24 @@ final class TableQueryPlan implements QueryPlan {
             } catch (IOException failure) { throw Engine.storageError(failure); }
         }
         storageOrder = forceStorage;
-        orderedIndex = !hostAttachment && !elided && !orders.isEmpty() && !distinct && distinctOn == null ? orderIndex(orderedSyntax) : null;
+        orderedIndex = !hostAttachment && !elided && !orders.isEmpty() && !distinct ? orderIndex(orderedSyntax) : null;
         // indexes.md §11.1: an ORDER BY inverting every element walks the index backward.
         reverse = reversed || orderedIndex != null && walkDirection(orderedIndex, orderedSyntax) < 0;
         elided |= orderedIndex != null;
-        sort = distinctOn != null || distinct && (orders.isEmpty() || !elided) || !orders.isEmpty() && !elided;
+        // planner.md §4: a DISTINCT ON whose effective sort the scan order serves dedups as rows stream.
+        sort = distinct && (orders.isEmpty() || !elided) || !orders.isEmpty() && !elided;
+        if (distinctOn != null && !sort) {
+            streamKeys = new int[distinctOn.prefix()];
+            for (int i = 0; i < streamKeys.length; i++) streamKeys[i] = column(orderedSyntax.get(i), columnNames);
+            for (int key : streamKeys) if (key < 0) { sort = true; break; }
+        }
+        if (sort) streamKeys = null;
         if (environment != null) environment.viewTable(table, resolver.touched());
+    }
+    private int column(SqlParser.Expr expression, List<String> columnNames) {
+        if (!(expression instanceof SqlParser.Name name) || name.parts().size() > 2 || name.parts().size() == 2 && !name.parts().getFirst().equals(sourceAlias)) return -1;
+        int found = columnNames.indexOf(name.parts().getLast());
+        return found >= 0 && columnNames.lastIndexOf(name.parts().getLast()) == found ? found : -1;
     }
     private long requiredRows(SqlParser.Expr predicate, long maximum, long wanted, ScalarPlan.Resolver constants) {
         StatisticsEstimate statistics = new StatisticsEstimate(table, sourceNames, sourceAlias, constants, environment.meter());
@@ -217,7 +231,7 @@ final class TableQueryPlan implements QueryPlan {
         try {
             ScalarPlan.Resolver constants = environment.resolver().excludeLocal(sourceNames, sourceAlias);
             long n = table.rows().size(); var facts = table.rows().structuralFacts();
-            long wanted = PlanEstimate.add(TableExplanation.boundEstimate(querySyntax.limit(), Long.MAX_VALUE, constants, environment.meter()), TableExplanation.boundEstimate(querySyntax.offset(), 0, constants, environment.meter()));
+            long wanted = distinctOn != null ? Long.MAX_VALUE : PlanEstimate.add(TableExplanation.boundEstimate(querySyntax.limit(), Long.MAX_VALUE, constants, environment.meter()), TableExplanation.boundEstimate(querySyntax.offset(), 0, constants, environment.meter()));
             long scans;
             long operations = PlanEstimate.operations(predicateSyntax, constants, environment.meter());
             IndexAccess.Selection existing = IndexAccess.select(table, sourceNames, sourceAlias, predicateSyntax, environment.meter(), null, constants);
@@ -231,7 +245,7 @@ final class TableQueryPlan implements QueryPlan {
             KeySetEstimate.Selection keys = KeySetEstimate.primary(table, sourceNames, sourceAlias, predicateSyntax, constants, environment.meter());
             if (keys != null) blocking = Math.min(blocking, keys.cost());
             IndexAccess.Selection bound = IndexAccess.select(table, sourceNames, sourceAlias, predicateSyntax, environment.meter(), index, constants);
-            if (bound == null && limit == null) return Long.MAX_VALUE;
+            if (bound == null && (limit == null || distinctOn != null)) return Long.MAX_VALUE;
             long pages;
             // A streaming OFFSET + LIMIT prefix caps the walk at the least input count, within the
             // bound's estimated rows (the table for an unbounded walk), whose filter estimate reaches
@@ -291,7 +305,7 @@ final class TableQueryPlan implements QueryPlan {
                 if (input == null) return null;
                 if (!distinct || (!sort || streamingDistinct) && !eagerDistinct) frame.values = input;
                 if ((!sort || streamingDistinct) && !eagerDistinct && !matches(meter)) continue;
-                if (distinctOn != null && !distinctOn.accept(input, table.columns().size())) continue;
+                if (distinctOn != null && !(streamKeys != null ? distinctOn.acceptStreaming(input, streamKeys) : distinctOn.accept(input, table.columns().size()))) continue;
                 List<SqlValue> projected = null;
                 if (distinct && (!sort || streamingDistinct) && !eagerDistinct) {
                     projected = new ArrayList<>();
