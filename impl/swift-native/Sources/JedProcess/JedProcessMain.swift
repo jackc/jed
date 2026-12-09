@@ -152,7 +152,9 @@ import Darwin
                 case "COMPACT": try database.compact(argument.isEmpty ? "main" : argument)
                 case "BACKUP":
                     let fields = argument.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
-                    guard fields.count == 2, fields[0] == "page_identical" || fields[0] == "compacted" else { throw JedError("22023", "invalid backup actor arguments") }
+                    // As the Go/Rust/TS actors read it: `page_identical` is the page-identical
+                    // form and any other form name is the compacted one.
+                    guard fields.count == 2 else { throw JedError("22023", "invalid backup actor arguments") }
                     try DatabaseTooling.backup(database, destination: String(fields[1]), pageIdentical: fields[0] == "page_identical")
                 case "CHANGE_KEY": try database.changeCredential(credential: .hostKey(bytes(argument)))
                 case "REKEY": try database.rekey(credential: argument.isEmpty ? nil : .hostKey(bytes(argument)))

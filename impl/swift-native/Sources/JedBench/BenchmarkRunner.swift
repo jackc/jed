@@ -18,6 +18,28 @@ private func benchmarkEnvironment() throws -> Environment {
         volatility: .immutable, batchKernel: { columns, output in
             for value in columns[0] { output.append(try mix(value)) }
         }))
+    try builder.register(HostFunction(name: "bench_mix_lane", argumentTypes: ["i32"], resultType: "i64",
+        volatility: .immutable, laneKernel: { lanes, output in
+            guard case .int32(let values) = lanes[0] else { throw BenchmarkError("bench_mix_lane expected an i32 lane") }
+            for index in values.indices { output.int64[index] = Int64(values[index]) * 2_654_435_761 % 1_000_003 }
+        }))
+    // The bench host type (benchmarks.md §8.2): an 8-byte big-endian i64 body, decimal text.
+    let valueType = try builder.register(HostType(name: "bench_value", componentID: "jed.bench/bench_value", input: { text in
+        guard let number = Int64(text) else { throw BenchmarkError("invalid bench_value: \(text)") }
+        return (0..<8).map { UInt8(truncatingIfNeeded: UInt64(bitPattern: number) >> (56 - 8 * $0)) }
+    }, output: { body in
+        String(Int64(bitPattern: body.reduce(UInt64(0)) { $0 << 8 | UInt64($1) }))
+    }))
+    let value: @Sendable (SQLValue) throws -> SQLValue = { input in
+        guard case .integer(let number) = try mix(input) else { throw BenchmarkError("bench_value expected integer") }
+        return valueType.value(body: (0..<8).map { UInt8(truncatingIfNeeded: UInt64(bitPattern: number) >> (56 - 8 * $0)) })
+    }
+    try builder.register(HostFunction(name: "bench_value_row", argumentTypes: ["i32"], resultType: "bench_value",
+        volatility: .immutable, kernel: { try value($0[0]) }))
+    try builder.register(HostFunction(name: "bench_value_batch", argumentTypes: ["i32"], resultType: "bench_value",
+        volatility: .immutable, batchKernel: { columns, output in
+            for input in columns[0] { output.append(try value(input)) }
+        }))
     return builder.build()
 }
 
@@ -38,7 +60,8 @@ private final class BenchmarkEngine {
                     path: scratch.appendingPathComponent("scratch.jed").path, synchronous: !benchmark.relaxed))
             } else {
                 database = try Database.open(data.appendingPathComponent(benchmark.dataset + ".jed").path,
-                    options: OpenOptions(environment: environment))
+                    options: benchmark.cacheBytes > 0 ? OpenOptions(environment: environment, cacheBytes: benchmark.cacheBytes)
+                        : OpenOptions(environment: environment))
             }
             do { session = try database.session() }
             catch { try? database.close(); throw error }

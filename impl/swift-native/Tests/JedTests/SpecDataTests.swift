@@ -37,7 +37,7 @@ final class SpecDataTests: XCTestCase {
         XCTAssertEqual(fixture["baseline"] as? String, GeneratedSpec.baseline)
         XCTAssertEqual(fixture["fingerprint"] as? String, GeneratedSpec.fingerprint)
         XCTAssertEqual(fixture["source_hashes"] as? [String: String], GeneratedSpec.sourceHashes)
-        XCTAssertEqual(GeneratedSpec.baseline, "c7d5df45b37f4fb14339ef8118e4d889cc2513f1")
+        XCTAssertEqual(GeneratedSpec.baseline, "6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f")
         let scalars = try rows("spec/types/scalars.toml", "type")
         XCTAssertEqual(GeneratedSpec.scalars.count, scalars.count)
         XCTAssertEqual(Set(ScalarType.allCases.map(\.name)), Set(GeneratedSpec.scalars.map(\.id)))

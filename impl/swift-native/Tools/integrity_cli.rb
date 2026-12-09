@@ -27,7 +27,7 @@ module SwiftIntegrityCLI
     images = File.join(output, "images"); FileUtils.mkdir(images)
     sources = snapshot.fetch("source_hashes")
     selected = sources.keys.select { _1.start_with?("spec/fileformat/integrity/") }
-    raise "expected24 integrity image/report pairs" unless selected.length == 48
+    raise "expected 37 integrity image/report pairs" unless selected.length == 74
     selected += %w[empty_db.jed encrypted_empty_db.jed malformed_interior_cycle.jed].map { "spec/fileformat/fixtures/" + _1 }
     selected.each do |relative|
       source = File.join(SwiftNativeTasks::ROOT, relative)
@@ -79,7 +79,7 @@ module SwiftIntegrityCLI
         end
       end
     end
-    raise "expected50 frozen report runs, got#{count}" unless count == 50
+    raise "expected 76 frozen report runs, got #{count}" unless count == 76
     empty = File.join(images, "empty_db.jed"); encrypted = File.join(images, "encrypted_empty_db.jed")
     probe.call("clean-text", [empty], 0) { |out, _| raise "missing clean summary" unless out.match?(/\Aok: \d+ pages, 0 rows checked\n\z/) }
     probe.call("open-failed", ["--format", "json", File.join(images, "malformed_interior_cycle.jed")], 2) do |out, _|

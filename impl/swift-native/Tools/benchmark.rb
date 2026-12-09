@@ -65,7 +65,8 @@ module SwiftNativeBenchmark
       warmup: bench.fetch("warmup"), iterations: bench.fetch("iterations"), seed: bench.fetch("seed"),
       expectRowsPerIter: bench.fetch("expect_rows_per_iter", 0), batch: bench.fetch("batch", 0),
       readers: bench.fetch("readers", 0), relaxed: bench.fetch("relaxed", false),
-      hostFunctions: bench.fetch("host_functions", false), parameters: parameters
+      hostFunctions: bench.fetch("host_functions", false), cacheBytes: bench.fetch("cache_bytes", 0),
+      parameters: parameters
     }
   end
 

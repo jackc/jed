@@ -103,7 +103,7 @@ module SwiftServiceCorpus
       end
       if needed.include?("go")
         %w[conformance process_actor].each do |product|
-          builds << [["go", "build", "-o", File.join(SwiftNativeTasks::BUILD, "service-go-#{product}"), "./cmd/#{product}"], {}, File.join(ROOT, "impl/go"), "go-#{product}"]
+          builds << [["go", "build", "-tags", "jedtooling", "-o", File.join(SwiftNativeTasks::BUILD, "service-go-#{product}"), "./cmd/#{product}"], {}, File.join(ROOT, "impl/go"), "go-#{product}"]
         end
       end
       if needed.include?("rust")

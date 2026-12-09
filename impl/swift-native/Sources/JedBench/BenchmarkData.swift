@@ -28,6 +28,8 @@ struct BenchmarkCase: Decodable, Sendable {
     let readers: Int
     let relaxed: Bool
     let hostFunctions: Bool
+    /// The jed page-cache budget the dataset opens with (benchmarks.md §8.1); 0 is the default.
+    let cacheBytes: Int
     let parameters: [BenchmarkParameter]
 
     func validate() throws {
