@@ -11,6 +11,9 @@ internal static class ConstantFold
 {
     internal const long CostLimit = 10000;
     [ThreadStatic] private static Session? foldSession;
+    [ThreadStatic] private static UnicodeData? foldUnicode;
+    // The handle's immutable casing tables (planner.md §3.7), as the statement's meter carries them.
+    internal static readonly AsyncLocal<UnicodeData?> Unicode = new();
 
     internal static Resolved? Fold(Resolved? expression) => expression is null ? null : Node(expression);
 
@@ -30,16 +33,57 @@ internal static class ConstantFold
         }
         if (expression.Op == "json_sql") return JsonDefaults(expression);
         if (!Admitted(expression)) return expression;
-        if (expression.Args.All(Operand) && Evaluate(expression) is { } value)
+        if (expression.Args.All(Operand) && !ClockCast(expression) && Evaluate(expression) is { } value
+            && (expression.Function is null || OpenValue.PayloadBytes(value) <= MaxCallBytes))
             return new Resolved("constant", expression.Type, value, [], Collation: expression.Collation);
-        return Connective(expression);
+        return PruneArms(Connective(expression));
+    }
+    // planner.md §3.7: the largest folded function-call value, in payload bytes.
+    private const long MaxCallBytes = 1024;
+    // Text → date / timestamp / interval parses the clock-relative specials (date.md §6).
+    private static bool ClockCast(Resolved expression) => expression.Op is "cast" or "promote" &&
+        expression.Args[0].Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Unknown && expression.Type.Kind is SqlKind.Date or SqlKind.Timestamp or SqlKind.Interval;
+
+    // planner.md §3.7 CASE and COALESCE arm pruning; a decimal node widens integer results and stays as written.
+    private static Resolved PruneArms(Resolved expression)
+    {
+        if (expression.Type == SqlType.Decimal) return expression;
+        if (expression.Op == "case")
+        {
+            var kept = new List<Resolved>(); var otherwise = expression.Args[^1];
+            for (var i = 0; i < expression.Args.Length - 1; i += 2)
+            {
+                var condition = expression.Args[i];
+                if (Literal(condition) && (condition.Constant.IsNull || condition.Type == SqlType.Boolean && !condition.Constant.AsBoolean())) continue;
+                if (Literal(condition) && condition.Type == SqlType.Boolean && condition.Constant.AsBoolean()) { otherwise = expression.Args[i + 1]; break; }
+                kept.Add(condition); kept.Add(expression.Args[i + 1]);
+            }
+            if (kept.Count == 0) return otherwise.Type == expression.Type ? otherwise : expression;
+            if (kept.Count == expression.Args.Length - 1 && ReferenceEquals(otherwise, expression.Args[^1])) return expression;
+            return expression with { Args = [.. kept, otherwise] };
+        }
+        if (expression.Op == "coalesce")
+        {
+            var kept = new List<Resolved>();
+            foreach (var argument in expression.Args)
+            {
+                if (Literal(argument) && argument.Constant.IsNull) continue;
+                kept.Add(argument);
+                if (Literal(argument)) break;
+            }
+            if (kept.Count == 0) return new Resolved("constant", expression.Type, SqlValue.Null(expression.Type), [], Collation: expression.Collation);
+            if (kept.Count == 1) return kept[0].Type == expression.Type ? kept[0] : expression;
+            return kept.Count == expression.Args.Length ? expression : expression with { Args = kept.ToArray() };
+        }
+        return expression;
     }
 
     private static SqlValue? Evaluate(Resolved expression)
     {
         try
         {
-            foldSession ??= new Session(new SessionOptions());
+            var unicode = Unicode.Value;
+            if (foldSession is null || !ReferenceEquals(foldUnicode, unicode)) { foldSession = new Session(new SessionOptions { UnicodeData = unicode }); foldUnicode = unicode; }
             var meter = new Meter(foldSession, CostLimit, CancellationToken.None);
             var value = Jed.Evaluate.Expr(expression, meter);
             if (value.IsNull) return SqlValue.Null(expression.Type);
@@ -88,10 +132,10 @@ internal static class ConstantFold
         "cast" or "promote" => expression.Type.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range) &&
             expression.Args[0].Type.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range),
         "float_widen" or "neg" or "not" or "and" or "or" or "is_null" or "is_not_null" or "distinct" or "not_distinct" or
-            "case" or "coalesce" or "greatest" or "least" or "array" => true,
-        "+" or "-" or "*" or "/" or "%" => expression.Type.IsNumeric() && expression.Args.All(arg => arg.Type.IsNumeric() || arg.Type == SqlType.Unknown),
+            "case" or "coalesce" or "greatest" or "least" or "array" or "like" or "ilike" or "not_like" or "not_ilike" => true,
+        "+" or "-" or "*" or "/" or "%" => Scalar(expression.Type) && expression.Type.Kind is not (SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea) && expression.Args.All(arg => Scalar(arg.Type)),
         "=" or "<>" or "!=" or "<" or "<=" or ">" or ">=" => true,
-        _ => false
+        _ => expression.Function is { } function && expression.HostFunction is null && PlannerFacts.SafeFunctions.Contains(function.Name, StringComparer.Ordinal)
     };
 
     // A constant operand: a literal of the fold domain, seen through an explicit COLLATE.
@@ -101,7 +145,8 @@ internal static class ConstantFold
         !expression.ParameterUnbound && !expression.BoundSource && !expression.SessionDependent && (expression.Constant.IsNull || InDomain(expression.Constant));
 
     private static bool Scalar(SqlType type) => type.Kind is SqlKind.Unknown or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Boolean or
-        SqlKind.Text or SqlKind.Decimal or SqlKind.Bytea or SqlKind.Uuid or SqlKind.F32 or SqlKind.F64;
+        SqlKind.Text or SqlKind.Bpchar or SqlKind.Decimal or SqlKind.Bytea or SqlKind.Uuid or SqlKind.F32 or SqlKind.F64 or
+        SqlKind.Date or SqlKind.Timestamp or SqlKind.Interval;
 
     private static bool InDomain(SqlValue value)
     {

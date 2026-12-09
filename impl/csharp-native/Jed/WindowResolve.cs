@@ -133,7 +133,7 @@ internal static class WindowResolve
                     if (!order[0].Expression.Type.IsNumeric()) throw Errors.Unsupported("RANGE offsets require numeric ordering key");
                 }
             }
-            var slot = width + plans.Count; plans.Add(new(expression.Text, args, type, partition, order, window.Frame, aggregate));
+            var slot = width + plans.Count; plans.Add(new(expression.Text, args, type, partition.Select(key => ConstantFold.Fold(key)!).ToArray(), order.Select(key => key with { Expression = ConstantFold.Fold(key.Expression)! }).ToArray(), window.Frame, aggregate));
             var collation = CollationRules.Collatable(type) ? aggregate?.Collation ?? CollationRules.Merge(args) : null;
             var replacement = new Expression("bound", expression.Text, [], Binding: new("column", type, default, [], Slot: slot, Collation: collation));
             rewritten.Add((sourceExpression, replacement)); return replacement;

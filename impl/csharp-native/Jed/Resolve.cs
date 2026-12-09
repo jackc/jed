@@ -112,6 +112,8 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         var distinctOnCount = 0;
         if (syntax.DistinctOn is { } on) (order, distinctOnCount) = DistinctOnResolve.Prepare(on, order, projections, columns);
         if (syntax.Distinct && syntax.DistinctOn is null) foreach (var projection in projections) { RequireOrderable(projection.Expression.Type); CollationRules.Require(projection.Expression, true); }
+        // planner.md §3.7: sort keys fold after resolution has matched them.
+        order = order.Select(key => key with { Expression = ConstantFold.Fold(key.Expression)! }).ToArray();
         return new(projections, filter, syntax.Limit, syntax.Offset, filter is not null && EmptyFilter(filter), order, syntax.Distinct, grouping.Plan, ChargeRows: !syntax.SetQuery, Windows: windows.Stage, DistinctOnCount: distinctOnCount);
     }
     internal static void RequireOrderable(SqlType type)

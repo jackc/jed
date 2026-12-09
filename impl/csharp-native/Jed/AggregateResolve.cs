@@ -49,7 +49,7 @@ internal static class AggregateResolve
             keys = expanded.ToArray();
             if (sets is not null) sets = [Enumerable.Range(0, keys.Length).ToArray()];
         }
-        var resolvedKeys = keys.Select(k => Resolve.Expr(k)).ToArray();
+        var resolvedKeys = keys.Select(k => ConstantFold.Fold(Resolve.Expr(k))!).ToArray();
         foreach (var key in resolvedKeys) { Resolve.RequireOrderable(key.Type); CollationRules.Require(key, true); }
         var aggregates = new List<AggregatePlan>();
         var groupingCalls = new List<Expression>();

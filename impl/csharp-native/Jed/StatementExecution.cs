@@ -462,7 +462,7 @@ internal static partial class StatementExecution
     private static async ValueTask<SqlValue> AssignAsync(Expression expression, TypeSpec type, BoundColumn[] columns, SqlValue[] row, Meter meter, Catalog catalog)
     {
         expression = AssignmentLiteral(expression, type);
-        var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(expression, catalog, meter.Temporal), columns), type.Type);
+        var resolved = ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(expression, catalog, meter.Temporal), columns), type.Type))!;
         Assignable(resolved.Type, type.Type);
         var value = Resolve.Cast(await Evaluate.ExprAsync(resolved, meter, row: row).ConfigureAwait(false), type.Type);
         Resolve.CheckVarchar(value, type);
@@ -472,7 +472,7 @@ internal static partial class StatementExecution
     {
         expression = AssignmentLiteral(expression, type);
         expression = Resolve.BindTypes(expression, catalog, meter.Temporal);
-        var resolved = Resolve.Expr(Resolve.Bind(expression, columns), type.Type);
+        var resolved = ConstantFold.Fold(Resolve.Expr(Resolve.Bind(expression, columns), type.Type))!;
         Assignable(resolved.Type, type.Type);
         var value = Resolve.Cast(Evaluate.Expr(resolved, meter, row: row), type.Type);
         Resolve.CheckVarchar(value, type);
@@ -490,7 +490,7 @@ internal static partial class StatementExecution
         }
         foreach (var check in table.Checks ?? [])
         {
-            var expression = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(check.Expression), catalog, meter.Temporal), Columns(table)));
+            var expression = ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(check.Expression), catalog, meter.Temporal), Columns(table))))!;
             HostDependencies.Verify(check.HostDependencies, meter.Temporal.Environment);
             HostDependencies.VerifyResolved(check.HostDependencies, expression);
             var result = Evaluate.Expr(expression, meter, row: row);

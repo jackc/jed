@@ -16,6 +16,8 @@ internal sealed class Meter(Session session, long limit, CancellationToken cance
     internal UuidContext Uuid => uuid ??= session.NewUuidContext(options);
     internal TemporalContext Temporal { get; } = session.NewTemporalContext(options);
     internal UnicodeData? Unicode => Temporal.Unicode;
+    private readonly bool ambient = SetAmbient(session);
+    private static bool SetAmbient(Session session) { if (!ReferenceEquals(ConstantFold.Unicode.Value, session.Unicode)) ConstantFold.Unicode.Value = session.Unicode; return true; }
     private Dictionary<RegexCall, RegexMachine>? regexMachines;
     private Dictionary<SimilarCall, RegexMachine[]>? similarMachines;
     internal Dictionary<RegexCall, RegexMachine> RegexMachines => regexMachines ??= new(ReferenceEqualityComparer.Instance);

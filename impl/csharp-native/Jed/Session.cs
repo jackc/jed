@@ -26,6 +26,7 @@ public sealed partial class Session : IAsyncDisposable
     public DatabaseEnvironment Environment { get; }
     private TimeZoneData? timeZones;
     private UnicodeData? unicodeData;
+    internal UnicodeData? Unicode => unicodeData;
     internal TemporalContext NewTemporalContext(QueryOptions? query = null) => new(query?.Clock ?? options.Clock ?? database?.Clock ?? Environment.ClockSource.NowMicroseconds, query?.TimeZone ?? options.TimeZone, timeZones, unicodeData, Environment);
 
     public Session(long lifetimeMaxCost = 0) : this(new SessionOptions { LifetimeMaxCost = lifetimeMaxCost }) { }
