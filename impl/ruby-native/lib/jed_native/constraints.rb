@@ -23,6 +23,9 @@ module JedNative
         if names
           names.each { |name| raise Error.new('42703', "unknown column #{name}") unless columns.any? { |c| c[:name] == name } }
           raise Error.new('42701', 'column appears twice in constraint') unless names.uniq.length == names.length
+          if %i[primary_key unique].include?(constraint[:kind])
+            names.each { |name| key_type_gate(columns.find { |c| c[:name] == name }[:type]) }
+          end
         end
         next unless constraint[:kind] == :check
         schema_expression_structure(constraint[:expr], :check)
@@ -32,6 +35,26 @@ module JedNative
         resolve_foreign_key(table, constraint) if constraint[:kind] == :foreign_key
       end
       name_constraints(table)
+    end
+
+    # json, jsonb and jsonpath have no key encoding (json.md §1, jsonpath.md §1): no primary key,
+    # UNIQUE or btree index key over one, directly or as an array element or composite field.
+    NON_KEYABLE_SCALARS = %w[json jsonb jsonpath].freeze
+
+    def key_type_gate(type)
+      raise Error.new('0A000', "type #{type} is not keyable") unless keyable_type?(type)
+    end
+
+    def keyable_type?(type, depth = 0)
+      return true unless type.is_a?(String) && depth < 64
+      return false if NON_KEYABLE_SCALARS.include?(type)
+      if type.end_with?('[]')
+        element = type.delete_suffix('[]')
+        return !@types[element] && keyable_type?(element, depth + 1)
+      end
+      fields = @types[type]
+      return fields.all? { |field| keyable_type?(field[:type], depth + 1) } if fields.is_a?(Array)
+      true
     end
 
     private

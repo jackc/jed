@@ -158,7 +158,10 @@ module JedNative
       table = table(statement[:table])
       if (statement[:method] || 'btree') == 'btree'
         scope = table_columns(table)
-        (statement[:elements] || []).each { |element| validate_index_expression(element[:expr], scope) }
+        (statement[:elements] || []).each do |element|
+          validate_index_expression(element[:expr], scope)
+          key_type_gate(compile(element[:expr], scope).type)
+        end
         if statement[:where]
           validate_index_expression(statement[:where], scope)
           compile_boolean_value(statement[:where], scope)

@@ -201,6 +201,7 @@ module JedNative
       when 'bpchar' then value.is_a?(Bpchar) || value.is_a?(String) && !value.is_a?(Bytea) && !value.is_a?(UUID)
       when 'interval' then value.is_a?(IntervalValue) || value.is_a?(String)
       when 'json', 'jsonb' then value.is_a?(JsonValue) || value.is_a?(String)
+      when 'jsonpath' then value.is_a?(JsonPathValue) || value.is_a?(String) && !value.is_a?(Bytea)
       else Types::RANGES.key?(type) && (value.is_a?(RangeValue) || value.is_a?(String))
       end
       raise Error.new('42804', "parameter value is incompatible with #{type}") unless valid
@@ -704,7 +705,8 @@ module JedNative
       'jsonb_insert' => %w[jsonb text[] jsonb boolean],
       'jsonb_set_lax' => %w[jsonb text[] jsonb boolean text],
       'json_object' => %w[text[] text[]]
-    }.freeze
+    }.merge(%w[jsonb_path_exists jsonb_path_match jsonb_path_query jsonb_path_query_array jsonb_path_query_first]
+      .flat_map { |name| [name, "#{name}_tz"] }.to_h { |name| [name, %w[jsonb jsonpath jsonb boolean]] }).freeze
 
     # A polymorphic slot takes the type the other arguments fix; with nothing
     # to fix it an anycompatible family is text and a strict one 42804.
