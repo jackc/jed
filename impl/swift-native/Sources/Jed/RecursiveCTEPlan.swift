@@ -22,52 +22,165 @@ internal struct RecursiveCTEPlan {
         guard count(query, name: name) > 0 else { return nil }
         let query = unwrap(query)
         guard case .set("union", let all, let lhs, let rhs) = query.body else {
-            throw JedError("42P19", "recursive query must have a non-recursive term UNION recursive term")
+            throw JedError("42P19", "recursive query \"\(name)\" does not have the form non-recursive-term UNION [ALL] recursive-term")
         }
-        guard query.orderBy.isEmpty, query.limit == nil, query.offset == nil else {
-            throw JedError("0A000", "ORDER BY, LIMIT and OFFSET are not supported in a recursive query")
-        }
-        guard count(lhs, name: name) == 0 else { throw JedError("42P19", "recursive reference must not appear in the non-recursive term") }
+        guard query.orderBy.isEmpty else { throw JedError("0A000", "ORDER BY in a recursive query is not implemented") }
+        guard query.limit == nil, query.offset == nil else { throw JedError("0A000", "LIMIT in a recursive query is not implemented") }
+        // PostgreSQL's checkWellFormedRecursion: one context-carrying walk per
+        // term (recursive-cte.md §6).
+        var anchorWalk = RecursionWalk(name: name)
+        try anchorWalk.query(lhs, .nonRecursiveTerm, shadowed: false)
         let anchor = unwrap(lhs), term = unwrap(rhs)
         if augmented {
-            if case .set = anchor.body { throw JedError("0A000", "SEARCH or CYCLE requires a SELECT anchor") }
-            if case .set = term.body { throw JedError("42601", "SEARCH or CYCLE requires a SELECT recursive term") }
+            if case .set = anchor.body { throw JedError("0A000", "with a SEARCH or CYCLE clause, the left side of the UNION must be a SELECT") }
+            if case .set = term.body { throw JedError("42601", "with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT") }
         }
-        guard case .select(let select) = term.body else { throw JedError("0A000", "a compound recursive term is not supported") }
-        guard (expressions(select) + term.orderBy.map(\.expression)).reduce(0, { $0 + count($1, name: name) }) == 0 else {
-            throw JedError("42P19", "recursive reference must not appear within a subquery")
+        var walk = RecursionWalk(name: name)
+        try walk.query(rhs, .ok, shadowed: false)
+        if walk.aggregateLevel { throw JedError("42P19", "aggregate functions are not allowed in a recursive query's recursive term") }
+        var label = name
+        if augmented {
+            guard let found = searchCycleLabel(term, name: name) else {
+                throw JedError("0A000", "with a SEARCH or CYCLE clause, the recursive reference to WITH query \"\(name)\" must be at the top level of its right-hand SELECT")
+            }
+            label = found
         }
-        var direct: [(SQLText, Bool)] = []
-        func relation(_ input: SQLFrom) throws -> [(SQLText, Bool)] {
-            var found: [(SQLText, Bool)] = []
-            switch input.source {
-            case .table(let table):
-                if table.database == nil && table.name == name { found.append((input.alias ?? name, false)) }
-            case .joined(let inner): found = try relation(inner)
-            case .query(let query):
-                if count(query, name: name) > 0 { throw JedError("0A000", "recursive reference inside a derived table is not supported") }
-            case .function(let expression):
-                if count(expression, name: name) > 0 { throw JedError("0A000", "recursive reference inside a table function is not supported") }
-            case .jsonTable(let table):
-                if ([table.context, table.path] + table.passing.map(\.value)).contains(where: { count($0, name: name) > 0 }) {
-                    throw JedError("0A000", "recursive reference inside JSON_TABLE is not supported")
+        return Shape(anchor: anchor, term: term, all: all, label: label)
+    }
+    /// The label of the self-reference of a SEARCH / CYCLE term: a relation of
+    /// the term SELECT's own FROM / JOIN list, possibly under a WITH that does
+    /// not shadow the name (recursive-cte.md §9).
+    static func searchCycleLabel(_ term: SQLQuery, name: SQLText) -> SQLText? {
+        switch term.body {
+        case .select(let select):
+            func relations(_ input: SQLFrom) -> [SQLFrom] {
+                var own: [SQLFrom]
+                if case .joined(let inner) = input.source { own = relations(inner) } else { own = [input] }
+                for join in input.joins { own += relations(join.right) }
+                return own
+            }
+            for item in select.from.flatMap(relations) {
+                if case .table(let table) = item.source, table.database == nil, table.name == name { return item.alias ?? name }
+            }
+            return nil
+        case .with(let clause, let body):
+            if clause.bindings.contains(where: { $0.name == name }) { return nil }
+            return searchCycleLabel(body, name: name)
+        case .nested(let inner) where term.orderBy.isEmpty && term.limit == nil && term.offset == nil:
+            return searchCycleLabel(inner, name: name)
+        default: return nil
+        }
+    }
+    /// A RECURSIVE list's planning order: PostgreSQL's topological sort, so a
+    /// CTE may read one declared after it; a cycle is 0A000 (recursive-cte.md §3).
+    static func order(_ bindings: [SQLCTE]) throws -> [Int] {
+        var dependencies: [Set<Int>] = bindings.indices.map { index in
+            let names = CTEReferenceCounts.count(bindings[index].body)
+            var result: Set<Int> = []
+            for (other, binding) in bindings.enumerated() where other != index && names[binding.name, default: 0] > 0 {
+                result.insert(other)
+            }
+            return result
+        }
+        var order = Array(bindings.indices)
+        for position in order.indices {
+            guard let found = order[position...].firstIndex(where: { dependencies[$0].isEmpty }) else {
+                throw JedError("0A000", "mutual recursion between WITH items is not implemented")
+            }
+            order.swapAt(position, found)
+            let done = order[position]
+            for other in order[(position + 1)...] { dependencies[other].remove(done) }
+        }
+        return order
+    }
+    /// PostgreSQL's checkWellFormedRecursionWalker (recursive-cte.md §6).
+    struct RecursionWalk {
+        enum Context { case ok, nonRecursiveTerm, sublink, outerJoin, intersect, except }
+        let name: SQLText
+        var references = 0
+        var aggregateLevel = false
+        init(name: SQLText) { self.name = name }
+        func error(_ context: Context) -> JedError {
+            let place: String
+            switch context {
+            case .nonRecursiveTerm: place = "within its non-recursive term"
+            case .sublink: place = "within a subquery"
+            case .outerJoin: place = "within an outer join"
+            case .intersect: place = "within INTERSECT"
+            case .except: place = "within EXCEPT"
+            case .ok: place = "more than once"
+            }
+            return JedError("42P19", "recursive reference to query \"\(name)\" must not appear \(place)")
+        }
+        mutating func query(_ input: SQLQuery, _ context: Context, shadowed: Bool) throws {
+            if shadowed { return }
+            switch input.body {
+            case .select(let select): try self.select(select, context)
+            case .values(let rows): for value in rows.flatMap({ $0 }) { try expression(value) }
+            case .nested(let inner): try query(inner, context, shadowed: false)
+            case .set(let operation, let all, let a, let b):
+                var left = context, right = context
+                if context == .ok {
+                    if operation == "intersect" && all { left = .intersect; right = .intersect }
+                    else if operation == "except" && all { left = .except; right = .except }
+                    else if operation == "except" { right = .except }
                 }
+                try query(a, left, shadowed: false); try query(b, right, shadowed: false)
+            case .with(let clause, let body):
+                var hidden = clause.recursive && clause.bindings.contains { $0.name == name }
+                for binding in clause.bindings {
+                    if let body = binding.body.queryBody { try query(body, context, shadowed: hidden) }
+                    else if !hidden, CTEReferenceCounts.count(binding.body)[name, default: 0] > 0 { throw error(.sublink) }
+                    if binding.name == name { hidden = true }
+                }
+                try query(body, context, shadowed: hidden)
             }
-            for join in input.joins {
-                var right = try relation(join.right)
-                if join.kind == "right" || join.kind == "full" { found = found.map { ($0.0, true) } }
-                if join.kind == "left" || join.kind == "full" { right = right.map { ($0.0, true) } }
-                found += right
+            for term in input.orderBy { try expression(term.expression) }
+        }
+        mutating func select(_ select: SQLSelect, _ context: Context) throws {
+            for item in select.items { if let value = item.expression { try expression(value) } }
+            let aggregate = (select.items.compactMap(\.expression) + (select.having.map { [$0] } ?? [])).contains(where: AggregateQueryPlan.containsAggregate)
+            func from(_ input: SQLFrom, joins: Int, _ context: Context) throws {
+                guard joins > 0 else {
+                    switch input.source {
+                    case .table(let table):
+                        guard table.database == nil, table.name == name else { return }
+                        guard context == .ok else { throw error(context) }
+                        references += 1
+                        guard references == 1 else { throw error(.ok) }
+                        aggregateLevel = aggregate
+                    case .joined(let inner): try from(inner, joins: inner.joins.count, context)
+                    case .query(let value): try query(value, context, shadowed: false)
+                    case .function(let value): try expression(value)
+                    case .jsonTable(let table): for value in [table.context, table.path] + table.passing.map(\.value) { try expression(value) }
+                    }
+                    return
+                }
+                let join = input.joins[joins - 1]
+                var left = context, right = context
+                if context == .ok {
+                    switch join.kind {
+                    case "left": right = .outerJoin
+                    case "right": left = .outerJoin
+                    case "full": left = .outerJoin; right = .outerJoin
+                    default: break
+                    }
+                }
+                try from(input, joins: joins - 1, left)
+                try from(join.right, joins: join.right.joins.count, right)
+                if let condition = join.condition { try expression(condition) }
             }
-            return found
+            for input in select.from { try from(input, joins: input.joins.count, context) }
+            let rest = [select.predicate].compactMap { $0 } + select.grouping.flatMap(RecursiveCTEPlan.groupExpressions)
+                + (select.having.map { [$0] } ?? []) + select.distinctOn + select.windows.flatMap { RecursiveCTEPlan.windowExpressions($0.definition) }
+            for value in rest { try expression(value) }
         }
-        for input in select.from { direct += try relation(input) }
-        guard direct.count == 1 else { throw JedError("42P19", "recursive reference must appear exactly once") }
-        if (select.items.compactMap(\.expression) + (select.having.map { [$0] } ?? [])).contains(where: AggregateQueryPlan.containsAggregate) {
-            throw JedError("42P19", "aggregate functions are not allowed in a recursive term")
+        func expression(_ value: SQLExpression) throws {
+            if RecursiveCTEPlan.count(value, name: name) > 0 { throw error(.sublink) }
         }
-        guard !direct[0].1 else { throw JedError("42P19", "recursive reference must not appear on the nullable side of an outer join") }
-        return Shape(anchor: anchor, term: term, all: all, label: direct[0].0)
+    }
+    static func groupExpressions(_ value: SQLGroup) -> [SQLExpression] {
+        switch value { case .set(let values): values; case .rollup(let values), .cube(let values), .sets(let values): values.flatMap(groupExpressions) }
     }
     static func expressions(_ select: SQLSelect) -> [SQLExpression] {
         func group(_ value: SQLGroup) -> [SQLExpression] {

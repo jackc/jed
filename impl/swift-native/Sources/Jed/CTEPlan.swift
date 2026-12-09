@@ -85,6 +85,11 @@ internal final class WithQueryPlan {
         var names: Set<SQLText> = [], bindings: [CTEBinding] = []
         for syntax in clause.bindings {
             guard names.insert(syntax.name).inserted else { throw JedError("42712", "WITH query name specified more than once: \(syntax.name)") }
+        }
+        // A RECURSIVE list is planned (and materialized) in dependency order
+        // (recursive-cte.md §3).
+        let order = clause.recursive ? try RecursiveCTEPlan.order(clause.bindings) : Array(clause.bindings.indices)
+        for syntax in order.map({ clause.bindings[$0] }) {
             var child = ExpressionResolver(composites: snapshot.types, scalar: scalar)
             child.cteBindings = resolver.cteBindings
             child.cteExpansionEnabled = resolver.cteExpansionEnabled
@@ -161,12 +166,22 @@ internal final class WithQueryPlan {
                 binding.resolvingSelf = true; binding.hiddenColumns = columns.count
                 defer { binding.resolvingSelf = false; binding.hiddenColumns = nil }
                 var termSyntax = shape.term
-                if let augmentation, case .select(var select) = termSyntax.body {
-                    for name in augmentation.names {
-                        let expression = RecursiveColumns.expression(.column(qualifier: shape.label, name: name))
-                        select.items.append(SQLSelectItem(expression: expression, span: expression.span))
+                if let augmentation {
+                    // A WITH wrapping the term's SELECT carries the columns through its body.
+                    func carry(_ query: inout SQLQuery) {
+                        switch query.body {
+                        case .select(var select):
+                            for name in augmentation.names {
+                                let expression = RecursiveColumns.expression(.column(qualifier: shape.label, name: name))
+                                select.items.append(SQLSelectItem(expression: expression, span: expression.span))
+                            }
+                            query.body = .select(select)
+                        case .with(let clause, var body): carry(&body); query.body = .with(clause, body)
+                        case .nested(var inner): carry(&inner); query.body = .nested(inner)
+                        default: break
+                        }
                     }
-                    termSyntax.body = .select(select)
+                    carry(&termSyntax)
                 }
                 var term = try SelectPlan.resolve(termSyntax, snapshot: snapshot, settings: settings, scalar: scalar,
                     using: child, finalizeParameters: false)
