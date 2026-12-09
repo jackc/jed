@@ -1,9 +1,11 @@
 //! Typed kernels, prepare hooks and VARIADIC "any" (builtin-registration.md §3.2 items 3–4, §3.1
 //! item 4; extensibility.md §4.2.8): what the corpus (types/host_typed_kernels_jed.test) cannot
 //! express — the registration's rejections, the `TypeInfo` surface itself, a prepare hook's run
-//! count, constants and refused context methods, and the kernel call's reads. Mirrors
+//! count, constants and refused context methods, and the kernel call's allocation. Mirrors
 //! impl/go/host_typed_kernel_test.go.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
 use jed::value::Value;
@@ -12,6 +14,40 @@ use jed::{
     HostKernel, HostType, MemoryOptions, Outcome, PreparedState, Session, SessionOptions, SqlState,
     TypeInfo, TypeKind, Volatility,
 };
+
+// ---- allocation counting (TypedKernelCallAllocatesNothing) ----------------------------------------
+
+/// The system allocator, counting the allocations made on each thread, so a test can see what one
+/// statement allocates while the other tests of this binary run on their own threads.
+struct Counting;
+
+thread_local! {
+    static ALLOCS: Cell<u64> = const { Cell::new(0) };
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+        // SAFETY: forwarded unchanged to the system allocator.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: forwarded unchanged to the system allocator.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+        // SAFETY: forwarded unchanged to the system allocator.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+fn allocs() -> u64 {
+    ALLOCS.with(Cell::get)
+}
 
 // ---- helpers ---------------------------------------------------------------------------------------
 
@@ -462,11 +498,11 @@ fn prepare_hook_refused_context_methods() {
 
 // ---- allocation ------------------------------------------------------------------------------------
 
-/// A kernel reads the call's types and prepared state through the context the evaluation builds,
-/// on every call. Go's TestTypedKernelCallAllocatesNothing also counts allocations; this core does
-/// not, since counting needs a test-wide global allocator (an `unsafe impl GlobalAlloc`).
+/// Reading the call's types and prepared state adds no allocation to a kernel call: one call of a
+/// kernel that reads them, through the context the evaluation builds, allocates nothing (Go's
+/// TestTypedKernelCallAllocatesNothing).
 #[test]
-fn typed_kernel_call_reads_types_and_state() {
+fn typed_kernel_call_allocates_nothing() {
     use jed::executor::{HostCallInfo, HostCallView, HostPrepared};
     use std::sync::atomic::AtomicBool;
     let env = env_with(vec![
@@ -510,7 +546,10 @@ fn typed_kernel_call_reads_types_and_state() {
         let mut ctx = HostContext::for_func(hf, None, None, Some(&mut m), None, view);
         hf.call_one(&mut ctx, &mut args, &hf.arg_types).unwrap();
     };
+    call();
+    let before = allocs();
     for _ in 0..200 {
         call();
     }
+    assert_eq!(allocs() - before, 0, "typed kernel calls allocated");
 }
