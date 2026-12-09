@@ -1333,9 +1333,12 @@ extrema r kind as = do
 
 conditional :: Resolver -> Maybe Expr -> [(Expr, Expr)] -> Expr -> Maybe SqlType -> IO Expression
 conditional r input arms otherwise' context = do
-  inp <- mapM (\i -> resolve r i Nothing) input
-  (conds, results, rtype) <- go arms context [] []
-  other <- resolve r otherwise' rtype
+  tStart <- readIORef (rTouched r)
+  (inp, inpT) <- capture (mapM (\i -> resolve r i Nothing) input)
+  armTs <- newIORef []
+  (conds, results, rtype) <- go armTs arms context [] []
+  (other, otherT) <- capture (resolve r otherwise' rtype)
+  armT <- readIORef armTs
   rtype' <- if isNullLit otherwise' then pure rtype else Just <$> maybe (pure (exType other)) (\t -> throwR (common t (exType other))) rtype
   let selected0 = fromMaybe tText rtype'
       selected =
@@ -1357,14 +1360,16 @@ conditional r input arms otherwise' context = do
           Just (not (isNull cv) && not (isNull sv) && compareValues sv cv == EQ)
         _ -> Nothing
       pruneArms [] = ([], Nothing)
-      pruneArms ((c, res) : rest) = case truth c of
+      pruneArms ((c, res, t) : rest) = case truth c of
         Just False -> pruneArms rest
-        Just True -> ([], Just res)
-        Nothing -> let (k, t) = pruneArms rest in ((c, res) : k, t)
-      (kept, taken) = if prune then pruneArms (zip conds results) else (zip conds results, Nothing)
-      other' = fromMaybe other taken
-      conds' = map fst kept
-      results' = map snd kept
+        Just True -> ([], Just (res, t))
+        Nothing -> let (k, tk) = pruneArms rest in ((c, res, t) : k, tk)
+      (kept, taken) = if prune then pruneArms (zip3 conds results armT) else (zip3 conds results armT, Nothing)
+      other' = maybe other fst taken
+      conds' = [c | (c, _, _) <- kept]
+      results' = [res | (_, res, _) <- kept]
+  -- a pruned arm's columns are not read (explain.md touched set)
+  when prune $ writeIORef (rTouched r) (IS.unions (tStart : inpT : maybe otherT snd taken : [t | (_, _, t) <- kept]))
   if prune && null kept
     then pure (retype selected other')
     else do
@@ -1386,8 +1391,16 @@ conditional r input arms otherwise' context = do
             loop (zip conds' results')
       foldWith r e {exNode = NAdmitted "case" (maybe [] pure inp ++ concat [[c, res] | (c, res) <- zip conds' results'] ++ [other']), exSpell = Just ("(case" ++ maybe "" (\i -> " " ++ spell i) inp ++ concat [" when " ++ spell c ++ " then " ++ spell res | (c, res) <- zip conds' results'] ++ " else " ++ spell other' ++ " end)")}
   where
-    go [] rt cs rs = pure (reverse cs, reverse rs, rt)
-    go ((cond, res) : rest) rt cs rs = do
+    capture act = do
+      before <- readIORef (rTouched r)
+      writeIORef (rTouched r) IS.empty
+      x <- act
+      d <- readIORef (rTouched r)
+      writeIORef (rTouched r) (IS.union before d)
+      pure (x, d)
+    go _ [] rt cs rs = pure (reverse cs, reverse rs, rt)
+    go armTs ((cond, res) : rest) rt cs rs = do
+     ((c, result, rt'), d) <- capture $ do
       c0 <- resolve r cond (Just (maybe tBool (const tUnknown) input))
       c <- case input of
         Nothing -> do
@@ -1401,7 +1414,9 @@ conditional r input arms otherwise' context = do
           if tKind (exType ie) == KF64 && tKind (exType cr) == KF32 then widenFloat r cr else pure cr
       result <- resolve r res rt
       rt' <- if isNullLit res then pure rt else Just <$> maybe (pure (exType result)) (\t -> throwR (common t (exType result))) rt
-      go rest rt' (c : cs) (result : rs)
+      pure (c, result, rt')
+     modifyIORef armTs (++ [d])
+     go armTs rest rt' (c : cs) (result : rs)
 
 -- | COALESCE argument pruning (planner.md §3.7): constant NULLs drop, the first non-NULL constant
 -- ends the list.
