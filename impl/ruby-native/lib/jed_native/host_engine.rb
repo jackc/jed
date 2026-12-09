@@ -1327,7 +1327,17 @@ module JedNative
         case statement[:kind]
         when :create_type, :create_enum, :create_domain
           raise Error.new('42710', "type \"#{name}\" already exists") if host_type?(name.to_s)
-        when :create_table then host_refuse_incomparable_keys(statement)
+        when :create_table
+          host_refuse_incomparable_keys(statement)
+          # A column default is checked at a store, not at CREATE TABLE (PostgreSQL's typmod coercion).
+          begin
+            @host_typmod_deferred = true
+            result = super
+          ensure
+            @host_typmod_deferred = false
+          end
+          host_tag_typmod_columns if host_registry.types.each_value.any?(&:class_rule)
+          return result
         when :create_index then host_refuse_incomparable_index(statement)
         when :drop_type
           raise Error.new('2BP01', "cannot drop type #{name} because the environment requires it") if host_type?(name.to_s)
@@ -1452,7 +1462,8 @@ module JedNative
         source = Expression.new(kind: :source, type: target)
       end
       result = super(value, column, source)
-      if !result.nil? && (typmod = host_column_typmod(column)) && (host = host_type(column[:type].to_s.sub(/(\[\])+\z/, '')))
+      if !result.nil? && !@host_typmod_deferred && !column[:type].to_s.end_with?('[]') &&
+         (typmod = host_column_typmod(column)) && (host = host_type(column[:type].to_s))
         result = host_apply_typmod(result, host, typmod, false)
       end
       result
