@@ -246,7 +246,14 @@ module JedNative
 
     # A GIN posting dictionary maps canonical terms to row ordinals. Multi-key
     # indexes prefix each term with its key position, matching the stored runs.
-    def gin_terms(table, name, key_position, value)
+    #
+    # An array_ops posting prefix leads with its category byte (gin.md §4):
+    # 0x00 before an element key; a stored array with no element at all
+    # carries the empty item 0x02 (empty_item: true, the row side).
+    GIN_NORM_KEY = "\x00".b.freeze
+    GIN_EMPTY_ITEM = "\x02".b.freeze
+
+    def gin_terms(table, name, key_position, value, empty_item: false)
       metadata = table.fetch(:native_auxiliary_indexes).fetch(name)
       return [] if value.nil?
       type = metadata[:types].fetch(key_position)
@@ -256,7 +263,11 @@ module JedNative
                 codec.gin_jsonb_terms(stored)
               else
                 elements = stored.is_a?(Hash) ? stored[:elements] : stored
-                elements.compact.map { |element| codec.gin_element_term(type[0...-2], element) }.uniq.sort
+                if empty_item && elements.empty?
+                  [GIN_EMPTY_ITEM]
+                else
+                  elements.compact.map { |element| GIN_NORM_KEY + codec.gin_element_term(type[0...-2], element) }.uniq.sort
+                end
               end
       prefix = metadata[:columns].length > 1 ? [key_position].pack('C') : ''.b
       terms.map { |term| (prefix + term).b }
@@ -383,7 +394,7 @@ module JedNative
             next if details[:predicate] && evaluate(details[:predicate], row) != true
             terms = []
             details[:columns].each_with_index do |column, position|
-              gin_terms(shape, definition[:name], position, row[column]).each do |term|
+              gin_terms(shape, definition[:name], position, row[column], empty_item: true).each do |term|
                 (postings[term] ||= []) << ordinal
                 terms << term
               end

@@ -88,7 +88,7 @@ module JedNative
       runs = {}
       edits = changes.map do |before, after, old_key, key|
         terms = [before, after].map do |row|
-          row ? metadata[:columns].each_with_index.flat_map { |column, position| gin_terms(table, name, position, row[column]) }.uniq.sort : []
+          row ? metadata[:columns].each_with_index.flat_map { |column, position| gin_terms(table, name, position, row[column], empty_item: true) }.uniq.sort : []
         end
         [old_key, key, *terms]
       end

@@ -93,7 +93,7 @@ module JedNative
           # For @> / <@ / && the element hint comes from the left operand
           # (array-functions.md §10.2): only a right-hand ARRAY[...] adapts.
           next if operator != '||' && value.equal?(left) && sibling.equal?(right)
-          if value.args.all? { |child| child.kind == :literal && child.extra&.dig(:untyped) && literal_adapts?(child, target) }
+          if value.args.all? { |child| child.kind == :literal && (child.value.nil? && %w[null unknown].include?(child.type) || child.extra&.dig(:untyped) && literal_adapts?(child, target)) }
             value.args.each { |child| child.value = cast_value(child.value, target); child.type = target }
             value.type = sibling.type
           end

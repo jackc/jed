@@ -463,7 +463,7 @@ module JedNative
           col_terms = if type == 'jsonb'
                         @codec.gin_jsonb_terms(v)
                       else
-                        (v.is_a?(Hash) ? v[:elements] : v).compact.map { |e| @codec.gin_element_term(@codec.array_elem(type), e) }
+                        @codec.gin_array_prefixes(@codec.array_elem(type), v.is_a?(Hash) ? v[:elements] : v)
                       end
           col_terms.map(&:b).uniq.each { |term| terms << (tag + term).b }
         end

@@ -94,6 +94,18 @@ module JedNative
       end
       return nil unless %i[binary json_operator].include?(term.kind)
       operator = term.value
+      # array_ops contained-by (gin.md §2): `col <@ Q` / `Q @> col` gather Q's
+      # elements plus the empty item; `Q <@ col` is `col @> Q`.
+      if kind == 'gin' && key.type != 'jsonb' && %w[<@ @>].include?(operator)
+        left, right = term.args
+        if operator == '<@'
+          return ['<@', right] if same_key_expression?(key, left) && scan_constant?(right)
+          return ['@>', left] if same_key_expression?(key, right) && scan_constant?(left)
+          return nil
+        elsif same_key_expression?(key, right) && scan_constant?(left) && !same_key_expression?(key, left)
+          return ['<@', left]
+        end
+      end
       allowed = if kind == 'gist'
         Types::RANGES.key?(key.type) ? %w[&& @>] : ['=']
       else
@@ -176,6 +188,9 @@ module JedNative
       else
         value = ArrayValue.new([value], element_type: type[0...-2]) if operator == 'any'
         return [[], :all] if operator == '@>' && value.any?(&:nil?)
+        # `col = '{}'` gathers the empty item alone (gin.md §2).
+        return [[gin_empty_item_term(metadata, position)], :all] if operator == '=' && value.to_a.empty?
+        mode = :any if operator == '<@'
         element = type.delete_suffix('[]')
         # A boolean FALSE element is a term like any other (filter_map would drop it).
         converted = []
@@ -187,9 +202,16 @@ module JedNative
         end
         value = ArrayValue.new(converted, element_type: element)
         terms = gin_terms(stored, name, position, value)
+        # Q's element postings, then the empty item (0x02 sorts after them).
+        terms += [gin_empty_item_term(metadata, position)] if operator == '<@'
       end
       return nil if terms.empty? && %w[@> = ?&].include?(operator)
       [terms, mode]
+    end
+
+    def gin_empty_item_term(metadata, position)
+      prefix = metadata[:columns].length > 1 ? [position].pack('C') : ''.b
+      (prefix + SecondaryIndexes::GIN_EMPTY_ITEM).b
     end
 
     def exact_gin_element(value, type)

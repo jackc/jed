@@ -166,12 +166,16 @@ module JedNative
         return nil unless distribution && distribution[:fact][:terms]
         value = plan_constant(source)
         return nil if value == :unknown
+        array_ops = metadata[:types][position] != 'jsonb'
+        # The facts count no empty arrays: an empty-item gather has no term
+        # estimate (statistics.md §6.1).
+        return nil if array_ops && (operator == '<@' || operator == '=' && value.respond_to?(:to_a) && value.to_a.empty?)
         replacement = Expression.new(kind: :literal, type: source.type, value: value)
         prepared = gin_query_terms(stored, bound[:name], [position, operator, replacement])
         return nil unless prepared
         terms, mode = prepared
         tree = mode == :tree ? terms : { mode: mode, terms: terms, children: [] }
-        estimate_gin_tree(tree, distribution, metadata[:columns].length > 1)
+        estimate_gin_tree(tree, distribution, metadata[:columns].length > 1, array_ops)
       end
       total = metadata[:columns].sum do |ordinal|
         fact = stored[:storage_statistics].find { |entry| entry[:column] == ordinal }
@@ -182,10 +186,13 @@ module JedNative
         entries: arms.sum { |arm| arm[:entries] }, total_entries: total }
     end
 
-    def estimate_gin_tree(tree, distribution, tagged)
+    def estimate_gin_tree(tree, distribution, tagged, categorized = false)
       fact = distribution[:fact]
       counts = tree[:terms].map do |term|
         term = term.byteslice(1..) if tagged
+        # The term facts count the bare element key, without the array_ops
+        # category byte (gin.md §4).
+        term = term.byteslice(1..) if categorized
         frequency = fact[:terms][:entries].find { |key, _| key == term }&.last
         count = if frequency
           [estimate_scale(distribution[:rows], frequency, fact[:analyzed_rows]), distribution[:nonnull]].min
@@ -196,7 +203,7 @@ module JedNative
         end
         [count, term]
       end.sort
-      children = tree[:children].map { |child| estimate_gin_tree(child, distribution, tagged) }
+      children = tree[:children].map { |child| estimate_gin_tree(child, distribution, tagged, categorized) }
       if tree[:mode] == :any
         entries = counts.sum(&:first) + children.sum { |child| child[:entries] }
         rows = [distribution[:nonnull], counts.sum(&:first) + children.sum { |child| child[:rows] }].min

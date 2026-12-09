@@ -1624,7 +1624,7 @@ module JedNative
                     gin_jsonb_terms(av)
                   else
                     elems = av.is_a?(Hash) ? av[:elements] : av
-                    elems.compact.map { |e| gin_element_term(elem_type, e) }
+                    gin_array_prefixes(elem_type, elems)
                   end
           terms.uniq.each { |term| postings[(tag + term).b] << storage_key.b }
         end
@@ -1639,6 +1639,14 @@ module JedNative
     # An array_ops term (spec/design/gin.md §4/§4.2/§4.3): the element's key body, a text or bytea
     # element's over its first 128 bytes (the C key — never a collation sort key; the cut is at a byte),
     # and a decimal element's value-based key cut to its first 128 bytes.
+    # array_ops posting prefixes (gin.md §4, the category byte): 0x00 ‖ element
+    # key per distinct non-NULL element, or the empty item 0x02 alone for an
+    # array with no element; an array of only NULL elements has none.
+    def gin_array_prefixes(elem_type, elems)
+      return ["\x02".b] if elems.empty?
+      elems.compact.map { |e| "\x00".b + gin_element_term(elem_type, e).b }
+    end
+
     def gin_element_term(elem_type, e)
       case elem_type
       when "text", "bytea" then enc_terminated(e.b.byteslice(0, GIN_JSONB_MAX_TERM_BYTES))
