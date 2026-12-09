@@ -4699,7 +4699,12 @@ func deriveCollation(s *scope, e exprNode) (deriv, error) {
 		r, err := s.resolveQualified(e.Qualifier, e.Column)
 		return derivAt(columnDeriv(s, r, err), e.Pos), nil
 	case exprBinary:
-		if e.Binary.Op == opConcat || (!s.storageCollation && hostRegistryOf(s).operatorResultCollatable(binaryOpSymbol(e.Binary.Op))) {
+		// A generic infix operator (grammar.md §4) resolves only to host operators, by its symbol.
+		sym := e.Binary.Sym
+		if e.Binary.Op != opGeneric {
+			sym = binaryOpSymbol(e.Binary.Op)
+		}
+		if e.Binary.Op == opConcat || (!s.storageCollation && hostRegistryOf(s).operatorResultCollatable(sym)) {
 			l, err := deriveCollation(s, e.Binary.Lhs)
 			if err != nil {
 				return deriv{}, err

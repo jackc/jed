@@ -181,6 +181,7 @@ whose precedence disagrees with the catalog is non-conformant. The tower:
 | comparison + null test | `eq` `lt` `gt` `le` `ge`, `is_null` `is_not_null` | 35 |
 | additive | `add` `sub` | 40 |
 | multiplicative | `mul` `div` `mod` | 50 |
+| exponent | `^` — no built-in operator, host-registrable ([grammar.md §4](grammar.md)) | (between 50 and 60; no catalog row) |
 | unary minus | `neg` | 60 |
 
 Comparison and the null tests are **non-associative** at their level (`a = b = c` is a

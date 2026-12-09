@@ -626,6 +626,11 @@ func Register(b *jed.EnvironmentBuilder) error {
 	if err := b.RegisterOperator("<->", "ord_distance", "ord64", "ord64"); err != nil {
 		return err
 	}
+	// `^` is ranked on its own rung (tighter than `* / %`) but has no built-in meaning; binding it
+	// lets the corpus witness that rung.
+	if err := b.RegisterOperator("^", "ord_distance", "ord64", "ord64"); err != nil {
+		return err
+	}
 	if err := b.RegisterCast("i64", "step64", "step64", jed.CastAssignment); err != nil {
 		return err
 	}

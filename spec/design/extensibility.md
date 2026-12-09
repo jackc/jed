@@ -668,6 +668,7 @@ except the closed comparison and pattern symbols below:
 | concatenation, containment, overlap | `\|\|` `@>` `<@` `&&` |
 | range position | `<<` `>>` `&<` `&>` `-\|-` |
 | JSON | `->` `->>` `#>` `#>>` `?` `?\|` `?&` `#-` `@?` `@@` |
+| ranked, no built-in | `^` (its own rung, tighter than `*`) |
 | generic | any other operator run: `<->`, `<<=`, `>>=`, `#`, `\|/`, `@-`, … (at most 63 bytes) |
 
 The ranked symbols with a built-in meaning that an overload extends are shared data

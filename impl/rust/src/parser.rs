@@ -7033,7 +7033,8 @@ impl Parser {
     /// Whether the next token is an operator of the "any other operator" rung (parse_concat): a
     /// symbol the grammar ranks there, or a generic operator (grammar.md §4).
     fn at_concat_op(&self) -> bool {
-        Self::concat_op(self.peek()).is_some() || matches!(self.peek(), Token::Op(_))
+        let t = self.peek();
+        Self::concat_op(t).is_some() || (matches!(t, Token::Op(_)) && !is_caret(t))
     }
 
     /// The binary operator a token denotes at the "any other operator" rung.
@@ -7121,8 +7122,13 @@ impl Parser {
 
     fn parse_multiplicative(&mut self) -> Result<Expr> {
         // The operand, and an early return when no operator of this rung follows, take a small
-        // frame; the chain loop runs in its own (spec/design/cost.md §7.1).
-        let lhs = self.parse_at_time_zone();
+        // frame; the chain loop runs in its own (spec/design/cost.md §7.1). The `^` rung (tighter
+        // than `* / %`) is folded in here rather than given a function of its own, so the
+        // recursive descent through the levels gains no frame.
+        let mut lhs = self.parse_at_time_zone();
+        if lhs.is_ok() && is_caret(self.peek()) {
+            lhs = self.parse_exponent_tail(lhs);
+        }
         if lhs.is_ok() && matches!(self.peek(), Token::Star | Token::Slash | Token::Percent) {
             return self.parse_multiplicative_tail(lhs);
         }
@@ -7143,8 +7149,35 @@ impl Parser {
             self.deepen()?; // each chained * / % is one more AST level
             let pos = self.here();
             self.bump();
+            let mut rhs = self.parse_at_time_zone();
+            if rhs.is_ok() && is_caret(self.peek()) {
+                rhs = self.parse_exponent_tail(rhs);
+            }
+            lhs = binary(op, lhs, rhs?, pos);
+        }
+        self.depth = base;
+        Ok(lhs)
+    }
+
+    /// The `^` rung (grammar.md §4): PostgreSQL's `%left '^'`, tighter than `* / %` and looser
+    /// than `AT TIME ZONE`, unary minus and `::`. jed has no built-in `^`; the symbol lexes as a
+    /// generic-operator token and resolves, like one, against the host operators registered for it
+    /// (`42883` with none).
+    #[inline(never)]
+    fn parse_exponent_tail(&mut self, lhs: Result<Expr>) -> Result<Expr> {
+        let mut lhs = lhs?;
+        let base = self.depth;
+        while is_caret(self.peek()) {
+            self.deepen()?; // each chained ^ is one more AST level
+            let pos = self.here();
+            self.bump();
             let rhs = self.parse_at_time_zone()?;
-            lhs = binary(op, lhs, rhs, pos);
+            lhs = Expr::Operator {
+                symbol: "^".to_string(),
+                lhs: Some(Box::new(lhs)),
+                rhs: Box::new(rhs),
+                pos,
+            };
         }
         self.depth = base;
         Ok(lhs)
@@ -8107,7 +8140,8 @@ impl Parser {
                     None => Expr::Column(name, pos),
                 })
             }
-            other => Err(syntax(format!("expected an expression, found {other:?}"))),
+            // The same text in every core (CLAUDE.md §8), without the token's Rust Debug form.
+            _ => Err(syntax("expected an expression")),
         }
     }
 
@@ -9384,13 +9418,13 @@ fn is_table_ref_stop_keyword(kw: &str) -> bool {
     )
 }
 
-/// Build a binary-operator expression node.
 /// The spelling of an operator token usable as a prefix operator (grammar.md §4): PostgreSQL's `Op`
 /// tokens — a generic operator, or a symbol jed ranks at the "any other operator" or pattern rung —
-/// and not the arithmetic, comparison or `=>` tokens. Unary `-` is parsed by its own rule.
+/// and not the arithmetic, comparison or `=>` tokens, nor `^` (PostgreSQL's own `'^'` token, which
+/// has no prefix form). Unary `-` is parsed by its own rule.
 fn prefix_operator_symbol(t: &Token) -> Option<String> {
     match t {
-        Token::Op(s) => Some(s.clone()),
+        Token::Op(s) if !is_caret(t) => Some(s.clone()),
         Token::Concat
         | Token::Contains
         | Token::JsonPathExists
@@ -9418,6 +9452,13 @@ fn prefix_operator_symbol(t: &Token) -> Option<String> {
     }
 }
 
+/// Whether a token is the lone `^` — lexed as a generic-operator token but ranked on its own rung
+/// (grammar.md §4), as PostgreSQL's `'^'`.
+fn is_caret(t: &Token) -> bool {
+    matches!(t, Token::Op(s) if s == "^")
+}
+
+/// Build a binary-operator expression node.
 fn binary(op: BinaryOp, lhs: Expr, rhs: Expr, pos: SrcPos) -> Expr {
     Expr::Binary {
         op,

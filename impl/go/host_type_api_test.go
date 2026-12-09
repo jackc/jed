@@ -120,6 +120,8 @@ func TestHostTypeRegistrationErrors(t *testing.T) {
 		{"<->", "blob_has", "blob", "blob", ""},
 		{"@-", "blob_has", "blob", "blob", ""},
 		{strings.Repeat("@", 63), "blob_has", "blob", "blob", ""},
+		// `^` is ranked on its own rung but has no built-in meaning.
+		{"^", "blob_has", "blob", "blob", ""},
 		{"<->", "blob_has", "blob", "blob", "42723"},
 		{"@>", "blob_has", "blob", "nope", "42704"},
 		{"@>", "missing", "blob", "blob", "42883"},

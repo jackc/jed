@@ -88,6 +88,9 @@ test("every nesting vector aborts, not crashes", () => {
     `SELECT ${Array(n + 1)
       .fill("1")
       .join(" <-> ")} FROM t`,
+    `SELECT ${Array(n + 1)
+      .fill("1")
+      .join(" ^ ")} FROM t`,
     `SELECT ${"(SELECT ".repeat(n)}1${")".repeat(n)} FROM t`,
     `SELECT 1${"::int4".repeat(n)} FROM t`,
     `SELECT 1${" UNION ALL SELECT 1".repeat(n)}`,

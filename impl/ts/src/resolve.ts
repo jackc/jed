@@ -3883,7 +3883,11 @@ export function deriveCollation(scope: Scope, e: Expr): Deriv {
     e.kind === "binary" &&
     (e.op === "concat" ||
       (!scope.storageCollation &&
-        (hostRegistryOf(scope)?.operatorResultCollatable(binaryOpSymbol(e.op)) ?? false)))
+        (hostRegistryOf(scope)?.operatorResultCollatable(
+          // A generic infix operator (grammar.md §4) resolves only to host operators, by its symbol.
+          e.op === "generic" ? e.symbol! : binaryOpSymbol(e.op),
+        ) ??
+          false)))
   ) {
     return combineDeriv(deriveCollation(scope, e.lhs), deriveCollation(scope, e.rhs));
   }

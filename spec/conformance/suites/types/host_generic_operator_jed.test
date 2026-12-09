@@ -60,13 +60,34 @@ SELECT id FROM g WHERE a <-> b > 8 ORDER BY id
 ----
 2
 
-# EXPLAIN keeps the operator spelling.
+# `^` (bound to the same kernel) is ranked on PostgreSQL's `^` rung, tighter than `* / %`:
+# `(a ^ b) * 2` and `2 * (a ^ b)`. On the `<->` rung either form would multiply an ord64 (42883).
+query II nosort
+SELECT a ^ b * 2, 2 * a ^ b FROM g WHERE id = 1
+----
+14
+14
+
+# ...and looser than `::` and unary minus: `a ^ ('#4'::ord64)`.
+query I nosort
+SELECT a ^ '#4'::ord64 FROM g WHERE id = 1
+----
+6
+
+# `^` has no prefix form (42601, as in PostgreSQL); `^^` is a generic operator with no registration.
+statement error 42601
+SELECT ^ a FROM g
+
+statement error 42883
+SELECT a ^^ b FROM g
+
+# EXPLAIN renders the operator infix with its spelling.
 query ITTII nosort
 EXPLAIN (VERBOSE, COSTS FALSE) SELECT a <-> b FROM g WHERE a <-> b > 8
 ----
 0
 Filter
-filter=(<->(#1, #2) > 8); output=[<->(#1, #2)]
+filter=((#1 <-> #2) > 8); output=[(#1 <-> #2)]
 1
 Scan g
 Full scan; touched=2

@@ -234,12 +234,12 @@ These lexer facts are easy to get subtly wrong across cores, so the grammar pins
   comparisons `=`, `<>`, `<`, `>`, `<=`, `>=` (**`!=` is an alias for `<>`**, PostgreSQL's alternate
   spelling, folded to the same not-equal token so the two are indistinguishable past the lexer);
   the arithmetic operators `+ - * / %` (`*` is shared with the `SELECT *` glob and disambiguated by
-  grammatical position); `=>` (the named-argument arrow, §17); the pattern operators `~ ~* !~ !~*`
+  grammatical position); `^` (a rung of its own, below); `=>` (the named-argument arrow, §17); the pattern operators `~ ~* !~ !~*`
   (§22b); and the "any other operator" symbols jed has built-ins for — `||`, `@>`, `<@`, `&&`, `<<`,
   `>>`, `&<`, `&>`, `-|-`, `->`, `->>`, `#>`, `#>>`, `?`, `?|`, `?&`, `#-`, `@?`, `@@` (§39–§40,
   [json-sql-functions.md §1](json-sql-functions.md), [jsonpath.md §6](jsonpath.md),
   [range-functions.md §3](range-functions.md)). **Every other run is a generic operator** —
-  PostgreSQL's `Op`: `<->`, `!`, `@`, `#`, `|`, `&`, `^`, `` ` ``, `*/`, `<<=`, `->>=`, … It sits at the
+  PostgreSQL's `Op`: `<->`, `!`, `@`, `#`, `|`, `&`, `^^`, `` ` ``, `*/`, `<<=`, `->>=`, … It sits at the
   "any other operator" rung (grammar.ebnf `concat`: tighter than the comparisons, looser than
   `+`/`-`, left-associative), and it, or any operator token PostgreSQL lexes as `Op` (a generic
   operator, a pattern operator, or one of the ranked "any other operator" symbols), may also be
@@ -253,9 +253,12 @@ These lexer facts are easy to get subtly wrong across cores, so the grammar pins
   unspaced SQL is a single operator where a reader might see two: `a->>='x'` is `->>=` (write
   `a ->> 'k' = 'x'`), `1!=-1` is `!=-`, `5%-2` is `%-` — each `42883`, as in PostgreSQL. A lone
   `!` is a generic operator (`1 ! 2` is `42883`; `1 !` with no operand is `42601`).
-  - **Narrowing.** PostgreSQL ranks `^` (exponentiation) on a rung of its own, tighter than
-    `* / %`; jed has no `^` operator, and lexes `^` as a generic operator at the "any other
-    operator" rung (D11). A host binding `^` therefore gets that rung, not PostgreSQL's.
+  - **`^` has a rung of its own**, PostgreSQL's `%left '^'`: tighter than `* / %`, looser than
+    `AT TIME ZONE`, unary minus and `::` (`2 * a ^ b` is `2 * (a ^ b)`; `a ^ b ^ c` is
+    `(a ^ b) ^ c`). jed has no built-in `^`, so the lone `^` resolves like a generic operator,
+    against the host operators registered for it (`42883` with none), and a host may register it
+    ([extensibility.md §4.2.2](extensibility.md)). As in PostgreSQL it has no prefix form (`^ 1` is
+    `42601`), and a longer run holding it (`^^`, `^-`) is an ordinary generic operator.
 - **PostgreSQL 16+'s number forms, with PostgreSQL's scanner rules.** An integer literal may be
   written with a **radix prefix** — `0x`/`0X` hexadecimal, `0o`/`0O` octal, `0b`/`0B` binary
   (`0x1F` = `31`) — and every digit run (a decimal integer, a fraction, an exponent, a radix

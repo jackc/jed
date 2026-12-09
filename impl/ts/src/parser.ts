@@ -280,16 +280,14 @@ function foldInt(magnitude: bigint, negate: boolean): bigint {
   return v;
 }
 
-// binaryExpr builds a binary-operator expression node; loc is the operator's source character
-// position (spec/design/error-fields.md §10.2).
 // prefixOperatorSymbol: the spelling of an operator token usable as a prefix operator
 // (grammar.md §4) — PostgreSQL's Op tokens: a generic operator, or a symbol jed ranks at the "any
 // other operator" or pattern rung; never the arithmetic, comparison or `=>` tokens (unary `-` has its
-// own rule). null for any other token.
+// own rule), nor `^` (PostgreSQL's own '^' token, which has no prefix form). null for any other token.
 function prefixOperatorSymbol(t: Token): string | null {
   switch (t.kind) {
     case "op":
-      return t.sym!;
+      return isCaret(t) ? null : t.sym!;
     case "concat":
     case "contains":
     case "jsonPathExists":
@@ -319,6 +317,14 @@ function prefixOperatorSymbol(t: Token): string | null {
   }
 }
 
+// isCaret: whether a token is the lone `^` — lexed as a generic-operator token but ranked on its own
+// rung (grammar.md §4), as PostgreSQL's '^'.
+function isCaret(t: Token): boolean {
+  return t.kind === "op" && t.sym === "^";
+}
+
+// binaryExpr builds a binary-operator expression node; loc is the operator's source character
+// position (spec/design/error-fields.md §10.2).
 function binaryExpr(op: BinaryOp, lhs: Expr, rhs: Expr, loc: SrcLoc | undefined): Expr {
   return { kind: "binary", op, lhs, rhs, loc };
 }
@@ -5966,8 +5972,9 @@ class Parser {
       else if (k === "questionAmp") op = "jsonHasAllKeys";
       // The jsonb delete-at-path operator (json-sql-functions.md §1, J6) — same precedence level.
       else if (k === "hashMinus") op = "jsonDeletePath";
-      // A generic operator (grammar.md §4): left-associative at this rung, as PostgreSQL's `Op`.
-      else if (k === "op") op = "generic";
+      // A generic operator (grammar.md §4): left-associative at this rung, as PostgreSQL's `Op`. A
+      // lone `^` has its own rung (parseExponentChain).
+      else if (k === "op" && !isCaret(this.peek())) op = "generic";
       else {
         this.depth = base;
         return lhs;
@@ -6007,8 +6014,11 @@ class Parser {
     }
   }
 
+  // The `^` rung (tighter than `* / %`) is folded into parseMultiplicative rather than given a
+  // method of its own, so the recursive descent through the levels gains no frame (cost.md §7.1).
   private parseMultiplicative(): Expr {
-    const lhs = this.parseAtTimeZone();
+    let lhs = this.parseAtTimeZone();
+    if (isCaret(this.peek())) lhs = this.parseExponentChain(lhs);
     const k = this.peek().kind;
     return k === "star" || k === "slash" || k === "percent"
       ? this.parseMultiplicativeChain(lhs)
@@ -6030,8 +6040,28 @@ class Parser {
       this.deepen(); // each chained * / % is one more AST level
       const loc = this.here();
       this.advance();
-      lhs = binaryExpr(op, lhs, this.parseAtTimeZone(), loc);
+      let rhs = this.parseAtTimeZone();
+      if (isCaret(this.peek())) rhs = this.parseExponentChain(rhs);
+      lhs = binaryExpr(op, lhs, rhs, loc);
     }
+  }
+
+  // parseExponentChain parses the `^` rung (grammar.md §4): PostgreSQL's %left '^', tighter than
+  // `* / %` and looser than AT TIME ZONE, unary minus and `::`. jed has no built-in `^`; the symbol
+  // lexes as a generic-operator token and resolves, like one, against the host operators registered
+  // for it (42883 with none).
+  private parseExponentChain(first: Expr): Expr {
+    const base = this.depth;
+    let lhs = first;
+    while (isCaret(this.peek())) {
+      this.deepen(); // each chained ^ is one more AST level
+      const loc = this.here();
+      this.advance();
+      const rhs = this.parseAtTimeZone();
+      lhs = { kind: "binary", op: "generic", symbol: "^", lhs, rhs, loc };
+    }
+    this.depth = base;
+    return lhs;
   }
 
   // parseAtTimeZone parses the `AT TIME ZONE` rung (grammar.md §49, timezones.md §6): a

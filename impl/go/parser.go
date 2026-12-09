@@ -7729,8 +7729,13 @@ func (p *parser) parseConcat() (exprNode, error) {
 			op = opJsonHasAllKeys
 		case tokHashMinus:
 			op = opJsonDeletePath
-		// A generic operator (grammar.md §4): left-associative at this rung, as PostgreSQL's Op.
+		// A generic operator (grammar.md §4): left-associative at this rung, as PostgreSQL's Op. A
+		// lone `^` has its own rung (parseExponent).
 		case tokOp:
+			if isCaret(p.peek()) {
+				p.depth = base
+				return lhs, nil
+			}
 			op = opGeneric
 		default:
 			p.depth = base
@@ -7784,7 +7789,7 @@ func (p *parser) parseAdditive() (exprNode, error) {
 
 func (p *parser) parseMultiplicative() (exprNode, error) {
 	base := p.depth
-	lhs, err := p.parseAtTimeZone()
+	lhs, err := p.parseExponent()
 	if err != nil {
 		return exprNode{}, err
 	}
@@ -7806,12 +7811,45 @@ func (p *parser) parseMultiplicative() (exprNode, error) {
 		}
 		pos := p.here()
 		p.advance()
-		rhs, err := p.parseAtTimeZone()
+		rhs, err := p.parseExponent()
 		if err != nil {
 			return exprNode{}, err
 		}
 		lhs = newBinaryExpr(op, lhs, rhs, pos)
 	}
+}
+
+// parseExponent parses the `^` rung (grammar.md §4): PostgreSQL's %left '^', tighter than `* / %`
+// and looser than AT TIME ZONE, unary minus and `::`. jed has no built-in `^`; the symbol lexes as a
+// generic-operator token and resolves, like one, against the host operators registered for it
+// (42883 with none).
+func (p *parser) parseExponent() (exprNode, error) {
+	base := p.depth
+	lhs, err := p.parseAtTimeZone()
+	if err != nil {
+		return exprNode{}, err
+	}
+	for isCaret(p.peek()) {
+		if err := p.deepen(); err != nil { // each chained ^ is one more AST level
+			return exprNode{}, err
+		}
+		pos := p.here()
+		p.advance()
+		rhs, err := p.parseAtTimeZone()
+		if err != nil {
+			return exprNode{}, err
+		}
+		lhs = newBinaryExpr(opGeneric, lhs, rhs, pos)
+		lhs.Binary.Sym = "^"
+	}
+	p.depth = base
+	return lhs, nil
+}
+
+// isCaret reports whether a token is the lone `^` — lexed as a generic-operator token but ranked on
+// its own rung (grammar.md §4), as PostgreSQL's '^'.
+func isCaret(t token) bool {
+	return t.Kind == tokOp && t.Word == "^"
 }
 
 // parseAtTimeZone parses the `AT TIME ZONE` rung (grammar.md §49, timezones.md §6): a
@@ -7912,11 +7950,14 @@ func (p *parser) parsePrefixOperator() (exprNode, error) {
 
 // prefixOperatorSymbol is the spelling of an operator token usable as a prefix operator
 // (grammar.md §4): PostgreSQL's Op tokens — a generic operator, or a symbol jed ranks at the "any
-// other operator" or pattern rung — and not the arithmetic, comparison or `=>` tokens. Unary `-` is
-// parsed by its own rule.
+// other operator" or pattern rung — and not the arithmetic, comparison or `=>` tokens, nor `^`
+// (PostgreSQL's own '^' token, which has no prefix form). Unary `-` is parsed by its own rule.
 func prefixOperatorSymbol(t token) (string, bool) {
 	switch t.Kind {
 	case tokOp:
+		if isCaret(t) {
+			return "", false
+		}
 		return t.Word, true
 	case tokConcat, tokContains, tokJsonPathExists, tokJsonPathMatch, tokContainedBy, tokOverlaps,
 		tokStrictlyLeft, tokStrictlyRight, tokNotExtendRight, tokNotExtendLeft, tokAdjacent,

@@ -707,6 +707,9 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   b.registerCast({ source: "label", target: "text", function: "label_text", context: "implicit" });
   b.registerOperator({ symbol: "+", function: "ord_add", left: "ord64", right: "i64" });
   b.registerOperator({ symbol: "<->", function: "ord_distance", left: "ord64", right: "ord64" });
+  // `^` is ranked on its own rung (tighter than `* / %`) but has no built-in meaning; binding it
+  // lets the corpus witness that rung.
+  b.registerOperator({ symbol: "^", function: "ord_distance", left: "ord64", right: "ord64" });
   b.registerCast({ source: "i64", target: "step64", function: "step64", context: "assignment" });
   b.registerCast({ source: "step64", target: "i64", function: "step_value", context: "explicit" });
   b.registerCast({ source: "bool", target: "flag", function: "flag", context: "assignment" });

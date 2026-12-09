@@ -8958,6 +8958,17 @@ pub(crate) fn derive_collation(scope: &Scope, e: &Expr) -> Result<Deriv> {
         {
             combine_deriv(derive_collation(scope, lhs)?, derive_collation(scope, rhs)?)?
         }
+        // A generic infix operator (grammar.md §4) resolves only to host operators, by its symbol.
+        Expr::Operator {
+            symbol,
+            lhs: Some(lhs),
+            rhs,
+            ..
+        } if !scope.storage_collation
+            && host_registry(scope).operator_result_collatable(symbol) =>
+        {
+            combine_deriv(derive_collation(scope, lhs)?, derive_collation(scope, rhs)?)?
+        }
         Expr::FuncCall {
             name,
             args,

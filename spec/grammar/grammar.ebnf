@@ -1292,8 +1292,8 @@ where_clause   ::= "WHERE" expr
  * ../functions/catalog.toml (the `precedence` field) — the hand-written parsers
  * and that table must agree (see ../design/functions.md). Levels:
  *   OR  <  AND  <  NOT  <  comparison/IS NULL  <  concat (|| @> <@ && … and every generic operator)
- *       <  additive  <  multiplicative  <  AT TIME ZONE  <  unary minus  <  postfix (`::` cast,
- *       `.field`/`.*` field selection)  <  primary
+ *       <  additive  <  multiplicative  <  exponent (`^`)  <  AT TIME ZONE  <  unary minus
+ *       <  postfix (`::` cast, `.field`/`.*` field selection)  <  primary
  * A prefix operator (`unary`'s `prefix_op`) applies to an `additive` operand, so it reaches as far
  * right as the "any other operator" rung allows (PostgreSQL's `qual_Op a_expr %prec Op`).
  */
@@ -1391,7 +1391,13 @@ any_other_op   ::= "||" | "@>" | "<@" | "&&" | "<<" | ">>" | "&<" | "&>" | "-|-"
 
 additive       ::= multiplicative ( ("+" | "-") multiplicative )*
 
-multiplicative ::= at_time_zone ( ("*" | "/" | "%") at_time_zone )*
+multiplicative ::= exponent ( ("*" | "/" | "%") exponent )*
+
+/* The `^` rung — PostgreSQL's `%left '^'`, left-associative, tighter than `* / %` and looser than
+ * AT TIME ZONE, unary minus and `::` (../design/grammar.md §4). The lone `^` has no built-in
+ * operator: it resolves, like a `generic_operator`, against the host operators registered for it
+ * (42883 with none). It is not a `prefix_op` (PostgreSQL's `'^'` is not an `Op` token). */
+exponent       ::= at_time_zone ( "^" at_time_zone )*
 
 /* The AT TIME ZONE operator (../design/grammar.md §49, ../design/timezones.md §6): a
  * left-associative infix operator binding tighter than `* / %` / additive / comparisons,
@@ -1833,7 +1839,7 @@ dot            ::= "."
  * back to the input (re-checking after each), so `*-1` is `*` `-` `1` while `@-1` is `@-` `1`; (3)
  * rejects a run longer than 63 bytes (42601 "operator too long"). The run is ONE token: `!=` is `<>`;
  * a spelling this grammar names in quotes (`=`, `<>`, `<`, `>`, `<=`, `>=`, `+`, `-`, `*`, `/`, `%`,
- * `=>`, a `regex_op`, an `any_other_op`) is that token; any other run is a `generic_operator`.
+ * `=>`, `^`, a `regex_op`, an `any_other_op`) is that token; any other run is a `generic_operator`.
  * Lexing never consults the registry, so a statement tokenizes identically in every environment. */
 op_char        ::= "~" | "!" | "@" | "#" | "^" | "&" | "|" | "`" | "?" | "+" | "-" | "*" | "/" | "%"
                  | "<" | ">" | "="

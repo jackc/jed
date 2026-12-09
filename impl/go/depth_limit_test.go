@@ -106,6 +106,7 @@ func TestDepthEveryVectorAbortsNotCrashes(t *testing.T) {
 		fmt.Sprintf("SELECT %s1 FROM t", strings.Repeat("- ", n)),
 		fmt.Sprintf("SELECT %s1 FROM t", strings.Repeat("@ ", n)),
 		fmt.Sprintf("SELECT %s1 FROM t", strings.Repeat("1 <-> ", n)),
+		fmt.Sprintf("SELECT %s1 FROM t", strings.Repeat("1 ^ ", n)),
 		fmt.Sprintf("SELECT %s1%s FROM t", strings.Repeat("(SELECT ", n), strings.Repeat(")", n)),
 		fmt.Sprintf("SELECT 1%s FROM t", strings.Repeat("::int4", n)),
 		fmt.Sprintf("SELECT 1%s", strings.Repeat(" UNION ALL SELECT 1", n)),

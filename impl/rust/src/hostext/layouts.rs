@@ -837,6 +837,9 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     b = b.register_cast("label", "text", "label_text", CastContext::Implicit)?;
     b = b.register_operator("+", "ord_add", "ord64", "i64")?;
     b = b.register_operator("<->", "ord_distance", "ord64", "ord64")?;
+    // `^` is ranked on its own rung (tighter than `* / %`) but has no built-in meaning; binding it
+    // lets the corpus witness that rung.
+    b = b.register_operator("^", "ord_distance", "ord64", "ord64")?;
     b = b.register_cast("i64", "step64", "step64", CastContext::Assignment)?;
     b = b.register_cast("step64", "i64", "step_value", CastContext::Explicit)?;
     b = b.register_cast("bool", "flag", "flag", CastContext::Assignment)?;

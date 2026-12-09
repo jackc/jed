@@ -172,6 +172,51 @@ function inetEnv(): Environment {
   return registerInet(Environment.builder()).build();
 }
 
+// The exact error text of generic and prefix operators (grammar.md §4) and of operator registration
+// (extensibility.md §4.2.2), which must be byte-identical across cores (CLAUDE.md §8; the corpus
+// checks only SQLSTATEs). Mirrors generic_operator_messages (Rust) and TestGenericOperatorMessages
+// (Go): the statements and wanted lines are the same in all three.
+test("generic operator messages", () => {
+  const db = createMemoryDatabase({ environment: layoutsEnv() });
+  const at64 = "@".repeat(64);
+  for (const [sql, want] of [
+    ["SELECT 1 <-> 2", "ERROR 42883: operator does not exist: i64 <-> i64"],
+    ["SELECT 'a' <-> 'b'", 'ERROR 22P02: invalid input syntax for type ord64: "a"'],
+    ["SELECT NULL <-> 1.5", "ERROR 42883: operator does not exist: unknown <-> decimal"],
+    ["SELECT '#1'::ord64 <-> 1", "ERROR 42883: operator does not exist: ord64 <-> i64"],
+    ["SELECT 2 ^ 3", "ERROR 42883: operator does not exist: i64 ^ i64"],
+    ["SELECT @ 1", "ERROR 42883: operator does not exist: @ i64"],
+    ["SELECT <-> '#1'::ord64", "ERROR 42883: operator does not exist: <-> ord64"],
+    ["SELECT || 'x'", "ERROR 42883: operator does not exist: || text"],
+    ["SELECT ~ 'x'", "ERROR 42883: operator does not exist: ~ text"],
+    ["SELECT 1 */ 2", "ERROR 42883: operator does not exist: i64 */ i64"],
+    ["SELECT ^ 1", "ERROR 42601: expected an expression"],
+    [`SELECT 1 ${at64} 2`, `ERROR 42601: operator too long at or near "${at64}"`],
+  ] as const) {
+    assert.equal(run(db, sql), want, sql);
+  }
+  db.close();
+  for (const [symbol, want] of [
+    ["a", 'ERROR 42601: "a" is not an operator'],
+    ["=>", 'ERROR 42601: "=>" is not an operator'],
+    ["=", "ERROR 0A000: operator = cannot be overloaded"],
+    ["~~", "ERROR 0A000: operator ~~ cannot be overloaded"],
+  ] as const) {
+    let got = "";
+    try {
+      registerLayouts(Environment.builder()).registerOperator({
+        symbol,
+        function: "ord_distance",
+        left: "ord64",
+        right: "ord64",
+      });
+    } catch (e) {
+      got = e instanceof EngineError ? `ERROR ${e.message}` : `?${String(e)}`;
+    }
+    assert.equal(got, want, `registerOperator(${symbol})`);
+  }
+});
+
 test("host type registration errors", () => {
   const b: EnvironmentBuilder = Environment.builder();
   const input = (): Uint8Array => new Uint8Array();
@@ -249,6 +294,8 @@ test("host type registration errors", () => {
     ["<->", "blob_has", "blob", "blob", ""],
     ["@-", "blob_has", "blob", "blob", ""],
     ["@".repeat(63), "blob_has", "blob", "blob", ""],
+    // `^` is ranked on its own rung but has no built-in meaning.
+    ["^", "blob_has", "blob", "blob", ""],
     ["<->", "blob_has", "blob", "blob", "42723"],
     ["@>", "blob_has", "blob", "nope", "42704"],
     ["@>", "missing", "blob", "blob", "42883"],

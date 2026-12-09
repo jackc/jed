@@ -1133,8 +1133,8 @@ Two casts between built-in types that have none in jed or PostgreSQL (§5.2,
 [layout-classes.md §13.9](layout-classes.md); corpus `types/host_builtin_cast_jed.test`):
 `boolean → decimal` explicit (via `bool_to_decimal`) and `i16 → boolean` assignment (via
 `i16_to_bool`), registered after the `flag` casts.
-**Operators:** `+ (ord64, i64)` via `ord_add`, and the generic operator `<-> (ord64, ord64)` via
-`ord_distance`, registered after it — a symbol jed has no built-in for ([grammar.md §4](grammar.md);
+**Operators:** `+ (ord64, i64)` via `ord_add`, then the generic operator `<-> (ord64, ord64)` and
+`^ (ord64, ord64)` (a ranked symbol with no built-in meaning), both via `ord_distance` — a symbol jed has no built-in for ([grammar.md §4](grammar.md);
 corpus `types/host_generic_operator_jed.test`).
 
 Two `varbytes` types exercise §2.3's kinds:

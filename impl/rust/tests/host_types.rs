@@ -87,6 +87,80 @@ fn exec_state(db: &Database, sql: &str, params: &[Value]) -> String {
     state_of(s.query_outcome(sql, params))
 }
 
+/// The exact error text of generic and prefix operators and of operator registration, which must be
+/// byte-identical across cores (CLAUDE.md §8; the corpus checks only SQLSTATEs). Mirrored by
+/// TestGenericOperatorMessages (Go) and "generic operator messages" (TS).
+#[test]
+fn generic_operator_messages() {
+    let db = Database::create_memory(MemoryOptions {
+        environment: jed::hostext::layouts::register(Environment::builder())
+            .expect("register layouts")
+            .build(),
+        ..MemoryOptions::default()
+    })
+    .unwrap();
+    let at64 = "@".repeat(64);
+    let long = format!("SELECT 1 {at64} 2");
+    let long_want = format!("ERROR 42601: operator too long at or near \"{at64}\"");
+    for (sql, want) in [
+        (
+            "SELECT 1 <-> 2",
+            "ERROR 42883: operator does not exist: i64 <-> i64",
+        ),
+        (
+            "SELECT 'a' <-> 'b'",
+            "ERROR 22P02: invalid input syntax for type ord64: \"a\"",
+        ),
+        (
+            "SELECT NULL <-> 1.5",
+            "ERROR 42883: operator does not exist: unknown <-> decimal",
+        ),
+        (
+            "SELECT '#1'::ord64 <-> 1",
+            "ERROR 42883: operator does not exist: ord64 <-> i64",
+        ),
+        (
+            "SELECT 2 ^ 3",
+            "ERROR 42883: operator does not exist: i64 ^ i64",
+        ),
+        ("SELECT @ 1", "ERROR 42883: operator does not exist: @ i64"),
+        (
+            "SELECT <-> '#1'::ord64",
+            "ERROR 42883: operator does not exist: <-> ord64",
+        ),
+        (
+            "SELECT || 'x'",
+            "ERROR 42883: operator does not exist: || text",
+        ),
+        (
+            "SELECT ~ 'x'",
+            "ERROR 42883: operator does not exist: ~ text",
+        ),
+        (
+            "SELECT 1 */ 2",
+            "ERROR 42883: operator does not exist: i64 */ i64",
+        ),
+        ("SELECT ^ 1", "ERROR 42601: expected an expression"),
+        (long.as_str(), long_want.as_str()),
+    ] {
+        assert_eq!(run(&db, sql), want, "{sql}");
+    }
+    for (sym, want) in [
+        ("a", "ERROR 42601: \"a\" is not an operator"),
+        ("=>", "ERROR 42601: \"=>\" is not an operator"),
+        ("=", "ERROR 0A000: operator = cannot be overloaded"),
+        ("~~", "ERROR 0A000: operator ~~ cannot be overloaded"),
+    ] {
+        let got = match jed::hostext::layouts::register(Environment::builder())
+            .and_then(|b| b.register_operator(sym, "ord_distance", "ord64", "ord64"))
+        {
+            Ok(_) => String::new(),
+            Err(e) => format!("ERROR {}: {}", e.code(), e.message),
+        };
+        assert_eq!(got, want, "register_operator({sym})");
+    }
+}
+
 #[test]
 fn host_type_registration_errors() {
     let mut b = Environment::builder();
@@ -215,6 +289,8 @@ fn host_type_registration_errors() {
         ("<->", "blob_has", "blob", "blob", ""),
         ("@-", "blob_has", "blob", "blob", ""),
         (&"@".repeat(63), "blob_has", "blob", "blob", ""),
+        // `^` is ranked on its own rung but has no built-in meaning.
+        ("^", "blob_has", "blob", "blob", ""),
         ("<->", "blob_has", "blob", "blob", "42723"),
         ("@>", "blob_has", "blob", "nope", "42704"),
         ("@>", "missing", "blob", "blob", "42883"),

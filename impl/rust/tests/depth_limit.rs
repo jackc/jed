@@ -91,6 +91,7 @@ fn every_nesting_vector_aborts_not_crashes() {
         format!("SELECT {}1 FROM t", "- ".repeat(n)),
         format!("SELECT {}1 FROM t", "@ ".repeat(n)),
         format!("SELECT {} FROM t", vec!["1"; n + 1].join(" <-> ")),
+        format!("SELECT {} FROM t", vec!["1"; n + 1].join(" ^ ")),
         format!("SELECT {}1{} FROM t", "(SELECT ".repeat(n), ")".repeat(n)),
         format!("SELECT 1{} FROM t", "::int4".repeat(n)),
         format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(n)),

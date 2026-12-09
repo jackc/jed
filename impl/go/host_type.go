@@ -2124,7 +2124,7 @@ func (b *EnvironmentBuilder) RegisterCast(source, target, function string, conte
 // registered or a built-in operator already accepts the operand types.
 func (b *EnvironmentBuilder) RegisterOperator(symbol, function, left, right string) error {
 	if !isOperatorSymbol(symbol) {
-		return newError(SyntaxError, fmt.Sprintf("%q is not an operator", symbol))
+		return newError(SyntaxError, "\""+symbol+"\" is not an operator")
 	}
 	if !overloadableSymbol(symbol) {
 		return newError(FeatureNotSupported, fmt.Sprintf("operator %s cannot be overloaded", symbol))

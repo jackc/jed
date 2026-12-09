@@ -661,7 +661,8 @@ PostgreSQL. Put a space between two operators to keep them apart: `a ->> 'k' = '
 From loosest to tightest: `OR`, `AND`, `NOT`, the comparisons (`=`, `<>`/`!=`, `<`, `>`, `<=`,
 `>=`, `LIKE`, `~`, `BETWEEN`, `IN`, `IS`), then every other operator (`||`, `@>`, `<@`, `&&`, the
 JSON and range operators, and any operator a host registers under a new symbol, such as `<->`),
-then `+` `-`, then `*` `/` `%`, then `AT TIME ZONE`, unary `-`, and `::`. An operator jed has no
+then `+` `-`, then `*` `/` `%`, then `^`, then `AT TIME ZONE`, unary `-`, and `::`. jed has no
+built-in `^`; like PostgreSQL it ranks the symbol tighter than `*` and gives it no prefix form. An operator jed has no
 built-in meaning for (`!`, `@`, `#`, `<->`, …) parses at the "other operator" rung and is `42883`
 unless a host operator (see Host types) is registered for its operand types.
 
