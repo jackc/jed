@@ -18,7 +18,9 @@ internal sealed class HostRegistry
         foreach (var type in Types) type.Registry = this;
     }
     /// <summary>The registry reaching a pair through either side's host type.</summary>
-    internal static HostRegistry For(SqlType source, SqlType target) => source.Host?.Registry ?? target.Host?.Registry ?? Empty;
+    // The registry of the statement running on this flow (casts between two built-in types, §5.2).
+    internal static readonly AsyncLocal<HostRegistry?> Current = new();
+    internal static HostRegistry For(SqlType source, SqlType target) => source.Host?.Registry ?? target.Host?.Registry ?? Current.Value ?? Empty;
     internal static HostCast? Find(SqlType source, SqlType target, HostCastContext context) => For(source, target).Cast(source, target, context);
     internal bool IsEmpty => Types.Count == 0 && Casts.Count == 0 && Operators.Count == 0;
     internal HostType? Find(string name) => byName.GetValueOrDefault(name);

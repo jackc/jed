@@ -12,6 +12,9 @@ internal static class TemporalText
     internal static SqlValue Cast(SqlValue value, SqlType target, Meter meter)
     {
         if (value.IsNull) return SqlValue.Null(target);
+        // host-types.md §5.2: a registered cast between two built-in types (the environment's).
+        if (value.Type != target && !value.Type.IsHost && !target.IsHost && meter.Temporal.Environment?.Hosts.Cast(value.Type, target) is { } registered)
+            return HostFunctionExecution.CheckResult(registered.Function, HostFunctionExecution.InvokeSingle(registered.Function, [value]));
         // bpchar.md §6: bpchar → text strips; T → bpchar renders; bpchar → T reads the padded string.
         if (value.Type == SqlType.Bpchar)
         {

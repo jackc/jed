@@ -16,6 +16,9 @@ internal static class SetExecution
             var rows = new List<SqlValue[]>();
             await foreach (var row in source.WithCancellation(cancellationToken).ConfigureAwait(false))
             {
+                var hostCost = 0L;
+                for (var i = 0; i < row.Length; i++) hostCost += HostCasts.ConversionCost(row[i], types[i]);
+                if (hostCost != 0) { meter.Charge(hostCost); meter.Guard(); }
                 var converted = row.Select((value, index) => types[index] == SqlType.Date && !value.IsNull && value.Type == SqlType.Text && TemporalText.IsClockDate(value.AsText()) ? TemporalText.Date(value.AsText(), meter) : Resolve.Cast(value, types[index])).ToArray();
                 var before = transferred && meter.Memory.Enabled ? MemorySize.RowBytes(row) : 0;
                 rows.Add(inputMemory.Take(converted, transferred, previousBytes: before));

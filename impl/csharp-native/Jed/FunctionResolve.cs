@@ -2,7 +2,32 @@ namespace Jed;
 
 internal static class FunctionResolve
 {
-    internal static Resolved Call(Expression expression) => HostFunctionResolve.Call(expression, Builtin);
+    internal static Resolved Call(Expression expression) => HostFunctionResolve.Call(expression, BuiltinThroughHostCasts);
+
+    // host-types.md §5.2: a host argument fills a built-in function's slot through its implicit
+    // cast to a built-in type, tried only once the call as written fails.
+    private static Resolved BuiltinThroughHostCasts(Expression expression)
+    {
+        SqlException failure;
+        try { return Builtin(expression); }
+        catch (SqlException error) when (error.SqlState is SqlStates.UndefinedFunction or SqlStates.DatatypeMismatch) { failure = error; }
+        Expression[]? args = null;
+        for (var i = 0; i < expression.Args.Length; i++)
+        {
+            if (expression.Args[i].Op is "text" or "null" or "parameter" or "named" or "variadic" or "star") continue;
+            Resolved value;
+            try { value = Resolve.Expr(expression.Args[i]); }
+            catch (SqlException) { continue; }
+            if (!value.Type.IsHost || value.Type.Host!.Registry is not { } registry) continue;
+            var casts = registry.Casts.Where(cast => cast.Source == value.Type && !cast.Target.IsHost && cast.Context == HostCastContext.Implicit).ToArray();
+            if (casts.Length != 1) continue;
+            args ??= (Expression[])expression.Args.Clone();
+            args[i] = new Expression("bound", "", [], Binding: HostCasts.Node(casts[0], value));
+        }
+        if (args is null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+        try { return Builtin(expression with { Args = args! }); }
+        catch (SqlException) { System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure); throw; }
+    }
 
     private static Resolved Builtin(Expression expression)
     {
@@ -38,8 +63,13 @@ internal static class FunctionResolve
                 var (left, right) = Resolve.Pair(expression.Args[0], expression.Args[1]);
                 if (left.Type == SqlType.Unknown && right.Type == SqlType.Unknown)
                     (left, right) = (Resolve.Adapt(expression.Args[0], left, SqlType.Text), Resolve.Adapt(expression.Args[1], right, SqlType.Text));
-                _ = Resolve.Common(left.Type, right.Type);
+                var nullifCommon = Resolve.Common(left.Type, right.Type);
                 Resolve.RequireOrderable(left.Type); Resolve.RequireOrderable(right.Type);
+                // host-types.md §5.2: the implied a = b reconciles both sides; NULLIF returns a as converted.
+                if (left.Type.IsHost || right.Type.IsHost)
+                {
+                    left = HostCasts.Reconcile(left, nullifCommon); right = HostCasts.Reconcile(right, nullifCommon);
+                }
                 return new(name, left.Type, default, [left, right]);
             }
             var unified = Resolve.Unify(expression.Args, adaptFloatLiterals: false, commonSite: true);

@@ -100,7 +100,7 @@ public sealed class SqlComposite
                 var field = type.Fields[i];
                 if (owned[i].IsNull && field.NotNull) throw new SqlException(SqlStates.NotNullViolation, "null composite field");
                 if (!owned[i].IsNull) owned[i] = field.Type == SqlType.Interval ? SqlValue.Interval(IntervalInput.Adjust(owned[i].AsInterval(), field.IntervalFields, field.Precision)) :
-                    Resolve.ApplyModifier(owned[i], new(field.Type, field.Precision, field.Scale, field.Length));
+                    Resolve.ApplyModifier(owned[i], field.Spec);
             }
         }
         Type = type; Fields = Array.AsReadOnly(owned);

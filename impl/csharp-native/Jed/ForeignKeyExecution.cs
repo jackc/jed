@@ -70,7 +70,7 @@ internal static partial class StatementExecution
                             };
                             if (!value.IsNull && declaration.Type.Type == SqlType.Text && declaration.Type.Length is { } length && value.AsText().EnumerateRunes().Count() > length)
                                 throw new SqlException(SqlStates.StringDataRightTruncation, "referential value exceeds varchar length");
-                            replacement[column] = Resolve.ApplyModifier(value, declaration.Type);
+                            replacement[column] = Resolve.ApplyModifier(value, declaration.Type, explicitCast: false);
                         }
                         Generate(child, replacement, meter, pending.Catalog, foreign.Columns);
                         Validate(child, replacement, meter, pending.Catalog);

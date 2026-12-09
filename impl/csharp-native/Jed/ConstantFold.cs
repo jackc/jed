@@ -34,7 +34,7 @@ internal static class ConstantFold
         if (expression.Op == "json_sql") return JsonDefaults(expression);
         if (!Admitted(expression)) return expression;
         if (expression.Args.All(Operand) && !ClockCast(expression) && Evaluate(expression) is { } value
-            && (expression.Function is null || OpenValue.PayloadBytes(value) <= MaxCallBytes))
+            && (expression.Function is null && expression.Op != "host" || OpenValue.PayloadBytes(value) <= MaxCallBytes))
             return new Resolved("constant", expression.Type, value, [], Collation: expression.Collation);
         return PruneArms(Connective(expression));
     }
@@ -135,6 +135,8 @@ internal static class ConstantFold
             "case" or "coalesce" or "greatest" or "least" or "array" or "like" or "ilike" or "not_like" or "not_ilike" => true,
         "+" or "-" or "*" or "/" or "%" => Scalar(expression.Type) && expression.Type.Kind is not (SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea) && expression.Args.All(arg => Scalar(arg.Type)),
         "=" or "<>" or "!=" or "<" or "<=" or ">" or ">=" => true,
+        // planner.md §3.7: host code declared immutable (a call, an operator, a registered cast).
+        "host" => expression.HostFunction is { Volatility: FunctionVolatility.Immutable },
         _ => expression.Function is { } function && expression.HostFunction is null && PlannerFacts.SafeFunctions.Contains(function.Name, StringComparer.Ordinal)
     };
 

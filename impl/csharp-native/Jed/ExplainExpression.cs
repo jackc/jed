@@ -25,9 +25,10 @@ internal static class ExplainExpression
             case "column": return "#" + expression.Slot.ToString(CultureInfo.InvariantCulture);
             case "outer": return "outer(1," + expression.Outer!.Slot.ToString(CultureInfo.InvariantCulture) + ")";
             case "collate": return "(" + Arg(0) + " collate " + Identifier(expression.Text) + ")";
-            case "cast": case "promote": case "float_widen": return "cast(" + Arg(0) + " as " + expression.Type.Name() + ")";
+            case "host_array_cast": return "array_cast(" + Arg(0) + ")";
+            case "cast": case "promote": case "float_widen": return "cast(" + Arg(0) + " as " + CastTypeName(expression) + ")";
             case "join_source": return "join";
-            case "host": return expression.Text + "(" + Args() + ")";
+            case "host": return (expression.HostOperator ?? expression.Text) + "(" + Args() + ")";
             case "call": return (expression.Text switch { "width_bucket_array" => "width_bucket", "substring" => "substr", "position" => "strpos", _ => expression.Text }) + "(" + Args() + ")";
             case "array": return "array[" + Args() + "]";
             case "row": return "row(" + Args() + ")";
@@ -55,7 +56,7 @@ internal static class ExplainExpression
             case "quantified":
             {
                 var split = expression.Text.IndexOf(' ');
-                return "(" + Arg(0) + " " + expression.Text[..split] + " " + expression.Text[(split + 1)..] + "(" + Arg(1) + "))";
+                return Arg(0) + " " + expression.Text[..split] + " " + expression.Text[(split + 1)..] + "(" + Arg(1) + ")";
             }
             case "in_list":
             {
@@ -104,5 +105,12 @@ internal static class ExplainExpression
         else if (expression.Text == "json_serialize") text.Append(" returning ").Append(expression.Type.Name());
         else if (spec.Unique) text.Append(" with unique keys");
         return text.Append(')').ToString();
+    }
+    // host-types.md §2.5: a host typmod cast names its typmod.
+    private static string CastTypeName(Resolved expression)
+    {
+        var type = expression.Type; var suffix = "";
+        while (type.Kind == SqlKind.Array) { type = type.Element!; suffix += "[]"; }
+        return type.IsHost && expression.Target?.Typmod is { } typmod ? HostTypmods.Name(type, typmod) + suffix : expression.Type.Name();
     }
 }

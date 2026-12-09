@@ -58,7 +58,7 @@ internal static class JsonRecord
         for (var i = 0; i < values.Length; i++)
         {
             var field = type.Fields[i]; if (!members.TryGetValue(field.Name, out var member)) continue;
-            values[i] = Resolve.ApplyModifier(Convert(member, field.Type, context, values[i], raw), new(field.Type, field.Precision, field.Scale, field.Length, field.IntervalFields));
+            values[i] = Resolve.ApplyModifier(Convert(member, field.Type, context, values[i], raw), field.Spec);
             if (field.NotNull && values[i].IsNull) throw new SqlException("23502", "null composite field");
         }
         return values;

@@ -75,7 +75,7 @@ internal static partial class StatementExecution
             }
             if (expression.Op == "subquery" && expression.Query is { } scalar) return Nested(scalar).FirstOrDefault()?.Type;
             if (expression.Op == "field" && ExpressionType(expression.Args[0], columns)?.Type.Fields.FirstOrDefault(field => field.Name == expression.Text) is { } field)
-                return new(field.Type, field.Precision, field.Scale, field.Length, field.IntervalFields);
+                return field.Spec;
             return null;
         }
         TypeColumn[] Source(RelationSyntax? relation)
@@ -140,7 +140,7 @@ internal static partial class StatementExecution
             }
             if (expression.Op == "field_star" && ExpressionType(expression.Args[0], input)?.Type.Fields is { } fields)
             {
-                result.AddRange(fields.Select(field => new TypeColumn(field.Name, null, new(field.Type, field.Precision, field.Scale, field.Length, field.IntervalFields))));
+                result.AddRange(fields.Select(field => new TypeColumn(field.Name, null, field.Spec)));
                 continue;
             }
             var type = ExpressionType(expression, input);

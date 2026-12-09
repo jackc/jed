@@ -46,8 +46,15 @@ internal static class OpenOperators
         var array = Resolve.Expr(expression.Args[1], hint == SqlType.Unknown ? SqlType.Unknown : SqlType.Array(hint));
         if (array.Type.Kind != SqlKind.Array) throw new SqlException("42809", "ANY/ALL requires an array");
         var operand = Resolve.Expr(expression.Args[0], array.Type.Element);
-        try { _ = Resolve.Common(operand.Type, array.Type.Element!); }
+        SqlType common;
+        try { common = Resolve.Common(operand.Type, array.Type.Element!); }
         catch (SqlException error) when (error.SqlState == SqlStates.DatatypeMismatch) { throw new SqlException(SqlStates.UndefinedFunction, "quantified operands are not comparable"); }
+        // host-types.md §5.2: the array's elements convert to the left operand's type, element-wise.
+        if ((operand.Type.IsHost || array.Type.Element!.IsHost) && common.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range))
+        {
+            operand = HostCasts.Reconcile(operand, common);
+            if (array.Type.Element != common) array = new("host_array_cast", SqlType.Array(common), default, [array]);
+        }
         return new("quantified", SqlType.Boolean, default, [operand, array], expression.Text);
     }
     internal static SqlValue QuantifiedValue(string text, SqlValue left, SqlValue right, Meter meter, CollationDerivation? collation = null)

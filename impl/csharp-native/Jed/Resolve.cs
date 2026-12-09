@@ -10,6 +10,8 @@ internal sealed record Resolved(string Op, SqlType Type, SqlValue Constant, Reso
     internal bool HostCast { get; init; }
     // extensibility.md §4.2.2: the symbol a "host" call was resolved from, when it is an operator.
     internal string? HostOperator { get; init; }
+    // host-types.md §2.5: the typmod of a host-typed column reference or typmod cast.
+    internal int? HostTypmod { get; init; }
     internal bool NeedsAsync { get; init; } = Op is "column" or "outer" or "correlated" or "in_correlated" or "quantified_correlated" or "in_init" or "quantified_init" || Args.Any(argument => argument.NeedsAsync);
 }
 internal sealed record Projection(Resolved Expression, string Name);
@@ -35,6 +37,8 @@ internal sealed record BoundColumn(string Name, SqlType Type, string? Qualifier 
 {
     // types.md §5: the output column is a bare string literal (a set operation adapts it).
     internal Resolved? Literal { get; init; }
+    // host-types.md §2.5: a host-type table column's typmod.
+    internal int? Typmod { get; init; }
     // generated-columns.md §5: a virtual generated column, expanded wherever it binds.
     internal VirtualColumn? Virtual { get; init; }
 }
@@ -79,7 +83,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 var column = columns[slot];
                 if (column.Outer is null && !column.RecursiveHidden && (item.Expression.Text.Length == 0 ? !column.Hidden : item.Expression.Text == column.Qualifier))
                     expanded.Add(new(new("bound", column.Name, [], Binding: column.Virtual is not null ? ExpandVirtual(columns, slot, item.Expression.Context) :
-                        column.Projection is { } projection ? projection with { Collation = column.Collation } : new("column", column.Type, default, [], Slot: slot, Collation: column.Collation)), null));
+                        column.Projection is { } projection ? projection with { Collation = column.Collation } : new("column", column.Type, default, [], Slot: slot, Collation: column.Collation) { HostTypmod = column.Typmod }), null));
             }
         }
         syntax = syntax with { Items = expanded.Select(i => i with { Expression = Bind(i.Expression, columns) }).ToArray(),
@@ -163,7 +167,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 return expression with { Op = "bound", Binding = ExpandVirtual(columns, selected.slot, expression.Context) };
             var binding = selected.column.Projection is { } projection ? projection with { Collation = selected.column.Collation } : (selected.column.Outer is { } outer
                 ? new("outer", selected.column.Type, default, [], Outer: outer, Collation: selected.column.Collation)
-                : new Resolved("column", selected.column.Type, default, [], Slot: selected.slot, Collation: selected.column.Collation));
+                : new Resolved("column", selected.column.Type, default, [], Slot: selected.slot, Collation: selected.column.Collation) { HostTypmod = selected.column.Typmod });
             CaptureOuter(binding);
             return expression with { Op = "bound", Binding = binding };
         }
@@ -256,7 +260,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             case "name": throw new SqlException(SqlStates.UndefinedColumn, $"column does not exist: {expression.Text}");
             case "cast":
             {
-                var castTarget = expression.Type ?? SqlTypes.ParseSpec(expression.Text);
+                var castTarget = expression.Type ?? SqlTypes.ParseSpec(expression.Text, host: name => expression.Context?.Environment?.Hosts.Find(name));
                 var castResult = CastExpression(expression);
                 return castTarget.Plan is null ? castResult : new("domain", castResult.Type, default, [castResult], castTarget.Domain is null ? "" : "labeled", Target: castTarget);
             }
@@ -361,6 +365,9 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                     right = BpcharToText(right);
                 }
                 var common = Common(left.Type, right.Type);
+                // host-types.md §5.2: a comparison reconciles a host operand through its implicit cast.
+                if ((left.Type.IsHost || right.Type.IsHost) && common.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range))
+                { left = HostCasts.Reconcile(left, common); right = HostCasts.Reconcile(right, common); }
                 if (common.Kind is SqlKind.Array or SqlKind.Composite)
                 {
                     if (left.Type != common) left = Node("promote", common, left);
@@ -382,7 +389,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
     internal static bool AdaptsBareLiteral(SqlType type) => type.Kind is not SqlKind.Text && (ReadsStringLiteral(type) || type.Kind == SqlKind.Enum);
     private static Resolved CastExpression(Expression expression)
         {
-            var targetSpec = expression.Type ?? SqlTypes.ParseSpec(expression.Text);
+            var targetSpec = expression.Type ?? SqlTypes.ParseSpec(expression.Text, host: name => expression.Context?.Environment?.Hosts.Find(name));
             var target = targetSpec.Type;
             var source = expression.Args[0];
             if (source.Op == "null" && target.Kind is SqlKind.Text or SqlKind.Array or SqlKind.Composite or SqlKind.Range) return Constant(SqlValue.Null(target));
@@ -400,7 +407,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 {
                     var field = target.Fields[index];
                     Resolved value;
-                    try { value = Expr(new Expression("cast", "", [argument], Type: new TypeSpec(field.Type, field.Precision, field.Scale, field.Length, field.IntervalFields), Context: argument.Context ?? source.Context)); }
+                    try { value = Expr(new Expression("cast", "", [argument], Type: field.Spec, Context: argument.Context ?? source.Context)); }
                     catch (SqlException error) when (error.SqlState == SqlStates.DatatypeMismatch && argument.Op is "row" or "array")
                     { throw new SqlException(SqlStates.CannotCoerce, "record field type mismatch"); }
                     if (argument.Op is "row" or "array" && value.Op == "cast" && !CanCast(value.Args[0].Type, field.Type))
@@ -420,15 +427,22 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 return new("cast", target, default, [constructed], Target: targetSpec);
             }
             var inner = Expr(source, source.Op == "parameter" ? target : target == SqlType.Boolean ? SqlType.I32 : target.IsFloat() && source.Op is "integer" or "decimal" ? target : SqlType.Unknown);
+            // host-types.md §2.5: a cast to the typmod its operand already has is no cast.
+            if (inner.Type == target && targetSpec.Typmod is { } sameTypmod && inner.HostTypmod == sameTypmod) return inner;
             if (target.Kind is SqlKind.Range or SqlKind.Array && inner.Type == target) return HasModifier(targetSpec) ? new("cast", target, default, [inner], Target: targetSpec) : inner;
             // A parameter cast to a non-numeric scalar declares its type and is then the identity.
             if (source.Op == "parameter" && inner.Type == target && target.Kind is SqlKind.Bytea or SqlKind.Uuid or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Interval && targetSpec.Precision is null && targetSpec.Scale is null && targetSpec.Length is null && targetSpec.IntervalFields == 0) return inner;
             // host-types.md §5.2: a registered cast replaces the I/O cast of its pair.
             if (inner.Type != target && HostRegistryOf(expression).Cast(inner.Type, target) is { } hostCast)
                 return HostCasts.Node(hostCast, inner, targetSpec);
-            if ((inner.Type.IsHost || target.IsHost) && !CanCast(inner.Type, target))
-                throw target.IsHost ? new SqlException(SqlStates.DatatypeMismatch, $"cannot cast {inner.Type.Name()} to {target.Name()}")
+            // host-types.md §5.1 (layout-classes.md §13.1): casting from a host type — bytea and uuid
+            // among them — with no cast is 0A000; to a host type, or to boolean, 42804.
+            if ((inner.Type.IsHost || target.IsHost || inner.Type.Kind is SqlKind.Bytea or SqlKind.Uuid && target.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Enum)) && !CanCast(inner.Type, target))
+                throw target.IsHost || target == SqlType.Boolean ? new SqlException(SqlStates.DatatypeMismatch, $"cannot cast {inner.Type.Name()} to {target.Name()}")
                     : new SqlException(SqlStates.FeatureNotSupported, $"casting from {inner.Type.Name()} is not supported yet");
+            // host-types.md §5.2: an array cast between scalar elements with no element cast is the element's 42804.
+            if (!CanCast(inner.Type, target) && inner.Type.Kind == SqlKind.Array && target.Kind == SqlKind.Array && ScalarElement(inner.Type.Element!) && ScalarElement(target.Element!))
+                throw new SqlException(SqlStates.DatatypeMismatch, $"cannot cast {inner.Type.Name()} to {target.Name()}");
             if (!CanCast(inner.Type, target)) throw new SqlException(
                 inner.Type.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath or SqlKind.Enum || target.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath or SqlKind.Enum
                     ? SqlStates.CannotCoerce : SqlStates.DatatypeMismatch, $"cannot cast {inner.Type.Name()} to {target.Name()}");
@@ -437,6 +451,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             if (target == SqlType.Text && inner.Type == SqlType.Text && targetSpec.Length is null) return inner;
             return new("cast", target, default, [inner], Target: targetSpec);
         }
+    private static bool ScalarElement(SqlType type) => type.Kind is SqlKind.Boolean or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Decimal or SqlKind.F32 or SqlKind.F64;
     internal static bool ReadsStringLiteral(SqlType type) => type.IsHost || type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Interval or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Array or SqlKind.Range or SqlKind.Enum;
 
     // bpchar.md §5, §11: the implicit bpchar → text cast (strips trailing spaces), one cast node.
@@ -500,8 +515,6 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         {
             if (HostRegistry.Find(right, left, HostCastContext.Implicit) is not null) return left;
             if (HostRegistry.Find(left, right, HostCastContext.Implicit) is not null) return right;
-            if (left.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range) && right.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range) && SqlTypes.Fact(left).Category == SqlTypes.Fact(right).Category)
-                throw new SqlException(SqlStates.CannotCoerce, $"could not convert type {right.Name()} to {left.Name()}");
             throw Errors.Type($"incompatible operands: {left.Name()} and {right.Name()}");
         }
         // bpchar.md §5: text and bpchar cast implicitly both ways; the first input's type wins.
@@ -512,6 +525,16 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         if (left.IsFloat() && right.IsFloat()) return SqlType.F64;
         throw Errors.Type($"incompatible operands: {left.Name()} and {right.Name()}");
     }
+    // host-types.md §5.3: at a unification site, two host-involved scalar types of one category
+    // with no implicit cast either way cannot be converted (42846); other mismatches stay 42804.
+    internal static SqlType UnifyCommon(SqlType left, SqlType right)
+    {
+        try { return Common(left, right); }
+        catch (SqlException error) when (error.SqlState == SqlStates.DatatypeMismatch && (left.IsHost || right.IsHost) &&
+            left.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Unknown) && right.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Unknown) &&
+            SqlTypes.Fact(left).Category == SqlTypes.Fact(right).Category)
+        { throw new SqlException(SqlStates.CannotCoerce, $"could not convert type {right.Name()} to {left.Name()}"); }
+    }
     internal static Resolved[] Unify(Expression[] expressions, bool adaptFloatLiterals = true, bool commonSite = false)
     {
         var cache = new Resolved?[expressions.Length];
@@ -520,19 +543,19 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         {
             // types.md §5: a bare string literal takes no part in choosing the common type.
             if (Adaptable(expressions[i])) continue;
-            cache[i] = Expr(expressions[i]); common = Common(common, cache[i]!.Type);
+            cache[i] = Expr(expressions[i]); common = UnifyCommon(common, cache[i]!.Type);
         }
         // grammar.md §23/§25: at a common-type site a bare integer literal keeps its natural width
         // (i64) and a decimal literal is decimal; beside a float they adapt.
         if (commonSite && (common == SqlType.Unknown || common.IsInteger() || common == SqlType.Decimal))
             foreach (var expression in expressions)
-                if (NumericLiteral(expression) is { } natural) common = Common(common, natural);
+                if (NumericLiteral(expression) is { } natural) common = UnifyCommon(common, natural);
         if (common == SqlType.Unknown && expressions.Any(expression => expression.Op == "text")) common = SqlType.Text;
         var values = expressions.Select((expression, index) => cache[index] ?? Expr(expression, !adaptFloatLiterals && common.IsFloat() && expression.Op is "integer" or "decimal" ? SqlType.Unknown : common)).ToArray();
-        common = values.Aggregate(common, (type, value) => Common(type, value.Type));
+        common = values.Aggregate(common, (type, value) => UnifyCommon(type, value.Type));
         if (common == SqlType.Unknown) common = SqlType.Text;
         for (var i = 0; i < values.Length; i++) if (expressions[i].Op == "parameter" && common != SqlType.Unknown) values[i] = Expr(expressions[i], common);
-        return values.Select(v => v.Type == common ? v : v.Type.Kind is SqlKind.Text or SqlKind.Bpchar && common.Kind is SqlKind.Text or SqlKind.Bpchar
+        return values.Select(v => v.Type == common ? v : (v.Type.IsHost || common.IsHost) && v.Type != SqlType.Unknown ? HostCasts.Reconcile(v, common) : v.Type.Kind is SqlKind.Text or SqlKind.Bpchar && common.Kind is SqlKind.Text or SqlKind.Bpchar
             ? CollationRules.Derive(new Resolved("cast", common, default, [v], Target: new(common)))
             : Node(v.Type == SqlType.F32 && common == SqlType.F64 ? "float_widen" : "promote", common, v)).ToArray();
     }
@@ -549,7 +572,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
     internal static bool CanCast(SqlType from, SqlType to) => from == SqlType.Unknown || from == to ||
         // host-types.md §5.1: the I/O casts of a host type.
         to.IsHost && from.Kind is SqlKind.Text or SqlKind.Bpchar && !from.IsHost || from.IsHost && to.Kind is SqlKind.Text or SqlKind.Bpchar && !to.IsHost ||
-        (from.IsHost || to.IsHost) && HostRegistry.Find(from, to, HostCastContext.Explicit) is not null ||
+        HostRegistry.Find(from, to, HostCastContext.Explicit) is not null ||
         from.Kind == SqlKind.Enum && to == SqlType.Text || to.Kind == SqlKind.Enum && from == SqlType.Text || from == SqlType.Text && to.Kind is SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath || from.Kind is SqlKind.Json or SqlKind.Jsonb && to.Kind is SqlKind.Json or SqlKind.Jsonb || CastCatalog.Pairs.Contains((from, to)) || OpenValue.CanCast(from, to);
 
     internal static Resolved LiteralConstant(string text, SqlType target, TemporalContext? context, TypeSpec? modifier = null)
@@ -602,7 +625,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
     {
         if (value.IsNull) return SqlValue.Null(target);
         if (value.Type == target) return value;
-        if ((value.Type.IsHost || target.IsHost) && HostRegistry.Find(value.Type, target, HostCastContext.Explicit) is { } hostCast)
+        if (HostRegistry.Find(value.Type, target, HostCastContext.Explicit) is { } hostCast)
             return HostFunctionExecution.CheckResult(hostCast.Function, HostFunctionExecution.InvokeSingle(hostCast.Function, [value]));
         if (value.Type == SqlType.Bpchar && target.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range))
             return target == SqlType.Text ? SqlValue.Text(value.ComparableText()) : Cast(SqlValue.Text(value.AsText()), target);
@@ -657,17 +680,17 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             throw new SqlException(SqlStates.StringDataRightTruncation, "value exceeds varchar length");
     }
     internal static bool HasModifier(TypeSpec spec) => spec.Precision is not null || spec.Scale is not null || spec.Length is not null || spec.IntervalFields != 0 || spec.Typmod is not null;
-    internal static HostRegistry HostRegistryOf(Expression expression) => expression.Context?.Environment?.Hosts ?? HostRegistry.Empty;
-    internal static SqlValue ApplyModifier(SqlValue value, TypeSpec spec)
+    internal static HostRegistry HostRegistryOf(Expression expression) => expression.Context?.Environment?.Hosts ?? HostRegistry.Current.Value ?? HostRegistry.Empty;
+    internal static SqlValue ApplyModifier(SqlValue value, TypeSpec spec, bool explicitCast = true)
     {
         if (value.IsNull) return value;
         if (value.Type.Kind == SqlKind.Array)
         {
             if (!HasModifier(spec)) return value;
             var array = value.AsArray(); var element = spec with { Type = array.ElementType, Domain = null, Plan = null };
-            return SqlValue.Array(new SqlArray(array.ElementType, array.Values.Select(item => ApplyModifier(item, element)), array.Dimensions, array.LowerBounds));
+            return SqlValue.Array(new SqlArray(array.ElementType, array.Values.Select(item => ApplyModifier(item, element, explicitCast)), array.Dimensions, array.LowerBounds));
         }
-        if (value.Type.IsHost && spec.Typmod is { } typmod) return HostTypmods.Apply(value, typmod, true);
+        if (value.Type.IsHost && spec.Typmod is { } typmod) return HostTypmods.Apply(value, typmod, explicitCast);
         if (value.Type == SqlType.Interval) return SqlValue.Interval(IntervalInput.Adjust(value.AsInterval(), spec.IntervalFields, spec.Precision));
         if (value.Type == SqlType.Time && spec.Precision is { } clockPrecision) return SqlValue.Time(TimeOfDay.Round(value.AsTime(), clockPrecision));
         if (value.Type.Kind is SqlKind.Timestamp or SqlKind.Timestamptz && spec.Precision is {} timePrecision)

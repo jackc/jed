@@ -130,7 +130,7 @@ internal static class OpenInput
             if (!values[i].IsNull)
             {
                 values[i] = field.Type == SqlType.Interval ? SqlValue.Interval(IntervalInput.Adjust(values[i].AsInterval(), field.IntervalFields, field.Precision))
-                    : Resolve.ApplyModifier(values[i], new(field.Type, field.Precision, field.Scale, field.Length));
+                    : Resolve.ApplyModifier(values[i], field.Spec);
             }
         }
         return new(type, values);

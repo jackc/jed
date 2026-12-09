@@ -59,6 +59,12 @@ internal static partial class StatementExecution
             _ = Assign(expression, column.Type, [], [], meter, catalog);
             return column with { Default = null, DefaultExpression = text ?? throw new InvalidOperationException("missing persisted default text") };
         }
+        // host-types.md §2.5: a host column's default stores through its typmod when it is applied.
+        if (column.Type.Type.IsHost && column.Type.Typmod is not null && expression.Op is "integer" or "decimal" or "text" or "boolean")
+        {
+            _ = Assign(expression, column.Type with { Domain = null, Typmod = null }, [], [], meter, catalog);
+            return column with { Default = null, DefaultExpression = text ?? throw new InvalidOperationException("missing persisted default text") };
+        }
         if (expression.Op == "text" && (column.Type.Type.IsNumeric() || column.Type.Type == SqlType.Boolean)) throw Errors.Type("cross-family literal DEFAULT");
         if (expression.Op is "null" or "integer" or "decimal" or "text" or "boolean")
         {
@@ -72,6 +78,8 @@ internal static partial class StatementExecution
     internal static void Assignable(SqlType source, SqlType target)
     {
         // host-types.md §5.2: an assignment-or-implicit registered cast stores into a host column.
+        // host-types.md §5.2: a registered assignment cast between two built-in types stores too.
+        if (source != target && source != SqlType.Unknown && !source.IsHost && !target.IsHost && HostRegistry.Find(source, target, HostCastContext.Assignment) is not null) return;
         if (source != target && source != SqlType.Unknown && (source.IsHost || target.IsHost))
         {
             if (HostRegistry.Find(source, target, HostCastContext.Assignment) is not null) return;
@@ -103,7 +111,7 @@ internal static partial class StatementExecution
     private static StatementResult CreateType(PendingDatabase pending, CreateTypeSyntax create)
     {
         if (create.Name.StartsWith("jed_", StringComparison.Ordinal)) throw new SqlException(SqlStates.ReservedName, "reserved type name");
-        if (pending.Catalog.HasTypeName(create.Name)) throw new SqlException(SqlStates.DuplicateObject, "type already exists");
+        if (pending.Catalog.HasTypeName(create.Name) || pending.Catalog.FindHostType(create.Name) is not null) throw new SqlException(SqlStates.DuplicateObject, "type already exists");
         var names = new HashSet<string>(StringComparer.Ordinal); var fields = new List<CatalogField>();
         foreach (var field in create.Fields)
         {
@@ -117,7 +125,7 @@ internal static partial class StatementExecution
     private static StatementResult CreateEnum(PendingDatabase pending, CreateEnumSyntax create)
     {
         if (create.Name.StartsWith("jed_", StringComparison.Ordinal)) throw new SqlException(SqlStates.ReservedName, "reserved type name");
-        if (pending.Catalog.HasTypeName(create.Name)) throw new SqlException(SqlStates.DuplicateObject, "type already exists");
+        if (pending.Catalog.HasTypeName(create.Name) || pending.Catalog.FindHostType(create.Name) is not null) throw new SqlException(SqlStates.DuplicateObject, "type already exists");
         var labels = new List<EnumLabel>(); var seen = new HashSet<string>(StringComparer.Ordinal); byte[]? prior = null;
         foreach (var label in create.Labels)
         {
@@ -133,6 +141,7 @@ internal static partial class StatementExecution
         var definition = (pending.Catalog.Enums ?? []).FirstOrDefault(item => item.Name == alter.Name);
         if (definition is null)
         {
+            if (pending.Catalog.FindHostType(alter.Name) is not null) throw new SqlException(SqlStates.WrongObjectType, $"\"{alter.Name}\" is not an enum");
             if ((pending.Catalog.Types ?? []).Any(type => type.Name == alter.Name)) throw new SqlException(SqlStates.WrongObjectType, $"\"{alter.Name}\" is not an enum");
             throw new SqlException(SqlStates.UndefinedObject, $"type \"{alter.Name}\" does not exist");
         }
@@ -168,6 +177,10 @@ internal static partial class StatementExecution
     private static bool UsesDomain(TypeSpec spec, string name) => spec.Domain?.Name == name;
     private static StatementResult DropType(PendingDatabase pending, DropTypeSyntax drop, HashSet<string> dropping)
     {
+        // host-types.md §4: a host type belongs to the environment; DROP TYPE cannot remove it.
+        if (pending.Catalog.FindHostType(drop.Name) is not null && !pending.Catalog.HasTypeName(drop.Name))
+            throw drop.Domain ? new SqlException(SqlStates.WrongObjectType, $"\"{drop.Name}\" is not a domain")
+                : new SqlException(SqlStates.DependentObjectsStillExist, $"cannot drop type {drop.Name} because the environment registers it");
         if (!pending.Catalog.HasTypeName(drop.Name))
         {
             if (drop.IfExists) return new([], []);

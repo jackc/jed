@@ -132,7 +132,7 @@ internal sealed partial record Catalog(CatalogTable[] Tables, CatalogComposite[]
         var composite = (Types ?? []).FirstOrDefault(type => type.Name == name);
         if (composite is null) return TypeParent?.NamedType(name);
         return SqlType.Composite(name, composite.Fields.Select(field => new SqlField(field.Name, field.Type.Type, field.NotNull,
-            field.Type.Precision, field.Type.Scale, field.Type.Length, field.IntervalFields) { Domain = field.Type.Domain }));
+            field.Type.Precision, field.Type.Scale, field.Type.Length, field.IntervalFields) { Domain = field.Type.Domain, Typmod = field.Type.Typmod }));
     }
     internal Catalog BindTypes()
     {
@@ -157,7 +157,7 @@ internal sealed partial record Catalog(CatalogTable[] Tables, CatalogComposite[]
             var result = SqlType.Composite(name, definition.Fields.Select(field =>
             {
                 var spec = BindSpec(field.Type, depth + 1);
-                return new SqlField(field.Name, spec.Type, field.NotNull, spec.Precision, spec.Scale, spec.Length, field.IntervalFields) { Domain = spec.Domain };
+                return new SqlField(field.Name, spec.Type, field.NotNull, spec.Precision, spec.Scale, spec.Length, field.IntervalFields) { Domain = spec.Domain, Typmod = spec.Typmod };
             }));
             resolved.Add(name, result); return result;
         }

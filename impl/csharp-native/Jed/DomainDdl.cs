@@ -6,7 +6,7 @@ internal static partial class StatementExecution
     private static StatementResult CreateDomain(PendingDatabase pending, CreateDomainSyntax create, Meter meter)
     {
         if (create.Name.StartsWith("jed_", StringComparison.Ordinal)) throw new SqlException(SqlStates.ReservedName, "reserved type name");
-        if (pending.Catalog.HasTypeName(create.Name)) throw new SqlException(SqlStates.DuplicateObject, $"type \"{create.Name}\" already exists");
+        if (pending.Catalog.HasTypeName(create.Name) || pending.Catalog.FindHostType(create.Name) is not null) throw new SqlException(SqlStates.DuplicateObject, $"type \"{create.Name}\" already exists");
         var catalog = pending.Catalog;
         var baseSpec = catalog.ParseType(create.Base);
         var baseDomain = baseSpec.Domain is { Element: false } use ? catalog.FindDomain(use.Name) : null;
@@ -46,12 +46,16 @@ internal static partial class StatementExecution
     private static void ValidateDomainDefault(Catalog catalog, TypeSpec baseSpec, Expression value, string? text, Meter meter)
     {
         _ = WithDefault(new CatalogColumn("value", baseSpec with { Domain = null, Plan = null }), value, text ?? "", meter, catalog);
+        if (value.Op is not ("null" or "integer" or "decimal" or "text" or "boolean") && HostCasts.ContainsHostCall(Resolve.Expr(Resolve.BindTypes(value, catalog, meter.Temporal), baseSpec.Type)))
+            throw Errors.Unsupported("host function in a domain default");
     }
     private static void ValidateDomainCheck(Catalog catalog, SqlType type, Expression check, Meter meter)
     {
         ValidateStoredExpression(check);
         var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(check, catalog, meter.Temporal), [DomainPlan.ValueColumn(type)]));
         if (resolved.Type != SqlType.Boolean && resolved.Type != SqlType.Unknown) throw Errors.Type("argument of CHECK must be type boolean");
+        // domain.md §7: a domain check may call no host function.
+        if (HostCasts.ContainsHostCall(resolved)) throw Errors.Unsupported("host function in a domain check");
     }
     private static CatalogDomain AlterTargetDomain(Catalog catalog, string name)
     {
@@ -199,7 +203,7 @@ internal static partial class StatementExecution
     private static StatementResult RenameDomain(PendingDatabase pending, CatalogDomain domain, string name)
     {
         var catalog = pending.Catalog;
-        if (catalog.HasTypeName(name)) throw new SqlException(SqlStates.DuplicateObject, $"type \"{name}\" already exists");
+        if (catalog.HasTypeName(name) || catalog.FindHostType(name) is not null) throw new SqlException(SqlStates.DuplicateObject, $"type \"{name}\" already exists");
         if (DependentViews(catalog, [domain.Name], 3, null).Count != 0 || StoredExpressionNamesType(catalog, domain.Name))
             throw Errors.Unsupported($"cannot rename type \"{domain.Name}\" while a stored expression names it");
         TypeSpec Spec(TypeSpec spec) => spec.Domain is { } use && use.Name == domain.Name ? spec with { Domain = use with { Name = name } } : spec;

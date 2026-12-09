@@ -3,7 +3,7 @@ namespace Jed;
 // Shared GIN term bytes, also used by ANALYZE without requiring an index.
 internal static class StatisticsTerms
 {
-    internal static bool Eligible(SqlType type) => type.Kind == SqlKind.Jsonb || type.Kind == SqlKind.Array && (type.Element!.Kind is
+    internal static bool Eligible(SqlType type) => type.Kind == SqlKind.Jsonb || type.Kind == SqlKind.Array && type.Element!.Host is not { IsNotComparable: true } && (type.Element!.Kind is
         SqlKind.Boolean or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or
         SqlKind.F32 or SqlKind.F64 or SqlKind.Decimal or SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Interval or
         SqlKind.Enum or SqlKind.Jsonb || type.Element.Kind == SqlKind.Composite && KeyableComposite(type.Element));
@@ -24,12 +24,14 @@ internal static class StatisticsTerms
         else foreach (var element in value.AsArray().Values)
         {
             if (element.IsNull) continue;
+            // host-types.md §4: a host element's term is its class's (or its custom key's) term.
+            var item = element.Type.Host is { } host ? host.CustomKey is { } key ? SqlValue.OwnedBytes(key(element.ByteSpan.ToArray())) : HostCarrier.Of(element) : element;
             byte[] term;
-            if (element.Type == SqlType.Text) term = Escape(Prefix(TextEncoding.Utf8.GetBytes(element.AsText())));
-            else if (element.Type.Kind == SqlKind.Bpchar) term = Escape(Prefix(TextEncoding.Utf8.GetBytes(element.ComparableText())));
-            else if (element.Type == SqlType.Bytea) term = Escape(Prefix(element.ByteSpan));
-            else if (element.Type.Kind == SqlKind.Jsonb) term = Prefix(JsonbKey(element.AsJsonb())).ToArray();
-            else { term = KeyEncoding.Encode(element); if (element.Type.Kind is SqlKind.Decimal or SqlKind.Enum or SqlKind.Composite) term = Prefix(term).ToArray(); }
+            if (item.Type == SqlType.Text) term = Escape(Prefix(TextEncoding.Utf8.GetBytes(item.AsText())));
+            else if (item.Type.Kind == SqlKind.Bpchar) term = Escape(Prefix(TextEncoding.Utf8.GetBytes(item.ComparableText())));
+            else if (item.Type == SqlType.Bytea) term = Escape(Prefix(item.ByteSpan));
+            else if (item.Type.Kind == SqlKind.Jsonb) term = Prefix(JsonbKey(item.AsJsonb())).ToArray();
+            else { term = KeyEncoding.Encode(item); if (item.Type.Kind is SqlKind.Decimal or SqlKind.Enum or SqlKind.Composite) term = Prefix(term).ToArray(); }
             terms.Add(term);
         }
         return terms;

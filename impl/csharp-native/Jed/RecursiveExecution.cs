@@ -79,6 +79,9 @@ internal static class RecursiveExecution
             if (source.Initialize is { } initialize) await initialize().ConfigureAwait(false);
             await foreach (var values in source.Rows.WithCancellation(cancellationToken).ConfigureAwait(false))
             {
+                var hostCost = 0L;
+                for (var i = 0; i < values.Length && i < columns.Length; i++) hostCost += HostCasts.ConversionCost(values[i], columns[i].Type);
+                if (hostCost != 0) { meter.Charge(hostCost); meter.Guard(); }
                 var row = values.Select((value, i) => i < columns.Length ? Resolve.Cast(value, columns[i].Type) : value).ToArray();
                 if (decoration is not null)
                 {

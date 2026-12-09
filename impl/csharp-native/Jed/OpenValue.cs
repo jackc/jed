@@ -24,7 +24,7 @@ internal static class OpenValue
         {
             if (from.Element!.Kind is SqlKind.Composite or SqlKind.Range or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath || to.Element!.Kind is SqlKind.Composite or SqlKind.Range or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath)
                 throw Errors.Unsupported("container element array cast");
-            if (from.Element!.IsHost || to.Element!.IsHost) return Resolve.CanCast(from.Element!, to.Element!);
+            if (from.Element!.IsHost || to.Element!.IsHost || HostRegistry.Find(from.Element!, to.Element!, HostCastContext.Explicit) is not null) return Resolve.CanCast(from.Element!, to.Element!);
             return CastCatalog.Pairs.Contains((from.Element!, to.Element!));
         }
         if (from.Kind == SqlKind.Composite && to.Kind == SqlKind.Composite) throw new SqlException(SqlStates.CannotCoerce, "composite cast requires a row constructor");
@@ -45,7 +45,7 @@ internal static class OpenValue
         {
             var source = value.AsComposite();
             if (source.Fields.Count != target.Fields.Count) throw Errors.Type("composite field count mismatch");
-            var fields = source.Fields.Select((field, index) => Resolve.ApplyModifier(Resolve.Cast(field, target.Fields[index].Type), new(target.Fields[index].Type, target.Fields[index].Precision, target.Fields[index].Scale, target.Fields[index].Length))).ToArray();
+            var fields = source.Fields.Select((field, index) => Resolve.ApplyModifier(Resolve.Cast(field, target.Fields[index].Type), target.Fields[index].Spec)).ToArray();
             for (var i = 0; i < fields.Length; i++) if (fields[i].IsNull && target.Fields[i].NotNull) throw new SqlException(SqlStates.NotNullViolation, "null composite field");
             return SqlValue.Composite(new(target, fields));
         }

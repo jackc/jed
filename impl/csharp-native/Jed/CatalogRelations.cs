@@ -50,6 +50,7 @@ internal static class CatalogRelations
     {
         if (type.Domain is { } use) return use.Element ? use.Name + "[]" : use.Name;
         if (type.Type.Kind == SqlKind.Array) return TypeName(type with { Type = type.Type.Element! }, intervalFields) + "[]";
+        if (type.Type.IsHost) return HostTypmods.Name(type.Type, type.Typmod);
         var name = type.Type.Name();
         if (type.Type == SqlType.Text && type.Length is { } length) return $"varchar({length})";
         if (type.Type == SqlType.Bpchar && type.Length is { } width) return $"bpchar({width})";

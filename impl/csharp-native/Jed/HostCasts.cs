@@ -9,4 +9,35 @@ internal static class HostCasts
         var call = new Resolved("host", cast.Target, default, [inner], cast.Function.Name, HostFunction: cast.Function) { HostCast = true };
         return target is not null && Resolve.HasModifier(target) ? new("cast", cast.Target, default, [call], Target: target) : call;
     }
+    internal static bool ContainsHostCall(Resolved expression) => expression.HostFunction is not null || expression.Args.Any(ContainsHostCall);
+    /// <summary>A reconciling conversion to <paramref name="target"/> through its implicit cast.</summary>
+    internal static Resolved Reconcile(Resolved value, SqlType target) =>
+        value.Type == target || value.Type == SqlType.Unknown ? value
+        : HostRegistry.Find(value.Type, target, HostCastContext.Implicit) is { } cast ? Node(cast, value)
+        : new Resolved("promote", target, default, [value]);
+    /// <summary>The charge for converting <paramref name="value"/> to <paramref name="target"/> through
+    /// registered casts (host-types.md §5.3): the cast's cost per non-NULL value or element.</summary>
+    internal static long ConversionCost(SqlValue value, SqlType target, HostRegistry? environment = null)
+    {
+        if (value.IsNull || value.Type == target) return 0;
+        HostCast? Find(SqlType from, SqlType to) => from.IsHost || to.IsHost || environment is null ? HostRegistry.Find(from, to, HostCastContext.Explicit) : environment.Cast(from, to);
+        if (value.Type.Kind == SqlKind.Array && target.Kind == SqlKind.Array)
+            return Find(value.Type.Element!, target.Element!) is null ? 0 : value.AsArray().Values.Sum(item => ConversionCost(item, target.Element!, environment));
+        return Find(value.Type, target)?.Function.Cost ?? 0;
+    }
+    /// <summary>An element-wise array conversion through registered casts, each non-NULL element
+    /// charged the cast's cost and guarded before its call (host-types.md §5.2).</summary>
+    internal static SqlValue CastArray(SqlValue value, SqlType target, Meter meter)
+    {
+        if (value.IsNull) return SqlValue.Null(target);
+        var array = value.AsArray();
+        var elements = new List<SqlValue>(array.Values.Count);
+        foreach (var element in array.Values)
+        {
+            var cost = ConversionCost(element, target.Element!);
+            if (cost != 0) { meter.Charge(cost); meter.Guard(); }
+            elements.Add(Resolve.Cast(element, target.Element!));
+        }
+        return SqlValue.Array(new SqlArray(target.Element!, elements, array.Dimensions, array.LowerBounds));
+    }
 }

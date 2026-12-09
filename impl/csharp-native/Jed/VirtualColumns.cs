@@ -21,7 +21,7 @@ internal static partial class Resolve
         Expression syntax;
         try { syntax = Parser.ParseExpression(declaration.Generated!); }
         catch (SqlException) { throw new SqlException(SqlStates.UnparsableStoredDefinition, "stored expression cannot be parsed"); }
-        var resolved = Expr(Bind(BindTypes(syntax, BuiltinTypes, context), scope), declaration.Type.Type);
+        var resolved = Expr(Bind(BindTypes(syntax, context?.Environment is { } environment ? BuiltinTypes with { BoundEnvironment = environment } : BuiltinTypes, context), scope), declaration.Type.Type);
         if (resolved.Type != declaration.Type.Type || HasModifier(declaration.Type))
             resolved = new Resolved("assign_coerce", declaration.Type.Type, default, [resolved], Target: declaration.Type) { Collation = column.Collation };
         else if (column.Collation is not null) resolved = resolved with { Collation = column.Collation };

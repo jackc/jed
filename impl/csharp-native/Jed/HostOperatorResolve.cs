@@ -36,6 +36,8 @@ internal static partial class HostOperatorResolve
         var raw = expression.Args.Select(argument => Unknown(argument) ? null : Resolve.Expr(argument)).ToArray();
         if (raw.Any(value => value is not null && value.Type.IsHost) || expression.Op is "<<=" or ">>=")
             return Host(expression, operators, raw) ?? throw NoOperator(expression, raw[0], raw[1]);
+        // host-types.md §6.2: with every operand unknown the built-in operators are candidates too.
+        if (raw.All(value => value is null)) return Host(expression, operators, raw) ?? builtin();
         SqlException failure;
         try { return builtin(); }
         catch (SqlException error) { failure = error; }

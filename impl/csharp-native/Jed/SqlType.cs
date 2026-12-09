@@ -6,6 +6,9 @@ public sealed record SqlField(string Name, SqlType Type, bool NotNull = false, i
 {
     // domain.md §2: a field declared with a domain records its use; its type is the erased base.
     internal DomainUse? Domain { get; init; }
+    // host-types.md §2.5: a host-type field's type modifier.
+    internal int? Typmod { get; init; }
+    internal TypeSpec Spec => new(Type, Precision, Scale, Length, IntervalFields) { Typmod = Typmod };
 }
 // domain.md §2: a declaration site's domain use — Direct(d) for `d`, Element(d) for `d[]`.
 internal sealed record DomainUse(string Name, bool Element);

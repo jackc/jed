@@ -8,7 +8,7 @@ internal static class HostFunctionResolve
             function.Name == expression.Text && function.Arguments.Count == expression.Args.Length).ToArray() ?? [];
         if (functions.Length == 0 || expression.Args.Any(argument => argument.Op is "named" or "variadic")) return builtin(expression);
         var operands = expression.Args.Select(argument => Resolve.Expr(argument)).ToArray();
-        if (operands.Any(argument => argument.Type == SqlType.Unknown) || expression.Args.Any(argument => argument.Op == "text" && functions.Any(function => function.Arguments.Any(type => type.IsHost))))
+        if (operands.Any(argument => argument.Type == SqlType.Unknown) || expression.Args.Select((argument, index) => (argument, index)).Any(item => item.argument.Op == "text" && functions.Any(function => function.Arguments[item.index] != SqlType.Text && Resolve.ReadsStringLiteral(function.Arguments[item.index]))))
             return UnknownArguments(expression, functions, builtin);
         Resolved? native = null; SqlException? nativeError = null;
         try { native = builtin(expression); }

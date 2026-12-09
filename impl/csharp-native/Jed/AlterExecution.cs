@@ -19,7 +19,7 @@ internal static partial class StatementExecution
     {
         var value = Resolve.Cast(Evaluate.Expr(expression, meter, row: row), column.Type.Type);
         Resolve.CheckVarchar(value, column.Type);
-        return DomainPlan.Apply(column.Type, Resolve.ApplyModifier(value, column.Type), meter, catalog);
+        return DomainPlan.Apply(column.Type, Resolve.ApplyModifier(value, column.Type, explicitCast: false), meter, catalog);
     }
     private static async ValueTask<StatementResult> AlterFrame(Database database, PendingDatabase pending, AlterTableSyntax[] actions, Meter meter, CancellationToken token, bool matviewHalf = false)
     {
@@ -404,7 +404,7 @@ internal static partial class StatementExecution
                     else
                     {
                         var value = step.Expression is { } expression ? Evaluate.Expr(expression, meter, row: row) : row[step.Ordinal];
-                        row[step.Ordinal] = DomainPlan.Apply(step.Type!, Resolve.ApplyModifier(Resolve.Cast(value, step.Type!.Type), step.Type), meter, pending.Catalog);
+                        row[step.Ordinal] = DomainPlan.Apply(step.Type!, Resolve.ApplyModifier(Resolve.Cast(value, step.Type!.Type), step.Type, explicitCast: false), meter, pending.Catalog);
                     }
                 }
                 Validate(table with { Checks = checks }, row, meter, pending.Catalog); candidateRows.Add(row);

@@ -5,6 +5,7 @@ internal static class GinIndex
     internal static void ValidateType(SqlType type)
     {
         if (StatisticsTerms.Eligible(type)) return;
+        if (type.Kind == SqlKind.Array && type.Element!.Host is { IsNotComparable: true }) throw new SqlException(SqlStates.UndefinedFunction, $"could not identify a comparison function for type {type.Element.Name()}");
         if (type.Kind == SqlKind.Array && type.Element!.Kind == SqlKind.Json) throw new SqlException(SqlStates.UndefinedFunction, "could not identify a comparison function for type json");
         if (type.Kind == SqlKind.Array) throw Errors.Unsupported("GIN array element type");
         throw new SqlException(SqlStates.UndefinedObject, "type has no GIN operator class");

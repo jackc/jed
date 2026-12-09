@@ -13,6 +13,7 @@ internal static partial class Evaluate
         if (expression.Op == "collate") return Expr(expression.Args[0], meter, filter, row);
         if (expression.Op == "domain") return DomainPlan.Coerce(expression, Expr(expression.Args[0], meter, row: row), meter);
         if (expression.Op == "promote") return TemporalText.Cast(Expr(expression.Args[0], meter, row: row), expression.Type, meter);
+        if (expression.Op == "host_array_cast") return HostCasts.CastArray(Expr(expression.Args[0], meter, row: row), expression.Type, meter);
         if (!entered && !(expression.Op == "not" && expression.Text == "predicate")) meter.Charge(expression.Op == "in_list" ? (expression.Args.Length - 2) * Costs.OperatorEval : expression.HostFunction?.Cost ?? expression.Function?.Cost ?? Costs.OperatorEval);
         if (expression.Op == "cast") return Unary(expression, Expr(expression.Args[0], meter, row: row), meter);
         if (expression.Op == "host")
@@ -162,15 +163,20 @@ internal static partial class Evaluate
                 // generated-columns.md §5.2: the assignment coercion to the column's type and typmod.
                 var coerced = Resolve.Cast(left, expression.Type);
                 Resolve.CheckVarchar(coerced, expression.Target!);
-                return Resolve.ApplyModifier(coerced, expression.Target!);
+                return Resolve.ApplyModifier(coerced, expression.Target!, explicitCast: false);
             }
             case "extract": return TemporalFunctions.Extract(expression.Text, left, meter);
             case "cast":
+                // host-types.md §5.2: an element-wise registered cast charges each element's call.
+                if (left.Type.Kind == SqlKind.Array && HostCasts.ConversionCost(left, expression.Type, meter.Temporal.Environment?.Hosts) is > 0 and var elementCalls) { meter.Charge(elementCalls); meter.Guard(); }
                 var cast = TemporalText.Cast(left, expression.Type, meter);
                 if ((expression.Type == SqlType.Text && (left.Type.Kind == SqlKind.Array || left.Type == SqlType.Bytea || left.Type == SqlType.Jsonb)) || expression.Type == SqlType.Json && left.Type == SqlType.Jsonb || left.Type.Kind == SqlKind.Array && left.Type.Element == SqlType.Bytea && expression.Type.Kind == SqlKind.Array && expression.Type.Element == SqlType.Text)
                     Growth(expression.GrowthOperands ?? expression.Args, cast, meter);
                 if (!left.IsNull && left.Type == SqlType.Text && expression.Type == SqlType.Jsonpath)
                 { meter.Charge(System.Text.Encoding.UTF8.GetByteCount(left.AsText()) * Costs.JsonpathCompile); meter.Guard(); }
+                // host-types.md §2.5: each element's typmod_apply is a call; the node paid for one.
+                if (expression.Target!.Typmod is not null && cast.Type.Kind == SqlKind.Array && HostTypmods.Calls(cast, expression.Target) is > 1 and var calls)
+                { meter.Charge((calls - 1) * Costs.OperatorEval); meter.Guard(); }
                 return Resolve.ApplyModifier(cast, expression.Target!);
             case "is_boolean":
                 var condition = expression.Text.EndsWith("unknown", StringComparison.Ordinal) ? left.IsNull :

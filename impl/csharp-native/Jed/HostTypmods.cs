@@ -43,4 +43,12 @@ internal static class HostTypmods
         catch (Exception error) { throw HostFunctionExecution.NormalizeError(error); }
         return HostValues.CheckClass(host, result, UseClass(host, typmod));
     }
+
+    /// <summary>The typmod_apply calls a store of <paramref name="value"/> makes: one per non-NULL scalar or element.</summary>
+    internal static long Calls(SqlValue value, TypeSpec spec)
+    {
+        if (spec.Typmod is null || value.IsNull) return 0;
+        if (value.Type.Kind == SqlKind.Array) return value.AsArray().Values.Sum(item => Calls(item, spec));
+        return value.Type.IsHost ? 1 : 0;
+    }
 }

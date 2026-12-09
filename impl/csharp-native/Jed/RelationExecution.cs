@@ -65,7 +65,7 @@ if (set.Operation != "union" || !set.All)
                     // types.md §5: a bare string literal column is read as the other arm's type.
                     if (a.Literal is { } literal && Resolve.AdaptsBareLiteral(b.Type)) { Validate(literal.Constant, b.Type); return b.Type; }
                     if (b.Literal is { } other && Resolve.AdaptsBareLiteral(a.Type)) { Validate(other.Constant, a.Type); return a.Type; }
-                    return Resolve.Common(a.Type, b.Type);
+                    return Resolve.UnifyCommon(a.Type, b.Type);
                 }
                 // A clock-relative date literal reads the clock when the conversion runs (date.md §6).
                 static void Validate(SqlValue literal, SqlType type)
@@ -158,7 +158,7 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                 {
                     var spec = catalog.ParseType(field.TypeName);
                     if (spec.Domain is not null) throw Errors.Unsupported("domain in a column definition list");
-                    return new SqlField(field.Name, spec.Type, Precision: spec.Precision, Scale: spec.Scale, Length: spec.Length, IntervalFields: spec.IntervalFields);
+                    return new SqlField(field.Name, spec.Type, Precision: spec.Precision, Scale: spec.Scale, Length: spec.Length, IntervalFields: spec.IntervalFields) { Typmod = spec.Typmod };
                 }).ToArray();
                 if (JsonSetFunctions.TryResolve(function.Function with { Args = expressions }, out var jsonFunction, out var jsonColumns, definitions))
                 {

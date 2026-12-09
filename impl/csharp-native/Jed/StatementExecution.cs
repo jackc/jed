@@ -18,7 +18,7 @@ internal static partial class StatementExecution
         var source = new object();
         return table.Columns.Select((c, i) => new BoundColumn(c.Name, c.Type.Type, alias ?? table.Name,
             BaseSource: source, PrimaryKey: table.PrimaryKey.Contains(i), RowName: c.Name, NotNull: c.NotNull || table.PrimaryKey.Contains(i),
-            Collation: CollationRules.Collatable(c.Type.Type) ? new(Name: c.Collation ?? "C", Table: c.CollationData) : null) { Virtual = c.Virtual ? new(table, i) : null }).ToArray();
+            Collation: CollationRules.Collatable(c.Type.Type) ? new(Name: c.Collation ?? "C", Table: c.CollationData) : null) { Virtual = c.Virtual ? new(table, i) : null, Typmod = c.Type.Typmod }).ToArray();
     }
     private static int ColumnIndex(CatalogTable table, string name)
     {
@@ -472,9 +472,13 @@ internal static partial class StatementExecution
         expression = AssignmentLiteral(expression, type);
         var resolved = ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(expression, catalog, meter.Temporal), columns), type.Type))!;
         Assignable(resolved.Type, type.Type);
-        var value = Resolve.Cast(await Evaluate.ExprAsync(resolved, meter, row: row).ConfigureAwait(false), type.Type);
+        var source = await Evaluate.ExprAsync(resolved, meter, row: row).ConfigureAwait(false);
+        // host-types.md §5.2: a store through a registered cast charges the cast's call.
+        if (HostCasts.ConversionCost(source, type.Type, meter.Temporal.Environment?.Hosts) is > 0 and var castCost) { meter.Charge(castCost); meter.Guard(); }
+        var value = Resolve.Cast(source, type.Type);
         Resolve.CheckVarchar(value, type);
-        return DomainPlan.Apply(type, Resolve.ApplyModifier(value, type), meter, catalog);
+        if (HostTypmods.Calls(value, type) is > 0 and var calls) { meter.Charge(calls * Costs.OperatorEval); meter.Guard(); }
+        return DomainPlan.Apply(type, Resolve.ApplyModifier(value, type, explicitCast: false), meter, catalog);
     }
     private static SqlValue Assign(Expression expression, TypeSpec type, BoundColumn[] columns, SqlValue[] row, Meter meter, Catalog catalog)
     {
@@ -482,9 +486,13 @@ internal static partial class StatementExecution
         expression = Resolve.BindTypes(expression, catalog, meter.Temporal);
         var resolved = ConstantFold.Fold(Resolve.Expr(Resolve.Bind(expression, columns), type.Type))!;
         Assignable(resolved.Type, type.Type);
-        var value = Resolve.Cast(Evaluate.Expr(resolved, meter, row: row), type.Type);
+        var source = Evaluate.Expr(resolved, meter, row: row);
+        // host-types.md §5.2: a store through a registered cast charges the cast's call.
+        if (HostCasts.ConversionCost(source, type.Type, meter.Temporal.Environment?.Hosts) is > 0 and var castCost) { meter.Charge(castCost); meter.Guard(); }
+        var value = Resolve.Cast(source, type.Type);
         Resolve.CheckVarchar(value, type);
-        return DomainPlan.Apply(type, Resolve.ApplyModifier(value, type), meter, catalog);
+        if (HostTypmods.Calls(value, type) is > 0 and var calls) { meter.Charge(calls * Costs.OperatorEval); meter.Guard(); }
+        return DomainPlan.Apply(type, Resolve.ApplyModifier(value, type, explicitCast: false), meter, catalog);
     }
     private static void Validate(CatalogTable table, SqlValue[] row, Meter meter, Catalog catalog)
     {

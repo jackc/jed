@@ -89,6 +89,7 @@ public sealed partial class Session : IAsyncDisposable
         using var cursorCancellation = new CursorCancellation(cancellationToken);
         cancellationToken = cursorCancellation.Token;
         var meter = new Meter(this, maxCost, cancellationToken, queryOptions) { CursorCancellation = cursorCancellation };
+        HostRegistry.Current.Value = Environment.Hosts;
         try
         {
             var maxSqlLength = queryOptions?.MaxSqlLength ?? options.MaxSqlLength;

@@ -25,7 +25,9 @@ internal static class OpenExpression
                 {
                     if (explicitCast)
                     {
-                        if (!Jed.Resolve.CanCast(values[i].Type, target)) throw new SqlException(SqlStates.CannotCoerce, "array element cast is not supported");
+                        if (!Jed.Resolve.CanCast(values[i].Type, target)) throw target.IsHost || values[i].Type.IsHost || target.Kind is SqlKind.Uuid or SqlKind.Bytea
+                            ? new SqlException(SqlStates.DatatypeMismatch, $"cannot cast {values[i].Type.Name()} to {target.Name()}")
+                            : new SqlException(SqlStates.CannotCoerce, "array element cast is not supported");
                     }
                     else _ = Jed.Resolve.Common(values[i].Type, target);
                     values[i] = new("promote", target, default, [values[i]]);
@@ -113,10 +115,10 @@ internal static class OpenExpression
             var fields = expression.Args.Select((arg, index) =>
             {
                 var field = expression.Type.Fields[index];
-                var spec = new TypeSpec(field.Type, field.Precision, field.Scale, field.Length, field.IntervalFields);
+                var spec = field.Spec;
                 var raw = Jed.Evaluate.Expr(arg, meter, row: row);
                 Jed.Resolve.CheckVarchar(raw, spec);
-                var value = Jed.Resolve.ApplyModifier(raw, spec);
+                var value = Jed.Resolve.ApplyModifier(raw, spec, explicitCast: false);
                 if (value.IsNull && field.NotNull) throw new SqlException(SqlStates.NotNullViolation, "null composite field");
                 return value;
             }).ToArray();

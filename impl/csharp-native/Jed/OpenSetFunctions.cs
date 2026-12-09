@@ -33,7 +33,7 @@ internal static class OpenSetFunctions
             if (definitions is null) { yield return [element]; continue; }
             if (element.IsNull) { yield return definitions.Select(field => SqlValue.Null(field.Type)).ToArray(); continue; }
             var fields = element.AsComposite().Fields;
-            yield return definitions.Select((field, index) => Jed.Resolve.ApplyModifier(TemporalText.Cast(fields[index], field.Type, meter), new(field.Type, field.Precision, field.Scale, field.Length, field.IntervalFields))).ToArray();
+            yield return definitions.Select((field, index) => Jed.Resolve.ApplyModifier(TemporalText.Cast(fields[index], field.Type, meter), field.Spec)).ToArray();
         }
     }
 }
