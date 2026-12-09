@@ -230,6 +230,7 @@ internal static partial class StatementExecution
         {
             var primary = primaries[0].Columns.Select(c => ColumnIndex(table, c)).ToArray();
             if (primary.Distinct().Count() != primary.Length) throw new SqlException(SqlStates.DuplicateColumn, "duplicate primary-key column");
+            RejectVirtual(table, primary, "primary keys");
             foreach (var ordinal in primary) Keyable(table.Columns[ordinal].Type.Type);
             var columns = table.Columns.ToArray(); foreach (var ordinal in primary) columns[ordinal] = columns[ordinal] with { NotNull = true };
             table = table with { PrimaryKey = primary, Columns = columns };
@@ -240,6 +241,7 @@ internal static partial class StatementExecution
             if (definition.Kind != "unique") { folded.Add(definition); continue; }
             var members = definition.Columns.Select(c => ColumnIndex(table, c)).ToArray();
             if (members.Distinct().Count() != members.Length) throw new SqlException(SqlStates.DuplicateColumn, "duplicate unique column");
+            RejectVirtual(table, members, "unique constraints");
             foreach (var member in members) Keyable(table.Columns[member].Type.Type);
             if (members.SequenceEqual(table.PrimaryKey)) continue;
             var prior = folded.FindIndex(item => item.Kind == "unique" && item.Columns.SequenceEqual(definition.Columns));
@@ -293,6 +295,7 @@ internal static partial class StatementExecution
                 case "exclude":
                 {
                     var exclusion = definition.Exclusion!; var dependencies = new List<Resolved>();
+                    RejectVirtual(table, ordinals, "unique constraints", exclusion.Predicate);
                     if (exclusion.Method == "gist" && ordinals.Distinct().Count() != ordinals.Length) throw new SqlException(SqlStates.DuplicateColumn, "duplicate GiST exclusion column");
                     var operators = new byte[ordinals.Length];
                     for (var i = 0; i < ordinals.Length; i++)
@@ -337,6 +340,7 @@ internal static partial class StatementExecution
                     if (!SameColumns(referenced, parent.PrimaryKey) && !(parent.Indexes ?? []).Concat(parent.Name == table.Name ? indexes : []).Any(index => index.Unique && index.Predicate is null && index.Keys.All(k => k.Expression is null) && SameColumns(index.Keys.Select(k => k.Column), referenced)))
                         throw new SqlException(SqlStates.InvalidForeignKey, "foreign key target is not unique");
                     ValidateGeneratedForeignKey(table, ordinals, definition.OnDelete, definition.OnUpdate);
+                    RejectVirtual(table, ordinals, "foreign key constraints");
                     foreignKeys.Add(new(name, ordinals, parent.Name, referenced, definition.OnDelete, definition.OnUpdate, definition.MatchFull)); break;
                 default: throw Errors.Unsupported("constraint kind");
             }

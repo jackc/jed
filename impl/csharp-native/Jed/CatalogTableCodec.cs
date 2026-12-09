@@ -13,13 +13,13 @@ internal static class CatalogTableCodec
         {
             var columnName = Name(ref reader); if (!names.Add(columnName)) throw StorageFormat.Corrupt("duplicate column name");
             var code = reader.Byte(); var flags = reader.Byte();
-            if ((flags & 0x01) != 0 || (flags & 12) == 12 || ((flags & 32) != 0 && (flags & 16) == 0) ||
+            if ((flags & 0x01) != 0 && (flags & 128) == 0 || (flags & 12) == 12 || ((flags & 32) != 0 && (flags & 16) == 0) ||
                 ((flags & 16) != 0 && (code is < 1 or > 3 || (flags & 10) != 10))) throw StorageFormat.Corrupt("invalid column flags");
             // v55 bit 7 is_generated: requires bit 3 (its text), excludes bits 2 and 4.
             var generated = (flags & 128) != 0;
             if (generated && ((flags & 8) == 0 || (flags & 20) != 0)) throw StorageFormat.Corrupt("invalid generated column flags");
             var spec = ReadType(ref reader, code, out var intervalFields);
-            if (code is 14 or 21 && (flags & ~138) != 0 || code == 22 && (flags & ~202) != 0 || code is 15 or 17 && ((flags & ~(code == 15 && spec.Type.Element == SqlType.Text ? 202 : 138)) != 0 || ((flags & 8) != 0) != generated))
+            if (code is 14 or 21 && (flags & ~138) != 0 || code == 22 && (flags & ~202) != 0 || code is 15 or 17 && ((flags & ~(code == 15 && spec.Type.Element == SqlType.Text ? 203 : 139)) != 0 || ((flags & 8) != 0) != generated))
                 throw StorageFormat.Corrupt("invalid recursive column flags");
             SqlValue? defaultValue = (flags & 4) != 0 ? StoredValues.Decode(ref reader, spec.Type) : (SqlValue?)null;
             var defaultExpression = (flags & 8) != 0 ? reader.String() : null;
@@ -27,7 +27,7 @@ internal static class CatalogTableCodec
             if (collation is not null && code is not (4 or 22) && !(code == 15 && (spec.Type.Element == SqlType.Text || spec.Domain is not null)))
                 throw StorageFormat.Corrupt("collation on nontext column");
             columns[i] = new(columnName, spec, (flags & 2) != 0, defaultValue, generated ? null : defaultExpression,
-                (flags & 16) != 0, (flags & 32) != 0, collation, intervalFields) { Generated = generated ? defaultExpression : null };
+                (flags & 16) != 0, (flags & 32) != 0, collation, intervalFields) { Generated = generated ? defaultExpression : null, Virtual = (flags & 1) != 0 };
         }
         var primaryKey = Ordinals(ref reader, columns.Length, allowEmpty: true, distinct: true);
         var checks = new CatalogCheck[reader.U16()];
@@ -155,7 +155,7 @@ internal static class CatalogTableCodec
         {
             writer.String(column.Name); var code = SpecCode(column.Type); writer.Byte(code);
             var flags = (column.NotNull ? 2 : 0) | (column.Default is not null ? 4 : 0) | (column.DefaultExpression is not null || column.Generated is not null ? 8 : 0) |
-                (column.Identity ? 16 : 0) | (column.IdentityAlways ? 32 : 0) | (column.Collation is not null ? 64 : 0) | (column.Generated is not null ? 128 : 0);
+                (column.Identity ? 16 : 0) | (column.IdentityAlways ? 32 : 0) | (column.Collation is not null ? 64 : 0) | (column.Generated is not null ? 128 : 0) | (column.Virtual ? 1 : 0);
             writer.Byte((byte)flags); WriteType(writer, column.Type, column.IntervalFields);
             if (column.Default is { } value) writer.Bytes(StoredValues.Encode(value));
             if ((column.DefaultExpression ?? column.Generated) is { } expression) writer.String(expression);

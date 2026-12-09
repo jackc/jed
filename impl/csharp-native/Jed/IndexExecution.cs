@@ -39,6 +39,10 @@ internal static partial class StatementExecution
         if (expression.Op is "+" or "-" && expression.Args.Any(argument => argument.Type == SqlType.Timestamptz) && expression.Args.FirstOrDefault(argument => argument.Type == SqlType.Interval) is { } interval &&
             (interval.Op != "constant" || !interval.Constant.IsNull && (interval.Constant.AsInterval().Months != 0 || interval.Constant.AsInterval().Days != 0)))
             throw new SqlException(SqlStates.InvalidObjectDefinition, "calendar timestamp arithmetic depends on session time zone");
+        // enum.md §2: text <-> enum casts run enum_in / enum_out, which are stable.
+        static bool EnumLike(SqlType type) => type.Kind == SqlKind.Enum || type.Kind == SqlKind.Array && EnumLike(type.Element!);
+        if (expression.Op == "cast" && expression.Args.Length == 1 && expression.Args[0].Type != expression.Type && (EnumLike(expression.Type) || EnumLike(expression.Args[0].Type)))
+            throw new SqlException(SqlStates.InvalidObjectDefinition, "enum cast is stable");
         foreach (var argument in expression.Args) ValidateIndexDependencies(argument);
     }
     private static void PinExpressionCollations(PendingDatabase pending, Resolved expression, Meter meter)
@@ -196,6 +200,8 @@ internal static partial class StatementExecution
         if (create.Name?.StartsWith("jed_", StringComparison.Ordinal) == true) throw new SqlException(SqlStates.ReservedName, "reserved index name");
         if (create.Method is not ("btree" or "gin" or "gist")) throw new SqlException(SqlStates.UndefinedObject, $"access method does not exist: {create.Method}");
         WritableCollations(table, pending.Catalog);
+        if (UsesVirtual(table, [], [.. create.Keys.Select(key => key.Expression), create.Predicate]))
+            throw new SqlException(SqlStates.FeatureNotSupported, "indexes on virtual generated columns are not supported");
         if (create.Method == "gin") return await CreateGin(database, pending, table, create, meter, token).ConfigureAwait(false);
         if (create.Method == "gist") return await CreateGist(database, pending, table, create, meter, token).ConfigureAwait(false);
         var keys = new List<CatalogIndexKey>(); var parts = new List<string>(); var dependencies = new List<Resolved>();

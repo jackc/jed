@@ -80,7 +80,7 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                 for (var column = 0; column < columns.Length; column++)
                 {
                     var expressions = syntaxRows.Select(row => row[column]).ToArray();
-                    var resolved = Resolve.Unify(expressions).Select(value => value.Op == "float_widen" ? value with { Op = "promote" } : value).ToArray();
+                    var resolved = Resolve.Unify(expressions, commonSite: true).Select(value => value.Op == "float_widen" ? value with { Op = "promote" } : value).ToArray();
                     var type = resolved[0].Type == SqlType.Unknown ? SqlType.Text : resolved[0].Type;
                     columns[column] = new($"column{column + 1}", type, "*VALUES*", Collation: CollationRules.Merge(resolved)?.Implicit());
                     for (var row = 0; row < rows.Length; row++) rows[row][column] = resolved[row].Type == SqlType.Unknown ? Resolve.Expr(expressions[row], type) : resolved[row];
@@ -219,6 +219,9 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                     var b = Enumerable.Range(0, right.Columns.Length).Where(i => !right.Columns[i].Hidden && right.Columns[i].Name == name).ToArray();
                     if (a.Length == 0 || b.Length == 0) throw new SqlException(SqlStates.UndefinedColumn, "USING column missing from input");
                     if (a.Length != 1 || b.Length != 1) throw new SqlException(SqlStates.AmbiguousColumn, "ambiguous USING column");
+                    // generated-columns.md §12: a USING / NATURAL join on a virtual column is a narrowing.
+                    if (left.Columns[a[0]].Virtual is not null || right.Columns[b[0]].Virtual is not null)
+                        throw new SqlException(SqlStates.FeatureNotSupported, $"a USING or NATURAL join on virtual generated column \"{name}\" is not supported yet");
                     var common = Resolve.Common(left.Columns[a[0]].Type, right.Columns[b[0]].Type);
                     return (Left: a[0], Right: b[0], Type: common);
                 }).ToArray();

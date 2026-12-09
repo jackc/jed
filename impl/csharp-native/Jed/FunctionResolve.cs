@@ -42,7 +42,7 @@ internal static class FunctionResolve
                 Resolve.RequireOrderable(left.Type); Resolve.RequireOrderable(right.Type);
                 return new(name, left.Type, default, [left, right]);
             }
-            var unified = Resolve.Unify(expression.Args, adaptFloatLiterals: false);
+            var unified = Resolve.Unify(expression.Args, adaptFloatLiterals: false, commonSite: true);
             if (name is "greatest" or "least")
             {
                 try { Resolve.RequireOrderable(unified[0].Type); }

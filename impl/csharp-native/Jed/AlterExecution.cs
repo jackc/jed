@@ -68,13 +68,29 @@ internal static partial class StatementExecution
                 case "default" or "drop_default" when columns[ordinal].Generated is not null:
                     throw Errors.Syntax($"column \"{columns[ordinal].Name}\" of relation \"{table.Name}\" is a generated column");
                 case "set_expression":
-                    throw Errors.Unsupported("ALTER COLUMN SET EXPRESSION");
+                {
+                    // generated-columns.md §6.3.
+                    var column = columns[ordinal];
+                    if (column.Generated is null)
+                        throw new SqlException(SqlStates.ObjectNotInPrerequisiteState, $"column \"{column.Name}\" of relation \"{table.Name}\" is not a generated column");
+                    if (column.Virtual && (table.Checks ?? []).Length != 0)
+                        throw new SqlException(SqlStates.FeatureNotSupported, "ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints");
+                    ValidateGeneration(pending.Catalog, table, ordinal, action.Expression!, meter);
+                    if (!column.Virtual && pending.Catalog.Tables.Any(child => (child.ForeignKeys ?? []).Any(foreign => foreign.Parent == table.Name && foreign.ParentColumns.Contains(ordinal))))
+                        throw Errors.Unsupported("SET EXPRESSION on a stored column a foreign key references");
+                    columns[ordinal] = column with { Generated = action.Text! }; table = table with { Columns = columns };
+                    if (column.Virtual) { validate |= column.NotNull; break; }
+                    var generation = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(action.Expression!, pending.Catalog, meter.Temporal), Columns(table)), column.Type.Type);
+                    rowSteps.Add(new("set", ordinal, Added: columns[ordinal], Expression: generation));
+                    values[ordinal] = values[ordinal] with { Cast = column.Type }; rewrite = true; break;
+                }
                 case "drop_expression":
                     if (columns[ordinal].Generated is null)
                     {
                         if (action.IfExists) continue;
                         throw new SqlException(SqlStates.ObjectNotInPrerequisiteState, $"column \"{columns[ordinal].Name}\" of relation \"{table.Name}\" is not a generated column");
                     }
+                    if (columns[ordinal].Virtual) throw new SqlException(SqlStates.FeatureNotSupported, "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns");
                     columns[ordinal] = columns[ordinal] with { Generated = null }; table = table with { Columns = columns }; break;
                 case "default": if (columns[ordinal].Identity) throw Errors.Syntax("identity column default is owned"); columns[ordinal] = WithDefault(columns[ordinal], action.Expression, action.Text, meter, pending.Catalog); table = table with { Columns = columns }; break;
                 case "drop_default": if (columns[ordinal].Identity) throw Errors.Syntax("identity column default is owned"); columns[ordinal] = columns[ordinal] with { Default = null, DefaultExpression = null }; table = table with { Columns = columns }; break;
@@ -130,9 +146,9 @@ internal static partial class StatementExecution
                         // generated-columns.md §4.1: backfill each existing row; a column added
                         // earlier in this statement is not readable this slice.
                         var widened = table with { Columns = [.. columns, column] };
-                        var addedNow = values.Where(value => value.Original < 0).Select(value => value.Added!.Name).ToHashSet(StringComparer.Ordinal);
-                        ValidateGeneration(pending.Catalog, widened, columns.Length, generatedSyntax, meter, addedNow);
-                        generation = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(generatedSyntax, pending.Catalog, meter.Temporal), Columns(widened)), column.Type.Type);
+                        ValidateGeneration(pending.Catalog, widened, columns.Length, generatedSyntax, meter);
+                        // §6.1: a virtual column's slot is NULL; a stored one is computed per row.
+                        if (!column.Virtual) generation = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(generatedSyntax, pending.Catalog, meter.Temporal), Columns(widened)), column.Type.Type);
                     }
                     rowSteps.Add(new("add", columns.Length, Added: column, Expression: generation));
                     values.Add(new(-1, column)); table = table with { Columns = [.. columns, column] };
@@ -181,7 +197,6 @@ internal static partial class StatementExecution
                         Exclusions = (table.Exclusions ?? []).Where(exclusion => retainedIndexes.Any(index => index.Name == exclusion.Index)).Select(exclusion => exclusion with { Columns = exclusion.Columns.Select(value => Shift(value, ordinal)).ToArray() }).ToArray(),
                         ForeignKeys = (table.ForeignKeys ?? []).Where(foreign => !foreign.Columns.Contains(ordinal)).Select(foreign => foreign with { Columns = foreign.Columns.Select(value => Shift(value, ordinal)).ToArray() }).ToArray()
                     };
-                    if (table.Columns.Length == 0) throw Errors.Unsupported("zero-column tables");
                     foreach (var sequence in (pending.Catalog.Sequences ?? []).Where(sequence => sequence.OwnerTable == table.Name && sequence.OwnerColumn == ordinal)) meter.Sequences.State.Current.Remove(sequence.Name);
                     pending.Catalog = pending.Catalog with { Sequences = (pending.Catalog.Sequences ?? []).Where(sequence => sequence.OwnerTable != table.Name || sequence.OwnerColumn != ordinal)
                         .Select(sequence => sequence.OwnerTable == table.Name ? sequence with { OwnerColumn = Shift(sequence.OwnerColumn, ordinal) } : sequence).ToArray() };
@@ -190,10 +205,15 @@ internal static partial class StatementExecution
                 case "type":
                     WritableCheckDependencies(table, pending.Catalog, meter);
                 {
-                    if (columns[ordinal].Generated is not null)
+                    if (columns[ordinal].Generated is { } generatedText)
                     {
+                        // generated-columns.md §6.4.
                         if (action.Expression is not null) throw new SqlException(SqlStates.InvalidColumnDefinition, "cannot specify USING when altering type of generated column");
-                        throw Errors.Unsupported("ALTER COLUMN TYPE of a generated column");
+                        var newType = pending.Catalog.ParseType(action.Name!);
+                        if (columns[ordinal].Virtual) VirtualColumnType(newType.Type, newType.Domain, columns[ordinal].Name);
+                        var expansion = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(generatedText), pending.Catalog, meter.Temporal), Columns(table)), newType.Type);
+                        if (expansion.Type != SqlType.Unknown && !CanAssignGeneration(expansion.Type, newType.Type))
+                            throw new SqlException(SqlStates.DatatypeMismatch, $"generation expression for column \"{columns[ordinal].Name}\" cannot be cast automatically to type {newType.Type.Name()}");
                     }
                     if (columns.Any(column => column.Generated is { } text && ExpressionUses(text, columns[ordinal].Name)))
                         throw new SqlException(SqlStates.FeatureNotSupported, "cannot alter type of a column used by a generated column");
@@ -357,7 +377,7 @@ internal static partial class StatementExecution
             else meter.Charge(await source.CountPagesAsync(token).ConfigureAwait(false));
             meter.Checkpoint();
             if (rewrite) result = database.Tree(table with { Root = 0 }, null, pending.Before);
-            var checks = (table.Checks ?? []).Where(check => rowSteps.Any(step => step.Operation == "type") || !(original.Checks ?? []).Any(prior => prior.Name == check.Name && prior.Expression == check.Expression)).ToArray();
+            var checks = (table.Checks ?? []).Where(check => rowSteps.Any(step => step.Operation is "type" or "set") || !(original.Checks ?? []).Any(prior => prior.Name == check.Name && prior.Expression == check.Expression)).ToArray();
             long rewrittenRowid = -1;
             await foreach (var record in source.ScanAsync(token).ConfigureAwait(false))
             {
@@ -366,7 +386,8 @@ internal static partial class StatementExecution
                 var row = original.DecodeRow(await source.MaterializeRecordAsync(record, token).ConfigureAwait(false));
                 foreach (var step in rowSteps)
                 {
-                    if (step.Operation == "add") row = [.. row, step.Expression is { } generation ? GeneratedValue(step.Added!, generation, row, meter, pending.Catalog) : DefaultValue(step.Added!, meter, pending.Catalog)];
+                    if (step.Operation == "add") row = [.. row, step.Expression is { } generation ? GeneratedValue(step.Added!, generation, row, meter, pending.Catalog) : step.Added!.Generated is not null ? SqlValue.Null(step.Added.Type.Type) : DefaultValue(step.Added!, meter, pending.Catalog)];
+                    else if (step.Operation == "set") row[step.Ordinal] = GeneratedValue(step.Added!, step.Expression!, row, meter, pending.Catalog);
                     else if (step.Operation == "drop") row = row.Where((_, ordinal) => ordinal != step.Ordinal).ToArray();
                     else
                     {

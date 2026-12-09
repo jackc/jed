@@ -123,7 +123,7 @@ internal static partial class StatementExecution
                 .SelectMany(ExpressionNodes).Any(node => node.Op == "name" && node.Text.StartsWith("excluded.", StringComparison.Ordinal)))
             throw new SqlException(SqlStates.AmbiguousAlias, "excluded target alias is ambiguous");
         var arbiters = ConflictArbiters(table, conflict, pending.Catalog, meter);
-        var columns = insert.ViewBinding?.Conflict ?? Columns(table, insert.Alias).Concat(table.Columns.Select(column => new BoundColumn(column.Name, column.Type.Type, "excluded", Hidden: true, Collation: CollationRules.Collatable(column.Type.Type) ? new(Name: column.Collation ?? "C", Table: column.CollationData) : null, WholeRow: false))).ToArray();
+        var columns = insert.ViewBinding?.Conflict ?? Columns(table, insert.Alias).Concat(PseudoColumns(table, "excluded", false)).ToArray();
         var readState = context?.Read ?? pending.Fork();
         var readTree = database.Tree(table, readState, pending.Before);
         var binder = new SubqueryBinder(columns, database, pending.Before, readState, readState.Catalog, meter, token, context?.Scope);

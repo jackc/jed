@@ -2,7 +2,12 @@ namespace Jed;
 
 internal sealed record ViewBinding(BoundColumn[] Columns, BoundColumn[] Returning, BoundColumn[] Conflict);
 
-internal sealed record ViewWritePlan(CatalogTable Table, CatalogView View, Resolved[] Projection, Resolved? Filter, Resolved[] Checks, Dictionary<int, Expression> Defaults, Resolved[] Filters);
+internal sealed record ViewWritePlan(CatalogTable Table, CatalogView View, Resolved[] Projection, Resolved? Filter, Resolved[] Checks, Dictionary<int, Expression> Defaults, Resolved[] Filters)
+{
+    // generated-columns.md §3.3: the projection with a virtual base column kept as its slot,
+    // for target mapping; Projection reads it as its expansion (§5.1).
+    internal Resolved[] Write { get; init; } = Projection;
+}
 
 internal static partial class StatementExecution
 {
@@ -18,24 +23,30 @@ internal static partial class StatementExecution
         if (CatalogRelations.IsCatalogName(DatabaseDomains.Name(source.Name).Local))
             throw new SqlException(SqlStates.ObjectNotInPrerequisiteState, "catalog-backed view is not automatically updatable");
         _ = RelationExecution.Query(body, database, pending.Before, pending, pending.Catalog, meter, token);
-        ViewWritePlan? parent = null; CatalogTable table; Resolved[] inputs; BoundColumn[] columns;
+        ViewWritePlan? parent = null; CatalogTable table; Resolved[] inputs; Resolved[] writeInputs; BoundColumn[] columns;
         if ((pending.Catalog.Scope?.View(source.Name)?.View ?? (pending.Catalog.Views ?? []).FirstOrDefault(item => item.Name == source.Name)) is { } baseView)
         {
-            parent = PlanViewWrite(database, pending, baseView, operation, meter, token, depth + 1); table = parent.Table; inputs = parent.Projection;
+            parent = PlanViewWrite(database, pending, baseView, operation, meter, token, depth + 1); table = parent.Table; inputs = parent.Projection; writeInputs = parent.Write;
             columns = baseView.Columns.Select((column, i) => new BoundColumn(source.ColumnAliases is { } aliases && i < aliases.Length ? aliases[i] : column.Name, inputs[i].Type, source.Alias ?? source.Name, Collation: inputs[i].Collation, WholeRow: false)).ToArray();
         }
         else
         {
-            table = ResolveTable(pending.Catalog, source.Name); columns = table.Columns.Select((column, i) => new BoundColumn(source.ColumnAliases is { } aliases && i < aliases.Length ? aliases[i] : column.Name, column.Type.Type, source.Alias ?? source.Name, Collation: CollationRules.Collatable(column.Type.Type) ? new(Name: column.Collation ?? "C", Table: column.CollationData) : null, WholeRow: false)).ToArray();
-            inputs = columns.Select((column, i) => new Resolved("column", column.Type, default, [], Slot: i, Collation: column.Collation)).ToArray();
+            table = ResolveTable(pending.Catalog, source.Name); var baseSource = new object();
+            columns = table.Columns.Select((column, i) => new BoundColumn(source.ColumnAliases is { } aliases && i < aliases.Length ? aliases[i] : column.Name, column.Type.Type, source.Alias ?? source.Name, BaseSource: baseSource, RowName: column.Name, NotNull: column.NotNull || table.PrimaryKey.Contains(i), Collation: CollationRules.Collatable(column.Type.Type) ? new(Name: column.Collation ?? "C", Table: column.CollationData) : null, WholeRow: false) { Virtual = column.Virtual ? new(table, i) : null }).ToArray();
+            inputs = writeInputs = columns.Select((column, i) => new Resolved("column", column.Type, default, [], Slot: i, Collation: column.Collation)).ToArray();
         }
+        var writeColumns = columns.Select((column, slot) => column with { Projection = writeInputs[slot], Virtual = null }).ToArray();
         columns = columns.Select((column, slot) => column with { Projection = inputs[slot] }).ToArray();
         var binder = new SubqueryBinder(columns, database, pending.Before, pending.Fork(), pending.Catalog, meter, token);
         var syntax = Resolve.BindTypes(body, pending.Catalog, meter.Temporal);
+        // The write mapping binds the items unexpanded; an item with a subquery is never a column.
+        var writeSyntax = syntax with { Filter = null, Order = null, Items = syntax.Items.Select(item => item.Expression.Op != "star" && ExpressionNodes(item.Expression).Any(node => node.Query is not null)
+            ? item with { Expression = new Expression("null", "", []) } : item).ToArray() };
         syntax = syntax with { Items = syntax.Items.Select(item => item.Expression.Op == "star" ? item : item with { Expression = binder.Bind(item.Expression) }).ToArray(),
             Filter = syntax.Filter is null ? null : binder.Bind(syntax.Filter), Order = null };
         var selected = Resolve.Select(syntax, columns);
-        var projection = selected.Projections.Select(item => item.Expression).ToArray();
+        var readProjection = selected.Projections.Select(item => item.Expression).ToArray();
+        var projection = Resolve.Select(writeSyntax, writeColumns).Projections.Select(item => item.Expression).ToArray();
         if (operation != "delete" && !projection.Any(item => item.Op == "column")) throw new SqlException(SqlStates.ObjectNotInPrerequisiteState, "view has no updatable columns");
         var ownFilter = selected.Filter;
         var filter = parent?.Filter is null ? ownFilter : ownFilter is null ? parent.Filter : new("and", SqlType.Boolean, default, [parent.Filter, ownFilter]);
@@ -54,7 +65,7 @@ internal static partial class StatementExecution
                 }
                 defaults[projection[i].Slot] = StoredExpression(text);
             }
-        return new(table, view, projection, filter, checks.ToArray(), defaults, filters.ToArray());
+        return new(table, view, readProjection, filter, checks.ToArray(), defaults, filters.ToArray()) { Write = projection };
     }
     private static ValueTask<StatementResult> WriteView(Database database, PendingDatabase pending, StatementSyntax statement, CatalogView view, Meter meter, CancellationToken token, StatementContext? context = null)
     {
@@ -80,8 +91,8 @@ internal static partial class StatementExecution
         {
             var slot = Array.FindIndex(view.Columns, column => column.Name == name);
             if (slot < 0) throw new SqlException(SqlStates.UndefinedColumn, "view column does not exist");
-            if (plan.Projection[slot].Op != "column") throw new SqlException(conflict ? SqlStates.InvalidColumnReference : SqlStates.FeatureNotSupported, "view column is not updatable");
-            return plan.Projection[slot].Slot;
+            if (plan.Write[slot].Op != "column") throw new SqlException(conflict ? SqlStates.InvalidColumnReference : SqlStates.FeatureNotSupported, "view column is not updatable");
+            return plan.Write[slot].Slot;
         }
         BoundColumn[] Scope(BoundColumn[] columns) => columns.Select((column, slot) => column with
         {

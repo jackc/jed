@@ -13,7 +13,7 @@ internal static class OpenExpression
                 return new("array", SqlType.Array(elementHint), default, []);
             }
             var nested = expression.Args.Any(arg => arg.Op == "array");
-            var values = elementHint == SqlType.Unknown ? Jed.Resolve.Unify(expression.Args) :
+            var values = elementHint == SqlType.Unknown ? Jed.Resolve.Unify(expression.Args, commonSite: true) :
                 expression.Args.Select(arg => Jed.Resolve.Expr(arg, arg.Op == "array" ? hint : elementHint)).ToArray();
             nested |= values[0].Type.Kind == SqlKind.Array;
             if (nested && values.Any(value => value.Type.Kind != SqlKind.Array)) throw Errors.Type("array dimensions do not match");

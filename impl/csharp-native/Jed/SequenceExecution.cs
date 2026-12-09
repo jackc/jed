@@ -127,8 +127,9 @@ internal static partial class StatementExecution
         if (definition.Generated is not null)
         {
             if (serialType is not null) throw Errors.Syntax($"both default and generation expression specified for column \"{definition.Name}\"");
+            if (definition.GeneratedVirtual) VirtualColumnType(type.Type, type.Domain, definition.Name);
             return ColumnCollation(pending, new(definition.Name, type, definition.NotNull), definition.Collation, meter) with
-                { IntervalFields = type.IntervalFields, Generated = definition.GeneratedText ?? throw new InvalidOperationException("missing generation text") };
+                { IntervalFields = type.IntervalFields, Generated = definition.GeneratedText ?? throw new InvalidOperationException("missing generation text"), Virtual = definition.GeneratedVirtual };
         }
         if (serialType is null && !definition.Identity) return WithDefault(ColumnCollation(pending, new(definition.Name, type, definition.NotNull), definition.Collation, meter), definition.Default, definition.DefaultText, meter, pending.Catalog);
         if (definition.Collation is not null) throw Errors.Type("COLLATE requires text or text[]");

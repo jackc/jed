@@ -153,9 +153,11 @@ internal sealed class PrivilegeDiscovery(Catalog catalog, Action<string, TablePr
             }
             return;
         }
+        // generated-columns.md §5.6: every virtual column of a table the statement writes counts.
+        foreach (var column in table!.Columns) if (column.Virtual && column.Generated is { } expansion) Stored(expansion, visible, depth);
         if (statement is DeleteSyntax) return;
-        foreach (var check in table!.Checks ?? []) Stored(check.Expression, visible, depth);
-        foreach (var column in table.Columns) if (column.Generated is { } generation) Stored(generation, visible, depth);
+        foreach (var check in table.Checks ?? []) Stored(check.Expression, visible, depth);
+        foreach (var column in table.Columns) if (!column.Virtual && column.Generated is { } generation) Stored(generation, visible, depth);
         var assignedDefaults = statement switch
         {
             UpdateSyntax update => update.Assignments.Where(item => item.Value.Op == "default").Select(item => item.Column).ToHashSet(StringComparer.Ordinal),
@@ -292,7 +294,11 @@ internal sealed class PrivilegeDiscovery(Catalog catalog, Action<string, TablePr
                 if (view is null && !found.Local.Tables.Any(item => item.Name == found.Name) && !CatalogRelations.IsCatalogName(table.Name))
                     throw new SqlException(SqlStates.UndefinedTable, "table does not exist: " + found.Name);
                 if (tables) tableCheck(found.Key, TablePrivileges.Select);
-                if (view is not null) Expand(view, found.Local, visible, tables && view.SecurityInvoker, depth); break;
+                if (view is not null) Expand(view, found.Local, visible, tables && view.SecurityInvoker, depth);
+                // §5.6: a read of a table needs EXECUTE on what its virtual columns call.
+                else if (found.Local.Tables.FirstOrDefault(item => item.Name == found.Name) is { } read)
+                    foreach (var column in read.Columns) if (column.Virtual && column.Generated is { } expansion) Stored(expansion, visible, depth);
+                break;
             case LateralRelation lateral: Relation(lateral.Source, visible, tables, depth); break;
             case AliasedRelation alias: Relation(alias.Source, visible, tables, depth); break;
             case GroupedRelation group: Relation(group.Source, visible, tables, depth); break;

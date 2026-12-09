@@ -11,6 +11,8 @@ internal sealed record CatalogColumn(string Name, TypeSpec Type, bool NotNull = 
     // generated-columns.md §6: a stored generated column's canonical expression text.
     // It is not a default; no default-applying path reads it.
     internal string? Generated { get; init; }
+    // §5: a virtual generated column (format v62 flag bit 0); its slot is always NULL.
+    internal bool Virtual { get; init; }
 }
 internal sealed record CatalogHostDependency(string Name, byte[] Arguments, byte Result, string Component, uint Version);
 internal sealed record CatalogCheck(string Name, string Expression, CatalogHostDependency[]? HostDependencies = null);

@@ -187,7 +187,7 @@ internal sealed class Parameters
                 }
                 if (insert.Conflict is { } conflict)
                 {
-                    var columns = insert.ViewBinding?.Conflict ?? StatementExecution.Columns(table, insert.Alias).Concat(table.Columns.Select(column => new BoundColumn(column.Name, column.Type.Type, "excluded", Hidden: true, Collation: CollationRules.Collatable(column.Type.Type) ? new(Name: column.Collation ?? "C", Table: column.CollationData) : null, WholeRow: false))).ToArray();
+                    var columns = insert.ViewBinding?.Conflict ?? StatementExecution.Columns(table, insert.Alias).Concat(StatementExecution.PseudoColumns(table, "excluded", false)).ToArray();
                     var conflictBinder = new SubqueryBinder(columns, database, snapshot, pending, catalog, meter, token, scope);
                     foreach (var assignment in conflict.Assignments ?? []) Assign(assignment.Value, table.Columns.FirstOrDefault(column => column.Name == assignment.Column) ?? throw new SqlException(SqlStates.UndefinedColumn, "column does not exist"), conflictBinder);
                     if (conflict.Filter is { } filter) _ = Resolve.Expr(conflictBinder.Bind(filter), SqlType.Boolean);

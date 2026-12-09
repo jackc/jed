@@ -117,7 +117,7 @@ internal static partial class Evaluate
             meter.Guard();
             return Binary(expression, left, right, meter);
         }
-        if (expression.Op is "stable_date" or "extract" or "cast" or "bpchar_padded" or "is_boolean" or "is_null" or "is_not_null" or "not" or "neg")
+        if (expression.Op is "stable_date" or "extract" or "cast" or "bpchar_padded" or "assign_coerce" or "is_boolean" or "is_null" or "is_not_null" or "not" or "neg")
         {
             var value = await ExprAsync(expression.Args[0], meter, row: row).ConfigureAwait(false);
             meter.Guard();

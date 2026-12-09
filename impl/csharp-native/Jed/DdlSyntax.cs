@@ -146,7 +146,7 @@ internal sealed partial class Parser
     {
         var name = Name(); var type = TypeName(); var notNull = false; var primary = false;
         Expression? value = null; string? defaultText = null; var identity = false; var always = false; SequenceOptions? sequence = null; string? collation = null;
-        Expression? generated = null; string? generatedText = null;
+        Expression? generated = null; string? generatedText = null; var generatedVirtual = false;
         while (true)
         {
             if (Eat("collate")) { if (collation is not null) throw Errors.Syntax("multiple column collations"); collation = Name(); }
@@ -167,7 +167,9 @@ internal sealed partial class Parser
                     // generated-columns.md §1: GENERATED ALWAYS AS (expr) STORED.
                     if (!generatedAlways) throw Errors.Syntax("for a generated column, GENERATED ALWAYS must be specified");
                     Expect("("); var (expression, text) = CapturedExpression(); Expect(")");
-                    if (Eat("virtual") || !Eat("stored")) throw new SqlException(SqlStates.FeatureNotSupported, "virtual generated columns are not supported");
+                    // §1: the bare form is VIRTUAL, PostgreSQL 18's default.
+                    var isVirtual = !Eat("stored"); if (isVirtual) Eat("virtual");
+                    generatedVirtual = isVirtual;
                     if (generated is not null) throw Errors.Syntax($"multiple generation clauses specified for column \"{name}\"");
                     if (value is not null) throw Errors.Syntax($"both default and generation expression specified for column \"{name}\"");
                     if (identity) throw Errors.Syntax($"both identity and generation expression specified for column \"{name}\"");
@@ -187,7 +189,7 @@ internal sealed partial class Parser
             else if (Is("check") || Is("unique") || Is("constraint") || Is("references")) constraints.Add(ReadConstraint(name));
             else break;
         }
-        return new(name, type, notNull, false, value, defaultText, identity, always, sequence, collation) { Generated = generated, GeneratedText = generatedText };
+        return new(name, type, notNull, false, value, defaultText, identity, always, sequence, collation) { Generated = generated, GeneratedText = generatedText, GeneratedVirtual = generatedVirtual };
     }
     private ConstraintSyntax ReadConstraint(string? column)
     {

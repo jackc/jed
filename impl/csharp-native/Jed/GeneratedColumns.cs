@@ -69,6 +69,22 @@ internal static partial class StatementExecution
             }
             foreach (var argument in node.Args) Narrowings(argument);
         }
+        if (column.Virtual)
+        {
+            void Security(Resolved node)
+            {
+                if (node.HostFunction is not null) throw new SqlException(SqlStates.FeatureNotSupported, "generation expression uses user-defined function");
+                foreach (var argument in node.Args) Security(argument);
+            }
+            Security(resolved);
+            foreach (var node in ExpressionNodes(bound))
+            {
+                if (node.Op == "name" && Array.FindIndex(table.Columns, item => item.Name == node.Text.Split('.')[^1]) is var index && index >= 0 && UserDefined(table.Columns[index].Type.Type, table.Columns[index].Type.Domain) ||
+                    node.Op == "bound" && node.Binding is { Op: "column" } binding && UserDefined(table.Columns[binding.Slot].Type.Type, table.Columns[binding.Slot].Type.Domain) ||
+                    node.Op == "cast" && node.Type is { } target && UserDefined(target.Type, target.Domain))
+                    throw new SqlException(SqlStates.FeatureNotSupported, "generation expression uses user-defined type");
+            }
+        }
         Narrowings(resolved);
         if (resolved.Type != SqlType.Unknown && !CanAssignGeneration(resolved.Type, column.Type.Type))
             throw new SqlException(SqlStates.DatatypeMismatch, $"column \"{column.Name}\" is of type {column.Type.Type.Name()} but default expression is of type {resolved.Type.Name()}");
@@ -113,7 +129,7 @@ internal static partial class StatementExecution
         var result = new List<int>();
         for (var i = 0; i < table.Columns.Length; i++)
         {
-            if (table.Columns[i].Generated is not { } text) continue;
+            if (table.Columns[i].Generated is not { } text || table.Columns[i].Virtual) continue;
             if (assigned is null || GenerationReferences(StoredExpression(text), table, assigned)) result.Add(i);
         }
         return result.ToArray();
@@ -135,5 +151,31 @@ internal static partial class StatementExecution
     {
         if (!HasGenerated(table)) return;
         GenerateColumns(table, row, meter, catalog, RecomputedColumns(table, assigned));
+    }
+}
+
+internal static partial class StatementExecution
+{
+    // §2.1: a virtual column may not have a user-defined type (PostgreSQL's CheckAttributeType walk).
+    private static void VirtualColumnType(SqlType type, DomainUse? domain, string name)
+    {
+        if (domain is { Element: false }) throw new SqlException(SqlStates.FeatureNotSupported, $"virtual generated column \"{name}\" cannot have a domain type");
+        if (type.Kind == SqlKind.Array) { VirtualColumnType(type.Element!, domain is { Element: true } ? domain with { Element = false } : null, name); return; }
+        if (type.Kind == SqlKind.Range) { VirtualColumnType(type.Element!, null, name); return; }
+        if (type.Kind == SqlKind.Composite) foreach (var field in type.Fields) VirtualColumnType(field.Type, field.Domain, field.Name);
+        if (type.Kind is SqlKind.Composite or SqlKind.Enum)
+            throw new SqlException(SqlStates.FeatureNotSupported, $"virtual generated column \"{name}\" cannot have a user-defined type");
+    }
+    private static bool UserDefined(SqlType type, DomainUse? domain) => domain is not null || type.Kind is SqlKind.Composite or SqlKind.Enum ||
+        type.Kind is SqlKind.Array or SqlKind.Range && UserDefined(type.Element!, null);
+
+    // §2.2: the persisted uses a virtual column may not have.
+    private static bool UsesVirtual(CatalogTable table, IEnumerable<int> ordinals, params Expression?[] expressions) =>
+        ordinals.Any(ordinal => ordinal >= 0 && table.Columns[ordinal].Virtual) ||
+        expressions.Any(expression => expression is not null && ExpressionNodes(expression).Any(node => node.Op == "name" &&
+            Array.FindIndex(table.Columns, column => column.Name == node.Text.Split('.')[^1]) is var index && index >= 0 && table.Columns[index].Virtual));
+    private static void RejectVirtual(CatalogTable table, IEnumerable<int> ordinals, string what, params Expression?[] expressions)
+    {
+        if (UsesVirtual(table, ordinals, expressions)) throw new SqlException(SqlStates.FeatureNotSupported, $"{what} on virtual generated columns are not supported");
     }
 }

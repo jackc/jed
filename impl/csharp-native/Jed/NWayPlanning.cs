@@ -78,6 +78,8 @@ internal static class NWayPlanning
                 if (leftFields.Length == 0 || rightFields.Length == 0) throw new SqlException(SqlStates.UndefinedColumn, "USING column missing from input");
                 if (leftFields.Length != 1 || rightFields.Length != 1) throw new SqlException(SqlStates.AmbiguousColumn, "ambiguous USING column");
                 var leftField = leftFields[0]; var rightField = rightFields[0];
+                if (leftField.Virtual is not null || rightField.Virtual is not null)
+                    throw new SqlException(SqlStates.FeatureNotSupported, $"a USING or NATURAL join on virtual generated column \"{name}\" is not supported yet");
                 var common = Resolve.Common(leftField.Type, rightField.Type);
                 var equal = new Resolved("=", SqlType.Boolean, default, [leftField.Projection!, rightField.Projection!]);
                 authored = authored is null ? equal : new("and", SqlType.Boolean, default, [authored, equal]);

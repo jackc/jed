@@ -18,7 +18,7 @@ internal static partial class StatementExecution
         var source = new object();
         return table.Columns.Select((c, i) => new BoundColumn(c.Name, c.Type.Type, alias ?? table.Name,
             BaseSource: source, PrimaryKey: table.PrimaryKey.Contains(i), RowName: c.Name, NotNull: c.NotNull || table.PrimaryKey.Contains(i),
-            Collation: CollationRules.Collatable(c.Type.Type) ? new(Name: c.Collation ?? "C", Table: c.CollationData) : null)).ToArray();
+            Collation: CollationRules.Collatable(c.Type.Type) ? new(Name: c.Collation ?? "C", Table: c.CollationData) : null) { Virtual = c.Virtual ? new(table, i) : null }).ToArray();
     }
     private static int ColumnIndex(CatalogTable table, string name)
     {
@@ -232,9 +232,17 @@ internal static partial class StatementExecution
             throw new SqlException(SqlStates.DuplicateAlias, "RETURNING aliases collide");
         var old = aliases?.Old ?? (table.Name == "old" || aliases?.New == "old" ? null : "old");
         var current = aliases?.New ?? (table.Name == "new" || aliases?.Old == "new" ? null : "new");
-        return Columns(table)
-            .Concat(table.Columns.Select(column => new BoundColumn(column.Name, column.Type.Type, old, Hidden: true, Collation: CollationRules.Collatable(column.Type.Type) ? new(Name: column.Collation ?? "C", Table: column.CollationData) : null, WholeRow: false)))
-            .Concat(table.Columns.Select(column => new BoundColumn(column.Name, column.Type.Type, current, Hidden: true, Collation: CollationRules.Collatable(column.Type.Type) ? new(Name: column.Collation ?? "C", Table: column.CollationData) : null, WholeRow: false))).ToArray();
+        // generated-columns.md §5.3: old and new are NULL-extendable pseudo-relations.
+        return Columns(table).Concat(PseudoColumns(table, old, true)).Concat(PseudoColumns(table, current, true)).ToArray();
+    }
+    // A hidden pseudo-relation over a table's row (RETURNING old/new, ON CONFLICT excluded).
+    internal static BoundColumn[] PseudoColumns(CatalogTable table, string? qualifier, bool nullExtended)
+    {
+        var source = new object();
+        return table.Columns.Select((column, i) => new BoundColumn(column.Name, column.Type.Type, qualifier, Hidden: true, BaseSource: source, RowName: column.Name,
+            NotNull: column.NotNull || table.PrimaryKey.Contains(i), NullExtended: nullExtended,
+            Collation: CollationRules.Collatable(column.Type.Type) ? new(Name: column.Collation ?? "C", Table: column.CollationData) : null, WholeRow: false)
+            { Virtual = column.Virtual ? new(table, i) : null }).ToArray();
     }
     internal static void ValidateReturning(SelectItem[] items)
     {
@@ -455,8 +463,14 @@ internal static partial class StatementExecution
     }
     private static void Validate(CatalogTable table, SqlValue[] row, Meter meter, Catalog catalog)
     {
+        BoundColumn[]? bound = null;
         for (var i = 0; i < row.Length; i++)
-            if (table.Columns[i].NotNull && row[i].IsNull) throw new SqlException(SqlStates.NotNullViolation, $"NULL column: {table.Columns[i].Name}");
+        {
+            if (!table.Columns[i].NotNull) continue;
+            // generated-columns.md §4.1: a virtual NOT NULL column evaluates its expansion over the row.
+            var value = table.Columns[i].Virtual ? Evaluate.Expr(Resolve.ExpandVirtual(bound ??= Columns(table), i, meter.Temporal), meter, row: row) : row[i];
+            if (value.IsNull) throw new SqlException(SqlStates.NotNullViolation, $"NULL column: {table.Columns[i].Name}");
+        }
         foreach (var check in table.Checks ?? [])
         {
             var expression = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(check.Expression), catalog, meter.Temporal), Columns(table)));

@@ -31,6 +31,8 @@ internal sealed record BoundColumn(string Name, SqlType Type, string? Qualifier 
 {
     // types.md §5: the output column is a bare string literal (a set operation adapts it).
     internal Resolved? Literal { get; init; }
+    // generated-columns.md §5: a virtual generated column, expanded wherever it binds.
+    internal VirtualColumn? Virtual { get; init; }
 }
 
 internal static partial class Resolve
@@ -72,7 +74,8 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             {
                 var column = columns[slot];
                 if (column.Outer is null && !column.RecursiveHidden && (item.Expression.Text.Length == 0 ? !column.Hidden : item.Expression.Text == column.Qualifier))
-                    expanded.Add(new(new("bound", column.Name, [], Binding: column.Projection is { } projection ? projection with { Collation = column.Collation } : new("column", column.Type, default, [], Slot: slot, Collation: column.Collation)), null));
+                    expanded.Add(new(new("bound", column.Name, [], Binding: column.Virtual is not null ? ExpandVirtual(columns, slot, item.Expression.Context) :
+                        column.Projection is { } projection ? projection with { Collation = column.Collation } : new("column", column.Type, default, [], Slot: slot, Collation: column.Collation)), null));
             }
         }
         syntax = syntax with { Items = expanded.Select(i => i with { Expression = Bind(i.Expression, columns) }).ToArray(),
@@ -148,6 +151,8 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             if (matches[0].column.LateralForbidden) throw new SqlException(SqlStates.InvalidColumnReference, "LATERAL reference requires an inner or left join");
             if (matches.Length > 1) throw new SqlException(SqlStates.AmbiguousColumn, $"ambiguous column: {expression.Text}");
             var selected = matches[0];
+            if (selected.column.Virtual is not null)
+                return expression with { Op = "bound", Binding = ExpandVirtual(columns, selected.slot, expression.Context) };
             var binding = selected.column.Projection is { } projection ? projection with { Collation = selected.column.Collation } : (selected.column.Outer is { } outer
                 ? new("outer", selected.column.Type, default, [], Outer: outer, Collation: selected.column.Collation)
                 : new Resolved("column", selected.column.Type, default, [], Slot: selected.slot, Collation: selected.column.Collation));
@@ -261,7 +266,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 }
                 results.Add(expression.Args[^1]);
                 // bpchar.md §5: CASE considers its ELSE result first.
-                var rotated = Unify(results.Skip(results.Count - 1).Concat(results.Take(results.Count - 1)).ToArray(), adaptFloatLiterals: false);
+                var rotated = Unify(results.Skip(results.Count - 1).Concat(results.Take(results.Count - 1)).ToArray(), adaptFloatLiterals: false, commonSite: true);
                 var unified = rotated.Skip(1).Append(rotated[0]).ToArray();
                 for (var i = 0; i < unified.Length - 1; i++) args[i * 2 + 1] = unified[i];
                 args[^1] = unified[^1];
@@ -475,7 +480,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         if (left.IsFloat() && right.IsFloat()) return SqlType.F64;
         throw Errors.Type($"incompatible operands: {left.Name()} and {right.Name()}");
     }
-    internal static Resolved[] Unify(Expression[] expressions, bool adaptFloatLiterals = true)
+    internal static Resolved[] Unify(Expression[] expressions, bool adaptFloatLiterals = true, bool commonSite = false)
     {
         var cache = new Resolved?[expressions.Length];
         var common = SqlType.Unknown;
@@ -485,6 +490,11 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             if (Adaptable(expressions[i])) continue;
             cache[i] = Expr(expressions[i]); common = Common(common, cache[i]!.Type);
         }
+        // grammar.md §23/§25: at a common-type site a bare integer literal keeps its natural width
+        // (i64) and a decimal literal is decimal; beside a float they adapt.
+        if (commonSite && (common == SqlType.Unknown || common.IsInteger() || common == SqlType.Decimal))
+            foreach (var expression in expressions)
+                if (NumericLiteral(expression) is { } natural) common = Common(common, natural);
         if (common == SqlType.Unknown && expressions.Any(expression => expression.Op == "text")) common = SqlType.Text;
         var values = expressions.Select((expression, index) => cache[index] ?? Expr(expression, !adaptFloatLiterals && common.IsFloat() && expression.Op is "integer" or "decimal" ? SqlType.Unknown : common)).ToArray();
         common = values.Aggregate(common, (type, value) => Common(type, value.Type));
@@ -494,6 +504,12 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             ? CollationRules.Derive(new Resolved("cast", common, default, [v], Target: new(common)))
             : Node(v.Type == SqlType.F32 && common == SqlType.F64 ? "float_widen" : "promote", common, v)).ToArray();
     }
+    private static SqlType? NumericLiteral(Expression expression) => expression.Op switch
+    {
+        "integer" => SqlType.I64, "decimal" => SqlType.Decimal,
+        "neg" or "pos" when expression.Args.Length == 1 => NumericLiteral(expression.Args[0]),
+        _ => null
+    };
     private static void BooleanOperand(Resolved value)
     {
         if (value.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("logical operation requires boolean operands");
