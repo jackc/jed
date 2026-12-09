@@ -4071,7 +4071,8 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         _ -> False
       laneKeyOk = case keyExprs of
         [] -> True
-        [k] -> isInteger (exType k) && (bareColumn k || discardSafe k)
+        -- an integer layout class: the integers and the temporal types (layout-classes.md §3)
+        [k] -> (isInteger (exType k) || tKind (exType k) `elem` [KDate, KTime, KTimestamp, KTimestamptz]) && (bareColumn k || discardSafe k)
         _ -> False
       laneShape = isNothing joinChoice && isJust (relTable rel) && laneBound && length setMembers == 1 && null groupingArgs && laneKeyOk
         && not (selDistinct sel) && null (selDistinctOn sel) && isNothing winStage && not (null specs) && all laneSpecOk specs && not contradiction
