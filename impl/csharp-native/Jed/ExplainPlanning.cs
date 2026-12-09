@@ -292,7 +292,7 @@ internal static class ExplainPlanning
             var rows = Math.Min(node.EstimatedRows, node.Table is { } table && node.Catalog is { } catalog ? Estimate.Rows(table, catalog, predicate) : Estimate.Rows(node.LogicalRows, predicate));
             filter = node = new("Filter", Predicate(predicate, meter.Explain!.Verbose) + (plan.Empty ? "; contradiction" : ""), rows,
                 Estimate.Add(Uncorrelated([predicate]), Estimate.Add(node.EstimatedCost, Estimate.Multiply(node.EstimatedRows, Expressions([predicate])))), node);
-            var hidden = Subqueries(predicate).Where(cell => !cell.IsCorrelated).Distinct().ToArray();
+            var hidden = Subqueries(predicate).Where(cell => !cell.IsCorrelated && cell.KeyBound).Distinct().ToArray();
             filter.HiddenActual = () => hidden.Aggregate(0L, (cost, cell) => Estimate.Add(cost, cell.Plan?.ActualCost ?? 0));
         }
         if (plan.Group is { } group)

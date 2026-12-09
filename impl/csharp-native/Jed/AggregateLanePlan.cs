@@ -26,6 +26,16 @@ internal static class AggregateLanePlan
             var points = scalar && left == right || AccessConstant.NumericFamilies(left, right);
             return !points && DiscardSafe(expression.Args[0]);
         }
+        // cost.md §6.1: a lazy uncorrelated subquery with a discard-safe body; an attempt
+        // that is discarded forgets it (Attempt.Forget).
+        if (expression.Op == "initplan" && expression.Subquery is { Lazy: true, AttemptSafe: true }) return true;
+        if (expression.Op == "in_init" && expression.Subquery is { Lazy: true, AttemptSafe: true } lazy)
+        {
+            var left = expression.Args[0].Type; var right = lazy.RowType;
+            var scalar = left.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Unknown);
+            var points = scalar && left == right || AccessConstant.NumericFamilies(left, right);
+            return !points && DiscardSafe(expression.Args[0]);
+        }
         if (expression.HostFunction is not null || expression.Subquery is not null || expression.Outer is not null ||
             expression.Regex is not null || expression.Similar is not null || expression.Json is not null) return false;
         if (expression.Op == "column") return true;

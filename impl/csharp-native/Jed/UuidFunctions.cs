@@ -60,7 +60,7 @@ internal static class UuidFunctions
         }
         if (name == "uuidv7")
         {
-            var micros = meter.Temporal.StatementMicros;
+            var micros = meter.Temporal.UuidMicros;
             if (args.Length != 0) micros = TemporalExpression.Binary("+", SqlValue.Timestamp(micros, true), args[0], SqlType.Timestamptz, meter).AsTimestamp();
             if (micros < 0 || micros / 1000 >= 1L << 48)
                 throw new SqlException(SqlStates.DatetimeFieldOverflow, "UUID timestamp outside its 48-bit millisecond range");

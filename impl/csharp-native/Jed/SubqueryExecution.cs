@@ -30,12 +30,35 @@ internal sealed class SubqueryCell(PreparedRelation source, string mode, OuterFr
     internal OuterFrame[] Dependencies => source.Dependencies ?? [];
     internal bool IsCorrelated => Dependencies.Length != 0;
     internal bool Initialized { get; private set; }
+    // grammar.md §26: an uncorrelated subquery runs at most once, on first use. A key-bound
+    // source (col IN / = ANY (SELECT …) reached from a WHERE or ON root through AND / OR) runs
+    // when its block is set up, since a key bound reads its values.
+    internal bool KeyBound { get; set; }
+    internal bool Lazy => !IsCorrelated && !PerRow && !KeyBound;
+    internal bool AttemptSafe { get; init; }
+    // cost.md §6.1: a discarded lane attempt forgets a subquery it ran.
+    internal void Forget()
+    {
+        if (!Initialized || !Lazy) return;
+        meter.Memory.Release(heldBytes); heldBytes = 0; Values.Clear(); Value = default; Initialized = false;
+    }
     internal async ValueTask Initialize()
     {
-        if (Initialized) return;
+        if (Initialized || Lazy) return;
         if (source.InitializeConstants is { } constants) await constants().ConfigureAwait(false);
         if (IsCorrelated || PerRow) return;
         await Read().ConfigureAwait(false); Initialized = true;
+    }
+    internal async ValueTask EnsureAsync()
+    {
+        if (Initialized || IsCorrelated || PerRow) return;
+        await Read().ConfigureAwait(false); Initialized = true;
+    }
+    internal void Ensure()
+    {
+        if (Initialized || IsCorrelated || PerRow) return;
+        var pending = EnsureAsync();
+        if (!pending.IsCompleted) pending.AsTask().GetAwaiter().GetResult(); else pending.GetAwaiter().GetResult();
     }
     internal async ValueTask Execute(SqlValue[]? row)
     {
@@ -69,6 +92,33 @@ internal sealed class SubqueryCell(PreparedRelation source, string mode, OuterFr
 
 internal static class SubqueryExecution
 {
+    // cost.md §3 "Key-bound sources run when the block is set up": an uncorrelated
+    // col IN / = ANY (SELECT …) over a bare column with point-capable types, reached from a
+    // WHERE or ON root through AND / OR alone.
+    internal static Resolved? MarkKeyBound(Resolved? root)
+    {
+        if (root is null) return root;
+        if (root.Op is "and" or "or") { foreach (var argument in root.Args) MarkKeyBound(argument); return root; }
+        if (!(root.Op == "in_init" && root.Text != "not" || root.Op == "quantified_init" && root.Text == "= any")) return root;
+        var left = root.Args[0].Op == "collate" ? root.Args[0].Args[0] : root.Args[0];
+        if (left.Op != "column" || root.Subquery is not { IsCorrelated: false } cell || !PointCapable(left.Type, cell.RowType)) return root;
+        cell.KeyBound = true;
+        return root;
+    }
+    // cost.md "Subqueries": a subquery an unmetered evaluation (an ordered-set direct
+    // argument) reaches still charges the statement, so it runs before the suppression.
+    internal static async ValueTask EnsureLazy(Resolved expression)
+    {
+        if (expression.Subquery is { Lazy: true } cell) await cell.EnsureAsync().ConfigureAwait(false);
+        foreach (var argument in expression.Args) await EnsureLazy(argument).ConfigureAwait(false);
+    }
+    // memory.md §5.4 "Folded membership lists".
+    private static bool PointCapable(SqlType left, SqlType right)
+    {
+        static bool Scalar(SqlType type) => type.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Unknown);
+        static bool Numeric(SqlType type) => type.IsInteger() || type == SqlType.Decimal;
+        return Scalar(left) && Scalar(right) && (left.Kind == right.Kind || Numeric(left) && Numeric(right) && !(left == SqlType.Decimal && right == SqlType.Decimal));
+    }
     internal static Expression Bind(Expression expression, OuterFrame frame, Database database, DatabaseSnapshot snapshot, PendingDatabase? pending,
         Catalog catalog, Meter meter, CancellationToken cancellationToken, QueryScope? scope, List<SubqueryCell> cells)
     {
@@ -81,7 +131,7 @@ internal static class SubqueryExecution
             var arity = rowValued ? int.Parse(expression.Text[4..], System.Globalization.CultureInfo.InvariantCulture) : 1;
             if (expression.Op != "exists" && source.Columns.Length != arity) throw Errors.Syntax("subquery column count does not match operand");
             var mode = expression.Op == "exists" ? "exists" : expression.Op == "subquery_set" ? "set" : "scalar";
-            var cell = new SubqueryCell(source, mode, frame, referenced.ToArray(), meter, rowValued); cells.Add(cell);
+            var cell = new SubqueryCell(source, mode, frame, referenced.ToArray(), meter, rowValued) { AttemptSafe = AttemptSafety.Safe(body) }; cells.Add(cell);
             return expression with { Op = "initplan", Binding = new(cell.IsCorrelated ? "correlated" : "initplan", mode == "exists" ? SqlType.Boolean : cell.RowType, default, [],
                 Text: expression.Text.StartsWith("query:", StringComparison.Ordinal) ? expression.Text : "", Subquery: cell,
                 Collation: mode != "exists" && !rowValued && source.Columns.Length == 1 ? source.Columns[0].Collation?.Implicit() : null), Query = null };
@@ -148,13 +198,15 @@ internal static class SubqueryExecution
     }
     internal static SqlValue In(Resolved expression, Meter meter, SqlValue[]? row)
     {
+        expression.Subquery!.Ensure();
         meter.Charge(Costs.OperatorEval);
         return Negate(Membership(Evaluate.Expr(expression.Args[0], meter, row: row), expression.Subquery!.Values, meter), expression.Text == "not");
     }
     internal static async ValueTask<SqlValue> InAsync(Resolved expression, Meter meter, SqlValue[]? row, bool correlated = false)
     {
-        if (!correlated) meter.Charge(Costs.OperatorEval);
         var cell = expression.Subquery!;
+        if (!correlated) await cell.EnsureAsync().ConfigureAwait(false);
+        if (!correlated) meter.Charge(Costs.OperatorEval);
         try
         {
             if (cell.PerRow && !correlated) await cell.Execute(row).ConfigureAwait(false);

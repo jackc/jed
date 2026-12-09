@@ -306,7 +306,7 @@ internal static partial class Corpus
                 if (cost is not null) transcript("cost", record.Sql, (rows?.Cost ?? failure?.Cost ?? 0).ToString(CultureInfo.InvariantCulture));
                 return;
             }
-            Equal(expected.Length, actual.Length, "value count");
+            if (expected.Length != actual.Length) throw new InvalidDataException($"value count: expected {expected.Length}, got {actual.Length}: {string.Join(" | ", actual)}");
             for (var i = 0; i < expected.Length; i++)
                 if (expected[i] != actual[i] && !(fields[1][i % fields[1].Length] == 'R' && RealEqual(expected[i], actual[i])))
                     throw new InvalidDataException($"values: cell {i}: expected {expected[i]}, got {actual[i]}");

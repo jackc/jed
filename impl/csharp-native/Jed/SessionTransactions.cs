@@ -19,7 +19,7 @@ public sealed partial class Session
         {
             var pending = transaction; var read = readTransaction;
             var rollback = control.Operation == "rollback" || transactionFailed;
-            transaction = null; readTransaction = null;
+            transaction = null; readTransaction = null; transactionClock = null;
             try
             {
                 if (pending is not null && control.Operation == "commit" && !transactionFailed)

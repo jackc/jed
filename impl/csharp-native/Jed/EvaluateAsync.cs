@@ -35,6 +35,7 @@ internal static partial class Evaluate
         if (expression.Op == "collate") return await ExprAsync(expression.Args[0], meter, filter, row).ConfigureAwait(false);
         if (expression.Op == "domain") return DomainPlan.Coerce(expression, await ExprAsync(expression.Args[0], meter, row: row).ConfigureAwait(false), meter);
         if (expression.Op == "in_init") return await SubqueryExecution.InAsync(expression, meter, row).ConfigureAwait(false);
+        if (expression.Op == "initplan") { await expression.Subquery!.EnsureAsync().ConfigureAwait(false); return expression.Subquery.Value; }
         if (expression.Op is "promote") return TemporalText.Cast(await ExprAsync(expression.Args[0], meter, row: row).ConfigureAwait(false), expression.Type, meter);
         if (expression.Op == "in_list")
         {
@@ -62,6 +63,7 @@ internal static partial class Evaluate
             try
             {
                 if (expression.Op == "quantified_correlated" || expression.Subquery!.PerRow) { meter.Guard(); await expression.Subquery!.Execute(row).ConfigureAwait(false); }
+                else await expression.Subquery.EnsureAsync().ConfigureAwait(false);
                 var input = await ExprAsync(expression.Args[0], meter, row: row).ConfigureAwait(false);
                 return OpenOperators.QuantifiedValues(expression.Text, input, expression.Subquery!.Values, meter, expression.Collation);
             }

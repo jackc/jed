@@ -174,7 +174,7 @@ public sealed partial class Session
         {
             var scope = domainTransaction; var lease = domainTransactionLease;
             var rollback = control.Operation == "rollback" || transactionFailed;
-            domainTransaction = null; domainTransactionLease = null;
+            domainTransaction = null; domainTransactionLease = null; transactionClock = null;
             try
             {
                 if (!rollback && scope is not null)

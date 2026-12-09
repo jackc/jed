@@ -330,6 +330,9 @@ internal static class QueryExecution
     {
         meter.Guard();
         var mark = meter.Mark();
+        var pendingCells = new List<SubqueryCell>();
+        void Collect(Resolved node) { if (node.Subquery is { Lazy: true, Initialized: false } cell && !pendingCells.Contains(cell)) pendingCells.Add(cell); foreach (var argument in node.Args) Collect(argument); }
+        _ = PlanTransform.Map(plan, expression => { Collect(expression); return expression; });
         var attempt = new AggregateLanePlan.Attempt(meter);
         var execution = SelectCore(plan, source, meter, token, sourceMemory, eagerInput, transferIdentity, attempt).GetAsyncEnumerator(token);
         var retry = false;
@@ -351,6 +354,7 @@ internal static class QueryExecution
         }
         finally { await execution.DisposeAsync().ConfigureAwait(false); }
         if (!retry) yield break;
+        foreach (var cell in pendingCells) cell.Forget();
         meter.Rewind(mark);
         await foreach (var row in SelectCore(plan with { AggregateLane = false }, source, meter, token, sourceMemory, eagerInput, transferIdentity).ConfigureAwait(false)) yield return row;
     }

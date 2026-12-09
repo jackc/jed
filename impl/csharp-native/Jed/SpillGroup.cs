@@ -151,6 +151,7 @@ internal static class SpillGroup
                 for (var i = 0; i < plan.Aggregates.Length; i++)
                 {
                     var aggregate = plan.Aggregates[i]; var direct = new SqlValue[aggregate.Direct?.Length ?? 0];
+                    foreach (var argument in aggregate.Direct ?? []) await SubqueryExecution.EnsureLazy(argument).ConfigureAwait(false);
                     using (meter.SuppressCost()) for (var d = 0; d < direct.Length; d++) direct[d] = await Evaluate.ExprAsync(aggregate.Direct![d], meter, row: row).ConfigureAwait(false);
                     row[aggregateStart + i] = await collections.Result(entry.Value.Ordinal, i, aggregate, group.Folds[i], direct, token).ConfigureAwait(false);
                 }

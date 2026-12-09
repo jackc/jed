@@ -66,7 +66,7 @@ internal static class NWayPlanning
             var leftColumns = outputColumns.Where(InItem).ToArray();
             var visible = leftColumns.Concat(rightColumns).ToArray();
             var onColumns = visible;
-            var authored = edgeSyntax.On is null ? null : ConstantFold.Fold(Resolve.Expr(Resolve.Bind(edgeSyntax.On, onColumns.Concat(scope?.OuterColumns ?? []).ToArray())));
+            var authored = edgeSyntax.On is null ? null : SubqueryExecution.MarkKeyBound(ConstantFold.Fold(Resolve.Expr(Resolve.Bind(edgeSyntax.On, onColumns.Concat(scope?.OuterColumns ?? []).ToArray()))));
             var usingNames = edgeSyntax.Natural ? leftColumns.Where(column => !column.Hidden && rightColumns.Any(right => !right.Hidden && right.Name == column.Name))
                 .Select(column => column.Name).Distinct(StringComparer.Ordinal).ToArray() : edgeSyntax.Using ?? [];
             if (usingNames.Distinct(StringComparer.Ordinal).Count() != usingNames.Length) throw new SqlException(SqlStates.DuplicateColumn, "duplicate USING column");

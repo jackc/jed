@@ -180,6 +180,7 @@ internal static class GroupExecution
                 if (fold.Ordered is { } ordered)
                 {
                     var direct = new SqlValue[aggregate.Direct!.Length];
+                    foreach (var argument in aggregate.Direct) await SubqueryExecution.EnsureLazy(argument).ConfigureAwait(false);
                     using (meter.SuppressCost())
                         for (var d = 0; d < direct.Length; d++) direct[d] = await Evaluate.ExprAsync(aggregate.Direct[d], meter, row: row).ConfigureAwait(false);
                     row[aggregateStart + i] = ordered.Result(aggregate, direct, meter);

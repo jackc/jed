@@ -51,7 +51,7 @@ internal static partial class StatementExecution
         Resolved Condition(Expression expression, SubqueryBinder binding, bool reorder = true)
         {
             ValidateReturning([new(expression, null)]);
-            var value = Resolve.Expr(binding.Bind(expression), SqlType.Boolean);
+            var value = SubqueryExecution.MarkKeyBound(Resolve.Expr(binding.Bind(expression), SqlType.Boolean))!;
             if (value.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("MERGE condition requires boolean");
             return reorder ? PredicatePlan.Order(value)! : value;
         }

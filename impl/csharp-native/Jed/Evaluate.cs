@@ -8,7 +8,7 @@ internal static partial class Evaluate
         if (expression.Op == "column") return row is null ? throw new InvalidOperationException("column outside row") : row[expression.Slot];
         if (expression.Op == "constant") return expression.Constant;
         if (expression.Op == "outer") return expression.Outer!.Value;
-        if (expression.Op == "initplan") return expression.Subquery!.Value;
+        if (expression.Op == "initplan") { expression.Subquery!.Ensure(); return expression.Subquery.Value; }
         if (expression.Op == "in_init") return SubqueryExecution.In(expression, meter, row);
         if (expression.Op == "collate") return Expr(expression.Args[0], meter, filter, row);
         if (expression.Op == "domain") return DomainPlan.Coerce(expression, Expr(expression.Args[0], meter, row: row), meter);
@@ -22,6 +22,7 @@ internal static partial class Evaluate
             return HostFunctionExecution.Call(expression, arguments, meter, row);
         }
         if (expression.Op == "in_list") return LiteralMembership(expression, Expr(expression.Args[0], meter, row: row), meter);
+        if (expression.Op == "quantified_init") expression.Subquery!.Ensure();
         if (expression.Op == "quantified_init") return OpenOperators.QuantifiedValues(expression.Text, Expr(expression.Args[0], meter, row: row), expression.Subquery!.Values, meter, expression.Collation);
         if (expression.Op is "array" or "row" or "field" or "subscript") return OpenExpression.Evaluate(expression, meter, row);
         if (expression.Op == "float_widen") return Resolve.Cast(Expr(expression.Args[0], meter, row: row), expression.Type);

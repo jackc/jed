@@ -227,7 +227,7 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                 }).ToArray();
                 var cells = new List<SubqueryCell>(); var frame = new OuterFrame(inputColumns);
                 if (join.On is { } on && WindowResolve.Contains(on)) throw new SqlException(SqlStates.WindowingError, "window functions are not allowed in JOIN conditions");
-                var predicate = join.On is null ? null : ConstantFold.Fold(Resolve.Expr(Resolve.Bind(SubqueryExecution.Bind(join.On, frame, database, snapshot, pending, catalog, meter, cancellationToken, scope, cells), inputColumns.Concat(scope?.OuterColumns ?? []).ToArray())));
+                var predicate = join.On is null ? null : SubqueryExecution.MarkKeyBound(ConstantFold.Fold(Resolve.Expr(Resolve.Bind(SubqueryExecution.Bind(join.On, frame, database, snapshot, pending, catalog, meter, cancellationToken, scope, cells), inputColumns.Concat(scope?.OuterColumns ?? []).ToArray()))));
                 foreach (var pair in usingSlots)
                 {
                     var a = new Resolved("column", left.Columns[pair.Left].Type, default, [], Slot: pair.Left);
@@ -459,6 +459,7 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
             plan = Resolve.Select(query, input.Columns.Concat(scope?.OuterColumns ?? []).ToArray());
             preparedInput = input;
         }
+        SubqueryExecution.MarkKeyBound(plan.Filter);
         // A select-list or HAVING expression matching a GROUP BY key, or a DISTINCT ON key
         // matching an ORDER BY key, reads the first copy (cost.md "Subqueries"): the
         // matched copy's uncorrelated subquery never runs.

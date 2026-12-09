@@ -27,7 +27,14 @@ public sealed partial class Session : IAsyncDisposable
     private TimeZoneData? timeZones;
     private UnicodeData? unicodeData;
     internal UnicodeData? Unicode => unicodeData;
-    internal TemporalContext NewTemporalContext(QueryOptions? query = null) => new(query?.Clock ?? options.Clock ?? database?.Clock ?? Environment.ClockSource.NowMicroseconds, query?.TimeZone ?? options.TimeZone, timeZones, unicodeData, Environment);
+    // entropy.md §1: an open transaction shares one transaction clock; autocommit gets its own.
+    private TxClock? transactionClock;
+    private TxClock TransactionClock()
+    {
+        if (TransactionOpen) return transactionClock ??= new();
+        transactionClock = null; return new();
+    }
+    internal TemporalContext NewTemporalContext(QueryOptions? query = null) => new(query?.Clock ?? options.Clock ?? database?.Clock ?? Environment.ClockSource.NowMicroseconds, query?.TimeZone ?? options.TimeZone, timeZones, unicodeData, Environment, new ClockState(TransactionClock()));
 
     public Session(long lifetimeMaxCost = 0) : this(new SessionOptions { LifetimeMaxCost = lifetimeMaxCost }) { }
 
@@ -202,12 +209,13 @@ public sealed partial class Session : IAsyncDisposable
     {
         if (disposed) return;
         using var operation = Enter();
+        transactionClock = null;
         if (transaction is not null) { var pending = transaction; transaction = null; await database!.EndWriteAsync(pending).ConfigureAwait(false); }
         if (readTransaction is not null) { await readTransaction.DisposeAsync().ConfigureAwait(false); readTransaction = null; }
         savepoints.Clear();
         if (domainTransactionLease is not null)
         {
-            var lease = domainTransactionLease; domainTransactionLease = null; domainTransaction = null;
+            var lease = domainTransactionLease; domainTransactionLease = null; domainTransaction = null; transactionClock = null;
             try { await lease.ReleaseWriters().ConfigureAwait(false); }
             finally { await lease.DisposeAsync().ConfigureAwait(false); }
         }

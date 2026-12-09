@@ -20,17 +20,32 @@ public sealed record SessionOptions
     internal static long HostClock() => (TimeProvider.System.GetUtcNow().Ticks - DateTime.UnixEpoch.Ticks) / 10;
 }
 
-internal sealed class TemporalContext(Func<long> clock, string zone, TimeZoneData? data = null, UnicodeData? unicode = null, DatabaseEnvironment? environment = null)
+// entropy.md §1: the transaction clock, resolved on its transaction's first clock read.
+internal sealed class TxClock { internal long? Micros; }
+// One statement's clocks: its own statement clock and its transaction's clock.
+internal sealed class ClockState(TxClock transaction) { internal long? Statement; internal TxClock Transaction { get; } = transaction; }
+internal sealed class TemporalContext(Func<long> clock, string zone, TimeZoneData? data = null, UnicodeData? unicode = null, DatabaseEnvironment? environment = null, ClockState? clocks = null)
 {
+    private readonly ClockState clocks = clocks ?? new(new TxClock());
     internal DatabaseEnvironment? Environment { get; } = environment;
     internal UnicodeData? Unicode { get; } = unicode;
     internal TimeZoneData? Data => data;
     internal bool UsesSessionZone { get; private set; }
-    internal TemporalContext LiteralContext() => new(clock, Zone, data, Unicode, Environment);
-    private long? statementMicros;
+    internal TemporalContext LiteralContext() => new(clock, Zone, data, Unicode, Environment, clocks);
     internal string Zone { get; } = zone;
-    internal long StatementMicros => statementMicros ??= ClockMicros();
-    internal long ClockMicros() => TemporalValue.FiniteTimestamp(clock());
+    // The transaction clock: now(), CURRENT_DATE, LOCALTIME[STAMP], the clock-relative literals, age(x).
+    internal long StatementMicros => clocks.Transaction.Micros ?? Read(true);
+    // The statement clock: uuidv7.
+    internal long UuidMicros => clocks.Statement ?? Read(true);
+    // clock_timestamp(): every call reads the source.
+    internal long ClockMicros() => Read(false);
+    private long Read(bool statement)
+    {
+        var value = TemporalValue.FiniteTimestamp(clock());
+        clocks.Transaction.Micros ??= value;
+        if (statement) clocks.Statement ??= value;
+        return value;
+    }
     internal TimeZoneRule ResolveZone(string? name = null)
     { if (name is null) UsesSessionZone = true; return TimeZoneData.Resolve(name ?? Zone, data); }
     internal static int Offset(string zone) => TimeZoneData.Resolve(zone, null).OffsetAt(0).Seconds;
