@@ -266,6 +266,16 @@ module JedNative
 
   module HostEngine
     def host_registry = @environment ? @environment.host : HostRegistry::EMPTY
+
+    # A host aggregate in WHERE or ON is 42803 before any path (a streaming cursor included) would
+    # evaluate it as a scalar call.
+    def select(statement)
+      if statement.is_a?(Hash) && !host_registry.aggregates.empty? &&
+         [statement[:where], *(statement[:joins] || []).map { |join| join[:on] }].any? { |value| local_aggregate?(value) }
+        raise Error.new('42803', 'aggregate functions are not allowed in this clause')
+      end
+      super
+    end
     def host_type(name)
       return nil if name.nil?
       registry = host_registry
