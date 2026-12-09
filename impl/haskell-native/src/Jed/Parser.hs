@@ -2921,6 +2921,7 @@ typeName = do
       else do
         pr <- typeNumber
         when (pr < 0 && n1 `elem` ["timestamp", "timestamptz", "interval", "time"]) $ syntax "syntax error: temporal precision must be non-negative"
+        when (pr < 0 && n1 `elem` ["numeric", "decimal", "dec"]) $ failP (sqlError "22023" ("NUMERIC precision " ++ show pr ++ " must be between 1 and 1000"))
         second <- take' ","
         when (second && n1 `elem` ["timestamp", "timestamptz", "interval", "time"]) $ syntax "syntax error: temporal type accepts only one precision modifier"
         sc <- if second then typeNumber else pure 0

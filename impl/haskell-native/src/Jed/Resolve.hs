@@ -282,8 +282,9 @@ resolveType' _ tn base = do
           then case tKind base of
             KDecimal -> do
               let p = tnPrecision tn
-                  s = if tnScale tn < 0 then 0 else tnScale tn
-              when (p < 1 || p > 1000 || s < 0 || s > p) $ throwIO (sqlError "22023" "NUMERIC precision must be between 1 and 1000")
+                  s = tnScale tn
+              when (p < 1 || p > 1000) $ throwIO (sqlError "22023" ("NUMERIC precision " ++ show p ++ " must be between 1 and 1000"))
+              when (s < -1000 || s > 1000) $ throwIO (sqlError "22023" ("NUMERIC scale " ++ show s ++ " must be between -1000 and 1000"))
               pure (tDecimalMod p s)
             KText -> do
               let n = tnPrecision tn

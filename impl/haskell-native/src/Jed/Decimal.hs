@@ -354,9 +354,12 @@ decMinimumScale d@(Decimal c s)
 
 decConstrain :: Int -> Int -> Decimal -> Result Decimal
 decConstrain p s d = do
-  if p < 1 || p > maxPrecision || s < 0 || s > p then Left (sqlError "22023" "invalid numeric precision or scale") else pure ()
-  r <- decRescale s d
-  if decIntegerDigits r > p - s then Left (overflow "numeric field overflow") else pure r
+  if p < 1 || p > maxPrecision || s < negate maxPrecision || s > maxPrecision then Left (sqlError "22023" "invalid numeric precision or scale") else pure ()
+  -- round to scale s (a negative s rounds left of the point), then require |value × 10^s| < 10^p
+  -- (decimal.md §2; PostgreSQL apply_typmod)
+  r <- decChecked (decRoundInternal s d)
+  let u = if s >= 0 then abs (dCoef r) else abs (dCoef r) `div` (10 ^ negate s)
+  if u >= 10 ^ p then Left (overflow "numeric field overflow") else pure r
 
 decToIntegerRounded :: Decimal -> Result Integer
 decToIntegerRounded d = dCoef <$> decRescale 0 d

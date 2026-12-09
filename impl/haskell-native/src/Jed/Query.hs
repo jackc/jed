@@ -3355,9 +3355,15 @@ accumulate' m spec st v extra firstFold = case agName spec of
     Just acc -> do
       -- under the argument's collation, unmetered (collation.md §1)
       coll <- maybe (pure Nothing) (keyCollation m) (agArg spec)
+      -- a decimal fold is an unmetered Value compare; text/bpchar/bytea meter as GREATEST/LEAST
+      -- do (cost.md "Aggregate folds")
       o <- case coll of
-        Just c -> compareValues <$> decorateKey c v <*> decorateKey c acc
-        Nothing -> compareM m v acc
+        Just c -> do
+          when (tKind (vType v) `elem` [KText, KBpchar]) $ chargeN m (fromIntegral (length (cmpText v) + length (cmpText acc)) * costCollate)
+          compareValues <$> decorateKey c v <*> decorateKey c acc
+        Nothing
+          | tKind (vType v) `elem` [KText, KBpchar, KBytea] -> compareM m v acc
+          | otherwise -> pure (compareValues v acc)
       pure st {asValue = Just (if (n == "min" && o == LT) || (n == "max" && o == GT) then v else acc)}
   n | n `elem` ["bool_and", "every"] -> pure st {asValue = Just (vBool (boolOf v && maybe True boolOf (asValue st)))}
   "bool_or" -> pure st {asValue = Just (vBool (boolOf v || maybe False boolOf (asValue st)))}
