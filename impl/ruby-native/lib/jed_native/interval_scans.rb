@@ -39,7 +39,11 @@ module JedNative
             found = entries[first...last].map(&:last)
           end
           charge_scan_payload(stored, found) unless name
-          scan_rows(stored, found, lookup: !!name).each { |row| output << row }
+          if name && @native_reverse_scan
+            scan_rows(stored, secondary_walk_entries(stored, name, lower, upper).map(&:last), lookup: true, reverse: false).each { |row| output << row }
+          else
+            scan_rows(stored, found, lookup: !!name).each { |row| output << row }
+          end
         end
       end
       @native_stream_scan ? iterator : iterator.to_a

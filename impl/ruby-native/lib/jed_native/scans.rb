@@ -44,8 +44,7 @@ module JedNative
       charge(primary_scan_units(stored, ordinals, columns).sum)
     end
 
-    def scan_rows(stored, ordinals, lookup: false)
-      reverse = @native_reverse_scan
+    def scan_rows(stored, ordinals, lookup: false, reverse: @native_reverse_scan)
       iterator = Enumerator.new do |output|
         sequence = reverse ? ordinals.reverse_each : ordinals.each
         sequence.each do |ordinal|
@@ -284,9 +283,48 @@ module JedNative
       else
         entries.empty? ? 0 : 1
       end
-      ordinals = selected || entries[first...last].map(&:last)
       charge(pages)
+      if @native_reverse_scan
+        return scan_rows(stored, secondary_walk_entries(stored, name, lower, upper).lazy.map(&:last), lookup: true, reverse: false)
+      end
+      ordinals = selected || entries[first...last].map(&:last)
       scan_rows(stored, ordinals, lookup: true)
+    end
+
+    # A secondary index's entries over [lower, upper) in walk order. The
+    # backward walk (indexes.md §11.1) runs backward over tie groups — entries
+    # equal before the storage-key suffix — and forward within each, so ties
+    # still break PK-ascending; it holds one group, never the whole range.
+    def secondary_walk_entries(stored, name, lower, upper, reverse: @native_reverse_scan)
+      return storage_scan_entries(stored, name, lower: lower, upper: upper) unless reverse
+      backward = storage_scan_entries(stored, name, lower: lower, upper: upper, reverse: true)
+      Enumerator.new do |output|
+        group, prefix = [], nil
+        backward.each do |entry|
+          current = secondary_tie_prefix(stored, name, entry[0])
+          unless current == prefix
+            group.reverse_each { |item| output << item }
+            group.clear
+            prefix = current
+          end
+          group << entry
+        end
+        group.reverse_each { |item| output << item }
+      end
+    end
+
+    def secondary_tie_prefix(stored, name, key)
+      details = stored[:native_secondary_metadata][name]
+      codec = stored[:native_secondary_codec]
+      offset = 0
+      details[:types].each_with_index do |type, slot|
+        desc, first = details[:orders][slot]
+        present, = codec.ordered_slot_tags(desc, first)
+        tag = key.getbyte(offset)
+        offset += 1
+        offset = codec.skip_key_body(type, key, offset, details[:collations][slot], desc) if tag == present
+      end
+      key.byteslice(0, offset)
     end
 
     def conjunctions(expression)

@@ -333,7 +333,7 @@ module JedNative
         intervals.each do |lower, upper|
           if name
             charge(secondary_page_count(stored, name, lower, upper))
-            storage_scan_entries(stored, name, lower: lower, upper: upper, reverse: !!@native_reverse_scan).each do |_, ordinal|
+            secondary_walk_entries(stored, name, lower, upper).each do |_, ordinal|
               charge((stored.dig(:native_primary_metadata, :height) || 1) + CostSchedule::INDEX_FETCH)
               charge_scan_payload(stored, [ordinal])
               output << storage_row(stored, ordinal)

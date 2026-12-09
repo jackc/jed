@@ -14,7 +14,7 @@ module JedNative
       (stored[:native_secondary_metadata] || {}).sort_by { |name, _| name.b }.each do |name, metadata|
         next if existing.include?(name) || !partial_predicate_implied?(metadata[:predicate], terms)
         candidate = { kind: :secondary, name: name, terms: [], parts: [], partial: metadata[:predicate], native_order_only: true }
-        next unless scan_candidate_order(statement, stored, candidate) == :forward
+        next unless %i[forward reverse].include?(scan_candidate_order(statement, stored, candidate))
         estimate_scan_candidate(stored, predicate, candidate, statement)
         candidates << candidate
       end
@@ -29,16 +29,19 @@ module JedNative
       return :none if orders.empty?
       metadata = stored[:native_secondary_metadata][candidate[:name]]
       keys = metadata[:expressions]
-      return :blocking unless orders.length == keys.length
+      return :blocking if orders.length < keys.length
       primary = stored[:native_primary_metadata]
       return :blocking unless primary && primary[:types].all? { |type| FileFormat::STORAGE_WIDTH.key?(type) }
       source = statement[:from].first
       scope = table_columns(stored, source[:alias] || source[:name])
       projections = expand_stars(statement[:columns], scope)
+      # Every index key matches its element's declared order (the forward
+      # walk) or every one inverts it (the backward walk, indexes.md §11.1);
+      # keys past the elements must be a leading ASC primary-key prefix.
+      direction = nil
       valid = orders.each_with_index.all? do |order, index|
         descending = order[:direction] == :desc
         nulls_first = order[:nulls] ? order[:nulls] == :first : descending
-        next false unless metadata[:orders][index] == [descending, nulls_first]
         node = order[:expr]
         if node[:kind] == :literal && node[:value].is_a?(Integer)
           node = projections[node[:value] - 1]&.dig(:expr)
@@ -46,9 +49,23 @@ module JedNative
           projection = projections.find { |entry| (entry[:alias] || expression_name(entry[:expr])) == node[:name] }
           node = projection[:expr] if projection
         end
-        node && metadata_expression?(node) && same_key_expression?(compile(node, scope), keys[index])
+        next false unless node && metadata_expression?(node)
+        if index < keys.length
+          declared = metadata[:orders][index]
+          walk = if declared == [descending, nulls_first] then :forward
+                 elsif declared == [!descending, !nulls_first] then :reverse
+                 end
+          next false unless walk && (direction.nil? || direction == walk)
+          direction = walk
+          same_key_expression?(compile(node, scope), keys[index])
+        else
+          column = primary[:columns][index - keys.length]
+          next false if descending || column.nil?
+          expression = compile(node, scope)
+          expression.kind == :column && expression.value == column
+        end
       end
-      valid ? :forward : :blocking
+      valid ? direction : :blocking
     end
 
     def plan_scan(stored, predicate, statement, access = nil)
@@ -63,7 +80,7 @@ module JedNative
       # table lookups and projections, as specified by cost.md §3.
       charge(stored[:native_secondary_metadata][access[:name]][:node_count])
       iterator = Enumerator.new do |output|
-        storage_scan_entries(stored, access[:name]).each do |_, ordinal|
+        secondary_walk_entries(stored, access[:name], nil, nil).each do |_, ordinal|
           charge(stored[:native_primary_metadata][:height] + CostSchedule::INDEX_FETCH)
           charge_scan_payload(stored, [ordinal])
           output << storage_row(stored, ordinal)
