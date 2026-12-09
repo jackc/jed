@@ -114,13 +114,16 @@ final class ProjectionPlan implements QueryPlan {
     private void initialize(CostMeter meter) {
         started = true; remaining = bound(limit, meter, Long.MAX_VALUE, "2201W"); skip = bound(offset, meter, 0, "2201X");
         if (streaming) { ((RelationPlan)source).prepare(meter); return; }
-        rows = new RowSpool(source.types(), 0, null, meter.memory());
+        boolean sorting = !order.isEmpty() && !orderElided || distinct;
         Row row;
-        while ((row = source.next(meter)) != null) rows.append(row.values());
-        source.close();
-        cursor = rows.cursor();
+        if (!sorting) {
+            rows = new RowSpool(source.types(), 0, null, meter.memory());
+            while ((row = source.next(meter)) != null) rows.append(row.values());
+            source.close();
+            cursor = rows.cursor();
+        }
         if (distinct) seen = new DistinctState(scratch, workMem, meter.memory());
-        if (!order.isEmpty() && !orderElided || distinct) {
+        if (sorting) {
             List<SqlType> storedTypes = new ArrayList<>(distinct ? types() : source.types());
             for (ScalarPlan.Expression key : orderKeys) storedTypes.add(CollationDerivation.sortType(key));
             int keyOffset = storedTypes.size() - orderKeys.size();
@@ -133,8 +136,9 @@ final class ProjectionPlan implements QueryPlan {
                 }
                 return 0;
             });
-            List<SqlValue> input;
-            while ((input = cursor.next()) != null) {
+            // The sorter is the operator's only buffer: each input row goes straight into it (memory.md §6.3).
+            while ((row = source.next(meter)) != null) {
+                List<SqlValue> input = row.values();
                 frame.values = input; if (!matches(meter)) continue;
                 List<SqlValue> stored = new ArrayList<>();
                 if (distinct) {
@@ -145,7 +149,7 @@ final class ProjectionPlan implements QueryPlan {
                 metrics.add("Sort", beforeSort, meter);
                 sorter.append(stored);
             }
-            cursor.close(); rows.close(); cursor = sorter.finish();
+            source.close(); cursor = sorter.finish();
             if (distinct) {
                 rows = new RowSpool(types(), 0, null, meter.memory());
                 List<SqlValue> sorted;

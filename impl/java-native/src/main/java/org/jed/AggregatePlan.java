@@ -732,10 +732,14 @@ final class AggregatePlan implements QueryPlan {
             put(new Group(empty, fresh(), set), DistinctState.key(List.of(SqlValue.ofInteger(set))));
         }
     }
+    /** layout-classes.md §3: an integer, date, timestamp or timestamptz key buckets as an int64. */
+    private static boolean integerLayout(SqlType type) {
+        return type.isInteger() || type.kind() == SqlType.Kind.DATE || type.kind() == SqlType.Kind.TIMESTAMP || type.kind() == SqlType.Kind.TIMESTAMPTZ;
+    }
     private boolean columnarShape() {
         if (table == null || source != null || distinct || distinctOn != null || groupingSets.size() != 1 || grouping.size() > 1 || !groupingResults.isEmpty()) return false;
         // memory.md §5.4: one integer key, a bare column or an allowlisted expression; a HAVING is part of the shape.
-        if (!grouping.isEmpty() && (!keys.getFirst().type().isInteger() || !discardSafe(grouping.getFirst()))) return false;
+        if (!grouping.isEmpty() && (!integerLayout(keys.getFirst().type()) || !discardSafe(grouping.getFirst()))) return false;
         if (query.having() != null) { havingCheck = true; try { if (!discardSafe(query.having())) return false; } finally { havingCheck = false; } }
         for (Fold fold : folds) if (!Set.of("count", "sum", "avg", "min", "max").contains(fold.name) || fold.distinct || fold.filter != null || !fold.order.isEmpty()) return false;
         return true;

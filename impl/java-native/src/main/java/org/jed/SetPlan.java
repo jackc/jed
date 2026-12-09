@@ -108,6 +108,6 @@ final class SetPlan implements QueryPlan {
         }
         cursor = output.cursor();
     }
-    @Override public Row next(CostMeter meter) { long before = meter.cost(); try { if (cursor == null) initialize(meter); List<SqlValue> row = cursor.next(); return row == null ? null : new Row(names(), row); } finally { metrics.total(before, meter); } }
+    @Override public Row next(CostMeter meter) { long before = meter.cost(); try { if (cursor == null) initialize(meter); List<SqlValue> row = cursor.next(); if (row == null) return null; output.releaseRow(row); return new Row(names(), row); } finally { metrics.total(before, meter); } }
     @Override public void close() { left.close(); right.close(); if (cursor != null) cursor.close(); if (output != null) output.close(); }
 }
