@@ -52,6 +52,7 @@ module Jed.Types
   , rangeElementOk
   , HostClass (..)
   , HostInfo (..)
+  , GistRoutines (..)
   , tHostType
   , isHost
   , hostInfo
@@ -109,6 +110,17 @@ data HostInfo = HostInfo
   , hiOutput :: B.ByteString -> String
   , hiKey :: Maybe (B.ByteString -> B.ByteString)
   , hiImplicitTo :: [(String, B.ByteString -> B.ByteString)] -- ^ host types a registered implicit cast reaches, with its body conversion (host-types.md §5.3)
+  , hiGist :: Maybe GistRoutines -- ^ the type's GiST operator class (host-types.md §7)
+  }
+
+-- | A host GiST opclass's routines over bodies and bounds (host-types.md §7): the query is the
+-- operator's right operand's body.
+data GistRoutines = GistRoutines
+  { grName :: String
+  , grOperators :: [(String, String)] -- ^ (operator function name, symbol)
+  , grLeafKey :: B.ByteString -> B.ByteString
+  , grUnion :: B.ByteString -> B.ByteString -> B.ByteString
+  , grConsistent :: B.ByteString -> String -> B.ByteString -> Bool
   }
 
 instance Show HostInfo where

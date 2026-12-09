@@ -263,8 +263,12 @@ cidrNtop a
 -- Functions ---------------------------------------------------------------------------------------
 
 inetInfo, cidrInfo :: HostInfo
-inetInfo = HostInfo HcVarbytes 'I' True 0 "jed.example/inet" 0 (fmap toBody . parseAddr False) (ntop . fromBody) Nothing []
-cidrInfo = HostInfo HcVarbytes 'I' False 0 "jed.example/inet" 0 (fmap toBody . parseAddr True) (\b -> let a = fromBody b in addrText a ++ "/" ++ show (aBits a)) Nothing [("inet", id)] -- the bodies share one form
+inetInfo = HostInfo HcVarbytes 'I' True 0 "jed.example/inet" 0 (fmap toBody . parseAddr False) (ntop . fromBody) Nothing [] (Just inetGistRoutines)
+cidrInfo = HostInfo HcVarbytes 'I' False 0 "jed.example/inet" 0 (fmap toBody . parseAddr True) (\b -> let a = fromBody b in addrText a ++ "/" ++ show (aBits a)) Nothing [("inet", id)] (Just inetGistRoutines) -- the bodies share one form
+
+-- | inet_ops as the tree reads it (host-types.md §7, §11).
+inetGistRoutines :: GistRoutines
+inetGistRoutines = GistRoutines "inet_ops" [("network_" ++ nm ++ "_" ++ l ++ "_" ++ r, sym) | (sym, nm) <- [("<<", "sub"), ("<<=", "subeq"), (">>", "sup"), (">>=", "supeq"), ("&&", "overlap")], l <- ["inet", "cidr"], r <- ["inet", "cidr"]] leafKey unionBound (\b sym q -> consistent b sym (Value tInet (DBytes q)))
 
 tInet, tCidr :: SqlType
 tInet = tHostType "inet" inetInfo

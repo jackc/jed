@@ -2883,6 +2883,11 @@ indexKeyFn ctx t ix
               else do
                 bounds <- forM vs $ \v -> case vDatum v of
                   DRange r -> pure (GRange r)
+                  -- a host opclass's leaf key; over 1024 bytes is 54000 (host-types.md §7.1)
+                  DBytes b | Just g <- hostInfo (vType v) >>= hiGist -> do
+                    let lk = grLeafKey g b
+                    when (B.length lk > 1024) $ throwIO (sqlError "54000" ("index row size " ++ show (B.length lk) ++ " exceeds maximum 1024 for index \"" ++ ixName ix ++ "\""))
+                    pure (GHost (grUnion g) lk)
                   _ -> either throwIO (\k -> pure (GScalar k k)) (encodeKey v)
                 pure [IxEntry (gistLeafEntry ops bounds storage) Nothing (B.length storage)]
   | ixKind ix == 1 =
@@ -2983,7 +2988,6 @@ createIndex ctx snap st = do
     foldM
       ( \(ks, ps) kd -> do
           let syntax = unwrap (ikdExpr kd)
-          when (isJust (ikdOpclass kd)) $ throwIO (featureNotSupported "explicit index operator class is not supported")
           (col, e) <- case syntax of
             ColName [n] -> do
               e <- resolve r syntax Nothing
@@ -2995,6 +2999,11 @@ createIndex ctx snap st = do
               e <- resolve r syntax Nothing
               immutableCheck r "expression" syntax
               pure (-1, e)
+          -- an opclass name is accepted only as the key's default: a host type's GiST opclass
+          -- (host-types.md §7.3); any other is 42704
+          forM_ (ikdOpclass kd) $ \oc ->
+            unless (gist && maybe False ((== oc) . grName) (hostInfo (exType e) >>= hiGist)) $
+              throwIO (sqlError "42704" ("operator class \"" ++ oc ++ "\" does not exist for access method \"" ++ ciMethod st ++ "\""))
           if gin
             then do
               when (ikdDesc kd || ikdExplicitDirection kd) $ throwIO (featureNotSupported "access method \"gin\" does not support ASC/DESC options")
@@ -3055,6 +3064,7 @@ createIndex ctx snap st = do
 gistOpclass :: SqlType -> IO ()
 gistOpclass t
   | tKind t == KRange = pure ()
+  | Just _ <- hostInfo t >>= hiGist = pure ()
   | tKind t `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KF32, KF64, KInterval] = pure ()
   | tKind t `elem` [KText, KBytea, KDecimal] = throwIO (featureNotSupported ("a gist index on type " ++ typeName t ++ " is not supported yet"))
   | otherwise = throwIO (sqlError "42704" ("data type " ++ typeName t ++ " has no default operator class for access method \"gist\""))
@@ -3925,6 +3935,8 @@ exclusionIndex ctx snap t c = do
       Paren (ColName [n]) -> maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" named in key does not exist"))) pure (tableColumnIndex t n)
       _ -> throwIO (featureNotSupported "an expression in an exclusion constraint is not supported yet")
     let ty = colType (tblColumns t !! col)
+    -- EXCLUDE over a host GiST opclass is a follow-on (host-types.md §7.2)
+    when (method == "gist" && isJust (hostInfo ty >>= hiGist)) $ throwIO (featureNotSupported "an exclusion constraint over a host operator class is not supported yet")
     if method == "gist"
       then case op of
         "&&" -> unless (tKind ty == KRange) $ throwIO (sqlError "42704" ("operator &&(" ++ typeName ty ++ ", " ++ typeName ty ++ ") is not a member of operator family"))

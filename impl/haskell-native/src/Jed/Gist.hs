@@ -40,23 +40,28 @@ gistFanout = 4
 
 -- | One column's bounding key: a range (range_ops) or [min, max] over the order-preserving key
 -- encoding (the scalar `=` opclass).
-data GBound = GRange SqlRange | GScalar B.ByteString B.ByteString
+-- A host bound carries its opclass's union (host-types.md §7).
+data GBound = GRange SqlRange | GScalar B.ByteString B.ByteString | GHost (B.ByteString -> B.ByteString -> B.ByteString) B.ByteString
 
-data GStrategy = GOverlaps | GContains | GEqual
+data GStrategy = GOverlaps | GContains | GEqual | GHostOp String
   deriving (Eq)
 
-data GQuery = QRange SqlRange | QScalar B.ByteString | QAll -- ^ QAll: an unconstrained component
+data GQuery = QRange SqlRange | QScalar B.ByteString | QHost (B.ByteString -> Bool) | QAll -- ^ QAll: an unconstrained component
 
 -- | A column's opclass: range_ops over a range type, or scalar `=`.
-data GOp = OpRange SqlType | OpScalar
+data GOp = OpRange SqlType | OpScalar | OpHost GistRoutines
 
 gistOpFor :: SqlType -> GOp
-gistOpFor t = if tKind t == KRange then OpRange t else OpScalar
+gistOpFor t
+  | tKind t == KRange = OpRange t
+  | Just g <- hostInfo t >>= hiGist = OpHost g
+  | otherwise = OpScalar
 
 encodeComp :: GOp -> GBound -> B.ByteString
 encodeComp op b = case (op, b) of
   (OpRange rt, GRange r) -> either (const B.empty) id (encodeBody (Value rt (DRange r)))
   (_, GScalar lo hi) -> BL.toStrict (BB.toLazyByteString (u16 lo <> BB.byteString lo <> u16 hi <> BB.byteString hi))
+  (_, GHost _ x) -> BL.toStrict (BB.toLazyByteString (u16 x <> BB.byteString x))
   _ -> B.empty
   where
     u16 x = BB.word16BE (fromIntegral (B.length x))
@@ -86,11 +91,13 @@ decodeGistLeaf ops key = runReader reader key
         a <- rU16 >>= rRaw
         b <- rU16 >>= rRaw
         pure (GScalar a b)
+      OpHost g -> GHost (grUnion g) <$> (rU16 >>= rRaw)
 
 compCmp :: GBound -> GBound -> Ordering
 compCmp a b = case (a, b) of
   (GRange x, GRange y) -> rangeCompare x y
   (GScalar x1 x2, GScalar y1 y2) -> compare x1 y1 <> compare x2 y2
+  (GHost _ x, GHost _ y) -> compare x y
   _ -> EQ
 
 tupleCmp :: [GBound] -> [GBound] -> Ordering
@@ -100,6 +107,7 @@ compUnion :: GBound -> GBound -> GBound
 compUnion a b = case (a, b) of
   (GRange x, GRange y) -> GRange (either (const x) id (rangeUnion False x y))
   (GScalar x1 x2, GScalar y1 y2) -> GScalar (min x1 y1) (max x2 y2)
+  (GHost f x, GHost _ y) -> GHost f (f x y)
   _ -> a
 
 tupleUnion :: [GBound] -> [GBound] -> [GBound]
@@ -169,6 +177,7 @@ descendComp u q s = case (u, q, s) of
   (_, QAll, _) -> True
   (GRange r, QRange qr, _) | s /= GEqual -> rangeOverlaps r qr
   (GScalar lo hi, QScalar k, GEqual) -> lo <= k && k <= hi
+  (GHost _ x, QHost f, _) -> f x
   _ -> False
 
 matchComp :: GBound -> GQuery -> GStrategy -> Bool
@@ -177,6 +186,8 @@ matchComp b q s = case (b, q, s) of
   (GRange r, QRange qr, GOverlaps) -> rangeOverlaps r qr
   (GRange r, QRange qr, GContains) -> rangeContains r qr
   (GScalar lo _, QScalar k, GEqual) -> lo == k
+  -- a host leaf is a candidate when consistent says so; every candidate is rechecked
+  (GHost _ x, QHost f, _) -> f x
   _ -> False
 
 -- | The exact per-column operators of a leaf (a conjunction).

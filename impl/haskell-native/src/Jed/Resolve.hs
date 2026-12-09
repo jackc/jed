@@ -544,6 +544,8 @@ parameter' r i context typed
         -- a text-form value binds through the context type's input function
         Just t | tKind (vType v0) == KText && tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KJson, KEnum] && not (isNull v0) -> castValue Nothing v0 t
         Just t | tKind t == KEnum && isNull v0 && tKind (vType v0) `elem` [KText, KUnknown] -> pure (nullOf t)
+        -- a host-typed slot binds a text value through the type's input (host-types.md §6.2)
+        Just t | isHost t && tKind (vType v0) `elem` [KText, KUnknown] -> if isNull v0 then pure (nullOf t) else castValue Nothing v0 t
         -- an integer or decimal value binds into a float slot (float.md §4)
         Just t | isFloat t && (isInteger (vType v0) || tKind (vType v0) == KDecimal) -> castValue Nothing v0 t
         Just t | isNull v0 && tKind (vType v0) == KUnknown -> pure (nullOf t)

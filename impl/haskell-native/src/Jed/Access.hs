@@ -684,6 +684,10 @@ gistBound sibling col ct cs = firstJust (map one (concatMap andLeaves cs))
           NCall "&&" [q, x] | isCol x && operand q && isRangeQ q -> Just (GOverlaps, q)
           NCall "@>" [x, q] | isCol x && operand q && isRangeQ q -> Just (GContains, q)
           _ -> Nothing
+      -- a host opclass: `col SYMBOL q` resolved to one of its operators, col uncast (host-types.md §7.2)
+      | Just g <- hostInfo ct >>= hiGist = case exNode e of
+          NCall n [x, q] | take 5 n == "host:", Just sym <- lookup (drop 5 n) (grOperators g), isCol x, rowIndependent q -> Just (GHostOp sym, q)
+          _ -> Nothing
       | otherwise = case exNode e of
           NCompare "=" x q | isCol x && operand q -> Just (GEqual, q)
           NCompare "=" q x | isCol x && operand q -> Just (GEqual, q)
@@ -1808,6 +1812,7 @@ gistGather m _ ix comps = do
         (GContains, DRange r) | rgEmpty r -> Left False
         (_, DRange r) | rgEmpty r -> Left True
         (_, DRange r) -> Right (QRange r)
+        (GHostOp sym, DBytes qb) | Just g <- hostInfo ct >>= hiGist -> Right (QHost (\bd -> grConsistent g bd sym qb))
         _ -> Left True
       qs = zipWith query comps vs
   if any (either id (const False)) qs
