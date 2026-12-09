@@ -37,6 +37,8 @@ final class JsonTablePlan implements RelationPlan {
             if (column.kind().equals("nested")) { out.add(new Column(column, -1, null, JsonPath.compile(column.path()), null, null, resolve(column.children(), resolver))); continue; }
             SqlType type = column.kind().equals("ordinality") ? SqlType.I32 : resolver.type(column.type());
             if (type.kind() == SqlType.Kind.ARRAY || type.isComposite()) throw new SqlException("0A000", "structured JSON_TABLE output type is not supported");
+            // An enum or a domain column is a follow-on (enum.md §1, domain.md §4).
+            if (type.kind() == SqlType.Kind.ENUM || !column.kind().equals("ordinality") && resolver.declaredType(column.type()).hasDomain()) throw new SqlException("0A000", "an enum or domain JSON_TABLE column is not supported yet");
             boolean query = type == SqlType.JSON || type == SqlType.JSONB;
             if (column.omitQuotes() || !query && !column.wrapper().equals("without")) throw new SqlException("0A000", "JSON_TABLE column wrapper or quotes mode is not supported");
             if (column.kind().equals("exists") && type != SqlType.BOOLEAN && !type.isInteger()) throw new SqlException("0A000", "EXISTS column requires boolean or integer");

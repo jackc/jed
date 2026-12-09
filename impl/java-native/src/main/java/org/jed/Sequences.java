@@ -184,8 +184,9 @@ final class Sequences {
     }
     static Engine.Sequence definition(String name, Engine.Sequence old, List<SqlParser.SequenceOption> options, ScalarPlan.Resolver resolver) {
         Map<String, SqlParser.SequenceOption> values = new HashMap<>(); for (var option : options) values.put(option.name(), option);
-        SqlType type = values.containsKey("as") ? resolver.type(values.get("as").type()) : SqlType.I64;
-        if (!type.isInteger()) throw invalid("sequence type must be integer");
+        SqlType type = values.containsKey("as") ? resolver.declaredType(values.get("as").type()) : SqlType.I64;
+        // A domain over an integer is not an integer type here, as in PostgreSQL (sequences.md §14).
+        if (!type.isInteger() || type.hasDomain()) throw invalid("sequence type must be smallint, integer, or bigint");
         long low = type == SqlType.I16 ? Short.MIN_VALUE : type == SqlType.I32 ? Integer.MIN_VALUE : Long.MIN_VALUE;
         long high = type == SqlType.I16 ? Short.MAX_VALUE : type == SqlType.I32 ? Integer.MAX_VALUE : Long.MAX_VALUE;
         long increment = number(values, "increment", old == null ? 1 : old.increment());

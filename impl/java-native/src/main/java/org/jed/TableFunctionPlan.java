@@ -37,7 +37,12 @@ final class TableFunctionPlan implements RelationPlan {
         var declared = new ArrayList<SqlType>(); var unique = new java.util.HashSet<String>();
         for (SqlParser.Column column : syntax.definitions()) {
             if (!unique.add(column.name())) throw new SqlException("42701", "duplicate column name in definition list");
-            declared.add(resolver.type(column.type()));
+            SqlType definition = resolver.type(column.type());
+            // A domain, or a composite with domain-typed fields, in a column-definition list is a follow-on (domain.md §4).
+            SqlType named = definition.kind() == SqlType.Kind.ARRAY ? definition.element() : definition;
+            if (resolver.declaredType(column.type()).hasDomain() || named.isComposite() && named.fields().stream().anyMatch(field -> field.declaredType().hasDomain()))
+                throw new SqlException("0A000", "a domain in a column definition list is not supported yet");
+            declared.add(definition);
         }
         if (regex) { regexInvocation = RegexFunctions.invocation(syntax.call(), resolver); type = regexInvocation.type; }
         else if (path) { arguments.addAll(JsonPathFunctions.arguments(syntax.call(), resolver)); type = SqlType.JSONB; }
