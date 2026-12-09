@@ -31,7 +31,7 @@ internal sealed record HashJoinPlan(int[] Left, int[] Right, SqlType[] Types)
         foreach (var type in types) width = Estimate.Add(width, type.Kind switch
         {
             SqlKind.Boolean => 1, SqlKind.I16 => 2, SqlKind.I32 or SqlKind.F32 or SqlKind.Date => 4,
-            SqlKind.I64 or SqlKind.F64 or SqlKind.Timestamp or SqlKind.Timestamptz => 8,
+            SqlKind.I64 or SqlKind.F64 or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time => 8,
             SqlKind.Uuid or SqlKind.Interval => 16, _ => PlannerFacts.VariableKeyBytes
         });
         return Estimate.Add(Estimate.Multiply(Estimate.Add(a, b), width), Estimate.Multiply(candidates, Estimate.Add(nodes, Estimate.Add(4L * types.Length, width))));

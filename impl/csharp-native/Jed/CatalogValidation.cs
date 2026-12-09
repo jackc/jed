@@ -106,7 +106,7 @@ internal static class CatalogValidation
             var summary = summaries[0]; var column = table.Columns[group.Key.Column]; var type = column.Type.Type;
             var orderAvailable = column.Collation is null or "C" || column.CollationData is not null && !column.CollationSkew;
             var termEligible = type.Kind == SqlKind.Jsonb || type.Kind == SqlKind.Array && type.Element!.Kind is
-                SqlKind.Boolean or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.F32 or SqlKind.F64 or SqlKind.Decimal or SqlKind.Text or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Interval;
+                SqlKind.Boolean or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.F32 or SqlKind.F64 or SqlKind.Decimal or SqlKind.Text or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Interval;
             var distributionEligible = type.Kind is not (SqlKind.Composite or SqlKind.Array or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath);
             if (((summary.Flags & 2) != 0) != distributionEligible) throw StorageFormat.Corrupt("statistic distribution eligibility mismatch");
             if (((summary.Flags & 4) != 0) != termEligible) throw StorageFormat.Corrupt("statistic term eligibility mismatch");

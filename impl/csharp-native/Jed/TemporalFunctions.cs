@@ -14,6 +14,23 @@ internal static class TemporalFunctions
             case "current_date":
                 meter.Charge(Costs.Timezone); meter.Guard();
                 result = SqlValue.Date(TemporalValue.TimestampToDate(meter.Temporal.ResolveZone().ToLocal(meter.Temporal.StatementMicros))); return true;
+            case "localtime" or "localtimestamp":
+            {
+                meter.Charge(Costs.Timezone); meter.Guard();
+                var local = meter.Temporal.ResolveZone().ToLocal(meter.Temporal.StatementMicros);
+                result = name == "localtime" ? SqlValue.Time(TimeOfDay.Wrap(local)) : SqlValue.Timestamp(local); return true;
+            }
+            case "make_time":
+            {
+                // time.md §8: PostgreSQL's float_time_overflows checks.
+                var hour = args[0].AsInteger(); var minute = args[1].AsInteger(); var clockSeconds = args[2].AsFloat();
+                if (hour is < 0 or > 24 || minute is < 0 or > 59 || double.IsNaN(clockSeconds)) throw TemporalValue.Overflow();
+                var micros = RoundedMicros(clockSeconds);
+                if (micros is < 0 or > 60_000_000) throw TemporalValue.Overflow();
+                var total = (hour * 60 + minute) * 60_000_000 + micros;
+                if (total > TimeOfDay.Day) throw TemporalValue.Overflow();
+                result = SqlValue.Time(total); return true;
+            }
             case "make_date":
                 var year = args[0].AsInteger(); var month = args[1].AsInteger(); var day = args[2].AsInteger();
                 if (year == 0 || year < int.MinValue || year > int.MaxValue) throw TemporalValue.Overflow();
@@ -118,16 +135,18 @@ internal static class TemporalFunctions
         var token = DatetimeUnits.Delta.FirstOrDefault(t => t.Token == name);
         if (token.Token is null && !truncate) token = DatetimeUnits.Date.FirstOrDefault(t => t.Token == name);
         if (token.Kind == "units" || !truncate && token.Kind == "reserv" && token.Value == "epoch") return token.Value;
-        if (!truncate && token.Kind == "reserv" && type != SqlType.Interval) throw Errors.Unsupported("temporal field");
+        if (!truncate && token.Kind == "reserv" && type != SqlType.Interval && type != SqlType.Time) throw Errors.Unsupported("temporal field");
         throw new SqlException(SqlStates.InvalidParameterValue, "unrecognized temporal field");
     }
     internal static void ValidateExtract(string field, SqlType type)
     {
-        if (type.Kind is not (SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Date or SqlKind.Interval)) throw new SqlException(SqlStates.UndefinedFunction, "extract requires a temporal source");
+        if (type.Kind is not (SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Date or SqlKind.Interval or SqlKind.Time)) throw new SqlException(SqlStates.UndefinedFunction, "extract requires a temporal source");
         var unit = Unit(field, type);
         if (type == SqlType.Interval && unit is "dow" or "isodow" or "doy" or "isoyear" or "julian" ||
             type == SqlType.Date && unit is "microseconds" or "milliseconds" or "second" or "minute" or "hour" ||
-            type != SqlType.Timestamptz && unit.StartsWith("timezone", StringComparison.Ordinal)) throw Errors.Unsupported("temporal field for this type");
+            type != SqlType.Timestamptz && unit.StartsWith("timezone", StringComparison.Ordinal) ||
+            type == SqlType.Time && unit is not ("microseconds" or "milliseconds" or "second" or "minute" or "hour" or "epoch"))
+            throw new SqlException(SqlStates.FeatureNotSupported, $"unit \"{unit}\" not supported for type {(type == SqlType.Time ? "time without time zone" : type.Name())}");
     }
     private static bool Monotonic(string unit) => unit is "year" or "decade" or "century" or "millennium" or "julian" or "isoyear" or "epoch";
     private static long PgYear(long year) => year <= 0 ? year - 1 : year;
@@ -158,6 +177,19 @@ internal static class TemporalFunctions
         }
         ExactDecimal value;
         if (source.Type == SqlType.Interval) value = ExtractInterval(unit, source.AsInterval());
+        else if (source.Type == SqlType.Time)
+        {
+            var clock = source.AsTime();
+            value = unit switch
+            {
+                "microseconds" => ExactDecimal.FromInt64(clock % 60_000_000),
+                "milliseconds" => ExactDecimal.FromUnscaled(clock % 60_000_000, 3),
+                "second" => ExactDecimal.FromUnscaled(clock % 60_000_000, 6),
+                "minute" => ExactDecimal.FromInt64(clock / 60_000_000 % 60),
+                "hour" => ExactDecimal.FromInt64(clock / 3_600_000_000),
+                _ => ExactDecimal.FromUnscaled(clock, 6)
+            };
+        }
         else
         {
             var date = source.Type == SqlType.Date;

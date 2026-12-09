@@ -205,7 +205,7 @@ internal static partial class Evaluate
     }
 
     internal static bool Constant(Resolved expression) => !expression.ParameterUnbound && expression.Op is not ("column" or "outer" or "correlated" or "in_correlated" or "quantified_correlated" or "quantified_init" or "subquery" or "parameter_host" or "host" or "stable_date" or "initplan" or "in_init") &&
-        !(expression.Op == "call" && expression.Text is "now" or "clock_timestamp" or "current_date" or "nextval" or "currval" or "setval" or "lastval" or "uuidv4" or "gen_random_uuid" or "uuidv7" or "current_setting") && expression.Args.All(Constant);
+        !(expression.Op == "call" && expression.Text is "now" or "clock_timestamp" or "current_date" or "localtime" or "localtimestamp" or "nextval" or "currval" or "setval" or "lastval" or "uuidv4" or "gen_random_uuid" or "uuidv7" or "current_setting") && expression.Args.All(Constant);
     internal static void Growth(Resolved[] operands, SqlValue result, Meter meter)
     {
         if (result.IsNull || operands.All(Constant)) return;
@@ -228,6 +228,7 @@ internal static partial class Evaluate
         }
         if (left.Type == SqlType.Date) return left.AsDate().CompareTo(right.AsDate());
         if (left.Type.Kind is SqlKind.Timestamp or SqlKind.Timestamptz) return left.AsTimestamp().CompareTo(right.AsTimestamp());
+        if (left.Type == SqlType.Time) return left.AsTime().CompareTo(right.AsTime());
         if (left.Type == SqlType.Interval) return left.AsInterval().CompareTo(right.AsInterval());
         if (left.Type.IsInteger()) return left.AsInteger().CompareTo(right.AsInteger());
         if (left.Type == SqlType.Boolean) return left.AsBoolean().CompareTo(right.AsBoolean());

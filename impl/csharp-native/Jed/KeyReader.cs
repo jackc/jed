@@ -28,7 +28,7 @@ internal ref struct KeyReader(ReadOnlySpan<byte> key, bool descending)
             case SqlKind.Boolean: Bytes(1); return;
             case SqlKind.I16: Bytes(2); return;
             case SqlKind.I32 or SqlKind.Date or SqlKind.F32: Bytes(4); return;
-            case SqlKind.I64 or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.F64: Bytes(8); return;
+            case SqlKind.I64 or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.F64: Bytes(8); return;
             case SqlKind.Uuid or SqlKind.Interval: Bytes(16); return;
             case SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea:
                 if (collated && type.Kind is SqlKind.Text or SqlKind.Bpchar)

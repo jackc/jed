@@ -39,7 +39,7 @@ internal static partial class StatementExecution
             if (AggregateResolve.IsAggregate(node)) throw new SqlException(SqlStates.GroupingError, "aggregate in stored expression");
             if (node.Op == "name" && isDefault) throw Errors.Unsupported("column reference in DEFAULT");
             if (immutable && node.Op == "stable_date") throw new SqlException(SqlStates.InvalidObjectDefinition, "index expression depends on statement clock");
-            if (immutable && node.Op == "call" && node.Text is "now" or "clock_timestamp" or "current_timestamp" or "current_date" or "uuidv4" or "uuidv7" or "nextval" or "currval" or "setval")
+            if (immutable && node.Op == "call" && node.Text is "now" or "clock_timestamp" or "current_timestamp" or "current_date" or "localtime" or "localtimestamp" or "uuidv4" or "uuidv7" or "nextval" or "currval" or "setval")
                 throw new SqlException(SqlStates.InvalidObjectDefinition, "index expression must be immutable");
         }
     }

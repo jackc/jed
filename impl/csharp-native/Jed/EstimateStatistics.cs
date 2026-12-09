@@ -197,7 +197,7 @@ internal static partial class Estimate
         return (below - 1L) * scale + offset;
     }
     private static bool Interpolates(SqlType type) => type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or
-        SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Decimal;
+        SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Decimal;
     // floor(S × (v - lo) / (hi - lo)) for lo < v < hi, exactly: a 128-bit product
     // for the i64-valued types (the ±infinity timestamps included) and an exact
     // decimal floor division.
@@ -220,6 +220,7 @@ internal static partial class Estimate
         {
             SqlKind.Date => item.AsDate(),
             SqlKind.Timestamp or SqlKind.Timestamptz => item.AsTimestamp(),
+            SqlKind.Time => item.AsTime(),
             _ => item.AsInteger()
         };
         long l = Position(low), v = Position(value), h = Position(high);

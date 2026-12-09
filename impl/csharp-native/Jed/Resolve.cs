@@ -407,7 +407,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             var inner = Expr(source, source.Op == "parameter" ? target : target == SqlType.Boolean ? SqlType.I32 : target.IsFloat() && source.Op is "integer" or "decimal" ? target : SqlType.Unknown);
             if (target.Kind is SqlKind.Range or SqlKind.Array && inner.Type == target) return HasModifier(targetSpec) ? new("cast", target, default, [inner], Target: targetSpec) : inner;
             // A parameter cast to a non-numeric scalar declares its type and is then the identity.
-            if (source.Op == "parameter" && inner.Type == target && target.Kind is SqlKind.Bytea or SqlKind.Uuid or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval && targetSpec.Precision is null && targetSpec.Scale is null && targetSpec.Length is null && targetSpec.IntervalFields == 0) return inner;
+            if (source.Op == "parameter" && inner.Type == target && target.Kind is SqlKind.Bytea or SqlKind.Uuid or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Interval && targetSpec.Precision is null && targetSpec.Scale is null && targetSpec.Length is null && targetSpec.IntervalFields == 0) return inner;
             if (!CanCast(inner.Type, target)) throw new SqlException(
                 inner.Type.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath or SqlKind.Enum || target.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath or SqlKind.Enum
                     ? SqlStates.CannotCoerce : SqlStates.DatatypeMismatch, $"cannot cast {inner.Type.Name()} to {target.Name()}");
@@ -416,7 +416,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             if (target == SqlType.Text && inner.Type == SqlType.Text && targetSpec.Length is null) return inner;
             return new("cast", target, default, [inner], Target: targetSpec);
         }
-    internal static bool ReadsStringLiteral(SqlType type) => type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Array or SqlKind.Range or SqlKind.Enum;
+    internal static bool ReadsStringLiteral(SqlType type) => type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Interval or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Array or SqlKind.Range or SqlKind.Enum;
 
     // bpchar.md §5, §11: the implicit bpchar → text cast (strips trailing spaces), one cast node.
     internal static Resolved BpcharToText(Resolved value) => value.Type == SqlType.Bpchar ? CollationRules.Derive(new Resolved("cast", SqlType.Text, default, [value], Target: new(SqlType.Text))) : value;
@@ -462,11 +462,11 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         if (Adaptable(left) && (!Adaptable(right) || left.Op == "integer" && right.Op == "decimal"))
         {
             var resolvedRight = Expr(right);
-            var target = JsonResolve.OperandHint(operation, resolvedRight.Type, true) ?? (operation == "+" && left.Op is "text" or "null" && resolvedRight.Type.Kind is SqlKind.Timestamp or SqlKind.Timestamptz ? SqlType.Interval : resolvedRight.Type);
+            var target = JsonResolve.OperandHint(operation, resolvedRight.Type, true) ?? (operation == "+" && left.Op is "text" or "null" && resolvedRight.Type.Kind is SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time ? SqlType.Interval : resolvedRight.Type);
             return (Expr(left, comparison && target == SqlType.Decimal && IntegerLiteral(left) ? SqlType.Unknown : target), resolvedRight);
         }
         var resolvedLeft = Expr(left);
-        var rightTarget = JsonResolve.OperandHint(operation, resolvedLeft.Type, false) ?? (operation == "+" && right.Op is "text" or "null" && resolvedLeft.Type.Kind is SqlKind.Timestamp or SqlKind.Timestamptz ? SqlType.Interval : resolvedLeft.Type);
+        var rightTarget = JsonResolve.OperandHint(operation, resolvedLeft.Type, false) ?? (operation == "+" && right.Op is "text" or "null" && resolvedLeft.Type.Kind is SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time ? SqlType.Interval : resolvedLeft.Type);
         return (resolvedLeft, Expr(right, comparison && rightTarget == SqlType.Decimal && IntegerLiteral(right) ? SqlType.Unknown : rightTarget));
     }
     internal static SqlType Common(SqlType left, SqlType right)
@@ -539,6 +539,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         if (target == SqlType.Date) return SqlValue.Date(TemporalInput.ParseDate(text));
         if (target.Kind is SqlKind.Timestamp or SqlKind.Timestamptz) return SqlValue.Timestamp(TemporalInput.ParseTimestamp(text, target == SqlType.Timestamptz), target == SqlType.Timestamptz);
         if (target == SqlType.Interval) return SqlValue.Interval(IntervalInput.Parse(text));
+        if (target == SqlType.Time) return SqlValue.Time(TimeOfDay.Parse(text));
         if (target.IsFloat()) return SqlValue.Float(FloatValue.Parse(text, target == SqlType.F32), target);
         if (target == SqlType.Bytea) return SqlValue.OwnedBytes(Bytea.Parse(text));
         if (target == SqlType.Uuid) return SqlValue.OwnedBytes(Uuid.Parse(text), SqlType.Uuid);
@@ -578,6 +579,12 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         if (value.Type == SqlType.Text) return ParseText(value.AsText(), target);
         if (value.Type == SqlType.Date && target.Kind is SqlKind.Timestamp or SqlKind.Timestamptz)
             return SqlValue.Timestamp(TemporalValue.DateToTimestamp(value.AsDate()), target == SqlType.Timestamptz);
+        if (target == SqlType.Time)
+        {
+            if (value.Type == SqlType.Timestamp) return TemporalValue.IsInfinite(value.AsTimestamp()) ? SqlValue.Null(SqlType.Time) : SqlValue.Time(TimeOfDay.Wrap(value.AsTimestamp()));
+            if (value.Type == SqlType.Interval) return SqlValue.Time(TimeOfDay.Wrap(value.AsInterval().Micros));
+        }
+        if (value.Type == SqlType.Time && target == SqlType.Interval) return SqlValue.Interval(new(0, 0, value.AsTime()));
         if (value.Type.Kind is SqlKind.Timestamp or SqlKind.Timestamptz)
         {
             if (target == SqlType.Date) return SqlValue.Date(TemporalValue.TimestampToDate(value.AsTimestamp()));
@@ -624,6 +631,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             return SqlValue.Array(new SqlArray(array.ElementType, array.Values.Select(item => ApplyModifier(item, element)), array.Dimensions, array.LowerBounds));
         }
         if (value.Type == SqlType.Interval) return SqlValue.Interval(IntervalInput.Adjust(value.AsInterval(), spec.IntervalFields, spec.Precision));
+        if (value.Type == SqlType.Time && spec.Precision is { } clockPrecision) return SqlValue.Time(TimeOfDay.Round(value.AsTime(), clockPrecision));
         if (value.Type.Kind is SqlKind.Timestamp or SqlKind.Timestamptz && spec.Precision is {} timePrecision)
             return SqlValue.Timestamp(TemporalValue.RoundTimestamp(value.AsTimestamp(), timePrecision), value.Type == SqlType.Timestamptz);
         if (value.Type == SqlType.Decimal && spec.Precision is {} precision)

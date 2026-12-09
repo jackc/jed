@@ -56,7 +56,7 @@ internal static class CatalogRelations
         if (type.Type == SqlType.Decimal && type.Precision is { } precision) return $"decimal({precision},{type.Scale ?? 0})";
         if (type.Type == SqlType.Interval && (intervalFields != 0 || type.IntervalFields != 0))
             name += " " + DatetimeUnits.Qualifiers.First(item => item.Code == (intervalFields == 0 ? type.IntervalFields : intervalFields)).Name;
-        if (type.Type.Kind is SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval && type.Precision is { } temporal) name += $"({temporal})";
+        if (type.Type.Kind is SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Interval && type.Precision is { } temporal) name += $"({temporal})";
         return name;
     }
     private static string IndexExpression(string text)

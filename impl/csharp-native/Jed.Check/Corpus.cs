@@ -284,6 +284,7 @@ internal static partial class Corpus
         catch (Exception error) when (error is ISqlError sqlError) { failure = sqlError; }
         finally { if (rows is not null) await rows.DisposeAsync().ConfigureAwait(false); }
 
+        if (expectedError is not null && failure is not null && failure.SqlState != expectedError) throw new InvalidDataException($"SQLSTATE: expected {expectedError}, got {failure}");
         if (expectedError is not null) Equal(expectedError, failure?.SqlState ?? "success", "SQLSTATE");
         else if (failure is not null) throw new InvalidDataException($"unexpected SQLSTATE {failure.SqlState}: {failure}");
         if (record.Directives.TryGetValue("cost", out var cost) && transcript is null)

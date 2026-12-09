@@ -271,7 +271,10 @@ internal sealed partial class Parser
             var source = Expr(); Expect(")"); left = Node("extract", field, source);
         }
         else if (Eat("current_date")) { if (Eat("(")) Expect(")"); left = Node("call", "current_date"); }
-        else if (Eat("current_timestamp")) left = Node("call", "now");
+        else if (Eat("current_timestamp")) left = ClockPrecision(Node("call", "now"), "timestamptz", false);
+        else if (Eat("localtime")) left = ClockPrecision(Node("call", "localtime"), "time", true);
+        else if (Eat("localtimestamp")) left = ClockPrecision(Node("call", "localtimestamp"), "timestamp", true);
+        else if (Is("current_time")) throw new SqlException(SqlStates.FeatureNotSupported, "CURRENT_TIME (time with time zone) is not supported");
         else if (token.Kind == TokenKind.Parameter) left = Node("parameter", Take().Text);
         else if (token.Kind is TokenKind.Word or TokenKind.QuotedName)
         {
@@ -283,11 +286,8 @@ internal sealed partial class Parser
             if (!quoted && name == "national" && (Is("char") || Is("character"))) { Take(); name = "nchar"; }
             if (!quoted && name is "char" or "nchar" && Eat("varying")) name = "varchar";
             if (!quoted && name is "char" or "character" or "nchar" && (token.Kind == TokenKind.String || Is("(") && TypedLiteralModifierLength() > 0)) name = "bpchar";
-            if (!quoted && name == "timestamp" && (Is("with") || Is("without")))
-            {
-                var withZone = Eat("with"); if (!withZone) Expect("without"); Expect("time"); Expect("zone");
-                if (withZone) name = "timestamptz";
-            }
+            if (!quoted && name is "timestamp" or "time" && (Is("with") || Is("without")) && Peek().Text == "time") name = ZoneSuffix(name);
+            if (!quoted && name == "timetz" && token.Kind == TokenKind.String) throw TimeZoneUnsupported();
             if (token.Kind == TokenKind.String)
             {
                 var literal = Node("text", Take().Text);
@@ -300,6 +300,7 @@ internal sealed partial class Parser
                 Take(); var modifiers = new List<string> { Take().Text };
                 if (modifierLength == 2) { Take(); modifiers.Add(Take().Text); }
                 Expect(")");
+                if (!quoted && name is "timestamp" or "time") name = ZoneSuffix(name);
                 var literal = Node("text", Take().Text);
                 if (name == "interval" && modifiers.Count != 1) throw Errors.Syntax("interval allows only one precision");
                 if (name == "interval" && (Is("year") || Is("month") || Is("day") || Is("hour") || Is("minute") || Is("second")))
@@ -514,11 +515,35 @@ internal sealed partial class Parser
     private int TypedLiteralModifierLength()
     {
         if (Peek(1).Kind != TokenKind.Integer) return 0;
-        if (Peek(2).Kind == TokenKind.Symbol && Peek(2).Text == ")") return Peek(3).Kind == TokenKind.String ? 1 : 0;
+        if (Peek(2).Kind == TokenKind.Symbol && Peek(2).Text == ")") return LiteralAfter(3) ? 1 : 0;
         if (Peek(2).Kind == TokenKind.Symbol && Peek(2).Text == "," && Peek(3).Kind == TokenKind.Integer &&
-            Peek(4).Kind == TokenKind.Symbol && Peek(4).Text == ")" && Peek(5).Kind == TokenKind.String) return 2;
+            Peek(4).Kind == TokenKind.Symbol && Peek(4).Text == ")" && LiteralAfter(5)) return 2;
         return 0;
     }
+    // time.md §8: `TIMESTAMP(p) WITH TIME ZONE '…'` and `TIME(p) WITHOUT TIME ZONE '…'`.
+    private bool LiteralAfter(int at) => Peek(at).Kind == TokenKind.String ||
+        Peek(at).Kind == TokenKind.Word && Peek(at).Text is "with" or "without" && Peek(at + 1).Text == "time" && Peek(at + 2).Text == "zone" && Peek(at + 3).Kind == TokenKind.String;
+    // A `with/without time zone` suffix on timestamp or time; time with time zone is 0A000 (time.md).
+    private string ZoneSuffix(string name)
+    {
+        if (!(Is("with") || Is("without"))) return name;
+        var withZone = Eat("with"); if (!withZone) Expect("without"); Expect("time"); Expect("zone");
+        if (!withZone) return name;
+        if (name.StartsWith("timestamp", StringComparison.Ordinal)) return "timestamptz" + name[9..];
+        throw TimeZoneUnsupported();
+    }
+    // time.md §8: `LOCALTIME(p)` is CAST(localtime() AS time(p)); `p` is an unsigned integer literal.
+    private Expression ClockPrecision(Expression call, string type, bool emptyParentheses)
+    {
+        if (!Is("(")) return call;
+        if (emptyParentheses && Peek().Kind == TokenKind.Symbol && Peek().Text == ")") { Take(); Take(); return call; }
+        Take();
+        if (token.Kind != TokenKind.Integer) throw Errors.Syntax("expected a precision");
+        var precision = Take().Text; Expect(")");
+        return Node("cast", $"{type}({precision})", call);
+    }
+    private static SqlException TimeZoneUnsupported() => new(SqlStates.FeatureNotSupported, "time with time zone is not supported");
+    private static bool TimeName(string name) => name == "time" || name.StartsWith("time(", StringComparison.Ordinal) || name.StartsWith("timestamp", StringComparison.Ordinal);
     private string TypeName()
     {
         var quoted = token.Kind == TokenKind.QuotedName;
@@ -544,11 +569,8 @@ internal sealed partial class Parser
             Expect(")"); name += "(" + string.Join(',', modifiers) + ")";
         }
         else if (bpchar) name = "bpchar(1)";
-        if (name.StartsWith("timestamp", StringComparison.Ordinal) && (Is("with") || Is("without")))
-        {
-            var withZone = Eat("with"); if (!withZone) Expect("without"); Expect("time"); Expect("zone");
-            if (withZone) name = "timestamptz" + name[9..];
-        }
+        if (!quoted && TimeName(name)) name = ZoneSuffix(name);
+        if (!quoted && (name == "timetz" || name.StartsWith("timetz(", StringComparison.Ordinal))) throw TimeZoneUnsupported();
         if (name.StartsWith("interval", StringComparison.Ordinal)) name = IntervalQualifier(name);
         while (Eat("[")) { if (token.Kind == TokenKind.Integer) Take(); Expect("]"); if (!name.EndsWith("[]", StringComparison.Ordinal)) name += "[]"; }
         return name;

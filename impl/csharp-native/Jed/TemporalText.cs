@@ -35,6 +35,13 @@ internal static class TemporalText
             if (TemporalValue.IsInfinite(wall)) return SqlValue.Timestamp(wall, true);
             meter.Charge(Costs.Timezone); meter.Guard(); return SqlValue.Timestamp(meter.Temporal.ResolveZone().ToInstant(wall), true);
         }
+        if (value.Type == SqlType.Timestamptz && target == SqlType.Time)
+        {
+            var micros = value.AsTimestamp();
+            if (TemporalValue.IsInfinite(micros)) return SqlValue.Null(SqlType.Time);
+            meter.Charge(Costs.Timezone); meter.Guard();
+            return SqlValue.Time(TimeOfDay.Wrap(meter.Temporal.ResolveZone().ToLocal(micros)));
+        }
         if (value.Type == SqlType.Timestamptz && target.Kind is SqlKind.Timestamp or SqlKind.Date || value.Type == SqlType.Timestamp && target == SqlType.Timestamptz)
         {
             var micros = value.AsTimestamp();

@@ -47,6 +47,13 @@ public readonly partial struct SqlValue
     public static SqlValue Boolean(bool value) => new(SqlType.Boolean, true, value ? 1 : 0);
     public static SqlValue Date(int days) => new(SqlType.Date, true, days);
     public static SqlValue Timestamp(long micros, bool withZone = false) => new(withZone ? SqlType.Timestamptz : SqlType.Timestamp, true, micros);
+    public static SqlValue Time(long micros) => new(SqlType.Time, true, micros);
+    public long AsTime()
+    {
+        RequireValue();
+        if (Type != SqlType.Time) throw Errors.Type("value is not a time");
+        return integer;
+    }
     public static SqlValue Interval(SqlInterval interval) => new(SqlType.Interval, true, payload: interval);
     public static SqlValue Array(SqlArray array) => new(SqlType.Array(array.ElementType), true, payload: array);
     public static SqlValue Range(SqlRange range) => new(range.Type, true, payload: range);
@@ -169,6 +176,7 @@ public readonly partial struct SqlValue
         SqlKind.Date => TemporalInput.RenderDate((int)integer),
         SqlKind.Timestamp or SqlKind.Timestamptz => TemporalInput.RenderTimestamp(integer, Type == SqlType.Timestamptz),
         SqlKind.Interval => ((SqlInterval)payload!).ToString(),
+        SqlKind.Time => TimeOfDay.Render(integer),
         SqlKind.Array => ((SqlArray)payload!).ToString(),
         SqlKind.Range => ((SqlRange)payload!).ToString(),
         SqlKind.Composite => ((SqlComposite)payload!).ToString(),

@@ -34,7 +34,7 @@ internal static partial class StatementExecution
             throw new SqlException(SqlStates.InvalidObjectDefinition, "index expression depends on session time");
         if (expression.Op == "cast" && expression.Type == SqlType.Text && expression.Args.Any(argument => Zoned(argument.Type)))
             throw new SqlException(SqlStates.InvalidObjectDefinition, "text conversion depends on session time zone");
-        if (expression.Op == "cast" && expression.Args.Length == 1 && expression.Args[0].Type == SqlType.Text && expression.Type is { Kind: SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval })
+        if (expression.Op == "cast" && expression.Args.Length == 1 && expression.Args[0].Type == SqlType.Text && expression.Type is { Kind: SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Interval })
             throw new SqlException(SqlStates.InvalidObjectDefinition, "index cast depends on session time");
         if (expression.Op is "+" or "-" && expression.Args.Any(argument => argument.Type == SqlType.Timestamptz) && expression.Args.FirstOrDefault(argument => argument.Type == SqlType.Interval) is { } interval &&
             (interval.Op != "constant" || !interval.Constant.IsNull && (interval.Constant.AsInterval().Months != 0 || interval.Constant.AsInterval().Days != 0)))

@@ -53,7 +53,7 @@ internal sealed record CatalogTable(string Name, CatalogColumn[] Columns, int[] 
         {
             var type = Columns[ordinal].Type.Type.Kind;
             if (type is not (SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Boolean or SqlKind.Uuid or
-                SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz)) break;
+                SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time)) break;
             keyOffsets[ordinal] = offset; offset += StoredValues.Width(Columns[ordinal].Type);
         }
         var fixedKey = PrimaryKey.Length == 0 ? 8 : 0;
@@ -63,14 +63,14 @@ internal sealed record CatalogTable(string Name, CatalogColumn[] Columns, int[] 
             {
                 var type = Columns[ordinal].Type.Type.Kind;
                 if (type is not (SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Boolean or SqlKind.Uuid or
-                    SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.F32 or SqlKind.F64 or SqlKind.Interval))
+                    SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.F32 or SqlKind.F64 or SqlKind.Interval))
                 { fixedKey = 0; break; }
                 fixedKey += StoredValues.Width(Columns[ordinal].Type);
             }
             if (fixedKey > ushort.MaxValue) fixedKey = 0;
         }
         return new(Columns.Select((column, index) => new StorageColumn(StoredValues.Width(column.Type), keyOffsets[index],
-            column.Type.Type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz || column.Type.Type.Kind == SqlKind.Decimal && StoredValues.Width(column.Type) is > 0 and <= 8,
+            column.Type.Type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time || column.Type.Type.Kind == SqlKind.Decimal && StoredValues.Width(column.Type) is > 0 and <= 8,
             column.Type.Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Json,
             column.Type.Type.Kind == SqlKind.Array && column.Type.Type.Element!.IsInteger() ? StoredValues.Width(new(column.Type.Type.Element!)) : 0)).ToArray(), fixedKey);
     }

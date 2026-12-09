@@ -74,7 +74,7 @@ internal sealed record SinglePipeline(AccessPlan Access, SelectPlan Plan, bool O
         }
         return best!;
     }
-    private static bool FixedKey(SqlType type) => type.Kind is SqlKind.Boolean or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.F32 or SqlKind.F64 or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Uuid or SqlKind.Interval;
+    private static bool FixedKey(SqlType type) => type.Kind is SqlKind.Boolean or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.F32 or SqlKind.F64 or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Uuid or SqlKind.Interval;
     internal static bool IndexOrder(CatalogTable table, CatalogIndex index, SortPlan[] order, Catalog catalog)
     {
         if (index.Kind != 0 || index.Keys.Length != order.Length || table.PrimaryKey.Length == 0 || !table.PrimaryKey.All(slot => FixedKey(table.Columns[slot].Type.Type)) ||

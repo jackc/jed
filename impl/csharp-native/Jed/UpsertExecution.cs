@@ -9,7 +9,7 @@ internal static partial class StatementExecution
         SqlKind.I16 => "int2_ops", SqlKind.I32 => "int4_ops", SqlKind.I64 => "int8_ops", SqlKind.Boolean => "bool_ops",
         SqlKind.F32 => "float4_ops", SqlKind.F64 => "float8_ops", SqlKind.Text => "text_ops", SqlKind.Decimal => "numeric_ops",
         SqlKind.Bytea => "bytea_ops", SqlKind.Uuid => "uuid_ops", SqlKind.Date => "date_ops", SqlKind.Timestamp => "timestamp_ops",
-        SqlKind.Timestamptz => "timestamptz_ops", SqlKind.Interval => "interval_ops", SqlKind.Array => "array_ops",
+        SqlKind.Timestamptz => "timestamptz_ops", SqlKind.Time => "time_ops", SqlKind.Interval => "interval_ops", SqlKind.Array => "array_ops",
         SqlKind.Composite => "record_ops", SqlKind.Range => "range_ops", SqlKind.Jsonb => "jsonb_ops", _ => ""
     };
     private static IEnumerable<Resolved> Conjuncts(Resolved value) => value.Op == "and" ? value.Args.SelectMany(Conjuncts) : [value];
@@ -34,7 +34,7 @@ internal static partial class StatementExecution
             _ => false
         };
     }
-    private static bool KnownBtreeClass(string name) => name is "int2_ops" or "int4_ops" or "int8_ops" or "bool_ops" or "text_ops" or "varchar_ops" or "numeric_ops" or "bytea_ops" or "uuid_ops" or "timestamp_ops" or "timestamptz_ops" or "interval_ops" or "float4_ops" or "float8_ops" or "date_ops" or "jsonb_ops" or "array_ops" or "range_ops" or "record_ops";
+    private static bool KnownBtreeClass(string name) => name is "int2_ops" or "int4_ops" or "int8_ops" or "bool_ops" or "text_ops" or "varchar_ops" or "numeric_ops" or "bytea_ops" or "uuid_ops" or "timestamp_ops" or "timestamptz_ops" or "time_ops" or "interval_ops" or "float4_ops" or "float8_ops" or "date_ops" or "jsonb_ops" or "array_ops" or "range_ops" or "record_ops";
     private static ConflictArbiter[] ConflictArbiters(CatalogTable table, ConflictSyntax syntax, Catalog catalog, Meter meter)
     {
         var candidates = new List<ConflictArbiter>();

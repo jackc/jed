@@ -39,7 +39,7 @@ internal static class IndexImplication
         return items.Where(item => !item.Constant.IsNull).Select(item => new Resolved("=", SqlType.Boolean, default, [value.Args[0], item], Collation: value.Collation)).ToArray();
     }
     private static bool ProverConstant(Resolved value) => value.Op == "constant" && value.ParameterIndex == 0 && !value.ParameterUnbound && !value.Constant.IsNull &&
-        value.Type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Text or SqlKind.Decimal or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Boolean or SqlKind.Uuid;
+        value.Type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Text or SqlKind.Decimal or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Boolean or SqlKind.Uuid;
     private static (Resolved Operand, Resolved Constant, string Op)? Comparison(Resolved term)
     {
         if (term.Op is not ("=" or "<>" or "!=" or "<" or "<=" or ">" or ">=") || term.Args.Length != 2) return null;

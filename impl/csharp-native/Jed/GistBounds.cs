@@ -7,7 +7,7 @@ internal sealed record GistBounds(GistComponent[] Components)
 {
     internal static void ValidateType(SqlType type)
     {
-        if (type.Kind is SqlKind.Range or SqlKind.Boolean or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Uuid or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz) return;
+        if (type.Kind is SqlKind.Range or SqlKind.Boolean or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Uuid or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time) return;
         if (type.Kind is SqlKind.Text or SqlKind.Bytea or SqlKind.Decimal or SqlKind.Interval) throw Errors.Unsupported("GiST scalar type is not supported");
         throw new SqlException(SqlStates.UndefinedObject, $"no GiST operator class for {type.Name()}");
     }

@@ -24,7 +24,7 @@ internal sealed record MergePlanning(AccessPlan Probe, HashJoinPlan? Hash, Expla
             foreach (var type in keys.Types) keyWidth = Estimate.Add(keyWidth, type.Kind switch
             {
                 SqlKind.Boolean => 1, SqlKind.I16 => 2, SqlKind.I32 or SqlKind.F32 or SqlKind.Date => 4,
-                SqlKind.I64 or SqlKind.F64 or SqlKind.Timestamp or SqlKind.Timestamptz => 8, SqlKind.Uuid or SqlKind.Interval => 16, _ => PlannerFacts.VariableKeyBytes
+                SqlKind.I64 or SqlKind.F64 or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time => 8, SqlKind.Uuid or SqlKind.Interval => 16, _ => PlannerFacts.VariableKeyBytes
             });
             hashCost = Estimate.Add(scanCost, Estimate.Add(Estimate.Multiply(Estimate.Add(table.RowCount, sourceRows), keyWidth),
                 Estimate.Multiply(matched, Estimate.Add(PredicatePlan.Nodes(on), Estimate.Add(4L * keys.Types.Length, keyWidth)))));

@@ -4,7 +4,7 @@ namespace Jed;
 internal static class StatisticsTerms
 {
     internal static bool Eligible(SqlType type) => type.Kind == SqlKind.Jsonb || type.Kind == SqlKind.Array && (type.Element!.Kind is
-        SqlKind.Boolean or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or
+        SqlKind.Boolean or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or
         SqlKind.F32 or SqlKind.F64 or SqlKind.Decimal or SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Interval or
         SqlKind.Enum or SqlKind.Jsonb || type.Element.Kind == SqlKind.Composite && KeyableComposite(type.Element));
     // gin.md §3: every field, recursively, a key type (the composite PRIMARY KEY gate).

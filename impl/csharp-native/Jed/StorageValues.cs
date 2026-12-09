@@ -52,7 +52,7 @@ internal static class StoredValues
         SqlKind.Decimal => 6, SqlKind.Bytea => 7, SqlKind.Uuid => 8, SqlKind.Timestamp => 9, SqlKind.Timestamptz => 10,
         SqlKind.Interval => 11, SqlKind.F64 => 12, SqlKind.F32 => 13, SqlKind.Composite => 14, SqlKind.Array => 15,
         SqlKind.Date => 16, SqlKind.Range => 17, SqlKind.Json => 18, SqlKind.Jsonb => 19, SqlKind.Jsonpath => 20,
-        SqlKind.Enum => 21,
+        SqlKind.Enum => 21, SqlKind.Time => 24,
         _ => throw Errors.Type("type cannot be stored")
     };
     internal static SqlType FromCode(byte code) => code switch
@@ -60,7 +60,7 @@ internal static class StoredValues
         1 => SqlType.I16, 2 => SqlType.I32, 3 => SqlType.I64, 4 => SqlType.Text, 5 => SqlType.Boolean,
         6 => SqlType.Decimal, 7 => SqlType.Bytea, 8 => SqlType.Uuid, 9 => SqlType.Timestamp, 10 => SqlType.Timestamptz,
         11 => SqlType.Interval, 12 => SqlType.F64, 13 => SqlType.F32, 16 => SqlType.Date,
-        18 => SqlType.Json, 19 => SqlType.Jsonb, 20 => SqlType.Jsonpath, 23 => SqlType.Bpchar,
+        18 => SqlType.Json, 19 => SqlType.Jsonb, 20 => SqlType.Jsonpath, 23 => SqlType.Bpchar, 24 => SqlType.Time,
         _ => throw StorageFormat.Corrupt("invalid scalar type code")
     };
     internal static int Width(TypeSpec spec) => spec.Type.Kind == SqlKind.Decimal && spec.Precision is > 0 and <= 38
@@ -68,10 +68,12 @@ internal static class StoredValues
     internal static int ScalarWidth(SqlType type) => type.Kind switch
     {
         SqlKind.I16 => 2, SqlKind.I32 or SqlKind.Date or SqlKind.F32 => 4,
-        SqlKind.I64 or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.F64 => 8,
+        SqlKind.I64 or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.F64 or SqlKind.Time => 8,
         SqlKind.Boolean => 1, SqlKind.Uuid or SqlKind.Interval => 16,
         _ => 0
     };
+    // time.md §5: a reader rejects a decoded time outside 0 ..= 24:00:00.
+    internal static SqlValue TimeValue(long micros) => micros is < 0 or > TimeOfDay.Day ? throw StorageFormat.Corrupt("time value out of range") : SqlValue.Time(micros);
     internal static byte[] Encode(SqlValue value)
     {
         if (value.IsNull) return [1];
@@ -84,6 +86,7 @@ internal static class StoredValues
         {
             case SqlKind.Date: writer.Bytes(KeyEncoding.Integer(value.AsDate(), 4)); return;
             case SqlKind.Timestamp or SqlKind.Timestamptz: writer.Bytes(KeyEncoding.Integer(value.AsTimestamp(), 8)); return;
+            case SqlKind.Time: writer.Bytes(KeyEncoding.Integer(value.AsTime(), 8)); return;
             case SqlKind.Interval:
                 var interval = value.AsInterval();
                 writer.U32(unchecked((uint)interval.Months)); writer.U32(unchecked((uint)interval.Days)); writer.U64(unchecked((ulong)interval.Micros)); return;
@@ -127,6 +130,7 @@ internal static class StoredValues
         {
             case SqlKind.Date: return SqlValue.Date((int)KeyEncoding.ReadInteger(reader.Bytes(4)));
             case SqlKind.Timestamp or SqlKind.Timestamptz: return SqlValue.Timestamp(KeyEncoding.ReadInteger(reader.Bytes(8)), type == SqlType.Timestamptz);
+            case SqlKind.Time: return TimeValue(KeyEncoding.ReadInteger(reader.Bytes(8)));
             case SqlKind.Interval:
                 return SqlValue.Interval(new(unchecked((int)reader.U32()), unchecked((int)reader.U32()), unchecked((long)reader.U64())));
             case SqlKind.F32: return SqlValue.Float(BitConverter.UInt32BitsToSingle(reader.U32()), type);
@@ -254,6 +258,7 @@ internal static class KeyEncoding
             {
                 case SqlKind.Date: writer.Bytes(Integer(value.AsDate(), 4)); break;
                 case SqlKind.Timestamp or SqlKind.Timestamptz: writer.Bytes(Integer(value.AsTimestamp(), 8)); break;
+                case SqlKind.Time: writer.Bytes(Integer(value.AsTime(), 8)); break;
                 case SqlKind.Interval:
                     var spanBytes = new byte[16];
                     BinaryPrimitives.WriteInt128BigEndian(spanBytes, value.AsInterval().Span);

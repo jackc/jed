@@ -202,7 +202,7 @@ public static class SqlTypes
             if (values[0] is < 1 or > 10485760) throw new SqlException(SqlStates.InvalidParameterValue, "invalid varchar length");
             return new(fact.Type, Length: values[0]);
         }
-        if (fact.Type.Kind is SqlKind.Timestamp or SqlKind.Timestamptz)
+        if (fact.Type.Kind is SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time)
         {
             if (values.Length != 1 || values[0] < 0) throw Errors.Syntax("timestamp requires one unsigned precision");
             return new(fact.Type, Precision: Math.Min(values[0], 6));

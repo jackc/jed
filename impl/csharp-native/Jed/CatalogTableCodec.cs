@@ -227,7 +227,7 @@ internal static class CatalogTableCodec
             if (code == 17 && elementCode is not (2 or 3 or 6 or 9 or 10 or 16)) throw StorageFormat.Corrupt("invalid range element type");
             var element = elementCode == 14 && code == 15 ? SqlType.Composite(Name(ref reader)) : elementCode == 21 && code == 15 ? SqlType.Enum(new EnumDefinition(Name(ref reader), [])) : StoredValues.FromCode(elementCode);
             var rangeName = elementCode switch { 2 => "i32range", 3 => "i64range", 6 => "numrange", 9 => "tsrange", 10 => "tstzrange", 16 => "daterange", _ => "" };
-            if (code == 15 && elementCode is 4 or 6 or 9 or 10 or 11)
+            if (code == 15 && elementCode is 4 or 6 or 9 or 10 or 11 or 24)
             {
                 // v59: a scalar element's typmod follows its descriptor.
                 var elementSpec = ReadTypmod(ref reader, elementCode, element, out intervalFields);
@@ -251,7 +251,7 @@ internal static class CatalogTableCodec
             var length = reader.U32(); if (length > 10485760) throw StorageFormat.Corrupt("invalid varchar length");
             return new(type, Length: length == 0 ? null : (int)length);
         }
-        if (code is 9 or 10 or 11)
+        if (code is 9 or 10 or 11 or 24)
         {
             if (code == 11) { intervalFields = reader.Byte(); if (intervalFields > 13) throw StorageFormat.Corrupt("invalid interval qualifier"); }
             var precision = reader.Byte(); if (precision != 255 && (precision > 6 || code == 11 && intervalFields is not (0 or 6 or 10 or 12 or 13)))
@@ -272,13 +272,13 @@ internal static class CatalogTableCodec
         {
             case SqlKind.Decimal: Count(writer, spec.Precision ?? 0); writer.U16(unchecked((ushort)(short)(spec.Scale ?? 0))); break;
             case SqlKind.Text: writer.U32((uint)(spec.Length ?? 0)); break;
-            case SqlKind.Timestamp: case SqlKind.Timestamptz: writer.Byte((byte)(spec.Precision ?? 255)); break;
+            case SqlKind.Timestamp: case SqlKind.Timestamptz: case SqlKind.Time: writer.Byte((byte)(spec.Precision ?? 255)); break;
             case SqlKind.Interval: writer.Byte(intervalFields); writer.Byte((byte)(spec.Precision ?? 255)); break;
             case SqlKind.Composite: case SqlKind.Enum: writer.String(spec.Type.Identity!); break;
             case SqlKind.Array: case SqlKind.Range:
                 writer.Byte(StoredValues.TypeCode(spec.Type.Element!));
                 if (spec.Type.Element!.Kind is SqlKind.Composite or SqlKind.Enum) writer.String(spec.Type.Element.Identity!);
-                else if (spec.Type.Kind == SqlKind.Array && spec.Type.Element.Kind is SqlKind.Decimal or SqlKind.Text or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval)
+                else if (spec.Type.Kind == SqlKind.Array && spec.Type.Element.Kind is SqlKind.Decimal or SqlKind.Text or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Interval)
                     WriteType(writer, spec with { Type = spec.Type.Element }, intervalFields);
                 break;
         }

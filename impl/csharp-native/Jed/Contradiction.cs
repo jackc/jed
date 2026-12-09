@@ -42,7 +42,7 @@ internal static class Contradiction
     private static bool Comparable(SqlValue left, SqlValue right, string op) => left.Type == right.Type && left.Type.Kind switch
     {
         SqlKind.Text => op == "=",
-        SqlKind.Boolean or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.F32 or SqlKind.F64 or SqlKind.Decimal or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval or SqlKind.Uuid or SqlKind.Bytea => true,
+        SqlKind.Boolean or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.F32 or SqlKind.F64 or SqlKind.Decimal or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Interval or SqlKind.Uuid or SqlKind.Bytea => true,
         _ => false
     };
     private static bool Accepts(string op, int order) => op switch
