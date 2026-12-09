@@ -29,7 +29,7 @@ final class NestedSelectPlan implements QueryPlan {
             SqlParser.Statement body; QueryEnvironment child;
             if (from instanceof SqlParser.Derived derived && !derived.lateral()) {
                 body = derived.query(); aliases = derived.columns(); qualifier = derived.alias() == null ? List.of() : List.of(derived.alias());
-                child = scope.lexical().runtimeBody();
+                child = scope.lexical().body();
             } else if (from instanceof SqlParser.Table table && (table.name().parts().size() != 1 || scope.cte(table.name().parts().getFirst()) == null)
                     && !CatalogRelation.recognized(table.name()) && (view = views.apply(table.name())) != null) {
                 scope.viewReference(view);
@@ -37,7 +37,7 @@ final class NestedSelectPlan implements QueryPlan {
                 aliases = new ArrayList<>();
                 for (int i = 0; i < view.columns().size(); i++) aliases.add(i < table.columns().size() ? table.columns().get(i) : view.columns().get(i).name());
                 qualifier = List.of(table.alias() == null ? view.name() : table.alias()); body = view.query();
-                child = scope.viewScope(view.name()).lexical().runtimeBody();
+                child = scope.viewScope(view.name()).lexical().body();
             } else break;
             layers.add(new Layer(query, scope, List.copyOf(aliases), qualifier, view));
             current = body; scope = child;

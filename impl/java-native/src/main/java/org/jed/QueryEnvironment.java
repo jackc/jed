@@ -53,6 +53,16 @@ final class QueryEnvironment implements AutoCloseable {
         final IdentityHashMap<SqlParser.Expr, SqlParser.Expr> estimateOrigins = new IdentityHashMap<>();
         final IdentityHashMap<SqlParser.Expr, Long> dynamicEstimates = new IdentityHashMap<>();
         final IdentityHashMap<SqlParser.Expr, Boolean> dynamicOnce = new IdentityHashMap<>();
+        final IdentityHashMap<SqlParser.Expr, Long> membershipSizes = new IdentityHashMap<>();
+    }
+    /**
+     * A folded IN list's value count as the conjunct order first saw it (planner.md §3.0): a body
+     * re-planned per run (a LATERAL body per outer row) keeps its first planning's order.
+     */
+    long plannedMembershipSize(SqlParser.Expr expression) {
+        Long known = shared.membershipSizes.get(expression);
+        if (known == null) { RowSpool folded = foldedMembership(expression); known = folded == null ? 0L : folded.size(); shared.membershipSizes.put(expression, known); }
+        return known;
     }
     private static final class Initializers {
         final List<Init> ordered = new ArrayList<>();
@@ -72,6 +82,8 @@ final class QueryEnvironment implements AutoCloseable {
     QueryEnvironment estimateOnly() { QueryEnvironment child = fork(); child.estimateOnly = true; return child; }
     void estimateOrigin(SqlParser.Expr original, SqlParser.Expr resolved) { if (estimateOnly && original != resolved) shared.estimateOrigins.put(original, resolved); }
     QueryEnvironment runtimeBody() { QueryEnvironment child = fork(); child.runtimeBody = true; return child; }
+    /** A derived, view, LATERAL or CTE body: its uncorrelated subqueries fold once per statement, run when the body's block is set up (cost.md §3). */
+    QueryEnvironment body() { QueryEnvironment child = fork(); child.initializers = new Initializers(); return child; }
     private boolean shapeOnly;
     boolean shapeOnly() { return shapeOnly; }
     QueryEnvironment shape() { QueryEnvironment child = fork(); child.shapeOnly = true; return child; }

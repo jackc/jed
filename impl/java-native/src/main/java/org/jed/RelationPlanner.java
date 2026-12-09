@@ -188,7 +188,7 @@ final class RelationPlanner {
             if (cte.correlated()) environment.markCorrelated();
             input = cte.reference(); inlineBody = cte.inlineBody(); if (inlineBody != null) environment = cte.inlineEnvironment(); aliases = table.columns(); qualifier = List.of(table.alias() == null ? table.name().parts().getFirst() : table.alias());
         } else if (syntax instanceof SqlParser.Derived derived) {
-            environment = (derived.lateral() && environment.lateralPrefix() != null ? environment.child(environment.lateralPrefix()) : environment).lexical().runtimeBody();
+            environment = (derived.lateral() && environment.lateralPrefix() != null ? environment.child(environment.lateralPrefix()) : environment).lexical().body();
             input = derived.query() instanceof SqlParser.Values v && v.order().isEmpty() && v.limit() == null && v.offset() == null ? valuesReader.apply(v, environment) : reader.apply(derived.query(), environment.shape());
             aliases = derived.columns(); qualifier = derived.alias() == null ? List.of() : List.of(derived.alias());
         } else throw new SqlException("0A000", "relation source is not implemented yet");

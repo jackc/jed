@@ -138,8 +138,7 @@ final class FilterRules {
         if (expression instanceof SqlParser.Subquery || expression instanceof SqlParser.Exists) return environment != null && environment.hasInit(expression) ? 0 : 1;
         if (expression instanceof SqlParser.In in) {
             if (in.query() != null) {
-                RowSpool folded = environment == null ? null : environment.foldedMembership(expression);
-                return 1 + nodes(in.subject(), environment) + (folded == null ? 0 : folded.size());
+                return 1 + nodes(in.subject(), environment) + (environment == null ? 0 : environment.plannedMembershipSize(expression));
             }
             long cost = Math.max(0, in.values().size() - 1L) + in.values().size() * (1 + nodes(in.subject(), environment)) + (in.negated() ? 1 : 0);
             for (SqlParser.Expr value : in.values()) cost += nodes(value, environment);

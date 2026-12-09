@@ -448,7 +448,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 CtePlan definition = new CtePlan(() -> result, cte.columns(), true).sideEffectsOnly(result.types().isEmpty());
                 scope.cte(cte.name(), definition); definition.eager(meter);
             } else {
-                QueryEnvironment bodyScope = scope.fork();
+                QueryEnvironment bodyScope = scope.body();
                 if (with.recursive() && CteReferences.count(cte.body(), cte.name()) != 0) {
                     scope.cte(cte.name(), new CtePlan(() -> new RecursivePlan(cte, bodyScope), List.of(), true).correlated(bodyScope.correlated));
                     continue;
@@ -2177,7 +2177,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             SqlParser.Cte cte = with.ctes().get(i);
             SearchCycle.requireRecursive(cte, with.recursive());
             if (with.recursive() && CteReferences.count(cte.body(), cte.name()) != 0) {
-                QueryEnvironment recursiveScope = scope.fork();
+                QueryEnvironment recursiveScope = scope.body();
                 scope.cte(cte.name(), new CtePlan(() -> new RecursivePlan(cte, recursiveScope), List.of(), true).correlated(recursiveScope.correlated));
                 continue;
             }
@@ -2188,7 +2188,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 references += count; if (count != 0 && !writes(body)) readReference = true;
             }
             boolean materialized = writes(cte.body()) || "materialized".equals(cte.materialization()) || references > 1 && !"not_materialized".equals(cte.materialization());
-            QueryEnvironment bodyScope = scope.fork();
+            QueryEnvironment bodyScope = scope.body();
             scope.cte(cte.name(), new CtePlan(() -> read(cte.body(), snapshot, args, bodyScope), cte.columns(), materialized).correlated(bodyScope.correlated).inline(references == 1 && readReference ? cte.body() : null, bodyScope));
         }
         return scope;
