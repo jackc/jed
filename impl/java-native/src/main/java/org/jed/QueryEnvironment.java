@@ -102,6 +102,12 @@ final class QueryEnvironment implements AutoCloseable {
     void viewTable(Engine.Table table) { viewTable(table, new boolean[table.columns().size()]); }
     void viewTable(Engine.Table table, boolean[] touched) {
         if (viewDependencies == null) return;
+        // A read of a materialized view's table half depends on the view (materialized-views.md §5).
+        if (readRoot != null) {
+            Engine.Snapshot main = readRoot.domain("main"), temp = readRoot.domains().get("temp");
+            Engine.View matview = Matviews.of(main, table.name());
+            if (matview != null && (temp == null || temp.tables().get(table.name()) != table)) { viewReference(matview); return; }
+        }
         Engine.ViewDependency previous = viewDependencies.get("0:" + table.name());
         java.util.Set<String> columns = new java.util.TreeSet<>((a, b) -> java.util.Arrays.compareUnsigned(SqlText.encode(a), SqlText.encode(b)));
         if (previous != null) columns.addAll(previous.columns());

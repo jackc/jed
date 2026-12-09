@@ -45,6 +45,8 @@ final class ViewWrites {
         for (int depth = 0; depth <= 256; depth++) {
             SqlParser.Name target = target(statement); if (target == null) return new Expanded(ConstantFolding.mutation(statement, environment), List.copyOf(rewrite.checks));
             Engine.View view = DomainRouting.readDomain(snapshot, target).views().get(Engine.name(target)); if (view == null) return new Expanded(ConstantFolding.mutation(statement, environment), List.copyOf(rewrite.checks));
+            // A materialized view refuses writes, and is not an updatable base for a view (materialized-views.md §6).
+            if (view.materialized()) throw depth == 0 ? new SqlException("42809", "cannot change materialized view \"" + view.name() + "\"") : new SqlException("55000", "view is not automatically updatable");
             statement = rewrite.level(statement, view);
         }
         throw new SqlException("54001", "view write nesting limit");

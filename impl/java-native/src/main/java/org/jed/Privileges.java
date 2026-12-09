@@ -46,7 +46,8 @@ final class Privileges {
                 SqlParser.Select select = (SqlParser.Select)view.query(); SqlParser.Name base = ((SqlParser.Table)select.from().getFirst()).name();
                 relation(base, operation, true); if (operation != Privilege.INSERT && reads(select.where())) relation(base, Privilege.SELECT, true);
             }
-            if (view != null && operation == Privilege.SELECT && views.add(key)) { walk(view.query(), Set.of(), (view.flags() & 2) != 0); views.remove(key); }
+            // Reading a materialized view reads its rows: its body is not run, so nothing inside it is checked (materialized-views.md §8).
+            if (view != null && !view.materialized() && operation == Privilege.SELECT && views.add(key)) { walk(view.query(), Set.of(), (view.flags() & 2) != 0); views.remove(key); }
         }
         void ddl(boolean temporary) { if (!(temporary ? allowTempDdl == null ? allowDdl : allowTempDdl : allowDdl)) throw new SqlException("42501", "DDL is not permitted in this session"); }
         boolean temp(SqlParser.Name name) { return DomainRouting.scope(snapshot, name, false).equals("temp"); }
@@ -85,7 +86,17 @@ final class Privileges {
                 ddl(create.temporary() || temp(create.name()));
                 if (create.asQuery() != null && create.withData()) walk(create.asQuery(), ctes, tables);
                 return;
-            } else if (node instanceof SqlParser.CreateView create) { ddl(create.temporary() || temp(create.name())); }
+            } else if (node instanceof SqlParser.CreateView create) {
+                // CREATE MATERIALIZED VIEW checks SELECT and EXECUTE on its body, WITH NO DATA too (materialized-views.md §8).
+                if (create.materialized()) { ddl(false); walk(create.query(), ctes, tables); return; }
+                ddl(create.temporary() || temp(create.name()));
+            } else if (node instanceof SqlParser.RefreshMatview refresh) {
+                // REFRESH: allow_ddl and EXECUTE on the body's functions, not SELECT on what it reads (§8).
+                ddl(false);
+                Engine.View view = Matviews.of(snapshot.domain("main"), refresh.name().parts().getLast());
+                if (view != null) { SqlParser.Statement body; try { body = view.query(); } catch (SqlException unparsable) { return; } walk(body, Set.of(), false); }
+                return;
+            }
             else if (node instanceof SqlParser.CreateIndex create) ddl(temp(create.table()));
             else if (node instanceof SqlParser.AlterTable alter) ddl(temp(alter.table()));
             else if (node instanceof SqlParser.DropTable drop) { for (SqlParser.Name name : drop.names()) ddl(temp(name)); }

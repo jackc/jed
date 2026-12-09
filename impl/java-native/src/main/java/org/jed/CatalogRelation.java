@@ -10,7 +10,7 @@ import java.util.stream.Stream;
 
 /** Read-only catalog rows generated from a pinned database domain, without storage reads. */
 final class CatalogRelation implements RelationPlan {
-    private static final Set<String> NAMES = Set.of("jed_tables", "jed_columns", "jed_indexes", "jed_constraints", "jed_sequences", "jed_types", "jed_type_fields", "jed_views", "jed_statistics");
+    private static final Set<String> NAMES = Set.of("jed_tables", "jed_columns", "jed_indexes", "jed_constraints", "jed_sequences", "jed_types", "jed_type_fields", "jed_views", "jed_statistics", "jed_matviews");
     private static final SqlType TEXTS = SqlType.array(SqlType.TEXT), BOOLS = SqlType.array(SqlType.BOOLEAN);
     private record Field(String name, SqlType type, boolean required) {}
     private final String name, domain;
@@ -43,14 +43,15 @@ final class CatalogRelation implements RelationPlan {
     }
     public PlanNode explain(boolean verbose) {
         long count = switch (name) {
-            case "jed_tables" -> snapshot.tables().size();
+            case "jed_tables" -> plainTables().count();
             case "jed_columns" -> tables().mapToLong(t -> t.columns().size()).sum() + (viewsVisible() ? views().mapToLong(v -> v.columns().size()).sum() : 0);
             case "jed_indexes" -> tables().mapToLong(t -> t.indexes().size()).sum();
             case "jed_constraints" -> tables().mapToLong(t -> t.checks().size() + t.indexes().stream().filter(i -> i.unique() && i.constraint()).count() + t.foreignKeys().size() + t.exclusions().size()).sum();
             case "jed_sequences" -> snapshot.sequences().size();
             case "jed_types" -> snapshot.types().size();
             case "jed_type_fields" -> typesByName().mapToLong(t -> t.fields().size()).sum();
-            case "jed_views" -> snapshot.views().size();
+            case "jed_views" -> views().count();
+            case "jed_matviews" -> matviews().count();
             case "jed_statistics" -> tables().mapToLong(table -> table.statistics().size()).sum();
             default -> throw new IllegalStateException(name);
         };
@@ -58,13 +59,17 @@ final class CatalogRelation implements RelationPlan {
     }
     public void close() { closed = true; rows = null; }
     private Stream<Engine.Table> tables() { return sorted(snapshot.tables()); }
-    private Stream<Engine.View> views() { return sorted(snapshot.views()); }
+    /** A materialized view is not a row of jed_tables or jed_views; its columns are its table half's (materialized-views.md §10). */
+    private Stream<Engine.View> views() { return sorted(snapshot.views()).filter(view -> !view.materialized()); }
+    private Stream<Engine.View> matviews() { return sorted(snapshot.views()).filter(Engine.View::materialized); }
+    private Stream<Engine.Table> plainTables() { return tables().filter(table -> Matviews.of(snapshot, table.name()) == null); }
     private Stream<SqlType> typesByName() { return sorted(snapshot.types()); }
     private static <T> Stream<T> sorted(Map<String,T> map) { return map.entrySet().stream().sorted((a,b) -> SqlText.compare(a.getKey(), b.getKey())).map(Map.Entry::getValue); }
     private boolean viewsVisible() { return domain.equals("main") || domain.equals("temp"); }
     private Stream<List<SqlValue>> rows() {
         return switch (name) {
-            case "jed_tables" -> tables().map(table -> List.of(text(table.name())));
+            case "jed_tables" -> plainTables().map(table -> List.of(text(table.name())));
+            case "jed_matviews" -> matviews().map(view -> List.of(text(view.name()), text(view.definition()), strings(view.columns().stream().map(Engine.ViewColumn::name).toList()), bool(view.populated())));
             case "jed_columns" -> Stream.concat(tables().flatMap(this::columns), viewsVisible() ? views().flatMap(this::viewColumns) : Stream.empty());
             case "jed_indexes" -> tables().flatMap(table -> table.indexes().stream().sorted(Comparator.comparing(Engine.Index::name, SqlText::compare)).map(index -> List.of(text(index.name()), text(table.name()), strings(index.keys().stream().map(key -> key.column() < 0 ? keyText(key.expression().text()) : table.columns().get(key.column()).name()).toList()), bool(index.unique()), text(switch(index.kind()) { case 0 -> "btree"; case 1 -> "gin"; case 2 -> "gist"; default -> throw new IllegalStateException("index method"); }), text(index.predicate() == null ? null : index.predicate().text()), booleans(index.keys().stream().map(Engine.IndexKey::descending).toList()), booleans(index.keys().stream().map(Engine.IndexKey::nullsFirst).toList()))));
             case "jed_constraints" -> tables().flatMap(this::constraints);
@@ -128,6 +133,7 @@ final class CatalogRelation implements RelationPlan {
         String[] names; SqlType[] types; Set<String> nullable;
         switch (name) {
             case "jed_tables" -> { names = new String[]{"name"}; types = new SqlType[]{SqlType.TEXT}; nullable = Set.of(); }
+            case "jed_matviews" -> { names = new String[]{"name","definition","columns","populated"}; types = new SqlType[]{SqlType.TEXT,SqlType.TEXT,TEXTS,SqlType.BOOLEAN}; nullable = Set.of(); }
             case "jed_columns" -> { names = new String[]{"table_name","name","ordinal","type","not_null","pk_ordinal","column_default","identity_generation","generation_expression","generation_kind"}; types = new SqlType[]{SqlType.TEXT,SqlType.TEXT,SqlType.I32,SqlType.TEXT,SqlType.BOOLEAN,SqlType.I32,SqlType.TEXT,SqlType.TEXT,SqlType.TEXT,SqlType.TEXT}; nullable = Set.of("pk_ordinal","column_default","identity_generation","generation_expression","generation_kind"); }
             case "jed_indexes" -> { names = new String[]{"name","table_name","columns","is_unique","method","predicate","descending","nulls_first"}; types = new SqlType[]{SqlType.TEXT,SqlType.TEXT,TEXTS,SqlType.BOOLEAN,SqlType.TEXT,SqlType.TEXT,BOOLS,BOOLS}; nullable = Set.of("predicate"); }
             case "jed_constraints" -> { names = new String[]{"name","table_name","type","columns","expression","ref_table","ref_columns","operators","match_type"}; types = new SqlType[]{SqlType.TEXT,SqlType.TEXT,SqlType.TEXT,TEXTS,SqlType.TEXT,SqlType.TEXT,TEXTS,TEXTS,SqlType.TEXT}; nullable = Set.of("columns","expression","ref_table","ref_columns","operators","match_type"); }

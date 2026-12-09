@@ -112,6 +112,10 @@ final class Engine {
         List<ViewDependency> dependencies() { return dependencies; }
         int checkOption() { return checkOption; }
         int flags() { return flags; }
+        /** A materialized view's view half (materialized-views.md §5): view_flags bit 2; bit 3 is populated. */
+        boolean materialized() { return (flags & Matviews.MATERIALIZED) != 0; }
+        boolean populated() { return (flags & Matviews.POPULATED) != 0; }
+        View withFlags(int value) { return new View(name, columns, definition, dependencies, checkOption, value); }
         SqlParser.Statement query() {
             SqlParser.Statement query = parsed;
             if (query != null) return query;
@@ -180,7 +184,13 @@ final class Engine {
         Snapshot drop(String name) { var next = new TreeMap<>(tables); next.remove(name); var actions = new TreeMap<>(tempActions); actions.remove(name); return mainChanged(new Snapshot(next, types, views, sequences, version, collations)).withTempActions(actions); }
         Snapshot withViews(Map<String, View> value) { return views.equals(value) ? this : mainChanged(new Snapshot(tables, types, value, sequences, version, collations)); }
         Snapshot putView(View view) { var next = new TreeMap<>(views); next.put(view.name(), view); return mainChanged(new Snapshot(tables, types, next, sequences, version, collations)); }
-        Snapshot dropView(String name) { var next = new TreeMap<>(views); next.remove(name); return mainChanged(new Snapshot(tables, types, next, sequences, version, collations)); }
+        Snapshot dropView(String name) {
+            var next = new TreeMap<>(views); View removed = next.remove(name);
+            // Dropping a materialized view drops both halves (materialized-views.md §9).
+            Map<String, Table> remaining = tables;
+            if (removed != null && removed.materialized()) { var without = new TreeMap<>(tables); without.remove(name); remaining = without; }
+            return mainChanged(new Snapshot(remaining, types, next, sequences, version, collations));
+        }
     }
     private record Savepoint(String name, Snapshot snapshot, Sequences.History history) {}
     private final Database database;
@@ -239,6 +249,7 @@ final class Engine {
             meter.collations(snapshot.collations());
             environment.sequences(new Sequences(snapshot, sequenceHistory));
             session.privileges().check(statement, snapshot, environment);
+            Matviews.checkPopulated(statement, snapshot);
             if (!writes) {
                 QueryPlan plan = read(statement, snapshot, args, environment);
                 if (statement instanceof SqlParser.Explain || !environment.sequences().mutating()) return pinned(plan, pin, environment);
@@ -299,6 +310,7 @@ final class Engine {
         }
         List<SqlParser.Statement> drops = DomainRouting.splitDrop(statement, snapshot);
         if (drops.size() > 1) { for (SqlParser.Statement drop : drops) { MutationResult result = mutate(drop, snapshot, pending, args, meter, environment); pending = result.snapshot(); result.result().close(); } return new MutationResult(pending, emptyPlan()); }
+        if (matviewStatement(statement, snapshot)) return matview(statement, snapshot, pending, args, meter, environment);
         ViewWrites.Expanded expanded = ViewWrites.expand(statement, snapshot, environment);
         statement = expanded.statement();
         DomainRouting.Route route = DomainRouting.route(statement, snapshot);
@@ -374,7 +386,7 @@ final class Engine {
             if (statement instanceof SqlParser.Analyze analyze) changed = analyze(analyze, snapshot, args, environment);
             else if (statement instanceof SqlParser.CreateTable create) changed = create(create, snapshot, args, environment);
             else if (statement instanceof SqlParser.CreateView create) changed = createView(create, snapshot, environment);
-            else if (statement instanceof SqlParser.DropView drop) changed = dropView(drop, snapshot);
+            else if (statement instanceof SqlParser.DropView drop) changed = dropView(validateDropView(drop, snapshot), snapshot);
             else if (statement instanceof SqlParser.CreateSequence create) changed = createSequence(create, snapshot, environment);
             else if (statement instanceof SqlParser.AlterSequence alter) changed = alterSequence(alter, snapshot, environment);
             else if (statement instanceof SqlParser.DropSequence drop) changed = dropSequence(drop, snapshot);
@@ -831,7 +843,13 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
     private Snapshot alter(SqlParser.AlterTable command, Snapshot snapshot, SqlValue[] args, QueryEnvironment environment) throws IOException {
         String name = name(command.table());
         Table table = snapshot.tables().get(name);
-        if (snapshot.views().containsKey(name)) return alterView(command, snapshot, environment);
+        if (!matviewFill && Matviews.of(snapshot, name) != null) {
+            // ALTER TABLE renames a materialized view's two halves; ALTER VIEW and every other action are the wrong kind (§6, §9).
+            if (command.viewOnly() || command.actions().stream().anyMatch(action -> !action.action().equals("rename_table") && !action.action().equals("rename_column")))
+                throw new SqlException("42809", "ALTER action cannot be performed on materialized view \"" + name + "\"");
+            return renameMatview(command, snapshot, args, environment);
+        }
+        if (Matviews.plain(snapshot, name) != null) return alterView(command, snapshot, environment);
         if (command.viewOnly() && relationTaken(snapshot, name)) throw new SqlException("42809", "relation is not a view: " + name);
         if (table == null) { if (relationTaken(snapshot, name)) throw new SqlException("42809", "relation is not a table"); if (command.ifExists()) return snapshot; throw new SqlException("42P01", "table does not exist: " + name); }
         Table original = table; boolean rewriteRows = false, validateRows = false, freshRowIds = false;
@@ -1242,7 +1260,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         return null;
     }
     private Snapshot createIndex(SqlParser.CreateIndex command, Snapshot snapshot, SqlValue[] args, QueryEnvironment environment) throws IOException {
-        if (snapshot.views().containsKey(name(command.table()))) throw new SqlException("42809", "index target is a view");
+        if (Matviews.plain(snapshot, name(command.table())) != null) throw new SqlException("42809", "index target is a view");
         Table table = table(snapshot, command.table());
         if (!command.method().equals("btree") && !command.method().equals("gin") && !command.method().equals("gist")) {
             if (command.method().equals("gist")) throw unsupported("index method gist");
@@ -1425,7 +1443,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             if (taken) {
                 if (!command.replace()) throw new SqlException("42P07", "relation already exists: " + name);
                 View previous = snapshot.views().get(name);
-                if (previous == null) throw new SqlException("42809", "relation is not a view: " + name);
+                if (previous == null || previous.materialized()) throw new SqlException("42809", "relation is not a view: " + name);
                 if (columns.size() < previous.columns().size()) throw new SqlException("42P16", "cannot drop view columns");
                 List<SqlType> previousTypes = null; List<CollationDerivation> previousCollations = null;
                 try (QueryPlan old = read(previous.query(), snapshot, new SqlValue[0], environment.viewScope(name))) { previousTypes = List.copyOf(old.types()); previousCollations = List.copyOf(old.collations()); }
@@ -1448,6 +1466,232 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             return result;
         }
     }
+    // --- Materialized views (materialized-views.md) -------------------------------------------------
+
+    /** Set while a fill writes a materialized view's table half or a rename renames it: the one writer the table half admits (§3.1, §9). */
+    private boolean matviewFill;
+
+    private static boolean matviewStatement(SqlParser.Statement statement, Snapshot roots) {
+        return statement instanceof SqlParser.CreateView view && view.materialized() || statement instanceof SqlParser.RefreshMatview
+            || statement instanceof SqlParser.DropView drop && drop.materialized() || statement instanceof SqlParser.AlterTable alter && alter.materializedOnly();
+    }
+
+    /** The materialized-view statements run in the main database (§1 Scope). */
+    private MutationResult matview(SqlParser.Statement statement, Snapshot roots, Snapshot pending, SqlValue[] args, CostMeter meter, QueryEnvironment environment) throws IOException {
+        Database previousDatabase = mutationDatabase; String previousDomain = mutationDomain; Snapshot previousPending = mutationPendingRoot;
+        long savedAffected = mutationAffected; mutationAffected = 0;
+        mutationPendingRoot = pending; mutationDatabase = database.domainDatabase(session, "main"); mutationDomain = "main";
+        if (deferredReferences != null) deferredReferences.domain = mutationDomain;
+        try {
+            Snapshot local = pending.domain("main"); long affected = -1;
+            Snapshot changed = switch (statement) {
+                case SqlParser.CreateView create -> {
+                    Snapshot created = createMatview(create, pending, local, meter, environment);
+                    if (created != local && create.withData()) affected = created.tables().get(name(create.name())).rows().size();
+                    yield created;
+                }
+                case SqlParser.RefreshMatview refresh -> refreshMatview(refresh, pending, local, meter, environment);
+                case SqlParser.DropView drop -> dropMatviews(drop, pending, local);
+                case SqlParser.AlterTable alter -> alterMatview(alter, pending, local, args, environment);
+                default -> throw new IllegalStateException("not a materialized-view statement");
+            };
+            return new MutationResult(changed == local ? pending : pending.withDomain("main", changed), QueryPlan.counted(emptyPlan(), affected));
+        } finally {
+            mutationDatabase = previousDatabase; mutationDomain = previousDomain; mutationPendingRoot = previousPending; mutationAffected = savedAffected;
+        }
+    }
+
+    /** The relation kinds a materialized-view statement tells apart (§3.2, §6, §9). */
+    private enum RelationKind { NONE, MATVIEW, TABLE, VIEW, INDEX, SEQUENCE, CATALOG }
+    private record MatviewTarget(String name, RelationKind kind) {}
+    private static RelationKind relationKind(Snapshot domain, String name) {
+        if (domain == null) return RelationKind.NONE;
+        View view = domain.views().get(name);
+        if (view != null) return view.materialized() ? RelationKind.MATVIEW : RelationKind.VIEW;
+        if (domain.tables().containsKey(name)) return RelationKind.TABLE;
+        if (indexOwner(domain, name) != null) return RelationKind.INDEX;
+        if (domain.sequences().containsKey(name)) return RelationKind.SEQUENCE;
+        return RelationKind.NONE;
+    }
+    /** Resolves the name a REFRESH, DROP, or ALTER MATERIALIZED VIEW names: a bare name a temporary relation takes names that relation. */
+    private static MatviewTarget matviewTarget(SqlParser.Name syntax, Snapshot roots) {
+        if (syntax.parts().size() > 2) throw new SqlException("42P01", "invalid database-qualified name");
+        String name = syntax.parts().getLast();
+        if (CatalogRelation.recognized(syntax)) return new MatviewTarget(name, RelationKind.CATALOG);
+        Snapshot temp = roots.domains().get("temp");
+        if (syntax.parts().size() == 2) {
+            String qualifier = syntax.parts().getFirst();
+            if (qualifier.equals("main")) return new MatviewTarget(name, relationKind(roots.domain("main"), name));
+            if (qualifier.equals("temp")) return new MatviewTarget(name, relationKind(temp, name));
+            Snapshot attached = roots.domains().get(qualifier);
+            if (attached == null) throw new SqlException("42P01", "database \"" + qualifier + "\" is not attached");
+            if (relationKind(attached, name) == RelationKind.NONE) throw new SqlException("42P01", "relation \"" + name + "\" does not exist");
+            throw unsupported("materialized views in an attached database are not supported");
+        }
+        if (temp != null && relationKind(temp, name) != RelationKind.NONE) return new MatviewTarget(name, relationKind(temp, name));
+        return new MatviewTarget(name, relationKind(roots.domain("main"), name));
+    }
+
+    /** CREATE MATERIALIZED VIEW's checks before anything is created (§2 steps 2–4), shared with EXPLAIN (§7). The caller closes {@code body}. */
+    private record PreparedMatview(String name, SqlParser stored, QueryEnvironment scope, QueryPlan body, boolean taken) {}
+    private PreparedMatview prepareMatview(SqlParser.CreateView command, Snapshot roots, QueryEnvironment environment) {
+        SqlParser.Name syntax = command.name();
+        if (syntax.parts().size() > 2) throw new SqlException("42P01", "invalid database-qualified name");
+        if (syntax.parts().size() == 2) {
+            String qualifier = syntax.parts().getFirst();
+            if (qualifier.equals("temp")) throw unsupported("materialized views cannot be temporary");
+            if (!qualifier.equals("main")) {
+                if (!roots.domains().containsKey(qualifier)) throw new SqlException("42P01", "database \"" + qualifier + "\" is not attached");
+                throw unsupported("materialized views in an attached database are not supported");
+            }
+        }
+        String name = syntax.parts().getLast();
+        if (name.startsWith("jed_")) throw new SqlException("42939", "reserved materialized view name");
+        if (writes(command.query())) throw unsupported("materialized views must not use data-modifying statements in WITH");
+        QueryEnvironment scope = environment.captureView();
+        SqlParser stored = new SqlParser(command.definition()); SqlParser.Statement bodySyntax = stored.parseStatement();
+        QueryPlan body = read(bodySyntax, roots, new SqlValue[0], scope);
+        try {
+            if (DomainRouting.viewUsesTemp(bodySyntax, roots, java.util.Set.of())) throw unsupported("materialized views must not use temporary tables or views");
+            Snapshot temp = roots.domains().get("temp");
+            boolean taken = relationTaken(roots.domain("main"), name) || temp != null && relationTaken(temp, name);
+            if (taken && !command.ifNotExists()) throw new SqlException("42P07", "relation \"" + name + "\" already exists");
+            return new PreparedMatview(name, stored, scope, body, taken);
+        } catch (RuntimeException | Error failure) { body.close(); throw failure; }
+    }
+
+    /** CREATE MATERIALIZED VIEW (§2): the view half, the table half (CREATE TABLE … AS's columns), then the fill. */
+    private Snapshot createMatview(SqlParser.CreateView command, Snapshot roots, Snapshot local, CostMeter meter, QueryEnvironment environment) throws IOException {
+        PreparedMatview prepared = prepareMatview(command, roots, environment);
+        String name = prepared.name();
+        try (QueryPlan body = prepared.body()) {
+            if (prepared.taken()) return local;
+            if (command.columns().size() > body.types().size()) throw new SqlException("42601", "too many column names were specified");
+            List<Column> columns = new ArrayList<>();
+            for (int i = 0; i < body.types().size(); i++) {
+                String column = i < command.columns().size() ? command.columns().get(i) : body.names().get(i);
+                if (columns.stream().anyMatch(c -> c.name().equals(column))) throw new SqlException("42701", "duplicate column: " + column);
+                SqlType type = body.types().get(i);
+                if (type == SqlType.UNKNOWN) type = SqlType.TEXT;
+                String collation = "C";
+                if (CollationDerivation.collatable(type)) {
+                    CollationDerivation derivation = body.collations().get(i);
+                    collation = derivation.conflict() ? derivation.require() : derivation.name() == null ? CollationCompatibility.defaultName(local) : derivation.require();
+                    local = local.useCollation(storageDatabase().environment().collation(collation));
+                }
+                columns.add(new Column(column, type, false, null, 0, collation));
+            }
+            for (Column column : columns) storable(column.type());
+            if (columns.isEmpty()) throw unsupported("a materialized view must have at least one column");
+            if (!prepared.scope().freezableStars()) throw unsupported("view star expansion has ambiguous column names");
+            String definition = prepared.stored().expanded(prepared.scope().viewStars());
+            View view = new View(name, columns.stream().map(column -> new ViewColumn(column.name(), null)).toList(), definition, prepared.scope().viewDependencies(), 0,
+                Matviews.MATERIALIZED | (command.withData() ? Matviews.POPULATED : 0));
+            Table table = new Table(name, columns, new int[0], List.of(), PersistentTree.empty(storageDatabase().pageSize(), new TableLeafCodec(columns.stream().map(Column::type).toList(), new int[0]), storageDatabase().pageCodec()), 0);
+            local = local.put(table).putView(view);
+        }
+        if (!command.withData()) return local;
+        return fillMatview(name, local, roots, meter, environment);
+    }
+
+    /** The fill (§3.1): the 55000 of an unpopulated view the body reads, then empty the table half, mark it populated, and run INSERT INTO mv <body>. */
+    private Snapshot fillMatview(String name, Snapshot local, Snapshot roots, CostMeter meter, QueryEnvironment environment) throws IOException {
+        View view = Matviews.of(local, name);
+        SqlParser.Statement body = view.query();
+        Matviews.checkBody(body, roots.withDomain("main", local));
+        local = local.put(emptiedMatview(local.tables().get(name))).putView(view.withFlags(view.flags() | Matviews.POPULATED));
+        SqlParser.Insert insert = (SqlParser.Insert) ConstantFolding.mutation(new SqlParser.Insert(new SqlParser.Name(List.of(name)), List.of(), List.of(), body, false, List.of()), environment);
+        ViewWrites.Checks checks = new ViewWrites.Expanded(insert, List.of()).resolve(local, environment);
+        boolean saved = matviewFill; matviewFill = true;
+        try { return insert(insert, local, local, new SqlValue[0], meter, null, environment, checks); }
+        finally { matviewFill = saved; }
+    }
+
+    /** A materialized view's table half emptied (§3.1 step 1): no row, no index entry, and the rowid counter back at 0. */
+    private Table emptiedMatview(Table table) {
+        PersistentTree rows = PersistentTree.empty(storageDatabase().pageSize(), new TableLeafCodec(table.types(), table.primaryKey()), storageDatabase().pageCodec());
+        List<Index> indexes = new ArrayList<>();
+        for (Index index : table.indexes()) indexes.add(index.changed(PersistentTree.empty(storageDatabase().pageSize(), TableLeafCodec.index(), storageDatabase().pageCodec())));
+        return table.changed(rows, 0).withIndexes(indexes);
+    }
+
+    /** REFRESH MATERIALIZED VIEW (§3.2). */
+    private Snapshot refreshMatview(SqlParser.RefreshMatview command, Snapshot roots, Snapshot local, CostMeter meter, QueryEnvironment environment) throws IOException {
+        MatviewTarget target = matviewTarget(command.name(), roots);
+        String name = target.name();
+        switch (target.kind()) {
+            case MATVIEW -> { }
+            case NONE -> throw new SqlException("42P01", "relation \"" + name + "\" does not exist");
+            case TABLE -> throw unsupported("\"" + name + "\" is not a materialized view");
+            default -> throw new SqlException("42809", "\"" + name + "\" is not a table or materialized view");
+        }
+        View view = Matviews.of(local, name);
+        view.query();
+        if (command.concurrently()) {
+            if (!view.populated()) throw unsupported("CONCURRENTLY cannot be used when the materialized view is not populated");
+            if (!command.withData()) throw new SqlException("42601", "CONCURRENTLY and WITH NO DATA options cannot be used together");
+            boolean qualifying = local.tables().get(name).indexes().stream().anyMatch(index -> index.unique() && index.kind() == 0 && index.predicate() == null
+                && index.keys().stream().allMatch(key -> key.expression() == null));
+            if (!qualifying) throw new SqlException("55000", "cannot refresh materialized view \"" + name + "\" concurrently");
+        }
+        if (!command.withData()) return local.put(emptiedMatview(local.tables().get(name))).putView(view.withFlags(view.flags() & ~Matviews.POPULATED));
+        return fillMatview(name, local, roots, meter, environment);
+    }
+
+    /** DROP MATERIALIZED VIEW (§9): DROP VIEW's two phases over materialized views only. */
+    private Snapshot dropMatviews(SqlParser.DropView command, Snapshot roots, Snapshot local) {
+        List<SqlParser.Name> names = new ArrayList<>();
+        for (SqlParser.Name syntax : command.names()) {
+            MatviewTarget target = matviewTarget(syntax, roots);
+            if (target.kind() == RelationKind.MATVIEW) names.add(new SqlParser.Name(List.of(target.name())));
+            else if (target.kind() == RelationKind.NONE) { if (!command.ifExists()) throw new SqlException("42P01", "materialized view \"" + target.name() + "\" does not exist"); }
+            else throw new SqlException("42809", "\"" + target.name() + "\" is not a materialized view");
+        }
+        if (names.isEmpty()) return local;
+        return dropView(new SqlParser.DropView(names, false, command.cascade(), true), local);
+    }
+
+    /** DROP VIEW names views only (§6). */
+    private static SqlParser.DropView validateDropView(SqlParser.DropView command, Snapshot snapshot) {
+        for (SqlParser.Name syntax : command.names()) if (Matviews.of(snapshot, name(syntax)) != null) throw new SqlException("42809", "\"" + name(syntax) + "\" is not a view");
+        return command;
+    }
+
+    /** ALTER MATERIALIZED VIEW … RENAME (§9). */
+    private Snapshot alterMatview(SqlParser.AlterTable command, Snapshot roots, Snapshot local, SqlValue[] args, QueryEnvironment environment) throws IOException {
+        MatviewTarget target = matviewTarget(command.table(), roots);
+        if (target.kind() == RelationKind.NONE) { if (command.ifExists()) return local; throw new SqlException("42P01", "relation \"" + target.name() + "\" does not exist"); }
+        if (target.kind() != RelationKind.MATVIEW) throw new SqlException("42809", "\"" + target.name() + "\" is not a materialized view");
+        return renameMatview(new SqlParser.AlterTable(new SqlParser.Name(List.of(target.name())), false, command.actions()), local, args, environment);
+    }
+
+    /** Renames both halves (§9): the table half as ALTER TABLE renames a table (rewriting the dependents), then the view half's key or column. */
+    private Snapshot renameMatview(SqlParser.AlterTable command, Snapshot snapshot, SqlValue[] args, QueryEnvironment environment) throws IOException {
+        String name = name(command.table());
+        for (SqlParser.AlterAction action : command.actions()) {
+            View view = Matviews.of(snapshot, name);
+            List<ViewColumn> columns = new ArrayList<>(view.columns());
+            int ordinal = -1;
+            if (action.action().equals("rename_table")) {
+                if (action.newName().startsWith("jed_")) throw new SqlException("42939", "reserved materialized view name");
+                if (relationTaken(snapshot, action.newName())) throw new SqlException("42P07", "relation \"" + action.newName() + "\" already exists");
+            } else {
+                for (int i = 0; i < columns.size(); i++) if (columns.get(i).name().equals(action.name())) ordinal = i;
+                if (ordinal < 0) throw new SqlException("42703", "column \"" + action.name() + "\" does not exist");
+                if (columns.stream().anyMatch(column -> column.name().equals(action.newName()))) throw new SqlException("42701", "column \"" + action.newName() + "\" already exists");
+            }
+            boolean saved = matviewFill; matviewFill = true;
+            try { snapshot = alter(new SqlParser.AlterTable(new SqlParser.Name(List.of(name)), false, List.of(action)), snapshot, args, environment); }
+            finally { matviewFill = saved; }
+            var views = new TreeMap<>(snapshot.views()); views.remove(name);
+            if (ordinal < 0) name = action.newName();
+            else columns.set(ordinal, new ViewColumn(action.newName(), null));
+            views.put(name, new View(name, columns, view.definition(), view.dependencies(), view.checkOption(), view.flags()));
+            snapshot = snapshot.withViews(views);
+        }
+        return snapshot;
+    }
+
     private void revalidateViews(Snapshot before, Snapshot after, String changed, int kind, boolean replacement, QueryEnvironment environment) {
         java.util.Set<String> dependents = new java.util.TreeSet<>((a, b) -> Arrays.compareUnsigned(SqlText.encode(a), SqlText.encode(b)));
         java.util.ArrayDeque<String> pending = new java.util.ArrayDeque<>();
@@ -1500,7 +1744,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         java.util.Set<String> drops = new java.util.HashSet<>();
         for (SqlParser.Name syntax : command.names()) {
             String name = name(syntax);
-            if (snapshot.tables().containsKey(name)) throw new SqlException("42809", "relation is not a view: " + name);
+            if (snapshot.tables().containsKey(name) && Matviews.of(snapshot, name) == null) throw new SqlException("42809", "relation is not a view: " + name);
             if (!snapshot.views().containsKey(name)) { if (!command.ifExists()) throw new SqlException("42P01", "view does not exist: " + name); }
             else drops.add(name);
         }
@@ -1799,7 +2043,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
     }
 
     private Snapshot analyze(SqlParser.Analyze command, Snapshot snapshot, SqlValue[] args, QueryEnvironment environment) throws IOException {
-        if (snapshot.views().containsKey(name(command.table()))) return snapshot;
+        if (Matviews.plain(snapshot, name(command.table())) != null) return snapshot;
         Table table = table(snapshot, command.table()); List<Integer> columns = new ArrayList<>();
         if (command.columns().isEmpty()) for (int i = 0; i < table.columns().size(); i++) columns.add(i);
         else for (String name : command.columns()) { int column = table.column(name); if (columns.contains(column)) throw new SqlException("42701", "duplicate ANALYZE column"); columns.add(column); }
@@ -1811,7 +2055,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
 
     private QueryPlan select(SqlParser.Select query, Snapshot snapshot, SqlValue[] args, QueryEnvironment environment) {
         Snapshot roots = environment.readRoot == null ? snapshot : environment.readRoot;
-        QueryPlan nested = NestedSelectPlan.resolve(query, environment, name -> DomainRouting.readDomain(roots, name).views().get(name(name)), (body, scope) -> read(body, roots, args, scope), database.scratchDirectory(), session.workMem());
+        QueryPlan nested = NestedSelectPlan.resolve(query, environment, name -> Matviews.plain(DomainRouting.readDomain(roots, name), name(name)), (body, scope) -> read(body, roots, args, scope), database.scratchDirectory(), session.workMem());
         if (nested != null) return nested;
         boolean contradictory = Contradictions.proven(query.where(), args);
         if (WindowSyntax.needed(query)) {
@@ -1857,7 +2101,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         if (query.from().size() == 1 && query.from().getFirst() instanceof SqlParser.Table source
             && (source.name().parts().size() != 1 || environment.cte(source.name().parts().getFirst()) == null)
             && !CatalogRelation.recognized(source.name())
-            && !DomainRouting.readDomain(snapshot, source.name()).views().containsKey(name(source.name()))) {
+            && Matviews.plain(DomainRouting.readDomain(snapshot, source.name()), name(source.name())) == null) {
             Table table = readTable(snapshot, source.name());
             environment.viewTable(table);
             if (AggregatePlan.needed(query)) return AggregatePlan.fromTable(query, table, source, args, database.scratchDirectory(), session.workMem(), environment);
@@ -1890,7 +2134,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
     private RelationPlan relation(SqlParser.From syntax, Snapshot snapshot, SqlValue[] args, QueryEnvironment environment, SqlParser.Expr predicate, SqlParser.Select queryContext) {
         Snapshot roots = environment.readRoot == null ? snapshot : environment.readRoot;
         return new RelationPlanner(args, name -> readTable(roots, name),
-            name -> DomainRouting.readDomain(roots, name).views().get(name(name)),
+            name -> Matviews.plain(DomainRouting.readDomain(roots, name), name(name)),
             (query, scope) -> read(query, roots, args, scope),
             (query, scope) -> values(query, args, scope, false), database.scratchDirectory(), session.workMem()).select(queryContext).relation(syntax, environment, predicate);
     }
@@ -1943,6 +2187,12 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                         return new ExplainPlan(explain, inner, outcome, execution, true);
                     }
                     if (execution != null) inner = new AnalyzedCreatePlan(inner, () -> prepare(create, args, execution), execution, create.withData());
+                } else if (explain.inner() instanceof SqlParser.CreateView view && view.materialized()) {
+                    // EXPLAIN CREATE MATERIALIZED VIEW renders the body's plan after §2 steps 1–4 (materialized-views.md §7).
+                    PreparedMatview prepared = prepareMatview(view, snapshot, environment);
+                    inner = prepared.body();
+                    if (prepared.taken()) return new ExplainPlan(explain, inner, outcome, execution, true);
+                    if (execution != null) inner = new AnalyzedCreatePlan(inner, () -> prepare(view, args, execution), execution, view.withData());
                 } else if (explain.inner() instanceof SqlParser.CreateView) throw new SqlException("42601", "EXPLAIN requires a query or mutation");
                 else inner = read(explain.inner(), snapshot, args, environment);
                 if (execution != null && inner instanceof DmlExplanation metadata) inner = new AnalyzedWritePlan(metadata, () -> prepare(explain.inner(), args, execution), execution);

@@ -341,17 +341,33 @@ final class CatalogCodec {
             deps.add(new Engine.ViewDependency(kind, dep, fields));
         }
         int check = in.u8(), flags = in.u8();
-        if (check > 2 || (flags & ~3) != 0) throw corrupt("invalid view options");
+        // v63: bit 2 materialized, bit 3 populated (only with bit 2); a materialized view has no view option, check option, or default.
+        if (check > 2 || (flags & ~15) != 0 || (flags & 8) != 0 && (flags & 4) == 0) throw corrupt("invalid view options");
+        if ((flags & 4) != 0 && (check != 0 || (flags & 3) != 0 || columns.stream().anyMatch(column -> column.defaultText() != null))) throw corrupt("invalid materialized view options");
         return new Engine.View(name, columns, definition, deps, check, flags);
+    }
+    /** A materialized view's pairing (format.md, materialized-views.md §5): its table half matches its columns and carries no constraint. */
+    private static void validateMatview(Engine.View view, Engine.Table table) {
+        if (table == null) throw corrupt("materialized view without a table");
+        if (table.columns().size() != view.columns().size()) throw corrupt("materialized view columns differ from its table");
+        for (int i = 0; i < table.columns().size(); i++) {
+            Engine.Column column = table.columns().get(i);
+            if (!column.name().equals(view.columns().get(i).name())) throw corrupt("materialized view columns differ from its table");
+            if (column.notNull() || column.defaultValue() != null || column.identity() != 0 || column.generated() != null) throw corrupt("invalid materialized view column flags");
+        }
+        if (table.primaryKey().length != 0 || !table.checks().isEmpty() || !table.foreignKeys().isEmpty() || !table.exclusions().isEmpty()) throw corrupt("materialized view table with a constraint");
+        if (!view.populated() && !table.rows().isEmpty()) throw corrupt("unpopulated materialized view holds rows");
     }
     private static void validateViews(Engine.Snapshot snapshot) {
         Map<String, Integer> pending = new TreeMap<>(); Map<String, List<String>> users = new TreeMap<>();
         for (Engine.View view : snapshot.views().values()) {
-            if (snapshot.tables().containsKey(view.name())) throw corrupt("duplicate relation name");
+            if (view.materialized()) validateMatview(view, snapshot.tables().get(view.name()));
+            else if (snapshot.tables().containsKey(view.name())) throw corrupt("duplicate relation name");
             int count = 0;
             for (Engine.ViewDependency dependency : view.dependencies()) {
                 if (dependency.kind() == 0) {
                     Engine.Table table = snapshot.tables().get(dependency.name()); if (table == null) throw corrupt("dangling view table dependency");
+                    if (Matviews.of(snapshot, dependency.name()) != null) throw corrupt("table dependency on a materialized view");
                     for (String column : dependency.columns()) if (table.columns().stream().noneMatch(c -> c.name().equals(column))) throw corrupt("dangling view column dependency");
                 } else if (dependency.kind() == 1) {
                     if (!snapshot.views().containsKey(dependency.name())) throw corrupt("dangling view dependency");

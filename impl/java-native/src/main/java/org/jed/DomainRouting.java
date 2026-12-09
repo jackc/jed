@@ -34,8 +34,8 @@ final class DomainRouting {
             case SqlParser.Delete x -> new SqlParser.Delete(name, x.alias(), x.using(), x.where(), x.returning(), x.oldAlias(), x.newAlias());
             case SqlParser.Merge x -> new SqlParser.Merge(name, x.alias(), x.source(), x.on(), x.clauses(), x.returning(), x.oldAlias(), x.newAlias(), x.targetWhere());
             case SqlParser.CreateTable x -> new SqlParser.CreateTable(name, domain.equals("temp"), x.ifNotExists(), x.columns(), x.constraints(), x.asQuery(), x.columnNames(), x.onCommit(), x.withData());
-            case SqlParser.CreateView x -> new SqlParser.CreateView(name, domain.equals("temp"), x.replace(), x.ifNotExists(), x.columns(), x.query(), x.definition(), x.checkOption(), x.options());
-            case SqlParser.AlterTable x -> new SqlParser.AlterTable(name, x.ifExists(), x.actions(), x.viewOnly());
+            case SqlParser.CreateView x -> new SqlParser.CreateView(name, domain.equals("temp"), x.replace(), x.ifNotExists(), x.columns(), x.query(), x.definition(), x.checkOption(), x.options(), x.materialized(), x.withData());
+            case SqlParser.AlterTable x -> new SqlParser.AlterTable(name, x.ifExists(), x.actions(), x.viewOnly(), x.materializedOnly());
             case SqlParser.CreateIndex x -> {
                 if (x.name() != null && x.name().parts().size() == 2 && !x.name().parts().getFirst().equals(domain)) throw new SqlException("0A000", "index and table must belong to the same database");
                 yield new SqlParser.CreateIndex(local(x.name()), name, x.unique(), x.ifNotExists(), x.method(), x.keys(), x.where());
@@ -45,7 +45,7 @@ final class DomainRouting {
             case SqlParser.CreateType x -> new SqlParser.CreateType(name, x.fields());
             case SqlParser.Reindex x -> new SqlParser.Reindex(x.target(), name, x.concurrently());
             case SqlParser.DropTable x -> new SqlParser.DropTable(localNames(x.names(), roots, domain), x.ifExists(), x.cascade());
-            case SqlParser.DropView x -> new SqlParser.DropView(localNames(x.names(), roots, domain), x.ifExists(), x.cascade());
+            case SqlParser.DropView x -> new SqlParser.DropView(localNames(x.names(), roots, domain), x.ifExists(), x.cascade(), x.materialized());
             case SqlParser.DropIndex x -> new SqlParser.DropIndex(localNames(x.names(), roots, domain), x.ifExists(), x.cascade());
             case SqlParser.DropSequence x -> new SqlParser.DropSequence(localNames(x.names(), roots, domain), x.ifExists(), x.cascade());
             case SqlParser.DropType x -> new SqlParser.DropType(localNames(x.names(), roots, domain), x.ifExists(), x.cascade());
@@ -60,7 +60,7 @@ final class DomainRouting {
         if (groups.size() < 2) return List.of(statement);
         return groups.values().stream().map(group -> switch (statement) {
             case SqlParser.DropTable x -> (SqlParser.Statement)new SqlParser.DropTable(group, x.ifExists(), x.cascade());
-            case SqlParser.DropView x -> new SqlParser.DropView(group, x.ifExists(), x.cascade());
+            case SqlParser.DropView x -> new SqlParser.DropView(group, x.ifExists(), x.cascade(), x.materialized());
             case SqlParser.DropIndex x -> new SqlParser.DropIndex(group, x.ifExists(), x.cascade());
             case SqlParser.DropSequence x -> new SqlParser.DropSequence(group, x.ifExists(), x.cascade());
             case SqlParser.DropType x -> new SqlParser.DropType(group, x.ifExists(), x.cascade());

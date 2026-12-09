@@ -30,7 +30,7 @@ final class ViewLimits {
         if (node == null) return new Shape(0, 0);
         if (node instanceof SqlParser.Table table) {
             List<String> parts = table.name().parts(); String name = parts.getLast();
-            if (parts.size() == 1 && ctes.contains(name) || !views.containsKey(name)) return new Shape(0, 0);
+            if (parts.size() == 1 && ctes.contains(name) || !views.containsKey(name) || views.get(name).materialized()) return new Shape(0, 0);
             Shape shape = view(name);
             if (!insideView && shape.views > 1024) throw limit();
             return new Shape(shape.depth + 1, shape.views);

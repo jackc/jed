@@ -11,7 +11,7 @@ import java.util.HashMap;
 
 /** Syntax only: no value evaluation or host-dependent coercion during parsing. */
 final class SqlParser {
-    sealed interface Statement permits Analyze, Merge, Reindex, CreateSequence, AlterSequence, DropSequence, Select, Values, CreateTable, DropTable, CreateView, DropView, CreateType, DropType, Insert, Update, Delete, Transaction, CreateIndex, DropIndex, AlterTable, Explain, SetOperation, QueryTail, With {}
+    sealed interface Statement permits Analyze, Merge, Reindex, CreateSequence, AlterSequence, DropSequence, Select, Values, CreateTable, DropTable, CreateView, DropView, CreateType, DropType, Insert, Update, Delete, Transaction, CreateIndex, DropIndex, AlterTable, Explain, SetOperation, QueryTail, With, RefreshMatview {}
     record Analyze(Name table, List<String> columns) implements Statement { Analyze { columns = List.copyOf(columns); } }
     sealed interface Expr permits Extrema, JsonSql, Window, ColumnSlot, Literal, Name, Parameter, Unary, Binary, Cast, Call, Conditional, Star, Default, StoredValue, StoredExpression, UnparsedExpression, Subquery, Exists, In, Between, Quantified, ArrayConstructor, RowConstructor, Access, Field, Collate, NamedArgument, Assigned {}
     /** A virtual generated column's coerced expansion (generated-columns.md §5.2): {@code value} assigned to {@code type}. Never parsed. */
@@ -148,11 +148,19 @@ final class SqlParser {
         CreateTable { columns = List.copyOf(columns); constraints = List.copyOf(constraints); columnNames = List.copyOf(columnNames); }
     }
     record CreateView(Name name, boolean temporary, boolean replace, boolean ifNotExists, List<String> columns,
-                      Statement query, String definition, int checkOption, List<ViewOption> options) implements Statement {
+                      Statement query, String definition, int checkOption, List<ViewOption> options, boolean materialized, boolean withData) implements Statement {
         CreateView { columns = List.copyOf(columns); options = List.copyOf(options); }
+        CreateView(Name name, boolean temporary, boolean replace, boolean ifNotExists, List<String> columns, Statement query, String definition, int checkOption, List<ViewOption> options) {
+            this(name, temporary, replace, ifNotExists, columns, query, definition, checkOption, options, false, true);
+        }
     }
+    /** REFRESH MATERIALIZED VIEW (materialized-views.md §3.2). */
+    record RefreshMatview(Name name, boolean concurrently, boolean withData) implements Statement {}
     record ViewOption(String name, String value) {}
-    record DropView(List<Name> names, boolean ifExists, boolean cascade) implements Statement { DropView { names = List.copyOf(names); } }
+    record DropView(List<Name> names, boolean ifExists, boolean cascade, boolean materialized) implements Statement {
+        DropView { names = List.copyOf(names); }
+        DropView(List<Name> names, boolean ifExists, boolean cascade) { this(names, ifExists, cascade, false); }
+    }
     record SequenceOption(String name, Long value, TypeName type) {}
     record CreateSequence(Name name, boolean ifNotExists, List<SequenceOption> options) implements Statement { CreateSequence { options = List.copyOf(options); } }
     record AlterSequence(Name name, boolean ifExists, String newName, List<SequenceOption> options) implements Statement { AlterSequence { options = List.copyOf(options); } }
@@ -201,7 +209,8 @@ final class SqlParser {
                        TypeName type, Constraint constraint, boolean ifExists, Identity identity, List<SequenceOption> sequenceOptions, Boolean generated) {
         AlterAction(String action, String name, String newName, Column column, Expr expression, TypeName type, Constraint constraint, boolean ifExists) { this(action, name, newName, column, expression, type, constraint, ifExists, null, List.of(), null); }
     }
-    record AlterTable(Name table, boolean ifExists, List<AlterAction> actions, boolean viewOnly) implements Statement {
+    record AlterTable(Name table, boolean ifExists, List<AlterAction> actions, boolean viewOnly, boolean materializedOnly) implements Statement {
+        AlterTable(Name table, boolean ifExists, List<AlterAction> actions, boolean viewOnly) { this(table, ifExists, actions, viewOnly, false); }
         AlterTable(Name table, boolean ifExists, List<AlterAction> actions) { this(table, ifExists, actions, false); }
         AlterTable { actions = List.copyOf(actions); }
     }
@@ -281,6 +290,11 @@ final class SqlParser {
         }
         if (take("explain")) return explain();
         if (take("reindex")) return reindex();
+        if (take("refresh")) {
+            expect("materialized"); expect("view"); boolean concurrently = take("concurrently"); Name name = name(); boolean withData = true;
+            if (take("with")) { withData = !take("no"); expect("data"); }
+            return new RefreshMatview(name, concurrently, withData);
+        }
         if (queryStart()) return query();
         if (take("create")) return create();
         if (take("drop")) return drop();
@@ -413,6 +427,7 @@ final class SqlParser {
         }
         if (is("explain") || is("analyze")) throw syntax("invalid EXPLAIN statement prefix");
         Statement inner = statement();
+        if (inner instanceof CreateView view && view.materialized()) return new Explain(inner, analyze, verbose, costs, lane);
         if (!(queryOrDml(inner) || inner instanceof CreateTable create && create.asQuery != null)) throw syntax("statement cannot be explained");
         return new Explain(inner, analyze, verbose, costs, lane);
     }
@@ -716,7 +731,10 @@ final class SqlParser {
         boolean replace = take("or"); if (replace) expect("replace");
         boolean temporary = take("temporary") || take("temp");
         if (take("unlogged")) throw new SqlException("0A000", "unlogged tables are not supported");
-        if (take("materialized")) { expect("view"); throw new SqlException("0A000", "materialized views are not supported"); }
+        if (is("materialized")) {
+            if (replace || temporary) throw syntax("unexpected MATERIALIZED");
+            at++; expect("view"); return createMatview();
+        }
         boolean recursive = take("recursive");
         if (take("view")) return createView(temporary, replace, recursive);
         if (recursive) throw syntax("expected VIEW after RECURSIVE");
@@ -732,6 +750,16 @@ final class SqlParser {
         boolean unique = take("unique");
         if (take("index")) return createIndex(unique);
         throw syntax("unknown CREATE object kind");
+    }
+    /** CREATE MATERIALIZED VIEW (materialized-views.md §1): a view's body, then WITH [NO] DATA. */
+    private CreateView createMatview() {
+        boolean ifNotExists = ifNotExists();
+        Name name = name(); List<String> columns = optionalNames();
+        if (is("with") || is("using") || is("tablespace")) throw syntax("materialized view storage options are not supported");
+        expect("as"); int start = at; Statement query = query();
+        String definition = SqlTokens.render(tokens.subList(start, at)); boolean withData = true;
+        if (take("with")) { withData = !take("no"); expect("data"); }
+        return new CreateView(name, false, false, ifNotExists, columns, query, definition, 0, List.of(), true, withData);
     }
     private CreateView createView(boolean temporary, boolean replace, boolean recursive) {
         boolean ifNotExists = ifNotExists();
@@ -932,14 +960,15 @@ final class SqlParser {
         expect("default"); return "set_default";
     }
     private Statement drop() {
-        boolean sequence = take("sequence"), type = !sequence && take("type"), table = !sequence && !type && take("table"), view = !sequence && !type && !table && take("view");
+        boolean materialized = take("materialized"); if (materialized) expect("view");
+        boolean sequence = !materialized && take("sequence"), type = !sequence && !materialized && take("type"), table = !sequence && !type && !materialized && take("table"), view = materialized || !sequence && !type && !table && take("view");
         if (!sequence && !table && !type && !view && !take("index")) throw new SqlException("0A000", "DROP object kind is not implemented yet");
         boolean ifExists = ifExists();
         List<Name> names = new ArrayList<>();
         do { names.add(name()); } while (take(","));
         boolean cascade = take("cascade");
         if (!cascade) take("restrict");
-        return sequence ? new DropSequence(names, ifExists, cascade) : view ? new DropView(names, ifExists, cascade) : type ? new DropType(names, ifExists, cascade) : table ? new DropTable(names, ifExists, cascade) : new DropIndex(names, ifExists, cascade);
+        return sequence ? new DropSequence(names, ifExists, cascade) : view ? new DropView(names, ifExists, cascade, materialized) : type ? new DropType(names, ifExists, cascade) : table ? new DropTable(names, ifExists, cascade) : new DropIndex(names, ifExists, cascade);
     }
     private Insert insert() {
         expect("into"); Name table = name();
@@ -1099,6 +1128,14 @@ final class SqlParser {
             if (take("rename")) { expect("to"); return new AlterSequence(name, exists, identifier(), List.of()); }
             List<SequenceOption> options = sequenceOptions(true); if (options.isEmpty()) throw syntax("expected sequence options");
             return new AlterSequence(name, exists, null, options);
+        }
+        if (take("materialized")) {
+            expect("view"); boolean ifExists = ifExists(); Name name = name();
+            if (!take("rename")) throw new SqlException("0A000", "ALTER MATERIALIZED VIEW action is not supported");
+            AlterAction action;
+            if (take("to")) action = new AlterAction("rename_table", null, identifier(), null, null, null, null, false);
+            else { take("column"); String column = identifier(); expect("to"); action = new AlterAction("rename_column", column, identifier(), null, null, null, null, false); }
+            return new AlterTable(name, ifExists, List.of(action), false, true);
         }
         boolean view = take("view"); if (!view) expect("table"); boolean ifExists = ifExists(); Name table = name();
         if (view && take("owner")) { expect("to"); identifier(); throw new SqlException("0A000", "view ownership is unsupported"); }

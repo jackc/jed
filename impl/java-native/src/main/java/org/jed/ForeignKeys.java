@@ -14,6 +14,7 @@ final class ForeignKeys {
         if (syntax.reference().parts().size() > 2) throw new SqlException("42P01", "unknown referenced database");
         String parentName = syntax.reference().parts().getLast();
         Engine.Table parent = parentName.equals(table.name()) ? table : snapshot.tables().get(parentName);
+        if (parent != null && Matviews.of(snapshot, parentName) != null) throw new SqlException("42809", "referenced relation \"" + parentName + "\" is not a table");
         if (parent == null) throw new SqlException(snapshot.views().containsKey(parentName) || snapshot.sequences().containsKey(parentName) ? "42809" : "42P01", "referenced relation is not a table");
         List<Integer> referenced = syntax.referenceColumns().isEmpty() ? Arrays.stream(parent.primaryKey()).boxed().toList() : ordinals(parent, syntax.referenceColumns());
         if (syntax.referenceColumns().isEmpty() && referenced.isEmpty()) throw new SqlException("42704", "referenced table has no primary key");
