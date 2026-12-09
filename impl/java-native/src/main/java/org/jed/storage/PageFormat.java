@@ -4,7 +4,7 @@ import java.util.zip.CRC32;
 
 /** Format-v53 fixed-width primitives; all stored integers are big-endian. */
 public final class PageFormat {
-    public static final int VERSION = 56;
+    public static final int VERSION = 75;
     public static final int HEADER_SIZE = 16;
     private PageFormat() { }
 

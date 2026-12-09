@@ -16,7 +16,8 @@ final class HostDependencies {
     static int compare(Dependency a, Dependency b) {
         int order = SqlText.compare(a.name(), b.name()); if (order != 0) return order;
         for (int i = 0; i < Math.min(a.arguments().size(), b.arguments().size()); i++) {
-            order = Integer.compare(CatalogCodec.code(a.arguments().get(i)), CatalogCodec.code(b.arguments().get(i))); if (order != 0) return order;
+            // v74: argument types compare by their names (a preloaded type's id), not their encoded references.
+            order = java.util.Arrays.compareUnsigned(SqlText.encode(TypeDirectory.name(a.arguments().get(i))), SqlText.encode(TypeDirectory.name(b.arguments().get(i)))); if (order != 0) return order;
         }
         return Integer.compare(a.arguments().size(), b.arguments().size());
     }

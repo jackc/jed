@@ -22,7 +22,7 @@ import org.jed.storage.PlaintextRecovery;
 final class CatalogTree {
     private CatalogTree() { }
 
-    static final int DATABASE = 0, TYPE = 1, SEQUENCE = 2, COLLATION = 3, TABLE = 4, STATE = 5, STATISTICS = 6, VIEW = 7;
+    static final int DATABASE = 0, TYPE = 1, SEQUENCE = 2, COLLATION = 3, TABLE = 4, STATE = 5, STATISTICS = 6, VIEW = 7, ENUM = 8, DOMAIN = 9, DIRECTORY = TypeDirectory.GROUP;
     static final java.util.Comparator<byte[]> ORDER = Arrays::compareUnsigned;
     private static final byte[] DATABASE_KEY = {0};
 
@@ -42,7 +42,8 @@ final class CatalogTree {
     static Split split(byte[] key) {
         if (key.length == 0) throw corrupt("empty catalog key");
         int group = key[0] & 255;
-        if (group > VIEW) throw corrupt("unknown catalog entry group");
+        if (group > DIRECTORY) throw corrupt("unknown catalog entry group");
+        if (group == ENUM || group == DOMAIN) throw new SqlException("0A000", (group == ENUM ? "enum types" : "domains") + " are not implemented by the experimental Java catalog");
         if (group == DATABASE) {
             if (key.length != 1) throw corrupt("the catalog's database entry has a key longer than its group");
             return new Split(group, new byte[0], new byte[0]);
@@ -70,7 +71,9 @@ final class CatalogTree {
     static TreeMap<byte[], byte[]> entries(Engine.Snapshot snapshot, Map<String, PagePointer> roots, int tagBytes) {
         TreeMap<byte[], byte[]> out = newEntries();
         out.put(DATABASE_KEY.clone(), new byte[0]);
-        for (SqlType type : CatalogCodec.orderedTypes(snapshot)) named(out, TYPE, CatalogCodec.definition(type), 1);
+        TypeDirectory.Writer directory = CatalogCodec.directory(snapshot);
+        directory.entries(out);
+        for (SqlType type : CatalogCodec.orderedTypes(snapshot)) named(out, TYPE, CatalogCodec.definition(type, directory), 1);
         for (Engine.Sequence sequence : CatalogCodec.orderedSequences(snapshot)) named(out, SEQUENCE, CatalogCodec.sequence(sequence), 1);
         for (Engine.CollationReference collation : CatalogCodec.orderedCollations(snapshot)) {
             byte[] entry = CatalogCodec.collation(collation); // 3, flags, name, rest
@@ -80,7 +83,7 @@ final class CatalogTree {
             out.put(key(COLLATION, name, new byte[0]), body);
         }
         for (Engine.Table table : CatalogCodec.ordered(snapshot)) {
-            out.put(key(TABLE, table.name()), CatalogCodec.tableDefinition(table));
+            out.put(key(TABLE, table.name()), CatalogCodec.tableDefinition(table, directory));
             out.put(key(STATE, table.name()), state(table, roots, tagBytes));
         }
         for (byte[] entry : CatalogCodec.statistics(snapshot)) {

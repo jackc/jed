@@ -41,6 +41,36 @@ outputs["ScalarCatalog.java"] = header + <<~JAVA
       );
   }
 JAVA
+layout_classes = TomlRB.load_file(File.join(spec, "types/layout_classes.toml")).fetch("class")
+class_facts = layout_classes.map do |entry|
+  "        new LayoutClass(#{quote.call(entry.fetch('id'))}, #{entry.fetch('code')}, #{entry.fetch('host')}, #{entry.fetch('integer')}, #{entry.fetch('string')})"
+end
+# A preloaded type's type-directory identity (format.md *Type directory entry*, "Preloaded entries"):
+# its class's code, bytes(n)'s width, and its scalars.toml equality/order/key rules as flags.
+preloaded_facts = scalars.map do |entry|
+  class_id, width = entry.fetch("class").match(/\A([a-z0-9]+)(?:\((\d+)\))?\z/).captures
+  code = layout_classes.find { _1.fetch("id") == class_id }.fetch("code")
+  flags = 0
+  flags |= 0x01 if entry["equality"] == "custom"
+  flags |= 0x02 if entry["order"] == "custom"
+  flags |= 0x04 if entry["key"] == "custom"
+  flags |= 0x08 if entry["equality"] == "none"
+  flags |= 0x10 if entry["order"] == "none"
+  "        new Preloaded(#{quote.call(entry.fetch('id'))}, #{quote.call(class_id)}, #{code}, #{width.to_i}, #{flags})"
+end
+outputs["LayoutCatalog.java"] = header + <<~JAVA
+  public final class LayoutCatalog {
+      private LayoutCatalog() {}
+      public record LayoutClass(String id, int code, boolean host, boolean integer, boolean string) {}
+      public record Preloaded(String id, String layoutClass, int classCode, int width, int directoryFlags) {}
+      public static final java.util.List<LayoutClass> CLASSES = java.util.List.of(
+  #{class_facts.join(",\n")}
+      );
+      public static final java.util.List<Preloaded> PRELOADED = java.util.List.of(
+  #{preloaded_facts.join(",\n")}
+      );
+  }
+JAVA
 ranges = TomlRB.load_file(File.join(spec, "types/ranges.toml")).fetch("range")
 facts = ranges.map do |entry|
   "        new Fact(#{quote.call(entry.fetch('id'))}, #{quote.call(entry.fetch('element'))}, #{entry.fetch('discrete')}, #{array.call([entry.fetch('id'), *entry.fetch('aliases')])})"

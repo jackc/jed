@@ -31,12 +31,15 @@ final class CatalogCodec {
         Map<String, byte[]> states = new TreeMap<>();
         List<byte[]> stream = new ArrayList<>();
         boolean database = false;
+        List<Map.Entry<String, byte[]>> directoryEntries = new ArrayList<>();
         for (var stored : catalog.entries().entrySet()) {
             CatalogTree.Split key = CatalogTree.split(stored.getKey()); byte[] body = stored.getValue();
             Encoding.Sink entry = new Encoding.Sink(false);
             switch (key.group()) {
                 case CatalogTree.DATABASE -> { if (body.length != 0) throw corrupt("the catalog's database entry has a body"); database = true; continue; }
                 case CatalogTree.STATE -> { states.put(text(key.name()), body); continue; }
+                // v74: the type directory sorts last but resolves first; every type reference indexes it.
+                case CatalogTree.DIRECTORY -> { directoryEntries.add(Map.entry(text(key.name()), body)); continue; }
                 case CatalogTree.TYPE -> { entry.u8(1); entry.sized(key.name()); }
                 case CatalogTree.SEQUENCE -> { entry.u8(2); entry.sized(key.name()); }
                 case CatalogTree.COLLATION -> {
@@ -55,6 +58,7 @@ final class CatalogCodec {
             entry.raw(body); stream.add(entry.bytes());
         }
         if (!database) throw corrupt("the catalog tree has no database entry");
+        TypeDirectory.Loaded directory = TypeDirectory.Loaded.load(directoryEntries);
         {
             for (byte[] bytes : stream) {
                 Encoding.Reader in = new Encoding.Reader(bytes);
@@ -71,7 +75,7 @@ final class CatalogCodec {
                     if (kind == 2) { sequences.put(name, readSequence(in, name)); in.end(); continue; }
                     int count = in.u16();
                     if (kind == 5) { views.put(name, readView(in, name, count)); in.end(); continue; }
-                    if (kind == 1) { rawTypes.put(name, readDefinition(in, name, count)); in.end(); continue; }
+                    if (kind == 1) { rawTypes.put(name, readDefinition(in, name, count, directory)); in.end(); continue; }
                     if (types == null) types = resolveDefinitions(rawTypes);
                     List<Engine.Column> columns = new ArrayList<>();
                     HashSet<String> names = new HashSet<>();
@@ -83,7 +87,7 @@ final class CatalogCodec {
                         if ((flags & 1) != 0 || (flags & 12) == 12 || (flags & 16) != 0 && (flags & 10) != 10
                             || (flags & 32) != 0 && (flags & 16) == 0
                             || generated && ((flags & 8) == 0 || (flags & 20) != 0)) throw corrupt("invalid column flags");
-                        SqlType type = resolveDescriptor(type(in, typeCode), types);
+                        SqlType type = resolveDescriptor(type(in, typeCode, directory), types);
                         if (type.kind() == SqlType.Kind.COMPOSITE && (flags & ~138) != 0) throw corrupt("invalid composite column flags");
                         if ((type.kind() == SqlType.Kind.ARRAY || type.kind() == SqlType.Kind.RANGE)
                             && ((flags & 52) != 0 || (flags & 8) != 0 && !generated)) throw corrupt("invalid array or range column flags");
@@ -111,13 +115,13 @@ final class CatalogCodec {
                         SqlParser.StoredExpression expression = storedExpression(text(in.sized()), "check constraint \"" + checkName + "\" of table \"" + name + "\"");
                         int flags = in.u8();
                         if ((flags & ~1) != 0) throw corrupt("invalid check flags");
-                        checks.add(new Engine.Check(checkName, expression, flags == 0 ? List.of() : readHostDependencies(in)));
+                        checks.add(new Engine.Check(checkName, expression, flags == 0 ? List.of() : readHostDependencies(in, directory)));
                     }
                     byte[] stateBody = states.remove(name);
                     if (stateBody == null) throw corrupt("a table definition has no state entry");
                     Encoding.Reader state = new Encoding.Reader(stateBody);
                     long root = state.unsigned(4); byte[] rootTag = state.raw(pager.layout().tagBytes()); long rows = state.unsigned(8);
-                    List<Engine.Index> indexes = readIndexes(in, name, columns, pager, meta, state);
+                    List<Engine.Index> indexes = readIndexes(in, name, columns, pager, meta, state, directory);
                     if (state.remaining() != 0) throw corrupt("a table state entry has the wrong length");
                     List<Engine.ForeignKey> foreignKeys = new ArrayList<>(); byte[] previousForeignKey = null;
                     for (int f = in.u16(); f > 0; f--) {
@@ -167,6 +171,7 @@ final class CatalogCodec {
             }
         }
         if (!states.isEmpty()) throw corrupt("a table state entry has no table definition");
+        directory.finish();
         statistics.finish(tables);
         Engine.Snapshot snapshot = new Engine.Snapshot(tables, types == null ? resolveDefinitions(rawTypes) : types, views, sequences, meta.txid(), collations);
         for (Engine.Sequence sequence : sequences.values()) {
@@ -188,7 +193,7 @@ final class CatalogCodec {
         return new Loaded(snapshot, catalog.tree(), catalog.entries());
     }
 
-    private static List<Engine.Index> readIndexes(Encoding.Reader in, String table, List<Engine.Column> columns, Pager pager, PlaintextRecovery.Meta meta, Encoding.Reader state) throws IOException {
+    private static List<Engine.Index> readIndexes(Encoding.Reader in, String table, List<Engine.Column> columns, Pager pager, PlaintextRecovery.Meta meta, Encoding.Reader state, TypeDirectory.Loaded directory) throws IOException {
         int count = in.u16(); List<Engine.Index> indexes = new ArrayList<>(count); byte[] previous = null;
         var bindings = columns.stream().map(column -> new ScalarPlan.Binding(List.of(table), column.name(), column.type(), false, false, CollationDerivation.collatable(column.type()) ? CollationDerivation.implicit(column.collation()) : CollationDerivation.NONE)).toList();
         for (int n = 0; n < count; n++) {
@@ -217,7 +222,7 @@ final class CatalogCodec {
             long root = state.unsigned(4); byte[] tag = state.raw(pager.layout().tagBytes());
             if (root == 0) for (byte value : tag) if (value != 0) throw corrupt("nonzero empty index tag");
             SqlParser.StoredExpression predicate = (flags & 2) == 0 ? null : storedExpression(text(in.sized()), "index \"" + indexName + "\" of table \"" + table + "\"");
-            List<HostDependencies.Dependency> hostDependencies = (flags & 4) == 0 ? List.of() : readHostDependencies(in);
+            List<HostDependencies.Dependency> hostDependencies = (flags & 4) == 0 ? List.of() : readHostDependencies(in, directory);
             if (kind != 0 && !hostDependencies.isEmpty()) throw corrupt("host dependencies on non-B-tree index");
             ScalarPlan.Resolver schemaResolver = new ScalarPlan.Resolver(new SqlValue[0], bindings, new ScalarPlan.Frame()).persisted().schemaFunctions(hostDependencies.stream().map(HostDependencies.Dependency::schemaFunction).toList());
             for (int k = 0; k < keys.size(); k++) {
@@ -372,37 +377,43 @@ final class CatalogCodec {
     static List<SqlType> orderedTypes(Engine.Snapshot snapshot) {
         return snapshot.types().values().stream().sorted((a, b) -> Arrays.compareUnsigned(SqlText.encode(a.name()), SqlText.encode(b.name()))).toList();
     }
+    /** v74: the type directory of a snapshot's catalog, every scalar type its definitions reference. */
+    static TypeDirectory.Writer directory(Engine.Snapshot snapshot) {
+        TypeDirectory.Writer directory = new TypeDirectory.Writer();
+        for (SqlType type : snapshot.types().values()) for (SqlType.Field field : type.fields()) directory.collect(field.type());
+        for (Engine.Table table : snapshot.tables().values()) {
+            for (Engine.Column column : table.columns()) directory.collect(column.type());
+            for (Engine.Check check : table.checks()) collect(directory, check.hostDependencies());
+            for (Engine.Index index : table.indexes()) collect(directory, index.hostDependencies());
+        }
+        return directory.build();
+    }
+    private static void collect(TypeDirectory.Writer directory, List<HostDependencies.Dependency> dependencies) {
+        for (var dependency : dependencies) { for (SqlType argument : dependency.arguments()) directory.collect(argument); directory.collect(dependency.result()); }
+    }
+    /** One composite type's entry against a directory of exactly its fields' scalar types. */
     static byte[] definition(SqlType type) {
+        TypeDirectory.Writer directory = new TypeDirectory.Writer();
+        for (SqlType.Field field : type.fields()) directory.collect(field.type());
+        return definition(type, directory.build());
+    }
+    /** v74: each field is its type reference, then its flags byte. */
+    static byte[] definition(SqlType type, TypeDirectory.Writer directory) {
         if (type.kind() != SqlType.Kind.COMPOSITE || type.fields().isEmpty()) throw new IllegalArgumentException("invalid named type definition");
         Encoding.Sink out = new Encoding.Sink(); out.u8(1); out.sized(SqlText.encode(type.name())); out.u16(type.fields().size());
         for (SqlType.Field field : type.fields()) {
-            SqlType member = field.type(); out.sized(SqlText.encode(field.name())); out.u8(code(member));
-            if (member.kind() == SqlType.Kind.COMPOSITE) out.sized(SqlText.encode(member.name()));
-            else if (member.kind() == SqlType.Kind.ARRAY) descriptor(out, member.element());
-            else if (member.kind() == SqlType.Kind.RANGE) out.u8(code(member.element()));
+            out.sized(SqlText.encode(field.name())); directory.reference(out, field.type());
             out.u8(field.notNull() ? 1 : 0);
-            switch (member.kind()) {
-                case TEXT -> out.unsigned(Math.max(0, member.maxLength()), 4);
-                case DECIMAL -> { out.u16(Math.max(0, member.precision())); out.u16(Math.max(0, member.scale())); }
-                case TIMESTAMP, TIMESTAMPTZ -> out.u8(member.precision() < 0 ? 255 : member.precision());
-                case INTERVAL -> { out.u8(member.intervalFields()); out.u8(member.precision() < 0 ? 255 : member.precision()); }
-                default -> { }
-            }
         }
         return out.bytes();
     }
-    private static void descriptor(Encoding.Sink out, SqlType type) {
-        out.u8(code(type)); if (type.kind() == SqlType.Kind.COMPOSITE) out.sized(SqlText.encode(type.name()));
-    }
-    private static SqlType readDefinition(Encoding.Reader in, String name, int count) {
+    private static SqlType readDefinition(Encoding.Reader in, String name, int count, TypeDirectory.Loaded directory) {
         if (count == 0) throw corrupt("empty composite definition");
         List<SqlType.Field> fields = new ArrayList<>(); HashSet<String> names = new HashSet<>();
         for (int i = 0; i < count; i++) {
             String fieldName = name(in); if (!names.add(fieldName)) throw corrupt("duplicate composite field");
-            int code = in.u8(); boolean container = code == 14 || code == 15 || code == 17;
-            SqlType member = container ? type(in, code) : null;
+            SqlType member = type(in, in.u8(), directory);
             int flags = in.u8(); if (flags > 1) throw corrupt("invalid composite field flags");
-            if (!container) member = type(in, code);
             fields.add(new SqlType.Field(fieldName, member, flags == 1));
         }
         return SqlType.composite(name, fields);
@@ -439,7 +450,7 @@ final class CatalogCodec {
     }
 
     /** v56 table definition body: the v55 entry without its kind, name and every root (now in the state entry). */
-    static byte[] tableDefinition(Engine.Table table) {
+    static byte[] tableDefinition(Engine.Table table, TypeDirectory.Writer directory) {
         if (!table.unique().isEmpty() && table.indexes().stream().noneMatch(Engine.Index::constraint)) throw unsupported("unique constraint missing backing index");
         Encoding.Sink out = new Encoding.Sink(); out.u16(table.columns().size());
         for (Engine.Column column : table.columns()) {
@@ -453,15 +464,11 @@ final class CatalogCodec {
             if (column.type().kind() == SqlType.Kind.COMPOSITE && value != null) throw unsupported("composite default without retained expression text");
             out.sized(SqlText.encode(column.name())); out.u8(code(column.type()));
             out.u8((column.notNull() ? 2 : 0) | (expression != null ? 8 : value == null ? 0 : 4) | (column.identity() == 0 ? 0 : column.identity() == 1 ? 16 : 48) | (column.collation().equals("C") ? 0 : 64) | (column.isGenerated() ? 128 : 0));
+            // v74: the flags byte sits between the reference's code and the rest of it.
             switch (column.type().kind()) {
-                case TEXT -> out.unsigned(Math.max(0, column.type().maxLength()), 4);
-                case DECIMAL -> { out.u16(Math.max(0, column.type().precision())); out.u16(Math.max(0, column.type().scale())); }
-                case TIMESTAMP, TIMESTAMPTZ -> out.u8(column.type().precision() < 0 ? 255 : column.type().precision());
-                case INTERVAL -> { out.u8(column.type().intervalFields()); out.u8(column.type().precision() < 0 ? 255 : column.type().precision()); }
-                case ARRAY -> descriptor(out, column.type().element());
+                case ARRAY, RANGE -> directory.reference(out, column.type().element());
                 case COMPOSITE -> out.sized(SqlText.encode(column.type().name()));
-                case RANGE -> out.u8(code(column.type().element()));
-                default -> { }
+                default -> directory.rest(out, column.type());
             }
             if (expression != null) out.sized(SqlText.encode(expression.text()));
             else if (value != null) Encoding.write(out, value);
@@ -472,7 +479,7 @@ final class CatalogCodec {
         out.u16(table.checks().size());
         for (Engine.Check check : table.checks()) {
             out.sized(SqlText.encode(check.name())); out.sized(SqlText.encode(check.expression().text())); out.u8(check.hostDependencies().isEmpty() ? 0 : 1);
-            if (!check.hostDependencies().isEmpty()) writeHostDependencies(out, check.hostDependencies());
+            if (!check.hostDependencies().isEmpty()) writeHostDependencies(out, check.hostDependencies(), directory);
         }
         out.u16(table.indexes().size());
         for (Engine.Index index : orderedIndexes(table)) {
@@ -481,7 +488,7 @@ final class CatalogCodec {
             boolean options = index.keys().stream().anyMatch(key -> key.descending() || key.nullsFirst());
             out.u8((index.unique() ? 1 : 0) | (index.predicate() == null ? 0 : 2) | (index.hostDependencies().isEmpty() ? 0 : 4) | (index.timezoneDependencies().present() ? 8 : 0) | (options ? 16 : 0) | (index.constraint() ? 32 : 0)); out.u8(index.kind());
             if (index.predicate() != null) out.sized(SqlText.encode(index.predicate().text()));
-            if (!index.hostDependencies().isEmpty()) writeHostDependencies(out, index.hostDependencies());
+            if (!index.hostDependencies().isEmpty()) writeHostDependencies(out, index.hostDependencies(), directory);
             if (index.timezoneDependencies().present()) {
                 out.u8(index.timezoneDependencies().dynamic() ? 1 : 0); out.u16(index.timezoneDependencies().pins().size());
                 for (var pin : index.timezoneDependencies().pins()) { out.sized(SqlText.encode(pin.name())); out.sized(SqlText.encode(pin.version())); out.unsigned(Integer.toUnsignedLong(pin.crc()), 4); }
@@ -535,30 +542,26 @@ final class CatalogCodec {
         if (literal.kind() == Lexer.Kind.INTEGER || literal.kind() == Lexer.Kind.DECIMAL) return SqlCasts.cast(SqlValue.ofText(literal.text()), target);
         throw unsupported("catalog literal default");
     }
-    private static List<HostDependencies.Dependency> readHostDependencies(Encoding.Reader in) {
+    /** v74: every argument and the result is a code-26 reference with typmod −1; the list orders by argument type names. */
+    private static List<HostDependencies.Dependency> readHostDependencies(Encoding.Reader in, TypeDirectory.Loaded directory) {
         int count = in.u16(); if (count == 0) throw corrupt("empty host dependency list");
         List<HostDependencies.Dependency> dependencies = new ArrayList<>(); HostDependencies.Dependency previous = null;
         for (int i = 0; i < count; i++) {
             String name = name(in); int argc = in.u16(); List<SqlType> arguments = new ArrayList<>();
-            for (int a = 0; a < argc; a++) arguments.add(hostType(in));
-            SqlType result = hostType(in); String component = name(in); long version = in.unsigned(4);
+            for (int a = 0; a < argc; a++) arguments.add(directory.signature(in));
+            SqlType result = directory.signature(in); String component = name(in); long version = in.unsigned(4);
             var dependency = new HostDependencies.Dependency(name, arguments, result, component, version);
             if (previous != null && HostDependencies.compare(previous, dependency) >= 0) throw corrupt("unordered host dependencies");
             dependencies.add(dependency); previous = dependency;
         }
         return List.copyOf(dependencies);
     }
-    private static SqlType hostType(Encoding.Reader in) {
-        int code = in.u8();
-        if (code < 1 || code > 19 || code == 14 || code == 15 || code == 17) throw corrupt("invalid host signature type");
-        return elementType(new Encoding.Reader(new byte[]{(byte)code}));
-    }
-    private static void writeHostDependencies(Encoding.Sink out, List<HostDependencies.Dependency> dependencies) {
+    private static void writeHostDependencies(Encoding.Sink out, List<HostDependencies.Dependency> dependencies, TypeDirectory.Writer directory) {
         out.u16(dependencies.size());
         for (var dependency : dependencies) {
             out.sized(SqlText.encode(dependency.name())); out.u16(dependency.arguments().size());
-            for (SqlType argument : dependency.arguments()) out.u8(code(argument));
-            out.u8(code(dependency.result())); out.sized(SqlText.encode(dependency.componentId())); out.unsigned(dependency.semanticVersion(), 4);
+            for (SqlType argument : dependency.arguments()) directory.signature(out, argument);
+            directory.signature(out, dependency.result()); out.sized(SqlText.encode(dependency.componentId())); out.unsigned(dependency.semanticVersion(), 4);
         }
     }
     private static String name(Encoding.Reader in) {
@@ -569,45 +572,39 @@ final class CatalogCodec {
     private static String text(byte[] bytes) {
         try { return SqlText.decode(bytes); } catch (SqlException failure) { throw corrupt("invalid UTF-8 catalog text"); }
     }
-    private static SqlType type(Encoding.Reader in, int code) {
-        try {
-            return switch (code) {
-                case 1 -> SqlType.I16; case 2 -> SqlType.I32; case 3 -> SqlType.I64;
-                case 4 -> { long length = in.unsigned(4); if (length > 10_485_760) throw corrupt("invalid text typmod"); yield length == 0 ? SqlType.TEXT : SqlType.varchar((int) length); }
-                case 5 -> SqlType.BOOLEAN;
-                case 6 -> { int precision = in.u16(), scale = in.u16(); if (precision == 0 && scale != 0) throw corrupt("invalid unconstrained decimal"); yield precision == 0 ? SqlType.DECIMAL : SqlType.decimal(precision, scale); }
-                case 7 -> SqlType.BYTEA; case 8 -> SqlType.UUID; case 12 -> SqlType.F64; case 13 -> SqlType.F32; case 16 -> SqlType.DATE;
-                case 9, 10 -> { int precision = in.u8(); if (precision != 255 && precision > 6) throw corrupt("invalid timestamp precision"); yield precision == 255 ? code == 10 ? SqlType.TIMESTAMPTZ : SqlType.TIMESTAMP : SqlType.timestamp(code == 10, precision); }
-                case 11 -> { int qualifier = in.u8(), precision = in.u8(); if (qualifier > 13 || precision != 255 && precision > 6) throw corrupt("invalid interval typmod"); yield SqlType.interval(qualifier, precision == 255 ? -1 : precision); }
-                case 14 -> SqlType.composite(name(in), List.of());
-                case 15 -> SqlType.array(elementType(in));
-                case 17 -> { SqlType element = elementType(in); if (!(element == SqlType.I32 || element == SqlType.I64 || element == SqlType.DECIMAL || element == SqlType.DATE || element == SqlType.TIMESTAMP || element == SqlType.TIMESTAMPTZ)) throw corrupt("invalid range element descriptor"); yield SqlType.range(element); }
-                case 18 -> SqlType.JSON; case 19 -> SqlType.JSONB; case 20 -> SqlType.JSONPATH;
-                default -> throw corrupt("unknown catalog type code");
-            };
-        } catch (SqlException failure) {
-            if (failure.sqlState().equals("22023")) throw corrupt("invalid catalog typmod");
-            throw failure;
-        }
+    /**
+     * v74 type reference after its code (format.md *Type reference*): 26 a scalar through the directory, 14 a
+     * composite's name, 15 an array's element reference, 17 a range's element reference. The retired scalar codes
+     * (1–13, 16, 18–20, 23–25) are XX001; enum (21) and domain (22) are valid but not modeled by this core.
+     */
+    private static SqlType type(Encoding.Reader in, int code, TypeDirectory.Loaded directory) {
+        return switch (code) {
+            case TypeDirectory.SCALAR -> directory.scalar(in);
+            case 14 -> SqlType.composite(name(in), List.of());
+            case 15 -> SqlType.array(elementType(in, directory));
+            case 17 -> {
+                if (in.u8() != TypeDirectory.SCALAR) throw corrupt("invalid range element descriptor");
+                yield SqlType.range(directory.rangeElement(in));
+            }
+            case 21, 22 -> throw unsupported(code == 21 ? "enum types" : "domains");
+            default -> throw corrupt("unknown catalog type code");
+        };
     }
-    private static SqlType elementType(Encoding.Reader in) {
+    private static SqlType elementType(Encoding.Reader in, TypeDirectory.Loaded directory) {
         int code = in.u8();
         return switch (code) {
-            case 1 -> SqlType.I16; case 2 -> SqlType.I32; case 3 -> SqlType.I64; case 4 -> SqlType.TEXT;
-            case 5 -> SqlType.BOOLEAN; case 6 -> SqlType.DECIMAL; case 7 -> SqlType.BYTEA; case 8 -> SqlType.UUID;
-            case 9 -> SqlType.TIMESTAMP; case 10 -> SqlType.TIMESTAMPTZ; case 11 -> SqlType.INTERVAL;
-            case 12 -> SqlType.F64; case 13 -> SqlType.F32; case 16 -> SqlType.DATE;
+            case TypeDirectory.SCALAR -> directory.scalar(in);
             case 14 -> SqlType.composite(name(in), List.of());
-            case 18 -> SqlType.JSON; case 19 -> SqlType.JSONB; case 20 -> SqlType.JSONPATH;
+            case 21, 22 -> throw unsupported(code == 21 ? "enum types" : "domains");
             default -> throw corrupt("invalid array element type code");
         };
     }
+    /** A column's type code: 26 for a scalar type, or its structural code. */
     static int code(SqlType type) {
         return switch (type.kind()) {
-            case I16 -> 1; case I32 -> 2; case I64 -> 3; case TEXT -> 4; case BOOLEAN -> 5; case DECIMAL -> 6;
-            case BYTEA -> 7; case UUID -> 8; case TIMESTAMP -> 9; case TIMESTAMPTZ -> 10; case INTERVAL -> 11; case F64 -> 12; case F32 -> 13; case COMPOSITE -> 14; case ARRAY -> 15; case DATE -> 16; case RANGE -> 17;
-            case JSON -> 18; case JSONB -> 19; case JSONPATH -> 20;
-            default -> throw unsupported("catalog type " + type);
+            case COMPOSITE -> 14; case ARRAY -> 15; case RANGE -> 17;
+            case RECORD, UNKNOWN -> throw unsupported("catalog type " + type);
+            default -> TypeDirectory.SCALAR;
         };
     }
     private static SqlException corrupt(String message) { return Encoding.corrupt(message); }
