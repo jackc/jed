@@ -145,7 +145,6 @@ executeStatement pages committed tx hooksFor meter stmt args = case stmt of
            targetTemp = case qn0 of
              [q, _] -> q == "temp"
              _ -> maybe False tblTemp (lookupTable base (last qn0))
-       when (targetTemp && addsKind "exclude") $ throwIO (featureNotSupported "EXCLUDE constraints on temporary tables are not supported")
        forM_ (attachedOf base qn0) $ \_ -> do
          let no what = throwIO (featureNotSupported (what ++ " is not supported on an attached database's table"))
          when (addsKind "foreign_key") $ no "FOREIGN KEY"
@@ -762,7 +761,6 @@ createTable ctx snap st = do
           )
           tbl0
           tableCons
-      when (isTemp && any ((== "exclude") . conKind) (ctConstraints st)) $ throwIO (featureNotSupported "EXCLUDE constraints on temporary tables are not supported")
       -- EXCLUDE constraints become their backing indexes (gist.md §7)
       tbl1x <- foldM (\t c -> do
           ix <- exclusionIndex ctx (putTable t snap) t c
