@@ -193,9 +193,14 @@ internal struct IntervalEstimate {
         // separately tracked baseline discrepancy; do not alter fixture costs.
         let work = CandidateEstimate(kind: index == nil ? .primaryIntervals : .orderedIntervals,
             scanRows: rows, outputRows: rows, accessPages: pages, tableHeight: fetch, pointProbes: pointProbes(store.tree))
-        return PlanEstimate(rows: rows, cost: work.cost,
+        var result = PlanEstimate(rows: rows, cost: work.cost,
             logicalRows: tableRows, prefix: .init(scanPages: pages, minimumScanPages: height,
                 pointFetchPagesPerRow: fetch, pagePolicy: index == nil ? .clamped : .retained,
                 pointDescents: pointProbes(store.tree)))
+        // A member with no surviving part, or readable sources that build no
+        // interval, reads nothing (estimator.md §9.1).
+        result.empty = members.contains(where: \.empty)
+            || plan.index == nil && readableAccess.map { $0.isEmpty || $0.intervals?.isEmpty == true } == true
+        return result
     }
 }

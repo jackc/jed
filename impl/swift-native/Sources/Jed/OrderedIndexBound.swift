@@ -25,7 +25,7 @@ internal struct OrderedIndexBound {
         // column by sibling equality. Expression/range/multi-key probes remain
         // ordinary scan candidates; interval sets have their separate path.
         if indexedJoin && (!definition.index.keys.allSatisfy({ if case .column = $0 { true } else { false } }) ||
-            !definition.types.allSatisfy({ if case .scalar = $0.type { true } else { false } })) {
+            !(definition.types.first.map { IntervalPlan.scalarKey($0.type) } ?? false) || !definition.types.allSatisfy({ IntervalPlan.steppableKey($0.type) })) {
             terms = []; accessPredicate = nil; prefixCount = 0; equalCount = 0
             return
         }

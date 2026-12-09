@@ -14,6 +14,8 @@ internal final class IntervalCursor {
     private let incremental: Bool
     private var position = 0
     private var cursor: TreeCursor?
+    /// A secondary key set walked backward: each probe by tie groups.
+    private var groups: TieGroupCursor?
     private var closed = false
 
     init(plan: IntervalPlan, table: TableStore, index: TableStore?, context: ExpressionContext,
@@ -50,17 +52,23 @@ internal final class IntervalCursor {
     /// after this phase, so filling it cannot start or charge a later interval.
     private func beginInterval() throws -> Bool {
         guard !closed else { return false }
-        if cursor != nil { return true }
+        if cursor != nil || groups != nil { return true }
         guard position < intervals.count else { close(); return false }
         let interval = intervals[position]; position += 1
         if incremental {
             context.meter.charge(try accessUnits(interval, fetch: false)); try context.meter.guardCost()
         }
-        cursor = (index ?? table).cursor(lower: interval.lower, upper: interval.upper, descending: descending)
+        if descending, let index, let definition = plan.index {
+            groups = TieGroupCursor(store: index, intervals: [interval], types: definition.types, options: definition.index.keyOptions)
+        } else { cursor = (index ?? table).cursor(lower: interval.lower, upper: interval.upper, descending: descending) }
         return true
     }
     /// Nil is the current interval boundary, not permission to advance it.
     private func nextInInterval() throws -> PackedRecord? {
+        if groups != nil {
+            guard !closed, let record = try groups?.next() else { groups?.close(); groups = nil; return nil }
+            return record
+        }
         guard !closed, cursor != nil else { return nil }
         guard let record = try cursor?.next() else { cursor?.close(); cursor = nil; return nil }
         return record
@@ -91,6 +99,6 @@ internal final class IntervalCursor {
             return nil
         } catch { close(); throw error }
     }
-    func close() { cursor?.close(); cursor = nil; position = intervals.count; closed = true }
+    func close() { cursor?.close(); cursor = nil; groups?.close(); groups = nil; position = intervals.count; closed = true }
     deinit { close() }
 }

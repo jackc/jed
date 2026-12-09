@@ -104,6 +104,9 @@ internal enum IndexKeyBoundary {
                 try body(bytes, offset: &offset, type: TypeDescriptor(element), inverted: inverted, depth: depth)
                 guard try read(&offset) <= 1 else { throw JedError.corruption("invalid upper range index flag") }
             } else if upper != 2 { throw JedError.corruption("invalid upper range index bound") }
+        case .enumType:
+            // An enum's sort key runs through its only 0x00.
+            while try read(&offset) != 0 {}
         default: throw JedError.corruption("type has no ordered index key body")
         }
     }

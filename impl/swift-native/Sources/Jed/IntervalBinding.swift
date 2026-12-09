@@ -25,6 +25,15 @@ extension IntervalPlan {
             return scalar.admits(number) ? .integer(number) : nil
         }
         if type.type == .scalar(.decimal), case .integer(let number) = value { return .decimal(SQLDecimal(number)) }
+        // The float pair: an f32 element widens exactly to an f64 key; an f64
+        // element is the f32 that holds it exactly (a NaN is the NaN), else no key.
+        if type.type == .scalar(.f64), case .f32(let bits) = value { return .f64(Double(Float(bitPattern: bits)).bitPattern) }
+        if type.type == .scalar(.f32), case .f64(let bits) = value {
+            let wide = Double(bitPattern: bits)
+            if wide.isNaN { return .f32(Float.nan.bitPattern) }
+            let narrow = Float(wide)
+            return Double(narrow) == wide ? .f32(narrow.bitPattern) : nil
+        }
         return value
     }
     private func encode(_ value: SQLValue, member: Member, context: ExpressionContext) throws -> Encoded {

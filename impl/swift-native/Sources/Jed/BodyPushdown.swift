@@ -5,7 +5,7 @@ internal enum BodyPushdown {
     static func admits(_ plan: SelectPlan, columns: Set<Int>, matchingSafe: Bool) -> Bool {
         var pending = [plan]
         while let plan = pending.popLast() {
-            guard plan.limit == nil, !plan.offsetPresent, plan.distinctOn == nil, plan.withQuery == nil else { return false }
+            guard plan.limit == nil, !plan.offsetPresent, plan.withQuery == nil else { return false }
             if let compound = plan.compound {
                 switch compound.body {
                 case .values: return false
@@ -21,7 +21,7 @@ internal enum BodyPushdown {
                 }
                 continue
             }
-            guard matchingSafe || !plan.distinct && plan.aggregation == nil && plan.window == nil else { return false }
+            guard matchingSafe || !plan.distinct && plan.distinctOn == nil && plan.aggregation == nil && plan.window == nil else { return false }
             if let aggregate = plan.aggregation {
                 guard aggregate.sets.count == 1, !aggregate.sets[0].isEmpty else { return false }
             }
@@ -31,6 +31,10 @@ internal enum BodyPushdown {
                     guard aggregate.keys.contains(where: { if case .column(let column) = $0.node { return column == source }; return false }) else { return false }
                 }
                 if let window = plan.window, !window.calls.allSatisfy({ $0.partition.contains(source) }) { return false }
+                // DISTINCT ON keeps one row per ON-key class: only a bare ON key
+                // keeps or drops whole classes (planner.md §3.2).
+                if let distinct = plan.distinctOn,
+                   !plan.order.prefix(distinct.count).contains(where: { if case .column(let column) = $0.expression.node { return column == source }; return false }) { return false }
             }
         }
         return true

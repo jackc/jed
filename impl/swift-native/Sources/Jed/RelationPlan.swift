@@ -803,7 +803,8 @@ internal final class SelectInput {
                     try context.meter.reserveQuery(GeneratedSpec.memoryRow); virtualBytes = GeneratedSpec.memoryRow
                 }
                 let incrementalFetch = !plan.materializeSource && plan.aggregation == nil && plan.window == nil
-                    && plan.distinctOn == nil && (plan.order.isEmpty ? !plan.distinct && (plan.limit != nil || plan.streamsComputedProjection) : plan.orderedByScan)
+                    && (plan.distinctOn == nil || plan.relation == nil && plan.orderedByScan)
+                    && (plan.order.isEmpty ? !plan.distinct && (plan.limit != nil || plan.streamsComputedProjection) : plan.orderedByScan)
                 if let store = plan.store, !empty {
                     if directCursor, access.intervals == nil, let lower = access.lower,
                        let upper = access.upper, lower.inclusive, upper.inclusive, lower.key == upper.key {

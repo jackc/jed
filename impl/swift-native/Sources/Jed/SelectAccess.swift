@@ -21,17 +21,22 @@ extension SelectPlan {
             return winner ?? self
         }
         guard chosenAccess == nil, let candidates = accessCandidates, !candidates.isEmpty else { return self }
-        var winner: SelectPlan?, best: Int64 = .max
+        var winner: SelectPlan?, best: Int64 = .max, winnerEmpty = false
         for candidate in candidates {
             var plan = self
             plan.chosenAccess = candidate
             if !candidate.tableOrder {
-                plan.orderedByScan = aggregation == nil && distinctOn == nil && candidate.providesOrder(order)
-                plan.descending = false
+                let direction = aggregation == nil && (distinctOn == nil || window == nil) ? candidate.orderDirection(order) : nil
+                plan.orderedByScan = direction != nil
+                // An ordered-index candidate's backward walk (indexes.md §11.1).
+                plan.descending = direction ?? false
             }
             let source = try candidate.estimate(parameters: parameters, context: context)
             let total = try SelectEstimate.estimate(plan: plan, source: source, parameters: parameters, context: context)
-            if winner == nil || total.cost < best { winner = plan; best = total.cost }
+            // On an exact tie a provably empty candidate wins (estimator.md §9.1).
+            if winner == nil || total.cost < best || total.cost == best && source.empty && !winnerEmpty {
+                winner = plan; best = total.cost; winnerEmpty = source.empty
+            }
         }
         return winner ?? self
     }

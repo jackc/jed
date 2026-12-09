@@ -65,7 +65,7 @@ internal struct JoinAccessPlan {
             }
             let indexed = try RelationAccess.inventory(inner, predicate: QueryEstimate.and(mapped), allowOuter: true, includeScanFilter: false,
                 context: context).filter(RelationAccess.correlated)
-            let keys = hashKeys(predicate, left: left, right: right, swapped: swapped)
+            let keys = hashKeys(predicate, left: left, right: right, swapped: swapped, costed: (parameters, context.planningProbe))
             for access in ordinaryOuter {
                 var alternatives: [(ScanCandidate, Algorithm)] = indexed.map { ($0, .indexed) }
                 for candidate in ordinaryInner {
@@ -162,8 +162,11 @@ internal struct JoinAccessPlan {
         return max(1, PlanCardinality.constant("default_variable_key_bytes"))
     }
 
+    /// `costed` carries the custom-plan frame for a costed candidate, whose
+    /// residual ON passes the safe-conjunct gate (planner.md §3.5); the staged
+    /// fixed choice keeps the leaf gate (`=`/`<>` between leaves).
     private static func hashKeys(_ predicate: ResolvedExpression?, left: RelationPlan, right: RelationPlan,
-                                 swapped: Bool) -> [Key]? {
+                                 swapped: Bool, costed: ([SQLValue]?, PlanningProbe?)? = nil) -> [Key]? {
         var keys: [Key] = []
         let boundary = left.columns.count
         let columns = left.columns.sorted { $0.index < $1.index } + right.columns.sorted { $0.index < $1.index }
@@ -178,7 +181,10 @@ internal struct JoinAccessPlan {
         }
         for term in QueryEstimate.conjuncts(predicate) {
             guard case .binary(let op, let a, let b, _) = term.node, ["=", "<>", "!="].contains(op),
-                  leaf(a), leaf(b) else { return nil }
+                  leaf(a), leaf(b) else {
+                if let costed, PushdownSafety.predicate(term, parameters: costed.0, planningProbe: costed.1) { continue }
+                return nil
+            }
             guard case .column(let x) = a.node, case .column(let y) = b.node else { continue }
             if op != "=" || (x < boundary) == (y < boundary) { continue }
             let l = min(x, y), r = max(x, y)

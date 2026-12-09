@@ -191,17 +191,33 @@ internal struct ScanCandidate {
                 pagePolicy: ordered.map { $0.bounded || $0.definition.predicate != nil } == true ? .retained : .clamped,
                 pointDescents: pointProbes))
     }
-    func providesOrder(_ order: [ResolvedOrderTerm]) -> Bool {
-        guard let definition = orderedDefinition, !order.isEmpty, order.count == definition.keys.count,
-              table.primaryKey.allSatisfy({ ValueCodec.fixedWidth(store.tree.types[$0].type) != nil }) else { return false }
-        for ordinal in order.indices {
+    func providesOrder(_ order: [ResolvedOrderTerm]) -> Bool { orderDirection(order) != nil }
+    /// The index walk serving `order`: false forward, true backward (every
+    /// element's declared order inverted, indexes.md §11.1), nil neither. Keys
+    /// past the index elements must be a leading ASC prefix of the PK columns.
+    func orderDirection(_ order: [ResolvedOrderTerm]) -> Bool? {
+        guard let definition = orderedDefinition, !order.isEmpty, order.count >= definition.keys.count,
+              order.count - definition.keys.count <= table.primaryKey.count,
+              table.primaryKey.allSatisfy({ ValueCodec.fixedWidth(store.tree.types[$0].type) != nil }) else { return nil }
+        var backward: Bool?
+        for ordinal in definition.keys.indices {
             guard case .column(let column) = order[ordinal].expression.node,
-                  case .column(let key) = definition.keys[ordinal].node, column == key else { return false }
+                  case .column(let key) = definition.keys[ordinal].node, column == key,
+                  (order[ordinal].type.collation?.description ?? "C") == (definition.types[ordinal].collation?.description ?? "C") else { return nil }
             let option = definition.index.keyOptions.isEmpty ? 0 : definition.index.keyOptions[ordinal]
-            if order[ordinal].descending != (option & 1 != 0) || order[ordinal].nullsFirst != (option & 2 != 0) ||
-                (order[ordinal].type.collation?.description ?? "C") != (definition.types[ordinal].collation?.description ?? "C") { return false }
+            let forward = order[ordinal].descending == (option & 1 != 0) && order[ordinal].nullsFirst == (option & 2 != 0)
+            let inverted = order[ordinal].descending != (option & 1 != 0) && order[ordinal].nullsFirst != (option & 2 != 0)
+            let direction: Bool
+            if forward { direction = false } else if inverted { direction = true } else { return nil }
+            if let backward, backward != direction { return nil }
+            backward = direction
         }
-        return true
+        for (offset, term) in order.dropFirst(definition.keys.count).enumerated() {
+            let column = table.primaryKey[offset]
+            guard !term.descending, case .column(column) = term.expression.node,
+                  (term.type.collation?.description ?? "C") == (store.tree.types[column].collation?.description ?? "C") else { return nil }
+        }
+        return backward
     }
     func makeCursor(context: ExpressionContext, touched: [Int], descending: Bool = false, access: ScanAccess? = nil,
                     incrementalFetch: Bool = false) throws -> AccessCursor {
@@ -242,11 +258,9 @@ internal enum AccessInventory {
             }
             let bound = OrderedIndexBound(definition: definition, predicate: predicate,
                                           indexedJoin: forJoin && allowOuter)
-            // Frozen bound admission permits container equality prefixes only;
-            // a container range or unbounded suffix remains a full-table scan.
-            let scalarSuffix = definition.types.dropFirst(bound.equalCount).allSatisfy {
-                if case .scalar = $0.type { return true }; return false
-            }
+            // A container or enum element after the equality prefix is stepped
+            // over by its structural slot rule (indexes.md §5.1).
+            let scalarSuffix = definition.types.dropFirst(bound.equalCount).allSatisfy { IntervalPlan.steppableKey($0.type) }
             let item = candidate(.ordered(bound, tree))
             if (predicate != nil && scalarSuffix && (bound.bounded || !forJoin && definition.predicate != nil))
                 || !forJoin && item.providesOrder(orderOnly) {
@@ -339,6 +353,7 @@ internal final class AccessCursor {
     private let incrementalFetch: Bool
     private let descending: Bool
     private var cursor: ScanCursor?
+    private var backward: TieGroupCursor?
     private var ginCandidates: GinCandidates?
     private var intervalCursor: IntervalCursor?
     private var secondary = false
@@ -367,7 +382,10 @@ internal final class AccessCursor {
             }
             context.meter.charge(units); try context.meter.guardCost()
             secondary = true
-            cursor = access.cursor(index)
+            if descending {
+                backward = TieGroupCursor(store: index, intervals: access.isEmpty ? [] : access.intervals ?? [ScanInterval(lower: access.lower, upper: access.upper)],
+                    types: bound.definition.types, options: bound.definition.index.keyOptions)
+            } else { cursor = access.cursor(index) }
         case .gist(let plan):
             guard let queries = try plan.queries(context) else { return }
             let result = try plan.tree.search(queries: queries, strategies: plan.components.map(\.strategy), meter: context.meter)
@@ -433,7 +451,8 @@ internal final class AccessCursor {
         if let ginCandidates {
             guard let next = ginCandidates.next(descending: descending) else { return nil }; key = next
         } else {
-            guard let entry = try cursor?.next() else { return nil }
+            let next = backward != nil ? try backward?.next() : try cursor?.next()
+            guard let entry = next else { return nil }
             guard secondary, let bound = candidate.ordered else { return entry }
             key = try IndexKeyBoundary.suffix(entry.key, types: bound.definition.types, options: bound.definition.index.keyOptions)
         }
@@ -445,6 +464,6 @@ internal final class AccessCursor {
         guard let record = try candidate.store.get(key) else { throw JedError.corruption("index entry refers to a missing table row") }
         return record
     }
-    func close() { cursor?.close(); cursor = nil; ginCandidates?.close(); ginCandidates = nil; intervalCursor?.close(); intervalCursor = nil }
+    func close() { cursor?.close(); cursor = nil; backward?.close(); backward = nil; ginCandidates?.close(); ginCandidates = nil; intervalCursor?.close(); intervalCursor = nil }
     deinit { close() }
 }

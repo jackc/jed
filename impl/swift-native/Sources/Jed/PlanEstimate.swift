@@ -1,4 +1,7 @@
 internal struct PlanEstimate {
+    /// The access provably reads nothing (estimator.md §9.1): it wins an
+    /// exact cost tie.
+    var empty = false
     struct ScanPrefix {
         enum PagePolicy { case clamped, retained }
         let scanPages: Int64

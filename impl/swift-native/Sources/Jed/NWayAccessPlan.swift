@@ -160,7 +160,7 @@ internal struct NWayAccessPlan {
                 for access in probes {
                     result.append(try append(state, input: ordinal, access: access, onIndices: ready, algorithm: .indexed))
                 }
-                let keys = Self.hashKeys(ready, input: ordinal, prefix: present, inputs: inputs, edges: edges)
+                let keys = Self.hashKeys(ready, input: ordinal, prefix: present, inputs: inputs, edges: edges, parameters: parameters, planningProbe: context.planningProbe)
                 for candidate in ordinary[ordinal] {
                     let access = Access(candidate: candidate, indexed: false, onIndex: -1)
                     if let keys { result.append(try append(state, input: ordinal, access: access, onIndices: ready, algorithm: .hash(keys))) }
@@ -369,7 +369,7 @@ internal struct NWayAccessPlan {
         return max(1, PlanCardinality.constant("default_variable_key_bytes"))
     }
     private static func hashKeys(_ indices: [Int], input ordinal: Int, prefix: Set<Int>,
-                                 inputs: [Input], edges: [Edge]) -> [Key]? {
+                                 inputs: [Input], edges: [Edge], parameters: [SQLValue]?, planningProbe: PlanningProbe?) -> [Key]? {
         let input = inputs[ordinal]
         func owner(_ column: Int) -> Int? {
             inputs.indices.first { column >= inputs[$0].offset && column < inputs[$0].offset + inputs[$0].source.columns.count }
@@ -387,8 +387,13 @@ internal struct NWayAccessPlan {
         for index in indices {
             guard let predicate = edges[index].original else { return nil }
             for term in QueryEstimate.conjuncts(predicate) {
+                // A costed candidate's residual ON passes the safe-conjunct
+                // gate (planner.md §3.5).
                 guard case .binary(let operation, let a, let b, _) = term.node,
-                      ["=", "<>", "!="].contains(operation), leaf(a), leaf(b) else { return nil }
+                      ["=", "<>", "!="].contains(operation), leaf(a), leaf(b) else {
+                    if PushdownSafety.predicate(term, parameters: parameters, planningProbe: planningProbe) { continue }
+                    return nil
+                }
                 guard operation == "=", case .column(let x) = a.node, case .column(let y) = b.node else { continue }
                 let inner: Int, outer: Int
                 if owner(x) == ordinal, let other = owner(y), prefix.contains(other) { inner = x; outer = y }

@@ -20,11 +20,14 @@ extension MergePreparation {
         let candidates = try AccessInventory.resolve(table: relation.table, store: relation.store, snapshot: read,
             domain: settings.targetDomain, predicate: predicate, base: base, settings: settings, context: context)
         let estimator = ExplainTree(options: SQLExplain(), parameters: parameters, context: context)
-        var winner: ScanCandidate?, minimum = Int64.max
+        var winner: ScanCandidate?, minimum = Int64.max, winnerEmpty = false
         for candidate in candidates {
             let source = try candidate.estimate(parameters: parameters, context: context)
             let cost = saturatingAdd(source.cost, try estimator.expressionCost(predicate.map { [$0] } ?? [], rows: source.rows))
-            if winner == nil || cost < minimum { winner = candidate; minimum = cost }
+            // On an exact tie a provably empty candidate wins (estimator.md §9.1, §9.3).
+            if winner == nil || cost < minimum || cost == minimum && source.empty && !winnerEmpty {
+                winner = candidate; minimum = cost; winnerEmpty = source.empty
+            }
         }
         guard let winner else { throw JedError("XX000", "MERGE has no target access candidate") }
         return winner
@@ -37,13 +40,16 @@ extension MergePreparation {
             switch value.node { case .column, .constant: true; default: false }
         }
         for term in QueryEstimate.conjuncts(accessPredicate) {
-            guard case .binary(let operation, let left, let right, _) = term.node,
-                  ["=", "<>", "!="].contains(operation) else { return nil }
             func permitted(_ value: ResolvedExpression) -> Bool {
                 if case .outerColumn(let reference) = value.node { return reference.depth == 1 }
                 return leaf(value)
             }
-            guard permitted(left), permitted(right) else { return nil }
+            // A residual conjunct passes the safe-conjunct gate (planner.md §3.5).
+            guard case .binary(let operation, let left, let right, _) = term.node,
+                  ["=", "<>", "!="].contains(operation), permitted(left), permitted(right) else {
+                if PushdownSafety.predicate(term, parameters: parameters, planningProbe: context.planningProbe, outer: true) { continue }
+                return nil
+            }
             guard operation == "=" else { continue }
             let target: Int, source: Int
             if case .column(let column) = left.node, case .outerColumn(let reference) = right.node {

@@ -20,12 +20,15 @@ extension MutationExecutor.MutationPreparation {
             }
         }
         let estimator = ExplainTree(options: SQLExplain(), parameters: parameters, context: context)
-        var winner: ScanCandidate?, minimum = Int64.max
+        var winner: ScanCandidate?, minimum = Int64.max, winnerEmpty = false
         for candidate in candidates {
             let source = try candidate.estimate(parameters: parameters, context: context)
             let residual = try estimator.expressionCost(accessPredicate.map { [$0] } ?? [], rows: source.rows)
             let cost = saturatingAdd(source.cost, residual)
-            if winner == nil || cost < minimum { winner = candidate; minimum = cost }
+            // On an exact tie a provably empty candidate wins (estimator.md §9.1, §9.3).
+            if winner == nil || cost < minimum || cost == minimum && source.empty && !winnerEmpty {
+                winner = candidate; minimum = cost; winnerEmpty = source.empty
+            }
         }
         guard let winner else { throw JedError("XX000", "mutation has no physical scan candidate") }
         return winner
