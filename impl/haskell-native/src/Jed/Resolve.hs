@@ -7,6 +7,10 @@
 -- COALESCE) are the only places an operand may go unevaluated.
 module Jed.Resolve
   ( newResolver
+  , hostRegistry
+  , hostCall
+  , hostCastExpr
+  , coerceArg
   , childResolver
   , resolve
   , resolveArg

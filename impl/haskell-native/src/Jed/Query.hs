@@ -1232,6 +1232,39 @@ resolveAssignment r syntax target = do
     Lit LString t | isFloat target -> constExpr <$> literalValue Nothing t target
     _ -> resolve r syntax context
   let st = exType src
+  hostStore <- hostAssignment r src target
+  case hostStore of
+    Just e -> pure e
+    Nothing -> plainAssignment r src target
+
+-- | A store into or from a host type (host-types.md §5.2): the same type, or a registered
+-- assignment or implicit cast; any other pair is 42804.
+hostAssignment :: Resolver -> Expression -> SqlType -> IO (Maybe Expression)
+hostAssignment r src target
+  | not (hostish target || hostish st) || tKind st == KUnknown = pure Nothing
+  | withoutModifiers st == withoutModifiers target = pure Nothing
+  | Just c <- hostCastBetween (hostRegistry r) (base st) (base target), hcContext c /= CcExplicit, tKind st /= KArray = Just <$> hostCall r (hcFunc c) [src]
+  | tKind st == KArray && tKind target == KArray, Just c <- hostCastBetween (hostRegistry r) (base st) (base target), hcContext c /= CcExplicit = do
+      -- an array stores element-wise through the cast (host-types.md §5.1)
+      let f = hcFunc c
+      pure . Just $ (mkExpr target $ \m -> do
+        v <- exRun src m
+        case vDatum v of
+          DArray a -> do
+            es <- forM (arrElems a) $ \x -> if isNull x then pure (nullOf (base target)) else do
+              chargeN m (fromIntegral (hfCost f))
+              either (\(cd, msg) -> throwIO (sqlError cd msg)) pure (hfKernel f [x])
+            pure (Value target (DArray a {arrElems = es}))
+          _ -> pure (nullOf target)) {exConstant = exConstant src}
+  | otherwise = throwIO (typeMismatch ("column is of type " ++ typeName target ++ " but expression is of type " ++ typeName st))
+  where
+    st = exType src
+    base t = if tKind t == KArray then fromMaybe tUnknown (tElement t) else t
+    hostish t = isHost (base t)
+
+plainAssignment :: Resolver -> Expression -> SqlType -> IO Expression
+plainAssignment _ src target = do
+  let st = exType src
   when (isComposite target && tKind st == KRecord) $ throwIO (sqlError "42846" "cannot cast type record")
   when ((tKind target == KArray && tKind st == KArray || tKind target == KRange && tKind st == KRange) && withoutModifiers st /= withoutModifiers target && st /= target) $
     throwIO (typeMismatch ("column is of type " ++ typeName target ++ " but expression is of type " ++ typeName st))
@@ -1251,12 +1284,13 @@ resolveAssignment r syntax target = do
         v0 <- exRun src m
         assignValue target v0)
       {exConstant = exConstant src}
-  where
-    isRowOrLit e = case e of
-      RowCtor _ -> True
-      Lit _ _ -> True
-      Param _ -> True
-      _ -> False
+
+isRowOrLit :: Expr -> Bool
+isRowOrLit e = case e of
+  RowCtor _ -> True
+  Lit _ _ -> True
+  Param _ -> True
+  _ -> False
 
 -- | The assignment coercion of one value: a length-limited text type raises 22001 unless the
 -- excess is spaces (a bpchar pads), and an array's element typmod applies to each element
