@@ -31,6 +31,11 @@ module JedNative
       case expression.kind
       when :array
         expression.type = expression.type.sub(/(?:\[\])+\z/, '') + '[]'
+        # An f32 element of a flat ARRAY[…] of f64 is wrapped in an ordinary
+        # charged f32 → f64 cast, as a COALESCE arm is (array.md §1, cost.md).
+        if expression.type == 'f64[]'
+          expression.args = expression.args.map { |arg| widen_float(arg) }
+        end
       when :cast
         arg = expression.args.first
         # An array cast with the same element type is the identity (array.md
