@@ -139,9 +139,8 @@ internal struct DomainSnapshot: Sendable {
     }
 
     /// Borrows the lender's composite types before each statement. Types
-    /// change only with a schema revision, and borrowing never replaces a name
-    /// already held, so repeating it against unchanged catalogs changes
-    /// nothing and is skipped.
+    /// change only with a schema revision, so repeating it against unchanged
+    /// catalogs changes nothing and is skipped.
     mutating func borrowTypes(from lender: DomainSnapshot) throws {
         if let stamp = storage.borrowStamp, stamp.0 === lender.identity, stamp.1 === lender.catalogRevision,
            stamp.2 === catalogRevision { return }

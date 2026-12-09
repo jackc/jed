@@ -24,6 +24,12 @@ internal enum IndexKeyBoundary {
         }
         return (offset, hasNull)
     }
+    /// The length of one ascending key body starting at `start`.
+    static func bodyLength(_ bytes: [UInt8], start: Int, type: TypeDescriptor) throws -> Int {
+        var offset = start
+        try body(bytes, offset: &offset, type: type, inverted: false, depth: 0)
+        return offset - start
+    }
     private static func body(_ bytes: [UInt8], offset: inout Int, type: TypeDescriptor,
                              inverted: Bool, depth: Int) throws {
         func read(_ position: inout Int) throws -> UInt8 {

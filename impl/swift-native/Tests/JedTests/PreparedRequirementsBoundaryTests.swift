@@ -81,8 +81,9 @@ final class PreparedRequirementsBoundaryTests: XCTestCase {
         try database.execute("INSERT INTO t VALUES(1),(2)")
         let scalar = try database.prepare("SELECT (SELECT id FROM t)")
         for _ in 0..<2 {
-            // Eager cardinality failure occurs before a Rows handle is returned.
-            fails("21000") { _ = try database.queryPrepared(scalar) }
+            // The cardinality failure reaches the caller through the rows'
+            // error channel (api.md), and the plan is never cached.
+            fails("21000") { _ = try self.result(database.queryPrepared(scalar)) }
             XCTAssertNil(scalar.selectCache)
         }
         try database.execute("CREATE SEQUENCE s")

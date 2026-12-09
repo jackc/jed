@@ -72,6 +72,7 @@ final class EstimatorVectorTests: XCTestCase {
                 scanRows: try integer(row, "scan_rows"), outputRows: try integer(row, "output_rows"),
                 accessPages: try integer(row, "access_pages"), tableHeight: try integer(row, "table_height"),
                 filterNodes: try integer(row, "filter_nodes"), accessWork: try integer(row, "access_work"),
+                pointProbes: row["point_probes"] == nil ? 0 : try integer(row, "point_probes"),
                 producesRows: try XCTUnwrap(row["produces_rows"] as? Bool))
             let label = try XCTUnwrap(row["id"] as? String)
             XCTAssertEqual(actual.rows, try integer(row, "est_rows"), label)

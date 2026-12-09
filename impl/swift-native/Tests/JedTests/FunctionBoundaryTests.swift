@@ -56,7 +56,9 @@ final class FunctionBoundaryTests: XCTestCase {
         XCTAssertEqual(try bind("sqrt(2)", hosts: [sqrtHost]).hostID, 4)
         let sqrtDecimal = HostFunctionSignature(id: 5, name: try SQLText("sqrt"), arguments: [.scalar(.decimal)], result: .scalar(.decimal))
         XCTAssertNil(try bind("sqrt(2)", hosts: [sqrtDecimal]).hostID)
-        XCTAssertThrowsError(try bind("host_probe($1)", hosts: signatures)) { XCTAssertEqual(($0 as? JedError)?.code, "42883") }
+        // An all-unknown argument weighs the candidates by category; three
+        // numeric overloads with no preferred one are ambiguous (42725).
+        XCTAssertThrowsError(try bind("host_probe($1)", hosts: signatures)) { XCTAssertEqual(($0 as? JedError)?.code, "42725") }
     }
     func testCandidateSelectionDoesNotLeakParameterInference() throws {
         let resolver = ExpressionResolver()

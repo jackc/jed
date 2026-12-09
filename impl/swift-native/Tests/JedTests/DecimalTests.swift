@@ -157,7 +157,8 @@ final class DecimalTests: XCTestCase {
         XCTAssertEqual(try decimal("1.245").coerced(precision: 4, scale: 2).description, "1.25")
         assertCode("22003") { _ = try decimal("9.995").coerced(precision: 3, scale: 2) }
         assertCode("22023") { _ = try decimal("1").coerced(precision: 0, scale: 0) }
-        assertCode("22023") { _ = try decimal("1").coerced(precision: 2, scale: 3) }
+        // v61: a scale above the precision is a valid typmod; 1 overflows it.
+        assertCode("22003") { _ = try decimal("1").coerced(precision: 2, scale: 3) }
         XCTAssertEqual(try decimal("-9223372036854775808.4").integerValue(), Int64.min)
         assertCode("22003") { _ = try decimal("9223372036854775807.5").integerValue() }
     }

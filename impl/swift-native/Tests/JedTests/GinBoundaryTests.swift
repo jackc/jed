@@ -129,7 +129,8 @@ final class GinBoundaryTests: XCTestCase {
         })
         let value = SQLValue.array(try SQLArray(elements: [.text(SQLText("é")), .text(SQLText("e"))]))
         let actual = try plan.entries({ _ in value }, storageKey: key(1)).map(\.term)
-        XCTAssertEqual(actual, [GinTerms.terminated(Array("e".utf8)), GinTerms.terminated(Array("é".utf8))])
+        // array_ops terms lead with the category byte 0x00 (gin.md §4, format v64).
+        XCTAssertEqual(actual, [[0] + GinTerms.terminated(Array("e".utf8)), [0] + GinTerms.terminated(Array("é".utf8))])
     }
 
     func testAllSharedJSONTermVectorsAndFraming() throws {
@@ -239,9 +240,10 @@ final class GinBoundaryTests: XCTestCase {
         XCTAssertEqual(try text.elementTerm(.text(SQLText(prefix))), try text.elementTerm(.text(SQLText(prefix + "z"))))
         let allNull = SQLValue.array(try SQLArray(elements: [.null])), empty = SQLValue.array(try SQLArray(elements: []))
         if case .empty = try integer.query(allNull, strategy: .contains) {} else { XCTFail("NULL-containing @> must be empty") }
-        for value in [allNull, empty] {
-            if case .fullScan = try integer.query(value, strategy: .equal) {} else { XCTFail("termless equality requires full scan") }
-        }
+        if case .fullScan = try integer.query(allNull, strategy: .equal) {} else { XCTFail("termless equality requires full scan") }
+        // `= '{}'` gathers exactly the empty item (gin.md §3, format v64).
+        if case .gather(.term(let term)) = try integer.query(empty, strategy: .equal) { XCTAssertEqual(term, GinTerms.emptyItem) }
+        else { XCTFail("empty equality gathers the empty item") }
         if case .fullScan = try integer.query(empty, strategy: .contains) {} else { XCTFail("empty containment requires full scan") }
         if case .empty = try integer.query(empty, strategy: .overlaps) {} else { XCTFail("empty overlap matches nothing") }
     }

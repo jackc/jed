@@ -141,6 +141,20 @@ final class ExpressionBoundaryTests: XCTestCase {
             if directives.contains(where: { $0.hasPrefix("# load-timezone:") }) {
                 try fileBuilder.loadTimeZoneData(fixture("tzdata", "jtz"))
             }
+            for directive in directives where directive.hasPrefix("# load-extension:") {
+                for name in directive.dropFirst("# load-extension:".count).split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) }) {
+                    switch name {
+                    case "inet": try JedInetExtension.register(&fileBuilder)
+                    case "layouts": try JedLayoutsExtension.register(&fileBuilder)
+                    default: XCTFail("unknown extension \(name) in \(file.lastPathComponent)")
+                    }
+                }
+            }
+            // A record evaluated alone cannot see the transaction a file
+            // opens around it (transaction-stable clocks, aborted blocks).
+            if directives.contains(where: { ["BEGIN", "START TRANSACTION", "COMMIT", "ROLLBACK"].contains($0.uppercased()) }) {
+                excluded += try ScalarExpressionRecords.read(source).count; continue
+            }
             let fileEnvironment = fileBuilder.build()
             var lifetimeAccrued: Int64 = 0
             for record in try ScalarExpressionRecords.read(source) {
@@ -175,14 +189,18 @@ final class ExpressionBoundaryTests: XCTestCase {
                     var context = services.context()
                     let resolver = ExpressionResolver(scalar: context.scalar)
                     resolver.unicode = settings.environment.unicode
+                    resolver.hostFunctions = settings.environment.signatures
                     resolver.checkFunction = { try settings.privileges.require(.execute, on: $0, function: true) }
-                    // The select list folds as the query planner folds it (planner.md §3.7).
-                    let expressions = try select.items.map { ConstantFolding.fold(try resolver.resolve($0.expression!), unicode: resolver.unicode) }
-                    context.parameters = try ParameterBinding.bind(record.parameters, types: ParameterBinding.finalize(resolver), timezone: settings.timeZone)
-                    // The FROM-less projection's owning row charge precedes its
-                    // expression evaluations, exactly as the eventual query drive.
-                    meter.charge(1); try meter.guardCost()
-                    let values = try expressions.map { try context.evaluate($0) }
+                    // Host types, operators and casts resolve in the session's environment.
+                    let (expressions, values) = try HostScope.with(settings.environment) { () throws -> ([ResolvedExpression], [SQLValue]) in
+                        // The select list folds as the query planner folds it (planner.md §3.7).
+                        let expressions = try select.items.map { ConstantFolding.fold(try resolver.resolve($0.expression!), unicode: resolver.unicode) }
+                        context.parameters = try ParameterBinding.bind(record.parameters, types: ParameterBinding.finalize(resolver), timezone: settings.timeZone)
+                        // The FROM-less projection's owning row charge precedes its
+                        // expression evaluations, exactly as the eventual query drive.
+                        meter.charge(1); try meter.guardCost()
+                        return (expressions, try expressions.map { try context.evaluate($0) })
+                    }
                     let actual = try zip(values, expressions).map { value, expression in
                         value.isNull ? "NULL" : try settings.render(value, type: expression.type ?? TypeDescriptor(.scalar(.text))).description
                     }

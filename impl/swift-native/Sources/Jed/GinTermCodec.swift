@@ -3,8 +3,9 @@
 internal extension GinOpclass {
     func termLength(in bytes: [UInt8], start: Int = 0) throws -> Int {
         guard start >= 0, start < bytes.count else { throw JedError.corruption("truncated GIN term") }
-        func terminated(from offset: Int, truncated: Bool? = nil) throws -> Int {
-            var offset = offset, content = 0
+        // The length from `from` through the term's terminator.
+        func terminated(_ from: Int, _ truncated: Bool?) throws -> Int {
+            var offset = from, content = 0
             while offset < bytes.count {
                 let byte = bytes[offset]; offset += 1
                 if byte == 0 {
@@ -14,7 +15,7 @@ internal extension GinOpclass {
                         guard content <= 128, truncated != true || content == 128 else {
                             throw JedError.corruption("invalid truncated GIN term")
                         }
-                        return offset - start
+                        return offset - from
                     }
                     guard escape == 255 else { throw JedError.corruption("invalid GIN escape") }
                 }
@@ -38,11 +39,37 @@ internal extension GinOpclass {
                 }
                 return 2
             }
-            return try terminated(from: start + 1, truncated: flag & 0x10 != 0)
+            return 1 + (try terminated(start + 1, flag & 0x10 != 0))
+        }
+        // array_ops: the category byte (format v64), then the element's term.
+        let category = bytes[start]
+        if category == GinTerms.emptyItem[0] { return 1 }
+        guard category == 0, start + 1 < bytes.count else { throw JedError.corruption("invalid GIN category byte") }
+        return 1 + (try elementLength(in: bytes, start: start + 1, terminated: terminated))
+    }
+    private func elementLength(in bytes: [UInt8], start: Int, terminated: (Int, Bool?) throws -> Int) throws -> Int {
+        guard let element else {
+            // Enum, composite and host elements are their own self-delimiting
+            // keys, cut at 128 bytes (gin.md §4.6).
+            guard let elementType else { throw JedError.corruption("invalid GIN opclass") }
+            if case .host(let host) = elementType {
+                switch host.layoutClass {
+                case .varbytes: return try terminated(start, nil)
+                case .bytes(let width):
+                    guard bytes.count - start >= width else { throw JedError.corruption("truncated GIN term") }
+                    return width
+                default: break
+                }
+            }
+            let window = Array(bytes[start..<min(bytes.count, start + GinTerms.maximumContentBytes)])
+            do { return try IndexKeyBoundary.bodyLength(window, start: 0, type: TypeDescriptor(elementType)) }
+            catch let error as JedError where error.code == "XX001" && window.count == GinTerms.maximumContentBytes {
+                _ = error; return GinTerms.maximumContentBytes
+            }
         }
         let width: Int
         switch element {
-        case .text, .bytea: return try terminated(from: start)
+        case .text, .bytea, .bpchar: return try terminated(start, nil)
         case .decimal:
             let sign = bytes[start]
             if sign == 4 { return 1 }

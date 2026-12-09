@@ -76,10 +76,12 @@ final class GistBoundaryTests: XCTestCase {
         let bytes = try entry.leafKey(opclasses: ops), decoded = try GistEntry.decode(bytes, opclasses: ops)
         XCTAssertEqual(decoded.storageKey, entry.storageKey)
         XCTAssertEqual(try decoded.leafKey(opclasses: ops), bytes)
-        for scalar in [ScalarType.text, .bytea, .decimal, .interval] {
+        // f32, f64 and interval are admitted scalar `=` opclasses (gist.md §6).
+        for scalar in [ScalarType.f32, .f64, .interval] { _ = try op(.scalar(scalar)) }
+        for scalar in [ScalarType.text, .bpchar, .bytea, .decimal] {
             assertCode("0A000") { _ = try self.op(.scalar(scalar)) }
         }
-        for type in [SQLType.scalar(.f32), .scalar(.f64), .scalar(.json), .scalar(.jsonb), .scalar(.jsonpath), .array(.scalar(.i32))] {
+        for type in [SQLType.scalar(.json), .scalar(.jsonb), .scalar(.jsonpath), .array(.scalar(.i32))] {
             assertCode("42704") { _ = try self.op(type) }
         }
         var truncated = bytes; truncated.removeLast(entry.storageKey.count + 1)

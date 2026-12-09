@@ -20,10 +20,12 @@ internal struct TypeNamespace: Sendable, ExpressibleByDictionaryLiteral {
     var count: Int { composites.count }
     var keys: Dictionary<SQLText, CompositeType>.Keys { composites.keys }
     var values: Dictionary<SQLText, CompositeType>.Values { composites.values }
+    /// Takes `other`'s definitions, replacing a held name: a borrower sees the
+    /// lender's current type, while stores keep their resolved identities.
     mutating func merge(_ other: TypeNamespace) {
-        composites.merge(other.composites) { current, _ in current }
-        enums.merge(other.enums) { current, _ in current }
-        domains.merge(other.domains) { current, _ in current }
+        composites.merge(other.composites) { _, newer in newer }
+        enums.merge(other.enums) { _, newer in newer }
+        domains.merge(other.domains) { _, newer in newer }
     }
     func contains(name: SQLText) -> Bool { composites[name] != nil || enums[name] != nil || domains[name] != nil }
 }
