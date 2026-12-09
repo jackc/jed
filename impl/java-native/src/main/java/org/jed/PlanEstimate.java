@@ -58,6 +58,20 @@ final class PlanEstimate {
         for (SqlParser.Expr child : DefaultExpression.children(syntax)) count = add(count, operations(child, constants, meter));
         return count;
     }
+    /**
+     * estimator.md §8.3: a filtered stream delivering {@code target} of {@code survivors} placed at
+     * random among {@code maximum} rows pulls min(N, ceil(T(N + 1) / (S + 1))); S < T pulls all N.
+     */
+    static long pulled(long target, long maximum, long survivors) {
+        if (target <= 0 || maximum <= 0) return 0;
+        survivors = Math.min(survivors, maximum);
+        if (survivors < target) return maximum;
+        java.math.BigInteger numerator = java.math.BigInteger.valueOf(target).multiply(java.math.BigInteger.valueOf(add(maximum, 1)));
+        java.math.BigInteger denominator = java.math.BigInteger.valueOf(add(survivors, 1));
+        java.math.BigInteger[] division = numerator.divideAndRemainder(denominator);
+        java.math.BigInteger result = division[1].signum() == 0 ? division[0] : division[0].add(java.math.BigInteger.ONE);
+        return result.compareTo(java.math.BigInteger.valueOf(maximum)) >= 0 ? maximum : result.longValue();
+    }
     static long rows(SqlParser.Expr syntax, long n, List<String> uniqueColumns) {
         return orderedRows(syntax, n, uniqueColumns);
     }

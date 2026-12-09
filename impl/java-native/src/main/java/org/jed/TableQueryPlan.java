@@ -174,10 +174,7 @@ final class TableQueryPlan implements QueryPlan {
         if (wanted == 0) return 0;
         // A filter's selectivity folds its conjuncts in their §3.0 evaluation order (estimator.md §7.1).
         predicate = predicate == null ? null : FilterRules.ordered(predicate, environment.resolver().queryEnvironment());
-        if (statistics.rows(predicate, maximum, unique) < wanted) return maximum;
-        long low = 0, high = maximum;
-        while (low < high) { long middle = low + (high - low) / 2; if (statistics.rows(predicate, middle, unique) >= wanted) high = middle; else low = middle + 1; }
-        return low;
+        return PlanEstimate.pulled(wanted, maximum, statistics.rows(predicate, table.rows().size(), unique));
     }
     private Engine.Index orderIndex(List<SqlParser.Expr> syntax) {
         for (int key : table.primaryKey()) if (table.columns().get(key).type().kind() == SqlType.Kind.DECIMAL || Encoding.fixedWidth(table.columns().get(key).type()) == 0) return null;

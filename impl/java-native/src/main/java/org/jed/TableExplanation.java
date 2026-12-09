@@ -75,13 +75,8 @@ final class TableExplanation {
                 long wanted = PlanEstimate.add(boundEstimate(query.limit(), Long.MAX_VALUE, resolver, meter), boundEstimate(query.offset(), 0, resolver, meter));
                 // The walk's prefix cap is taken within the bound's estimated rows (estimator.md).
                 long maximum = orderedBound == null ? n : orderedBound.rows();
-                long consumed = maximum;
                 SqlParser.Expr walkFilter = query.where() == null ? null : FilterRules.ordered(query.where(), resolver.queryEnvironment());
-                if (statistics.rows(walkFilter, maximum, unique) >= wanted) {
-                    long low = 0, high = maximum;
-                    while (low < high) { long middle = low + (high - low) / 2; if (statistics.rows(walkFilter, middle, unique) >= wanted) high = middle; else low = middle + 1; }
-                    consumed = low;
-                }
+                long consumed = PlanEstimate.pulled(wanted, maximum, statistics.rows(walkFilter, n, unique));
                 scanRows = consumed;
                 long indexPages = orderedBound == null ? orderedIndex.entries().structuralFacts().nodeCount() : Math.max(0, orderedBound.pages() - PlanEstimate.mul(orderedBound.rows(), facts.height()));
                 pages = PlanEstimate.add(indexPages, PlanEstimate.mul(scanRows, facts.height())); extra = 0; pointFetches = 0;
@@ -101,12 +96,7 @@ final class TableExplanation {
                 SqlParser.Expr filter = query.where() == null ? null : FilterRules.ordered(query.where(), resolver.queryEnvironment());
                 if (query.where() == null) cap = Math.min(scanRows, wanted);
                 else if (wanted == 0) cap = 0;
-                else if (statistics.rows(filter, scanRows, unique) < wanted) cap = scanRows;
-                else {
-                    long low = 0, high = scanRows;
-                    while (low < high) { long middle = low + (high - low) / 2; if (statistics.rows(filter, middle, unique) >= wanted) high = middle; else low = middle + 1; }
-                    cap = low;
-                }
+                else cap = PlanEstimate.pulled(wanted, scanRows, statistics.rows(filter, n, unique));
                 boolean fetching = rank == 1 || rank == 2 || rank == 3 || rank == 5;
                 if (fetching) pages = Math.max(0, pages - PlanEstimate.mul(scanRows - cap, facts.height()));
                 else pages = Math.min(pages, Math.max(facts.height(), cap));
