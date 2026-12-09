@@ -13,6 +13,12 @@ module JedNative
         left = node[:expr] || node[:left]
         comparisons = (node[:values] || node[:list] || []).map { |right| { kind: :binary, op: '=', left: left, right: right } }
         body = comparisons.reduce { |a, b| { kind: :binary, op: 'or', left: a, right: b } }
+        if body && !node[:negated] && comparisons.length > 1
+          # The statistics IN rule reads the chain as one list (statistics.md §6).
+          expression = compile(body, columns)
+          expression.instance_variable_set(:@native_in_list, true) if expression.kind == :binary && expression.value == 'or'
+          return expression
+        end
         return compile(node[:negated] ? { kind: :unary, op: 'not', expr: body } : body, columns) if body
       elsif node[:kind] == :between
         left = node[:expr]

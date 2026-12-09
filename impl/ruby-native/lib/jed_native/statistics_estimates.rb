@@ -97,6 +97,10 @@ module JedNative
     end
 
     def statistics_predicate(expression, stored)
+      if expression.kind == :binary && expression.value == 'or' && expression.instance_variable_get(:@native_in_list)
+        rows = statistics_in_list(expression, stored)
+        return rows if rows
+      end
       if expression.kind == :binary && %w[= <> != < <= > >=].include?(expression.value)
         left, right = expression.args
         operator = expression.value
@@ -177,6 +181,46 @@ module JedNative
       end
       gin = statistics_gin_predicate(expression, stored)
       gin && gin[:rows]
+    end
+
+    # `col IN (literals)`: each distinct known literal by statistics key adds its equality rows, a
+    # NULL adds none, capped at current_nonnull (statistics.md §6). nil unless every element is a
+    # statistics literal compared with the same bare column.
+    def statistics_in_list(expression, stored)
+      leaves = []
+      pending = [expression]
+      until pending.empty?
+        current = pending.pop
+        if current.kind == :binary && current.value == 'or'
+          pending.concat(current.args.reverse)
+        else
+          leaves << current
+        end
+      end
+      column = nil
+      operands = leaves.map do |leaf|
+        return nil unless leaf.kind == :binary && leaf.value == '='
+        left, right = leaf.args
+        left, right = right, left if right.kind == :column && left.kind != :column
+        return nil unless left.kind == :column && statistics_literal_operand?(right)
+        return nil if column && column != left.value
+        column = left.value
+        right
+      end
+      distribution = statistics_distribution(stored, column)
+      return nil unless distribution && distribution[:ndv]
+      type = stored[:columns][column][:type]
+      seen = {}
+      total = operands.sum do |operand|
+        value = statistics_operand(operand, type)
+        return nil if value == :unsupported || value == :unknown
+        next 0 if value.nil?
+        key = statistics_operand_key(stored, column, value)
+        next 0 if seen[key]
+        seen[key] = true
+        statistics_comparison(distribution, stored, column, '=', value)
+      end
+      [total, distribution[:nonnull]].min
     end
 
     def estimator_array_operand?(source)
