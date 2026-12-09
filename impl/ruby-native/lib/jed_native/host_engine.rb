@@ -398,6 +398,14 @@ module JedNative
       end
     end
 
+    # An integer-class host column interpolates within a histogram bucket as its built-in does
+    # (statistics.md §6.2, layout-classes.md §13).
+    def statistics_interpolating?(type)
+      host = host_type(type.to_s)
+      return super unless host
+      host.form == :int
+    end
+
     # A default is checked against the column's typmod when applied, not when it is shown.
     def introspection_default(column)
       return super unless host_column_typmod(column)
@@ -837,6 +845,8 @@ module JedNative
         return unless %w[= <> != < <= > >=].include?(operator)
         a, b = left.body, right.body
         return unless a && b
+        # Only a varbytes value compares as bytea; a bytes(n) value is a fixed-width scalar (§10).
+        return if [left, right].any? { |value| (cls = value.key_type&.cls) && cls != TypeDirectory::CLASS_VARBYTES }
         width = [a.bytesize, b.bytesize].min
         charge(width - 1) if width > 1
         return

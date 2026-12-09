@@ -314,13 +314,16 @@ module JedNative
       below = histogram.bsearch_index { |item| statistics_fact_key(stored, ordinal, item) >= key } || bounds
       through = histogram.bsearch_index { |item| statistics_fact_key(stored, ordinal, item) > key } || bounds
       type = Types.normalize(stored[:columns][ordinal][:type])
-      return (inclusive ? through : below) * scale unless INTERPOLATING_TYPES.include?(type)
+      return (inclusive ? through : below) * scale unless statistics_interpolating?(type)
       return (inclusive ? through - 1 : below) * scale if below < through
       return 0 if below.zero?
       return (bounds - 1) * scale if below == bounds
       offset = statistics_bucket_offset(type, histogram[below - 1], statistics_value(type, value), histogram[below], scale)
       (below - 1) * scale + (offset || scale)
     end
+
+    # The types with an exact numeric distance between values.
+    def statistics_interpolating?(type) = INTERPOLATING_TYPES.include?(type)
 
     # floor(S × (v - lo) / (hi - lo)), exactly. Dates and timestamps compare
     # by their stored integers, whose ±infinity sentinels are the extremes.
