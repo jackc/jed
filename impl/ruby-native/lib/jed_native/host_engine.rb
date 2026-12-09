@@ -1600,7 +1600,9 @@ module JedNative
     end
 
     def import_storage(state)
-      HostRegistry.with_current(host_registry) { super }
+      HostRegistry.with_current(host_registry) do
+        super
+      end
     end
 
     def import_column(column)
@@ -1610,6 +1612,11 @@ module JedNative
       result = super
       result[:type] = type.end_with?('[]') ? "#{host[:name]}[]" : host[:name]
       result[:type_mod] = host[:typmod] ? { precision: nil, scale: nil, host: host[:typmod] } : nil
+      # A class-rule column keys in the class of its use, as at CREATE TABLE (host_tag_typmod_columns),
+      # before any key metadata is built from the imported columns.
+      if host[:typmod] && !type.end_with?('[]') && (registered = host_type(host[:name])) && registered.class_rule
+        result[:type] = HostTypmodName.new(host[:name], host[:typmod])
+      end
       result[:host_storage] = type
       result
     end
