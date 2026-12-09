@@ -301,11 +301,17 @@ module JedNative
         text
       when :star then node[:table] ? "#{catalog_identifier(node[:table], node[:table_quoted])} . *" : '*'
       when :cast
-        if node[:expr][:kind] == :literal && node[:expr][:value].is_a?(String) && node[:expr][:untyped] == false
+        type_text = node[:type_text] || SQLRender.type_name(node[:type], node[:type_mod])
+        if node[:cast_syntax]
+          "cast ( #{catalog_expression(node[:expr])} as #{type_text} )"
+        elsif node[:expr][:kind] == :literal && node[:expr][:value].is_a?(String) && node[:expr][:untyped] == false
           "#{SQLRender.type_name(node[:type], node[:type_mod])} #{SQLRender.string(node[:expr][:value])}"
         else
-          "#{catalog_expression(node[:expr], 70)} :: #{SQLRender.type_name(node[:type], node[:type_mod])}"
+          "#{catalog_expression(node[:expr], 70)} :: #{type_text}"
         end
+      when :literal
+        text = SQLRender.expression(node)
+        node[:sign_token] && text.start_with?('-') ? "- #{text[1..]}" : text
       when :subquery then "( #{catalog_query(node[:query])} )"
       when :array_query then "array ( #{catalog_query(node[:query])} )"
       when :quantified

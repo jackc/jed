@@ -236,6 +236,7 @@ module JedNative
               end
               validate_schema_foreign_types(t)
               retype_identity_sequence(column, old_type) if column[:identity]
+              retype_column_default(column, action)
               if column[:virtual]
                 # The slot stays NULL; reads evaluate under the new type (§6.4).
                 check_virtual_not_null(t, index)
@@ -277,6 +278,18 @@ module JedNative
     end
 
     private
+
+    # alter.md §2.4: an expression default that does not take the new type as it is becomes
+    # `cast ( old as type )`, rendered canonically; a constant default converts on read.
+    def retype_column_default(column, action)
+      node = column[:default]
+      return unless node
+      return if node[:kind] == :literal || node[:kind] == :unary && %w[+ -].include?(node[:op]) && node[:expr]&.dig(:kind) == :literal
+      cast = { kind: :cast, expr: node, type: action[:type], type_mod: action[:type_mod], cast_syntax: true,
+               type_text: action[:type_text] || SQLRender.type_name(action[:type], action[:type_mod]) }
+      compile(cast, [])
+      column[:default] = cast
+    end
 
     def validate_alter_constraints(table, constraints)
       columns = table_columns(table)

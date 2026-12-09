@@ -805,7 +805,8 @@ module JedNative
         if op == '-' && value[:kind] == :literal && %w[i32 i64 decimal].include?(value[:type])
           number = value[:type] == 'decimal' ? "-#{value[:value]}" : -value[:value]
           type = value[:type] == 'decimal' ? 'decimal' : 'i64'
-          return literal(number, type, true)
+          # The sign is its own token in the canonical text (format.md "Check-expression text").
+          return literal(number, type, true).merge(sign_token: true)
         end
         return op == '+' ? value : { kind: :unary, op: op, expr: value }
       end
@@ -814,7 +815,7 @@ module JedNative
       loop do
         if accept('::')
           type, modifier = type_name
-          value = { kind: :cast, expr: value, type: type, type_mod: modifier }
+          value = with_type_text({ kind: :cast, expr: value, type: type, type_mod: modifier })
         elsif accept('collate')
           value = { kind: :collate, expr: value, name: identifier }
         elsif accept('[')
@@ -908,7 +909,7 @@ module JedNative
             expect('as')
             type, modifier = type_name
             expect(')')
-            return { kind: :cast, expr: expr, type: type, type_mod: modifier }
+            return with_type_text({ kind: :cast, expr: expr, type: type, type_mod: modifier, cast_syntax: true })
           end
         when 'extract'
           if accept('(')
@@ -1108,7 +1109,31 @@ module JedNative
       result
     end
 
+    # A cast keeps its type's written spelling when it differs from the canonical name, so its
+    # stored text is the canonical token rendering (format.md "Check-expression text").
+    def with_type_text(node)
+      text = @last_type_text
+      text == SQLRender.type_name(node[:type], node[:type_mod]) ? node : node.merge(type_text: text)
+    end
+
+    def render_tokens(tokens)
+      tokens.map do |token|
+        case token.kind
+        when :identifier then SQLRender.identifier(token.value)
+        when :string then SQLRender.string(token.value)
+        else token.value.to_s
+        end
+      end.join(' ')
+    end
+
     def type_name
+      type_start = @index
+      result = type_name_body
+      @last_type_text = render_tokens(@tokens[type_start...@index])
+      result
+    end
+
+    def type_name_body
       quoted = current.kind == :identifier
       name = identifier
       if !quoted && name == 'double' && accept('precision')
@@ -1702,7 +1727,7 @@ module JedNative
         elsif accept('data')
           expect('type')
           type, modifier = type_name
-          { kind: :set_type, type: type, type_mod: modifier, using: accept('using') ? expression : nil }
+          { kind: :set_type, type: type, type_mod: modifier, type_text: @last_type_text, using: accept('using') ? expression : nil }
         elsif accept('expression')
           expect('as')
           expect('(')
@@ -1733,7 +1758,7 @@ module JedNative
         end
       elsif accept('type')
         type, modifier = type_name
-        { kind: :set_type, type: type, type_mod: modifier, using: accept('using') ? expression : nil }
+        { kind: :set_type, type: type, type_mod: modifier, type_text: @last_type_text, using: accept('using') ? expression : nil }
       elsif accept('add')
         expect('generated')
         { kind: :add_identity, identity: identity_definition }
