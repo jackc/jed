@@ -655,7 +655,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             defaultValue = defaultValue(defaultValue, type, environment);
             columns.add(new Column(syntax.name(), type, notNull, defaultValue, syntax.identity() == null ? 0 : syntax.identity().always() ? 2 : 1, syntax.collation() == null ? CollationDerivation.collatable(type) ? CollationCompatibility.defaultName(snapshot) : "C" : syntax.collation(), generation, virtual));
         }
-        for (Column column : columns) if (column.isVirtual()) GeneratedColumns.checkVirtualType(column.name(), column.type());
+        for (Column column : columns) if (column.isVirtual()) GeneratedColumns.checkVirtualType(column.name(), column.declaredType());
         if (!addingColumn) {
             Table shape = new Table(name, columns, new int[0], List.of(), PersistentTree.empty(storageDatabase().pageSize(), new TableLeafCodec(columns.stream().map(Column::type).toList(), new int[0]), storageDatabase().pageCodec()), 0);
             for (int c = 0; c < columns.size(); c++) if (columns.get(c).isGenerated()) GeneratedColumns.admit(shape, c, environment);
@@ -677,6 +677,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             if (constraint.kind().equals("primary_key")) {
                 if (primary.length != 0) throw new SqlException("42P16", "multiple primary keys");
                 primary = indexes;
+                for (int i : primary) if (!Indexes.keyable(columns.get(i).type())) throw unsupported("primary key type " + columns.get(i).type());
                 for (int i : primary) columns.set(i, columns.get(i).withNotNull(true));
             } else unique.add(indexes);
         }
@@ -2475,7 +2476,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 && source.type().kind() != target.kind()) throw SqlException.typeMismatch("cannot assign " + source.type() + " to " + target);
         return new ScalarPlan.Expression(target, meter -> {
             SqlValue value = source.run(meter);
-            if (!value.isNull() && target.kind() == SqlType.Kind.ARRAY && value.type().kind() == SqlType.Kind.ARRAY && !value.type().equals(target)) {
+            if (!value.isNull() && !bpcharArray && target.kind() == SqlType.Kind.ARRAY && value.type().kind() == SqlType.Kind.ARRAY && !value.type().equals(target)) {
                 // An array typmod coerces every element as the scalar assignment would (array.md §13).
                 if (target.element().kind() == SqlType.Kind.TEXT && target.element().maxLength() >= 0)
                     for (SqlValue element : value.asArray().elements()) if (!element.isNull()) varcharAssignment(element.asText(), target.element());

@@ -100,6 +100,11 @@ final class IndexDependencies {
         }
         void cast(SqlParser.Cast cast) {
             SqlType from = type(cast.value()), to = resolver.type(cast.target());
+            // enum_in / enum_out are stable (enum.md §2): a runtime text ↔ enum cast, or its element-wise array form.
+            // A string literal is read by enum_in at plan time, and an enum to its own type is the identity.
+            SqlType fromScalar = from.kind() == SqlType.Kind.ARRAY ? from.element() : from, toScalar = to.kind() == SqlType.Kind.ARRAY ? to.element() : to;
+            boolean literal = DefaultExpression.unwrap(cast.value()) instanceof SqlParser.Literal;
+            if ((fromScalar.kind() == SqlType.Kind.ENUM || toScalar.kind() == SqlType.Kind.ENUM) && !fromScalar.equals(toScalar) && !literal) throw dependent();
             if (from.kind() == SqlType.Kind.TEXT && (containsZone(to) || to.kind() == SqlType.Kind.DATE || to.kind() == SqlType.Kind.TIMESTAMP || to.kind() == SqlType.Kind.INTERVAL)) {
                 SqlValue value = constant(cast.value());
                 if (value == null) throw dependent();

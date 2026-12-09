@@ -109,15 +109,17 @@ final class GeneratedColumns {
     }
 
     /** A user-defined type for §2.1 / §2.3 step 5: a composite (an enum or domain once the core has them), or an array of one. */
+    /** A composite, an enum, a domain use, or an array of one (generated-columns.md §2.3). */
     static boolean userDefined(SqlType type) {
-        return type.kind() == SqlType.Kind.COMPOSITE || type.kind() == SqlType.Kind.ARRAY && userDefined(type.element());
+        return type.domain() != null || type.kind() == SqlType.Kind.COMPOSITE || type.kind() == SqlType.Kind.ENUM || type.kind() == SqlType.Kind.ARRAY && userDefined(type.element());
     }
 
     /** generated-columns.md §2.1: a virtual column's declared type, PostgreSQL's CheckAttributeType walk. */
     static void checkVirtualType(String name, SqlType type) {
-        if (type.kind() == SqlType.Kind.COMPOSITE) for (SqlType.Field field : type.fields()) checkVirtualType(field.name(), field.type());
+        if (type.domain() != null) throw new SqlException("0A000", "virtual generated column \"" + name + "\" cannot have a domain type");
+        if (type.kind() == SqlType.Kind.COMPOSITE) for (SqlType.Field field : type.fields()) checkVirtualType(field.name(), field.declaredType());
         else if (type.kind() == SqlType.Kind.ARRAY || type.kind() == SqlType.Kind.RANGE) checkVirtualType(name, type.element());
-        if (type.kind() == SqlType.Kind.COMPOSITE) throw new SqlException("0A000", "virtual generated column \"" + name + "\" cannot have a user-defined type");
+        if (type.kind() == SqlType.Kind.COMPOSITE || type.kind() == SqlType.Kind.ENUM) throw new SqlException("0A000", "virtual generated column \"" + name + "\" cannot have a user-defined type");
     }
 
     /** §2.3 step 5: a column reference of a user-defined type, or a cast / typed literal to one. */
@@ -125,12 +127,12 @@ final class GeneratedColumns {
         expression = DefaultExpression.unwrap(expression);
         if (expression == null) return false;
         if (expression instanceof SqlParser.Name name) {
-            for (Engine.Column column : table.columns()) if (column.name().equals(name.parts().getLast())) return userDefined(column.type());
+            for (Engine.Column column : table.columns()) if (column.name().equals(name.parts().getLast())) return userDefined(column.declaredType());
             return false;
         }
         if (expression instanceof SqlParser.Cast cast) {
             SqlType target;
-            try { target = environment.resolver().type(cast.target()); } catch (SqlException failure) { target = null; }
+            try { target = environment.resolver().declaredType(cast.target()); } catch (SqlException failure) { target = null; }
             if (target != null && userDefined(target)) return true;
         }
         for (SqlParser.Expr child : DefaultExpression.children(expression)) if (usesUserType(child, table, environment)) return true;

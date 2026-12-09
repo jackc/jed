@@ -58,7 +58,7 @@ final class ParameterBindings {
         }
         if (source.isString() && target.kind() == SqlType.Kind.BPCHAR) return SqlCasts.assign(value, target, meter);
         boolean allowed = source.kind() == target.kind() || source.isInteger() && (target.isInteger() || target == SqlType.DECIMAL || target.isFloat()) || (source.isFloat() || source == SqlType.DECIMAL) && target.isFloat()
-            || source.kind() == SqlType.Kind.TEXT && (target.kind() == SqlType.Kind.ARRAY || target.kind() == SqlType.Kind.RANGE || target.isComposite() || List.of(SqlType.Kind.BYTEA, SqlType.Kind.UUID, SqlType.Kind.DATE, SqlType.Kind.TIME, SqlType.Kind.TIMESTAMP, SqlType.Kind.TIMESTAMPTZ, SqlType.Kind.INTERVAL, SqlType.Kind.JSON, SqlType.Kind.JSONB, SqlType.Kind.JSONPATH, SqlType.Kind.ENUM).contains(target.kind()))
+            || source.kind() == SqlType.Kind.TEXT && (target.kind() == SqlType.Kind.ARRAY || target.kind() == SqlType.Kind.RANGE || target.isComposite() || List.of(SqlType.Kind.BYTEA, SqlType.Kind.UUID, SqlType.Kind.DATE, SqlType.Kind.TIME, SqlType.Kind.TIMESTAMP, SqlType.Kind.TIMESTAMPTZ, SqlType.Kind.INTERVAL, SqlType.Kind.JSON, SqlType.Kind.JSONB, SqlType.Kind.JSONPATH, SqlType.Kind.ENUM).contains(target.kind()));
         if (!allowed) throw SqlException.typeMismatch("parameter value is incompatible with " + target);
         return SqlCasts.cast(value, target, meter);
     }
@@ -304,6 +304,10 @@ final class ParameterBindings {
             case "jsonb_set", "jsonb_insert" -> slots = List.of(SqlType.JSONB, texts, SqlType.JSONB, SqlType.BOOLEAN);
             case "jsonb_set_lax" -> slots = List.of(SqlType.JSONB, texts, SqlType.JSONB, SqlType.BOOLEAN, SqlType.TEXT);
             case "json_object", "jsonb_object" -> { if (arguments.size() <= 2) slots = List.of(texts, texts); }
+            // The SQL/JSON path functions read (target jsonb, path jsonpath [, vars jsonb [, silent boolean]]).
+            case "jsonb_path_exists", "jsonb_path_match", "jsonb_path_query", "jsonb_path_query_array", "jsonb_path_query_first",
+                 "jsonb_path_exists_tz", "jsonb_path_match_tz", "jsonb_path_query_tz", "jsonb_path_query_array_tz", "jsonb_path_query_first_tz" ->
+                slots = List.of(SqlType.JSONB, SqlType.JSONPATH, SqlType.JSONB, SqlType.BOOLEAN);
             default -> { }
         }
         if (slots == null) return null;
