@@ -61,6 +61,9 @@ internal extension IntegrityChecker {
                 (lower.map { key.lexicographicallyPrecedes($0) } ?? false) ||
                 (upper.map { !key.lexicographicallyPrecedes($0) } ?? false)
             }) { try add("separator_violation", object, page: reference.index) }
+            if let leaf, !leaf.isCanonical() {
+                try add("leaf_not_canonical", object, page: reference.index, "the leaf is not the writer's encoding of its keys and values")
+            }
             if let leaf {
                 if gin {
                     do {

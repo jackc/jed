@@ -9,6 +9,7 @@ internal extension IntegrityChecker {
         if let predicate = index.predicate, predicate.parsed == nil { return (nil, "unparsable_definition") }
         do { try StoredExpressionDependencies.validateHosts(index.hosts, environment: environment) }
         catch let error as JedError where error.code == "XX002" { return (nil, "missing_host_function") }
+        if try missingHostType(table, index: index) { return (nil, "missing_host_type") }
         do { try IndexDependencies.validateZones(index, environment: environment) }
         catch let error as JedError where error.code == "XX002" { return (nil, "missing_loaded_data") }
         do {
@@ -27,6 +28,19 @@ internal extension IntegrityChecker {
             default: throw error
             }
         }
+    }
+    /// A GiST index over an unavailable type with its own opclass, or a
+    /// B-tree or GIN key of an unavailable custom-key type (§3.5).
+    func missingHostType(_ table: CatalogTable, index: CatalogIndex) throws -> Bool {
+        let types = try snapshot.tableTypes(table)
+        for key in index.keys {
+            guard case .column(let column) = key, types.indices.contains(column) else { continue }
+            var type = types[column].type
+            if case .array(let element) = type { type = element }
+            guard case .host(let host) = type, !host.registered, let entry = host.recordedEntry else { continue }
+            if index.kind == 2 ? entry.flags & 0x40 != 0 : entry.flags & 0x1F == 0x07 { return true }
+        }
+        return false
     }
     func checkAgreement(_ table: CatalogTable, index: CatalogIndex) throws {
         let (resolved, reason) = try resolveIndex(table, index: index)

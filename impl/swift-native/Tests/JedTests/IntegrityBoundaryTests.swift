@@ -20,10 +20,11 @@ final class IntegrityBoundaryTests: XCTestCase {
     private func fixture(_ name: String, ext: String = "jed", subdirectory: String = "Fixtures") throws -> [UInt8] {
         Array(try Data(contentsOf: XCTUnwrap(Bundle.module.url(forResource: name, withExtension: ext, subdirectory: subdirectory))))
     }
-    private func environment() throws -> Environment {
+    private func environment(inet: Bool = false) throws -> Environment {
         var builder = Environment.builder()
         try builder.loadUnicodeData(fixture("unicode", ext: "jucd"))
         try builder.loadTimeZoneData(fixture("tzdata", ext: "jtz"))
+        if inet { try JedInetExtension.register(&builder) }
         return builder.build()
     }
     private func directory() throws -> URL {
@@ -46,7 +47,7 @@ final class IntegrityBoundaryTests: XCTestCase {
         let root = try XCTUnwrap(Bundle.module.url(forResource: "Integrity", withExtension: nil, subdirectory: "Fixtures"))
         let expected = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        XCTAssertEqual(expected.count, 24)
+        XCTAssertEqual(expected.count, 37)
         var runs = 0
         for file in expected {
             do {
@@ -66,10 +67,10 @@ final class IntegrityBoundaryTests: XCTestCase {
                 }
             } catch { XCTFail("\(file.lastPathComponent): \(error)") }
         }
-        XCTAssertEqual(runs, 50)
+        XCTAssertEqual(runs, 76)
     }
     func testAllFrozenGoldenImagesThroughPublicIntegrityAPI() throws {
-        let environment = try environment(), directory = try directory()
+        let environment = try environment(), inetEnvironment = try self.environment(inet: true), directory = try directory()
         let root = try XCTUnwrap(Bundle.module.url(forResource: "Fixtures", withExtension: nil))
         let images = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "jed" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
@@ -78,9 +79,11 @@ final class IntegrityBoundaryTests: XCTestCase {
             "collation_skew_corrupt.jed": [.init(object: "t_name_idx", reason: "missing_loaded_data")],
             "hostfunc_index_table.jed": [.init(object: "t_geo_idx", reason: "missing_host_function")],
             "hostfunc_check_table.jed": [.init(object: "t_a_check1", reason: "missing_host_function")],
+            // Opened without the layouts extension: icase's custom key is unknown (host-types.md §2.3).
+            "host_layouts_table.jed": [.init(object: "s_v", reason: "missing_host_type")],
             "unparsable_definitions.jed": [.init(object: "e_r_excl", reason: "unparsable_definition"),
                 .init(object: "p_future_idx", reason: "unparsable_definition"), .init(object: "x_future_idx", reason: "unparsable_definition"),
-                .init(object: "c_v_check", reason: "unparsable_definition")]
+                .init(object: "c_v_check", reason: "unparsable_definition"), .init(object: "e_r_excl", reason: "unparsable_definition")]
         ]
         var checked = 0, rejected = 0
         for image in images {
@@ -89,11 +92,13 @@ final class IntegrityBoundaryTests: XCTestCase {
             let database: Database
             do {
                 let credential = try name.hasPrefix("encrypted_") ? Credential.hostKey(Array(repeating: 0x4a, count: 32)) : nil
-                database = try Database.open(path.path, options: OpenOptions(environment: environment, cacheBytes: 1024,
+                // host_inet_table is checked under the inet extension.
+                database = try Database.open(path.path, options: OpenOptions(environment: name == "host_inet_table.jed" ? inetEnvironment : environment, cacheBytes: 1024,
                     credential: credential, readOnly: true, locking: .exclusive))
             } catch {
                 XCTAssertEqual((error as? JedError)?.code, "XX001", name)
-                XCTAssertTrue(["cow_invalid_free_list.jed", "malformed_fk_type.jed", "malformed_missing_type.jed", "malformed_interior_cycle.jed", "malformed_generated_flags.jed"].contains(name), "unexpected open refusal \(name): \(error)")
+                XCTAssertTrue(["cow_invalid_free_list.jed", "malformed_fk_type.jed", "malformed_missing_type.jed", "malformed_interior_cycle.jed", "malformed_generated_flags.jed",
+                    "malformed_decimal_scale.jed", "malformed_virtual_flags.jed"].contains(name), "unexpected open refusal \(name): \(error)")
                 rejected += 1; continue
             }
             defer { try? database.close() }
@@ -109,7 +114,21 @@ final class IntegrityBoundaryTests: XCTestCase {
             }
             checked += 1
         }
-        XCTAssertEqual(checked, 118); XCTAssertEqual(rejected, 5)
+        XCTAssertEqual(checked, 137); XCTAssertEqual(rejected, 7)
+    }
+    func testKeyBlockAlteredAtRestUnderTheOwner() throws {
+        let path = try directory().appendingPathComponent("k.jed").path
+        let key = try Credential.hostKey(Array(repeating: 0x4a, count: 32))
+        let database = try Database.create(options: CreateOptions(path: path, pageSize: 1024, credential: key, locking: .exclusive))
+        defer { try? database.close() }
+        try database.execute("CREATE TABLE t (id i32 PRIMARY KEY)")
+        XCTAssertTrue(try database.integrityCheck().ok)
+        // Both copies destroyed at rest: no copy can be selected, so page 2.
+        let handle = try XCTUnwrap(FileHandle(forUpdatingAtPath: path)); defer { try? handle.close() }
+        try handle.seek(toOffset: 2048); try handle.write(contentsOf: Data(repeating: 0, count: 2048))
+        let report = try database.integrityCheck()
+        XCTAssertEqual(report.findings.map(\.kind), ["key_block_mismatch"])
+        XCTAssertEqual(report.findings.first?.page, 2)
     }
     func testDefaultsNamedDomainsCancellationAndConcurrentWriter() throws {
         let database = try Database(); defer { try? database.close() }
@@ -181,8 +200,8 @@ final class IntegrityBoundaryTests: XCTestCase {
             guard case .table(let row) = value, case .text(let kind) = row["kind"] else { return nil }; return kind
         }
         XCTAssertEqual(names.count, Set(names).count)
-        XCTAssertEqual(names.count, 32)
-        XCTAssertEqual(skips.count, 5)
+        XCTAssertEqual(names.count, 37)
+        XCTAssertEqual(skips.count, 6)
         let options = IntegrityCheckOptions()
         XCTAssertEqual(options.level, .full); XCTAssertFalse(options.constraints); XCTAssertEqual(options.maxFindings, 100)
     }

@@ -13,6 +13,14 @@ internal extension IntegrityChecker {
         } catch let error as JedError where error.code == "XX001" {
             try add("manifest_page_mismatch", page: last, error.message)
         }
+        // The selected key-block copy on the device must be the one this
+        // owner holds: a copy altered at rest only the next open would meet.
+        if meta.encrypted, let held = pager.selectedKeyBlock {
+            let (page2, page3) = try pager.readKeyBlockPages()
+            if let selection = try? KeyBlock.select(page2: page2, page3: page3, pageSize: meta.pageSize) {
+                if selection.block != held { try add("key_block_mismatch", page: selection.selectedPage, "the selected key-block copy is not the held copy") }
+            } else { try add("key_block_mismatch", page: 2, "no key-block copy can be selected") }
+        }
     }
     /// The catalog tree (format v56): every node and body overflow page is
     /// read from the device and verified, every entry decodes, and the stored

@@ -138,6 +138,8 @@ internal final class PackedLeaf: Sendable {
     let layout: LeafLayout
     let count: Int
     let payloadSize: Int
+    /// The page's own fixed key length (its flags bit 0).
+    let fixedKeyWidth: Int?
     private let prefix: [UInt8]
     private let keys: [Range<Int>]
     private let regions: [Region]
@@ -315,7 +317,7 @@ internal final class PackedLeaf: Sendable {
             default: throw JedError.corruption("invalid column region kind")
             }
         }
-        self.bytes = bytes; self.types = types; self.layout = layout; count = n; payloadSize = end
+        self.bytes = bytes; self.types = types; self.layout = layout; count = n; payloadSize = end; fixedKeyWidth = fixed
         self.keys = keys; self.prefix = prefix; self.regions = regions
     }
     private static func bits(_ bytes: [UInt8], at: Int, count: Int) -> UInt64 {
@@ -454,6 +456,13 @@ internal final class PackedLeaf: Sendable {
             size += LeafValue.width(types[column]) == nil ? 1 + 2 * records : 1 + (records + 7) / 8
         }
         return size
+    }
+    /// Whether the page is the writer's encoding of its own keys and stored
+    /// values (integrity-check.md §3.2 `leaf_not_canonical`).
+    func isCanonical() -> Bool {
+        var own = layout; own.fixedKeyLength = fixedKeyWidth
+        let want = Self.payload((0..<count).map(record(at:)), types: types, layout: own)
+        return want.count <= bytes.count - 16 && bytes[16..<(16 + want.count)].elementsEqual(want)
     }
     static func measure(_ records: [PackedRecord], types: [TypeDescriptor], layout: LeafLayout = .index) -> Int {
         payload(records, types: types, layout: layout).count

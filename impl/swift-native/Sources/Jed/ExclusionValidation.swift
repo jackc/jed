@@ -24,6 +24,11 @@ internal struct ExclusionValidation {
         plan = try StoredIndexPlan.resolve(table: table, index: index, snapshot: snapshot, settings: settings, context: context)
         strategies = definition.elements.map { $0.strategy == 0 ? .overlaps : .equal }
     }
+    /// Over an already-resolved backing plan (the integrity check's).
+    init(table: CatalogTable, definition: CatalogExclusion, plan: StoredIndexPlan, settings: SessionSettings) {
+        self.table = table; self.definition = definition; self.plan = plan; self.settings = settings
+        strategies = definition.elements.map { $0.strategy == 0 ? .overlaps : .equal }
+    }
     func member(_ value: @escaping (Int) throws -> SQLValue) throws -> Member? {
         var row = plan.ordered.context; row.column = value
         if let predicate = plan.ordered.predicate, try !row.matches(predicate) { return nil }

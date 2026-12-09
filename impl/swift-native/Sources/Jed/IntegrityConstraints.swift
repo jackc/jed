@@ -2,12 +2,14 @@
 /// retains only one row (or the previous unique prefix), independently of size.
 extension IntegrityChecker {
     private enum NamedConstraint {
-        case check(CatalogCheck), unique(CatalogIndex), foreign(CatalogForeignKey)
+        case check(CatalogCheck), unique(CatalogIndex), foreign(CatalogForeignKey), exclusion(CatalogExclusion)
         var name: SQLText {
-            switch self { case .check(let x): x.name; case .unique(let x): x.name; case .foreign(let x): x.name }
+            switch self {
+            case .check(let x): x.name; case .unique(let x): x.name; case .foreign(let x): x.name; case .exclusion(let x): x.name
+            }
         }
         var rank: Int {
-            switch self { case .check: 0; case .unique: 1; case .foreign: 2 }
+            switch self { case .check: 0; case .unique: 1; case .foreign: 2; case .exclusion: 3 }
         }
     }
 
@@ -15,6 +17,7 @@ extension IntegrityChecker {
         var named = table.checks.map(NamedConstraint.check)
         named += table.indexes.filter { $0.kind == 0 && $0.unique }.map(NamedConstraint.unique)
         named += table.foreignKeys.map(NamedConstraint.foreign)
+        named += table.exclusions.map(NamedConstraint.exclusion)
         named.sort { $0.name == $1.name ? $0.rank < $1.rank : $0.name < $1.name }
         if tableUnreadable.contains(table.name) {
             skip(table.name, "table_unreadable")
@@ -28,37 +31,139 @@ extension IntegrityChecker {
             case .check(let definition): try checkCheck(table, types: types, definition: definition)
             case .unique(let index): try checkUnique(table, types: types, index: index)
             case .foreign(let foreign): try checkForeignKey(table, types: types, foreign: foreign)
+            case .exclusion(let definition): try checkExclusion(table, types: types, definition: definition)
             }
         }
     }
 
     private func checkColumns(_ table: CatalogTable, types: [TypeDescriptor]) throws {
-        let modified = types.map { descriptor in
-            guard case .scalar = descriptor.type else { return false }
-            return descriptor.decimal != nil || descriptor.textLimit != nil || descriptor.temporal != nil
+        // Domain plans, decided before rows: a column whose plan cannot be
+        // built records one skip and keeps its NOT NULL and typmod checks.
+        var plans: [Int: DomainCheckPlan] = [:]
+        for ordinal in table.columns.indices where !table.columns[ordinal].generatedVirtual && DomainChecks.involved(types[ordinal]) {
+            let context = try freshContext()
+            let resolver = ExpressionResolver(columns: [], composites: snapshot.types, scalar: context.scalar)
+            resolver.hostFunctions = environment.signatures; resolver.unicode = environment.unicode
+            do { if let plan = try resolver.domainPlan(types[ordinal]) { plans[ordinal] = plan } }
+            catch let error as JedError {
+                let reason: String
+                switch error.code {
+                case "XX003": reason = "unparsable_definition"
+                case "42883": reason = "missing_host_function"
+                case "XX002": reason = "missing_loaded_data"
+                default: throw error
+                }
+                skip(SQLText(validatedUTF8: Array("\(table.name).\(table.columns[ordinal].name)".utf8)), reason)
+            }
         }
         try scanRows(root: table.root, types: types, table: table) { key, row in
             for ordinal in table.columns.indices {
-                let column = table.columns[ordinal], value = row[ordinal]
-                if value.isNull {
-                    if column.notNull || table.primaryKey.contains(ordinal) {
-                        try self.add("not_null_violation", table.name, key: key, "column \(column.name) is NULL")
-                    }
+                let column = table.columns[ordinal], value = row[ordinal], type = types[ordinal]
+                // A virtual generated column's slot is never read (generated-columns.md §9).
+                if column.generatedVirtual { continue }
+                if value.isNull, column.notNull || table.primaryKey.contains(ordinal) {
+                    try self.add("not_null_violation", table.name, key: key, "column \(column.name) is NULL"); continue
+                }
+                if !value.isNull, let field = Self.nullField(value, type: type) {
+                    try self.add("not_null_violation", table.name, key: key, "column \(column.name): field \(field) is NULL"); continue
+                }
+                if !value.isNull, let detail = Self.typmodChange(value, type: type) {
+                    try self.add("typmod_violation", table.name, key: key, detail.isEmpty
+                        ? "column \(column.name) is changed by its typmod" : "column \(column.name): \(detail)")
                     continue
                 }
-                guard modified[ordinal] else { continue }
-                let type = types[ordinal]
-                var detail = "column \(column.name) is changed by its typmod"
-                do {
-                    let stored = try ScalarCasts.applyTypmod(value, descriptor: type, explicit: false)
-                    // Same-type non-NULL bodies compare exact stored bytes.
-                    // Raw text avoids the inline u16 cap for overflow values.
-                    if try ValueCodec.encodeRawBody(value, type: type) == ValueCodec.encodeRawBody(stored, type: type) { continue }
-                } catch let error as JedError {
-                    detail = "column \(column.name): \(error)"
+                guard let plan = plans[ordinal] else { continue }
+                do { try plan.apply(value, context: try self.freshContext()) }
+                catch let error as JedError {
+                    if ["57014", "08006", "58030"].contains(error.code) { throw error }
+                    let kind = ["23502", "23514"].contains(error.code) ? "domain_violation" : "domain_check_error"
+                    try self.add(kind, table.name, key: key, "column \(column.name): \(error)")
                 }
-                try self.add("typmod_violation", table.name, key: key, detail)
             }
+        }
+    }
+
+    /// Each participating row probes the backing index as a write would; it
+    /// is a violation when a conflicting row of lesser storage key exists, so
+    /// a pair reports once, at its later row (integrity-check.md §3.4).
+    private func checkExclusion(_ table: CatalogTable, types: [TypeDescriptor], definition: CatalogExclusion) throws {
+        guard let index = table.indexes.first(where: { $0.name == definition.index }) else { throw JedError.corruption("missing exclusion backing index") }
+        let (resolved, reason) = try resolveIndex(table, index: index)
+        if let reason { skip(definition.name, reason); return }
+        guard indexClean[index.name] == true, let plan = resolved else { skip(definition.name, "index_unreadable"); return }
+        let validation = ExclusionValidation(table: table, definition: definition, plan: plan, settings: settings)
+        try scanRows(root: table.root, types: types, table: table) { key, row in
+            let member: ExclusionValidation.Member?
+            do { member = try validation.member { row[$0] } }
+            catch let error as JedError {
+                if ["57014", "08006", "58030"].contains(error.code) { throw error }
+                return
+            }
+            guard let probe = member?.probe else { return }
+            let least: [UInt8]?
+            if plan.opclasses != nil {
+                guard let tree = self.snapshot.gistTrees[definition.index] else { throw JedError.corruption("missing exclusion GiST tree") }
+                least = try tree.search(queries: probe.queries, strategies: validation.strategies).storageKeys
+                    .filter { $0 != key }.min { $0.lexicographicallyPrecedes($1) }
+            } else { least = try validation.existing(probe, snapshot: self.snapshot, vacated: [key]) }
+            if let least, least.lexicographicallyPrecedes(key) {
+                try self.add("exclusion_violation", definition.name, key: key, "the row conflicts with a row of lesser storage key")
+            }
+        }
+    }
+
+    /// A field declared NOT NULL holding NULL inside a non-NULL value, at any
+    /// depth, descending as store coercion does (composite.md §3).
+    static func nullField(_ value: SQLValue, type: TypeDescriptor) -> SQLText? {
+        switch (value, type.type) {
+        case (.composite(let fields), .composite(let composite)):
+            for (field, declared) in zip(fields, composite.fields) {
+                if field.isNull { if declared.notNull { return declared.name }; continue }
+                if let inner = nullField(field, type: declared.descriptor) { return inner }
+            }
+        case (.array(let array), .array(let element)):
+            let descriptor = ContainerText.elementDescriptor(type, element: element)
+            for item in array.elements where !item.isNull {
+                if let inner = nullField(item, type: descriptor) { return inner }
+            }
+        default: break
+        }
+        return nil
+    }
+
+    /// nil when the write-time typmod coercion keeps the value's stored bytes;
+    /// otherwise the error it raises ("" when it changes the bytes). Descends
+    /// into array elements and composite fields (integrity-check.md §3.4).
+    static func typmodChange(_ value: SQLValue, type: TypeDescriptor) -> String? {
+        if value.isNull { return nil }
+        switch (value, type.type) {
+        case (.array(let array), .array(let element)):
+            let descriptor = ContainerText.elementDescriptor(type, element: element)
+            for item in array.elements { if let detail = typmodChange(item, type: descriptor) { return detail } }
+            return nil
+        case (.composite(let fields), .composite(let composite)):
+            for (field, declared) in zip(fields, composite.fields) {
+                if let detail = typmodChange(field, type: declared.descriptor) { return detail }
+            }
+            return nil
+        case (.host(let host), .host(let reference)):
+            // Not checked while the type is unavailable (host-types.md §9).
+            guard let typmod = type.hostTypmod, reference.registered else { return nil }
+            do {
+                let stored = try reference.applyTypmod(host, typmod: typmod, explicit: false)
+                return try ValueCodec.encodeRawBody(value, type: type) == ValueCodec.encodeRawBody(stored, type: type) ? nil : ""
+            } catch let error as JedError { return String(describing: error) }
+            catch { return String(describing: error) }
+        case (_, .scalar):
+            guard type.decimal != nil || type.textLimit != nil || type.temporal != nil else { return nil }
+            do {
+                let stored = try ScalarCasts.applyTypmod(value, descriptor: type, explicit: false)
+                // Same-type non-NULL bodies compare exact stored bytes. Raw
+                // text avoids the inline u16 cap for overflow values.
+                return try ValueCodec.encodeRawBody(value, type: type) == ValueCodec.encodeRawBody(stored, type: type) ? nil : ""
+            } catch let error as JedError { return String(describing: error) }
+            catch { return String(describing: error) }
+        default: return nil
         }
     }
 

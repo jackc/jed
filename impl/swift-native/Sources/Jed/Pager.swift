@@ -279,6 +279,16 @@ internal final class Pager: Sendable {
         }
     }
 
+    /// Pages 2-3 read together under the state lock a credential change
+    /// holds while it writes them (integrity-check.md §3.1 key block).
+    func readKeyBlockPages() throws -> ([UInt8], [UInt8]) {
+        try state.withLock { state in
+            guard !state.roleRevoked else { throw JedError("08006", "database storage role changed") }
+            guard !state.revoked else { throw JedError("58030", "storage was revoked after a failed flush") }
+            return (try state.store.read(at: UInt64(2 * pageSize), count: pageSize),
+                    try state.store.read(at: UInt64(3 * pageSize), count: pageSize))
+        }
+    }
     func readStored(_ index: UInt32) throws -> [UInt8] {
         try state.withLock { state in
             guard !state.roleRevoked else { throw JedError("08006", "database storage role changed") }
