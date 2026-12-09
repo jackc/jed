@@ -825,7 +825,49 @@ castExpr r value tn = do
       foldWith r (e {exRun = \m -> exRun e m >>= \v -> check m v >> pure v, exConstant = False, exFolded = Nothing, exNode = NAdmitted "cast" [e]})
 
 castTo :: Resolver -> Expr -> SqlType -> IO Expression
-castTo r value target =
+castTo r value target
+  | null builtinPairs || isNullLit value = castTo' r value target
+  | otherwise = do
+      operand <- resolve r value Nothing
+      let from = exType operand
+          base t = if tKind t == KArray then fromMaybe tUnknown (tElement t) else t
+          pairOf c = (withoutModifiers (hcSource c), withoutModifiers (hcTarget c))
+      case [c | c <- builtinCasts, pairOf c == (withoutModifiers (base from), withoutModifiers (base target)), (tKind from == KArray) == (tKind target == KArray)] of
+        (c : _) -> registeredBuiltinCast r c operand target
+        [] -> castTo' r value target
+  where
+    reg = hostRegistry r
+    builtinCasts = [c | c <- hrCasts reg, not (isHost (hcSource c)), not (isHost (hcTarget c))]
+    builtinPairs = builtinCasts
+
+-- | A cast a host registered between two built-in types (host-types.md §5.2): a call of its function,
+-- then the target's typmod step (one operator_eval); over an array, element by element, one
+-- operator_eval and a call per non-NULL element.
+registeredBuiltinCast :: Resolver -> HostCast -> Expression -> SqlType -> IO Expression
+registeredBuiltinCast r c operand target
+  | tKind target == KArray = do
+      modifyIORef' (rHostCalls r) (+ 1)
+      let f = hcFunc c
+          et = fromMaybe tUnknown (tElement target)
+      foldWith r (mkExpr target (\m -> do
+        operation m
+        v <- exRun operand m
+        case vDatum v of
+          DArray a -> do
+            es <- forM (arrElems a) $ \x -> if isNull x then pure (nullOf et) else do
+              chargeN m (fromIntegral (hfCost f))
+              y <- either (\(cd, msg) -> throwIO (sqlError cd msg)) pure (hfKernel f [x])
+              if withoutModifiers et == et then pure y else castValue (Just m) y et
+            pure (Value target (DArray a {arrElems = es}))
+          _ -> pure (nullOf target))) {exNode = NCall ("host:" ++ hfName f) [operand]}
+  | otherwise = do
+      e <- hostCall r (hcFunc c) [operand]
+      if withoutModifiers target == target
+        then pure e
+        else foldWith r (mkExpr target (\m -> operation m >> exRun e m >>= \v -> castValue (Just m) v target)) {exNode = NAdmitted "cast" [e], exSpell = Just ("cast(" ++ spell e ++ " as " ++ typeName (withoutModifiers target) ++ ")")}
+
+castTo' :: Resolver -> Expr -> SqlType -> IO Expression
+castTo' r value target =
   case value of
     Lit LString t | tKind target == KDate && isClockDate t -> pure (dateLiteralExpr t)
     RowCtor _ | isComposite target -> do

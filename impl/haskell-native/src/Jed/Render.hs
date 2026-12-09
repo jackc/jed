@@ -232,7 +232,7 @@ renderArray zone (SqlArr dims lowers elems)
       | isNull x = "NULL"
       | otherwise =
           let text = case vDatum x of
-                DBool b -> if b then "t" else "f"
+                DBool b | not (isHost (vType x)) -> if b then "t" else "f"
                 _ -> renderValue zone x
               quoted = null text || map toLower text == "null" || any (`elem` (",{}\"\\ \t\n\r\f\v" :: String)) text
               body = concatMap (\c -> if c == '"' || c == '\\' then ['\\', c] else [c]) text
@@ -261,7 +261,7 @@ renderComposite zone fs = "(" ++ joinWith "," (map field fs) ++ ")"
       | isNull f = ""
       | otherwise =
           let text = case vDatum f of
-                DBool b -> if b then "t" else "f"
+                DBool b | not (isHost (vType f)) -> if b then "t" else "f"
                 _ -> renderValue zone f
               quote = null text || any (\c -> c `elem` (",()\"\\" :: String) || isSpace c) text
               body = if quote then concatMap (\c -> if c == '"' || c == '\\' then [c, c] else [c]) text else text

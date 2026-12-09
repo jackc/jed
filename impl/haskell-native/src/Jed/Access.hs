@@ -1430,7 +1430,7 @@ indexTupleIntervals m tms allFixed = do
   pure (if allFixed && length out > 1 then mergeIntervals True out else out)
 
 fixedWidthType :: SqlType -> Bool
-fixedWidthType t = tKind t `elem` [KI16, KI32, KI64, KF32, KF64, KBool, KDate, KTimestamp, KTimestamptz, KTime, KUuid, KInterval] && fixedWidth t >= 0
+fixedWidthType t = (tKind t `elem` [KI16, KI32, KI64, KF32, KF64, KBool, KDate, KTimestamp, KTimestamptz, KTime, KUuid, KInterval] && fixedWidth t >= 0) || (tKind t == KHost && fixedWidth t > 0)
 
 boundOf :: Interval -> (Bound', Bound')
 boundOf (lo, hi) = (fmap (\l -> (l, True)) lo, hi)
@@ -1461,7 +1461,9 @@ bodyLength :: SqlType -> B.ByteString -> Int
 bodyLength t bs = case tKind t of
   KText -> term 0
   KBytea -> term 0
-  KHost -> term 0 -- a varbytes host body keys as bytea (host-types.md §4)
+  -- a fixed-width host class keys as its built-in twin (its width); a varbytes body as bytea (host-types.md §4)
+  KHost | fixedWidth t > 0 -> fixedWidth t
+  KHost -> term 0
   KDecimal -> case B.uncons bs of
     Just (4, _) -> 1
     Just (5, rest) -> 1 + 4 + decTerm 0 (B.drop 4 rest) 0

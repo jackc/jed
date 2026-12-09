@@ -1246,7 +1246,8 @@ resolveAssignment r syntax target = do
 -- assignment or implicit cast; any other pair is 42804.
 hostAssignment :: Resolver -> Expression -> SqlType -> IO (Maybe Expression)
 hostAssignment r src target
-  | not (hostish target || hostish st) || tKind st == KUnknown = pure Nothing
+  | not (hostish target || hostish st) && not registered = pure Nothing
+  | tKind st == KUnknown = pure Nothing
   | withoutModifiers st == withoutModifiers target = pure Nothing
   | Just c <- hostCastBetween (hostRegistry r) (base st) (base target), hcContext c /= CcExplicit, tKind st /= KArray = Just <$> hostCall r (hcFunc c) [src]
   | tKind st == KArray && tKind target == KArray, Just c <- hostCastBetween (hostRegistry r) (base st) (base target), hcContext c /= CcExplicit = do
@@ -1266,6 +1267,8 @@ hostAssignment r src target
     st = exType src
     base t = if tKind t == KArray then fromMaybe tUnknown (tElement t) else t
     hostish t = isHost (base t)
+    -- a cast a host registered between two built-in types (host-types.md §5.2)
+    registered = withoutModifiers (base st) /= withoutModifiers (base target) && maybe False ((/= CcExplicit) . hcContext) (hostCastBetween (hostRegistry r) (base st) (base target))
 
 plainAssignment :: Resolver -> Expression -> SqlType -> IO Expression
 plainAssignment _ src target = do
