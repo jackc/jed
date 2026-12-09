@@ -854,6 +854,10 @@ castTo r value target =
               let enumish t = tKind t == KEnum || maybe False enumish (tElement t)
               when ((tKind from == KRecord && tKind target == KComposite) || (not (castAllowed from target) && (isComposite from || isComposite target || enumish from || enumish target))) $
                 throwIO (sqlError "42846" ("cannot cast type " ++ typeName from ++ " to " ++ typeName target))
+              -- from a preloaded byte-class type to a number is a deferred cast, as from any host type
+              -- (layout-classes.md §13.1)
+              when (not (castAllowed from target) && tKind from `elem` [KUuid, KBytea] && (isNumeric target || isFloat target)) $
+                throwIO (featureNotSupported ("casting from " ++ typeName from ++ " is not supported yet"))
               unless (castAllowed from target) $
                 throwIO (sqlError (if tKind target == KJsonpath then "42846" else "42804") ("cannot cast type " ++ typeName from ++ " to " ++ typeName target))
               case value of
@@ -1340,7 +1344,7 @@ binaryBuiltin r op a b filterCtx = do
         Nothing -> pure Nothing
       let -- IS [NOT] DISTINCT FROM charges no varlen_compare for a bytea body (cost.md §3)
           distinctCompare m0 xv yv = case (vDatum xv, vDatum yv) of
-            (DBytes p, DBytes q) -> pure (p == q)
+            (DBytes p, DBytes q) -> pure (hostKeyBody (vType xv) p == hostKeyBody (vType yv) q)
             _ -> (== EQ) <$> compareM m0 xv yv
       let e = mkExpr tBool $ \m -> do
             operation m
@@ -1463,7 +1467,7 @@ payloadBytes v = case vDatum v of
 
 compareM :: Meter -> Value -> Value -> IO Ordering
 compareM m a b = do
-  when (tKind (vType a) `elem` [KJson, KJsonpath]) $ throwIO (undefinedFunction "could not identify a comparison function for type json")
+  when (incomparable (vType a)) $ throwIO (undefinedFunction ("could not identify a comparison function for type " ++ typeName (vType a)))
   compareValuesM m a b
 
 widenFloat :: Resolver -> Expression -> IO Expression
@@ -1586,7 +1590,7 @@ compositeCommon a b
 
 compatible :: SqlType -> SqlType -> Result ()
 compatible a b
-  | tKind a `elem` [KJson, KJsonpath] || tKind b `elem` [KJson, KJsonpath] = Left (undefinedFunction ("operator does not exist: " ++ typeName a ++ " = " ++ typeName b))
+  | incomparable a || incomparable b = Left (undefinedFunction ("operator does not exist: " ++ typeName a ++ " = " ++ typeName b))
   | tKind a == KUnknown || tKind b == KUnknown = Right ()
   -- an enum compares with its own type only (enum.md §6)
   | tKind a == KEnum || tKind b == KEnum = if a == b then Right () else Left (undefinedFunction ("operator does not exist: " ++ typeName a ++ " = " ++ typeName b))
@@ -1595,6 +1599,8 @@ compatible a b
       if isComposite a && isComposite b && length (tFields a) == length (tFields b)
         then mapM_ (\(x, y) -> compatible (fieldType x) (fieldType y)) (zip (tFields a) (tFields b))
         else Left (typeMismatch ("cannot compare " ++ typeName a ++ " and " ++ typeName b))
+  | tKind a == KArray && tKind b == KArray && maybe False incomparable (tElement a) =
+      Left (undefinedFunction ("could not identify an equality operator for type " ++ typeName a))
   | tKind a == KArray && tKind b == KArray =
       let ea = fromMaybe tUnknown (tElement a)
           eb = fromMaybe tUnknown (tElement b)
@@ -1607,7 +1613,7 @@ compatible a b
 
 requireComparable :: SqlType -> Result ()
 requireComparable t
-  | tKind t `elem` [KJson, KJsonpath] = Left (undefinedFunction ("could not identify a comparison function for type " ++ typeName t))
+  | incomparable t = Left (undefinedFunction ("could not identify a comparison function for type " ++ typeName t))
   | tKind t == KArray = requireComparable (fromMaybe tUnknown (tElement t))
   | isComposite t = mapM_ (requireComparable . fieldType) (tFields t)
   | otherwise = Right ()
@@ -2175,7 +2181,7 @@ hostCastExpr r value operand target
         v <- exRun operand m
         if isNull v then pure (nullOf target) else case vDatum v of
           _ -> castValue (Just m) (Value tText (DText (hostOutput v))) target)) {exNode = NAdmitted "cast" [operand]}
-  | isHost target = throwIO (sqlError "42804" ("cannot cast " ++ typeName from ++ " to " ++ typeName target))
+  | isHost target || tKind target == KBool = throwIO (sqlError "42804" ("cannot cast " ++ typeName from ++ " to " ++ typeName target))
   | otherwise = throwIO (featureNotSupported ("casting from " ++ typeName from ++ " is not supported yet"))
   where
     from = exType operand

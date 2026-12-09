@@ -57,6 +57,8 @@ module Jed.Types
   , hostClassWidth
   , layoutKind
   , isFixedBytesHost
+  , hostKeyBody
+  , incomparable
   , tHostType
   , isHost
   , hostInfo
@@ -283,6 +285,17 @@ layoutKind t = case (tKind t, fmap hiClass (tHost t)) of
   (KHost, Just HcInt64) -> KI64
   (KHost, Just HcBool) -> KBool
   (k, _) -> k
+
+-- | A type with no equality or order (host-types.md §2.3): json, jsonpath, or a host type registered
+-- not comparable.
+incomparable :: SqlType -> Bool
+incomparable t = tKind t `elem` [KJson, KJsonpath] || (tKind t == KHost && maybe False ((== 2) . hiComparable) (tHost t))
+
+-- | A host type's custom key over a body (host-types.md §2.3); the body itself otherwise.
+hostKeyBody :: SqlType -> B.ByteString -> B.ByteString
+hostKeyBody t b = case tHost t >>= hiKey of
+  Just k | tKind t == KHost -> k b
+  _ -> b
 
 -- | A bytes(n) host type (its key bytes are its body bytes).
 isFixedBytesHost :: SqlType -> Bool

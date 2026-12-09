@@ -496,7 +496,10 @@ proverConst e = case (exNode e, exFolded e) of
   _ -> Nothing
 
 proverFamily :: Value -> Bool
-proverFamily v = isInteger (vType v) || tKind (vType v) `elem` [KText, KDecimal, KDate, KTimestamp, KTimestamptz, KTime, KBool, KUuid]
+proverFamily v = isInteger (vType v) || tKind (vType v) `elem` [KText, KDecimal, KDate, KTimestamp, KTimestamptz, KTime, KBool, KUuid] || classOrdered (vType v)
+  where
+    -- a host type ordered by its class (a custom key or no order takes no byte comparison, host-types.md §2.3)
+    classOrdered t = tKind t == KHost && maybe False ((== 0) . hiComparable) (tHost t)
 
 -- | A comparison atom (indexes.md §9.1), normalized to `x op c` (the right side tried first): a
 -- comparison with a prover constant, NOT of one (its operator negated), a bare boolean column

@@ -3145,7 +3145,7 @@ distinctOnPlan r subW items names sel orderSyntax orderKeys
       onSyntax <- orderKeyExprs r items names [Order e False Nothing | e <- selDistinctOn sel] `catch` (throwIO . rename)
       onKeys <- forM onSyntax $ \k -> do
         e <- resolve r (subW k) Nothing
-        when (tKind (exType e) `elem` [KJson, KJsonpath]) $ throwIO (undefinedFunction ("could not identify an equality operator for type " ++ typeName (exType e)))
+        when (incomparable (exType e)) $ throwIO (undefinedFunction ("could not identify an equality operator for type " ++ typeName (exType e)))
         either throwIO pure (requireComparable (exType e))
         pure e
       let ons = zip onSyntax onKeys

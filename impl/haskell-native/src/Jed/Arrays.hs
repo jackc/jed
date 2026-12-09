@@ -737,7 +737,7 @@ widthBucketArray r opE arrE = do
   let et = fromMaybe tUnknown (tElement (exType arr))
   either (const (throwIO missing)) pure (compatible (exType x) et)
   either (const (throwIO missing)) pure (requireComparable et)
-  when (tKind et `elem` [KJson, KJsonpath]) $ throwIO missing
+  when (incomparable et) $ throwIO missing
   coll <- throwR (collComparison (exColl x) (exColl arr) >>= collRequire)
   collation <- case rMeter r of
     Just m -> throwR (envCollationM m coll)

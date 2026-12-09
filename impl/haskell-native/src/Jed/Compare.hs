@@ -54,7 +54,7 @@ compareValues a b = case (vDatum a, vDatum b) of
   (DInterval x, DInterval y) -> compare x y
   (DTs x, DTs y) -> compare x y
   (DText _, DText _) -> compare (cmpText a) (cmpText b)
-  (DBytes x, DBytes y) -> compare x y
+  (DBytes x, DBytes y) -> compare (hostKeyBody (vType a) x) (hostKeyBody (vType b) y)
   (DEnum _ x, DEnum _ y) -> compare x y
   (DNull, DNull) -> EQ
   (DNull, _) -> GT
@@ -106,7 +106,7 @@ compareValuesM m a b = case (vDatum a, vDatum b) of
   (DBytes x, DBytes y) | isFixedBytesHost (vType a) -> pure (compare x y)
   (DBytes x, DBytes y) -> do
     chargeN m (max 0 (fromIntegral (min (B.length x) (B.length y)) - 1) * costVarlenCompare)
-    pure (compare x y)
+    pure (compare (hostKeyBody (vType a) x) (hostKeyBody (vType b) y))
   (DDec _, _) -> decCmp
   (_, DDec _) -> decCmp
   (DRow xs, DRow ys) -> rowCmp xs ys

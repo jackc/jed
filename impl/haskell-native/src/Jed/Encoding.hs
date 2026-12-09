@@ -135,7 +135,7 @@ keyB v = case vDatum v of
   DText _ -> Right (terminated (encode (cmpText v)))
   DRawKey b -> Right (BB.byteString b)
   DBytes b | fixedWidth (vType v) > 0 -> Right (BB.byteString b)
-  DBytes b -> Right (terminated b)
+  DBytes b -> Right (terminated (hostKeyBody (vType v) b))
   DFloat f
     | tKind (vType v) == KF32 ->
         let bits = if isNaN f then 0x7FC00000 else toInteger (castFloatToWord32 (double2Float (canonF f)))

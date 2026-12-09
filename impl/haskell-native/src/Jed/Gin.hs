@@ -221,7 +221,10 @@ elementTerm v = case vDatum v of
   DNull -> Nothing
   DText s | tKind (vType v) == KBpchar -> Just (escapeTerminated (B.take 128 (encode (cmpText v))))
   DText s | tKind (vType v) /= KEnum -> Just (escapeTerminated (B.take 128 (encode s)))
-  DBytes b -> Just (escapeTerminated (B.take 128 b))
+  -- a host element's term is its class's key (host-types.md §4): a bytes(n) body raw, as uuid's;
+  -- a varbytes body (its custom key) escape-terminated, as bytea's
+  DBytes b | isFixedBytesHost (vType v) -> Just (B.take 128 b)
+  DBytes b -> Just (escapeTerminated (B.take 128 (hostKeyBody (vType v) b)))
   -- decimal, enum, composite and jsonb keys keep their first 128 bytes (gin.md §4.3, §4.6)
   _ -> either (const Nothing) (Just . B.take 128) (encodeKey v)
 

@@ -795,6 +795,8 @@ createTable ctx snap st = do
                   ords <- mapM (columnOrdinal cols') (conColumns c)
                   forM_ [n | (i, n) <- zip [0 :: Int ..] (conColumns c), n `elem` take i (conColumns c)] $ \n ->
                     throwIO (sqlError "42701" ("column \"" ++ n ++ "\" appears twice in unique constraint"))
+                  -- a type with no equality is no key (host-types.md §2.3, json.md §5)
+                  forM_ ords $ \o -> unless (indexable (types !! o)) $ throwIO (featureNotSupported ("type " ++ typeName (types !! o) ++ " is not indexable"))
                   if ords == pk || ords `elem` map ixOrdinals (tblIndexes t)
                     then pure t
                     else do
@@ -3078,7 +3080,9 @@ ginOpclass t
   | tKind t == KJsonb = pure ()
   | tKind t == KArray = case tElement t of
       Just et | tKind et `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KF32, KF64, KInterval, KText, KBpchar, KBytea, KDecimal, KEnum, KJsonb] -> pure ()
-      Just et | tKind et == KJson -> throwIO (undefinedFunction "could not identify an equality operator for type json")
+      Just et | incomparable et -> throwIO (undefinedFunction ("could not identify an equality operator for type " ++ typeName et))
+      -- a comparable host element: its terms are its key images (host-types.md §4)
+      Just et | tKind et == KHost -> pure ()
       -- a composite element whose every field is a key type (gin.md §4.6)
       Just et | tKind et == KComposite && all (keyField . fieldType) (tFields et) -> pure ()
       _ -> throwIO (featureNotSupported ("GIN index on " ++ typeName t ++ " is not supported"))
@@ -3532,6 +3536,7 @@ validateIndexExpression e = do
 
 indexable :: SqlType -> Bool
 indexable t = case tKind t of
+  _ | incomparable t -> False
   KJson -> False
   KJsonpath -> False
   KUnknown -> False
@@ -4654,7 +4659,7 @@ adaptInsertItems targets st = case st of
         adapt k it mt = case (itemExpr it, mt) of
           (Param _, Just t) | not (keyed k it) -> it {itemExpr = Cast (itemExpr it) (typeNameFor t)}
           (Lit LString _, Just t)
-            | not (keyed k it) && tKind t `elem` [KUuid, KBytea, KDate, KTimestamp, KTimestamptz, KTime, KInterval] ->
+            | not (keyed k it) && tKind t `elem` [KUuid, KBytea, KDate, KTimestamp, KTimestamptz, KTime, KInterval, KHost] ->
                 it {itemExpr = Cast (itemExpr it) (typeNameFor t)}
           _ -> it
   _ -> st
