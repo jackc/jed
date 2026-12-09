@@ -1,6 +1,6 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: proposed (2026-12-09); D3 revised, D4–D8 decided 2026-12-09, the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
+> **Status: proposed (2026-12-09); D3 revised, D4–D9 decided 2026-12-09, the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
 > Nothing here is built. The contract docs describe what the cores do today; §7's steps would
 > change them, each in the same change as its code.
 >
@@ -253,11 +253,11 @@ so.
 
 1. **Cast properties**: `traps`, `preserves_equality`, overflow behavior (casts.toml's fields on
    `RegisterCast`). S.
-2. **Implicit-cast grading.** A registered implicit cast's cost is a flat 10, so a host's own
-   widening chain ties (`42725`). A declared rank or PostgreSQL's preferred-type rule, and the
-   literal-adaptation rows (an integer literal to `i32`), become registrable so compare.toml's
-   promotion and argument-coercion data are registrations too (layout-classes §13.9 item 2 keeps
-   them separate today). M.
+2. **Implicit-cast grading** (D9). A registered implicit cast's cost is a flat 10, so a host's own
+   widening chain ties (`42725`). An implicit cast declares its coercion cost (default 10), and
+   compare.toml's value `[[arg_coercion]]` rows become the costs of casts.toml's implicit casts.
+   The literal-adaptation rows (an integer literal to `i32`) stay engine rules of the role types
+   (D6). M.
 3. **Kernel-less casts.** A preloaded cast has no SQL-callable function (`i32 → i64`);
    `RegisterCast` requires one. A named engine kernel serves as the cast's kernel directly (§2). S.
 4. **I/O casts.** A host type's text casts are rules a registration replaces; a preloaded type's
@@ -409,11 +409,39 @@ marked; D4 is decided, the rest are not.
   `=` and `<` to match the key image, so an overload that disagreed would give wrong index results;
   making it safe needs strategy and cross-type consistency declarations a custom key already
   supplies).
-- **D9. Unknown-argument and unification rules.** Today PostgreSQL's category and preferred-type
-  rules run only when a host type is involved (`host_unify.go`, host-types.md §6.2), and built-in
-  resolution follows functions.md §9.1's family rule. *Recommended: one algorithm*, with the
-  built-in types' categories, preferred flags and ranks chosen so the corpus is unchanged; where no
-  choice reproduces it, the built-in rule is kept and recorded as an exception here.
+- **D9. Unknown-argument and unification rules — decided 2026-12-09: one algorithm, PostgreSQL's,
+  driven by registration data.** Today the rules split by origin in four places: an unknown argument
+  among built-in candidates takes functions.md §9.1's family rule and among host candidates
+  PostgreSQL's category and preferred-type rule (host-types.md §6.2); an unknown operand of a host
+  operator assumes the other operand's type, of a built-in one adapts by compare.toml promotion; a
+  common type (`CASE`, `UNION`, `COALESCE`, `ARRAY`, and comparison under D8) comes from compare.toml's
+  `[[promotion]]` strategies for built-ins and from `select_common_type` over implicit casts for
+  host types (`host_unify.go`); and an argument conversion costs `[[arg_coercion]]`'s 1–5 for
+  built-ins and a flat 10 for a host implicit cast. Under one algorithm every type registration
+  carries its category and preferred flag (it already may, host-types.md §2.4), every implicit
+  cast carries a coercion cost (a host's defaults to 10), unknown arguments are narrowed by
+  `func_select_candidate`, common types come from `select_common_type`, and an operator's unknown
+  operand assumes the other operand's type whoever registered the operator: the rule turns on the
+  kind (operator or function), not the origin. The built-in values are chosen so the corpus does not
+  move. The cross-type promotions are all one-way implicit casts (i16 → i32 → i64, integer →
+  `decimal`, `f32` → `f64`), which `select_common_type` follows, and `int` with `float` stays
+  `42804` for want of a cast either way. `text` stays preferred in `S`, which resolves `bpchar` with
+  `text` as `text` (D8) and reproduces the family rule's preference for `text`. `boolean` and
+  `interval` keep PostgreSQL's preferred flag, alone in their categories. `f64` (`N`) and
+  `timestamptz` (`D`) lose it, a recorded divergence from PostgreSQL's `typispreferred` in line with
+  arg-coercion.md §6 (an integer argument never drifts to binary float), so `abs($1)` and
+  `date_trunc('day', $1)` stay `42725`; the flag change also reaches host-involved unification, which
+  reads these pairs today. With those values the category rule matches the family rule except for a
+  candidate set with a `bpchar` slot and no `text` slot, which the category rule would select and
+  the family rule calls `42725`. compare.toml's `[[promotion]]`, `[[comparable]]` and value
+  `[[arg_coercion]]` rows become derived data, and verify.rb runs every built-in type pair and every
+  catalog overload set with unknown arguments through both the old tables and the new algorithm;
+  each mismatch is kept as the built-in rule and recorded here as an exception. The literal
+  adaptations (a numeric literal into an `f64` or `i32` slot) stay engine rules of the role types
+  (D6), not registrations. Which candidate wins a tie, and whether earlier registrations decide an
+  unknown-argument call first, is D1's. Rejected: keeping two algorithms (a host overload set could
+  never behave as a built-in one), and taking PostgreSQL's preferred types for every category now
+  (a behavior change of its own; §8 item 4).
 - **D10. Aggregate and function names.** *Recommended: keep* jed's syntactic split (a name is an
   aggregate's or a function's, never both; extensibility.md §4.2.3).
 - **D11. New operator symbols.** *Recommended: keep them grammar-owned.* A symbol is lexed and has a
@@ -466,8 +494,11 @@ cost unless it says so. Benchmarks per layout-classes' bar.
 5. **Casts and types** (§3.5, §3.6 items 1–3 and 5): the role list in `scalars.toml` (D6);
    preloaded types and casts through `RegisterType` and `RegisterCast` naming engine kernels, role
    types first; one registry seeded by `registerBuiltins`; the non-role `scalarType` members
-   retired one type at a time; D9, with compare.toml's `[[comparable]]` rows derived from the
-   implicit casts or cross-checked against them (D8).
+   retired one type at a time; D9's one algorithm (categories and preferred flags on every type,
+   coercion costs on implicit casts, `func_select_candidate` and `select_common_type`), with
+   compare.toml's `[[promotion]]`, `[[comparable]]` and value `[[arg_coercion]]` rows derived and the
+   pairwise verify.rb cross-check proving the corpus unchanged (D8, D9). functions.md §9.1,
+   arg-coercion.md and host-types.md §2.4 and §6.2 change with it.
 6. **Functions and operators through the registry**: catalog.toml codegen emits `registerBuiltins`
    calls instead of resolver tables; resolution reads only the registry (D1); dedicated resolvers
    become resolver hooks (§3.1 item 7), then retire one by one as step 3's language covers them.
@@ -482,3 +513,6 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    environment's host registrations (the CLI's `\df` equivalent).
 3. Whether a host may claim the `float*`, `decimal` and `interval` layout classes before §3.6 item 1
    gives them registrable codecs (layout-classes §14 item 5 defers them).
+4. Whether to take PostgreSQL's preferred types in more categories after D9 (`timestamptz` in `D`,
+   and `decimal` rather than `f64` in `N`, keeping arg-coercion.md §6's stance), so `abs(NULL)` and
+   `date_trunc('day', $1)` resolve instead of `42725`. A behavior change, decided on its own.
