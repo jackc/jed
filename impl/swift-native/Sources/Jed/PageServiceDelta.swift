@@ -90,6 +90,10 @@ internal struct ServiceIncomingDelta {
                   try PageEnvelope.readU32(page.bytes, at: 12) == PageEnvelope.checksum(page.bytes, at: 12) else {
                 throw PageServiceProtocol.violation("body type or checksum is invalid")
             }
+            // Every page a delta sends is one its own commit wrote (README §3.5).
+            guard UInt16(page.bytes[2]) << 8 | UInt16(page.bytes[3]) == UInt16(truncatingIfNeeded: meta.txid) else {
+                throw PageServiceProtocol.violation("body page stamp does not match the commit")
+            }
         }
         received.insert(page.index)
     }

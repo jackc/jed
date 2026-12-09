@@ -116,6 +116,7 @@ import Darwin
         defer { try? database.close() }
         var reader: Session?, writer: Session?
         defer { reader?.close(); writer?.close() }
+        let events = RecordedEvents()
         ready()
         var input = CommandInput()
         while let line = try input.next() {
@@ -160,6 +161,18 @@ import Darwin
                     try database.setMaxStorageBytes(SQLText("main"), limit)
                 case "STORAGE_BYTES": value = String(database.storageBytes)
                 case "TXID": value = String(database.version)
+                // Change notifications (change-notifications.md): DATA_VERSION [database],
+                // COMMIT_HOOK installs a recording hook, COMMIT_EVENTS returns and
+                // clears its events, COMMIT_EVENTS_WAIT n first waits (at most 10 s)
+                // for n events, which another process's commit delivers on a thread.
+                case "DATA_VERSION": value = String(try database.dataVersion(argument.isEmpty ? "main" : argument))
+                case "COMMIT_HOOK": database.setCommitHook { events.append($0) }
+                case "COMMIT_EVENTS": value = events.take()
+                case "COMMIT_EVENTS_WAIT":
+                    guard let want = Int(argument) else { throw JedError("22023", "invalid COMMIT_EVENTS_WAIT count") }
+                    let deadline = Date().addingTimeInterval(10)
+                    while events.count < want, Date() < deadline { Thread.sleep(forTimeInterval: 0.005) }
+                    value = events.take()
                 case "PAGE_COUNT": value = String(try DatabaseTooling.pageCount(database))
                 case "ROLE": value = try DatabaseTooling.role(database, attachment: argument)
                 case "HANGUP_NEXT_ACK": try DatabaseTooling.hangUpNextAcknowledgement(database)
@@ -250,5 +263,23 @@ private struct CommandInput {
             guard count >= 0 else { throw JedError("58030", "read actor command failed") }
             if count == 0 { eof = true } else { buffer.append(contentsOf: bytes.prefix(count)) }
         }
+    }
+}
+
+/// The recording commit hook's events, rendered as the process corpus spells
+/// them: `database txid tables[ schema]`, tables comma-separated, `-` for none,
+/// `?` for unknown.
+private final class RecordedEvents: @unchecked Sendable {
+    private let lock = NSLock()
+    private var rendered: [String] = []
+    var count: Int { lock.lock(); defer { lock.unlock() }; return rendered.count }
+    func append(_ event: CommitEvent) {
+        let tables = event.tables.map { $0.isEmpty ? "-" : $0.joined(separator: ",") } ?? "?"
+        let line = "\(event.database) \(event.txid) \(tables)\(event.schemaChanged ? " schema" : "")"
+        lock.lock(); rendered.append(line); lock.unlock()
+    }
+    func take() -> String {
+        lock.lock(); defer { lock.unlock() }
+        let value = rendered.joined(separator: "; "); rendered = []; return value
     }
 }

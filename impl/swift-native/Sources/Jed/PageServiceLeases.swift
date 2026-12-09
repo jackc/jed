@@ -39,8 +39,9 @@ internal final class ServiceWriterLease: Sendable {
         return delta
     }
     func write(_ page: StoredPage) throws { try core.serviceWritePage(self, page: page) }
-    func finish(_ delta: ServiceIncomingDelta, entropy: KeyEntropy?) throws -> UInt64 {
-        try core.serviceFinishDelta(self, delta: delta, entropy: entropy)
+    func finish(_ delta: ServiceIncomingDelta, entropy: KeyEntropy?, summary: CommitTableSet = .unknown,
+                committer: UInt64 = 0) throws -> (txid: UInt64, queued: [ServiceNoticeQueue]) {
+        try core.serviceFinishDelta(self, delta: delta, entropy: entropy, summary: summary, committer: committer)
     }
     /// Release only the writer's read pin after acknowledgement; retain its
     /// exclusive token through cap flushing and at most one maintenance commit.

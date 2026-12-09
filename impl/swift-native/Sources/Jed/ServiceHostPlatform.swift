@@ -28,6 +28,9 @@ internal protocol ServiceHostPlatform: AnyObject, Sendable {
     var pid: UInt32 { get }
     var backgroundElection: Bool { get }
     var ownerTimers: Bool { get }
+    /// The owner writes commit notices on the publishing thread, in
+    /// connection-id order (the deterministic simulator, README §3.8).
+    var inlineNotices: Bool { get }
     func incarnation() throws -> [UInt8]
     func dispatch(_ body: @escaping @Sendable () -> Void)
     func claim(_ path: String) throws -> any ServicePathClaim
@@ -43,6 +46,9 @@ internal protocol ServiceHostPlatform: AnyObject, Sendable {
     func now() -> Int64
     func pause()
     func scratch(sealed: Bool, random: any RandomSource) -> any ScratchFileHost
+}
+extension ServiceHostPlatform {
+    var inlineNotices: Bool { false }
 }
 
 extension FilePathClaim: ServicePathClaim {}
@@ -64,6 +70,7 @@ internal final class NativeServiceHostPlatform: ServiceHostPlatform, Sendable {
     var pid: UInt32 { UInt32(getpid()) }
     var backgroundElection: Bool { true }
     var ownerTimers: Bool { true }
+    var inlineNotices: Bool { false }
     func incarnation() throws -> [UInt8] { try OSRandomSource().bytes(count: 16) }
     func dispatch(_ body: @escaping @Sendable () -> Void) { Thread.detachNewThread(body) }
     func claim(_ path: String) throws -> any ServicePathClaim { try FilePathClaim.acquire(path) }

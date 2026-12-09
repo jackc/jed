@@ -204,3 +204,61 @@ extension SimRunner {
         emit("maintenance", (domain.name == "main" ? "" : ",\"db\":" + SimText.quote(domain.name)) + ",\"version\":\(version)")
     }
 }
+
+/// One simulated process's commit events, recorded by its hook on whichever
+/// thread delivers them.
+internal final class SimCommitEvents: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [CommitEvent] = []
+    var told: [String: UInt64] = [:]
+    func append(_ event: CommitEvent) { lock.lock(); events.append(event); lock.unlock() }
+    func take() -> [CommitEvent] { lock.lock(); defer { lock.unlock() }; let taken = events; events = []; return taken }
+}
+
+extension SimRunner {
+    /// The notification oracle (change-notifications.md §2.3): each process's
+    /// events name, per database, strictly increasing versions, none past the
+    /// newest attempted. Another process's events arrive on a thread of their
+    /// own, so a step's events may be checked at a later step.
+    func checkCommitEvents() throws {
+        for process in processes.keys.sorted() {
+            guard let recorder = events[process] else { continue }
+            for event in recorder.take() {
+                let last = recorder.told[event.database, default: 0]
+                guard event.txid > last else {
+                    throw SimViolation("p\(process) was told of version \(event.txid) of \(event.database) after version \(last)")
+                }
+                recorder.told[event.database] = event.txid
+                if let domain = domains[event.database], event.txid > domain.attempted {
+                    throw SimViolation("p\(process) was told of version \(event.txid) of \(event.database), which was never attempted (latest attempted \(domain.attempted))")
+                }
+            }
+        }
+    }
+    /// Main's owner revokes every write transaction a page client holds, as
+    /// its idle timeout would (page-service.md §11.1; owner timers are off).
+    /// Armed with `commit`, it fires inside the next page-client commit after
+    /// its plan. Otherwise every page client's pool is emptied, so the revoked
+    /// client's next page read reaches the owner (README §3.5) in every core.
+    func revoke(commit: Bool) throws {
+        #if os(Linux)
+        let main = domains["main"]!
+        guard service, let owner = ownerProcess(main),
+              let server = (try? handle(main, process: owner)).flatMap({ ($0.host as? ServiceDatabaseHost)?.toolingOwner }) else {
+            emit("revoke", ",\"skip\":true"); return
+        }
+        if commit {
+            PageServiceClient.commitPlanned.withLock { $0 = { server.revokeWriters() } }
+            emit("revoke", ",\"at\":\"commit\""); return
+        }
+        server.revokeWriters()
+        for process in processes.keys.sorted() {
+            guard let database = processes[process], (database.host as? ServiceDatabaseHost)?.toolingRole == "client" else { continue }
+            database.core.storage.pool.invalidateAll()
+        }
+        try settleNetwork(); emit("revoke")
+        #else
+        emit("revoke", ",\"skip\":true")
+        #endif
+    }
+}

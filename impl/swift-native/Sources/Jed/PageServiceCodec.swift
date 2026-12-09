@@ -1,11 +1,13 @@
 import Foundation
 
-/// Handwritten protocol-v1 codec from spec/pageservice/messages.toml and README.
+/// Handwritten protocol-v2 codec from spec/pageservice/messages.toml and README.
 /// Frame limits are checked before body allocation; list counts are bounded by
 /// bytes remaining before collection storage is reserved. Semantic state-machine
 /// checks (pins, versions, reserved flag bits) belong to the owner/client.
 internal enum PageServiceProtocol {
-    static let version: UInt16 = 1
+    static let version: UInt16 = 2
+    /// A watcher's unwritten notices fold past this many (README §3.8).
+    static let maxQueuedNotices = 256
     static let maxFrameLength = 16_777_216
     static let maxReadPages = 1024
     static let maxInvalidationEntries = 65_536
@@ -68,10 +70,11 @@ internal enum ServiceMessage: Sendable {
     case beginWrite(ServiceCachePoint, timeout: UInt64, flags: UInt8)
     case commitBegin(ServiceCommitBegin)
     case commitPages([StoredPage])
-    case commitEnd
+    case commitEnd(CommitTableSet)
     case abort
     case commitStatus(txid: UInt64, digest: UInt64)
     case requestOwnership
+    case watchCommits(flags: UInt8)
     case helloOK(ServiceHelloReply)
     case readBegun(ServiceReadReply)
     case pages([[UInt8]])
@@ -79,6 +82,8 @@ internal enum ServiceMessage: Sendable {
     case committed(UInt64)
     case commitStatusReply(UInt8)
     case ownershipReply(UInt8)
+    case commitsWatched(UInt64)
+    case commitNotice(txid: UInt64, set: CommitTableSet)
     case notice(kind: UInt8, connection: UInt64)
     case error(code: String, message: String, detail: String, flags: UInt8)
 
@@ -95,6 +100,7 @@ internal enum ServiceMessage: Sendable {
         case .abort: 0x09
         case .commitStatus: 0x0a
         case .requestOwnership: 0x0b
+        case .watchCommits: 0x0e
         case .helloOK: 0x41
         case .readBegun: 0x42
         case .pages: 0x43
@@ -102,6 +108,8 @@ internal enum ServiceMessage: Sendable {
         case .committed: 0x48
         case .commitStatusReply: 0x4a
         case .ownershipReply: 0x4b
+        case .commitsWatched: 0x4e
+        case .commitNotice: 0x7d
         case .notice: 0x7e
         case .error: 0x7f
         }
@@ -129,7 +137,11 @@ internal struct ServiceFrame: Sendable {
         case .commitBegin(let value):
             try body.u64(value.txid); try body.page(value.meta); try body.indexedPages(value.manifest)
         case .commitPages(let pages): try body.indexedPages(pages)
-        case .commitEnd, .abort, .requestOwnership: break
+        case .commitEnd(let set): try body.u8(set.flags); try body.strings(set.tables)
+        case .abort, .requestOwnership: break
+        case .watchCommits(let flags): try body.u8(flags)
+        case .commitsWatched(let txid): try body.u64(txid)
+        case .commitNotice(let txid, let set): try body.u64(txid); try body.u8(set.flags); try body.strings(set.tables)
         case .commitStatus(let txid, let digest): try body.u64(txid); try body.u64(digest)
         case .helloOK(let value):
             try body.u16(value.protocolVersion); try body.u16(value.format); try body.u32(value.pageSize)
@@ -172,10 +184,11 @@ internal struct ServiceFrame: Sendable {
             case 0x06:
                 message = .commitBegin(try ServiceCommitBegin(txid: body.u64(), meta: body.page(), manifest: body.indexedPages()))
             case 0x07: message = .commitPages(try body.indexedPages())
-            case 0x08: message = .commitEnd
+            case 0x08: message = .commitEnd(try CommitTableSet(flags: body.u8(), tables: body.strings()))
             case 0x09: message = .abort
             case 0x0a: message = try .commitStatus(txid: body.u64(), digest: body.u64())
             case 0x0b: message = .requestOwnership
+            case 0x0e: message = .watchCommits(flags: try body.u8())
             case 0x41:
                 message = .helloOK(try ServiceHelloReply(protocolVersion: body.u16(), format: body.u16(), pageSize: body.u32(),
                     connection: body.u64(), flags: body.u8(), maxReadPages: body.u32()))
@@ -189,6 +202,8 @@ internal struct ServiceFrame: Sendable {
             case 0x48: message = .committed(try body.u64())
             case 0x4a: message = .commitStatusReply(try body.u8())
             case 0x4b: message = .ownershipReply(try body.u8())
+            case 0x4e: message = .commitsWatched(try body.u64())
+            case 0x7d: message = try .commitNotice(txid: body.u64(), set: CommitTableSet(flags: body.u8(), tables: body.strings()))
             case 0x7e: message = try .notice(kind: body.u8(), connection: body.u64())
             case 0x7f:
                 let state = String(decoding: try body.reader.take(5), as: UTF8.self)
@@ -221,6 +236,12 @@ private struct ServiceWireReader {
         let count = try u32(), bytes = try reader.take(Int(count))
         guard let value = String(bytes: bytes, encoding: .utf8) else { throw PageServiceProtocol.violation("invalid UTF-8") }
         return value
+    }
+    mutating func strings() throws -> [String] {
+        let count = try count(itemBytes: 4)
+        var values: [String] = []; values.reserveCapacity(count)
+        for _ in 0..<count { values.append(try string()) }
+        return values
     }
     mutating func point() throws -> ServiceCachePoint {
         try ServiceCachePoint(incarnation: Array(reader.take(16)), txid: u64())
@@ -293,6 +314,10 @@ private struct ServiceWireWriter {
             throw PageServiceProtocol.violation("encoded string exceeds frame limit")
         }
         try u32(UInt32(value.utf8.count)); try append(Array(value.utf8))
+    }
+    mutating func strings(_ values: [String]) throws {
+        try listCount(values.count, bytesPerItem: 4)
+        for value in values { try string(value) }
     }
     mutating func point(_ value: ServiceCachePoint) throws {
         guard value.incarnation.count == 16 else { throw PageServiceProtocol.violation("invalid incarnation length") }

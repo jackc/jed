@@ -43,6 +43,10 @@ final class PageServiceCodecTests: XCTestCase {
         try ServiceReadReply(point: point(row), invalidate: u8(row, "invalidate"),
             indices: indices(value(row, "indices")), meta: page(value(row, "meta"), size: size))
     }
+    private func tableSet(_ row: [String: Any]) throws -> CommitTableSet {
+        let text = try value(row, "tables")
+        return CommitTableSet(flags: try u8(row, "flags"), tables: text.isEmpty ? [] : text.split(separator: ",").map(String.init))
+    }
     private func message(_ row: [String: Any], size: Int) throws -> ServiceMessage {
         switch try XCTUnwrap(row["message"] as? String) {
         case "hello":
@@ -58,7 +62,10 @@ final class PageServiceCodecTests: XCTestCase {
         case "begin_write": return try .beginWrite(point(row, txid: "last_txid"), timeout: u64(row, "lock_timeout_ms"), flags: u8(row, "flags"))
         case "commit_begin": return .commitBegin(try ServiceCommitBegin(txid: u64(row, "txid"), meta: page(value(row, "meta"), size: size), manifest: indexed(value(row, "manifest_pages"), size: size)))
         case "commit_pages": return .commitPages(try indexed(value(row, "pages"), size: size))
-        case "commit_end": return .commitEnd
+        case "commit_end": return .commitEnd(try tableSet(row))
+        case "watch_commits": return .watchCommits(flags: try u8(row, "flags"))
+        case "commits_watched": return .commitsWatched(try u64(row, "txid"))
+        case "commit_notice": return .commitNotice(txid: try u64(row, "txid"), set: try tableSet(row))
         case "abort": return .abort
         case "commit_status": return try .commitStatus(txid: u64(row, "txid"), digest: u64(row, "digest"))
         case "request_ownership": return .requestOwnership

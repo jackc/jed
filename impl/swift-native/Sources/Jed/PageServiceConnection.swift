@@ -40,7 +40,19 @@ internal final class PageServiceConnection: Sendable {
         var next: UInt32 = 2
         var waiting: [UInt32: ServiceReply] = [:]
         var failure: JedError?
+        /// This client's own commits awaiting `committed`, with their table sets.
+        var ownCommits: [UInt32: (txid: UInt64, set: CommitTableSet)] = [:]
+        /// watch_commits requests awaiting their reply: on, and whether a
+        /// reconnect's gap is reported.
+        var watchRequests: [UInt32: (on: Bool, gap: Bool)] = [:]
     }
+    private static let tokens = Atomic<UInt64>(0)
+    /// This connection's identity as a notifier's watcher.
+    let token = PageServiceConnection.tokens.wrappingAdd(1, ordering: .relaxed).newValue
+    /// The handle notifier this connection reports main's commits to.
+    private let notifierLink = Mutex<CommitNotifier?>(nil)
+    func link(_ notifier: CommitNotifier?) { notifierLink.withLock { $0 = notifier } }
+    private var notifier: CommitNotifier? { notifierLink.withLock { $0 } }
     let hello: ServiceHelloReply
     private let socket: any ServiceFrameTransport
     private let state = Mutex(State())
@@ -93,7 +105,8 @@ internal final class PageServiceConnection: Sendable {
     }
     var isClosed: Bool { state.withLock { $0.failure != nil } }
 
-    private func issue(_ message: ServiceMessage, reply: Bool) throws -> ServiceReply? {
+    private func issue(_ message: ServiceMessage, reply: Bool,
+                       tag: ((inout State, UInt32) -> Void)? = nil) throws -> ServiceReply? {
         // The caller holds outbound until the frame has reached the stream.
         let waiter = reply ? ServiceReply() : nil
         let request = try state.withLock { state -> UInt32 in
@@ -102,6 +115,7 @@ internal final class PageServiceConnection: Sendable {
             state.next = request == UInt32.max ? 1 : request + 1
             guard state.waiting[request] == nil else { throw JedError("54000", "page-service request id space exhausted") }
             if let waiter { state.waiting[request] = waiter }
+            tag?(&state, request)
             return request
         }
         do { try socket.send(ServiceFrame(request: request, message: message), pageSize: Int(hello.pageSize)) }
@@ -121,7 +135,8 @@ internal final class PageServiceConnection: Sendable {
     /// No request may interleave with a delta. The caller knows whether a lost
     /// connection happened before the complete end frame, which chooses ordinary
     /// failure versus commit-status resolution.
-    func sendCommit(_ begin: ServiceCommitBegin, body: [StoredPage], endSent: inout Bool) throws -> ServiceReply {
+    func sendCommit(_ begin: ServiceCommitBegin, body: [StoredPage], summary: CommitTableSet = .unknown,
+                    endSent: inout Bool) throws -> ServiceReply {
         outbound.lock(); defer { outbound.unlock() }
         endSent = false
         // Refuse an oversized manifest before emitting any commit frame.
@@ -138,9 +153,30 @@ internal final class PageServiceConnection: Sendable {
             let last = min(ordered.count, index + capacity)
             _ = try issue(.commitPages(Array(ordered[index..<last])), reply: false); index = last
         }
-        let reply = try issue(.commitEnd, reply: true)!
+        // The reply is queued to the notifier as it is read, before any later
+        // notice (change-notifications.md §4).
+        let reply = try issue(.commitEnd(summary), reply: true) { state, request in
+            state.ownCommits[request] = (begin.txid, summary)
+        }!
         endSent = true
         return reply
+    }
+    /// Starts (on) or stops the owner's commit notices (README §3.8). The
+    /// receive loop starts the notifier's watch as the reply arrives, in stream
+    /// order; `reportGap` reports the commits missed before it (a reconnect).
+    @discardableResult func watchCommits(on: Bool, reportGap: Bool) throws -> UInt64 {
+        let waiter: ServiceReply
+        do {
+            outbound.lock(); defer { outbound.unlock() }
+            waiter = try issue(.watchCommits(flags: on ? 1 : 0), reply: true) { state, request in
+                state.watchRequests[request] = (on, reportGap)
+            }!
+        }
+        if !on { notifier?.watchEnded(by: token) }
+        guard case .commitsWatched(let txid) = try waiter.wait() else {
+            throw PageServiceProtocol.violation("unexpected reply to watch_commits")
+        }
+        return txid
     }
     private static func connectionError(_ error: any Error) -> JedError {
         if let error = error as? JedError { return error }
@@ -153,7 +189,24 @@ internal final class PageServiceConnection: Sendable {
                 if frame.request == 0, case .notice(let kind, let connection) = frame.message {
                     notice(kind, connection); continue
                 }
-                let waiter = state.withLock { $0.waiting.removeValue(forKey: frame.request) }
+                if frame.request == 0, case .commitNotice(let txid, let set) = frame.message {
+                    try set.validate()
+                    if let notifier { notifier.foreign("main", txid: txid, set: set); notifier.deliverAsync() }
+                    continue
+                }
+                let (waiter, own, watch) = state.withLock { state in
+                    (state.waiting.removeValue(forKey: frame.request), state.ownCommits.removeValue(forKey: frame.request),
+                     state.watchRequests.removeValue(forKey: frame.request))
+                }
+                if let notifier {
+                    if let own, case .committed(let txid) = frame.message, txid == own.txid {
+                        notifier.foreign("main", txid: txid, set: own.set)
+                    }
+                    if let watch, watch.on, case .commitsWatched(let txid) = frame.message {
+                        notifier.watchStarted(txid: txid, reportGap: watch.gap, connection: token)
+                        notifier.deliverAsync()
+                    }
+                }
                 if case .error(let code, let message, let detail, let flags) = frame.message {
                     var error = JedError(code, message); error.detail = detail.isEmpty ? nil : detail
                     waiter?.finish(.failure(error))
@@ -175,6 +228,7 @@ internal final class PageServiceConnection: Sendable {
             return waiting
         }
         guard let waiting else { return }
+        notifier?.watchEnded(by: token)
         for waiter in waiting { waiter.finish(.failure(error)) }
         socket.close()
         // Notification may initiate re-election, which must not recursively

@@ -24,7 +24,7 @@ unless cores.include?("swift-native") && cores.uniq == cores && (cores - allowed
 end
 corpus = File.join(SwiftNativeTasks::PACKAGE, "Tools/Fixtures/Process")
 scenarios = Dir.glob("*.process.toml", base: corpus).sort
-abort "frozen process inventory must contain 31 scenarios" unless scenarios.length == 31
+abort "frozen process inventory must contain 34 scenarios" unless scenarios.length == 34
 filter = ENV["JED_PROCESS_FILTER"]
 selected = scenarios.select { filter.nil? || _1.include?(filter) }
 abort "JED_PROCESS_FILTER selects no frozen scenario" if selected.empty?

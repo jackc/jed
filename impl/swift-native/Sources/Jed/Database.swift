@@ -89,7 +89,36 @@ public final class Database: Sendable {
         try checkOpen()
         try HostScope.with(environment) { try domains.attach(name, source: source, readOnly: readOnly, main: self) }
     }
-    public func detach(_ name: SQLText) throws { try checkOpen(); try domains.detach(name) }
+    public func detach(_ name: SQLText) throws { try checkOpen(); try domains.detach(name, main: self) }
+    /// The txid of the newest commit to `database` (`main` or an attachment's
+    /// name) this handle can see now, after catching up with other processes
+    /// as a read begin does (change-notifications.md §1). It delivers queued
+    /// commit events first. `temp` or an unattached name is 42704.
+    public func dataVersion(_ database: String = "main") throws -> UInt64 {
+        try checkOpen()
+        let name = try SQLText(database)
+        let bundle = try domains.read(main: self)
+        let txid = bundle.domains.snapshots[name]?.txid
+        bundle.close()
+        try core.notifier.deliver()
+        guard name != DomainNames.temporary, let txid else {
+            throw JedError("42704", "database \"\(database)\" is not attached")
+        }
+        return txid
+    }
+    /// Installs, replaces or removes (nil) the handle's commit hook
+    /// (change-notifications.md §2). After each commit it receives one event
+    /// per database the commit changed, in commit order, with no engine lock
+    /// held; it may use the handle. A new hook is told of later commits only;
+    /// removing it discards undelivered events. A page client watches its
+    /// owner's commits while it has a hook, and hears of them while idle.
+    public func setCommitHook(_ hook: (@Sendable (CommitEvent) throws -> Void)?) {
+        core.notifier.setHook(hook, current: domains.committedVersions(main: self))
+        #if os(Linux)
+        // Best effort: a lost connection watches again when it reconnects.
+        if let connection = core.serviceConnection { _ = try? connection.watchCommits(on: hook != nil, reportGap: false) }
+        #endif
+    }
     public func setMaxStorageBytes(_ name: SQLText, _ limit: Int64) throws {
         try checkOpen()
         guard limit >= 0 else { throw JedError("22023", "negative storage limit") }
@@ -321,6 +350,13 @@ public final class Session {
     }
     public func commit() throws {
         try HostScope.with(settings.environment) { try commitScoped() }
+        try deliverCommitEvents()
+    }
+    /// Delivers queued commit events (change-notifications.md §2.3), unless
+    /// this session holds the writer gate: the block's end delivers them.
+    private func deliverCommitEvents() throws {
+        guard transaction?.writer == nil else { return }
+        try database.core.notifier.deliver()
     }
     private func commitScoped() throws {
         try checkOpen()
@@ -340,6 +376,7 @@ public final class Session {
         guard !scoped else { throw JedError("2D000", "cannot end a scoped transaction") }
         if let active = transaction { sequenceHistory = active.savedSequences; active.close() }
         transaction = nil
+        try deliverCommitEvents()
     }
     public func view<T>(_ body: (Session) throws -> T) throws -> T { try withTransaction(writable: false, body) }
     public func update<T>(_ body: (Session) throws -> T) throws -> T { try withTransaction(writable: true, body) }
@@ -375,6 +412,7 @@ public final class Session {
             try queryPreparedScoped(prepared, parameters: parameters, cancellation: cancellation)
         }
         rows.environment = environment
+        do { try deliverCommitEvents() } catch { rows.close(); throw error }
         return rows
     }
     private func queryPreparedScoped(_ prepared: PreparedStatement, parameters: [SQLValue],

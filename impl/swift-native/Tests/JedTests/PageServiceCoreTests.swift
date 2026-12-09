@@ -28,7 +28,7 @@ final class PageServiceCoreTests: XCTestCase {
             try incoming.receive(page)
             try lease.write(page)
         }
-        return try lease.finish(incoming, entropy: entropy)
+        return try lease.finish(incoming, entropy: entropy).txid
     }
     func testForeignCommitPublishesMetadataBeforeSQLAdoptionAndPreservesOldPin() throws {
         let (core, random) = try setup(), before = try core.beginRead()

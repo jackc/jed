@@ -94,10 +94,12 @@ internal final class DatabaseDomains: @unchecked Sendable {
             try withPublication {
                 try checkOpen()
                 attachments[name] = AttachedDomain(database: database, readOnly: readOnly)
+                // Reported from its txid at attach (change-notifications.md §2.3).
+                main.core.notifier.attached(name.description, txid: database.core.version)
             }
         } catch { try? database.close(); throw error }
     }
-    func detach(_ name: SQLText) throws {
+    func detach(_ name: SQLText, main: Database) throws {
         let token = try writer.acquire(wait: false)
         defer { writer.release(token) }
         try withPublication {
@@ -114,6 +116,13 @@ internal final class DatabaseDomains: @unchecked Sendable {
                 throw error
             }
             attachments.removeValue(forKey: name)
+            main.core.notifier.detached(name.description)
+        }
+    }
+    /// Every attached database's committed txid, main first, for a new hook.
+    func committedVersions(main: Database) -> [(String, UInt64)] {
+        withPublication {
+            [("main", main.core.version)] + attachments.keys.sorted().map { ($0.description, attachments[$0]!.database.core.version) }
         }
     }
     func read(main: Database) throws -> DomainReadBundle {
@@ -126,8 +135,10 @@ internal final class DatabaseDomains: @unchecked Sendable {
                 pins.append((DomainNames.main, try main.core.beginRead()))
                 if !attachments.isEmpty {
                     for name in attachments.keys.sorted() { pins.append((name, try attachments[name]!.database.core.beginRead())) }
-                    pins.sort { $0.name < $1.name }
                 }
+                // Commits this handle did not make (change-notifications.md §2.2).
+                main.core.notifier.observed(pins.map { ($0.name.description, $0.pin.snapshot.txid) })
+                if pins.count > 1 { pins.sort { $0.name < $1.name } }
                 return DomainReadBundle(ordered: pins, database: main)
             } catch { for entry in pins { entry.pin.close() }; throw error }
         }
@@ -213,6 +224,15 @@ internal final class DatabaseDomains: @unchecked Sendable {
                 for name in handles.keys.sorted() where handles[name]!.readOnly {
                     reads[name] = try handles[name]!.database.core.beginRead()
                 }
+            }
+            // A writer observes its base before it commits on top of it.
+            if main.core.notifier.enabled {
+                let names = handles.keys.sorted { lhs, rhs in
+                    lhs == DomainNames.main || (rhs != DomainNames.main && lhs < rhs)
+                }
+                main.core.notifier.observed(names.map { name in
+                    (name.description, leases[name]?.snapshot.txid ?? reads[name]!.snapshot.txid)
+                })
             }
             return DomainWriteBundle(handles: handles, leases: leases, reads: reads,
                 release: { self.writer.release(token) })
@@ -302,8 +322,29 @@ internal final class DomainWriteBundle {
             return DomainCommitParticipant(name: name, lease: leases[name]!, working: working.snapshots[name]!,
                 policy: policy, entropy: database.keyEntropy, synchronous: synchronous)
         }
+        // The commit hook's table sets (change-notifications.md §4), main's
+        // also for a page client's commit_end and a serving owner's notices.
+        let mainCore = handles[DomainNames.main]!.database.core, notifier = mainCore.notifier
+        var events: [PendingCommitEvent] = []
+        for name in leases.keys.sorted(by: { lhs, rhs in
+            lhs == DomainNames.main || (rhs != DomainNames.main && Array(lhs.utf8).lexicographicallyPrecedes(Array(rhs.utf8)))
+        }) {
+            let lease = leases[name]!, current = working.snapshots[name]!
+            guard name == DomainNames.main ? lease.wantsTableSet : notifier.enabled,
+                  current.hasChanges(comparedTo: lease.snapshot) else { continue }
+            let event = current.pendingEvent(name.description, base: lease.snapshot)
+            if name == DomainNames.main { lease.summary = CommitTableSet(event) }
+            if notifier.enabled { events.append(event) }
+        }
+        defer { leases[DomainNames.main]?.summary = nil }
         let group = try DomainCommitGroup.prepare(participants + additional)
-        try domains.withPublication { _ = try group.commit() }
+        try domains.withPublication {
+            let published = try group.commit()
+            // Queued once durable, inside the publication boundary every
+            // observing begin takes, so no begin reports them first.
+            let durable = events.filter { published[SQLText(validatedUTF8: Array($0.database.utf8))] != nil }
+            notifier.committed(durable, txids: durable.map { published[SQLText(validatedUTF8: Array($0.database.utf8))]!.txid })
+        }
     }
     func close() {
         guard !closed else { return }; closed = true

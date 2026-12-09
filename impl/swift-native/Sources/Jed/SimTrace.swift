@@ -102,6 +102,10 @@ internal struct SimTrace: Sendable {
                 try require(["page_identical", "compacted"].contains(fields[1]), "invalid backup form")
                 step.mode = fields[1]; step.process = fields.count == 3 ? try process(fields[2]) : -1
             case "check", "reopen", "tick": try require(fields.count == 1, "unexpected step argument")
+            case "revoke":
+                // revoke: now; revoke commit: inside the next page client's commit, after its plan.
+                try require(fields.count == 1 || fields.count == 2 && fields[1] == "commit", "revoke [commit]")
+                if fields.count == 2 { step.mode = fields[1] }
             default: throw invalid("unknown operation \(step.kind)")
             }
             steps.append(step)

@@ -91,6 +91,9 @@ private final class BorrowedWriterRole: SnapshotRole {
 /// SQL/session state and attachment routing stay above this storage identity.
 internal final class DatabaseCore: Sendable {
     let planIdentity = StorageRevision()
+    /// The handle's change notifications when this is its main domain
+    /// (change-notifications.md §4).
+    let notifier = CommitNotifier()
     struct Registry: Sendable {
         var storage: StorageDomain
         var snapshot: DomainSnapshot
@@ -101,6 +104,8 @@ internal final class DatabaseCore: Sendable {
         var sqlReady = true
         var remote: (any DatabaseRemote)?
         var pins: [UInt64: Int] = [:]
+        /// Serving connections watching commits, by connection id (README §3.8).
+        var watchers: [UInt64: ServiceNoticeQueue] = [:]
     }
     var storage: StorageDomain { registry.withLock { $0.storage } }
     private let registry: Mutex<Registry>
@@ -282,14 +287,49 @@ internal final class DatabaseCore: Sendable {
             return result
         }
     }
-    fileprivate func publish(_ snapshot: DomainSnapshot, epoch: StorageRevision, written: [UInt32] = []) {
-        registry.withLock { state in
-            guard state.epoch === epoch else { return }
+    fileprivate func publish(_ snapshot: DomainSnapshot, epoch: StorageRevision, written: [UInt32] = [],
+                             summary: CommitTableSet? = nil) {
+        let queued = registry.withLock { state -> [ServiceNoticeQueue] in
+            guard state.epoch === epoch else { return [] }
             state.snapshot = snapshot; state.meta = state.storage.pager.selected
             state.history?.publish(txid: state.meta.meta.txid, digest: PageServiceHistory.digest(state.meta),
                 indices: written)
+            // A serving owner's own commit is noticed to every watcher as it is
+            // published, under the lock that pins (README §3.8). A commit with
+            // no table set is maintenance, which no one reports.
+            guard let summary, state.history != nil else { return [] }
+            return Self.notify(&state, txid: state.meta.meta.txid, set: summary, except: 0)
+        }
+        for queue in queued { queue.wake() }
+    }
+    /// Queues commit `txid`'s notice on every watcher but `except`, in
+    /// connection-id order, under the registry lock that pins.
+    private static func notify(_ state: inout Registry, txid: UInt64, set: CommitTableSet, except: UInt64) -> [ServiceNoticeQueue] {
+        var queued: [ServiceNoticeQueue] = []
+        for id in state.watchers.keys.sorted() where id != except {
+            state.watchers[id]!.push(txid: txid, set: set); queued.append(state.watchers[id]!)
+        }
+        return queued
+    }
+    /// Starts or stops a serving connection's watch; returns the published
+    /// version it takes effect at.
+    func serviceWatch(_ queue: ServiceNoticeQueue, on: Bool) throws -> UInt64 {
+        try registry.withLock { state in
+            guard state.history != nil else { throw PageServiceProtocol.violation("watch_commits on an owner that does not serve") }
+            if on { state.watchers[queue.connection] = queue }
+            else { state.watchers.removeValue(forKey: queue.connection); queue.clear() }
+            return state.meta.meta.txid
         }
     }
+    func serviceUnwatch(_ connection: UInt64) {
+        registry.withLock { _ = $0.watchers.removeValue(forKey: connection) }
+    }
+    var isServing: Bool { registry.withLock { $0.history != nil } }
+    var isRemote: Bool { remote != nil }
+    #if os(Linux)
+    /// The page-service connection when this domain is a page client.
+    var serviceConnection: PageServiceConnection? { (remote as? PageServiceClient)?.connection }
+    #endif
     fileprivate func releaseWriter(_ token: StorageRevision) { writer.release(token) }
     func adoptRemote(_ selected: ValidatedMeta, remote role: any DatabaseRemote) throws -> DomainSnapshot {
         try registry.withLock { state in
@@ -362,7 +402,7 @@ internal final class DatabaseCore: Sendable {
             state.history = try PageServiceHistory(incarnation: incarnation, initial: state.meta, predecessor: predecessor)
         }
     }
-    func stopService() { registry.withLock { $0.history = nil } }
+    func stopService() { registry.withLock { $0.history = nil; $0.watchers = [:] } }
     private func serviceAnswer(_ point: ServiceCachePoint, state: Registry) throws -> ServiceReadReply {
         guard let history = state.history else { throw JedError("08006", "page service is not active") }
         return history.answer(point, selected: state.meta)
@@ -437,6 +477,8 @@ internal final class DatabaseCore: Sendable {
                       state.meta.meta.txid == plan.pages.baseTxid else { return }
                 let committed = try domain.persist(plan, synchronous: synchronous)
                 state.snapshot = committed; state.meta = domain.pager.selected; state.sqlReady = false
+                // The maintenance commit is reported by no one (change-notifications.md §2.2).
+                notifier.advanced("main", txid: state.meta.meta.txid)
                 let written = plan.pages.body.map(\.index) + plan.pages.manifest.pages.map(\.pageIndex)
                 state.history?.publish(txid: state.meta.meta.txid,
                     digest: PageServiceHistory.digest(state.meta), indices: written)
@@ -473,21 +515,27 @@ internal final class DatabaseCore: Sendable {
         try storage.pager.writeServicePage(page, baseTxid: lease.selected.meta.txid)
     }
     func serviceFinishDelta(_ lease: ServiceWriterLease, delta: ServiceIncomingDelta,
-                            entropy: KeyEntropy?) throws -> UInt64 {
+                            entropy: KeyEntropy?, summary: CommitTableSet,
+                            committer: UInt64) throws -> (txid: UInt64, queued: [ServiceNoticeQueue]) {
         commitBoundary.lock(); defer { commitBoundary.unlock() }
         try serviceCheckWriter(lease)
         try delta.complete()
         // From this point an EOF cannot cancel the commit. Keeping the registry
         // locked through storage and publication also orders commit_status.
-        return try registry.withLock { state in
+        let (txid, queued) = try registry.withLock { state -> (UInt64, [ServiceNoticeQueue]) in
             let selected = try state.storage.pager.finishServiceDelta(delta, baseTxid: lease.selected.meta.txid,
                 synchronous: !lease.relaxed, entropy: entropy)
             state.storage.noteServiceCommit(selected, written: Set(delta.written))
             state.meta = selected
             state.history?.publish(txid: selected.meta.txid,
                 digest: PageServiceHistory.digest(selected), indices: delta.written)
-            return selected.meta.txid
+            // The owner reports the client commit with its table set, before
+            // its own sessions can adopt it, and notices every other watcher.
+            notifier.foreign("main", txid: selected.meta.txid, set: summary)
+            return (selected.meta.txid, Self.notify(&state, txid: selected.meta.txid, set: summary, except: committer))
         }
+        // The caller writes the queued notices after its acknowledgement.
+        return (txid, queued)
     }
 
 }
@@ -518,6 +566,11 @@ internal final class WriterLease {
     let snapshot: DomainSnapshot
     private let remote: (any DatabaseRemote)?
     private var closed = false
+    /// The next commit's table set (change-notifications.md §4): a page
+    /// client's commit_end carries it, a serving owner notices it.
+    var summary: CommitTableSet?
+    /// Whether the next commit needs its table set computed.
+    var wantsTableSet: Bool { remote != nil || core.notifier.enabled || core.isServing }
     fileprivate let epoch: StorageRevision
     fileprivate init(core: DatabaseCore, token: StorageRevision, snapshot: DomainSnapshot, epoch: StorageRevision, remote: (any DatabaseRemote)? = nil) {
         self.core = core; self.token = token; self.snapshot = snapshot; self.remote = remote; self.epoch = epoch
@@ -551,11 +604,11 @@ internal final class WriterLease {
         try core.check(self)
         func persist() throws -> DomainSnapshot {
             let replacement: DomainSnapshot
-            if let remote { replacement = try remote.commit(prepared, storage: core.storage) }
+            if let remote { replacement = try remote.commit(prepared, storage: core.storage, summary: summary ?? .unknown) }
             else { replacement = try core.storage.persist(prepared, synchronous: synchronous, syncDirectory: syncDirectory) }
             // A known durable commit remains successful after role replacement;
             // publication then preserves the replacement role's recovered state.
-            defer { core.publish(replacement, epoch: epoch, written: planWritten(prepared)) }
+            defer { core.publish(replacement, epoch: epoch, written: planWritten(prepared), summary: summary) }
             try afterPersist(); return replacement
         }
         if remote != nil { return try persist() }

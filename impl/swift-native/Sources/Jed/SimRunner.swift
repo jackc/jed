@@ -47,6 +47,9 @@ internal final class SimRunner {
     var backupNumber = 0
     var stepIndex = -1, violation = "", violationStep = -1
     var images: [String: [UInt8]] = [:]
+    /// Each live process's recorded commit events and, per database, the
+    /// newest version it was told of (the notification oracle, §8.3).
+    var events: [Int: SimCommitEvents] = [:]
     #if os(Linux)
     lazy var serviceWorld = SimServiceWorld(filesystem: filesystem, clock: clock)
     var platforms: [Int: SimServicePlatform] = [:]
@@ -125,6 +128,10 @@ internal final class SimRunner {
             }
         } catch { try? opened.close(); throw error }
         processes[process] = opened; currentProcess = process
+        // Every process records its commit events, so every page client
+        // watches its owner (simulation-testing.md §8.3). The hook does no I/O.
+        let recorder = SimCommitEvents(); events[process] = recorder
+        opened.setCommitHook { recorder.append($0) }
         try settleNetwork()
     }
     func handle(_ domain: Domain) throws -> Database {
@@ -146,7 +153,7 @@ internal final class SimRunner {
         }
         var failure: Error?
         do { try database.close() } catch { if !crash { failure = error } }
-        processes.removeValue(forKey: process)
+        processes.removeValue(forKey: process); events.removeValue(forKey: process)
         try releaseProcessHost(process)
         if let next = processes.keys.min() { currentProcess = next }
         if let failure { throw failure }
@@ -179,9 +186,19 @@ internal final class SimRunner {
             try create(main); try openProcess(0)
             main.version = database.version; main.floor = main.version
             main.digest = try committedDigest(main); main.remember(main.version, main.digest); try observeGrowth(main)
+            let verifyLive = trace.header["verify_live"] == "1"
+            let previous = StorageDomain.verifyLive.exchange(verifyLive, ordering: .relaxed)
+            defer {
+                StorageDomain.verifyLive.store(previous, ordering: .relaxed)
+                // An armed `revoke commit` that never fired.
+                #if os(Linux)
+                PageServiceClient.commitPlanned.withLock { $0 = nil }
+                #endif
+            }
             for index in trace.steps.indices {
                 stepIndex = index; progress?(index, trace.steps[index].line, true)
-                try step(trace.steps[index]); progress?(index, trace.steps[index].line, false)
+                try step(trace.steps[index]); try checkCommitEvents()
+                progress?(index, trace.steps[index].line, false)
             }
         } catch {
             violationStep = stepIndex
@@ -207,6 +224,7 @@ internal final class SimRunner {
             try recover(power: step.mode == "power", survive: Int(step.parameters["survive"] ?? "0") ?? 0,
                         tear: Int(step.parameters["tear"] ?? "0") ?? 0, fired: "none"); return
         case "disconnect": try disconnectProcess(step.process); return
+        case "revoke": try revoke(commit: step.mode == "commit"); return
         case "exit", "kill":
             let field = ",\"pid\":\(step.process)"
             guard processes[step.process] != nil else { emit(step.kind, field + ",\"skip\":true"); return }

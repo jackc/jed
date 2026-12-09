@@ -28,7 +28,7 @@ final class PageServiceMaintenanceTests: XCTestCase {
             manifest: plan.pages.manifest.pages.map { StoredPage(index: $0.pageIndex, bytes: $0.bytes) })
         var delta = try lease.begin(begin)
         for page in plan.pages.body { try delta.receive(page); try lease.write(page) }
-        let acknowledged = try lease.finish(delta, entropy: entropy)
+        let acknowledged = try lease.finish(delta, entropy: entropy).txid
         let digest = try ServiceIncomingDelta.resolutionDigest(plan.pages.metaBytes)
         try lease.afterAcknowledgement(entropy: entropy, synchronous: !relaxed)
         XCTAssertThrowsError(try core.acquireWriter(wait: false)) { XCTAssertEqual(($0 as? JedError)?.code, "55006") }

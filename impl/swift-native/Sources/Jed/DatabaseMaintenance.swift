@@ -15,6 +15,9 @@ extension Database {
         #endif
         try domains.withMaintenance(identifier, main: self, expected: target) {
             try target.compactStorage(expected)
+            // A compaction rewrites the file, not its contents: no one reports
+            // it (change-notifications.md §2.3).
+            core.notifier.advanced(name, txid: target.core.version)
         }
     }
 

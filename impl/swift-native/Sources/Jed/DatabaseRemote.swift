@@ -11,6 +11,6 @@ internal protocol DatabaseRemote: AnyObject, SnapshotRole {
     func beginRead(core: DatabaseCore) throws -> SnapshotPin
     func beginWrite(core: DatabaseCore, relaxed: Bool, timeoutMilliseconds: UInt64,
                     cancellation: CancellationToken?) throws -> DomainSnapshot
-    func commit(_ prepared: PreparedDomainCommit, storage: StorageDomain) throws -> DomainSnapshot
+    func commit(_ prepared: PreparedDomainCommit, storage: StorageDomain, summary: CommitTableSet) throws -> DomainSnapshot
     func endWrite()
 }

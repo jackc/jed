@@ -23,6 +23,9 @@ internal final class AdmittedMemoryDomainCommit {
 /// precheck/prepare/persist/publication; readers obtain snapshots through its
 /// atomic pin registry, never by racing this object's storage bookkeeping.
 internal final class StorageDomain: Sendable {
+    /// Every commit recounts its live pages by a reachability walk (the
+    /// simulator's `verify_live`, the disk pass's test tooling).
+    static let verifyLive = Atomic<Bool>(false)
     let pager: Pager
     let pool: NodePool
     let kind: StorageDomainKind
@@ -301,7 +304,8 @@ internal final class StorageDomain: Sendable {
     func precheck(_ working: DomainSnapshot, policy: DomainCommitPolicy) throws { _ = try context(working, policy: policy) }
 
     func prepare(_ working: DomainSnapshot, policy: DomainCommitPolicy = DomainCommitPolicy(),
-                 entropy: KeyEntropy? = nil, verifyLiveCount: Bool = false, forceReclaim: Bool = false, synchronous: Bool = true) throws -> PreparedDomainCommit? {
+                 entropy: KeyEntropy? = nil, verifyLiveCount requested: Bool = false, forceReclaim: Bool = false, synchronous: Bool = true) throws -> PreparedDomainCommit? {
+        let verifyLiveCount = requested || Self.verifyLive.load(ordering: .relaxed)
         guard var preparation = try context(working, policy: policy, synchronous: synchronous) else { return nil }
         // Q4 preflight above uses the current batch. Only after every domain's
         // budget admission does a timed flush change this file's allocation view.

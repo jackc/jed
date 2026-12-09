@@ -1,5 +1,6 @@
 #if os(Linux)
 import Foundation
+import Synchronization
 
 /// One engine process's remote storage role. admission orders snapshot refresh;
 /// pins protects registration and frame transmission, independently of response
@@ -210,8 +211,12 @@ internal final class PageServiceClient: DatabaseRemote, @unchecked Sendable {
             pins.lock(); servedMeta = previousMeta; pins.unlock(); throw error
         }
     }
-    func commit(_ prepared: PreparedDomainCommit, storage: StorageDomain) throws -> DomainSnapshot {
+    /// A simulator seam: runs once inside the next page-client commit, after
+    /// its plan and before its delta reaches the owner (`revoke commit`).
+    static let commitPlanned = Mutex<(@Sendable () -> Void)?>(nil)
+    func commit(_ prepared: PreparedDomainCommit, storage: StorageDomain, summary: CommitTableSet) throws -> DomainSnapshot {
         admission.lock(); defer { admission.unlock() }
+        if let planned = Self.commitPlanned.withLock({ hook -> (@Sendable () -> Void)? in defer { hook = nil }; return hook }) { planned() }
         try checkRole()
         let begin = ServiceCommitBegin(txid: prepared.pages.manifest.meta.txid, meta: prepared.pages.metaBytes,
             manifest: prepared.pages.manifest.pages.map { StoredPage(index: $0.pageIndex, bytes: $0.bytes) })
@@ -222,7 +227,7 @@ internal final class PageServiceClient: DatabaseRemote, @unchecked Sendable {
         do {
             if writeRevoked { writeRevoked = false; throw JedError("25P03", "idle write transaction was revoked") }
             guard writePin == prepared.pages.baseTxid else { throw JedError("08006", "remote writer no longer holds its base") }
-            response = try connection.sendCommit(begin, body: prepared.pages.body, endSent: &endSent)
+            response = try connection.sendCommit(begin, body: prepared.pages.body, summary: summary, endSent: &endSent)
             writePin = nil; pins.unlock()
         } catch { pins.unlock(); throw error }
         do {

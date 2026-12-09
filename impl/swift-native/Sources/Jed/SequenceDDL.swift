@@ -48,10 +48,21 @@ extension CatalogDDL {
                 }
                 image.views[view].dependencies.sort { $0.kind == $1.kind ? $0.name < $1.name : $0.kind < $1.kind }
             }
+            try snapshot.updateCatalog(image, schemaChanged: true)
         } else {
-            image.sequences[position] = try SequenceDefinition.alter(image.sequences[position], options: definition.options)
+            let original = image.sequences[position]
+            image.sequences[position] = try SequenceDefinition.alter(original, options: definition.options)
+            // Moving only the counter (RESTART) is not a schema change
+            // (change-notifications.md §2.1); redefining the sequence is.
+            var counterOnly = image.sequences[position]
+            counterOnly.last = original.last; counterOnly.called = original.called
+            try snapshot.updateCatalog(image, schemaChanged: !Self.sameDefinition(counterOnly, original))
         }
-        try snapshot.updateCatalog(image, schemaChanged: true)
+    }
+    private static func sameDefinition(_ a: CatalogSequence, _ b: CatalogSequence) -> Bool {
+        a.name == b.name && a.increment == b.increment && a.minimum == b.minimum && a.maximum == b.maximum
+            && a.start == b.start && a.cache == b.cache && a.cycle == b.cycle
+            && a.owner?.table == b.owner?.table && a.owner?.column == b.owner?.column
     }
     static func dropSequences(_ definition: SQLDrop, snapshot: inout DomainSnapshot, settings: SessionSettings) throws {
         var targets: Set<SQLText> = []

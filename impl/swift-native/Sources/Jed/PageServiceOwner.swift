@@ -21,6 +21,7 @@ internal final class PageServiceOwner: Sendable {
         var draining = false
         var drainRequester: UInt64?
     }
+    private let finishes = NSCondition()
     let core: DatabaseCore
     let limits: PageServiceOwnerLimits
     let yields: Bool
@@ -33,6 +34,7 @@ internal final class PageServiceOwner: Sendable {
     private let synchronous: @Sendable () -> Bool
     private let storageLimit: @Sendable () -> Int64
     private let timers: Bool
+    let inlineNotices: Bool
     private let dispatchWork: @Sendable (@escaping @Sendable () -> Void) -> Void
 
     init(core: DatabaseCore, listener: any ServiceListener, limits: PageServiceOwnerLimits = .init(),
@@ -41,11 +43,12 @@ internal final class PageServiceOwner: Sendable {
          ended: @escaping @Sendable (UInt64) -> Void = { _ in },
          poisoned: @escaping @Sendable () -> Void = {},
          synchronous: @escaping @Sendable () -> Bool = { true },
-         storageLimit: @escaping @Sendable () -> Int64 = { 0 }, timers: Bool = true,
+         storageLimit: @escaping @Sendable () -> Int64 = { 0 }, timers: Bool = true, inlineNotices: Bool = false,
          dispatchWork: @escaping @Sendable (@escaping @Sendable () -> Void) -> Void = { Thread.detachNewThread($0) }) {
         self.core = core; self.listener = listener; self.limits = limits; self.yields = yields
         self.entropy = entropy; self.ownership = ownership; self.ended = ended; self.poisoned = poisoned
         self.synchronous = synchronous; self.storageLimit = storageLimit; self.timers = timers; self.dispatchWork = dispatchWork
+        self.inlineNotices = inlineNotices
     }
     func start() {
         Thread.detachNewThread { self.acceptLoop() }
@@ -90,6 +93,12 @@ internal final class PageServiceOwner: Sendable {
         ended(id)
     }
     fileprivate func requestOwnership(_ id: UInt64) -> Bool { ownership(id) }
+    /// A client commit's finish — publication, acknowledgement, cap flush and
+    /// maintenance commit — completes before any hello is answered (README §3.1).
+    fileprivate func beginFinish() { finishes.lock(); finishing += 1; finishes.unlock() }
+    fileprivate func endFinish() { finishes.lock(); finishing -= 1; finishes.broadcast(); finishes.unlock() }
+    fileprivate func awaitFinishes() { finishes.lock(); while finishing > 0 { finishes.wait() }; finishes.unlock() }
+    nonisolated(unsafe) private var finishing = 0
     fileprivate func keyEntropy(_ count: Int) throws -> [UInt8] { try entropy(count) }
     fileprivate func afterAcknowledgement(_ lease: ServiceWriterLease) throws {
         try lease.afterAcknowledgement(entropy: entropy, synchronous: synchronous(), storageLimit: storageLimit())
@@ -107,6 +116,12 @@ internal final class PageServiceOwner: Sendable {
         state.withLock { $0.beforeNextAcknowledgement = action }
     }
     func dropNextCommitAcknowledgement() { state.withLock { $0.dropNextAcknowledgement = true } }
+    /// Revokes every write transaction a page client holds, as the idle
+    /// timeout would (page-service.md §11.1): the simulator's `revoke` step.
+    func revokeWriters() {
+        let connections = state.withLock { state in state.connections.keys.sorted().map { state.connections[$0]! } }
+        for connection in connections { connection.revokeWriter() }
+    }
     func notice(kind: UInt8, connection: UInt64) {
         let connections = state.withLock { Array($0.connections.values) }
         for client in connections { client.notice(kind: kind, connection: connection) }
@@ -197,13 +212,35 @@ private final class PageServiceOwnerConnection: @unchecked Sendable {
     private var delta: ServiceIncomingDelta?
     private var deltaError: JedError?
     private var revoked: UInt64?
+    /// Serializes every frame this connection writes: replies flush the
+    /// queued commit notices first (README §3.8).
+    private let sending = NSLock()
+    private var notices: ServiceNoticeQueue?
 
     init(owner: PageServiceOwner, socket: any ServiceFrameTransport, id: UInt64) {
         self.owner = owner; self.socket = socket; self.id = id
     }
     func start() { Thread.detachNewThread { self.run() } }
     private func send(_ request: UInt32, _ message: ServiceMessage) throws {
-        try socket.send(ServiceFrame(request: request, message: message), pageSize: owner.core.storage.pager.pageSize)
+        sending.lock(); defer { sending.unlock() }
+        let pageSize = owner.core.storage.pager.pageSize
+        if let notices {
+            for notice in notices.take() {
+                try socket.send(ServiceFrame(request: 0, message: .commitNotice(txid: notice.txid, set: notice.set)), pageSize: pageSize)
+            }
+        }
+        try socket.send(ServiceFrame(request: request, message: message), pageSize: pageSize)
+    }
+    /// The notice queue's writer: false ends it (the connection failed).
+    private func writeNotices(_ take: () -> [(txid: UInt64, set: CommitTableSet)]) -> Bool {
+        sending.lock(); defer { sending.unlock() }
+        let pageSize = owner.core.storage.pager.pageSize
+        do {
+            for notice in take() {
+                try socket.send(ServiceFrame(request: 0, message: .commitNotice(txid: notice.txid, set: notice.set)), pageSize: pageSize)
+            }
+            return true
+        } catch { socket.close(); return false }
     }
     private func error(_ request: UInt32, _ error: JedError, fatal: Bool) {
         try? send(request, .error(code: error.code, message: error.message, detail: error.detail ?? "", flags: fatal ? 1 : 0))
@@ -240,9 +277,10 @@ private final class PageServiceOwnerConnection: @unchecked Sendable {
             guard hello.minimum <= PageServiceProtocol.version, hello.maximum >= PageServiceProtocol.version,
                   hello.format == MetaPage.version else {
                 var failure = JedError("0A000", "unsupported page-service protocol or file format")
-                failure.detail = "supported protocol 1, file format \(MetaPage.version)"; throw failure
+                failure.detail = "supported protocol \(PageServiceProtocol.version), file format \(MetaPage.version)"; throw failure
             }
             try owner.admit(id); greeted = true; readOnly = hello.flags & 1 != 0
+            owner.awaitFinishes()
             let size = owner.core.storage.pager.pageSize
             let flags: UInt8 = (readOnly ? 1 : 0) | (owner.core.storage.readOnly ? 2 : 0) | (owner.yields ? 4 : 0)
             try send(frame.request, .helloOK(ServiceHelloReply(protocolVersion: PageServiceProtocol.version,
@@ -306,21 +344,37 @@ private final class PageServiceOwnerConnection: @unchecked Sendable {
                 catch let failure as JedError where failure.code == "08P01" { deltaError = failure; return }
                 try writer.write(page)
             }
-        case .commitEnd:
+        case .commitEnd(let summary):
             if revoked != nil { revoked = nil; throw JedError("25P03", "idle write transaction was revoked") }
             guard let writer else { throw PageServiceProtocol.violation("commit_end has no writer") }
             if let deltaError { throw deltaError }
             guard let delta else { throw PageServiceProtocol.violation("commit_end has no delta") }
             try delta.complete()
+            try summary.validate()
             // This operation owns the lease across the point of no return,
             // acknowledgement and any cap flush, including a dropped socket.
             defer { self.delta = nil; self.writer = nil; writer.close() }
-            let txid = try writer.finish(delta, entropy: owner.keyEntropy)
+            owner.beginFinish(); defer { owner.endFinish() }
+            let (txid, queued) = try writer.finish(delta, entropy: owner.keyEntropy, summary: summary, committer: id)
             if owner.dropAcknowledgement() { socket.close() }
             var sendFailure: (any Error)?
             do { try send(frame.request, .committed(txid)) } catch { sendFailure = error }
+            // Other watchers' notices, after the acknowledgement (README §3.8).
+            for queue in queued { queue.wake() }
+            defer { owner.core.notifier.deliverAsync() }
             try owner.afterAcknowledgement(writer)
             if let sendFailure { throw sendFailure }
+        case .watchCommits(let flags):
+            guard flags & ~UInt8(1) == 0 else { throw PageServiceProtocol.violation("watch_commits has reserved flag bits") }
+            let on = flags & 1 != 0
+            if on, notices == nil {
+                notices = ServiceNoticeQueue(connection: id, inline: owner.inlineNotices) { [weak self] take in
+                    self?.writeNotices(take) ?? false
+                }
+            }
+            if on { notices!.startWriter() }
+            let txid = try notices.map { try owner.core.serviceWatch($0, on: on) } ?? owner.core.version
+            try send(frame.request, .commitsWatched(txid))
         case .abort:
             if revoked != nil { revoked = nil; return }
             guard let writer else { throw PageServiceProtocol.violation("abort has no write transaction") }
@@ -354,6 +408,12 @@ private final class PageServiceOwnerConnection: @unchecked Sendable {
             self.error(request, failure, fatal: failure.code != "55P03")
             if failure.code != "55P03" { close() }
         }
+    }
+    func revokeWriter() {
+        operation.lock(); defer { operation.unlock() }
+        guard !closed, let writer else { return }
+        revoked = writer.selected.meta.txid; self.writer = nil; delta = nil; deltaError = nil
+        writer.close()
     }
     func checkTimeout(_ now: ContinuousClock.Instant) {
         operation.lock(); defer { operation.unlock() }
@@ -411,6 +471,7 @@ private final class PageServiceOwnerConnection: @unchecked Sendable {
         waiting?.cancel(); waiting = nil; waitingFrame = nil; queued.removeAll()
         for pins in reads.values { for pin in pins { pin.close() } }; reads.removeAll()
         writer?.close(); writer = nil; delta = nil; deltaError = nil
+        if let notices { owner.core.serviceUnwatch(id); notices.stop() }
         owner.remove(id)
         socket.readerFinished()
     }

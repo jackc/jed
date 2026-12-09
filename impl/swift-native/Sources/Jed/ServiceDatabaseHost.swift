@@ -112,6 +112,12 @@ internal final class ServiceDatabaseHost: CoordinatedDatabaseClose, DatabaseRole
         case nil: return "none"
         }
     }
+    /// The serving owner, for the simulator's revocation step.
+    var toolingOwner: PageServiceOwner? {
+        condition.lock(); defer { condition.unlock() }
+        if case .owner(_, let server, _) = role { return server }
+        return nil
+    }
     var localHost: FileDatabaseHost? {
         condition.lock(); defer { condition.unlock() }
         if case .owner(let host, _, _) = role { return host }; return nil
@@ -177,7 +183,7 @@ internal final class ServiceDatabaseHost: CoordinatedDatabaseClose, DatabaseRole
                     poisoned: { [weak self] in self?.ownerFailed() },
                     synchronous: { [weak self] in self?.maintenanceSettings().0 ?? true },
                     storageLimit: { [weak self] in self?.maintenanceSettings().1 ?? 0 }, timers: platform.ownerTimers,
-                    dispatchWork: { [platform] in platform.dispatch($0) })
+                    inlineNotices: platform.inlineNotices, dispatchWork: { [platform] in platform.dispatch($0) })
             }
             condition.lock(); let old = role; role = .owner(file, server, endpoint); condition.unlock()
             file.bindIdleFlusher(to: current, failed: { [weak self] in self?.ownerFailed() })
@@ -216,6 +222,15 @@ internal final class ServiceDatabaseHost: CoordinatedDatabaseClose, DatabaseRole
                     adopt(opened.core.storage, remote: opened.client, structural: structuralOnly)
                     condition.lock(); let old = role; role = .client(opened.client); condition.unlock()
                     dispose(old)
+                    // Main's commits reach the handle's notifier; a client with
+                    // a hook watches again, reporting the commits it missed as
+                    // one unknown-tables event (change-notifications.md §2.2).
+                    if let notifier = core?.notifier {
+                        connection.link(notifier)
+                        if notifier.enabled, (try? connection.watchCommits(on: true, reportGap: !initial)) != nil {
+                            notifier.deliverAsync()
+                        }
+                    }
                     if options.pageService.ownership == .prefer, connection.hello.flags & 4 != 0 {
                         _ = try connection.request(.requestOwnership).wait(deadline: deadline, onCancel: { connection.close() })
                     }

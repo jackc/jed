@@ -42,6 +42,7 @@ internal final class SimServicePlatform: ServiceHostPlatform, @unchecked Sendabl
     var pid: UInt32 { UInt32(process) }
     var backgroundElection: Bool { false }
     var ownerTimers: Bool { false }
+    var inlineNotices: Bool { true }
     func incarnation() throws -> [UInt8] { try coordinationRandom.bytes(count: 16) }
     func dispatch(_ body: @escaping @Sendable () -> Void) { world.network.dispatch(body) }
     func claim(_ path: String) throws -> any ServicePathClaim {
