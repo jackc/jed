@@ -62,6 +62,15 @@ fn sort_host_deps(deps: &mut [HostFuncDep]) {
 /// function: the cast calls it on every element, so every rule that reads calls reads it
 /// (host-types.md §5.2).
 fn walk_host_calls(node: &RExpr, visit: &mut dyn FnMut(&RExpr, usize) -> Result<()>) -> Result<()> {
+    if node.file_def_call() {
+        // A database's function definition is no host dependency: a persisted use names the
+        // definition, whose own entry records its kernel (executor/funcdef.rs,
+        // builtin-registration.md D12 item 3). Its arguments still are walked.
+        for child in estimator_expression_children(node) {
+            walk_host_calls(child, visit)?;
+        }
+        return Ok(());
+    }
     if let Some(k) = node.kreg() {
         visit(node, k.func)?;
     }
@@ -958,6 +967,18 @@ impl Engine {
                 reject_params_for_ddl(params)?;
                 self.execute_drop_domain(dd)
             }
+            Statement::CreateFunction(cf) => {
+                reject_params_for_ddl(params)?;
+                self.execute_create_function(cf)
+            }
+            Statement::DropFunction(df) => {
+                reject_params_for_ddl(params)?;
+                self.execute_drop_function(df)
+            }
+            Statement::AlterFunction(af) => {
+                reject_params_for_ddl(params)?;
+                self.execute_alter_function(af)
+            }
             Statement::CreateSequence(cs) => {
                 reject_params_for_ddl(params)?;
                 self.execute_create_sequence(cs)
@@ -1538,7 +1559,7 @@ impl Engine {
                             None,
                         ),
                         _ => {
-                            reject_default_structure(&d.expr, self.session.env.functions())?;
+                            reject_default_structure(&d.expr, self.host_registry())?;
                             let scope = Scope::empty(self);
                             let (dn, rty) = resolve(
                                 &scope,
@@ -1746,7 +1767,7 @@ impl Engine {
             // Structural rejections first (a single pre-walk — a documented micro-order
             // divergence from PG, which interleaves them with name/type resolution):
             // subquery 0A000, aggregate 42803, bind parameter 42P02 (constraints.md §4.1).
-            reject_check_structure(&def.expr, self.session.env.functions())?;
+            reject_check_structure(&def.expr, self.host_registry())?;
             let scope = Scope::single(self, &table);
             let (node, ty) = resolve(
                 &scope,
@@ -1781,10 +1802,7 @@ impl Engine {
             }
             // Host functions the check calls (spec/design/extensibility.md §7.1.2): each needs a
             // component identity (42P17), and the resolved dependencies persist with the check.
-            check_deps.push(collect_check_host_deps(
-                &node,
-                self.session.env.functions(),
-            )?);
+            check_deps.push(collect_check_host_deps(&node, self.host_registry())?);
         }
         // Naming (constraints.md §4.3): a single pass in textual order. An explicit name is
         // used as written; a derived name is built from the exact table/column names —
@@ -2357,6 +2375,34 @@ impl Engine {
 
     /// Execute ALTER TABLE slices 1-5 (alter.md §1-§3.4).
     pub(crate) fn execute_alter_table(&mut self, at: AlterTable) -> Result<Outcome> {
+        // A table whose row type a function definition names (builtin-registration.md D12 item 1):
+        // its signature names the table, so a rename is refused, and a change that breaks the shape
+        // a kernel declares is 2BP01 (executor/funcdef_ddl.rs).
+        let row_typed = matches!(at.db.as_deref(), None | Some("main"))
+            && !self.is_temp_table(&at.name)
+            && !self.matview_fill.get();
+        if row_typed && matches!(at.action, AlterTableAction::RenameTable(_)) {
+            let snap = self.read_snap();
+            if let Some(d) = snap.table_row_type_functions(&at.name).first() {
+                return Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    format!(
+                        "renaming table {} is not supported while function {} names its row type",
+                        at.name,
+                        d.display()
+                    ),
+                ));
+            }
+        }
+        let name = at.name.clone();
+        let out = self.execute_alter_table_body(at)?;
+        if row_typed {
+            self.check_table_shape_use(&name)?;
+        }
+        Ok(out)
+    }
+
+    fn execute_alter_table_body(&mut self, at: AlterTable) -> Result<Outcome> {
         check_catalog_rel_write(&at.name)?;
         self.check_attachment_writable(at.db.as_deref())?;
         let temp_scope = match at.db.as_deref() {
@@ -3256,7 +3302,7 @@ impl Engine {
                         }
                         match def {
                             AlterConstraintDef::Check(d) => {
-                                reject_check_structure(&d.expr, self.session.env.functions())?;
+                                reject_check_structure(&d.expr, self.host_registry())?;
                                 let (node, ty) = resolve(
                                     &Scope::single(self, &table),
                                     &d.expr,
@@ -3269,7 +3315,7 @@ impl Engine {
                                         .with_position(d.expr.location().0));
                                 }
                                 let host_deps =
-                                    collect_check_host_deps(&node, self.session.env.functions())?;
+                                    collect_check_host_deps(&node, self.host_registry())?;
                                 let name = if let Some(name) = d.name.clone() {
                                     name
                                 } else {
@@ -4836,8 +4882,7 @@ impl Engine {
                     &mut AggCtx::Forbidden,
                     &mut ParamTypes::default(),
                 )?;
-                table.checks[i].host_deps =
-                    collect_check_host_deps(&node, self.session.env.functions())?;
+                table.checks[i].host_deps = collect_check_host_deps(&node, self.host_registry())?;
                 checks.push((table.checks[i].name.clone(), node));
             }
             let colls = self.column_collations(&table.columns);
@@ -5176,7 +5221,7 @@ impl Engine {
         col_name: &str,
         def: &DefaultDef,
     ) -> Result<DefaultExpr> {
-        reject_default_structure(&def.expr, self.session.env.functions())?;
+        reject_default_structure(&def.expr, self.host_registry())?;
         let scope = Scope::empty(self);
         resolve_container_default(
             &scope,
@@ -5227,7 +5272,7 @@ impl Engine {
                     )
                     .map_err(assignment_hint)?;
                 }
-                reject_default_structure(&def.expr, self.session.env.functions())?;
+                reject_default_structure(&def.expr, self.host_registry())?;
                 let scope = Scope::empty(self);
                 let (dn, rt) = resolve(
                     &scope,
@@ -5340,7 +5385,7 @@ impl Engine {
                 None,
             ));
         }
-        reject_default_structure(&def.expr, self.session.env.functions())?;
+        reject_default_structure(&def.expr, self.host_registry())?;
         let scope = Scope::empty(self);
         let (dn, rt) = resolve(
             &scope,
@@ -5690,7 +5735,7 @@ impl Engine {
             // Reopen soundness (spec/design/extensibility.md §7.1.2): every host call must still match
             // the dependency persisted with the check, else XX002 before any mutation. Verified
             // before folding, so a folded immutable host call is checked too (planner.md §3.7).
-            verify_check_host_deps(&c.name, &node, self.session.env.functions(), &c.host_deps)?;
+            verify_check_host_deps(&c.name, &node, self.host_registry(), &c.host_deps)?;
             // A CHECK folds like any other expression (planner.md §3.7).
             fold::fold_constants(self, &mut node);
             out.push((c.name.clone(), node));
@@ -5743,7 +5788,7 @@ impl Engine {
         // heap-scans) and a write propagates (the table is read-only until a rebuild). A no-op for the
         // common index that records no host dependency.
         if !def.host_deps.is_empty() {
-            let reg = self.session.env.functions();
+            let reg = self.host_registry();
             for k in &keys {
                 if let ResolvedKey::Expr(rexpr, ..) = k {
                     verify_index_host_deps(rexpr, reg, &def.host_deps)?;
@@ -5854,7 +5899,7 @@ impl Engine {
                 }
             }
         };
-        let reg = self.session.env.functions();
+        let reg = self.host_registry();
         let exprs = keys
             .iter()
             .filter_map(|k| match k {
@@ -5970,7 +6015,7 @@ impl Engine {
             }
             Err(e) => return Err(e),
         };
-        let reg = self.session.env.functions();
+        let reg = self.host_registry();
         if verify_check_host_deps(&check.name, &node, reg, &check.host_deps).is_err() {
             return Ok(Err(IndexDeriveSkip::HostFunction));
         }
@@ -6337,6 +6382,9 @@ impl Engine {
             .collect();
         let all_targets: Vec<String> = targets.iter().map(|(key, _)| key.clone()).collect();
         let cascade_views = self.drop_table_views(&all_targets, dt.cascade)?;
+        // A function definition naming a dropped table's row type (builtin-registration.md D12
+        // item 3): 2BP01, or dropped under CASCADE, as PostgreSQL's dependency on the table's type.
+        self.drop_table_functions(&persistent, dt.cascade)?;
         let table_roots: Vec<DepObject> = all_targets
             .iter()
             .map(|key| {
@@ -7034,7 +7082,7 @@ impl Engine {
         // Collect + admit any host functions the expression calls (§8.1, step 4): each must be
         // IMMUTABLE + carry a component identity, else 42P17 (this also closes the latent leak where
         // a volatile host function passed the syntactic immutability walk).
-        collect_index_host_deps(&node, self.session.env.functions(), host_deps)?;
+        collect_index_host_deps(&node, self.host_registry(), host_deps)?;
         tz.merge(&pt.timezone_deps);
         Ok(())
     }
@@ -7514,6 +7562,8 @@ impl Engine {
         };
         let updated = et.with_label(&at.label, index)?;
         let key = at.name.to_string();
+        // A kernel that declares the enum's labels as its shape no longer matches it (D12 item 3).
+        self.check_enum_shape_use(&at.name)?;
         self.working_mut().put_enum(updated);
         // Every table whose columns use the type — main and session temp — re-resolves its stored
         // column types against the new label table, so its codec knows the new label.
@@ -7605,6 +7655,9 @@ impl Engine {
             )
             .with_detail(self.dependents_detail(&[DepObject::Type(dt.name.clone())])));
         }
+        // A function definition naming the type depends on it (builtin-registration.md D12 item
+        // 3): 2BP01, or dropped with its users under CASCADE.
+        self.drop_type_functions(&dt.name, dt.cascade)?;
         // A view that depends on the type blocks the drop under RESTRICT (2BP01); CASCADE drops it,
         // with every view that depends on it (views.md §6.1).
         let views = self.drop_dependent_views(

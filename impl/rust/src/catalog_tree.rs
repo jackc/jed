@@ -59,6 +59,8 @@ pub(crate) const CAT_GROUP_DOMAIN: u8 = 9;
 /// The type directory entries (format v74, format.md *Type directory entry*; layout-classes.md
 /// §13.8).
 pub(crate) const CAT_GROUP_TYPE_DIR: u8 = 10;
+/// The function entries (format v76, format.md *Function entry*; builtin-registration.md D12).
+pub(crate) const CAT_GROUP_FUNCTION: u8 = 11;
 
 /// One catalog entry, or one edit of the tree: `body` `None` deletes the key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -391,6 +393,12 @@ impl Snapshot {
                 crate::format::domain_entry_body(d, w),
             ));
         }
+        for d in self.functions_sorted() {
+            out.push(CatEntry::put(
+                cat_key(CAT_GROUP_FUNCTION, &d.key()),
+                crate::format::func_entry_body(d),
+            ));
+        }
         out.extend_from_slice(dir_entries);
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
@@ -515,6 +523,22 @@ impl Snapshot {
                         if !maps.domains.contains_key(name) {
                             let (key, want) = one(CAT_GROUP_DOMAIN, name, None);
                             candidate(&key, want)?;
+                        }
+                    }
+                }
+                // Function definitions (format v76).
+                if !Arc::ptr_eq(&old.functions, &maps.functions) {
+                    for (key, d) in maps.functions.iter() {
+                        if old.functions.get(key) != Some(d) {
+                            let body = crate::format::func_entry_body(d);
+                            let (k, want) = one(CAT_GROUP_FUNCTION, key, Some(&body));
+                            candidate(&k, want)?;
+                        }
+                    }
+                    for key in old.functions.keys() {
+                        if !maps.functions.contains_key(key) {
+                            let (k, want) = one(CAT_GROUP_FUNCTION, key, None);
+                            candidate(&k, want)?;
                         }
                     }
                 }
@@ -912,6 +936,8 @@ pub(crate) struct CatLoaded {
     /// The type directory's entries (group 10) in key order, which the loader resolves before any
     /// entry that references a type (format.md *Load*).
     pub(crate) directory: Vec<CatEntry>,
+    /// The function entries (group 11, v76) in key order, installed once every type is.
+    pub(crate) functions: Vec<CatEntry>,
 }
 
 /// Drop the catalog leaves under `n` from the pool: the load is the only reader of most of them
@@ -948,6 +974,7 @@ pub(crate) fn load_catalog_tree(
         ends: Vec::new(),
         state: HashMap::new(),
         directory: Vec::new(),
+        functions: Vec::new(),
     };
     // Each body is given back the fields its key carries, led by a kind byte (the entry stream the
     // loader's entry loop reads: 0 table, 1 type, 2 sequence, 3 collation, 4 statistics, 5 view,
@@ -985,6 +1012,10 @@ pub(crate) fn load_catalog_tree(
             }
             CAT_GROUP_TYPE_DIR => {
                 out.directory.push(CatEntry::put(e.key, body));
+                continue;
+            }
+            CAT_GROUP_FUNCTION => {
+                out.functions.push(CatEntry::put(e.key, body));
                 continue;
             }
             CAT_GROUP_TYPE => {
@@ -1050,14 +1081,14 @@ pub(crate) fn load_catalog_tree(
 }
 
 /// Split a catalog key (format.md *Catalog*, *Keys*) into its group, the name its `name_key` encodes
-/// (empty for the database entry) and its suffix. A group above 10, a malformed or unterminated
+/// (empty for the database entry) and its suffix. A group above 11, a malformed or unterminated
 /// `name_key`, a suffix of the wrong length for the group, or a name that is not valid UTF-8 is
 /// corruption.
 pub(crate) fn cat_split_key(key: &[u8]) -> Result<(u8, String, &[u8])> {
     let Some(&group) = key.first() else {
         return Err(corrupt("empty catalog key"));
     };
-    if group > CAT_GROUP_TYPE_DIR {
+    if group > CAT_GROUP_FUNCTION {
         return Err(corrupt("unknown catalog entry group"));
     }
     if group == CAT_GROUP_DATABASE {

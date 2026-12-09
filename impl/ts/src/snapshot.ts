@@ -33,6 +33,8 @@ import {
 import { buildGistFromLeafKeys, gistOpsUsable } from "./gist.ts";
 import { versionSkew } from "./collation.ts";
 import type { Environment } from "./environment.ts";
+import type { HostFunctions } from "./extension.ts";
+import { type FuncDef, funcKey } from "./funcdef.ts";
 import { engineError } from "./errors.ts";
 import type { Entry, Row } from "./storage.ts";
 import { compareTextC } from "./value.ts";
@@ -92,6 +94,12 @@ export class Snapshot {
   // shared with `types` and `enums`. DomainType objects are immutable (ALTER DOMAIN replaces one), so
   // clone's shallow copy is safe.
   domains: Map<string, DomainType> = new Map();
+  // functions holds the function definitions (funcdef.ts, builtin-registration.md D12), keyed by
+  // name(identity). A FuncDef is never mutated in place, so clone copies the map shallowly.
+  functions: Map<string, FuncDef> = new Map();
+  // fnReg caches the snapshot's view of the host registry with its definitions (funcRegistry), for
+  // one environment and catalog generation. Never cloned.
+  fnReg: { env: Environment; gen: bigint; reg: HostFunctions } | null = null;
   stores: Map<string, TableStore>;
   // indexStores holds each secondary index's B-tree (spec/design/indexes.md §3): a
   // TableStore with ZERO value columns (entry keys only — the on-disk empty-payload
@@ -199,6 +207,7 @@ export class Snapshot {
     c.views = new Map(this.views);
     c.enums = new Map(this.enums);
     c.domains = new Map(this.domains);
+    c.functions = new Map(this.functions);
     c.catGen = this.catGen;
     c.dataGen = this.dataGen;
     c.seqGen = this.seqGen;
@@ -578,6 +587,23 @@ export class Snapshot {
   // domainsSorted is all domains in ascending name byte order (no map-iteration leak, §8).
   domainsSorted(): DomainType[] {
     return [...this.domains.keys()].sort(compareTextC).map((k) => this.domains.get(k)!);
+  }
+
+  // putFunction adds or replaces a function definition. A schema change.
+  putFunction(d: FuncDef): void {
+    this.bumpCatGen();
+    this.functions.set(funcKey(d), d);
+  }
+
+  // removeFunction removes the function definition of key.
+  removeFunction(key: string): void {
+    this.bumpCatGen();
+    this.functions.delete(key);
+  }
+
+  // functionsSorted is every function definition in ascending key byte order (CLAUDE.md §8).
+  functionsSorted(): FuncDef[] {
+    return [...this.functions.keys()].sort(compareTextC).map((k) => this.functions.get(k)!);
   }
 
   // replaceTableDef replaces a table's definition, keeping its store — a change no stored byte
@@ -1570,6 +1596,10 @@ export type SessionOptions = {
   // temp DDL is 42501. Absent ⇒ INHERIT allowDdl's value (back-compat: one gate governs all DDL). The
   // untrusted-scratch pattern is allowDdl=false + allowTempDdl=true — private scratch tables only.
   allowTempDdl?: boolean;
+  // Whether CREATE FUNCTION … LANGUAGE internal may bind a host kernel (one registered with
+  // EnvironmentBuilder.registerKernel, named component.name); binding one of jed's own kernels needs
+  // allowDdl alone (42501 when denied). Absent ⇒ allowDdl's value.
+  allowHostKernels?: boolean;
   // The per-session RESIDENT budget for session-local temp tables, in BYTES (spec/design/temp-tables.md
   // §6); 0 ⇒ never spill; absent ⇒ the engine default (DEFAULT_TEMP_BUFFERS). Past it a host with a
   // spill sink moves the temp domain to a scratch file with a page cache this size.

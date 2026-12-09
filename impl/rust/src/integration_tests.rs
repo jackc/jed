@@ -129,6 +129,8 @@ mod fileformat_golden;
 mod float;
 #[path = "../tests/foreign_key.rs"]
 mod foreign_key;
+#[path = "../tests/funcdef.rs"]
+mod funcdef;
 #[path = "../tests/generate_series.rs"]
 mod generate_series;
 #[path = "../tests/gist_index.rs"]

@@ -71,6 +71,9 @@ import {
   uuidHostValue,
 } from "./host_type.ts";
 import { resolveCallNotation } from "./host_call_form.ts";
+import type { DefaultDef } from "./ast.ts";
+import type { FuncDef } from "./funcdef.ts";
+import type { KernelEntry } from "./kernel_registry.ts";
 import type { HostPrepare } from "./host_prepare.ts";
 import { describeType, type HostCallInfo } from "./host_typeinfo.ts";
 import { sigResolved } from "./host_resolve.ts";
@@ -343,6 +346,14 @@ export class HostFuncEntry {
   // A concrete function's declared types as its calls' kernels read them (HostContext.argType),
   // shared by every call without types or prepared state of its own; null for a generic function.
   readonly staticInfo: HostCallInfo | null;
+  // def is the database's function definition this entry binds (funcdef.ts), null for a preloaded
+  // function; defaultExprs are its trailing parameters' DEFAULT expressions, which a call that omits
+  // them evaluates (defaults then holds placeholders of the same count).
+  def: FuncDef | null = null;
+  defaultExprs: readonly DefaultDef[] | null = null;
+  // unavailable says why a definition's kernel cannot run (not registered, another version): its
+  // kernel then fails every call with XX002 (builtin-registration.md D12 item 3).
+  unavailable: string | null = null;
 
   // withSigs is this entry with its signature types re-pointed (freezing / thawing a registry's host
   // type entries), or (host_call_form.ts) with its slots and result rule in a call's order.
@@ -353,7 +364,7 @@ export class HostFuncEntry {
     rule: HostResultRule | null = this.rule,
     notation: CallNotation = this.notation,
   ): HostFuncEntry {
-    return new HostFuncEntry(
+    const e = new HostFuncEntry(
       this.name,
       this.spec,
       argTypes,
@@ -368,6 +379,10 @@ export class HostFuncEntry {
       rule,
       notation,
     );
+    e.def = this.def;
+    e.defaultExprs = this.defaultExprs;
+    e.unavailable = this.unavailable;
+    return e;
   }
 
   // takesArgCount reports whether a call of n positional arguments may reach the function: its
@@ -847,6 +862,14 @@ export class HostFunctions {
   // The unavailable placeholders bindType makes for persisted identities the environment does not
   // provide, keyed by name, component and version, so every reference to one identity shares one.
   private readonly placeholders = new Map<string, HostTypeEntry>();
+  // kernels is every kernel registered by name (registerKernel, builtin-registration.md D12), in
+  // registration order; kernelsByName indexes it.
+  readonly kernels: readonly KernelEntry[];
+  private readonly kernelsByName: Map<string, KernelEntry>;
+  // fileBase is the id of the first function definition of a database's view of the registry
+  // (withDefinitions): ids below it are the environment's preloaded functions, ids from it the
+  // file's definitions (funcdef.ts). functions.length on the environment's own registry.
+  readonly fileBase: number;
 
   constructor(
     functions: readonly HostFuncEntry[],
@@ -854,8 +877,12 @@ export class HostFunctions {
     casts: readonly HostCastEntry[] = [],
     operators: readonly HostOperatorEntry[] = [],
     aggregates: readonly HostAggEntry[] = [],
+    kernels: readonly KernelEntry[] = [],
   ) {
     this.functions = functions;
+    this.kernels = kernels;
+    this.kernelsByName = new Map(kernels.map((k) => [k.name, k]));
+    this.fileBase = functions.length;
     this.types = types;
     this.typesByName = new Map(types.map((t) => [t.name, t]));
     this.casts = casts;
@@ -1052,6 +1079,34 @@ export class HostFunctions {
   // hasVariadic reports a variadic host function of name, which the VARIADIC keyword may call.
   hasVariadic(name: string): boolean {
     return this.functions.some((f) => f.name === name && f.variadic);
+  }
+
+  // kernel is the kernel registered under name, or null.
+  kernel(name: string): KernelEntry | null {
+    return this.kernelsByName.get(name) ?? null;
+  }
+
+  // isFileTier reports whether function id is a database's definition, not a preloaded function
+  // (D1's tiers).
+  isFileTier(id: number): boolean {
+    return id >= this.fileBase;
+  }
+
+  // hasDefinitions reports a database's view holding definitions.
+  hasDefinitions(): boolean {
+    return this.fileBase !== this.functions.length;
+  }
+
+  // withDefinitions is a database's view of this registry: its preloaded functions followed by defs
+  // (the file's function definitions, bound to their kernels), sharing every other part — the
+  // placeholder cache included.
+  withDefinitions(defs: readonly HostFuncEntry[]): HostFunctions {
+    const v = Object.create(this) as HostFunctions;
+    (v as unknown as { functions: readonly HostFuncEntry[] }).functions = [
+      ...this.functions.slice(0, this.fileBase),
+      ...defs,
+    ];
+    return v;
   }
 
   // The registered function at `id` (an index from resolveHost).

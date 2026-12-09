@@ -14,6 +14,14 @@ import type { BrowserCreateOptions } from "./async.ts";
 export type { EnvironmentBuilder } from "../environment.ts";
 export type { HostFunctionSpec, HostKernel, HostBatchKernel, Volatility } from "../extension.ts";
 export { engineKernels } from "../engine_kernel.ts";
+export {
+  kernelClass,
+  kernelComposite,
+  kernelDomain,
+  kernelEnum,
+  kernelType,
+} from "../kernel_registry.ts";
+export type { KernelField, KernelSlot, KernelSpec } from "../kernel_registry.ts";
 export type { EngineKernelInfo, EngineKernelSlot } from "../engine_kernel.ts";
 export type { HostContext } from "../host_context.ts";
 export { TypeInfo } from "../host_typeinfo.ts";

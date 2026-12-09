@@ -265,7 +265,7 @@ impl Engine {
             SelectItems::Items(items) => items,
             SelectItems::All(_) => &[],
         };
-        let hosts = self.session.env.functions();
+        let hosts = self.host_registry();
         let level_has = |e: &Expr| expr_has_aggregate(e, hosts) || expr_has_window(e);
         if items.iter().any(|it| level_has(&it.expr))
             || sel

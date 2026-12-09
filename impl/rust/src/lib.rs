@@ -68,6 +68,7 @@ pub mod integrity_kinds;
 mod interval;
 mod json;
 mod jsonpath;
+mod kernel_registry;
 mod kernels_gen;
 mod layout;
 mod layout_gen;
@@ -146,6 +147,9 @@ pub use extension::{
     HostBatchKernel, HostFunction, HostKernel, HostLaneKernel, HostPrepare, Lane, LaneError,
     LaneOut, PreparedState, Volatility,
 };
+// The kernel registry: named kernels SQL binds with CREATE FUNCTION … LANGUAGE internal
+// (builtin-registration.md D12).
+pub use kernel_registry::{Kernel, KernelField, KernelSlot};
 // The engine kernels a host function may name instead of a callback (extensibility.md §4.2.5).
 pub use engine_kernel::{EngineKernelInfo, EngineKernelSlot, engine_kernels};
 // Host aggregates (spec/design/extensibility.md §4.2.3).
@@ -1106,6 +1110,9 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // Typed kernels, prepare hooks and VARIADIC "any" (builtin-registration.md §3.2 items 3–4, §3.1
     // item 4, extensibility.md §4.2.8).
     "host.typed_kernels",
+    // CREATE / DROP / ALTER FUNCTION … LANGUAGE internal over named kernels (builtin-registration.md
+    // D12, step D12a).
+    "ddl.create_function",
     "func.local_clock",
     "grammar.datetime_typmod_zone_literal",
     // interval ± interval → interval and unary minus (interval.md §5).

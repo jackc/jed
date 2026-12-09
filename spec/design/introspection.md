@@ -6,7 +6,7 @@
 > Eleven relations are implemented — **`jed_tables` + `jed_columns`** (slice I1 — §5),
 > **`jed_indexes` + `jed_constraints`** (slice I2 — §5.1), **`jed_statistics`** (P9 — §5.2),
 > **`jed_sequences` + `jed_types` + `jed_type_fields`** (slice I3 — §5.3), **`jed_views`** (§5.4),
-> **`jed_matviews`** (§5.5), and **`jed_functions`** (§5.6; Go, Rust and TypeScript following).
+> **`jed_matviews`** (§5.5), and **`jed_functions`** (§5.6).
 > [attached-databases.md](attached-databases.md) §3 owns the qualifier model the scoping rides;
 > [session.md](session.md) owns the privilege gating; [api.md](api.md) §7 owns the host handle —
 > which deliberately exposes **no** introspection convenience (the old `table_names()` was removed
@@ -586,7 +586,7 @@ Its columns are rows of `jed_columns` with their **stored** types — no body is
 `not_null = false`, and no default; its indexes are rows of `jed_indexes`, and its statistics of
 `jed_statistics`, as a table's. Corpus: `suites/introspection/jed_matviews.test`.
 
-## 5.6 `jed_functions` (function definitions) — implemented (Go; Rust and TypeScript following)
+## 5.6 `jed_functions` (function definitions) — implemented
 
 ```
 jed_functions(

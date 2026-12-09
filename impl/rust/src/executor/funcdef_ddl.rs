@@ -1,0 +1,728 @@
+//! CREATE / DROP / ALTER FUNCTION … LANGUAGE internal (builtin-registration.md D12 item 2, step
+//! D12a). The checks run in this order: the session's allow_host_kernels for a host kernel (42501),
+//! the name's kind (42723), the types (42704), the signature's uniqueness (42723) or OR REPLACE's
+//! rules (42P13), the result and parameter list (42P13), the kernel (42883), the contract (22023),
+//! the restated facts (22023) and the defaults. Mirrors impl/go/funcdef_ddl.go.
+
+use super::*;
+use crate::ast::{AlterFunction, CreateFunction, DropFunction, FuncRef};
+use crate::extension::{HostFunction, Volatility};
+use crate::host_type::DeclaredType;
+use crate::kernel_registry::{KernelSlotKind, kernel_component};
+use crate::parser::quote_identifier;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+fn done() -> Result<Outcome> {
+    Ok(Outcome::Statement {
+        cost: 0,
+        rows_affected: None,
+    })
+}
+
+/// An object that uses a function definition.
+struct FuncUse {
+    desc: String,
+    /// A view (dropped by CASCADE).
+    view: Option<String>,
+    /// A definition whose DEFAULT calls the function (dropped by CASCADE). Neither: a stored
+    /// expression (0A000 under CASCADE).
+    def: Option<Arc<FuncDef>>,
+}
+
+/// Whether a stored expression calls a function named `name` (stored text this binary cannot parse
+/// falls back to the identifier-token scan).
+fn expr_calls_name(text: &str, expr: &Expr, unparsed: bool, name: &str) -> bool {
+    if unparsed {
+        return crate::parser::text_names_identifier(text, name);
+    }
+    let mut req = PrivReq::default();
+    collect_expr_privs(expr, &mut req, &HashSet::new());
+    req.functions.iter().any(|f| f == name)
+}
+
+/// A volatility's SQL keyword.
+fn volatility_keyword(v: Volatility) -> &'static str {
+    match v {
+        Volatility::Immutable => "IMMUTABLE",
+        Volatility::Stable => "STABLE",
+        Volatility::Volatile => "VOLATILE",
+    }
+}
+
+/// Compare the facts a definition restates with its kernel's (22023): a definition's facts are its
+/// kernel's (D12 item 2), so a clause is a check.
+fn check_restated_facts(cf: &CreateFunction, k: &FuncKernel) -> Result<()> {
+    let facts = k.facts();
+    let mismatch = |fact: &str, kernel: String, declared: String| {
+        EngineError::new(
+            SqlState::InvalidParameterValue,
+            format!(
+                "function {}: kernel {} is {kernel}; the definition declares {declared}",
+                cf.name, cf.kernel
+            ),
+        )
+        .with_detail(Some(format!(
+            "A function's {fact} is its kernel's: a definition may restate it, not change it."
+        )))
+    };
+    if let Some(v) = cf.volatility
+        && v != facts.volatility
+    {
+        return Err(mismatch(
+            "volatility",
+            volatility_keyword(facts.volatility).to_string(),
+            volatility_keyword(v).to_string(),
+        ));
+    }
+    let strict_word = |b: bool| if b { "STRICT" } else { "CALLED ON NULL INPUT" };
+    if let Some(s) = cf.strict
+        && s != facts.strict
+    {
+        return Err(mismatch(
+            "strictness",
+            strict_word(facts.strict).to_string(),
+            strict_word(s).to_string(),
+        ));
+    }
+    let leak_word = |lp: bool| if lp { "LEAKPROOF" } else { "NOT LEAKPROOF" };
+    if let Some(lp) = cf.leakproof
+        && lp != !facts.traps
+    {
+        return Err(mismatch(
+            "leakproofness",
+            leak_word(!facts.traps).to_string(),
+            leak_word(lp).to_string(),
+        ));
+    }
+    if let Some(c) = cf.cost
+        && c != facts.cost
+    {
+        return Err(mismatch(
+            "cost",
+            format!("COST {}", facts.cost),
+            format!("COST {c}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Check a parameter list as PostgreSQL does (42P13): a VARIADIC parameter is the last; a parameter
+/// after one with a default has one; a name is used once.
+fn check_func_params(d: &FuncDef) -> Result<()> {
+    let invalid = |msg: String| EngineError::new(SqlState::InvalidFunctionDefinition, msg);
+    let mut seen_default = false;
+    for (i, p) in d.params.iter().enumerate() {
+        if p.variadic && i != d.params.len() - 1 {
+            return Err(invalid(
+                "VARIADIC parameter must be the last input parameter".to_string(),
+            ));
+        }
+        if p.default.is_some() {
+            seen_default = true;
+        } else if seen_default {
+            return Err(invalid(
+                "input parameters after one with a default value must also have defaults"
+                    .to_string(),
+            ));
+        }
+        if !p.name.is_empty() && d.params[..i].iter().any(|q| q.name == p.name) {
+            return Err(invalid(format!(
+                "parameter name \"{}\" used more than once",
+                p.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Apply OR REPLACE's rules (PostgreSQL's ProcedureCreate): the result type, the input parameters'
+/// names and their defaults stay (42P13).
+fn check_replaceable(old: &FuncDef, d: &FuncDef) -> Result<()> {
+    let hint = format!("Use DROP FUNCTION {} first.", old.display());
+    let invalid =
+        |msg: String| EngineError::new(SqlState::InvalidFunctionDefinition, msg).hinted(&hint);
+    if old.result != d.result {
+        return Err(invalid(
+            "cannot change return type of existing function".to_string(),
+        ));
+    }
+    for (i, p) in old.params.iter().enumerate() {
+        if !p.name.is_empty() && p.name != d.params[i].name {
+            return Err(invalid(format!(
+                "cannot change name of input parameter \"{}\"",
+                p.name
+            )));
+        }
+    }
+    let count = |f: &FuncDef| f.params.iter().filter(|p| p.default.is_some()).count();
+    if count(d) < count(old) {
+        return Err(invalid(
+            "cannot remove parameter defaults from existing function".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The 42723 of a name a built-in aggregate, window or set-returning function holds (D10).
+fn check_builtin_kind(name: &str) -> Result<()> {
+    if let Some(k) = builtin_func_kind(name)
+        && k != FuncKind::Scalar
+    {
+        return Err(EngineError::new(
+            SqlState::DuplicateFunction,
+            format!("function {name}: a built-in {} has this name", k.describe()),
+        ));
+    }
+    Ok(())
+}
+
+impl Engine {
+    /// Run CREATE [OR REPLACE] FUNCTION.
+    pub(crate) fn execute_create_function(&mut self, cf: CreateFunction) -> Result<Outcome> {
+        check_reserved_name("function", &cf.name)?;
+        let base = Arc::clone(self.session.env.functions_arc());
+        if !kernel_component(&cf.kernel).is_empty() && !self.session.allow_host_kernels() {
+            return Err(EngineError::new(
+                SqlState::InsufficientPrivilege,
+                format!(
+                    "permission denied: binding host kernel {} is not permitted in this session",
+                    cf.kernel
+                ),
+            ));
+        }
+        // One kind per name (D10): a built-in or preloaded aggregate, window or set-returning name.
+        check_builtin_kind(&cf.name)?;
+        if base.is_aggregate(&cf.name) {
+            return Err(EngineError::new(
+                SqlState::DuplicateFunction,
+                format!("function {}: a host aggregate has this name", cf.name),
+            ));
+        }
+        let snap = self.read_snap();
+        let mut d = FuncDef {
+            name: cf.name.clone(),
+            params: Vec::with_capacity(cf.params.len()),
+            result: String::new(),
+            kernel: String::new(),
+            version: 0,
+        };
+        for p in &cf.params {
+            let t = snap
+                .func_type_spelling(&p.type_name, p.array)
+                .map_err(|e| e.with_position(p.type_pos.0))?;
+            d.params.push(FuncParam {
+                name: p.name.clone(),
+                ty: t,
+                variadic: p.variadic,
+                default: p.default.clone(),
+            });
+        }
+        d.result = snap
+            .func_type_spelling(&cf.result, cf.result_array)
+            .map_err(|e| e.with_position(cf.result_pos.0))?;
+        let (args, result) = snap.bound_signature(&d)?;
+        // The signature's uniqueness, or OR REPLACE's rules, before the kernel, as PostgreSQL's
+        // ProcedureCreate runs before the language's validator.
+        if let Some(old) = snap.function_def(&d.key()) {
+            if !cf.or_replace {
+                return Err(EngineError::new(
+                    SqlState::DuplicateFunction,
+                    format!(
+                        "function {} already exists with same argument types",
+                        old.display()
+                    ),
+                ));
+            }
+            check_replaceable(old, &d)?;
+        }
+        // A polymorphic result needs a polymorphic argument (42P13), checked before the kernel as
+        // PostgreSQL's ProcedureCreate does.
+        if result.pseudo.is_some() {
+            let slots: Vec<GenSlot> = args.iter().map(FuncBoundType::slot).collect();
+            parse_host_result(
+                &base.hosts,
+                &d.name,
+                &DeclaredType::Named(result.text.clone()),
+                &slots,
+            )?;
+        }
+        check_func_params(&d)?;
+        let k = lookup_kernel(&base, &cf.kernel);
+        if matches!(k, FuncKernel::Missing) {
+            let msg = if kernel_component(&cf.kernel).is_empty() {
+                format!("there is no built-in function named \"{}\"", cf.kernel)
+            } else {
+                format!("there is no kernel named \"{}\"", cf.kernel)
+            };
+            return Err(EngineError::new(SqlState::UndefinedFunction, msg));
+        }
+        d.kernel = cf.kernel.clone();
+        d.version = k.version();
+        k.check_contract(&d.name, &args, &result)?;
+        check_restated_facts(&cf, &k)?;
+        let d = Arc::new(d);
+        let entry = func_entry_of(&base, &d, &args, &result, &k, None)?;
+        for (i, p) in d.params.iter().enumerate() {
+            if p.default.is_some() {
+                self.check_func_default(&entry, i, &args[i])?;
+            }
+        }
+        let d = Arc::unwrap_or_clone(d);
+        self.working_mut().put_function(d);
+        done()
+    }
+
+    /// Validate parameter `i`'s DEFAULT (D12 item 2): the structural rules of a column default (no
+    /// column, subquery, aggregate or parameter), a polymorphic parameter takes none (0A000, as a
+    /// preloaded function's), and the expression converts to the parameter's type by assignment
+    /// (42804).
+    fn check_func_default(&self, entry: &HostFunction, i: usize, t: &FuncBoundType) -> Result<()> {
+        let fdef = entry.def.as_ref().expect("a definition's entry");
+        let def = fdef.params[i]
+            .default
+            .as_ref()
+            .expect("a parameter with a default");
+        reject_default_structure(&def.expr, self.host_registry())?;
+        if t.pseudo.is_some() {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!(
+                    "function {}: a default for parameter {} of type {} is not supported (a call decides its type)",
+                    fdef.name,
+                    i + 1,
+                    t.text
+                ),
+            ));
+        }
+        let s = Scope::empty(self);
+        let (_, rt) = resolve(
+            &s,
+            &def.expr,
+            None,
+            &mut AggCtx::Forbidden,
+            &mut ParamTypes::default(),
+        )?;
+        if let Some(st) = resolved_to_scalar(&t.rt)
+            && !matches!(t.rt, ResolvedType::Host(_))
+            && rt != ResolvedType::Null
+            && !rt.assignable_to(st)
+        {
+            return Err(EngineError::new(
+                SqlState::DatatypeMismatch,
+                format!(
+                    "argument of DEFAULT must be type {}, not type {}",
+                    t.text,
+                    rt.type_name()
+                ),
+            ));
+        }
+        resolve_func_default(&s, entry, i, def, &mut ParamTypes::default())?;
+        Ok(())
+    }
+
+    /// Find the definition a DROP or ALTER names: by its argument types, or by name alone when it
+    /// has one definition (42725 for several).
+    fn resolve_func_ref(&self, r: &FuncRef) -> Result<Arc<FuncDef>> {
+        let snap = self.read_snap();
+        if let Some(args) = &r.args {
+            let mut types = Vec::with_capacity(args.len());
+            for a in args {
+                types.push(
+                    snap.func_type_spelling(&a.type_name, a.array)
+                        .map_err(|e| e.with_position(a.type_pos.0))?,
+                );
+            }
+            if let Some(d) = snap.function_def(&func_def_key(&r.name, &types)) {
+                return Ok(Arc::clone(d));
+            }
+            return Err(EngineError::new(
+                SqlState::UndefinedFunction,
+                format!("function {}({}) does not exist", r.name, types.join(", ")),
+            ));
+        }
+        let defs = snap.functions_named(&r.name);
+        match defs.len() {
+            0 => Err(EngineError::new(
+                SqlState::UndefinedFunction,
+                format!("could not find a function named \"{}\"", r.name),
+            )),
+            1 => Ok(Arc::clone(defs[0])),
+            _ => Err(EngineError::new(
+                SqlState::AmbiguousFunction,
+                format!("function name \"{}\" is not unique", r.name),
+            )
+            .hinted("Specify the argument list to select the function unambiguously.")),
+        }
+    }
+
+    /// Run DROP FUNCTION. A function some object uses is 2BP01 unless CASCADE, which drops the views
+    /// and function definitions that use it; a CHECK, index, default or generated column using it
+    /// is 0A000 under CASCADE, as DROP TYPE's (composite.md §7).
+    pub(crate) fn execute_drop_function(&mut self, df: DropFunction) -> Result<Outcome> {
+        let mut drop: Vec<Arc<FuncDef>> = Vec::new();
+        for r in &df.funcs {
+            match self.resolve_func_ref(r) {
+                Ok(d) => {
+                    if !drop.iter().any(|x| x.key() == d.key()) {
+                        drop.push(d);
+                    }
+                }
+                Err(e)
+                    if df.if_exists
+                        && matches!(
+                            e.state,
+                            SqlState::UndefinedFunction | SqlState::UndefinedObject
+                        ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.drop_functions(drop, df.cascade)?;
+        done()
+    }
+
+    /// Every object using a definition named like `d`: the stored expressions (column defaults,
+    /// generation expressions, CHECKs, index keys and predicates, domain defaults and checks), the
+    /// views, and the other definitions whose DEFAULT calls it. A use names the function by name,
+    /// so with several definitions of a name each is used by every use of the name.
+    fn func_uses(&self, d: &FuncDef, dropping: &[Arc<FuncDef>]) -> Vec<FuncUse> {
+        let name = d.name.as_str();
+        let mut out: Vec<FuncUse> = Vec::new();
+        let stored = |desc: String| FuncUse {
+            desc,
+            view: None,
+            def: None,
+        };
+        for snap in [self.read_snap(), self.temp_read_snap()] {
+            for t in snap.tables_sorted() {
+                for c in &t.columns {
+                    if let Some(de) = &c.default_expr
+                        && expr_calls_name(&de.expr_text, &de.expr, de.unparsed, name)
+                    {
+                        out.push(stored(format!(
+                            "default value for column {} of table {}",
+                            c.name,
+                            quote_identifier(&t.name)
+                        )));
+                    }
+                    if let Some(de) = &c.generated
+                        && expr_calls_name(&de.expr_text, &de.expr, de.unparsed, name)
+                    {
+                        out.push(stored(format!(
+                            "column {} of table {}",
+                            c.name,
+                            quote_identifier(&t.name)
+                        )));
+                    }
+                }
+                for ck in &t.checks {
+                    if expr_calls_name(&ck.expr_text, &ck.expr, ck.unparsed, name) {
+                        out.push(stored(format!(
+                            "constraint {} on table {}",
+                            ck.name,
+                            quote_identifier(&t.name)
+                        )));
+                    }
+                }
+                for ix in &t.indexes {
+                    let mut hit = false;
+                    for k in &ix.keys {
+                        if let IndexKey::Expr(ke) = k
+                            && expr_calls_name(&ke.expr_text, &ke.expr, ke.unparsed, name)
+                        {
+                            hit = true;
+                        }
+                    }
+                    if let Some(p) = &ix.predicate
+                        && expr_calls_name(&p.expr_text, &p.expr, p.unparsed, name)
+                    {
+                        hit = true;
+                    }
+                    if hit {
+                        out.push(stored(format!("index {}", quote_identifier(&ix.name))));
+                    }
+                }
+            }
+        }
+        for dm in self.read_snap().domains_sorted() {
+            if let Some(de) = &dm.default
+                && expr_calls_name(&de.expr_text, &de.expr, de.unparsed, name)
+            {
+                out.push(stored(format!("type {}", dm.name)));
+            }
+            for ck in &dm.checks {
+                if expr_calls_name(&ck.expr_text, &ck.expr, ck.unparsed, name) {
+                    out.push(stored(format!(
+                        "constraint {} on type {}",
+                        ck.name, dm.name
+                    )));
+                }
+            }
+        }
+        for (v, _) in self.session_views() {
+            let hit = match &v.body {
+                Some(body) => {
+                    let mut req = PrivReq::default();
+                    collect_query_privs(body, &mut req, &HashSet::new());
+                    req.functions.iter().any(|f| f == name)
+                }
+                None => crate::parser::text_names_identifier(&v.definition, name),
+            };
+            if hit {
+                out.push(FuncUse {
+                    desc: format!(
+                        "{} {}",
+                        self.view_kind_word(&v.name),
+                        quote_identifier(&v.name)
+                    ),
+                    view: Some(v.name.clone()),
+                    def: None,
+                });
+            }
+        }
+        let key = d.key();
+        for o in self.read_snap().functions_sorted() {
+            if o.key() == key || dropping.iter().any(|x| x.key() == o.key()) {
+                continue;
+            }
+            let calls = o.params.iter().any(|p| {
+                p.default
+                    .as_ref()
+                    .is_some_and(|df| expr_calls_name(&df.text, &df.expr, false, name))
+            });
+            if calls {
+                out.push(FuncUse {
+                    desc: format!("function {}", o.display()),
+                    view: None,
+                    def: Some(Arc::clone(o)),
+                });
+            }
+        }
+        out
+    }
+
+    /// Drop definitions, with their users under CASCADE.
+    pub(crate) fn drop_functions(
+        &mut self,
+        mut drop: Vec<Arc<FuncDef>>,
+        cascade: bool,
+    ) -> Result<()> {
+        let mut views: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut i = 0;
+        while i < drop.len() {
+            let d = Arc::clone(&drop[i]);
+            i += 1;
+            if !seen.insert(d.key()) {
+                continue;
+            }
+            let uses = self.func_uses(&d, &drop);
+            if uses.is_empty() {
+                continue;
+            }
+            if !cascade {
+                let mut lines: Vec<String> = uses
+                    .iter()
+                    .map(|u| format!("{} depends on function {}", u.desc, d.display()))
+                    .collect();
+                lines.sort();
+                return Err(EngineError::new(
+                    SqlState::DependentObjectsStillExist,
+                    format!(
+                        "cannot drop function {} because other objects depend on it",
+                        d.display()
+                    ),
+                )
+                .with_detail(Some(lines.join("\n")))
+                .hinted(error_hint::DROP_CASCADE));
+            }
+            for u in uses {
+                if let Some(v) = u.view {
+                    views.push(v);
+                } else if let Some(od) = u.def {
+                    drop.push(od);
+                } else {
+                    return Err(EngineError::new(
+                        SqlState::FeatureNotSupported,
+                        format!(
+                            "DROP FUNCTION ... CASCADE of a function a stored expression uses is not supported: {}",
+                            u.desc
+                        ),
+                    ));
+                }
+            }
+        }
+        if !views.is_empty() {
+            let closure = self.view_drop_closure_any(views);
+            for v in closure {
+                self.remove_view_scoped(&v);
+            }
+        }
+        let mut removed: HashSet<String> = HashSet::new();
+        for d in &drop {
+            if removed.insert(d.key()) {
+                self.working_mut().remove_function(&d.key());
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle the function definitions naming a type a DROP TYPE or DROP DOMAIN drops: 2BP01 under
+    /// RESTRICT, dropped with their users under CASCADE (D12 item 3).
+    pub(crate) fn drop_type_functions(&mut self, type_name: &str, cascade: bool) -> Result<()> {
+        let defs: Vec<Arc<FuncDef>> = self
+            .read_snap()
+            .functions_naming_type(type_name)
+            .into_iter()
+            .cloned()
+            .collect();
+        if defs.is_empty() {
+            return Ok(());
+        }
+        if !cascade {
+            let lines: Vec<String> = defs
+                .iter()
+                .map(|d| format!("function {} depends on type {type_name}", d.display()))
+                .collect();
+            return Err(EngineError::new(
+                SqlState::DependentObjectsStillExist,
+                format!("cannot drop type {type_name} because other objects depend on it"),
+            )
+            .with_detail(Some(lines.join("\n")))
+            .hinted(error_hint::DROP_CASCADE));
+        }
+        self.drop_functions(defs, true)
+    }
+
+    /// Handle the definitions naming the row type of a table DROP TABLE drops: 2BP01 under
+    /// RESTRICT, dropped with their users under CASCADE (PostgreSQL: "function f(t) depends on type
+    /// t").
+    pub(crate) fn drop_table_functions(&mut self, tables: &[String], cascade: bool) -> Result<()> {
+        let mut defs: Vec<Arc<FuncDef>> = Vec::new();
+        let mut lines: Vec<String> = Vec::new();
+        let mut first = String::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for name in tables {
+            for d in self.read_snap().table_row_type_functions(name) {
+                if !seen.insert(d.key()) {
+                    continue;
+                }
+                if first.is_empty() {
+                    first = name.clone();
+                }
+                lines.push(format!("function {} depends on type {name}", d.display()));
+                defs.push(Arc::clone(d));
+            }
+        }
+        if defs.is_empty() {
+            return Ok(());
+        }
+        if !cascade {
+            return Err(EngineError::new(
+                SqlState::DependentObjectsStillExist,
+                format!("cannot drop table {first} because other objects depend on it"),
+            )
+            .with_detail(Some(lines.join("\n")))
+            .hinted(error_hint::DROP_CASCADE));
+        }
+        self.drop_functions(defs, true)
+    }
+
+    /// Refuse (2BP01) an ALTER TABLE that leaves table `name`'s row type no longer meeting the
+    /// contract of a definition's kernel naming it — a composite shape whose fields the table's
+    /// columns no longer are (D12 item 3: an ALTER that breaks a declared shape). A definition
+    /// whose kernel takes the row type through a polymorphic slot, or whose kernel the environment
+    /// lacks, does not constrain the table.
+    pub(crate) fn check_table_shape_use(&self, name: &str) -> Result<()> {
+        let snap = self.read_snap();
+        let base = self.session.env.functions();
+        for d in snap.table_row_type_functions(name) {
+            let k = lookup_kernel(base, &d.kernel);
+            if !matches!(k, FuncKernel::Host(_)) {
+                continue;
+            }
+            let ok = match snap.bound_signature(d) {
+                Ok((args, result)) => k.check_contract(&d.kernel, &args, &result).is_ok(),
+                Err(_) => false,
+            };
+            if !ok {
+                return Err(EngineError::new(
+                    SqlState::DependentObjectsStillExist,
+                    format!(
+                        "cannot alter table {name} because function {} depends on its row type",
+                        d.display()
+                    ),
+                )
+                .with_detail(Some(format!(
+                    "Kernel {} declares the fields of the composite it takes.",
+                    d.kernel
+                ))));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse (2BP01) a change to enum `type_name`'s labels while a definition's kernel declares
+    /// the enum's labels as its shape (D12 item 3: an ALTER that breaks a declared shape).
+    pub(crate) fn check_enum_shape_use(&self, type_name: &str) -> Result<()> {
+        let base = self.session.env.functions();
+        for d in self.read_snap().functions_naming_type(type_name) {
+            let FuncKernel::Host(h) = lookup_kernel(base, &d.kernel) else {
+                continue;
+            };
+            let mut shaped = h.result.kind == KernelSlotKind::Enum
+                && d.result.strip_suffix("[]").unwrap_or(&d.result) == type_name;
+            for (i, p) in d.params.iter().enumerate() {
+                if i < h.args.len() && h.args[i].kind == KernelSlotKind::Enum && p.ty == type_name {
+                    shaped = true;
+                }
+            }
+            if shaped {
+                return Err(EngineError::new(
+                    SqlState::DependentObjectsStillExist,
+                    format!(
+                        "cannot alter type {type_name} because function {} depends on its labels",
+                        d.display()
+                    ),
+                )
+                .with_detail(Some(format!(
+                    "Kernel {} declares the labels of the enum it takes.",
+                    d.kernel
+                ))));
+            }
+        }
+        Ok(())
+    }
+
+    /// Run ALTER FUNCTION … RENAME TO. A use of a function names it, so renaming one a stored
+    /// expression, view or other definition uses is 0A000, as renaming a domain such a use names is
+    /// (domain.md §5).
+    pub(crate) fn execute_alter_function(&mut self, af: AlterFunction) -> Result<Outcome> {
+        let d = self.resolve_func_ref(&af.func)?;
+        check_reserved_name("function", &af.new_name)?;
+        check_builtin_kind(&af.new_name)?;
+        let mut nd = (*d).clone();
+        nd.name = af.new_name.clone();
+        if self.read_snap().function_def(&nd.key()).is_some() {
+            return Err(EngineError::new(
+                SqlState::DuplicateFunction,
+                format!("function {} already exists", nd.display()),
+            ));
+        }
+        let uses = self.func_uses(&d, &[]);
+        if let Some(u) = uses.first() {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!(
+                    "renaming function {} is not supported while {} uses it",
+                    d.display(),
+                    u.desc
+                ),
+            ));
+        }
+        let w = self.working_mut();
+        w.remove_function(&d.key());
+        w.put_function(nd);
+        done()
+    }
+}

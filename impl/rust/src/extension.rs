@@ -378,8 +378,8 @@ pub struct HostFunction {
     pub(crate) name: String,
     /// The declared argument types as the host wrote them (a scalar, or a type name — a host type's
     /// included, host-types.md §2), resolved into `arg_types` at registration.
-    declared_args: Vec<DeclaredType>,
-    declared_result: DeclaredType,
+    pub(crate) declared_args: Vec<DeclaredType>,
+    pub(crate) declared_result: DeclaredType,
     /// The exact argument signature; overload resolution matches resolved arg types by equality
     /// against this (§4.2). Filled at registration.
     pub(crate) arg_types: Vec<SigType>,
@@ -418,7 +418,7 @@ pub struct HostFunction {
     pub(crate) kernel: Kernel,
     /// A lane kernel's lane forms, fixed at registration (extensibility.md §4.2.1 "Lane kernels");
     /// `None` for the other kernel shapes.
-    lane: Option<LaneSig>,
+    pub(crate) lane: Option<LaneSig>,
     /// The engine kernel the function names ([`engine_kernel`](Self::engine_kernel)), resolved at
     /// registration: its calls bind to the built-in node that runs it (executor/engine_kernel.rs),
     /// never to a callback path. `None` for a callback.
@@ -446,22 +446,68 @@ pub struct HostFunction {
     /// registration.
     pub(crate) variadic_any: bool,
     /// The prepare hook ([`prepare`](Self::prepare)), or `None`.
-    pub(crate) prepare: Option<HostPrepare>,
+    pub(crate) prepare: Option<PrepareCode>,
     /// A concrete function's declared types as its calls' kernels read them
     /// ([`HostContext::arg_type`]), shared by every call without types or prepared state of its
     /// own; `None` for a generic function. Built at registration.
     pub(crate) static_types: Option<std::sync::Arc<crate::executor::HostCallTypes>>,
+    /// The database's function definition this entry binds (executor/funcdef.rs,
+    /// builtin-registration.md D12), `None` for a preloaded function.
+    pub(crate) def: Option<std::sync::Arc<crate::executor::FuncDef>>,
+    /// A definition's trailing parameters' DEFAULT expressions, which a call omitting them
+    /// evaluates (`defaults` then holds placeholders of the same count).
+    pub(crate) default_exprs: Vec<crate::ast::DefaultDef>,
+    /// Why a definition's kernel cannot run (not registered, another version): its kernel then
+    /// fails every call with XX002 (builtin-registration.md D12 item 3).
+    pub(crate) unavailable: Option<String>,
+    /// A definition's host result type's entry, which a call node carrying the entry checks its
+    /// kernel's result against (a preloaded function's is the registry's `result_entries`).
+    pub(crate) def_result_entry: Option<crate::host_type::HostEntry>,
 }
+
+/// A row kernel's code, shared by every function bound to it (a registered kernel serves each
+/// definition naming it, builtin-registration.md D12).
+pub(crate) type RowCode =
+    std::sync::Arc<dyn Fn(&mut HostContext<'_>, &[Value]) -> Result<Value> + Send + Sync>;
+/// A batch kernel's code, shared as [`RowCode`] is.
+pub(crate) type BatchCode = std::sync::Arc<
+    dyn Fn(&mut HostContext<'_>, &[Vec<Value>], &mut Vec<Value>) -> Result<()> + Send + Sync,
+>;
+/// A lane kernel's code, shared as [`RowCode`] is.
+pub(crate) type LaneCode = std::sync::Arc<
+    dyn Fn(
+            &mut HostContext<'_>,
+            &[Lane<'_>],
+            &mut LaneOut<'_>,
+        ) -> std::result::Result<(), LaneError>
+        + Send
+        + Sync,
+>;
+/// A prepare hook's code, shared as [`RowCode`] is.
+pub(crate) type PrepareCode =
+    std::sync::Arc<dyn Fn(&mut HostContext<'_>) -> Result<Option<PreparedState>> + Send + Sync>;
 
 /// The kernel a host registered — any shape serves every evaluation (§4.2.1): a single-row kernel
 /// is looped over a batch, and a batch or lane kernel is handed a one-row batch for a lone call.
 pub(crate) enum Kernel {
-    Row(HostKernel),
-    Batch(HostBatchKernel),
-    Lane(HostLaneKernel),
+    Row(RowCode),
+    Batch(BatchCode),
+    Lane(LaneCode),
     /// The name of an engine kernel ([`HostFunction::engine_kernel`]); never called through the
     /// callback path.
     Engine(String),
+}
+
+impl Kernel {
+    /// The same code, shared (a registered kernel serves every definition naming it).
+    pub(crate) fn share(&self) -> Kernel {
+        match self {
+            Kernel::Row(k) => Kernel::Row(std::sync::Arc::clone(k)),
+            Kernel::Batch(k) => Kernel::Batch(std::sync::Arc::clone(k)),
+            Kernel::Lane(k) => Kernel::Lane(std::sync::Arc::clone(k)),
+            Kernel::Engine(n) => Kernel::Engine(n.clone()),
+        }
+    }
 }
 
 /// The reusable column and result storage of a batch-of-one call to a batch kernel
@@ -524,7 +570,12 @@ impl HostFunction {
         result: impl Into<DeclaredType>,
         kernel: HostKernel,
     ) -> Self {
-        HostFunction::with_kernel(name, arg_types, result.into(), Kernel::Row(kernel))
+        HostFunction::with_kernel(
+            name,
+            arg_types,
+            result.into(),
+            Kernel::Row(std::sync::Arc::from(kernel)),
+        )
     }
 
     /// A host scalar function with a **batch** kernel (extensibility.md §4.2.1) — one call per
@@ -536,7 +587,12 @@ impl HostFunction {
         result: impl Into<DeclaredType>,
         kernel: HostBatchKernel,
     ) -> Self {
-        HostFunction::with_kernel(name, arg_types, result.into(), Kernel::Batch(kernel))
+        HostFunction::with_kernel(
+            name,
+            arg_types,
+            result.into(),
+            Kernel::Batch(std::sync::Arc::from(kernel)),
+        )
     }
 
     /// A host scalar function with a **lane** kernel (extensibility.md §4.2.1 "Lane kernels"),
@@ -549,7 +605,12 @@ impl HostFunction {
         result: impl Into<DeclaredType>,
         kernel: HostLaneKernel,
     ) -> Self {
-        HostFunction::with_kernel(name, arg_types, result.into(), Kernel::Lane(kernel))
+        HostFunction::with_kernel(
+            name,
+            arg_types,
+            result.into(),
+            Kernel::Lane(std::sync::Arc::from(kernel)),
+        )
     }
 
     /// A host scalar function that computes its result with the **engine kernel** named `kernel` —
@@ -578,6 +639,17 @@ impl HostFunction {
             arg_types,
             result.into(),
             Kernel::Engine(kernel.into()),
+        )
+    }
+
+    /// The entry of a database's function definition (executor/funcdef.rs): named `name`,
+    /// computing with `kernel`, its signature and facts filled by the caller.
+    pub(crate) fn for_definition(name: &str, kernel: Kernel) -> Self {
+        HostFunction::with_kernel(
+            name,
+            Vec::<DeclaredType>::new(),
+            DeclaredType::Scalar(ScalarType::Text),
+            kernel,
         )
     }
 
@@ -618,6 +690,10 @@ impl HostFunction {
             variadic_any: false,
             prepare: None,
             static_types: None,
+            def: None,
+            default_exprs: Vec::new(),
+            unavailable: None,
+            def_result_entry: None,
         }
     }
 
@@ -743,7 +819,7 @@ impl HostFunction {
     /// in PostgreSQL. A function naming an engine kernel cannot have a prepare hook (`22023`), nor
     /// can one that backs a registered cast (`0A000`).
     pub fn prepare(mut self, hook: HostPrepare) -> Self {
-        self.prepare = Some(hook);
+        self.prepare = Some(std::sync::Arc::from(hook));
         self
     }
 
@@ -924,7 +1000,7 @@ impl HostFunction {
     fn call_lanes(
         &self,
         ctx: &mut HostContext<'_>,
-        k: &HostLaneKernel,
+        k: &LaneCode,
         args: &[Vec<Value>],
         n: usize,
         out: &mut Vec<Value>,
@@ -1154,7 +1230,7 @@ pub(crate) struct LaneForm {
 
 /// A lane kernel's argument and result forms, and the registered entry of a host result type
 /// (`None` for a built-in result), fixed at registration.
-struct LaneSig {
+pub(crate) struct LaneSig {
     args: Vec<LaneForm>,
     result: LaneForm,
     result_entry: Option<crate::host_type::HostEntry>,
@@ -1453,6 +1529,13 @@ pub(crate) struct ExtensionRegistry {
     pub(crate) hosts: HostTypeRegistry,
     /// Every registered host aggregate (extensibility.md §4.2.3); an index is its id.
     pub(crate) aggregates: Vec<std::sync::Arc<crate::host_aggregate::HostAggregate>>,
+    /// Every kernel registered by name (`register_kernel`, builtin-registration.md D12), in
+    /// registration order.
+    pub(crate) kernels: Vec<std::sync::Arc<crate::kernel_registry::KernelEntry>>,
+    /// The id of the first function definition of a database's view of the registry
+    /// (executor/funcdef.rs): ids below it are the environment's preloaded functions, ids from it
+    /// the file's definitions. `functions.len()` on the environment's own registry.
+    pub(crate) file_base: usize,
 }
 
 impl ExtensionRegistry {
@@ -1553,11 +1636,40 @@ impl ExtensionRegistry {
         }
         self.result_entries.push(self.result_entry(&f.result));
         self.functions.push(std::sync::Arc::new(f));
+        self.file_base = self.functions.len();
         Ok(())
     }
 
+    /// Whether function `id` is a database's definition, not a preloaded function (D1's tiers).
+    pub(crate) fn is_file_tier(&self, id: usize) -> bool {
+        id >= self.file_base
+    }
+
+    /// A database's view of this (environment) registry: its preloaded functions followed by
+    /// `defs`, the database's bound definitions in key order (executor/funcdef.rs).
+    pub(crate) fn with_definitions(&self, defs: Vec<HostFunction>) -> ExtensionRegistry {
+        let mut r = self.clone();
+        r.functions.truncate(self.file_base);
+        r.result_entries.truncate(self.file_base);
+        for f in defs {
+            r.result_entries.push(f.def_result_entry.clone());
+            r.functions.push(std::sync::Arc::new(f));
+        }
+        r
+    }
+
+    /// The registered function at `id` as its shared entry.
+    pub(crate) fn function_arc(&self, id: usize) -> &std::sync::Arc<HostFunction> {
+        &self.functions[id]
+    }
+
     /// A lane kernel's argument and result forms: a type with no lane form is `22023`.
-    fn lane_sig(&self, name: &str, args: &[SigType], result: &SigType) -> Result<LaneSig> {
+    pub(crate) fn lane_sig(
+        &self,
+        name: &str,
+        args: &[SigType],
+        result: &SigType,
+    ) -> Result<LaneSig> {
         let form = |t: &SigType| {
             lane_form_of(t, &self.hosts).ok_or_else(|| {
                 EngineError::new(
@@ -1577,7 +1689,7 @@ impl ExtensionRegistry {
     }
 
     /// The registered entry of a host result type (`None` for a built-in one).
-    fn result_entry(&self, result: &SigType) -> Option<crate::host_type::HostEntry> {
+    pub(crate) fn result_entry(&self, result: &SigType) -> Option<crate::host_type::HostEntry> {
         match result {
             SigType::Host(h) => self.hosts.host_type(&h.name).cloned(),
             SigType::Scalar(_) => None,
@@ -1968,30 +2080,13 @@ impl ExtensionRegistry {
     /// name-only entry; re-tagging it compares the entry and the name — it looks nothing up
     /// (§4.2.1 "The call path's floor").
     pub(crate) fn checked_result(&self, id: usize, out: Value) -> Result<Value> {
-        let hf = &self.functions[id];
-        match (out, &self.result_entries[id]) {
-            (Value::Host(h), Some(e)) => {
-                if std::sync::Arc::ptr_eq(&h.ty.0, &e.0) {
-                    return Ok(Value::Host(h));
-                }
-                if h.ty.name != e.name {
-                    return Err(result_type_error(hf));
-                }
-                // Bind it to the declared type, checking what its class can hold (host-types.md
-                // §2.1).
-                crate::host_type::bind_host(Value::Host(h), e)
-            }
-            (out, _) => {
-                if !value_matches_result(&out, &hf.result) {
-                    return Err(result_type_error(hf));
-                }
-                // A json or jsonpath result is read through its type's input (extensibility.md
-                // §4.2): json_in checks a json text (22P02), jsonpath_in compiles a jsonpath and
-                // keeps its canonical text (42601). A lane kernel's result reaches here after its
-                // UTF-8 check (`lane_value`).
-                crate::executor::read_host_json_value(out, None)
-            }
-        }
+        checked_result_of(&self.functions[id], self.result_entries[id].as_ref(), out)
+    }
+
+    /// [`checked_result`](Self::checked_result) of a definition's entry a call node carries
+    /// (executor/funcdef.rs), whose result entry it holds.
+    pub(crate) fn checked_def_result(hf: &HostFunction, out: Value) -> Result<Value> {
+        checked_result_of(hf, hf.def_result_entry.as_ref(), out)
     }
 
     /// A signature type as a file records it: a host type's identity and layout as the type is
@@ -2021,6 +2116,38 @@ impl ExtensionRegistry {
                 ),
             }),
             SigType::Scalar(_) => None,
+        }
+    }
+}
+
+/// [`ExtensionRegistry::checked_result`] of function `hf` whose host result type's registered
+/// entry is `entry`.
+fn checked_result_of(
+    hf: &HostFunction,
+    entry: Option<&crate::host_type::HostEntry>,
+    out: Value,
+) -> Result<Value> {
+    match (out, entry) {
+        (Value::Host(h), Some(e)) => {
+            if std::sync::Arc::ptr_eq(&h.ty.0, &e.0) {
+                return Ok(Value::Host(h));
+            }
+            if h.ty.name != e.name {
+                return Err(result_type_error(hf));
+            }
+            // Bind it to the declared type, checking what its class can hold (host-types.md
+            // §2.1).
+            crate::host_type::bind_host(Value::Host(h), e)
+        }
+        (out, _) => {
+            if !value_matches_result(&out, &hf.result) {
+                return Err(result_type_error(hf));
+            }
+            // A json or jsonpath result is read through its type's input (extensibility.md
+            // §4.2): json_in checks a json text (22P02), jsonpath_in compiles a jsonpath and
+            // keeps its canonical text (42601). A lane kernel's result reaches here after its
+            // UTF-8 check (`lane_value`).
+            crate::executor::read_host_json_value(out, None)
         }
     }
 }

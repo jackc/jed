@@ -90,7 +90,7 @@ pub(crate) fn kernel_volatility(k: &EngineKernelRow) -> Volatility {
 }
 
 /// The slot's contract for a message: "a type of class int64", "text".
-fn describe(s: &SlotRow) -> String {
+pub(crate) fn describe(s: &SlotRow) -> String {
     let mut parts: Vec<String> = s
         .classes
         .iter()
@@ -104,7 +104,7 @@ fn describe(s: &SlotRow) -> String {
 
 /// Whether signature type `t` meets the slot: a host type of one of its classes, or one of its
 /// built-in types.
-fn admits(s: &SlotRow, t: &SigType) -> bool {
+pub(crate) fn admits(s: &SlotRow, t: &SigType) -> bool {
     match t {
         SigType::Host(h) => s.classes.contains(&h.layout.class()),
         SigType::Scalar(_) => {

@@ -47,6 +47,12 @@ import {
 } from "./host_type.ts";
 import { remapRule, remapSlot, signatureSlots } from "./host_signature.ts";
 import { remapNotation } from "./host_call_form.ts";
+import {
+  type KernelEntry,
+  type KernelSpec,
+  newKernelEntry,
+  remapKernel,
+} from "./kernel_registry.ts";
 import { isOperatorSymbol, operatorToken } from "./lexer.ts";
 import { OVERLOADABLE_OPERATORS } from "./operators.ts";
 import { crc32Ieee } from "./format.ts";
@@ -67,6 +73,8 @@ type Contents = {
   functions: readonly HostFuncEntry[];
   // The host aggregates (extensibility.md §4.2.3), in registration order.
   aggregates: readonly HostAggEntry[];
+  // The kernels registered by name (builtin-registration.md D12), in registration order.
+  kernels: readonly KernelEntry[];
   // The host types, casts and operators (host-types.md). The builder owns its entries; build() and
   // toBuilder() copy them (freezeHosts), so an environment never sees a later registration.
   hosts: HostRegistration;
@@ -81,7 +89,13 @@ function freezeHosts(
   functions: readonly HostFuncEntry[],
   aggregates: readonly HostAggEntry[],
   hosts: HostRegistration,
-): { functions: HostFuncEntry[]; aggregates: HostAggEntry[]; hosts: HostRegistration } {
+  kernels: readonly KernelEntry[],
+): {
+  functions: HostFuncEntry[];
+  aggregates: HostAggEntry[];
+  hosts: HostRegistration;
+  kernels: KernelEntry[];
+} {
   const remap = new Map<HostTypeEntry, HostTypeEntry>();
   const copied = copyRegistration(hosts, remap);
   return {
@@ -99,6 +113,7 @@ function freezeHosts(
     }),
     aggregates: aggregates.map((a) => a.remapped(remap)),
     hosts: copied,
+    kernels: kernels.map((k) => remapKernel(k, remap)),
   };
 }
 
@@ -137,6 +152,7 @@ function emptyContents(): Contents {
     zones: new Map(),
     functions: [],
     aggregates: [],
+    kernels: [],
     hosts: { types: [], casts: [], operators: [] },
     random: osRandomSource(),
     clock: wallClock(),
@@ -158,6 +174,8 @@ export class Environment {
   private readonly zoneSetFolded: ReadonlyMap<string, Zone>;
   // null when no host function is registered — the built-in-only fast path.
   private readonly hostFunctionSet: HostFunctions | null;
+  // emptyHosts is the empty registry definitionBase makes for an environment with none.
+  private emptyHosts: HostFunctions | null = null;
   private readonly random: RandomSource;
   private readonly clock: ClockSource;
   private readonly keyEntropy: KeyEntropy;
@@ -176,13 +194,17 @@ export class Environment {
     }
     this.zoneSetFolded = folded;
     this.hostFunctionSet =
-      c.functions.length > 0 || c.hosts.types.length > 0 || c.aggregates.length > 0
+      c.functions.length > 0 ||
+      c.hosts.types.length > 0 ||
+      c.aggregates.length > 0 ||
+      c.kernels.length > 0
         ? new HostFunctions(
             c.functions,
             c.hosts.types,
             c.hosts.casts,
             c.hosts.operators,
             c.aggregates,
+            c.kernels,
           )
         : null;
     this.random = c.random;
@@ -204,17 +226,23 @@ export class Environment {
   // copied). Building it unchanged yields an equivalent environment; this one is never affected.
   toBuilder(): EnvironmentBuilder {
     const hs = this.hostFunctionSet;
-    const thawed = freezeHosts(hs?.entries() ?? [], hs?.aggregates ?? [], {
-      types: [...(hs?.types ?? [])],
-      casts: [...(hs?.casts ?? [])],
-      operators: [...(hs?.operators ?? [])],
-    });
+    const thawed = freezeHosts(
+      hs?.entries() ?? [],
+      hs?.aggregates ?? [],
+      {
+        types: [...(hs?.types ?? [])],
+        casts: [...(hs?.casts ?? [])],
+        operators: [...(hs?.operators ?? [])],
+      },
+      hs?.kernels ?? [],
+    );
     return new EnvironmentBuilder({
       collations: new Map(this.collationSet),
       property: this.propertyTable,
       zones: new Map(this.zoneSet),
       functions: thawed.functions,
       aggregates: thawed.aggregates,
+      kernels: thawed.kernels,
       hosts: thawed.hosts,
       random: this.random,
       clock: this.clock,
@@ -295,6 +323,14 @@ export class Environment {
   // hostFunctions is the frozen host-function set, or null when none is registered.
   hostFunctions(): HostFunctions | null {
     return this.hostFunctionSet;
+  }
+
+  // definitionBase is the registry a database's function definitions extend (funcRegistry): the
+  // host-function set, or, when none is registered, an empty one made once.
+  definitionBase(): HostFunctions {
+    if (this.hostFunctionSet !== null) return this.hostFunctionSet;
+    this.emptyHosts ??= new HostFunctions([]);
+    return this.emptyHosts;
   }
 }
 
@@ -382,6 +418,21 @@ export class EnvironmentBuilder {
     return this;
   }
 
+  // registerKernel registers kernel k, which SQL binds functions to by its name (CREATE FUNCTION …
+  // LANGUAGE internal AS 'myapp.f', builtin-registration.md D12). Only a kernel registered by name is
+  // visible to SQL: a function registered with registerFunction has no kernel name. Defining a
+  // function over a host kernel also needs the session option allowHostKernels. 22023 for a name that
+  // is not component-qualified (a non-empty component, a dot, a non-empty local name: unqualified
+  // names are jed's engine kernels), a negative cost, a version that is not an unsigned 32-bit
+  // integer, or not exactly one of kernel, batchKernel or laneKernel; 42710 when a kernel of the name
+  // is already registered; 42704 for an unknown type, family or layout class in its contract; 42P13
+  // for an "any" result, or a polymorphic result with no polymorphic argument.
+  registerKernel(k: KernelSpec): this {
+    const entry = newKernelEntry(this.contents.kernels, this.contents.hosts.types, k);
+    this.contents.kernels = [...this.contents.kernels, entry];
+    return this;
+  }
+
   // registerType registers a host type (spec/design/host-types.md §2), usable from SQL by its name.
   // Register it before the functions, casts and operators that name it. 42602 for a name that is not
   // a lowercase identifier, 42710 for a built-in type name or a host type already registered, 22023
@@ -449,13 +500,14 @@ export class EnvironmentBuilder {
   // build returns an immutable Environment holding a snapshot of the builder's contents.
   build(): Environment {
     const c = this.contents;
-    const frozen = freezeHosts(c.functions, c.aggregates, c.hosts);
+    const frozen = freezeHosts(c.functions, c.aggregates, c.hosts, c.kernels);
     return new Environment({
       collations: new Map(c.collations),
       property: c.property,
       zones: new Map(c.zones),
       functions: frozen.functions,
       aggregates: frozen.aggregates,
+      kernels: frozen.kernels,
       hosts: frozen.hosts,
       random: c.random,
       clock: c.clock,

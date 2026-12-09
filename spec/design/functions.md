@@ -912,7 +912,7 @@ and `CREATE TRIGGER` stay syntax errors (`42601`), and what depends on triggers 
 view that is not automatically updatable ([views.md](views.md) §12), and the `TRIGGER` privilege.
 Reopening either feature is a new decision, which would narrow the tripwire above to reject only
 non-SQL languages. [builtin-registration.md](builtin-registration.md) D12 (decided 2026-12-09;
-step D12a built in the Go core, Rust and TypeScript following) narrows it for one language:
+step D12a built 2026-12-09) narrows it for one language:
 `CREATE FUNCTION … LANGUAGE internal AS '<kernel>'`, which binds one of jed's engine kernels
 (`int64_add`) or a kernel the host registered by name, is legal DDL under `allow_ddl` (and
 `allow_host_kernels` for a host kernel; corpus `ddl/create_function_jed.test`). Every other

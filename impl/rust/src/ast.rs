@@ -22,6 +22,11 @@ pub enum Statement {
     CreateDomain(CreateDomain),
     AlterDomain(AlterDomain),
     DropDomain(DropDomain),
+    /// `CREATE [OR REPLACE] FUNCTION … LANGUAGE internal AS 'kernel'` / `DROP FUNCTION` /
+    /// `ALTER FUNCTION … RENAME TO` (builtin-registration.md D12; grammar.md §62).
+    CreateFunction(CreateFunction),
+    DropFunction(DropFunction),
+    AlterFunction(AlterFunction),
     CreateSequence(CreateSequence),
     AlterSequence(AlterSequence),
     DropSequence(DropSequence),
@@ -573,6 +578,63 @@ pub struct CreateDomain {
     pub not_null: Option<Option<String>>,
     /// The `CHECK`s in declaration order.
     pub checks: Vec<CheckDef>,
+}
+
+/// One declared parameter of `CREATE FUNCTION`, or one argument type of a function reference
+/// (builtin-registration.md D12; grammar.md §62).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FuncParamDecl {
+    /// The parameter's name (`""` for none).
+    pub name: String,
+    /// The type name as written, without its modifier or `[]`.
+    pub type_name: String,
+    pub array: bool,
+    pub type_pos: SrcPos,
+    pub variadic: bool,
+    pub default: Option<DefaultDef>,
+}
+
+/// `CREATE [OR REPLACE] FUNCTION name (params) RETURNS type LANGUAGE internal AS 'kernel'
+/// [facts]` (builtin-registration.md D12 item 2).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CreateFunction {
+    pub name: String,
+    pub or_replace: bool,
+    pub params: Vec<FuncParamDecl>,
+    pub result: String,
+    pub result_array: bool,
+    pub result_pos: SrcPos,
+    /// The `AS` string: the kernel's name.
+    pub kernel: String,
+    /// The restated facts (`None`: omitted, the kernel's).
+    pub volatility: Option<crate::extension::Volatility>,
+    pub strict: Option<bool>,
+    pub leakproof: Option<bool>,
+    pub cost: Option<i64>,
+}
+
+/// A function named by `DROP FUNCTION` / `ALTER FUNCTION`: a name alone, or a name and its
+/// argument types.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FuncRef {
+    pub name: String,
+    /// `Some` when an argument list was given (possibly empty).
+    pub args: Option<Vec<FuncParamDecl>>,
+}
+
+/// `DROP FUNCTION [IF EXISTS] f[(types)], … [CASCADE | RESTRICT]`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DropFunction {
+    pub if_exists: bool,
+    pub funcs: Vec<FuncRef>,
+    pub cascade: bool,
+}
+
+/// `ALTER FUNCTION f[(types)] RENAME TO new_name`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AlterFunction {
+    pub func: FuncRef,
+    pub new_name: String,
 }
 
 /// One `ALTER DOMAIN` action (spec/design/domain.md §5).

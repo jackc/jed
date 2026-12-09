@@ -609,10 +609,25 @@ impl RExpr {
                 let v = inner.eval(row, env, m)?;
                 eval_host_typmod(entry, *typmod, *explicit, v, m)
             }),
-            RExpr::DomainCoerce { inner, plan, label } => outline(|| {
-                let v = inner.eval(row, env, m)?;
+            RExpr::DomainCoerce {
+                inner,
+                plan,
+                label,
+                base,
+            } => outline(|| {
+                let mut v = inner.eval(row, env, m)?;
                 if label.is_some() {
                     m.charge(COSTS.operator_eval);
+                }
+                if let Some(b) = base
+                    && !matches!(v, Value::Null)
+                {
+                    // A function argument coerced to a domain parameter (coerce_domain_args):
+                    // first to the domain's base, with its typmod.
+                    let iz = env.exec.input_zone();
+                    let out = coerce_for_store(v, &b.0, b.1, false, "", &iz);
+                    charge_host_applies(&iz, m);
+                    v = out?;
                 }
                 env.exec.apply_domain_plan(plan, &v, env, m)?;
                 Ok(v)
@@ -4118,7 +4133,7 @@ fn eval_host_func(
     m: &mut Meter,
 ) -> Result<Value> {
     let reg = env.exec.session.env.functions();
-    let hf = reg.function(id);
+    let hf = node.host_entry(reg);
     let arg_types = generic.map_or(hf.arg_types.as_slice(), |g| g.args.as_slice());
     // The declared static cost (cost.md §6 design (a)), charged once per call; arguments charge their
     // own. Guard immediately after (the size-scaled-charge discipline, cost.md §3) so a large
@@ -4186,7 +4201,11 @@ fn eval_host_func(
     // host owns its consequences, but a wrong-typed value must never reach jed's codecs /
     // comparators): the returned value must be NULL or match the declared result type, and a host
     // value is bound to the declared type's entry.
-    let out = reg.checked_result(id, out)?;
+    let out = if hf.def.is_some() {
+        crate::extension::ExtensionRegistry::checked_def_result(hf, out)?
+    } else {
+        reg.checked_result(id, out)?
+    };
     // An integer must also fit the declared width: `Value::Int` is one i64 carrier for i16/i32/i64,
     // so a kernel declared `-> i32` returning 2^40 matches the type above yet would leak an
     // out-of-range i32 into comparisons / casts / key encodings. Trap 22003 here, on this row,

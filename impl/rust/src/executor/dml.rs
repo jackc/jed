@@ -786,7 +786,7 @@ impl Engine {
                                 // implicit) cast (host-types.md §5.2), applied per row below; the
                                 // store then coerces it to the column's type modifier.
                                 if let Some(c) = host_store_cast(
-                                    self.session.env.functions(),
+                                    self.host_registry(),
                                     &q.column_types[p],
                                     &resolved_type_of(*s),
                                 ) {
@@ -825,7 +825,7 @@ impl Engine {
                                 // assignment (or implicit) cast (host-types.md §5.2), applied per
                                 // row below.
                                 if let Some(c) = host_store_cast(
-                                    self.session.env.functions(),
+                                    self.host_registry(),
                                     src,
                                     &resolved_type_of_col(&col.ty, self),
                                 ) {
@@ -940,7 +940,7 @@ impl Engine {
         // Only a host column whose type some registered assignment or implicit cast stores a
         // non-host value into; without one the slot stays a literal, stored as a built-in column
         // stores one (layout-classes.md §13.1).
-        let hosts = &self.session.env.functions().hosts;
+        let hosts = &self.host_registry().hosts;
         let converts = |c: &Column| match &c.ty {
             Type::Host(h) => h
                 .entry
@@ -3472,7 +3472,7 @@ impl Engine {
         let stmt_rng = self.session.statement_rng();
         // The written rows are in hand, so the items' host calls prefetch over a window of their
         // `[base | other]` rows (extensibility.md §4.2.1 "in-hand mutation sites").
-        let batch = HostBatch::for_exprs(nodes, self.session.env.functions());
+        let batch = HostBatch::for_exprs(nodes, self.host_registry());
         let mut window = RowWindow::new();
         let env = EvalEnv {
             exec: self,
@@ -4719,10 +4719,8 @@ impl Engine {
         // (extensibility.md §4.2.1 "in-hand mutation sites"): a chunk is gathered at the first row
         // that reaches the assignments, from the stored rows — a column the lazy load left unfetched
         // is not read, and its row is answered alone at replay.
-        let set_batch = HostBatch::for_expr_iter(
-            plans.iter().map(|p| &p.source),
-            self.session.env.functions(),
-        );
+        let set_batch =
+            HostBatch::for_expr_iter(plans.iter().map(|p| &p.source), self.host_registry());
         let set_env = EvalEnv {
             host_batch: set_batch.as_ref(),
             ..env

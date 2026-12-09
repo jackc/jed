@@ -84,7 +84,7 @@ export function prepareHostCall(scope: Scope, params: ParamTypes | null, r: RExp
   if (r.kind !== "hostFunc") return;
   const reg = hostRegistryOf(scope);
   if (reg === null) return;
-  const fn = reg.functionAt(r.id);
+  const fn = r.fn;
   if (fn.prepare === null || (r.info?.prep ?? null) !== null) return;
   if (params !== null) {
     params.uncacheable = true;

@@ -33,6 +33,10 @@ import {
   verifyIndexTimezoneDeps,
 } from "./index_dependencies.ts";
 import type {
+  AlterFunction,
+  CreateFunction,
+  DropFunction,
+  FuncRef,
   AlterDomain,
   CheckDef,
   CreateDomain,
@@ -473,8 +477,35 @@ import {
 } from "./error_detail.ts";
 import { QUOTED_KEYWORDS } from "./pg_keywords_gen.ts";
 import { type PrivilegeSet, Privileges } from "./privileges.ts";
-import type { HostFunctions, HostFuncEntry } from "./extension.ts";
-import type { HostAggEntry } from "./host_aggregate.ts";
+import type { HostFunctions, HostFuncEntry, Volatility } from "./extension.ts";
+import {
+  boundSignature,
+  boundSlots,
+  checkContract,
+  cutArraySuffix,
+  type FuncBoundType,
+  type FuncDef,
+  type FuncKernel,
+  funcArguments,
+  funcCreateStatement,
+  funcDefKey,
+  funcDisplay,
+  funcEntryOf,
+  funcKey,
+  funcRegistry,
+  funcTypeSpelling,
+  functionsNamed,
+  functionsNamingType,
+  kernelFacts,
+  kernelVersion,
+  lookupKernel,
+  fileDefCall,
+  resolveFuncDefault,
+  rexprCallsFuncDef,
+  tableRowTypeFunctions,
+} from "./funcdef.ts";
+import { kernelComponent } from "./kernel_registry.ts";
+import { builtinFuncKind, describeFuncKind, type HostAggEntry } from "./host_aggregate.ts";
 import {
   adoptHostSlot,
   alterHostGate,
@@ -565,6 +596,7 @@ import {
   type CallArg,
   type GenericBinding,
   type GenericCall,
+  parseHostResult,
   slotPairs,
 } from "./host_signature.ts";
 import { type ScriptSummary, splitStatements } from "./split.ts";
@@ -1725,6 +1757,100 @@ export function checkReservedName(kind: string, name: string): void {
   }
 }
 
+// FuncUse is an object that uses a function definition (funcUses): view names a view (dropped by
+// CASCADE); def a definition whose DEFAULT calls the function (dropped by CASCADE); neither for a
+// stored expression (0A000 under CASCADE).
+type FuncUse = { desc: string; view: string | null; def: FuncDef | null };
+
+// emptyPrivReq is an empty privilege requirement, for the walks that read the functions an
+// expression calls.
+function emptyPrivReq(): PrivReq {
+  return { tables: [], relations: [], functions: [], isDdl: false, isTempDdl: false };
+}
+
+// exprCallsName reports whether a stored expression calls a function named name (stored text this
+// binary cannot parse falls back to the identifier-token scan).
+function exprCallsName(text: string, expr: Expr, unparsed: boolean, name: string): boolean {
+  if (unparsed) return textNamesIdentifier(text, name);
+  const req = emptyPrivReq();
+  collectExprPrivs(expr, req, new Set());
+  return req.functions.includes(name);
+}
+
+// NO_AGG_CTX is a fresh no-aggregate context.
+function NO_AGG_CTX(): AggCtx {
+  return { collecting: false, groupKeys: [], specs: [] };
+}
+
+// volatilityKeyword is a volatility's SQL keyword.
+function volatilityKeyword(v: Volatility): string {
+  return v === "immutable" ? "IMMUTABLE" : v === "stable" ? "STABLE" : "VOLATILE";
+}
+
+// checkRestatedFacts compares the facts a definition restates with its kernel's (22023): a
+// definition's facts are its kernel's (D12 item 2), so a clause is a check.
+function checkRestatedFacts(cf: CreateFunction, k: FuncKernel): void {
+  const f = kernelFacts(k);
+  const mismatch = (fact: string, kernel: string, declared: string): EngineError =>
+    engineError(
+      "invalid_parameter_value",
+      `function ${cf.name}: kernel ${cf.kernel} is ${kernel}; the definition declares ${declared}`,
+    ).withDetail(`A function's ${fact} is its kernel's: a definition may restate it, not change it.`);
+  if (cf.volatility !== null && cf.volatility !== f.volatility) {
+    throw mismatch("volatility", volatilityKeyword(f.volatility), volatilityKeyword(cf.volatility));
+  }
+  const strictWord = (b: boolean) => (b ? "STRICT" : "CALLED ON NULL INPUT");
+  if (cf.strict !== null && cf.strict !== f.strict) {
+    throw mismatch("strictness", strictWord(f.strict), strictWord(cf.strict));
+  }
+  const leakWord = (lp: boolean) => (lp ? "LEAKPROOF" : "NOT LEAKPROOF");
+  if (cf.leakproof !== null && cf.leakproof !== !f.traps) {
+    throw mismatch("leakproofness", leakWord(!f.traps), leakWord(cf.leakproof));
+  }
+  if (cf.cost !== null && cf.cost !== f.cost) {
+    throw mismatch("cost", `COST ${f.cost}`, `COST ${cf.cost}`);
+  }
+}
+
+// checkFuncParams checks a parameter list as PostgreSQL does (42P13): a VARIADIC parameter is the
+// last; a parameter after one with a default has one; a name is used once.
+function checkFuncParams(d: FuncDef): void {
+  const invalid = (msg: string) => engineError("invalid_function_definition", msg);
+  let seenDefault = false;
+  d.params.forEach((p, i) => {
+    if (p.variadic && i !== d.params.length - 1) {
+      throw invalid("VARIADIC parameter must be the last input parameter");
+    }
+    if (p.default !== null) {
+      seenDefault = true;
+    } else if (seenDefault) {
+      throw invalid("input parameters after one with a default value must also have defaults");
+    }
+    if (p.name !== "" && d.params.slice(0, i).some((q) => q.name === p.name)) {
+      throw invalid(`parameter name ${JSON.stringify(p.name)} used more than once`);
+    }
+  });
+}
+
+// checkReplaceable applies OR REPLACE's rules (PostgreSQL's ProcedureCreate): the result type, the
+// input parameters' names and their defaults stay (42P13).
+function checkReplaceable(old: FuncDef, d: FuncDef): void {
+  const fail = (msg: string) =>
+    engineError("invalid_function_definition", msg).hinted(
+      `Use DROP FUNCTION ${funcDisplay(old)} first.`,
+    );
+  if (old.result !== d.result) throw fail("cannot change return type of existing function");
+  old.params.forEach((p, i) => {
+    if (p.name !== "" && p.name !== d.params[i]!.name) {
+      throw fail(`cannot change name of input parameter ${JSON.stringify(p.name)}`);
+    }
+  });
+  const countDefaults = (f: FuncDef) => f.params.filter((p) => p.default !== null).length;
+  if (countDefaults(d) < countDefaults(old)) {
+    throw fail("cannot remove parameter defaults from existing function");
+  }
+}
+
 // nextvalDefaultText is the canonical expression text of an owned sequence's generated
 // DEFAULT nextval('<seq>') (space-joined tokens, constraints.md §2). The sequence name is written by
 // grammar.md §3's quoting rule inside the string — bare when a plain lowercase identifier, else
@@ -2840,6 +2966,7 @@ export class Engine {
     // The temp-DDL gate is part of the authorization envelope (temp-tables.md §5); reset it with the
     // rest so a # allow_temp_ddl: directive never leaks past its record. Default-inherit allowDdl=true.
     this.session.allowTempDdl = true;
+    this.session.allowHostKernels = true;
   }
 
   // privileges is read-only access to the default session's authorization envelope (§5.3).
@@ -2866,6 +2993,12 @@ export class Engine {
   // allowTempDdl reports whether session-local temporary-table DDL is permitted on the default session.
   allowTempDdl(): boolean {
     return this.session.allowTempDdl;
+  }
+
+  // setAllowHostKernels sets whether a function definition may bind a host kernel on the default
+  // session (builtin-registration.md D12 item 5).
+  setAllowHostKernels(allow: boolean): void {
+    this.session.allowHostKernels = allow;
   }
 
   // setTempBuffers sets the default session's temp-table RESIDENT budget in BYTES (spec/design/
@@ -3002,6 +3135,12 @@ export class Engine {
   // reads — readSnap, exposed for the domain cast path (spec/design/domain.md §4).
   typeCatalogSnap(): Snapshot {
     return this.readSnap();
+  }
+
+  // hostRegistry is the handle's host registry as the database sees it: the environment's, with the
+  // database's function definitions after its preloaded functions (funcdef.ts funcRegistry).
+  hostRegistry(): HostFunctions | null {
+    return funcRegistry(this.readSnap(), this.session.environment);
   }
 
   // readSnap is the snapshot a read sees: the read pin if one is set (a data-modifying WITH statement
@@ -5339,6 +5478,15 @@ export class Engine {
       case "dropDomain":
         rejectParamsForDDL(params);
         return this.executeDropDomain(stmt);
+      case "createFunction":
+        rejectParamsForDDL(params);
+        return this.executeCreateFunction(stmt);
+      case "dropFunction":
+        rejectParamsForDDL(params);
+        return this.executeDropFunction(stmt);
+      case "alterFunction":
+        rejectParamsForDDL(params);
+        return this.executeAlterFunction(stmt);
       case "createSequence":
         rejectParamsForDDL(params);
         return this.executeCreateSequence(stmt);
@@ -6003,6 +6151,7 @@ export class Engine {
       return saturatingEstimateAdd(0n, BigInt(count));
     }
     if (srf.kind === "jed_types") return saturatingEstimateAdd(0n, BigInt(snap.types.size));
+    if (srf.kind === "jed_functions") return saturatingEstimateAdd(0n, BigInt(snap.functions.size));
     if (srf.kind === "jed_type_fields") {
       let fields = 0n;
       for (const ty of snap.types.values())
@@ -9814,7 +9963,7 @@ export class Engine {
     }
     // A virtual column may use no user-defined function or type (§2.3 step 5).
     if (isVirtual(col)) {
-      if (rexprCallsHost(node)) {
+      if (rexprCallsHost(node) || rexprCallsFuncDef(node)) {
         throw engineError(
           "feature_not_supported",
           "generation expression uses user-defined function",
@@ -10171,6 +10320,12 @@ export class Engine {
       targets.map((t) => t.key),
       dt.cascade,
     );
+    // A function definition naming a dropped table's row type (builtin-registration.md D12 item 3):
+    // 2BP01, or dropped under CASCADE, as PostgreSQL's dependency on the table's type.
+    this.dropTableFunctions(
+      targets.filter((t) => t.scope === "persistent").map((t) => t.key),
+      dt.cascade,
+    );
     const persistentSeen = new Set(
       targets.filter((t) => t.scope === "persistent").map((t) => t.key),
     );
@@ -10236,6 +10391,26 @@ export class Engine {
 
   // executeAlterTable implements ALTER TABLE slices 1-5 (alter.md §1-§3.4).
   private *executeAlterTableSteps(at: AlterTable): Steps<Outcome> {
+    // A table whose row type a function definition names (builtin-registration.md D12 item 1): its
+    // signature names the table, so a rename is refused, and a change that breaks the shape a
+    // kernel declares is 2BP01 (checkTableShapeUse).
+    const rowTyped =
+      (at.db === undefined || at.db === "main") && !this.isTempTable(at.name) && !this.matviewFill;
+    if (rowTyped && at.action.kind === "renameTable") {
+      const defs = tableRowTypeFunctions(this.readSnap(), at.name);
+      if (defs.length > 0) {
+        throw engineError(
+          "feature_not_supported",
+          `renaming table ${at.name} is not supported while function ${funcDisplay(defs[0]!)} names its row type`,
+        );
+      }
+    }
+    const out = yield* this.executeAlterTableBodySteps(at);
+    if (rowTyped) this.checkTableShapeUse(at.name);
+    return out;
+  }
+
+  private *executeAlterTableBodySteps(at: AlterTable): Steps<Outcome> {
     checkCatalogRelWrite(at.name);
     this.checkAttachmentWritable(at.db);
     let snap: Snapshot | undefined;
@@ -13790,6 +13965,9 @@ export class Engine {
         "cannot drop type " + dt.name + " because other objects depend on it: " + exprDep,
       ).withDetail(this.dropDetail([{ kind: "type", name: dt.name }]));
     }
+    // A function definition naming the type depends on it (builtin-registration.md D12 item 3):
+    // 2BP01, or dropped with its users under CASCADE.
+    this.dropTypeFunctions(dt.name, dt.cascade);
     // A view that depends on the type blocks the drop under RESTRICT (2BP01); CASCADE drops it, with
     // every view that depends on it (views.md §6.1).
     const typeDetail = () => this.dropDetail([{ kind: "type", name: dt.name }]);
@@ -13806,6 +13984,445 @@ export class Engine {
       this.working().removeType(dt.name);
     }
     return { kind: "statement", cost: 0n, rowsAffected: null };
+  }
+
+  // --- CREATE / DROP / ALTER FUNCTION … LANGUAGE internal (builtin-registration.md D12 item 2) ----
+  // The checks run in this order: the session's allowHostKernels for a host kernel (42501), the
+  // name's kind (42723), the types (42704), the signature's uniqueness (42723) or OR REPLACE's rules
+  // (42P13), the result and parameter list (42P13), the kernel (42883), the contract (22023), the
+  // restated facts (22023) and the defaults.
+
+  // executeCreateFunction runs CREATE [OR REPLACE] FUNCTION.
+  private executeCreateFunction(cf: CreateFunction): Outcome {
+    const done: Outcome = { kind: "statement", cost: 0n, rowsAffected: null };
+    checkReservedName("function", cf.name);
+    const base = this.session.environment.hostFunctions();
+    if (kernelComponent(cf.kernel) !== "" && !this.session.allowHostKernels) {
+      throw engineError(
+        "insufficient_privilege",
+        `permission denied: binding host kernel ${cf.kernel} is not permitted in this session`,
+      );
+    }
+    // One kind per name (D10): a built-in or preloaded aggregate, window or set-returning name.
+    const kind = builtinFuncKind(cf.name);
+    if (kind !== "none" && kind !== "scalar") {
+      throw engineError(
+        "duplicate_function",
+        `function ${cf.name}: a built-in ${describeFuncKind(kind)} has this name`,
+      );
+    }
+    if (base?.isAggregate(cf.name) ?? false) {
+      throw engineError("duplicate_function", `function ${cf.name}: a host aggregate has this name`);
+    }
+    const snap = this.readSnap();
+    const d: FuncDef = { name: cf.name, params: [], result: "", kernel: "", version: 0 };
+    for (const p of cf.params) {
+      const t = atPosition(p.typeLoc, () => funcTypeSpelling(snap, p.typeName, p.array));
+      d.params.push({ name: p.name, type: t, variadic: p.variadic, default: p.default });
+    }
+    d.result = atPosition(cf.resultLoc, () => funcTypeSpelling(snap, cf.result, cf.resultArray));
+    const { args, result } = boundSignature(snap, d);
+    // The signature's uniqueness, or OR REPLACE's rules, before the kernel, as PostgreSQL's
+    // ProcedureCreate runs before the language's validator.
+    const old = snap.functions.get(funcKey(d));
+    if (old !== undefined) {
+      if (!cf.orReplace) {
+        throw engineError(
+          "duplicate_function",
+          `function ${funcDisplay(old)} already exists with same argument types`,
+        );
+      }
+      checkReplaceable(old, d);
+    }
+    // A polymorphic result needs a polymorphic argument (42P13), checked before the kernel as
+    // PostgreSQL's ProcedureCreate does.
+    if (result.pseudo) parseHostResult(base?.types ?? [], d.name, result.text, boundSlots(args));
+    checkFuncParams(d);
+    const k = lookupKernel(base, cf.kernel);
+    if (k.engine === null && k.host === null) {
+      if (kernelComponent(cf.kernel) === "") {
+        throw engineError(
+          "undefined_function",
+          `there is no built-in function named ${JSON.stringify(cf.kernel)}`,
+        );
+      }
+      throw engineError("undefined_function", `there is no kernel named ${JSON.stringify(cf.kernel)}`);
+    }
+    d.kernel = cf.kernel;
+    d.version = kernelVersion(k);
+    const bad = checkContract(k, d.name, args, result);
+    if (bad !== null) throw bad;
+    checkRestatedFacts(cf, k);
+    const reg = this.hostRegistry();
+    const entry = funcEntryOf(base, d, args, result, k, null);
+    d.params.forEach((p, i) => {
+      if (p.default !== null) this.checkFuncDefault(reg, entry, i, args[i]!);
+    });
+    this.working().putFunction(d);
+    return done;
+  }
+
+  // checkFuncDefault validates parameter i's DEFAULT (D12 item 2): the structural rules of a column
+  // default (no column, subquery, aggregate or parameter), a polymorphic parameter takes none
+  // (0A000, as a preloaded function's), and the expression converts to the parameter's type by
+  // assignment (42804).
+  private checkFuncDefault(
+    reg: HostFunctions | null,
+    entry: HostFuncEntry,
+    i: number,
+    t: FuncBoundType,
+  ): void {
+    const def = entry.def!.params[i]!.default!;
+    rejectDefaultStructure(def.expr, reg);
+    if (t.pseudo) {
+      throw engineError(
+        "feature_not_supported",
+        `function ${entry.name}: a default for parameter ${i + 1} of type ${t.text} is not supported (a call decides its type)`,
+      );
+    }
+    const s = new Scope([], this, null, false);
+    const rt = resolve(s, def.expr, null, NO_AGG_CTX(), new ParamTypes()).type;
+    const st = resolvedToScalar(t.rt);
+    if (st !== null && t.rt.kind !== "host" && rt.kind !== "null") {
+      if (!assignableTo(rt, st)) {
+        throw engineError(
+          "datatype_mismatch",
+          `argument of DEFAULT must be type ${t.text}, not type ${rtName(rt)}`,
+        );
+      }
+    }
+    resolveFuncDefault(s, entry, i, def, new ParamTypes());
+  }
+
+  // resolveFuncRef finds the definition a DROP or ALTER names: by its argument types, or by name
+  // alone when it has one definition (42725 for several, 42883 for none).
+  private resolveFuncRef(r: FuncRef): FuncDef {
+    const snap = this.readSnap();
+    if (r.hasArgs) {
+      const types = r.args.map((a) =>
+        atPosition(a.typeLoc, () => funcTypeSpelling(snap, a.typeName, a.array)),
+      );
+      const d = snap.functions.get(funcDefKey(r.name, types));
+      if (d !== undefined) return d;
+      throw engineError("undefined_function", `function ${r.name}(${types.join(", ")}) does not exist`);
+    }
+    const defs = functionsNamed(snap, r.name);
+    if (defs.length === 0) {
+      throw engineError(
+        "undefined_function",
+        `could not find a function named ${JSON.stringify(r.name)}`,
+      );
+    }
+    if (defs.length === 1) return defs[0]!;
+    throw engineError(
+      "ambiguous_function",
+      `function name ${JSON.stringify(r.name)} is not unique`,
+    ).hinted("Specify the argument list to select the function unambiguously.");
+  }
+
+  // executeDropFunction runs DROP FUNCTION. A function some object uses is 2BP01 unless CASCADE,
+  // which drops the views and function definitions that use it; a CHECK, index, default or generated
+  // column using it is 0A000 under CASCADE, as DROP TYPE's (composite.md §7).
+  private executeDropFunction(df: DropFunction): Outcome {
+    const drop: FuncDef[] = [];
+    for (const r of df.funcs) {
+      let d: FuncDef;
+      try {
+        d = this.resolveFuncRef(r);
+      } catch (e) {
+        if (
+          df.ifExists &&
+          e instanceof EngineError &&
+          (e.state === "undefined_function" || e.state === "undefined_object")
+        ) {
+          continue;
+        }
+        throw e;
+      }
+      if (!drop.includes(d)) drop.push(d);
+    }
+    this.dropFunctions(drop, df.cascade);
+    return { kind: "statement", cost: 0n, rowsAffected: null };
+  }
+
+  // funcUses is every object using a definition named d.name: the stored expressions (column
+  // defaults, generation expressions, CHECKs, index keys and predicates, domain defaults and
+  // checks), the views, and the other definitions whose DEFAULT calls it. A use names the function by
+  // name, so with several definitions of a name each is used by every use of the name.
+  private funcUses(d: FuncDef, dropping: readonly FuncDef[]): FuncUse[] {
+    const name = d.name;
+    const out: FuncUse[] = [];
+    for (const snap of [this.readSnap(), this.tempSnap()]) {
+      for (const t of snap.tablesSorted()) {
+        for (const c of t.columns) {
+          const de = c.defaultExpr;
+          if (de !== null && exprCallsName(de.exprText, de.expr, de.unparsed === true, name)) {
+            out.push({
+              desc: `default value for column ${c.name} of table ${quoteIdentifier(t.name)}`,
+              view: null,
+              def: null,
+            });
+          }
+          const ge = c.generated ?? null;
+          if (ge !== null && exprCallsName(ge.exprText, ge.expr, ge.unparsed === true, name)) {
+            out.push({
+              desc: `column ${c.name} of table ${quoteIdentifier(t.name)}`,
+              view: null,
+              def: null,
+            });
+          }
+        }
+        for (const ck of t.checks) {
+          if (exprCallsName(ck.exprText, ck.expr, ck.unparsed === true, name)) {
+            out.push({
+              desc: `constraint ${ck.name} on table ${quoteIdentifier(t.name)}`,
+              view: null,
+              def: null,
+            });
+          }
+        }
+        for (const ix of t.indexes) {
+          let hit = false;
+          for (const k of ix.keys) {
+            if (k.kind === "expr" && exprCallsName(k.exprText, k.expr, k.unparsed === true, name)) {
+              hit = true;
+            }
+          }
+          const p = ix.predicate;
+          if (p !== undefined && exprCallsName(p.exprText, p.expr, p.unparsed === true, name)) {
+            hit = true;
+          }
+          if (hit) out.push({ desc: `index ${quoteIdentifier(ix.name)}`, view: null, def: null });
+        }
+      }
+    }
+    for (const dm of this.readSnap().domainsSorted()) {
+      const de = dm.default;
+      if (de !== null && exprCallsName(de.exprText, de.expr, de.unparsed === true, name)) {
+        out.push({ desc: `type ${dm.name}`, view: null, def: null });
+      }
+      for (const ck of dm.checks) {
+        if (exprCallsName(ck.exprText, ck.expr, ck.unparsed === true, name)) {
+          out.push({ desc: `constraint ${ck.name} on type ${dm.name}`, view: null, def: null });
+        }
+      }
+    }
+    for (const v of this.sessionViews()) {
+      let hit: boolean;
+      if (v.body !== null) {
+        const req = emptyPrivReq();
+        collectQueryPrivs(v.body, req, new Set());
+        hit = req.functions.includes(name);
+      } else {
+        hit = textNamesIdentifier(v.definition, name);
+      }
+      if (hit) {
+        out.push({
+          desc: `${this.viewKindWord(v.name)} ${quoteIdentifier(v.name)}`,
+          view: v.name,
+          def: null,
+        });
+      }
+    }
+    for (const o of this.readSnap().functionsSorted()) {
+      if (o === d || dropping.includes(o)) continue;
+      if (
+        o.params.some(
+          (p) => p.default !== null && exprCallsName(p.default.text, p.default.expr, false, name),
+        )
+      ) {
+        out.push({ desc: `function ${funcDisplay(o)}`, view: null, def: o });
+      }
+    }
+    return out;
+  }
+
+  // dropFunctions drops definitions, with their users under CASCADE.
+  private dropFunctions(drop: FuncDef[], cascade: boolean): void {
+    const views: string[] = [];
+    const seen = new Set<FuncDef>();
+    for (let i = 0; i < drop.length; i++) {
+      const d = drop[i]!;
+      if (seen.has(d)) continue;
+      seen.add(d);
+      const uses = this.funcUses(d, drop);
+      if (uses.length === 0) continue;
+      if (!cascade) {
+        const lines = uses
+          .map((u) => `${u.desc} depends on function ${funcDisplay(d)}`)
+          .sort(compareTextC);
+        throw engineError(
+          "dependent_objects_still_exist",
+          `cannot drop function ${funcDisplay(d)} because other objects depend on it`,
+        )
+          .withDetail(lines.join("\n"))
+          .hinted(DROP_CASCADE);
+      }
+      for (const u of uses) {
+        if (u.view !== null) {
+          views.push(u.view);
+        } else if (u.def !== null) {
+          drop.push(u.def);
+        } else {
+          throw engineError(
+            "feature_not_supported",
+            `DROP FUNCTION ... CASCADE of a function a stored expression uses is not supported: ${u.desc}`,
+          );
+        }
+      }
+    }
+    if (views.length > 0) {
+      for (const v of this.viewDropClosureAny(views)) this.removeViewScoped(v);
+    }
+    for (const d of drop) this.working().removeFunction(funcKey(d));
+  }
+
+  // dropTypeFunctions handles the function definitions naming a type a DROP TYPE or DROP DOMAIN
+  // drops: 2BP01 under RESTRICT, dropped with their users under CASCADE (D12 item 3).
+  private dropTypeFunctions(typeName: string, cascade: boolean): void {
+    const defs = functionsNamingType(this.readSnap(), typeName);
+    if (defs.length === 0) return;
+    if (!cascade) {
+      const lines = defs.map((d) => `function ${funcDisplay(d)} depends on type ${typeName}`);
+      throw engineError(
+        "dependent_objects_still_exist",
+        `cannot drop type ${typeName} because other objects depend on it`,
+      )
+        .withDetail(lines.join("\n"))
+        .hinted(DROP_CASCADE);
+    }
+    this.dropFunctions(defs, true);
+  }
+
+  // dropTableFunctions handles the definitions naming the row type of a table DROP TABLE drops:
+  // 2BP01 under RESTRICT, dropped with their users under CASCADE (PostgreSQL: "function f(t) depends
+  // on type t").
+  private dropTableFunctions(tables: readonly string[], cascade: boolean): void {
+    const defs: FuncDef[] = [];
+    const lines: string[] = [];
+    let first = "";
+    const seen = new Set<string>();
+    for (const name of tables) {
+      for (const d of tableRowTypeFunctions(this.readSnap(), name)) {
+        const key = funcKey(d);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (first === "") first = name;
+        defs.push(d);
+        lines.push(`function ${funcDisplay(d)} depends on type ${name}`);
+      }
+    }
+    if (defs.length === 0) return;
+    if (!cascade) {
+      throw engineError(
+        "dependent_objects_still_exist",
+        `cannot drop table ${first} because other objects depend on it`,
+      )
+        .withDetail(lines.join("\n"))
+        .hinted(DROP_CASCADE);
+    }
+    this.dropFunctions(defs, true);
+  }
+
+  // checkTableShapeUse refuses (2BP01) an ALTER TABLE that leaves table name's row type no longer
+  // meeting the contract of a definition's kernel naming it — a kernelComposite shape whose fields
+  // the table's columns no longer are (D12 item 3). A definition whose kernel takes the row type
+  // through a polymorphic slot, or whose kernel the environment lacks, does not constrain the table.
+  private checkTableShapeUse(name: string): void {
+    const snap = this.readSnap();
+    const base = this.session.environment.hostFunctions();
+    for (const d of tableRowTypeFunctions(snap, name)) {
+      const k = lookupKernel(base, d.kernel);
+      if (k.host === null) continue;
+      let bad: EngineError | null;
+      try {
+        const { args, result } = boundSignature(snap, d);
+        bad = checkContract(k, d.kernel, args, result);
+      } catch (e) {
+        bad = e as EngineError;
+      }
+      if (bad !== null) {
+        throw engineError(
+          "dependent_objects_still_exist",
+          `cannot alter table ${name} because function ${funcDisplay(d)} depends on its row type`,
+        ).withDetail(`Kernel ${d.kernel} declares the fields of the composite it takes.`);
+      }
+    }
+  }
+
+  // checkEnumShapeUse refuses (2BP01) a change to enum typeName's labels while a definition's kernel
+  // declares the enum's labels as its shape (D12 item 3).
+  private checkEnumShapeUse(typeName: string): void {
+    const base = this.session.environment.hostFunctions();
+    for (const d of functionsNamingType(this.readSnap(), typeName)) {
+      const k = lookupKernel(base, d.kernel);
+      if (k.host === null) continue;
+      const h = k.host;
+      let shaped = h.result.kind === "enum" && cutArraySuffix(d.result)[0] === typeName;
+      d.params.forEach((p, i) => {
+        if (i < h.args.length && h.args[i]!.kind === "enum" && p.type === typeName) shaped = true;
+      });
+      if (shaped) {
+        throw engineError(
+          "dependent_objects_still_exist",
+          `cannot alter type ${typeName} because function ${funcDisplay(d)} depends on its labels`,
+        ).withDetail(`Kernel ${d.kernel} declares the labels of the enum it takes.`);
+      }
+    }
+  }
+
+  // executeAlterFunction runs ALTER FUNCTION … RENAME TO. A use of a function names it, so renaming
+  // one a stored expression, view or other definition uses is 0A000, as renaming a domain such a use
+  // names is (domain.md §5).
+  private executeAlterFunction(af: AlterFunction): Outcome {
+    const d = this.resolveFuncRef(af.func);
+    checkReservedName("function", af.newName);
+    const kind = builtinFuncKind(af.newName);
+    if (kind !== "none" && kind !== "scalar") {
+      throw engineError(
+        "duplicate_function",
+        `function ${af.newName}: a built-in ${describeFuncKind(kind)} has this name`,
+      );
+    }
+    const nd: FuncDef = { ...d, name: af.newName };
+    if (this.readSnap().functions.has(funcKey(nd))) {
+      throw engineError("duplicate_function", `function ${funcDisplay(nd)} already exists`);
+    }
+    const uses = this.funcUses(d, []);
+    if (uses.length > 0) {
+      throw engineError(
+        "feature_not_supported",
+        `renaming function ${funcDisplay(d)} is not supported while ${uses[0]!.desc} uses it`,
+      );
+    }
+    const w = this.working();
+    w.removeFunction(funcKey(d));
+    w.putFunction(nd);
+    return { kind: "statement", cost: 0n, rowsAffected: null };
+  }
+
+  // jedFunctionsRows generates the rows of the jed_functions catalog relation (introspection.md
+  // §5.6): one row per function definition of the snapshot, in catalog key order (name, then the
+  // argument types' spellings). definition is a CREATE FUNCTION statement that recreates the
+  // definition (its facts are its kernel's, so it restates none).
+  private jedFunctionsRows(srf: SrfPlan, meter: Meter): Row[] {
+    const snap = this.snapForScope(srf.introspectScope!);
+    if (snap === undefined) {
+      throw engineError("undefined_table", `database "${srf.introspectScope}" is not attached`);
+    }
+    const out: Row[] = [];
+    for (const d of snap.functionsSorted()) {
+      meter.guard();
+      meter.charge(COSTS.generatedRow);
+      out.push([
+        textValue(d.name),
+        textValue(funcArguments(d)),
+        textValue(d.result),
+        textValue(d.kernel),
+        textValue(funcCreateStatement(d)),
+      ]);
+    }
+    return out;
   }
 
   // --- CREATE / ALTER / DROP DOMAIN (spec/design/domain.md §1, §5, §6) ---------------------------
@@ -14203,6 +14820,10 @@ export class Engine {
     }
     const what = this.storedExprTypeDependent(old, []);
     if (what !== null) throw renameDomainBlocked(old, `${what} names it in its stored expression text`);
+    const defs = functionsNamingType(this.readSnap(), old);
+    if (defs.length > 0) {
+      throw renameDomainBlocked(old, `function ${funcDisplay(defs[0]!)} names it in its signature`);
+    }
     const renameUse = (u: DomainUse | null | undefined): DomainUse | null | undefined =>
       u != null && u.name === old ? { ...u, name: newName } : u;
     for (const o of this.readSnap().domainsSorted()) {
@@ -14350,6 +14971,8 @@ export class Engine {
         ).withDetail(domainDetail());
       }
     }
+    // A function definition naming a domain depends on it (builtin-registration.md D12 item 3).
+    for (const n of names) this.dropTypeFunctions(n, dd.cascade);
     const views = this.dropDependentViews(
       names.map((n): [ViewDepKind, string] => ["type", n]),
       dd.cascade,
@@ -14415,6 +15038,8 @@ export class Engine {
       index = at.position.before ? atNeighbor : atNeighbor + 1;
     }
     const updated = et.withLabel(at.label, index);
+    // A kernel that declares the enum's labels as its shape no longer matches it (D12 item 3).
+    this.checkEnumShapeUse(at.name);
     this.working().putEnum(updated);
     // Every table whose columns use the type — main and session temp — re-resolves its stored column
     // types against the new label table, so its codec knows the new label.
@@ -29957,6 +30582,9 @@ export class Engine {
       case "jed_matviews":
         srfRows = this.jedMatviewsRows(srf, meter);
         break;
+      case "jed_functions":
+        srfRows = this.jedFunctionsRows(srf, meter);
+        break;
     }
     for (const row of srfRows) {
       if (shouldCooperate()) yield COOPERATE;
@@ -37847,7 +38475,7 @@ function estimatorOperatorNodes(expr: RExpr | null): bigint {
 // estimatorExpressionChildren is a resolved expression's direct children in evaluation-tree order —
 // the nodes estimatorOperatorNodes recurses into (Rust's estimator_expression_children). A subquery's
 // only child is its IN lhs; a leaf has none.
-function estimatorExpressionChildren(expr: RExpr): RExpr[] {
+export function estimatorExpressionChildren(expr: RExpr): RExpr[] {
   const present = (...children: (RExpr | null)[]): RExpr[] =>
     children.filter((child): child is RExpr => child !== null);
   switch (expr.kind) {
@@ -44397,11 +45025,15 @@ export function exprCallsHostFunction(e: RExpr): boolean {
 // contain a subquery/aggregate/window/param (all rejected at CREATE INDEX), but the walk covers every
 // kind for robustness — the analogue of Rust's estimator_expression_children recursion.
 function collectHostFuncNodes(e: RExpr, out: HostCall[]): void {
+  // A database's function definition is no host dependency: a persisted use names the definition,
+  // whose own entry records its kernel (funcdef.ts, builtin-registration.md D12 item 3). Its
+  // arguments still are walked.
+  const fileDef = fileDefCall(e);
   const kreg = kregOf(e);
-  if (kreg !== undefined) out.push({ id: kreg.fn, text: kreg.label, kernel: true });
+  if (kreg !== undefined && !fileDef) out.push({ id: kreg.fn, text: kreg.label, kernel: true });
   switch (e.kind) {
     case "hostFunc":
-      out.push({ id: e.id, text: e.name, kernel: false });
+      if (!fileDef) out.push({ id: e.id, text: e.name, kernel: false });
       for (const a of e.args) collectHostFuncNodes(a, out);
       return;
     case "arrayCast":
@@ -45791,7 +46423,15 @@ export type RExpr =
   // domain's declared type text (`posint`, `posint[]`) for a domain cast — one operator_eval,
   // rendered `cast(operand as label)` — or null for the plan a cast to a composite type with
   // domain-typed fields runs, which renders and charges as `operand` alone.
-  | { kind: "domainCoerce"; operand: RExpr; plan: DomainPlan; label: string | null }
+  | {
+      kind: "domainCoerce";
+      operand: RExpr;
+      plan: DomainPlan;
+      label: string | null;
+      // A function argument coerced to a domain parameter (funcdef.ts coerceDomainArgs): first to
+      // the domain's base, with its typmod.
+      assign?: { colType: ColType; typmod: Typmod };
+    }
   // A virtual generated column's assignment coercion (spec/design/generated-columns.md §5.2): the
   // expansion's value converted to the column's type and typmod exactly as a stored generated value
   // is (coerceForStore — numeric(4,1) rounds, varchar(2) raises 22001). A NULL passes through. One
@@ -45997,6 +46637,9 @@ export type RExpr =
   | {
       kind: "hostFunc";
       id: number;
+      // fn is the function entry (id's in the registry the call was resolved against, which for a
+      // database with function definitions is its own view, Engine.hostRegistry).
+      fn: HostFuncEntry;
       name: string;
       args: RExpr[];
       result: HostSig;
@@ -46768,7 +47411,10 @@ export type SrfKind =
   | "jed_views"
   // The jed_matviews catalog relation (introspection.md §5.5) — one row per materialized view of the
   // qualified database, in ascending name byte order.
-  | "jed_matviews";
+  | "jed_matviews"
+  // The jed_functions catalog relation (introspection.md §5.6) — one row per function definition of
+  // the qualified database, in catalog key order.
+  | "jed_functions";
 
 // SrfPlan is a resolved set-returning-function row source (spec/design/functions.md §10,
 // array-functions.md §9). kind selects the generator: generate_series(start, stop[, step]) (args =
@@ -46808,7 +47454,8 @@ export type CatalogRelKind =
   | "jed_types"
   | "jed_type_fields"
   | "jed_views"
-  | "jed_matviews";
+  | "jed_matviews"
+  | "jed_functions";
 
 export function catalogRelKind(name: string): CatalogRelKind | undefined {
   const lname = name;
@@ -46822,7 +47469,8 @@ export function catalogRelKind(name: string): CatalogRelKind | undefined {
     lname === "jed_types" ||
     lname === "jed_type_fields" ||
     lname === "jed_views" ||
-    lname === "jed_matviews"
+    lname === "jed_matviews" ||
+    lname === "jed_functions"
   ) {
     return lname;
   }
@@ -46985,6 +47633,14 @@ export function catalogRelTable(kind: CatalogRelKind): Table {
         col("check_option", "text", true),
         col("security_barrier", "boolean", true),
         col("security_invoker", "boolean", true),
+      ]);
+    case "jed_functions":
+      return table("jed_functions", [
+        col("name", "text", true),
+        col("arguments", "text", true),
+        col("result", "text", true),
+        col("kernel", "text", true),
+        col("definition", "text", true),
       ]);
     case "jed_matviews":
       return table("jed_matviews", [
@@ -50715,8 +51371,7 @@ function mergeWritten(action: MergeUpdateAction, i: number): boolean {
 // function (collectHostFuncNodes).
 export function rexprCallsHost(node: RExpr): boolean {
   return (
-    node.kind === "hostFunc" ||
-    kregOf(node) !== undefined ||
+    (!fileDefCall(node) && (node.kind === "hostFunc" || kregOf(node) !== undefined)) ||
     (node.kind === "arrayCast" && node.hostElem === "call") ||
     estimatorExpressionChildren(node).some(rexprCallsHost)
   );
@@ -51508,6 +52163,7 @@ function resolveHostAggregateCall(
       tys,
       sub,
       params,
+      null,
     );
     if (chosen !== null) id = chosen.host;
   }
@@ -51528,6 +52184,7 @@ function resolveHostAggregateCall(
           literals,
           sub,
           params,
+          null,
         )?.id ?? null;
     }
   }
@@ -52397,7 +53054,7 @@ export function resolveWindowCall(
     // A known non-window function is PostgreSQL's 42809 (no hint); an unknown name is its
     // function-lookup failure (error-fields.md §11.7).
     const err = engineError("undefined_function", `${lname} is not a window function`);
-    const hostFns = scope.catalog.environment.hostFunctions();
+    const hostFns = hostRegistryOf(scope);
     const known = isScalarFuncName(lname) || (hostFns?.hasFunction(lname) ?? false);
     throw known ? err.noHint() : err.hinted(FUNCTION_NO_MATCH);
   }
@@ -53657,7 +54314,7 @@ export function resolveFuncCall(
   if (mode === "byName") throw GENERIC_FUNC_CALL;
   // A built-in scalar function OR a host-registered one (extensibility.md §4.2 — a host-only name
   // routes here too; resolveScalarFunc tries the built-in catalog first, then the host registry).
-  const hostFns = scope.catalog.environment.hostFunctions();
+  const hostFns = hostRegistryOf(scope);
   if (isScalarFuncName(lname) || (hostFns?.hasFunction(lname) ?? false)) {
     // A built-in scalar row has no parameter names (those that do have dedicated resolvers), so a
     // call in named notation reaches the host functions of the name alone (extensibility.md
@@ -54507,10 +55164,21 @@ function resolveCoercedCallWith(
     tys,
     ag,
     params,
+    formFileTier(hostRegistryOf(scope), forms),
   );
   if (chosen === null) return null;
   if (chosen.builtin !== null) return { desc: chosen.builtin };
   return finishHostCall(scope, name, forms[chosen.host]!, rargs, chosen.call, op, params, args);
+}
+
+// formFileTier reports, by form index, the forms of a database's function definitions (D1's file
+// tier); null when the registry has none.
+function formFileTier(
+  reg: HostFunctions | null,
+  forms: readonly HostCallForm[],
+): ((k: number) => boolean) | null {
+  if (reg === null || !reg.hasDefinitions()) return null;
+  return (k) => reg.isFileTier(forms[k]!.id);
 }
 
 // HostGenericOf reads host candidate id's generic function (extensibility.md §4.2.6), or null for a
@@ -54547,6 +55215,7 @@ function matchCoerced(
   tys: ResolvedType[],
   ag: AggCtx,
   params: ParamTypes,
+  fileTier: ((k: number) => boolean) | null,
 ):
   | { builtin: OperatorDesc; host: null; call: null }
   | { builtin: null; host: number; call: GenericCall | null }
@@ -54580,7 +55249,13 @@ function matchCoerced(
   if (cands.length === 0) return null;
   const min = Math.min(...cands.map((c) => c.score));
   cands = cands.filter((c) => c.score === min);
-  if (cands.some((c) => c.builtin !== null)) cands = cands.filter((c) => c.builtin !== null);
+  if (cands.some((c) => c.builtin !== null)) {
+    cands = cands.filter((c) => c.builtin !== null);
+  } else if (fileTier !== null && cands.some((c) => !fileTier(c.host!))) {
+    // A tie between a preloaded function and a database's definition goes to the preloaded one: a
+    // definition changes resolution only by a strictly cheaper match (D1, D12 item 4).
+    cands = cands.filter((c) => !fileTier(c.host!));
+  }
   const unknown = srcs.map((s) => s.kind === "unknown");
   let chosen: CoercedCandidate;
   if (cands.length === 1) {
@@ -54712,6 +55387,7 @@ export function resolveHostLiteralCall(
     literals,
     ag,
     params,
+    formFileTier(hostRegistryOf(scope), forms),
   );
   if (m === null) return null;
   return finishHostCall(scope, name, forms[m.id]!, rargs, m.call, op, params, args);
@@ -54734,7 +55410,34 @@ function matchHostLiteral(
   literals: boolean[],
   ag: AggCtx,
   params: ParamTypes,
+  fileTier: ((k: number) => boolean) | null,
 ): { id: number; call: GenericCall | null } | null {
+  if (fileTier !== null) {
+    // The preloaded tier decides a call with unknown arguments alone, 42725 included; a database's
+    // definitions are tried only when it has no candidate (builtin-registration.md D1 item 3, D12
+    // item 4).
+    const pre = cands.filter((id) => !fileTier(id));
+    const file = cands.filter((id) => fileTier(id));
+    if (pre.length > 0 && file.length > 0) {
+      const m = matchHostLiteral(
+        scope,
+        name,
+        pre,
+        sigOf,
+        genOf,
+        op,
+        args,
+        rargs,
+        tys,
+        literals,
+        ag,
+        params,
+        null,
+      );
+      if (m !== null) return m;
+      cands = file;
+    }
+  }
   const reg = hostRegistryOf(scope);
   const unknown = args.map((_, i) => literals[i]! || tys[i]!.kind === "null");
   let cargs: CallArg[] | null = null;

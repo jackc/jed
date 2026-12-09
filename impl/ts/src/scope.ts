@@ -28,7 +28,15 @@ import {
   itemsHaveAggregate,
   outerOf,
 } from "./executor.ts";
-import type { Column, SeqDataType, SeqOwner, SequenceDef, Table } from "./catalog.ts";
+import type {
+  Column,
+  CompositeType,
+  SeqDataType,
+  SeqOwner,
+  SequenceDef,
+  Table,
+} from "./catalog.ts";
+import type { EnumType } from "./enum_type.ts";
 import {
   type Deriv,
   type Typmod,
@@ -1094,7 +1102,13 @@ export function resolvedTypeOf(ty: ScalarType): ResolvedType {
 // resolvedTypeOf, or a composite resolved to a CompositeRType (its name + the resolved field types,
 // recursing) against the database's composite-type catalog (spec/design/composite.md §5). The
 // composite reference is guaranteed to resolve (CREATE TYPE / the two-pass load validated it).
-export function resolvedTypeOfCol(ty: Type, db: Engine): ResolvedType {
+export function resolvedTypeOfCol(
+  ty: Type,
+  db: {
+    enumType(name: string): EnumType | undefined;
+    compositeType(name: string): CompositeType | undefined;
+  },
+): ResolvedType {
   if (ty.kind === "scalar") return resolvedTypeOf(ty.scalar);
   if (ty.kind === "array") return { kind: "array", elem: resolvedTypeOfCol(ty.elem, db) };
   if (ty.kind === "range") return { kind: "range", elem: resolvedTypeOfCol(ty.elem, db) };
@@ -2583,6 +2597,9 @@ export function stmtIsWrite(stmt: Statement): boolean {
     stmt.kind === "createDomain" ||
     stmt.kind === "alterDomain" ||
     stmt.kind === "dropDomain" ||
+    stmt.kind === "createFunction" ||
+    stmt.kind === "dropFunction" ||
+    stmt.kind === "alterFunction" ||
     stmt.kind === "createSequence" ||
     stmt.kind === "alterSequence" ||
     stmt.kind === "dropSequence" ||
@@ -2860,6 +2877,9 @@ export function collectStmtPrivs(stmt: Statement, req: PrivReq): void {
     case "createDomain":
     case "alterDomain":
     case "dropDomain":
+    case "createFunction":
+    case "dropFunction":
+    case "alterFunction":
     case "createSequence":
     case "dropSequence":
     case "alterSequence":
@@ -3339,6 +3359,12 @@ export function stmtKind(stmt: Statement): string {
       return "ALTER DOMAIN";
     case "dropDomain":
       return "DROP DOMAIN";
+    case "createFunction":
+      return "CREATE FUNCTION";
+    case "dropFunction":
+      return "DROP FUNCTION";
+    case "alterFunction":
+      return "ALTER FUNCTION";
     case "createSequence":
       return "CREATE SEQUENCE";
     case "alterSequence":

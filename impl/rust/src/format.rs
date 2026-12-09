@@ -239,7 +239,12 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // base hold values, each the path's canonical text stored by class varbytes exactly as a json value
 // (0x00 ‖ u16 len ‖ UTF-8, leaf tag 0x05 inline, overflow + LZ4); a non-UTF-8 text is XX001; no
 // other byte changes (spec/fileformat/format.md v75; jsonpath.md §1).
-pub(crate) const FORMAT_VERSION: u16 = 75;
+// v76: function definitions — catalog group 11 holds one entry per CREATE FUNCTION … LANGUAGE
+// internal definition, keyed by name(identity), its body u16 name ‖ u16 param_count ‖ per parameter
+// u8 flags (bit0 variadic, bit1 named, bit2 has_default) ‖ [u16 name] ‖ u16 type ‖ [u16 default
+// text] ‖ u16 result ‖ u16 kernel ‖ u32 kernel_version; no other byte changes
+// (spec/fileformat/format.md v76; builtin-registration.md D12).
+pub(crate) const FORMAT_VERSION: u16 = 76;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -3918,6 +3923,9 @@ impl Engine {
             resolve_loaded_domains(&mut snap, std::mem::take(&mut pending_domains))?;
         }
         snap.validate_composite_types()?;
+        // Function definitions (v76), once every type a signature may name is in place and before
+        // any stored expression that may call one is resolved.
+        install_loaded_functions(&mut snap, &tree_cat.functions)?;
         validate_loaded_references(&snap)?;
         // Every domain's erased base names an existing composite / enum (domain.md §7).
         for d in snap.domains_sorted() {
@@ -10727,6 +10735,121 @@ fn read_string(buf: &[u8], pos: &mut usize) -> Result<String> {
     let len = read_u16(buf, pos)? as usize;
     let bytes = take(buf, pos, len)?.to_vec();
     String::from_utf8(bytes).map_err(|_| corrupt("non-UTF-8 name"))
+}
+
+/// A function parameter's flags (format.md *Function entry*, v76).
+const FUNC_PARAM_VARIADIC: u8 = 1 << 0;
+const FUNC_PARAM_NAMED: u8 = 1 << 1;
+const FUNC_PARAM_HAS_DEFAULT: u8 = 1 << 2;
+
+/// A function entry's body (format.md *Function entry*, v76): the name, the parameter count, each
+/// parameter (a flags byte, its name when named, its type, its DEFAULT text when it has one), the
+/// result type, the kernel's name and the kernel's version.
+pub(crate) fn func_entry_body(d: &crate::executor::FuncDef) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_string(&mut out, &d.name);
+    out.extend_from_slice(&(d.params.len() as u16).to_be_bytes());
+    for p in &d.params {
+        let mut flags = 0u8;
+        if p.variadic {
+            flags |= FUNC_PARAM_VARIADIC;
+        }
+        if !p.name.is_empty() {
+            flags |= FUNC_PARAM_NAMED;
+        }
+        if p.default.is_some() {
+            flags |= FUNC_PARAM_HAS_DEFAULT;
+        }
+        out.push(flags);
+        if !p.name.is_empty() {
+            push_string(&mut out, &p.name);
+        }
+        push_string(&mut out, &p.ty);
+        if let Some(def) = &p.default {
+            push_string(&mut out, &def.text);
+        }
+    }
+    push_string(&mut out, &d.result);
+    push_string(&mut out, &d.kernel);
+    out.extend_from_slice(&d.version.to_be_bytes());
+    out
+}
+
+/// Decode the function entry keyed `key` (XX001 for a body that does not decode, unknown flag
+/// bits, an empty parameter name, a default that does not parse, or a key that is not the
+/// definition's).
+pub(crate) fn decode_func_entry(key: &str, body: &[u8]) -> Result<crate::executor::FuncDef> {
+    let mut pos = 0usize;
+    let name = read_string(body, &mut pos)?;
+    let n = read_u16(body, &mut pos)?;
+    let mut params = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let flags = read_u8(body, &mut pos)?;
+        if flags & !(FUNC_PARAM_VARIADIC | FUNC_PARAM_NAMED | FUNC_PARAM_HAS_DEFAULT) != 0 {
+            return Err(corrupt("a function parameter has unknown flag bits"));
+        }
+        let mut pname = String::new();
+        if flags & FUNC_PARAM_NAMED != 0 {
+            pname = read_string(body, &mut pos)?;
+            if pname.is_empty() {
+                return Err(corrupt("a function parameter's name is empty"));
+            }
+        }
+        let ty = read_string(body, &mut pos)?;
+        let mut default = None;
+        if flags & FUNC_PARAM_HAS_DEFAULT != 0 {
+            let text = read_string(body, &mut pos)?;
+            let expr = crate::parser::parse_expression(&text)
+                .map_err(|_| corrupt("a function parameter's default does not parse"))?;
+            default = Some(crate::ast::DefaultDef { expr, text });
+        }
+        params.push(crate::executor::FuncParam {
+            name: pname,
+            ty,
+            variadic: flags & FUNC_PARAM_VARIADIC != 0,
+            default,
+        });
+    }
+    let result = read_string(body, &mut pos)?;
+    let kernel = read_string(body, &mut pos)?;
+    let version = read_u32(body, &mut pos)?;
+    if pos != body.len() {
+        return Err(corrupt(
+            "a function entry's body is not the length its fields give",
+        ));
+    }
+    let d = crate::executor::FuncDef {
+        name,
+        params,
+        result,
+        kernel,
+        version,
+    };
+    if d.key() != key {
+        return Err(corrupt(
+            "a function entry's key is not its definition's name and argument types",
+        ));
+    }
+    Ok(d)
+}
+
+/// Add the function definitions a load read, once every type is: each type a signature names must
+/// exist (XX001 otherwise). The kernel is not looked for — a file opens without its kernels
+/// (builtin-registration.md D12 item 3).
+fn install_loaded_functions(snap: &mut Snapshot, entries: &[CatEntry]) -> Result<()> {
+    for e in entries {
+        let (_, key, _) = catalog_tree::cat_split_key(&e.key)?;
+        let body = e.body.as_deref().unwrap_or(&[]);
+        let d = decode_func_entry(&key, body)?;
+        if snap.bound_signature(&d).is_err() {
+            return Err(corrupt(&format!(
+                "function {} names a type the file does not hold",
+                d.display()
+            )));
+        }
+        snap.put_function(d);
+    }
+    Ok(())
 }
 
 /// A catalog entry the load decodes before building anything, so its type references are resolved

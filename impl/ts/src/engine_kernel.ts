@@ -82,7 +82,7 @@ function slotInfo(s: KernelSlotRow): EngineKernelSlot {
 }
 
 // describeSlot is the slot's contract for a message: "a type of class int64", "text".
-function describeSlot(s: KernelSlotRow): string {
+export function describeSlot(s: KernelSlotRow): string {
   const parts = s.classes.map((c) => `a type of class ${c}`);
   if (s.classes.length === 0) parts.push(...s.builtins);
   return parts.join(" or ");
@@ -90,7 +90,7 @@ function describeSlot(s: KernelSlotRow): string {
 
 // slotAdmits reports whether signature type t meets the slot: a host type of one of its classes, or
 // one of its built-in types.
-function slotAdmits(s: KernelSlotRow, t: HostSig): boolean {
+export function slotAdmits(s: KernelSlotRow, t: HostSig): boolean {
   if (sigIsHost(t)) return s.classes.includes(t.cls);
   return s.builtins.includes(t);
 }
@@ -163,6 +163,9 @@ export interface KernelBinding {
   // The declared result type when it is a host type: the node computes at the class's carrier and
   // binds the value to it, with the type's own out-of-range error.
   readonly hostResult: HostTypeEntry | null;
+  // def marks the call of a database's function definition (funcdef.ts): its persisted uses name
+  // the definition and record no host dependency.
+  readonly def?: boolean;
 }
 
 // kregOf is a node's kernel binding, or undefined for every node a built-in call or a callback's

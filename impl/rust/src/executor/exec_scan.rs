@@ -240,11 +240,8 @@ impl Engine {
         let can_pull = plan.limit != Some(0);
         let profile_start = meter.accrued;
         let mut actual = StreamingActual::default();
-        let mut ahead = ReadAhead::for_site(
-            plan.filter.get(),
-            &plan.projections,
-            self.session.env.functions(),
-        );
+        let mut ahead =
+            ReadAhead::for_site(plan.filter.get(), &plan.projections, self.host_registry());
 
         // A backward secondary-index walk (indexes.md §11.1) over a compatible index bound.
         let reverse_index = plan.phys.index_order.as_ref().is_some_and(|io| io.reverse);
@@ -1132,11 +1129,8 @@ impl Engine {
             let distinct = plan.distinct;
             let done = empty || limit == Some(0);
             let seen_charge = meter.state_charge();
-            let ahead = ReadAhead::for_site(
-                plan.filter.get(),
-                &plan.projections,
-                self.session.env.functions(),
-            );
+            let ahead =
+                ReadAhead::for_site(plan.filter.get(), &plan.projections, self.host_registry());
             // The cursor keeps its statement's one StmtRng across fetches (entropy.md §5): a later
             // statement on the live session mints its own and never moves this one's clock.
             let rng = snap.session.statement_rng();
@@ -2282,6 +2276,7 @@ impl Engine {
                     SrfKind::JedTypeFields => self.jed_type_fields_rows(srf, meter),
                     SrfKind::JedViews => self.jed_views_rows(srf, meter),
                     SrfKind::JedMatviews => self.jed_matviews_rows(srf, meter),
+                    SrfKind::JedFunctions => self.jed_functions_rows(srf, meter),
                 }?;
                 for row in &rows {
                     meter.admit_row_masked(row, mask)?;
@@ -2572,11 +2567,9 @@ impl Engine {
                     // A projecting spool with an eligible host call reads ahead into a window and
                     // replays it row by row (extensibility.md §4.2.1).
                     let mut ahead = match mode {
-                        EmitMode::Project => ReadAhead::for_site(
-                            None,
-                            &plan.projections,
-                            self.session.env.functions(),
-                        ),
+                        EmitMode::Project => {
+                            ReadAhead::for_site(None, &plan.projections, self.host_registry())
+                        }
                         EmitMode::Identity => None,
                     };
                     let mut out = Vec::new();
@@ -2654,7 +2647,7 @@ impl Engine {
                     // window and replays it row by row (extensibility.md §4.2.1): the pull is unmetered
                     // and the sort's charge is returned only below, so no charge moves.
                     let mut ahead =
-                        ReadAhead::for_site(None, &plan.projections, self.session.env.functions());
+                        ReadAhead::for_site(None, &plan.projections, self.host_registry());
                     let mut out = Vec::with_capacity(remaining);
                     for k in 0..remaining {
                         let pulled;
@@ -2737,8 +2730,7 @@ impl Engine {
                         };
                         // Host calls in the projection prefetch a chunk at a time and replay row by
                         // row (extensibility.md §4.2.1).
-                        let batch =
-                            HostBatch::for_exprs(&plan.projections, self.session.env.functions());
+                        let batch = HostBatch::for_exprs(&plan.projections, self.host_registry());
                         // The projecting drive consumes its source buffer: pre-projection rows under the
                         // touched mask, or an aggregate's group rows (memory.md §5.3). Each source row is
                         // freed once projected (a host prefetch reads only rows at or after the current

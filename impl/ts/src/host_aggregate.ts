@@ -419,7 +419,7 @@ export function newHostAggregate(
 export type FuncKind = "none" | "scalar" | "aggregate" | "orderedSet" | "window" | "setReturning";
 
 // describeFuncKind names a kind for a registration error.
-function describeFuncKind(k: FuncKind): string {
+export function describeFuncKind(k: FuncKind): string {
   switch (k) {
     case "aggregate":
       return "aggregate";

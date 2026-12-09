@@ -1143,6 +1143,9 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // Typed kernels, prepare hooks and VARIADIC "any" (builtin-registration.md §3.2 items 3–4, §3.1
   // item 4, extensibility.md §4.2.8).
   "host.typed_kernels",
+  // CREATE / DROP / ALTER FUNCTION … LANGUAGE internal over named kernels (builtin-registration.md
+  // D12, step D12a).
+  "ddl.create_function",
   // The `# attach: <name>` directive attaches a fresh empty read-write in-memory database to the
   // running handle before the records run, so the corpus can populate + join across attachments
   // (spec/design/attached-databases.md §6). In-memory attachments cannot survive the disk reopen, so
@@ -1265,6 +1268,16 @@ export type {
 // by an EnvironmentBuilder and handed to createDatabase/createMemoryDatabase/openDatabase via their options.
 export { Environment, EnvironmentBuilder } from "./environment.ts";
 export type { HostBatchKernel, HostFunctionSpec, HostKernel, Volatility } from "./extension.ts";
+// Named kernels a database's CREATE FUNCTION … LANGUAGE internal binds (builtin-registration.md
+// D12 item 1): EnvironmentBuilder.registerKernel and its contract slots.
+export {
+  kernelClass,
+  kernelComposite,
+  kernelDomain,
+  kernelEnum,
+  kernelType,
+} from "./kernel_registry.ts";
+export type { KernelField, KernelSlot, KernelSpec } from "./kernel_registry.ts";
 // Engine kernels (extensibility.md §4.2.5): the jed kernels a host function may name
 // (HostFunctionSpec.engineKernel) instead of supplying a callback.
 export { engineKernels } from "./engine_kernel.ts";

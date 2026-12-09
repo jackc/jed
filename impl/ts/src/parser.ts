@@ -5,6 +5,10 @@
 
 import { cancellationCheckpoint } from "./cancel.ts";
 import type {
+  CreateFunction,
+  DropFunction,
+  FuncParamDecl,
+  FuncRef,
   AlterColumnAction,
   AlterTableEdit,
   Assignment,
@@ -96,6 +100,26 @@ const INTERVAL_FIELDS = ["year", "month", "day", "hour", "minute", "second"];
 // identifier (exact) — spec/design/grammar.md §3.
 function isIdentKind(k: TokenKind | undefined): boolean {
   return k === "word" || k === "quotedIdent";
+}
+
+// multiWordTypeStart reports whether the bare word w followed by next begins a multi-word type name
+// (double precision, character varying, timestamp with time zone, …): the parameter has no name.
+function multiWordTypeStart(w: string, next: string): boolean {
+  switch (w) {
+    case "double":
+      return next === "precision";
+    case "character":
+    case "char":
+    case "nchar":
+    case "national":
+      return next === "varying" || next === "character" || next === "char";
+    case "timestamp":
+    case "time":
+      return next === "with" || next === "without";
+    case "interval":
+      return INTERVAL_FIELDS.includes(next);
+  }
+  return false;
 }
 
 // isReservedWord reports a bare word PostgreSQL reserves (pg_keywords.toml's `reserved` rows), which
@@ -594,6 +618,9 @@ class Parser {
         // CREATE TYPE — a 2-token lookahead keeps TYPE non-reserved (the CREATE UNIQUE INDEX
         // precedent — composite.md §1).
         if (this.peekKeywordAt(1) === "type") return this.parseCreateType();
+        // CREATE [OR REPLACE] FUNCTION … LANGUAGE internal (builtin-registration.md D12): FUNCTION is
+        // recognized positionally.
+        if (this.atCreateFunction()) return this.parseCreateFunction();
         // CREATE / ALTER / DROP DOMAIN (domain.md §1) — DOMAIN is recognized positionally.
         if (this.peekKeywordAt(1) === "domain") return this.parseCreateDomain();
         // CREATE SEQUENCE — a 2-token lookahead keeps SEQUENCE non-reserved (sequences.md §1).
@@ -611,6 +638,7 @@ class Parser {
       case "drop":
         if (this.peekKeywordAt(1) === "index") return this.parseDropIndex();
         if (this.peekKeywordAt(1) === "type") return this.parseDropType();
+        if (this.peekKeywordAt(1) === "function") return this.parseDropFunction();
         if (this.peekKeywordAt(1) === "domain") return this.parseDropDomain();
         if (this.peekKeywordAt(1) === "sequence") return this.parseDropSequence();
         if (this.peekKeywordAt(1) === "view") return this.parseDropView();
@@ -634,6 +662,7 @@ class Parser {
         if (this.peekKeywordAt(1) === "table") return this.parseAlterTable();
         // ALTER TYPE … ADD VALUE (enum.md §1.1); every other ALTER TYPE form is 0A000.
         if (this.peekKeywordAt(1) === "type") return this.parseAlterType();
+        if (this.peekKeywordAt(1) === "function") return this.parseAlterFunction();
         if (this.peekKeywordAt(1) === "domain") return this.parseAlterDomain();
         throw engineError("syntax_error", "unexpected keyword 'alter'");
       case "insert":
@@ -2637,6 +2666,311 @@ class Parser {
       cascade = true;
     }
     return { kind: "dropDomain", names, ifExists, cascade };
+  }
+
+  // ---- function definitions (builtin-registration.md D12, step D12a; grammar.md §62) ----------
+  //
+  //   CREATE [OR REPLACE] FUNCTION name ( [ [argmode] [argname] type [ {DEFAULT | =} expr ] [, …] ] )
+  //       RETURNS type LANGUAGE internal AS 'kernel'
+  //       [IMMUTABLE | STABLE | VOLATILE] [STRICT | CALLED ON NULL INPUT | RETURNS NULL ON NULL INPUT]
+  //       [[NOT] LEAKPROOF] [COST n]
+  //   DROP FUNCTION [IF EXISTS] name [ ( [ [argmode] [argname] type [, …] ] ) ] [, …] [CASCADE | RESTRICT]
+  //   ALTER FUNCTION name [ ( … ) ] RENAME TO new_name
+
+  // atCreateFunction reports CREATE [OR REPLACE] FUNCTION at the cursor.
+  private atCreateFunction(): boolean {
+    return (
+      this.peekKeywordAt(1) === "function" ||
+      (this.peekKeywordAt(1) === "or" &&
+        this.peekKeywordAt(2) === "replace" &&
+        this.peekKeywordAt(3) === "function")
+    );
+  }
+
+  // parseFuncParam parses `[argmode] [argname] type [{DEFAULT | =} expr]`; withDefault admits the
+  // default (CREATE FUNCTION). OUT and INOUT are 0A000.
+  private parseFuncParam(withDefault: boolean): FuncParamDecl {
+    const d: FuncParamDecl = {
+      name: "",
+      typeName: "",
+      array: false,
+      variadic: false,
+      default: null,
+    };
+    const afterWord = (): boolean => isIdentKind(this.tokens[this.pos + 1]?.kind);
+    switch (this.peekKeyword()) {
+      case "in":
+        if (afterWord()) this.advance();
+        break;
+      case "out":
+      case "inout":
+        if (afterWord()) {
+          throw engineError("feature_not_supported", "OUT and INOUT parameters are not supported");
+        }
+        break;
+      case "variadic":
+        if (afterWord()) {
+          this.advance();
+          d.variadic = true;
+        }
+        break;
+    }
+    // A name precedes the type unless the word is followed by what ends a type.
+    const t = this.peek();
+    if (isIdentKind(t.kind) && this.pos + 1 < this.tokens.length) {
+      const next = this.tokens[this.pos + 1]!;
+      let named =
+        isIdentKind(next.kind) &&
+        !(t.kind === "word" && multiWordTypeStart(t.word!, this.peekKeywordAt(1)));
+      if (next.kind === "word" && next.word === "default") named = false;
+      if (named) {
+        d.name = identName(t)!;
+        this.advance();
+      }
+    }
+    d.typeLoc = this.here();
+    let { baseType } = this.parseTypeModFor(this.expectTypeName());
+    if (baseType === "character varying") baseType = "varchar";
+    d.typeName = baseType;
+    d.array = this.consumeArrayBrackets();
+    if (withDefault && (this.peekKeyword() === "default" || this.peek().kind === "eq")) {
+      this.advance();
+      const start = this.pos;
+      const expr = this.parseExpr();
+      d.default = { expr, text: renderTokens(this.tokens.slice(start, this.pos)) };
+    }
+    return d;
+  }
+
+  // parseFuncParams parses a parenthesized parameter list.
+  private parseFuncParams(withDefault: boolean): FuncParamDecl[] {
+    this.expect("lparen");
+    const out: FuncParamDecl[] = [];
+    if (this.peek().kind === "rparen") {
+      this.advance();
+      return out;
+    }
+    for (;;) {
+      out.push(this.parseFuncParam(withDefault));
+      if (this.peek().kind !== "comma") break;
+      this.advance();
+    }
+    this.expect("rparen");
+    return out;
+  }
+
+  // parseCreateFunction parses CREATE [OR REPLACE] FUNCTION. Every LANGUAGE but internal is 42601
+  // (functions.md §13's tripwire), as is a SQL-standard body; options PostgreSQL has that jed does
+  // not (SECURITY, SET, PARALLEL, ROWS, SUPPORT, WINDOW, TRANSFORM) are 0A000; an option given twice
+  // or contradicting another is 42601.
+  private parseCreateFunction(): Statement {
+    this.advance(); // CREATE
+    const cf: CreateFunction = {
+      kind: "createFunction",
+      name: "",
+      orReplace: false,
+      params: [],
+      result: "",
+      resultArray: false,
+      kernel: "",
+      volatility: null,
+      strict: null,
+      leakproof: null,
+      cost: null,
+    };
+    if (this.peekKeyword() === "or") {
+      this.advance();
+      this.advance(); // REPLACE
+      cf.orReplace = true;
+    }
+    this.advance(); // FUNCTION
+    cf.name = this.expectIdentifier();
+    cf.params = this.parseFuncParams(true);
+    const redundant = () => engineError("syntax_error", "conflicting or redundant options");
+    const unsupported = (what: string) =>
+      engineError("feature_not_supported", `${what} is not supported in CREATE FUNCTION`);
+    let hasReturns = false;
+    let hasLanguage = false;
+    let hasKernel = false;
+    for (;;) {
+      const kw = this.peekKeyword();
+      if (kw === "") break;
+      switch (kw) {
+        case "returns": {
+          if (this.peekKeywordAt(1) === "null") {
+            // RETURNS NULL ON NULL INPUT
+            this.advance();
+            this.advance();
+            for (const w of ["on", "null", "input"]) this.expectKeyword(w);
+            if (cf.strict !== null) throw redundant();
+            cf.strict = true;
+            continue;
+          }
+          if (hasReturns) throw redundant();
+          this.advance();
+          hasReturns = true;
+          const next = this.peekKeyword();
+          if (next === "setof") throw unsupported("RETURNS SETOF");
+          if (next === "table" && this.peekKeywordAt(1) === "") throw unsupported("RETURNS TABLE");
+          cf.resultLoc = this.here();
+          let { baseType } = this.parseTypeModFor(this.expectTypeName());
+          if (baseType === "character varying") baseType = "varchar";
+          cf.result = baseType;
+          cf.resultArray = this.consumeArrayBrackets();
+          break;
+        }
+        case "language": {
+          this.advance();
+          const t = this.advance();
+          if (!isIdentKind(t.kind) && t.kind !== "str") {
+            throw engineError("syntax_error", "expected a language name");
+          }
+          if (hasLanguage) throw redundant();
+          const lang = t.kind === "word" ? t.word! : t.str!;
+          if (lang.toLowerCase() !== "internal") {
+            throw engineError(
+              "syntax_error",
+              `language ${JSON.stringify(lang)} is not supported: only LANGUAGE internal is`,
+            );
+          }
+          hasLanguage = true;
+          break;
+        }
+        case "as": {
+          this.advance();
+          const s = this.expectStringLiteral("a kernel name");
+          if (hasKernel) throw redundant();
+          if (this.peek().kind === "comma") {
+            throw engineError(
+              "invalid_function_definition",
+              'only one AS item needed for language "internal"',
+            );
+          }
+          cf.kernel = s;
+          hasKernel = true;
+          break;
+        }
+        case "immutable":
+        case "stable":
+        case "volatile":
+          this.advance();
+          if (cf.volatility !== null) throw redundant();
+          cf.volatility = kw;
+          break;
+        case "strict":
+          this.advance();
+          if (cf.strict !== null) throw redundant();
+          cf.strict = true;
+          break;
+        case "called":
+          this.advance();
+          for (const w of ["on", "null", "input"]) this.expectKeyword(w);
+          if (cf.strict !== null) throw redundant();
+          cf.strict = false;
+          break;
+        case "leakproof":
+        case "not": {
+          this.advance();
+          let lp = true;
+          if (kw === "not") {
+            this.expectKeyword("leakproof");
+            lp = false;
+          }
+          if (cf.leakproof !== null) throw redundant();
+          cf.leakproof = lp;
+          break;
+        }
+        case "cost": {
+          this.advance();
+          const t = this.advance();
+          if (t.kind !== "int") throw engineError("syntax_error", "COST takes an integer");
+          if (cf.cost !== null) throw redundant();
+          cf.cost = BigInt.asIntN(64, t.int!);
+          break;
+        }
+        case "return":
+        case "begin":
+          // A SQL-standard body is LANGUAGE sql's (functions.md §13).
+          throw engineError(
+            "syntax_error",
+            "a SQL function body is not supported: only LANGUAGE internal is",
+          );
+        case "security":
+        case "external":
+        case "set":
+        case "parallel":
+        case "rows":
+        case "support":
+        case "window":
+        case "transform":
+          throw unsupported(kw.toUpperCase());
+        default:
+          throw engineError("syntax_error", `syntax error at or near ${JSON.stringify(kw)}`);
+      }
+    }
+    if (this.peek().kind !== "eof") throw engineError("syntax_error", "unexpected trailing input");
+    if (!hasReturns) {
+      throw engineError("invalid_function_definition", "function result type must be specified");
+    }
+    if (!hasLanguage) throw engineError("invalid_function_definition", "no language specified");
+    if (!hasKernel) throw engineError("invalid_function_definition", "no function body specified");
+    return cf;
+  }
+
+  // parseFuncRef parses `name [ ( [ [argmode] [argname] type [, …] ] ) ]`.
+  private parseFuncRef(): FuncRef {
+    const name = this.expectIdentifier();
+    const r: FuncRef = { name, hasArgs: false, args: [] };
+    if (this.peek().kind === "lparen") {
+      r.hasArgs = true;
+      r.args = this.parseFuncParams(false);
+    }
+    return r;
+  }
+
+  // parseDropFunction parses DROP FUNCTION.
+  private parseDropFunction(): Statement {
+    this.advance(); // DROP
+    this.advance(); // FUNCTION
+    const df: DropFunction = { kind: "dropFunction", ifExists: false, funcs: [], cascade: false };
+    if (this.peekKeyword() === "if") {
+      this.advance();
+      this.expectKeyword("exists");
+      df.ifExists = true;
+    }
+    for (;;) {
+      df.funcs.push(this.parseFuncRef());
+      if (this.peek().kind !== "comma") break;
+      this.advance();
+    }
+    const kw = this.peekKeyword();
+    if (kw === "restrict") {
+      this.advance();
+    } else if (kw === "cascade") {
+      this.advance();
+      df.cascade = true;
+    }
+    return df;
+  }
+
+  // parseAlterFunction parses ALTER FUNCTION … RENAME TO; SET SCHEMA and every other action are 0A000.
+  private parseAlterFunction(): Statement {
+    this.advance(); // ALTER
+    this.advance(); // FUNCTION
+    const func = this.parseFuncRef();
+    const kw = this.peekKeyword();
+    if (kw === "rename") {
+      this.advance();
+      this.expectKeyword("to");
+      return { kind: "alterFunction", func, newName: this.expectIdentifier() };
+    }
+    if (kw === "set" && this.peekKeywordAt(1) === "schema") {
+      throw engineError(
+        "feature_not_supported",
+        "ALTER FUNCTION ... SET SCHEMA is not supported: jed has no schemas",
+      );
+    }
+    throw engineError("feature_not_supported", "ALTER FUNCTION supports only RENAME TO");
   }
 
   // expectStringLiteral consumes a string literal token (an enum label), or a 42601 naming `what`.

@@ -1450,8 +1450,8 @@ host-types.md §8) — a `varbytes` host type is a `bytea`.
 > soundness**. `CREATE FUNCTION`/`CREATE TYPE … AS HOST` can be layered on later if migration
 > legibility ever demands it; it is not needed for the soundness goal.
 >
-> **Superseded (decided 2026-12-09; functions built in the Go core as D12a, Rust and TypeScript
-> following):** [builtin-registration.md](builtin-registration.md) D12 reopens this: kernels stay on
+> **Superseded (decided 2026-12-09; functions built as D12a, operators, aggregates and casts
+> following as D12b):** [builtin-registration.md](builtin-registration.md) D12 reopens this: kernels stay on
 > the environment, and functions, operators, aggregates and casts are defined in SQL (`CREATE
 > FUNCTION … LANGUAGE internal AS '<kernel>'`, one language for host and jed kernels), with the
 > environment's registrations kept as a preloaded tier. A host opts a kernel in to SQL by

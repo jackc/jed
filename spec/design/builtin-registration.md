@@ -3,8 +3,7 @@
 > **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b, 3a, 3b and 3c and §3.4 item 8 built (2026-12-09),
 > the rest not built; D12 (kernels in the environment, definitions in SQL) was decided 2026-12-09
 > and adds steps D12a and D12b after 3c; D12a (the kernel registry, `CREATE` / `DROP` / `ALTER
-> FUNCTION … LANGUAGE internal`, format v76) is built in the Go core (2026-12-09), Rust and
-> TypeScript following.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> FUNCTION … LANGUAGE internal`, format v76) is built (2026-12-09).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1124,4 +1123,4 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    domain argument is its base type to every resolver today, so a domain slot also needs domain
    types to survive resolution. *Resolved 2026-12-09 by D12:* a SQL definition names the database
    type, and the kernel declares the shape it needs, checked at `CREATE` and on every `ALTER` of
-   the type. Until D12a lands, host functions take polymorphic slots only (step 3a).
+   the type (built as D12a; a table's row type is one such type).

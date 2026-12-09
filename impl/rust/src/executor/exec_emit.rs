@@ -1035,10 +1035,7 @@ impl Engine {
                 .as_ref()
                 .filter(|f| f.conjuncts.len() == 1)
                 .and_then(|f| {
-                    HostBatch::for_expr_iter(
-                        f.conjuncts.iter().copied(),
-                        self.session.env.functions(),
-                    )
+                    HostBatch::for_expr_iter(f.conjuncts.iter().copied(), self.host_registry())
                 });
             let filter_env = EvalEnv {
                 host_batch: filter_batch.as_ref(),
@@ -1214,7 +1211,7 @@ impl Engine {
                         .iter()
                         .filter(|s| s.filter.is_none() && s.hypo.is_none())
                         .filter_map(|s| s.operand.as_ref()),
-                    self.session.env.functions(),
+                    self.host_registry(),
                 );
                 let operand_env = EvalEnv {
                     host_batch: operand_batch.as_ref(),

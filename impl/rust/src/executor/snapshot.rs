@@ -160,6 +160,7 @@ impl Snapshot {
             domains: std::sync::Arc::clone(&self.domains),
             sequences: std::sync::Arc::clone(&self.sequences),
             views: std::sync::Arc::clone(&self.views),
+            functions: std::sync::Arc::clone(&self.functions),
             collations: std::sync::Arc::clone(&self.collations),
             statistics: std::sync::Arc::clone(&self.statistics),
             default_collation: self.default_collation.clone(),
@@ -396,6 +397,7 @@ impl Snapshot {
     /// plan cached against a prior generation is thereby invalidated on the next execute.
     pub(crate) fn bump_cat_gen(&mut self) {
         self.cat_gen += 1;
+        self.fn_reg = FnRegCell::default();
     }
 
     /// Bind this snapshot's NEW stores to a per-domain `MemoryBlockStore` paging context (the temp seam
@@ -922,6 +924,7 @@ impl Snapshot {
     pub(crate) fn remove_foreign_key(&mut self, table_key: &str, fk_name: &str) {
         if let Some(table) = std::sync::Arc::make_mut(&mut self.tables).get_mut(table_key) {
             self.cat_gen += 1;
+            self.fn_reg = FnRegCell::default();
             table.foreign_keys.retain(|fk| fk.name != fk_name);
         }
     }
@@ -1390,6 +1393,7 @@ impl Snapshot {
         {
             col.default_expr = Some(default_expr);
             self.cat_gen += 1;
+            self.fn_reg = FnRegCell::default();
         }
     }
 

@@ -4260,6 +4260,18 @@ export class Session {
   setAllowTempDdl(allow: boolean): void {
     this.engine.setAllowTempDdl(allow);
   }
+  // allowHostKernels reports whether CREATE FUNCTION may bind a host kernel (one registered with
+  // EnvironmentBuilder.registerKernel) on this session. It defaults to SessionOptions.allowDdl's
+  // value.
+  get allowHostKernels(): boolean {
+    return this.engine.session.allowHostKernels;
+  }
+  // setAllowHostKernels sets whether CREATE FUNCTION may bind a host kernel on this session; while it
+  // is false such a definition fails with SQLSTATE 42501. A definition binding one of jed's own
+  // kernels needs only allowDdl.
+  setAllowHostKernels(allow: boolean): void {
+    this.engine.session.allowHostKernels = allow;
+  }
   // setTempBuffers sets the per-session temporary-table resident budget in bytes; 0 ⇒ never spill
   // (temp-tables.md §6).
   setTempBuffers(bytes: number): void {

@@ -2579,7 +2579,7 @@ pub(crate) fn host_aggregate_over(
     let mut id = host_exact_sig_match(&sig_of, &ids, tys);
     if id.is_none()
         && let Some((chosen, _)) = match_coerced(
-            scope, name, args, &ids, &sig_of, &gen_of, false, false, rargs, tys, sub, params,
+            scope, name, args, &ids, &sig_of, &gen_of, false, false, rargs, tys, sub, params, None,
         )?
     {
         id = chosen.host;
@@ -2589,6 +2589,7 @@ pub(crate) fn host_aggregate_over(
     {
         id = match_host_literal(
             scope, name, args, &ids, &sig_of, &gen_of, rargs, tys, &literals, false, sub, params,
+            None,
         )?
         .map(|(id, _)| id);
     }
@@ -3745,8 +3746,8 @@ pub(crate) fn resolve_window_call(
             SqlState::UndefinedFunction,
             format!("{lname} is not a window function"),
         );
-        let known = is_scalar_func_name(&lname)
-            || scope.catalog.session.env.functions().has_function(&lname);
+        let known =
+            is_scalar_func_name(&lname) || scope.catalog.host_registry().has_function(&lname);
         return Err(if known {
             err.no_hint()
         } else {

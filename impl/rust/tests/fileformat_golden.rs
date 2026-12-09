@@ -1957,6 +1957,84 @@ fn composite_key_table_db() -> Session {
     db
 }
 
+/// Function definitions (format v76, catalog group 11, spec/fileformat/format.md *Function entry*;
+/// builtin-registration.md D12): an unnamed-parameter definition over int64_add, one with named
+/// parameters, a domain-typed parameter and a constant DEFAULT over int32_add, and one with an
+/// expression DEFAULT over text_upper; the table uses the domain.
+fn function_table_db() -> Session {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(&mut db, "CREATE DOMAIN posint AS i32 CHECK (VALUE > 0)");
+    run(
+        &mut db,
+        "CREATE FUNCTION my_add(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'",
+    );
+    run(
+        &mut db,
+        "CREATE FUNCTION dbl(a posint, b i32 DEFAULT 1) RETURNS i32 LANGUAGE internal AS 'int32_add'",
+    );
+    run(
+        &mut db,
+        "CREATE FUNCTION shout(s text DEFAULT 'x' || 'y') RETURNS text LANGUAGE internal AS 'text_upper' IMMUTABLE",
+    );
+    run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, n posint)");
+    run(&mut db, "INSERT INTO t VALUES (1, 2)");
+    run(&mut db, "INSERT INTO t VALUES (2, NULL)");
+    db
+}
+
+/// The `my_add(i64,i64)` function entry body in `function_table.jed` (format.md *Function entry*):
+/// name, two unnamed i64 parameters (flags 0), result i64, kernel int64_add, version 0.
+const MY_ADD_ENTRY: &[u8] =
+    b"\x00\x06my_add\x00\x02\x00\x00\x03i64\x00\x00\x03i64\x00\x03i64\x00\x09int64_add\x00\x00\x00\x00";
+
+/// A corrupt function entry is `XX001` at load: unknown flag bits, a body that ends early, a key
+/// that is not the definition's, or a type no catalog names.
+#[test]
+fn function_entry_corruption_is_rejected() {
+    let patched = |patch: &[(usize, u8)]| {
+        let mut image = fixture("function_table.jed");
+        let at = image
+            .windows(MY_ADD_ENTRY.len())
+            .position(|bytes| bytes == MY_ADD_ENTRY)
+            .expect("locate the my_add entry");
+        for &(offset, byte) in patch {
+            image[at + offset] = byte;
+        }
+        let page_start = at / GOLDEN_PAGE_SIZE as usize * GOLDEN_PAGE_SIZE as usize;
+        refresh_test_page_crc(&mut image, page_start);
+        image
+    };
+    for (what, patch) in [
+        ("an unknown parameter flag", (12, 0x08)),
+        ("a parameter name flag with no name", (12, 0x02)),
+        ("a parameter count past the body", (11, 0x09)),
+        ("a key that is not the definition's", (4, b'x')),
+        ("an unknown parameter type", (15, b'x')),
+    ] {
+        match Database::from_image(&patched(&[patch]), golden_env()) {
+            Ok(_) => panic!("{what}: must be rejected"),
+            Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
+        }
+    }
+    let mut db = Database::from_image(&patched(&[]), golden_env())
+        .unwrap_or_else(|e| panic!("unpatched function_table.jed: {}", e.message))
+        .session(SessionOptions::default());
+    assert_eq!(
+        query_rows(&mut db, "SELECT my_add(1, 2), dbl(2), shout()"),
+        vec![vec![
+            Value::Int(3),
+            Value::Int(3),
+            Value::Text("XY".to_string())
+        ]]
+    );
+}
+
 /// Domains (format v58, spec/design/domain.md §7): a domain PRIMARY KEY over a domain, a domain column
 /// with an expression DEFAULT, a varchar(5) domain with a "C" collation, an array of a domain, a
 /// domain over an array of a domain, and a composite with domain-typed fields.
@@ -2829,6 +2907,7 @@ fn write_matches_goldens() {
         ("composite_key_table.jed", composite_key_table_db),
         ("enum_table.jed", enum_table_db),
         ("domain_table.jed", domain_table_db),
+        ("function_table.jed", function_table_db),
         ("array_typmod_table.jed", array_typmod_table_db),
         ("bpchar_table.jed", bpchar_table_db),
         ("time_table.jed", time_table_db),
@@ -2957,6 +3036,7 @@ fn read_goldens_reproduces_rows() {
         ),
         ("fk_table.jed", fk_table_db, "c"),
         ("composite_type_table.jed", composite_type_table_db, "t"),
+        ("function_table.jed", function_table_db, "t"),
         ("temporal_typmod_table.jed", temporal_typmod_table_db, "t"),
         ("temporal_typmod_table.jed", temporal_typmod_table_db, "u"),
         ("temporal_typmod_table.jed", temporal_typmod_table_db, "v"),

@@ -30,6 +30,13 @@ import type { EnvironmentBuilder } from "../environment.ts";
 import { EngineError } from "../errors.ts";
 import type { HostBatchKernel, HostFunctionSpec, HostKernel, Volatility } from "../extension.ts";
 import type { HostContext } from "../host_context.ts";
+import {
+  type KernelSpec,
+  kernelComposite,
+  kernelDomain,
+  kernelEnum,
+  kernelType,
+} from "../kernel_registry.ts";
 import type { TypeInfo } from "../host_typeinfo.ts";
 import type { HostAggregateSpec } from "../host_aggregate.ts";
 import { type FixedLane, type HostLaneKernel, HostLaneError, type VarLane } from "../host_lane.ts";
@@ -1118,7 +1125,8 @@ function componentOf(name: string, args: string[]): string {
 // `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six lane-kernel functions, the six
 // aggregates, the seven context functions, the twelve engine-kernel functions with their four
 // operators, the thirteen generic-signature functions (signatureFunctions), the nine call-notation
-// functions (notationFunctions) and the five typed functions (typedFunctions) to b.
+// functions (notationFunctions), the five typed functions (typedFunctions) and the eight named
+// kernels (kernels) to b.
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [
@@ -1335,5 +1343,103 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   }
   for (const f of notationFunctions()) b.registerFunction(f);
   for (const f of typedFunctions()) b.registerFunction(f);
+  for (const k of kernels()) b.registerKernel(k);
   return b;
+}
+
+// LAYOUTS_KERNEL_PREFIX qualifies the extension's kernel names: "jed.example/layouts.describe".
+export const LAYOUTS_KERNEL_PREFIX = LAYOUTS_COMPONENT_ID + ".";
+
+// kernels are the named kernels SQL binds with CREATE FUNCTION … LANGUAGE internal AS
+// 'jed.example/layouts.<name>' (builtin-registration.md D12 item 1), registered last in this order:
+//
+//   - describe(anyelement) → text, immutable, non-strict, traps = false: the bound argument type as
+//     describeType renders it, so one kernel serves every signature a definition gives it;
+//   - int_sum(family:integer, family:integer) → i64, immutable: the sum (22003 past i64);
+//   - label_of(enum ('sad', 'ok', 'happy')) → text, immutable, traps = false: "label:" and the label;
+//   - pair_text(composite (x i32, y text)) → text, immutable, traps = false: the row's text;
+//   - twice(domain over i32) → i64, immutable, traps = false: twice the value;
+//   - echo(text) → text, stable, traps = false, cost 3: its argument;
+//   - prefix_all(text, text[]) → text, immutable, traps = false: the first argument and the array's
+//     text, the shape of a VARIADIC text parameter;
+//   - versioned(i64) → i64, immutable, traps = false, version 2: its argument.
+function kernels(): KernelSpec[] {
+  const t = kernelType;
+  const name = (n: string): string => LAYOUTS_KERNEL_PREFIX + n;
+  const I64_MAX = (1n << 63n) - 1n;
+  const I64_MIN = -(1n << 63n);
+  return [
+    {
+      name: name("describe"),
+      args: [t("anyelement")],
+      result: t("text"),
+      kernel: (ctx) => textValue(describeType(ctx.argType(0))),
+      volatility: "immutable",
+      strict: false,
+      traps: false,
+    },
+    {
+      name: name("int_sum"),
+      args: [t("family:integer"), t("family:integer")],
+      result: t("i64"),
+      kernel: (_ctx, args) => {
+        const sum = intArg(args[0]!) + intArg(args[1]!);
+        if (sum > I64_MAX || sum < I64_MIN) {
+          throw new EngineError("numeric_value_out_of_range", "bigint out of range");
+        }
+        return intValue(sum);
+      },
+      volatility: "immutable",
+    },
+    {
+      name: name("label_of"),
+      args: [kernelEnum("sad", "ok", "happy")],
+      result: t("text"),
+      kernel: (_ctx, args) => textValue("label:" + render(args[0]!)),
+      volatility: "immutable",
+      traps: false,
+    },
+    {
+      name: name("pair_text"),
+      args: [kernelComposite({ name: "x", type: "i32" }, { name: "y", type: "text" })],
+      result: t("text"),
+      kernel: (_ctx, args) => textValue(render(args[0]!)),
+      volatility: "immutable",
+      traps: false,
+    },
+    {
+      name: name("twice"),
+      args: [kernelDomain("i32")],
+      result: t("i64"),
+      kernel: (_ctx, args) => intValue(2n * intArg(args[0]!)),
+      volatility: "immutable",
+      traps: false,
+    },
+    {
+      name: name("echo"),
+      args: [t("text")],
+      result: t("text"),
+      kernel: (_ctx, args) => args[0]!,
+      volatility: "stable",
+      traps: false,
+      cost: 3n,
+    },
+    {
+      name: name("prefix_all"),
+      args: [t("text"), t("text[]")],
+      result: t("text"),
+      kernel: (_ctx, args) => textValue(render(args[0]!) + render(args[1]!)),
+      volatility: "immutable",
+      traps: false,
+    },
+    {
+      name: name("versioned"),
+      args: [t("i64")],
+      result: t("i64"),
+      kernel: (_ctx, args) => args[0]!,
+      volatility: "immutable",
+      traps: false,
+      version: 2,
+    },
+  ];
 }

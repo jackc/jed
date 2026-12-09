@@ -30,6 +30,7 @@ import {
   compositeTypeEntryBytes,
   enumTypeEntryBody,
   domainEntryBody,
+  funcEntryBody,
   type PageAlloc,
   readI64,
   readPointer,
@@ -51,6 +52,7 @@ import {
   unboundedBound,
 } from "./pmap.ts";
 import type { RemapState } from "./remap.ts";
+import { type FuncDef, funcKey } from "./funcdef.ts";
 import type { Snapshot } from "./snapshot.ts";
 import type { ColumnStatistics } from "./statistics.ts";
 import { type Row, TableStore } from "./storage.ts";
@@ -92,6 +94,9 @@ export const CAT_GROUP_DOMAIN = 9;
 // CAT_GROUP_TYPE_DIR (type_directory.ts) is the type directory entries (format v74, format.md *Type
 // directory entry*; layout-classes.md §13.8).
 export { CAT_GROUP_TYPE_DIR };
+// CAT_GROUP_FUNCTION is the function entries (format v76, format.md *Function entry*): one per
+// function definition, keyed by name(identity).
+export const CAT_GROUP_FUNCTION = 11;
 
 // CatEntry is one catalog entry, or one edit of the tree: a null body deletes the key.
 export type CatEntry = { key: Uint8Array; body: Uint8Array | null };
@@ -114,6 +119,8 @@ export type CatSync = {
   domains: Map<string, DomainType>;
   sequences: Map<string, SequenceDef>;
   views: Map<string, ViewDef>;
+  // The function definitions (group 11, format v76), by key.
+  functions: Map<string, FuncDef>;
   collations: Map<string, Collation>;
   stats: Map<string, Map<number, ColumnStatistics>>;
   defaultCollation: string | null;
@@ -353,6 +360,9 @@ function catAllEntriesWith(
   for (const d of snap.domainsSorted()) {
     out.push({ key: catKey(CAT_GROUP_DOMAIN, d.name), body: domainEntryBody(d, dir) });
   }
+  for (const d of snap.functionsSorted()) {
+    out.push({ key: catKey(CAT_GROUP_FUNCTION, funcKey(d)), body: funcEntryBody(d) });
+  }
   for (const e of dirEntries) out.push(e);
   return out.sort((a, b) => compareBytes(a.key, b.key));
 }
@@ -448,6 +458,7 @@ export function* syncCatalogSteps(
     domains: new Map(),
     sequences: new Map(),
     views: new Map(),
+    functions: new Map(),
     collations: new Map(),
     stats: new Map(),
     defaultCollation: snap.defaultCollation,
@@ -494,6 +505,7 @@ export function* syncCatalogSteps(
     out.domains = sync.domains;
     out.sequences = sync.sequences;
     out.views = sync.views;
+    out.functions = sync.functions;
     out.tables = sync.tables;
     out.collations = sync.collations;
     out.stats = sync.stats;
@@ -557,6 +569,19 @@ export function* syncCatalogSteps(
     for (const name of sync.views.keys()) {
       if (!snap.views.has(name)) yield* one(CAT_GROUP_VIEW, name, null);
     }
+    // Function definitions (group 11, format v76).
+    let funcsChanged = sync.functions.size !== snap.functions.size;
+    for (const [key, d] of snap.functions) {
+      if (sync.functions.get(key) === d) continue;
+      funcsChanged = true;
+      yield* one(CAT_GROUP_FUNCTION, key, funcEntryBody(d));
+    }
+    for (const key of sync.functions.keys()) {
+      if (snap.functions.has(key)) continue;
+      funcsChanged = true;
+      yield* one(CAT_GROUP_FUNCTION, key, null);
+    }
+    if (funcsChanged) out.functions = new Map(snap.functions);
     // Table definitions. A changed or dropped table also makes its statistics candidates: their
     // entries carry the table's name and its column types.
     const changed = new Set<string>();
@@ -678,6 +703,7 @@ function fillSync(
     c.types = new Map(snap.types);
     c.enums = new Map(snap.enums);
     c.domains = new Map(snap.domains);
+    c.functions = new Map(snap.functions);
   }
   if (sequences) c.sequences = new Map(snap.sequences);
   if (views) c.views = new Map(snap.views);
@@ -771,6 +797,9 @@ export type CatLoaded = {
   // The type directory's entries (group 10) in key order, each with its name, which the loader
   // resolves before any entry that references a type (format.md *Load*).
   directory: { key: Uint8Array; name: string; body: Uint8Array }[];
+  // The function entries (group 11, v76) in key order, each with its key's name, installed once
+  // every type is (installLoadedFunctions).
+  functions: { name: string; body: Uint8Array }[];
 };
 
 // loadCatalogTreeSteps reads the catalog tree rooted at root.
@@ -804,6 +833,7 @@ export function* loadCatalogTreeSteps(
   const ends: number[] = [];
   const state = new Map<string, CatTableState>();
   const directory: CatLoaded["directory"] = [];
+  const functions: CatLoaded["functions"] = [];
   let length = 0;
   let database = false;
   // The domains (group 9) follow the enums, before any type or table that names one (v58).
@@ -829,6 +859,9 @@ export function* loadCatalogTreeSteps(
         continue;
       case CAT_GROUP_TYPE_DIR:
         directory.push({ key: e.key, name, body });
+        continue;
+      case CAT_GROUP_FUNCTION:
+        functions.push({ name, body });
         continue;
       case CAT_GROUP_TYPE:
         entry = join([[1], named, body]);
@@ -865,11 +898,11 @@ export function* loadCatalogTreeSteps(
     ends.push(length);
   }
   if (!database) throw engineError("data_corrupted", "the catalog tree has no database entry");
-  return { store, payload: join(parts), items: ends.length, ends, state, directory };
+  return { store, payload: join(parts), items: ends.length, ends, state, directory, functions };
 }
 
 // catSplitKey splits a catalog key (format.md *Catalog*, *Keys*) into its group, the name its
-// name_key encodes (empty for the database entry) and its suffix. A group above 10, a malformed or
+// name_key encodes (empty for the database entry) and its suffix. A group above 11, a malformed or
 // unterminated name_key, a suffix of the wrong length for the group, or a name that is not valid
 // UTF-8 is corruption.
 export function catSplitKey(key: Uint8Array): {
@@ -882,7 +915,7 @@ export function catSplitKey(key: Uint8Array): {
   };
   if (key.length === 0) bad("empty catalog key");
   const group = key[0]!;
-  if (group > CAT_GROUP_TYPE_DIR) bad("unknown catalog entry group");
+  if (group > CAT_GROUP_FUNCTION) bad("unknown catalog entry group");
   if (group === CAT_GROUP_DATABASE) {
     if (key.length !== 1) bad("the catalog's database entry has a key longer than its group");
     return { group, name: "", suffix: EMPTY };
@@ -930,6 +963,7 @@ export function adoptCatalogTree(snap: Snapshot, loaded: CatLoaded): void {
     domains: new Map(),
     sequences: new Map(),
     views: new Map(),
+    functions: new Map(),
     collations: new Map(),
     stats: new Map(),
     defaultCollation: snap.defaultCollation,

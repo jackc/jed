@@ -52,6 +52,12 @@ pub struct SessionOptions {
     /// all DDL). The untrusted-scratch pattern is `allow_ddl = false` + `allow_temp_ddl = Some(true)`
     /// — private scratch tables only, everything else denied, the §5.3 default-deny posture intact.
     pub allow_temp_ddl: Option<bool>,
+    /// Whether `CREATE FUNCTION … LANGUAGE internal` may bind a **host** kernel (one registered with
+    /// [`EnvironmentBuilder::register_kernel`](crate::EnvironmentBuilder::register_kernel), named
+    /// `component.name`); binding one of jed's own kernels needs `allow_ddl` alone (`42501` when
+    /// denied; builtin-registration.md D12 item 5, session.md §5.3). `None` ⇒ **inherit
+    /// `allow_ddl`'s value**.
+    pub allow_host_kernels: Option<bool>,
     /// The per-session RESIDENT budget for session-local temp tables, in **bytes**
     /// (spec/design/temp-tables.md §6); `0` ⇒ never spill. Default [`DEFAULT_TEMP_BUFFERS`]. Past it a
     /// host with a spill directory moves the temp domain to a scratch file with a page cache this size.
@@ -84,6 +90,7 @@ impl Default for SessionOptions {
             default_privileges: PrivilegeSet::ALL_TABLE,
             allow_ddl: true,
             allow_temp_ddl: None,
+            allow_host_kernels: None,
             temp_buffers: DEFAULT_TEMP_BUFFERS,
             max_temp_storage_bytes: DEFAULT_MAX_TEMP_STORAGE_BYTES,
             time_zone: "UTC".to_string(),
@@ -220,6 +227,10 @@ pub struct SessionState {
     /// denied temp DDL is `42501`. Resolved at session creation from
     /// [`SessionOptions::allow_temp_ddl`] (defaulting to `allow_ddl`'s value when unset).
     pub(crate) allow_temp_ddl: bool,
+    /// Whether a function definition may bind a host kernel (builtin-registration.md D12 item 5,
+    /// session.md §5.3); resolved at session creation from [`SessionOptions::allow_host_kernels`],
+    /// defaulting to `allow_ddl`'s value when unset.
+    pub(crate) allow_host_kernels: bool,
     /// The per-session temp-table RESIDENT budget in **bytes** (spec/design/temp-tables.md §6); `0` ⇒
     /// never spill.
     pub(crate) temp_buffers: usize,
@@ -446,6 +457,7 @@ impl SessionState {
             // `allow_ddl`'s value, so a session configured before temp tables existed behaves exactly
             // as it did (one gate governing all DDL).
             allow_temp_ddl: opts.allow_temp_ddl.unwrap_or(opts.allow_ddl),
+            allow_host_kernels: opts.allow_host_kernels.unwrap_or(opts.allow_ddl),
             temp_buffers: opts.temp_buffers,
             max_temp_storage_bytes: opts.max_temp_storage_bytes,
             temp_committed: Snapshot::with_environment(env.clone()),
@@ -562,6 +574,15 @@ impl SessionState {
     /// Whether session-local temporary-table DDL is permitted on this session.
     pub fn allow_temp_ddl(&self) -> bool {
         self.allow_temp_ddl
+    }
+    /// Set whether `CREATE FUNCTION` may bind a host kernel on this session
+    /// (builtin-registration.md D12 item 5).
+    pub fn set_allow_host_kernels(&mut self, allow: bool) {
+        self.allow_host_kernels = allow;
+    }
+    /// Whether `CREATE FUNCTION` may bind a host kernel on this session.
+    pub fn allow_host_kernels(&self) -> bool {
+        self.allow_host_kernels
     }
     /// Set the per-session temp-table resident budget in bytes; `0` ⇒ never spill.
     pub fn set_temp_buffers(&mut self, bytes: usize) {

@@ -640,8 +640,8 @@ fn resolve_func_call_dispatch(
     // routes here too; `resolve_scalar_func` tries the built-in catalog first, then the host
     // registry). A built-in scalar row has no parameter names, so a call in named notation reaches
     // the host functions of the name alone (extensibility.md §4.2.7).
-    if is_scalar_func_name(&lname) || scope.catalog.session.env.functions().has_function(&lname) {
-        if named_call(arg_names) && scope.catalog.session.env.functions().has_function(&lname) {
+    if is_scalar_func_name(&lname) || scope.catalog.host_registry().has_function(&lname) {
+        if named_call(arg_names) && scope.catalog.host_registry().has_function(&lname) {
             return resolve_host_only_call(
                 scope, &lname, args, arg_names, star, variadic, agg, params,
             );
@@ -1271,7 +1271,7 @@ pub(crate) fn resolve_scalar_func(
     // promotion. `id` indexes the frozen registry; the kernel is reached by id at eval. A function
     // with defaults or a variadic parameter takes the call in the form its notation gives it
     // (extensibility.md §4.2.7).
-    let registry = scope.catalog.session.env.functions();
+    let registry = scope.catalog.host_registry();
     let forms = call_forms(registry, name, tys.len(), None, false);
     let sig_of = |k: usize| forms[k].arg_types.as_ref();
     if let Some(k) = host_exact_sig_match(&sig_of, &form_indexes(&forms), &tys) {
@@ -1332,6 +1332,9 @@ pub(crate) fn resolve_host_literal_call(
 ) -> Result<Option<(RExpr, ResolvedType)>> {
     let sig_of = |k: usize| forms[k].arg_types.as_ref();
     let gen_of = |k: usize| forms[k].generic.as_deref();
+    let reg = scope.catalog.host_registry();
+    let ft = |k: usize| reg.is_file_tier(forms[k].id);
+    let file_tier: Option<&dyn Fn(usize) -> bool> = form_file_tier(reg).then_some(&ft);
     let Some((k, call)) = match_host_literal(
         scope,
         name,
@@ -1345,11 +1348,18 @@ pub(crate) fn resolve_host_literal_call(
         op,
         agg,
         params,
+        file_tier,
     )?
     else {
         return Ok(None);
     };
     finish_host_call(scope, name, &forms[k], rargs, call, op, params).map(Some)
+}
+
+/// Whether the registry holds a database's function definitions (D1's file tier), whose forms the
+/// matchers then rank below the preloaded functions'.
+fn form_file_tier(reg: &crate::extension::ExtensionRegistry) -> bool {
+    reg.file_base != reg.function_count()
 }
 
 /// [`resolve_host_literal_call`]'s matching over candidates whose argument types `sig_of` reads (a
@@ -1371,8 +1381,28 @@ pub(crate) fn match_host_literal<'r>(
     op: bool,
     agg: &mut AggCtx,
     params: &mut ParamTypes,
+    file_tier: Option<&dyn Fn(usize) -> bool>,
 ) -> Result<Option<(usize, Option<GenericCall>)>> {
-    let registry = scope.catalog.session.env.functions();
+    let mut cands = cands;
+    let file_cands: Vec<usize>;
+    if let Some(ft) = file_tier {
+        // The preloaded tier decides a call with unknown arguments alone, 42725 included; a
+        // database's definitions are tried only when it has no candidate (builtin-registration.md
+        // D1 item 3, D12 item 4).
+        let (file, pre): (Vec<usize>, Vec<usize>) = cands.iter().partition(|&&id| ft(id));
+        if !pre.is_empty() && !file.is_empty() {
+            let r = match_host_literal(
+                scope, name, args, &pre, sig_of, gen_of, rargs, tys, literals, op, agg, params,
+                None,
+            )?;
+            if r.is_some() {
+                return Ok(r);
+            }
+            file_cands = file;
+            cands = &file_cands;
+        }
+    }
+    let registry = scope.catalog.host_registry();
     let unknown: Vec<bool> = (0..args.len())
         .map(|i| literals[i] || matches!(tys[i], ResolvedType::Null))
         .collect();
@@ -1772,6 +1802,9 @@ pub(crate) fn resolve_coerced_call_with(
 ) -> Result<Option<(RExpr, ResolvedType)>> {
     let sig_of = |k: usize| forms[k].arg_types.as_ref();
     let gen_of = |k: usize| forms[k].generic.as_deref();
+    let reg = scope.catalog.host_registry();
+    let ft = |k: usize| reg.is_file_tier(forms[k].id);
+    let file_tier: Option<&dyn Fn(usize) -> bool> = form_file_tier(reg).then_some(&ft);
     let Some((chosen, tys)) = match_coerced(
         scope,
         name,
@@ -1785,6 +1818,7 @@ pub(crate) fn resolve_coerced_call_with(
         tys,
         agg,
         params,
+        file_tier,
     )?
     else {
         return Ok(None);
@@ -1819,6 +1853,7 @@ pub(crate) fn match_coerced<'r>(
     tys: &[ResolvedType],
     agg: &mut AggCtx,
     params: &mut ParamTypes,
+    file_tier: Option<&dyn Fn(usize) -> bool>,
 ) -> Result<Option<(CoercedCandidate, Vec<ResolvedType>)>> {
     let srcs: Vec<ArgSource> = std::iter::zip(args, tys)
         .map(|(e, t)| arg_source(e, t))
@@ -1829,12 +1864,12 @@ pub(crate) fn match_coerced<'r>(
             .filter(|o| {
                 o.kind == "function" && o.name == name && o.arg_families.len() == args.len()
             })
-            .filter_map(|o| score_builtin(scope.catalog.session.env.functions(), o, &srcs, tys))
+            .filter_map(|o| score_builtin(scope.catalog.host_registry(), o, &srcs, tys))
             .collect()
     } else {
         Vec::new()
     };
-    let registry = scope.catalog.session.env.functions();
+    let registry = scope.catalog.host_registry();
     let mut cargs: Option<Vec<GenCallArg>> = None;
     for &id in host_ids {
         if let Some(g) = gen_of(id) {
@@ -1862,6 +1897,12 @@ pub(crate) fn match_coerced<'r>(
     cands.retain(|c| c.score == min);
     if cands.iter().any(|c| c.builtin.is_some()) {
         cands.retain(|c| c.builtin.is_some());
+    } else if let Some(ft) = file_tier
+        && cands.iter().any(|c| !ft(c.host.expect("a host candidate")))
+    {
+        // A tie between a preloaded function and a database's definition goes to the preloaded
+        // one: a definition changes resolution only by a strictly cheaper match (D1, D12 item 4).
+        cands.retain(|c| !ft(c.host.expect("a host candidate")));
     }
     let unknown: Vec<bool> = srcs
         .iter()
@@ -4672,6 +4713,9 @@ pub(crate) fn stmt_is_write(stmt: &Statement) -> bool {
             | Statement::CreateDomain(_)
             | Statement::AlterDomain(_)
             | Statement::DropDomain(_)
+            | Statement::CreateFunction(_)
+            | Statement::DropFunction(_)
+            | Statement::AlterFunction(_)
             | Statement::CreateSequence(_)
             | Statement::AlterSequence(_)
             | Statement::DropSequence(_)
@@ -4984,6 +5028,9 @@ pub(crate) fn collect_stmt_privs(stmt: &Statement, req: &mut PrivReq) {
         | Statement::CreateDomain(_)
         | Statement::AlterDomain(_)
         | Statement::DropDomain(_)
+        | Statement::CreateFunction(_)
+        | Statement::DropFunction(_)
+        | Statement::AlterFunction(_)
         | Statement::CreateSequence(_)
         | Statement::DropSequence(_)
         | Statement::AlterSequence(_)
@@ -5559,6 +5606,9 @@ pub(crate) fn stmt_kind(stmt: &Statement) -> &'static str {
         Statement::CreateDomain(_) => "CREATE DOMAIN",
         Statement::AlterDomain(_) => "ALTER DOMAIN",
         Statement::DropDomain(_) => "DROP DOMAIN",
+        Statement::CreateFunction(_) => "CREATE FUNCTION",
+        Statement::DropFunction(_) => "DROP FUNCTION",
+        Statement::AlterFunction(_) => "ALTER FUNCTION",
         Statement::CreateSequence(_) => "CREATE SEQUENCE",
         Statement::AlterSequence(_) => "ALTER SEQUENCE",
         Statement::DropSequence(_) => "DROP SEQUENCE",
@@ -8302,6 +8352,7 @@ fn resolve_node(
                             inner: Box::new(r.0),
                             plan,
                             label: None,
+                            base: None,
                         },
                         r.1,
                     ),
@@ -9618,6 +9669,7 @@ fn resolve_domain_cast(
             inner: Box::new(node),
             plan: std::sync::Arc::new(plan),
             label: Some(er.domain.type_text()),
+            base: None,
         },
         rt,
     ))

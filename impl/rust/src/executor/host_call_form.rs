@@ -174,6 +174,8 @@ pub(crate) struct HostCallForm<'a> {
     /// The call passes the variadic parameter as one array with the VARIADIC keyword
     /// (`HostContext::variadic`, extensibility.md §4.2.8).
     keyword: bool,
+    /// A form of a database's function definition (D1's file tier, executor/funcdef.rs).
+    pub(crate) file: bool,
 }
 
 impl<'a> HostCallForm<'a> {
@@ -249,6 +251,7 @@ pub(crate) fn plain_forms<'a>(reg: &'a ExtensionRegistry, ids: &[usize]) -> Vec<
                 ndargs: 0,
                 ambiguous: false,
                 keyword: false,
+                file: reg.is_file_tier(id),
             }
         })
         .collect()
@@ -293,7 +296,8 @@ pub(crate) fn call_forms<'a>(
         if f.name != name {
             continue;
         }
-        if let Some(form) = call_form(f, id, nargs, names, named, variadic_kw) {
+        if let Some(mut form) = call_form(f, id, nargs, names, named, variadic_kw) {
+            form.file = reg.is_file_tier(id);
             add_call_form(&mut out, form);
         }
     }
@@ -319,6 +323,7 @@ fn call_form<'a>(
         ndargs: 0,
         ambiguous: false,
         keyword: variadic_kw,
+        file: false,
     };
     // The form's slots in call order; `None` for an identity form (the declared slots).
     let eff: Option<Vec<GenSlot>> = if named {
@@ -414,7 +419,10 @@ fn add_call_form<'a>(forms: &mut Vec<HostCallForm<'a>>, form: HostCallForm<'a>) 
         if earlier.key() != key {
             continue;
         }
-        if form.nvargs > 0 && earlier.nvargs == 0 {
+        if form.file && !earlier.file {
+            // a database's definition is masked by a preloaded form it cannot be told apart from
+            // (builtin-registration.md D1, D12 item 4)
+        } else if form.nvargs > 0 && earlier.nvargs == 0 {
             // the earlier non-variadic form masks the spread
         } else if form.nvargs == 0 && earlier.nvargs > 0 {
             *earlier = form;
@@ -559,6 +567,7 @@ fn build_host_call(
     if form.identity() || (f.variadic_any && form.nvargs > 0) {
         // The arguments are the parameters as declared, or a VARIADIC "any" spread, each its own
         // argument of its own type.
+        let rargs = coerce_domain_arg_list(scope, f, rargs, params)?;
         return Ok(match call {
             Some(c) => generic_host_call_node(reg, id, name, rargs, c),
             None => host_call_node(reg, id, name, rargs, op),
@@ -611,11 +620,19 @@ fn build_host_call(
             widen_float,
         });
     }
+    coerce_domain_args(scope, f, &mut out, params)?;
+    let first_default = arity - f.defaults.len();
     for (p, slot) in out.iter_mut().enumerate() {
         if slot.is_some() {
             continue;
         }
-        *slot = Some(value_to_rexpr(&default_value(reg, f, p)));
+        *slot = Some(if f.default_exprs.is_empty() {
+            value_to_rexpr(&default_value(reg, f, p))
+        } else {
+            // A definition's DEFAULT expression, evaluated where the call omits the argument
+            // (builtin-registration.md D12 item 2): so DEFAULT now() reads the statement's clock.
+            resolve_func_default(scope, f, p, &f.default_exprs[p - first_default], params)?
+        });
         if call.is_some() {
             sigs[p] = f.arg_types[p].clone();
             let slots = signature_slots(f);

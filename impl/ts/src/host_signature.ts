@@ -126,7 +126,7 @@ export function slotPolymorphic(sl: HostSlot): boolean {
 
 // slotFamily1 reports a slot of PostgreSQL's first polymorphic family (one type variable bound
 // exactly).
-function slotFamily1(sl: HostSlot): boolean {
+export function slotFamily1(sl: HostSlot): boolean {
   return (
     sl.kind === "anyelement" ||
     sl.kind === "anyarray" ||
@@ -142,7 +142,7 @@ function slotFamily2(sl: HostSlot): boolean {
 
 // concreteScalar reports a slot naming one scalar or host type (no container, family or
 // polymorphism).
-function concreteScalar(sl: HostSlot): boolean {
+export function concreteScalar(sl: HostSlot): boolean {
   return sl.kind === "exact" && sl.ctype === null;
 }
 
@@ -160,7 +160,7 @@ export function slotName(sl: HostSlot): string {
 
 // polymorphicSlotKind is the polymorphic slot kind a pseudo-type name spells; null for any other
 // name.
-function polymorphicSlotKind(name: string): HostSlotKind | null {
+export function polymorphicSlotKind(name: string): HostSlotKind | null {
   return POLYMORPHIC_TYPE_NAMES.includes(name) ? (name as HostSlotKind) : null;
 }
 
@@ -177,7 +177,7 @@ function exactSlot(sig: HostSig): HostSlot {
 // parseHostSlot reads one declared argument type of a host function: a type name (a built-in or host
 // scalar, an array T[] of one, a built-in range type), a family slot (family:integer), or a
 // polymorphic pseudo-type. An unknown name is 42704.
-function parseHostSlot(types: readonly HostTypeEntry[], name: string): HostSlot {
+export function parseHostSlot(types: readonly HostTypeEntry[], name: string): HostSlot {
   if (name.startsWith(FAMILY_SLOT_PREFIX)) {
     const fam = name.slice(FAMILY_SLOT_PREFIX.length);
     const members = familyMembers(fam);
@@ -226,7 +226,7 @@ function containerType(types: readonly HostTypeEntry[], name: string): ResolvedT
 // parseHostResult reads a host function's declared result against its slots: a fixed type,
 // promoted, same_as_input[:N], or a polymorphic pseudo-type. A rule the slots cannot decide is 42P13,
 // as PostgreSQL's CREATE FUNCTION rejects a polymorphic result with no polymorphic argument.
-function parseHostResult(
+export function parseHostResult(
   types: readonly HostTypeEntry[],
   fn: string,
   name: string,

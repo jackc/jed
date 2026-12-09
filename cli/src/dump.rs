@@ -1,6 +1,6 @@
 //! `.dump`-style SQL export (spec/design/cli.md §3): `--dump` writes a SQL script that
-//! recreates the database — every standalone sequence with its current value, then the schema
-//! (CREATE TABLE with PRIMARY KEY / NOT NULL / DEFAULT / CHECK; a `serial` column as its
+//! recreates the database — every standalone sequence with its current value, then every function
+//! definition (one naming a table's row type after that table), then the schema (CREATE TABLE with PRIMARY KEY / NOT NULL / DEFAULT / CHECK; a `serial` column as its
 //! pseudo-type, which recreates its owned sequence), one INSERT per row, then CREATE INDEX statements (after the rows, so a replay
 //! builds each index once), then every view (spec/design/views.md §11) and materialized view
 //! (materialized-views.md §11) with its indexes, then a REFRESH of each populated materialized
@@ -93,6 +93,20 @@ pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
     }
     let names = db.table_names();
     let views = db.views_in_dependency_order();
+    // Function definitions (builtin-registration.md D12) follow the sequences, ahead of every table
+    // whose default, CHECK, index or generated column may call one, in catalog key order. A
+    // definition naming a table's row type instead follows the CREATE TABLE of the last such table.
+    let mut pending: Vec<(String, Vec<String>)> = Vec::new();
+    for (def, types) in db.function_definitions() {
+        if names_a_table(&types, &names) {
+            pending.push((def, types));
+        } else {
+            let stmt = format!("{def};");
+            writeln!(out, "{stmt}")?;
+            shadow.run(&stmt);
+        }
+    }
+    let mut created: Vec<String> = Vec::new();
     for name in &names {
         // A materialized view's table half is dumped with the view (below), not as a table.
         if views.iter().any(|v| v.materialized && &v.name == name) {
@@ -111,6 +125,16 @@ pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
         shadow.run(&create);
         for stmt in serial_sql(db, &mut shadow, name, &serials) {
             writeln!(out, "{stmt}")?;
+        }
+        created.push(name.clone());
+        let (ready, later): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .partition(|(_, types)| !names_a_table(types, &uncreated(&names, &created)));
+        pending = later;
+        for (def, _) in ready {
+            let stmt = format!("{def};");
+            writeln!(out, "{stmt}")?;
+            shadow.run(&stmt);
         }
         // A generated column takes no value on replay (a stored one is recomputed from the row, a
         // virtual one is never stored — spec/design/generated-columns.md §7), so such a table dumps
@@ -149,6 +173,12 @@ pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
             writeln!(out, "{stmt}")?;
             shadow.run(&stmt);
         }
+    }
+    // A definition naming a table the loop did not create (a materialized view's) comes last.
+    for (def, _) in pending {
+        let stmt = format!("{def};");
+        writeln!(out, "{stmt}")?;
+        shadow.run(&stmt);
     }
     // Views come after every table, its rows, and its indexes, in dependency order (a view after
     // every view it reads; ties in name byte order). The output column list is always written, so
@@ -217,6 +247,22 @@ pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
         writeln!(out, "REFRESH MATERIALIZED VIEW {};", q(&view.name))?;
     }
     writeln!(out, "COMMIT;")
+}
+
+/// Whether a function signature's type spellings (`[]` stripped) name one of `tables`.
+fn names_a_table(types: &[String], tables: &[String]) -> bool {
+    types
+        .iter()
+        .any(|t| tables.iter().any(|n| n == t.trim_end_matches("[]")))
+}
+
+/// The tables of `names` the dump has not yet created.
+fn uncreated(names: &[String], created: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| !created.contains(n))
+        .cloned()
+        .collect()
 }
 
 /// The CREATE INDEX statements for a table's secondary indexes, in catalog order. A column key dumps
@@ -853,6 +899,75 @@ mod tests {
                 vec![jed::Value::Int(14), jed::Value::Int(8)]
             ]
         );
+    }
+
+    /// Function definitions (builtin-registration.md D12) come before the tables that call them,
+    /// except one naming a table's row type, which follows that table; the dump replays to itself.
+    #[test]
+    fn function_definitions_round_trip() {
+        let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
+            .expect("in-memory create is infallible")
+            .session(jed::SessionOptions::default());
+        for sql in [
+            "CREATE FUNCTION add1(a i64, b i64 DEFAULT 1) RETURNS i64 LANGUAGE internal AS 'int64_add'",
+            "CREATE TABLE t (id i64 PRIMARY KEY, n i64 DEFAULT add1(41))",
+            "INSERT INTO t (id) VALUES (1)",
+            "CREATE FUNCTION up(s text) RETURNS text LANGUAGE internal AS 'text_upper'",
+        ] {
+            db.execute(sql, &[]).unwrap();
+        }
+        let first = dump_to_string(&mut db);
+        assert_eq!(
+            first,
+            "BEGIN;\n\
+             CREATE FUNCTION add1(a i64, b i64 DEFAULT 1) RETURNS i64 LANGUAGE internal AS 'int64_add';\n\
+             CREATE FUNCTION up(s text) RETURNS text LANGUAGE internal AS 'text_upper';\n\
+             CREATE TABLE t (\n  id i64,\n  n i64 DEFAULT add1 ( 41 ),\n  PRIMARY KEY (id)\n);\n\
+             INSERT INTO t VALUES (1, 42);\n\
+             COMMIT;\n"
+        );
+        let mut replayed = replay(&first);
+        assert_eq!(dump_to_string(&mut replayed), first);
+    }
+
+    /// A definition naming a table's row type follows that table's CREATE TABLE.
+    #[test]
+    fn row_type_function_definition_follows_its_table() {
+        let env = jed::hostext::layouts::register(jed::Environment::builder())
+            .unwrap()
+            .build();
+        let opts = || jed::MemoryOptions {
+            environment: env.clone(),
+            ..jed::MemoryOptions::default()
+        };
+        let mut db = jed::Database::create_memory(opts())
+            .unwrap()
+            .session(jed::SessionOptions::default());
+        for sql in [
+            "CREATE TABLE pairs (x i32 PRIMARY KEY, y text)",
+            "INSERT INTO pairs VALUES (1, 'a')",
+            "CREATE FUNCTION pair_text(pairs) RETURNS text LANGUAGE internal AS 'jed.example/layouts.pair_text'",
+        ] {
+            db.execute(sql, &[]).unwrap();
+        }
+        let first = dump_to_string(&mut db);
+        assert_eq!(
+            first,
+            "BEGIN;\n\
+             CREATE TABLE pairs (\n  x i32,\n  y text,\n  PRIMARY KEY (x)\n);\n\
+             CREATE FUNCTION pair_text(pairs) RETURNS text LANGUAGE internal AS 'jed.example/layouts.pair_text';\n\
+             INSERT INTO pairs VALUES (1, 'a');\n\
+             COMMIT;\n"
+        );
+        let mut replayed = jed::Database::create_memory(opts())
+            .unwrap()
+            .session(jed::SessionOptions::default());
+        for stmt in crate::splitter::split(&first).unwrap() {
+            replayed
+                .execute(&stmt.sql, &[])
+                .unwrap_or_else(|e| panic!("{}: {e}", stmt.sql));
+        }
+        assert_eq!(dump_to_string(&mut replayed), first);
     }
 
     fn replay(script: &str) -> jed::Session {

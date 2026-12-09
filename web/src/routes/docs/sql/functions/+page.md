@@ -12,8 +12,7 @@ PostgreSQL's `LANGUAGE internal`, in which every built-in is a row naming a comp
 definition is stored in the database file, so a migration can create a function over the enum,
 composite and domain types it creates.
 
-The Go core implements this today; the Rust and TypeScript cores (and so the examples you can run in
-this site) do not have it yet.
+<span id="create-function"></span>
 
 ## CREATE FUNCTION
 
@@ -67,6 +66,8 @@ SQL-standard body (`RETURN …`, `BEGIN ATOMIC`), `DO`, `LOAD` and `CREATE EXTEN
 (`42601`); `SETOF` and `TABLE` results, `OUT` parameters and `SECURITY`, `SET`, `PARALLEL`, `ROWS` and
 `SUPPORT` clauses are `0A000`.
 
+<span id="drop-alter-function"></span>
+
 ## DROP FUNCTION and ALTER FUNCTION
 
 ```sql
@@ -87,6 +88,8 @@ a function's kernel declares is `2BP01`, and renaming such a table is `0A000`.
 name already has a definition with the same argument types. `SET SCHEMA` is `0A000`. Function DDL is
 transactional: a `ROLLBACK` undoes it.
 
+<span id="who-may-define-functions"></span>
+
 ## Who may define functions
 
 Function DDL needs the session's `allow_ddl`. Binding an application's kernel also needs
@@ -94,6 +97,8 @@ Function DDL needs the session's `allow_ddl`. Binding an application's kernel al
 own kernels does not, since those keep jed's guarantees for untrusted SQL. Only a kernel the
 application registered **by name** is visible to SQL at all. Calling a defined function needs only
 what calling any function needs. See [Authorization](../../api/authorization/).
+
+<span id="missing-kernels"></span>
 
 ## Opening a file without its kernels
 

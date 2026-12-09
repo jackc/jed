@@ -135,7 +135,7 @@ impl Engine {
             let search_cycle = cte.search.is_some() || cte.cycle.is_some();
             let shape = match (recursive, cte.body.as_query()) {
                 (true, Some(q)) => {
-                    analyze_recursive_cte(&lname, q, search_cycle, self.session.env.functions())?
+                    analyze_recursive_cte(&lname, q, search_cycle, self.host_registry())?
                 }
                 _ => CteShape::NonRecursive,
             };
@@ -745,7 +745,7 @@ impl Engine {
                 // a host cast charges on a meter that starts from the statement's accrued cost, so
                 // its guard sees the whole statement.
                 if let Some(convert) = &rt.convert {
-                    let registry = self.session.env.functions();
+                    let registry = self.host_registry();
                     let stmt_rng = self.session.statement_rng();
                     let env = EvalEnv {
                         exec: self,
@@ -1464,7 +1464,7 @@ impl Engine {
             let [lc, rc] = conv;
             return Ok(Some((common, lc, rc)));
         }
-        let registry = self.session.env.functions();
+        let registry = self.host_registry();
         let common = select_host_common_type(
             registry,
             &types,
@@ -1789,7 +1789,7 @@ impl Engine {
         let mut meter = self.session.new_meter();
         meter.accrued = left.cost + right.cost;
         if let Some(convert) = &plan.convert {
-            let registry = self.session.env.functions();
+            let registry = self.host_registry();
             let stmt_rng = self.session.statement_rng();
             let env = EvalEnv {
                 exec: self,

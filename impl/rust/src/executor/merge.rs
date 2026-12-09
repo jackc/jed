@@ -981,7 +981,7 @@ impl Engine {
                 MergeActionPlan::Update(assigns, _) if c.kind == MergeMatch::Matched => {
                     HostBatch::for_expr_iter(
                         assigns.iter().map(|a| &a.source),
-                        self.session.env.functions(),
+                        self.host_registry(),
                     )
                     .and_then(|b| {
                         b.keep_slots(|args| {

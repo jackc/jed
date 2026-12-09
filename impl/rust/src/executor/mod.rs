@@ -127,6 +127,9 @@ mod resolve_func;
 pub(crate) use resolve_func::*;
 mod resolve_agg;
 pub(crate) use resolve_agg::*;
+mod funcdef;
+pub(crate) use funcdef::*;
+mod funcdef_ddl;
 mod host_call_form;
 pub(crate) use host_call_form::*;
 mod host_resolve;
@@ -487,6 +490,13 @@ pub struct Snapshot {
     /// Views, keyed by exact name (spec/design/views.md). They share the relation namespace with
     /// tables, indexes, and sequences; serialized as `entry_kind = 5` catalog entries (format v38).
     views: std::sync::Arc<HashMap<String, ViewDef>>,
+    /// The function definitions (executor/funcdef.rs, builtin-registration.md D12), keyed by
+    /// `name(identity)` in key order; serialized as catalog group 11 entries (format v76). A
+    /// definition is never mutated in place.
+    functions: std::sync::Arc<std::collections::BTreeMap<String, std::sync::Arc<FuncDef>>>,
+    /// The snapshot's view of the host registry with its definitions (`func_registry`), built
+    /// once per catalog generation: shared by clones, replaced by every catalog change.
+    fn_reg: FnRegCell,
     /// Loaded collations, keyed by their exact (CASE-SENSITIVE) name — collation names are quoted
     /// identifiers (`"en-US"`, spec/design/collation.md §1). `C` is never stored (table-free, built
     /// in). Imported by the host `db.import_collation`. `Arc` so a resolved comparison / sort key can
@@ -545,6 +555,8 @@ pub(crate) struct CatalogMaps {
     pub(crate) domains: std::sync::Arc<HashMap<String, crate::catalog::DomainType>>,
     pub(crate) sequences: std::sync::Arc<HashMap<String, SequenceDef>>,
     pub(crate) views: std::sync::Arc<HashMap<String, ViewDef>>,
+    pub(crate) functions:
+        std::sync::Arc<std::collections::BTreeMap<String, std::sync::Arc<FuncDef>>>,
     pub(crate) collations: std::sync::Arc<HashMap<String, std::sync::Arc<Collation>>>,
     pub(crate) statistics:
         std::sync::Arc<HashMap<String, HashMap<usize, std::sync::Arc<ColumnStatistics>>>>,

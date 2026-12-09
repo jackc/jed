@@ -5769,6 +5769,25 @@ impl Session {
         self.engine.views_in_dependency_order()
     }
 
+    /// Every function definition of the main database this session sees, in catalog key order
+    /// (builtin-registration.md D12): its `CREATE FUNCTION` statement (`jed_functions.definition`)
+    /// and the type spellings its signature names — the parameters', then the result's. The
+    /// doc-hidden `tooling` seam the CLI dump uses to place a definition after the tables whose row
+    /// types it names (cli.md §3); SQL's `jed_functions` is the introspection surface.
+    #[doc(hidden)]
+    pub fn function_definitions(&self) -> Vec<(String, Vec<String>)> {
+        self.engine
+            .read_snap()
+            .functions_sorted()
+            .into_iter()
+            .map(|d| {
+                let mut types: Vec<String> = d.params.iter().map(|p| p.ty.clone()).collect();
+                types.push(d.result.clone());
+                (d.create_statement(), types)
+            })
+            .collect()
+    }
+
     /// White-box test helper (CLAUDE.md §10): all rows of table `name` in primary-key order as this
     /// session sees them (the working set if a block is open, else the pinned snapshot), every value
     /// materialized, or `None` if absent. Not the embedding API.
@@ -5994,6 +6013,18 @@ impl Session {
     /// temp DDL is `42501`.
     pub fn set_allow_temp_ddl(&mut self, allow: bool) {
         self.engine.session.set_allow_temp_ddl(allow);
+    }
+    /// Set whether `CREATE FUNCTION` may bind a host kernel (one registered with
+    /// [`EnvironmentBuilder::register_kernel`](crate::EnvironmentBuilder::register_kernel)) on this
+    /// session; while it is false such a definition fails with SQLSTATE `42501`. A definition
+    /// binding one of jed's own kernels needs only `allow_ddl`.
+    pub fn set_allow_host_kernels(&mut self, allow: bool) {
+        self.engine.session.set_allow_host_kernels(allow);
+    }
+    /// Whether `CREATE FUNCTION` may bind a host kernel on this session. It defaults to
+    /// [`SessionOptions::allow_ddl`](crate::SessionOptions)'s value.
+    pub fn allow_host_kernels(&self) -> bool {
+        self.engine.session.allow_host_kernels()
     }
     /// Set the per-session temporary-table resident budget in bytes; `0` ⇒ never spill
     /// (temp-tables.md §6).

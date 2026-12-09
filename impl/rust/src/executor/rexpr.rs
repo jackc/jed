@@ -1087,6 +1087,9 @@ pub(crate) enum RExpr {
         inner: Box<RExpr>,
         plan: std::sync::Arc<DomainPlan>,
         label: Option<String>,
+        /// A function argument coerced to a domain parameter (executor/funcdef.rs): the domain's
+        /// base type and typmod, to which a non-NULL value converts before the plan runs.
+        base: Option<Box<(ColType, Typmod)>>,
     },
     Neg {
         operand: Box<RExpr>,
@@ -1453,6 +1456,10 @@ pub(crate) enum RExpr {
         /// `None` for a concrete call with none of its own, whose context reads the function's
         /// shared types.
         info: Option<Box<super::HostCallInfo>>,
+        /// The function's entry when it is a database's function definition (executor/funcdef.rs):
+        /// `id` is its id in the database's view of the registry, which the environment's registry
+        /// does not hold, so evaluation reads the entry from here. `None` for a preloaded function.
+        def: Option<std::sync::Arc<crate::extension::HostFunction>>,
     },
     /// A polymorphic array-function call (spec/design/array-functions.md §3). Resolved over the
     /// `anyarray`/`anyelement` pseudo-families (§2); the resolved element/array type lives in the

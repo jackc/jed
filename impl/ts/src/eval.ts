@@ -1100,6 +1100,22 @@ function applyHostTypmod(e: Of<"hostTypmod">, v: Value, _env: EvalEnv, m: Meter)
 
 function applyDomainCoerce(e: Of<"domainCoerce">, v: Value, env: EvalEnv, m: Meter): Value {
   if (e.label !== null) m.charge(COSTS.operatorEval);
+  if (e.assign !== undefined && v.kind !== "null") {
+    // A function argument coerced to a domain parameter (coerceDomainArgs): first to the domain's
+    // base, with its typmod.
+    const tm = e.assign.typmod;
+    v = coerceForStore(
+      v,
+      e.assign.colType,
+      tm.decimal,
+      tm.varcharLen,
+      tm.temporal,
+      tm.host,
+      false,
+      "",
+      env.exec.meteredInputZone(m),
+    );
+  }
   env.exec.applyDomainPlan(e.plan, v, env, m);
   return v;
 }
@@ -2308,7 +2324,7 @@ function applyNullIf(e: Of<"nullIf">, a: Value, b: Value, _env: EvalEnv, m: Mete
 // asynchronous step makes no generator (§4.2.1 "The call path's floor"); its arguments go to a
 // reusable call frame of the function's, so it allocates no argument storage either.
 function evalHostFuncNode(e: Of<"hostFunc">, row: Row, env: EvalEnv, m: Meter): EvalResult<Value> {
-  const hf = env.exec.session.environment.hostFunctions()!.functionAt(e.id);
+  const hf = e.fn;
   // The declared static cost (cost.md §6 design (a)), charged once per call; arguments charge
   // their own. Guard immediately after (the size-scaled-charge discipline) so a large declared
   // weight aborts BEFORE the kernel runs.

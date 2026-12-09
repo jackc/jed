@@ -126,7 +126,7 @@ function collect(e: RExpr, registry: HostFunctions, out: Slot[]): void {
       // A call whose prepare failed fails at its first call, which replay reaches.
       if (
         e.args.length > 0 &&
-        registry.functionAt(e.id).batchable() &&
+        e.fn.batchable() &&
         !(e.info?.prep?.failed ?? false) &&
         e.args.every(triviallyEvaluable)
       ) {
@@ -249,7 +249,7 @@ export class HostBatch {
     headroom: bigint | undefined,
   ): void {
     const call = slot.node;
-    const hf = this.registry.functionAt(call.id);
+    const hf = call.fn;
     const strict = call.strict;
     let n = Math.min(end - start, HOST_BATCH_ROWS);
     // Every replayed row charges at least the declared cost, so the kernel never runs on more rows

@@ -18,7 +18,8 @@
 //! of callbacks, four of them bound to operators (builtin-registration.md §3.2 item 5, D3;
 //! extensibility.md §4.2.5) — and generic signatures (§3.1 items 1–2, extensibility.md §4.2.6) and
 //! call notation: named parameters, defaults and VARIADIC (§3.1 item 4, extensibility.md §4.2.7) —
-//! and typed kernels, a prepare hook and VARIADIC "any" (§3.2 items 3–4, extensibility.md §4.2.8).
+//! and typed kernels, a prepare hook and VARIADIC "any" (§3.2 items 3–4, extensibility.md §4.2.8) —
+//! and eight named kernels a `CREATE FUNCTION … LANGUAGE internal` binds (D12 item 1).
 //! It has no PostgreSQL counterpart.
 //!
 //! ```
@@ -29,8 +30,8 @@
 use crate::{
     CastContext, EngineError, EnvironmentBuilder, HostAggregate, HostBatchKernel, HostClass,
     HostContext, HostFunction, HostIntClass, HostKernel, HostLaneKernel, HostOperator, HostType,
-    HostTypeHandle, Lane, LaneError, LaneOut, PreparedState, Result, Selectivity, SqlState,
-    TypeInfo, TypeKind, Value, Volatility,
+    HostTypeHandle, Kernel, KernelField, KernelSlot, Lane, LaneError, LaneOut, PreparedState,
+    Result, Selectivity, SqlState, TypeInfo, TypeKind, Value, Volatility,
 };
 
 /// The component identity recorded for every type and function.
@@ -1189,7 +1190,116 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     for f in typed_functions() {
         b = b.register_function(f)?;
     }
+    for k in kernels() {
+        b = b.register_kernel(k)?;
+    }
     Ok(b)
+}
+
+/// The prefix qualifying the extension's kernel names: `jed.example/layouts.describe`.
+pub const KERNEL_PREFIX: &str = "jed.example/layouts.";
+
+/// The named kernels SQL binds with `CREATE FUNCTION … LANGUAGE internal AS
+/// 'jed.example/layouts.<name>'` (builtin-registration.md D12 item 1), registered last in this order:
+///
+/// - `describe(anyelement) → text`, immutable, non-strict, traps = false: the bound argument type as
+///   [`describe_type`] renders it, so one kernel serves every signature a definition gives it;
+/// - `int_sum(family:integer, family:integer) → i64`, immutable: the sum (22003 past i64);
+/// - `label_of(enum ('sad', 'ok', 'happy')) → text`, immutable, traps = false: `label:` and the label;
+/// - `pair_text(composite (x i32, y text)) → text`, immutable, traps = false: the row's text;
+/// - `twice(domain over i32) → i64`, immutable, traps = false: twice the value;
+/// - `echo(text) → text`, stable, traps = false, cost 3: its argument;
+/// - `prefix_all(text, text[]) → text`, immutable, traps = false: the first argument and the array's
+///   text, the shape of a VARIADIC text parameter;
+/// - `versioned(i64) → i64`, immutable, traps = false, version 2: its argument.
+fn kernels() -> Vec<Kernel> {
+    let t = KernelSlot::of_type;
+    let name = |n: &str| format!("{KERNEL_PREFIX}{n}");
+    vec![
+        Kernel::new(
+            name("describe"),
+            vec![t("anyelement")],
+            t("text"),
+            Box::new(|ctx, _a| Ok(Value::Text(describe_type(ctx.arg_type(0))))),
+        )
+        .volatility(Volatility::Immutable)
+        .strict(false)
+        .traps(false),
+        Kernel::new(
+            name("int_sum"),
+            vec![t("family:integer"), t("family:integer")],
+            t("i64"),
+            Box::new(
+                |_ctx, args| match int_arg(&args[0]).checked_add(int_arg(&args[1])) {
+                    Some(sum) => Ok(Value::Int(sum)),
+                    None => Err(EngineError::new(
+                        SqlState::NumericValueOutOfRange,
+                        "bigint out of range",
+                    )),
+                },
+            ),
+        )
+        .volatility(Volatility::Immutable),
+        Kernel::new(
+            name("label_of"),
+            vec![KernelSlot::enum_labels(["sad", "ok", "happy"])],
+            t("text"),
+            Box::new(|_ctx, args| Ok(Value::Text(format!("label:{}", args[0].render())))),
+        )
+        .volatility(Volatility::Immutable)
+        .traps(false),
+        Kernel::new(
+            name("pair_text"),
+            vec![KernelSlot::composite(vec![
+                KernelField::new("x", "i32"),
+                KernelField::new("y", "text"),
+            ])],
+            t("text"),
+            Box::new(|_ctx, args| Ok(Value::Text(args[0].render()))),
+        )
+        .volatility(Volatility::Immutable)
+        .traps(false),
+        Kernel::new(
+            name("twice"),
+            vec![KernelSlot::domain("i32")],
+            t("i64"),
+            Box::new(|_ctx, args| Ok(Value::Int(2 * int_arg(&args[0])))),
+        )
+        .volatility(Volatility::Immutable)
+        .traps(false),
+        Kernel::new(
+            name("echo"),
+            vec![t("text")],
+            t("text"),
+            Box::new(|_ctx, args| Ok(args[0].clone())),
+        )
+        .volatility(Volatility::Stable)
+        .traps(false)
+        .cost(3),
+        Kernel::new(
+            name("prefix_all"),
+            vec![t("text"), t("text[]")],
+            t("text"),
+            Box::new(|_ctx, args| {
+                Ok(Value::Text(format!(
+                    "{}{}",
+                    args[0].render(),
+                    args[1].render()
+                )))
+            }),
+        )
+        .volatility(Volatility::Immutable)
+        .traps(false),
+        Kernel::new(
+            name("versioned"),
+            vec![t("i64")],
+            t("i64"),
+            Box::new(|_ctx, args| Ok(args[0].clone())),
+        )
+        .volatility(Volatility::Immutable)
+        .traps(false)
+        .version(2),
+    ]
 }
 
 /// The host functions whose kernels read their call's types or a prepared state

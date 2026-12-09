@@ -78,6 +78,9 @@ const cases: Record<string, Example> = {
       "host typed kernels verified",
     ],
   },
+  "host-named-kernels": {
+    output: ["2 | 11 | order is paid", "3 | 12 | order is new", "host named kernels verified"],
+  },
   "host-call-notation": {
     output: ["item: x item/x tag: y 1,2,3 a,b", "host call notation verified"],
   },
@@ -261,8 +264,29 @@ try {
   await db.close();
 }
 `
-                      : topic === "host-call-notation"
+                      : topic === "host-named-kernels"
                         ? `import assert from "node:assert/strict";
+import { createMemoryDatabase } from "jed-ts";
+const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
+try {
+  await db.run("CREATE TYPE order_status AS ENUM ('new', 'paid', 'shipped')");
+  await db.run("CREATE FUNCTION status_label(order_status) RETURNS text LANGUAGE internal AS 'myapp.status_label' IMMUTABLE");
+  await db.run("CREATE FUNCTION bump(n i64, by i64 DEFAULT 1) RETURNS i64 LANGUAGE internal AS 'int64_add'");
+  await db.run("CREATE TABLE orders (id i64 PRIMARY KEY, status order_status)");
+  await db.run("INSERT INTO orders VALUES (1, 'paid'), (2, 'new')");
+  const lines = [];
+  for (const r of await db.all("SELECT bump(id) AS a, bump(id, by => 10) AS b, status_label(status) AS c FROM orders ORDER BY id")) {
+    lines.push(\`\${r.a} | \${r.b} | \${r.c}\`);
+  }
+  for (const line of lines) console.log(line);
+  assert.deepEqual(lines, ["2 | 11 | order is paid", "3 | 12 | order is new"]);
+  console.log("host named kernels verified");
+} finally {
+  await db.close();
+}
+`
+                        : topic === "host-call-notation"
+                          ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -274,8 +298,8 @@ try {
   await db.close();
 }
 `
-                        : topic === "host-generic-functions"
-                          ? `import assert from "node:assert/strict";
+                          : topic === "host-generic-functions"
+                            ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -287,8 +311,8 @@ try {
   await db.close();
 }
 `
-                          : topic === "host-functions"
-                            ? `import assert from "node:assert/strict";
+                            : topic === "host-functions"
+                              ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -300,8 +324,8 @@ try {
   await db.close();
 }
 `
-                            : topic === "host-function-lanes"
-                              ? `import assert from "node:assert/strict";
+                              : topic === "host-function-lanes"
+                                ? `import assert from "node:assert/strict";
 import { createMemoryDatabase, EngineError } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -317,8 +341,8 @@ try {
   await db.close();
 }
 `
-                              : topic === "host-aggregates"
-                                ? `import assert from "node:assert/strict";
+                                : topic === "host-aggregates"
+                                  ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -335,7 +359,7 @@ try {
   await db.close();
 }
 `
-                                : 'await import("./example.ts");\n';
+                                  : 'await import("./example.ts");\n';
       writeFileSync(join(directory, "run.mjs"), launcher);
       // A leaked execution worker keeps the child alive and fails the timeout.
       const { stdout } = await run(process.execPath, ["run.mjs"], {

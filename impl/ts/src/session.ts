@@ -54,6 +54,7 @@ import { chargeHashKeys } from "./key_meter.ts";
 import type { TableStore } from "./storage.ts";
 import type { KeyBound } from "./pmap.ts";
 import type { Notifier, PendingEvent } from "./notify.ts";
+import { rexprCallsHostDef } from "./funcdef.ts";
 
 // ReadPin is a writable-CTE read pin (spec/design/writable-cte.md §2): the pre-statement snapshot of
 // each database domain a statement can read. A statement cannot attach or detach a database, so the
@@ -134,6 +135,10 @@ export class SessionState {
   // Whether session-local TEMPORARY-table DDL is permitted (spec/design/temp-tables.md §5); a denied
   // temp DDL is 42501. Resolved at construction from opts.allowTempDdl (defaulting to allowDdl's value).
   allowTempDdl: boolean;
+  // Whether a function definition may bind a host kernel (builtin-registration.md D12 item 5,
+  // session.md §5.3); resolved at construction from opts.allowHostKernels, defaulting to allowDdl's
+  // value.
+  allowHostKernels: boolean;
   // The per-session temp-table RESIDENT budget in BYTES (temp-tables.md §6); 0 ⇒ never spill.
   tempBuffers: number;
   // The per-session temp-table storage CEILING in BYTES (temp-tables.md §7); 0 ⇒ unlimited. An
@@ -195,6 +200,7 @@ export class SessionState {
     // Back-compat default-inheritance (temp-tables.md §5): an unset allowTempDdl takes allowDdl's
     // value, so a session configured before temp tables existed behaves as before.
     this.allowTempDdl = opts.allowTempDdl ?? this.allowDdl;
+    this.allowHostKernels = opts.allowHostKernels ?? this.allowDdl;
     this.tempBuffers = opts.tempBuffers ?? DEFAULT_TEMP_BUFFERS;
     this.maxTempStorageBytes = opts.maxTempStorageBytes ?? DEFAULT_MAX_TEMP_STORAGE_BYTES;
     this.tempCommitted = new Snapshot(environment);
@@ -235,6 +241,7 @@ export class SessionState {
     frozen.privileges = source.privileges;
     frozen.allowDdl = source.allowDdl;
     frozen.allowTempDdl = source.allowTempDdl;
+    frozen.allowHostKernels = source.allowHostKernels;
     frozen.tempBuffers = source.tempBuffers;
     frozen.maxTempStorageBytes = source.maxTempStorageBytes;
     frozen.tempCommitted = tempCommitted;
@@ -410,6 +417,11 @@ export class SessionState {
   setAllowTempDdl(allow: boolean): void {
     this.allowTempDdl = allow;
   }
+  // setAllowHostKernels sets whether a function definition may bind a host kernel
+  // (builtin-registration.md D12 item 5).
+  setAllowHostKernels(allow: boolean): void {
+    this.allowHostKernels = allow;
+  }
   // setTempBuffers sets the per-session temp-table resident budget in BYTES (temp-tables.md §6); 0 ⇒
   // never spill.
   setTempBuffers(bytes: number): void {
@@ -474,8 +486,8 @@ export function streamingScanEligible(plan: SelectPlan): boolean {
       !plan.distinct &&
       plan.distinctOn === 0 &&
       !projectsOnlyColumns(plan) &&
-      !(plan.filter !== null && exprCallsHostFunction(plan.filter)) &&
-      !plan.projections.some(exprCallsHostFunction)
+      !(plan.filter !== null && callsHostKernel(plan.filter)) &&
+      !plan.projections.some(callsHostKernel)
     );
   }
   if (plan.phys.pkOrdered)
@@ -1108,4 +1120,10 @@ export function isReservedScope(q: string | undefined): boolean {
 // temp-first funnels, and the case that gates off index-bound pushdown this slice (attached-databases.md §8).
 export function isAttachmentScope(q: string | undefined): boolean {
   return !isReservedScope(q);
+}
+
+// callsHostKernel reports whether e calls a host kernel: a preloaded host function's, or a function
+// definition's bound to one (funcdef.ts).
+function callsHostKernel(e: RExpr): boolean {
+  return exprCallsHostFunction(e) || rexprCallsHostDef(e);
 }

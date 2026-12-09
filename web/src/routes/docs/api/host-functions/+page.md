@@ -446,8 +446,8 @@ definition binding an application kernel needs the session's `allow_host_kernels
 `allow_ddl`; one binding a jed kernel (`AS 'int64_add'`) needs only `allow_ddl`. A file opens without
 its kernels, and a call of a function whose kernel is missing, or registered at another version, is
 `XX002`. A function registered with `RegisterFunction` has no kernel name SQL can use, so registering
-by name is the opt-in. See [Functions](../../sql/functions/) for the DDL. The Rust and TypeScript
-cores do not have this yet.
+by name is the opt-in. See [Functions](../../sql/functions/) for the DDL. Rust registers one with
+`builder.register_kernel(Kernel::new(…))` and TypeScript with `b.registerKernel({ … })`.
 
 <CodeTabs topic="host-named-kernels" />
 

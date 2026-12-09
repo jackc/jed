@@ -29,7 +29,7 @@ export function foldConstants(e: RExpr, env: EvalEnv): RExpr {
 
 // foldNode folds e itself, its children already folded.
 function foldNode(e: RExpr, env: EvalEnv): RExpr {
-  if (!foldAdmitted(e, env)) return e;
+  if (!foldAdmitted(e)) return e;
   if (foldOperandsConstant(e)) {
     let v: Value | null = null;
     const m = new Meter(FOLD_COST_LIMIT);
@@ -252,7 +252,7 @@ function pruneArms(e: RExpr): RExpr {
 }
 
 // foldAdmitted is the admitted interior node set (planner.md §3.7).
-function foldAdmitted(e: RExpr, env: EvalEnv): boolean {
+function foldAdmitted(e: RExpr): boolean {
   switch (e.kind) {
     case "cast":
     case "neg":
@@ -281,8 +281,7 @@ function foldAdmitted(e: RExpr, env: EvalEnv): boolean {
     case "hostFunc": {
       // A host function, host operator or registered host cast whose function is declared
       // immutable (planner.md §3.7, layout-classes.md §4).
-      const reg = env.exec.session.environment.hostFunctions();
-      return reg !== null && reg.functionAt(e.id).volatility === "immutable";
+      return e.fn.volatility === "immutable";
     }
     case "compositeCast":
       return hostIOCast(e);

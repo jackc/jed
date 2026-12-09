@@ -137,7 +137,7 @@ impl Engine {
     /// rejections a table check has, resolution in the `value` scope, a boolean result, and no host
     /// function.
     fn validate_domain_check(&self, d: &DomainType, def: &CheckDef) -> Result<()> {
-        reject_check_structure(&def.expr, self.session.env.functions())?;
+        reject_check_structure(&def.expr, self.host_registry())?;
         let table = domain_value_table(d, self.read_snap().default_collation());
         let scope = Scope::single(self, &table);
         let (node, ty) = resolve(
@@ -553,6 +553,12 @@ impl Engine {
                 &format!("{what} names it in its stored expression text"),
             ));
         }
+        if let Some(d) = self.read_snap().functions_naming_type(&old).first() {
+            return Err(rename_blocked(
+                &old,
+                &format!("function {} names it in its signature", d.display()),
+            ));
+        }
         let rename_use = |u: &mut Option<DomainUse>| {
             if let Some(u) = u
                 && u.name == old
@@ -794,6 +800,10 @@ impl Engine {
                 .with_detail(self.dependents_detail(&roots)));
             }
         }
+        // A function definition naming a domain depends on it (builtin-registration.md D12 item 3).
+        for n in &names {
+            self.drop_type_functions(n, dd.cascade)?;
+        }
         let deps: Vec<(ViewDepKind, String)> = names
             .iter()
             .map(|n| (ViewDepKind::Type, n.clone()))
@@ -819,7 +829,7 @@ fn rename_blocked(name: &str, why: &str) -> EngineError {
 
 /// `0A000` for a host function call in a domain check or default (domain.md §1, a follow-on).
 fn reject_domain_host_calls(node: &RExpr, engine: &Engine) -> Result<()> {
-    if collect_check_host_deps(node, engine.session.env.functions())?.is_empty() {
+    if collect_check_host_deps(node, engine.host_registry())?.is_empty() {
         Ok(())
     } else {
         Err(EngineError::new(

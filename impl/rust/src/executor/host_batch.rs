@@ -32,6 +32,8 @@ struct Slot {
     /// The function's registry id and a copy of its (trivially evaluable) argument nodes, so a
     /// prefetch can evaluate them without reaching back into the plan.
     id: usize,
+    /// The function's entry when it is a database's definition (`RExpr::HostFunc`'s `def`).
+    def: Option<std::sync::Arc<crate::extension::HostFunction>>,
     args: Vec<RExpr>,
     /// The call node's NULL handling and input collation (extensibility.md §4.2.4).
     strict: bool,
@@ -160,8 +162,10 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
             coll,
             generic,
             info,
+            def,
             ..
         } => {
+            let hf = e.host_entry(ext);
             // A zero-argument call is never prefetched: its kernel receives no columns, so it could
             // not learn the batch's row count. A call whose prepare failed fails at its first call,
             // which replay reaches.
@@ -169,7 +173,7 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
                 .as_ref()
                 .and_then(|i| i.prep.as_ref())
                 .is_some_and(|p| p.err.is_some());
-            if ext.function(*id).batchable()
+            if hf.batchable()
                 && !args.is_empty()
                 && !prepare_failed
                 && args.iter().all(trivially_evaluable)
@@ -177,13 +181,14 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
                 out.push(Slot {
                     node: e as *const RExpr as usize,
                     id: *id,
+                    def: def.clone(),
                     args: args.iter().map(clone_trivial).collect(),
                     strict: *strict,
                     coll: coll.as_deref().cloned(),
                     info: info.as_deref().cloned(),
                     arg_types: generic
                         .as_deref()
-                        .map_or_else(|| ext.function(*id).arg_types.clone(), |g| g.args.clone()),
+                        .map_or_else(|| hf.arg_types.clone(), |g| g.args.clone()),
                     base: Cell::new(0),
                     valid: Cell::new(0),
                     values: RefCell::new(Vec::new()),
@@ -313,7 +318,10 @@ fn prefetch<'r>(
     meter: &Meter,
 ) {
     let headroom = meter.headroom();
-    let hf = env.exec.session.env.functions().function(slot.id);
+    let hf = match &slot.def {
+        Some(d) => d.as_ref(),
+        None => env.exec.session.env.functions().function(slot.id),
+    };
     let mut n = (end - start).min(HOST_BATCH_ROWS);
     // Every replayed row charges at least the declared cost, so the kernel never runs on more rows
     // than the remaining budget could pay for, plus the one that trips it (§4.2.1).

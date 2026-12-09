@@ -149,6 +149,23 @@ impl EnvironmentBuilder {
         Ok(self)
     }
 
+    /// Register kernel `k`, which SQL binds functions to by its name (`CREATE FUNCTION … LANGUAGE
+    /// internal AS 'myapp.f'`, spec/design/builtin-registration.md D12). Only a kernel registered by
+    /// name is visible to SQL: a function registered with
+    /// [`register_function`](Self::register_function) has no kernel name. Defining a function over
+    /// a host kernel also needs the session capability `allow_host_kernels`
+    /// ([`SessionOptions`](crate::SessionOptions)).
+    ///
+    /// Fails with `22023` for a name that is not component-qualified (a non-empty component, a
+    /// dot, a non-empty local name: unqualified names are jed's engine kernels) or a negative cost;
+    /// `42710` when a kernel of the name is already registered; `42704` for an unknown type, family
+    /// or layout class in its contract; and `42P13` for an `"any"` result or a polymorphic result
+    /// with no polymorphic argument.
+    pub fn register_kernel(mut self, k: crate::kernel_registry::Kernel) -> Result<Self> {
+        Arc::make_mut(&mut self.contents.functions).register_kernel(k)?;
+        Ok(self)
+    }
+
     /// Register a host aggregate (spec/design/extensibility.md §4.2.3), callable from SQL by its name
     /// wherever a built-in aggregate may be called. A name may be overloaded across argument types.
     /// Fails with `42704` for an unknown argument, state or result type; `22023` for a negative cost,
@@ -380,6 +397,12 @@ impl Environment {
 
     /// The host scalar functions.
     pub(crate) fn functions(&self) -> &ExtensionRegistry {
+        &self.0.functions
+    }
+
+    /// The host scalar functions as their shared registry (a database's view of it with its
+    /// function definitions is cached against this, executor/funcdef.rs).
+    pub(crate) fn functions_arc(&self) -> &Arc<ExtensionRegistry> {
         &self.0.functions
     }
 

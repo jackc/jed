@@ -120,7 +120,7 @@ import { bpcharValue, textValue, type Value } from "./value.ts";
 // hostRegistryOf is the statement's frozen host registry (null when the environment registers no
 // host function or type).
 export function hostRegistryOf(scope: Scope): HostFunctions | null {
-  return scope.catalog.session.environment.hostFunctions();
+  return scope.catalog.hostRegistry();
 }
 
 // hostTypeNamed is the type entry SQL finds by name on the host-type path: a preloaded type, else a
@@ -193,6 +193,7 @@ export function hostCallNode(
     node: {
       kind: "hostFunc",
       id,
+      fn,
       name: label,
       args,
       result: fn.result,
@@ -228,6 +229,7 @@ export function genericHostCallNode(
     node: {
       kind: "hostFunc",
       id,
+      fn,
       name: label,
       args,
       result: sigOfResolved(result) ?? NO_SIG,
@@ -265,7 +267,7 @@ function engineKernelCallNode(
     carrier = fn.result;
   }
   const node = ENGINE_KERNEL_BINDERS.get(k.name)!(args, carrier);
-  const kreg: KernelBinding = { fn: id, label, op, hostResult };
+  const kreg: KernelBinding = { fn: id, label, op, hostResult, def: fn.def !== null };
   (node as { kreg?: KernelBinding }).kreg = kreg;
   return { node, type: sigResolved(fn.result) };
 }
@@ -282,7 +284,15 @@ export function hostCallId(node: RExpr): number | null {
 // a subquery body that calls one is not attempt-safe (cost.md §6.1); a non-volatile one is, as a
 // non-volatile built-in is (builtin-registration.md §3.3 item 4).
 export function noteHostCall(params: ParamTypes | null, reg: HostFunctions, id: number): void {
-  if (params !== null && reg.functionAt(id).volatility === "volatile") params.attemptUnsafe = true;
+  if (params === null) return;
+  const fn = reg.functionAt(id);
+  if (fn.volatility === "volatile") params.attemptUnsafe = true;
+  if (fn.def !== null && fn.volatility !== "immutable") {
+    // A database's function is a built-in's peer: one not immutable keeps its call out of an index
+    // or generation expression by PostgreSQL's rule (42P17), where a preloaded host function's own
+    // rule speaks (collectHostDeps).
+    params.nonimmutable = true;
+  }
 }
 
 // hostCastNode wraps arg in the registered cast's function call, which is strict whatever the

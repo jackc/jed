@@ -736,6 +736,21 @@ fn parse_allow_ddl_directive(rest: &str) -> Option<bool> {
     }
 }
 
+/// Parse a `# allow_host_kernels: on|off` directive body (session.md §5.3, builtin-registration.md
+/// D12 item 5): whether CREATE FUNCTION may bind a host kernel for the next record; per-record, reset
+/// after.
+fn parse_allow_host_kernels_directive(rest: &str) -> Option<bool> {
+    let v = rest
+        .trim_start()
+        .strip_prefix("allow_host_kernels:")?
+        .trim();
+    match v.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" => Some(true),
+        "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// Parse a `# allow_temp_ddl: on|off` directive body (spec/design/temp-tables.md §5): whether
 /// session-local temporary-table DDL is permitted for the next record. The temp-scoped split of
 /// `allow_ddl`; per-record, reset after.
@@ -1157,6 +1172,7 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
     let mut pending_revokes: Vec<(jed::PrivilegeSet, String)> = Vec::new();
     let mut pending_allow_ddl: Option<bool> = None;
     let mut pending_allow_temp_ddl: Option<bool> = None;
+    let mut pending_allow_host_kernels: Option<bool> = None;
     let mut pending_scalar_bytes: Option<i64> = None;
     let mut pending_query_memory: Option<i64> = None;
     let mut record_ordinal = 0usize;
@@ -1273,6 +1289,8 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
                 pending_allow_ddl = Some(a);
             } else if let Some(a) = parse_allow_temp_ddl_directive(rest) {
                 pending_allow_temp_ddl = Some(a);
+            } else if let Some(a) = parse_allow_host_kernels_directive(rest) {
+                pending_allow_host_kernels = Some(a);
             } else if let Some(n) = rest
                 .trim_start()
                 .strip_prefix("max_scalar_bytes:")
@@ -1395,6 +1413,11 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
         // set it back to permissive, so it decorates only its record.
         if let Some(a) = pending_allow_temp_ddl.take() {
             sess.set_allow_temp_ddl(a);
+        }
+        // `# allow_host_kernels:` overrides the host-kernel gate (session.md §5.3,
+        // builtin-registration.md D12 item 5) for its record only.
+        if let Some(a) = pending_allow_host_kernels.take() {
+            sess.set_allow_host_kernels(a);
         }
         sess.set_max_scalar_bytes(pending_scalar_bytes.take().unwrap_or(0));
         // `# max_query_memory_bytes:` (memory.md §2) decorates only its record; absent ⇒ unlimited,
@@ -1557,6 +1580,7 @@ fn rebaseline_file(text: &str, explain_too: bool) -> Option<String> {
     let mut pending_revokes: Vec<(jed::PrivilegeSet, String)> = Vec::new();
     let mut pending_allow_ddl: Option<bool> = None;
     let mut pending_allow_temp_ddl: Option<bool> = None;
+    let mut pending_allow_host_kernels: Option<bool> = None;
     let mut changed = false;
     let mut i = 0;
     while i < out.len() {
@@ -1612,6 +1636,8 @@ fn rebaseline_file(text: &str, explain_too: bool) -> Option<String> {
                 pending_allow_ddl = Some(a);
             } else if let Some(a) = parse_allow_temp_ddl_directive(rest) {
                 pending_allow_temp_ddl = Some(a);
+            } else if let Some(a) = parse_allow_host_kernels_directive(rest) {
+                pending_allow_host_kernels = Some(a);
             }
             i += 1;
             continue;
@@ -1645,6 +1671,11 @@ fn rebaseline_file(text: &str, explain_too: bool) -> Option<String> {
         }
         if let Some(a) = pending_allow_temp_ddl.take() {
             sess.set_allow_temp_ddl(a);
+        }
+        // `# allow_host_kernels:` overrides the host-kernel gate (session.md §5.3,
+        // builtin-registration.md D12 item 5) for its record only.
+        if let Some(a) = pending_allow_host_kernels.take() {
+            sess.set_allow_host_kernels(a);
         }
         let params = std::mem::take(&mut pending_params);
         let mut parts = trimmed.split_whitespace();

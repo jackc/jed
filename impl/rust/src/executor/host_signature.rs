@@ -127,7 +127,7 @@ fn polymorphic_slot_name(k: GenSlotKind) -> &'static str {
 }
 
 /// The polymorphic slot kind a pseudo-type name spells; `None` for any other name.
-fn polymorphic_slot_kind(name: &str) -> Option<GenSlotKind> {
+pub(crate) fn polymorphic_slot_kind(name: &str) -> Option<GenSlotKind> {
     Some(match name {
         "anyelement" => GenSlotKind::AnyElement,
         "anyarray" => GenSlotKind::AnyArray,
@@ -217,7 +217,7 @@ pub(crate) fn hosts_resolved(hosts: &HostTypeRegistry, t: &SigType) -> ResolvedT
 /// Read one declared argument type of a host function: a type name (a built-in or host scalar, an
 /// array `T[]` of one, a built-in range type), a family slot (`family:integer`), or a polymorphic
 /// pseudo-type. An unknown name is 42704.
-fn parse_host_slot(hosts: &HostTypeRegistry, d: &DeclaredType) -> Result<GenSlot> {
+pub(crate) fn parse_host_slot(hosts: &HostTypeRegistry, d: &DeclaredType) -> Result<GenSlot> {
     let name = match d {
         DeclaredType::Scalar(s) => return Ok(GenSlot::exact(SigType::Scalar(*s))),
         DeclaredType::Named(n) => n.as_str(),
@@ -285,7 +285,7 @@ fn container_type(hosts: &HostTypeRegistry, name: &str) -> Result<Option<Resolve
 /// Read a host function's declared result against its slots: a fixed type, `promoted`,
 /// `same_as_input[:N]`, or a polymorphic pseudo-type. A rule the slots cannot decide is 42P13, as
 /// PostgreSQL's CREATE FUNCTION rejects a polymorphic result with no polymorphic argument.
-fn parse_host_result(
+pub(crate) fn parse_host_result(
     hosts: &HostTypeRegistry,
     func: &str,
     d: &DeclaredType,
@@ -1268,6 +1268,10 @@ pub(crate) fn generic_host_call_node(
             generic: Some(Box::new(call)),
             call_sigs: None,
             info: Some(Box::new(info)),
+            def: f
+                .def
+                .as_ref()
+                .map(|_| std::sync::Arc::clone(registry.function_arc(id))),
         },
         result,
     )

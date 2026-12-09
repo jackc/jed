@@ -12,7 +12,7 @@ import { Engine, Environment, execute } from "../src/tooling.ts";
 import { catStatsBody } from "../src/catalog_tree.ts";
 import { crc32Ieee, loadEngine, statisticsColumnEntries, toImage } from "../src/format.ts";
 import { scalarT } from "../src/types.ts";
-import { boolValue, intValue, type Value } from "../src/value.ts";
+import { boolValue, intValue, render, type Value } from "../src/value.ts";
 import { specPath } from "./tomlmini.ts";
 import { bytesEqual, fillerBytesHex, fillerText } from "./util.ts";
 
@@ -1260,6 +1260,28 @@ function domainTableDB(): Engine {
   return db;
 }
 
+// functionTableDB exercises function definitions (format v76, catalog group 11, spec/fileformat/
+// format.md *Function entry*; builtin-registration.md D12): an unnamed-parameter definition over
+// int64_add, one with named parameters, a domain-typed parameter and a constant DEFAULT over
+// int32_add, and one with an expression DEFAULT over text_upper; the table uses the domain.
+function functionTableDB(): Engine {
+  const db = goldenDb();
+  run(db, "CREATE DOMAIN posint AS i32 CHECK (VALUE > 0)");
+  run(db, "CREATE FUNCTION my_add(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'");
+  run(
+    db,
+    "CREATE FUNCTION dbl(a posint, b i32 DEFAULT 1) RETURNS i32 LANGUAGE internal AS 'int32_add'",
+  );
+  run(
+    db,
+    "CREATE FUNCTION shout(s text DEFAULT 'x' || 'y') RETURNS text LANGUAGE internal AS 'text_upper' IMMUTABLE",
+  );
+  run(db, "CREATE TABLE t (id i32 PRIMARY KEY, n posint)");
+  run(db, "INSERT INTO t VALUES (1, 2)");
+  run(db, "INSERT INTO t VALUES (2, NULL)");
+  return db;
+}
+
 // bpcharTableDB: v60 bpchar (spec/design/bpchar.md §8): a char(4) PRIMARY KEY (the key strips the
 // padding, the row keeps it), a char(3) column, an unbounded bpchar, a char(2)[] and a composite with
 // a char(3) field. Must match spec/fileformat/verify.rb's BPCHAR_TABLE.
@@ -1646,6 +1668,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "composite_key_table.jed", build: compositeKeyTableDB },
     { name: "enum_table.jed", build: enumTableDB },
     { name: "domain_table.jed", build: domainTableDB },
+    { name: "function_table.jed", build: functionTableDB },
     { name: "array_typmod_table.jed", build: arrayTypmodTableDB },
     { name: "bpchar_table.jed", build: bpcharTableDB },
     { name: "time_table.jed", build: timeTableDB },
@@ -1756,6 +1779,7 @@ test("read goldens reproduces rows", () => {
     { name: "serial_table.jed", build: serialTableDB, table: "t" },
     { name: "identity_table.jed", build: identityTableDB, table: "t" },
     { name: "view_table.jed", build: viewTableDB, table: "t" },
+    { name: "function_table.jed", build: functionTableDB, table: "t" },
     { name: "time_table.jed", build: timeTableDB, table: "t" },
     { name: "time_table.jed", build: timeTableDB, table: "v" },
     { name: "matview_table.jed", build: matviewTableDB, table: "mv" },
@@ -2295,6 +2319,45 @@ test("domain entry corruption is rejected", () => {
   }
   // The unpatched fixture still loads, so each rejection is the patch's doing.
   loadEngine(patchedDomainImage(POSINT_ENTRY, []), GOLDEN_ENV);
+});
+
+// The my_add(i64,i64) function entry body in function_table.jed (format.md *Function entry*): name,
+// two unnamed i64 parameters (flags 0), result i64, kernel int64_add, version 0.
+const MY_ADD_ENTRY = Uint8Array.from(
+  ascii(
+    "\x00\x06my_add\x00\x02\x00\x00\x03i64\x00\x00\x03i64\x00\x03i64\x00\x09int64_add\x00\x00\x00\x00",
+  ),
+);
+
+// function_table.jed with `patch` applied to the my_add entry's bytes, the page checksum refreshed.
+function patchedFunctionImage(patch: [number, number][]): Uint8Array {
+  const image = fixture("function_table.jed");
+  const at = findBytes(image, MY_ADD_ENTRY);
+  for (const [offset, byte] of patch) image[at + offset] = byte;
+  refreshPageCrc(image, at);
+  return image;
+}
+
+// A corrupt function entry is XX001 at load: unknown flag bits, a body that ends early, a key that is
+// not the definition's, or a type no catalog names.
+test("function entry corruption is rejected", () => {
+  const cases: [string, [number, number][]][] = [
+    ["an unknown parameter flag", [[12, 0x08]]],
+    ["a parameter name flag with no name", [[12, 0x02]]],
+    ["a parameter count past the body", [[11, 0x09]]],
+    ["a key that is not the definition's", [[4, 0x78]]],
+    ["an unknown parameter type", [[15, 0x78]]],
+  ];
+  for (const [what, patch] of cases) {
+    assert.throws(
+      () => loadEngine(patchedFunctionImage(patch), GOLDEN_ENV),
+      (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
+      what,
+    );
+  }
+  const e = loadEngine(patchedFunctionImage([]), GOLDEN_ENV);
+  const got = rows(e, "SELECT my_add(1, 2), dbl(2), shout()").map((r) => r.map(render).join("|"));
+  assert.deepEqual(got, ["3|3|XY"]);
 });
 
 // A stored enum value whose sort key names no label of its type is XX001 when it is read

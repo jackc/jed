@@ -191,7 +191,7 @@ impl Engine {
             .generated
             .as_ref()
             .expect("admit_generated_expr on a generated column");
-        reject_generated_structure(&ge.expr, self.session.env.functions())?;
+        reject_generated_structure(&ge.expr, self.host_registry())?;
         let raw = raw_generated_table(table);
         let scope = Scope::single(self, &raw);
         let mut pt = ParamTypes::for_index();
@@ -239,7 +239,7 @@ impl Engine {
         }
         // A virtual column may use no user-defined function or type (§2.3 step 5).
         if is_virtual(col) {
-            if rexpr_calls_host(&node) {
+            if rexpr_calls_host(&node) || rexpr_calls_func_def(&node) {
                 return Err(EngineError::new(
                     SqlState::FeatureNotSupported,
                     "generation expression uses user-defined function",

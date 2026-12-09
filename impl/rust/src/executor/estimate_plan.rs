@@ -577,6 +577,9 @@ impl Engine {
                     .count()
                     .min(MAX_ESTIMATE as usize) as i64;
             }
+            SrfKind::JedFunctions => {
+                return snap.function_count().min(MAX_ESTIMATE as usize) as i64;
+            }
             SrfKind::JedTypeFields => {
                 return snap
                     .composite_types_sorted()

@@ -20,6 +20,7 @@ import {
 } from "../src/executor.ts";
 import { ioSteps, runAsync, runSync } from "../src/execution.ts";
 import { StmtRng } from "../src/seam.ts";
+import type { HostFuncEntry } from "../src/extension.ts";
 import { intValue, textValue, type Value } from "../src/value.ts";
 
 const integer = (value: bigint): RExpr => ({ kind: "constInt", value });
@@ -30,9 +31,11 @@ const add = (lhs: RExpr, rhs: RExpr): RExpr => ({
   lhs,
   rhs,
 });
-const host: RExpr = {
+// host's fn is the registered entry, which fixture() sets once the environment is built.
+const host: RExpr & { kind: "hostFunc" } = {
   kind: "hostFunc",
   id: 0,
+  fn: undefined as unknown as HostFuncEntry,
   name: "visit",
   args: [],
   result: "i64",
@@ -60,6 +63,7 @@ function fixture() {
     },
   });
   const engine = new Engine(builder.build());
+  host.fn = engine.session.environment.hostFunctions()!.functionAt(0);
   const values = new Map<
     QueryPlan,
     { name: string; value: Value; wait?: Promise<void>; error?: Error }

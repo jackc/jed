@@ -28,6 +28,8 @@ use crate::lexer::{lex, lex_with_positions};
 use crate::stack::outline;
 use crate::token::Token;
 
+mod funcdef;
+
 /// Maximum expression / subquery / set-operation **nesting depth** a statement may reach
 /// (spec/design/cost.md §7; CLAUDE.md §13). The §13 native-stack-safety gate for untrusted
 /// input: the recursive-descent parser and the resolve/eval walks recurse to a statement's
@@ -253,6 +255,17 @@ impl Parser {
             // precedent — composite.md §1).
             Some("create") if self.peek_keyword_at(1).as_deref() == Some("type") => {
                 Ok(Statement::CreateType(self.parse_create_type()?))
+            }
+            // CREATE [OR REPLACE] FUNCTION … LANGUAGE internal (builtin-registration.md D12):
+            // FUNCTION is recognized positionally.
+            Some("create") if self.at_create_function() => {
+                Ok(Statement::CreateFunction(self.parse_create_function()?))
+            }
+            Some("drop") if self.peek_keyword_at(1) == Some("function") => {
+                Ok(Statement::DropFunction(self.parse_drop_function()?))
+            }
+            Some("alter") if self.peek_keyword_at(1) == Some("function") => {
+                Ok(Statement::AlterFunction(self.parse_alter_function()?))
             }
             // CREATE / ALTER / DROP DOMAIN (domain.md §1) — DOMAIN is recognized positionally.
             Some("create") if self.peek_keyword_at(1).as_deref() == Some("domain") => {

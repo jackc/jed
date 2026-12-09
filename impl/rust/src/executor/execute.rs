@@ -300,6 +300,7 @@ impl Engine {
         // the rest so a `# allow_temp_ddl:` directive never leaks past its record. Default-inherit the
         // reset `allow_ddl = true`.
         self.session.allow_temp_ddl = true;
+        self.session.allow_host_kernels = true;
     }
 
     /// Read-only access to the default session's authorization envelope (§5.3).
@@ -328,6 +329,17 @@ impl Engine {
     /// Whether session-local temporary-table DDL is permitted on the default session.
     pub fn allow_temp_ddl(&self) -> bool {
         self.session.allow_temp_ddl
+    }
+
+    /// Set whether a function definition may bind a host kernel on the default session
+    /// (builtin-registration.md D12 item 5).
+    pub fn set_allow_host_kernels(&mut self, allow: bool) {
+        self.session.allow_host_kernels = allow;
+    }
+
+    /// Whether a function definition may bind a host kernel on the default session.
+    pub fn allow_host_kernels(&self) -> bool {
+        self.session.allow_host_kernels
     }
 
     /// Set the default session's temp-table RESIDENT budget in **bytes** (spec/design/temp-tables.md

@@ -629,6 +629,17 @@ function parseAllowTempDdlDirective(line: string): boolean | null {
   return null;
 }
 
+// parseAllowHostKernelsDirective parses a `# allow_host_kernels: on|off` directive line (session.md
+// §5.3, builtin-registration.md D12 item 5): the host-kernel gate for the next record only.
+function parseAllowHostKernelsDirective(line: string): boolean | null {
+  const m = line.match(/^#\s*allow_host_kernels:\s*(\S+)/);
+  if (!m) return null;
+  const v = m[1]!.toLowerCase();
+  if (v === "on" || v === "true" || v === "yes") return true;
+  if (v === "off" || v === "false" || v === "no") return false;
+  return null;
+}
+
 // parseWorkMemDirective parses a `# work_mem: N` directive line (spec/design/spill.md §3): the
 // work-memory budget in bytes (0 ⇒ unlimited, never spill) the next record runs under. It overrides
 // JED_CONFORMANCE_WORK_MEM, so a record whose result depends on when operators spill (a query-memory
@@ -1036,6 +1047,7 @@ async function runFile(text: string, disk: boolean): Promise<void> {
     const pendingRevokes: PrivDelta[] = [];
     let pendingAllowDdl: boolean | null = null;
     let pendingAllowTempDdl: boolean | null = null;
+    let pendingAllowHostKernels: boolean | null = null;
     let pendingScalarBytes: bigint | null = null;
     let pendingQueryMemory: bigint | null = null;
     let recordOrdinal = 0;
@@ -1139,6 +1151,7 @@ async function runFile(text: string, disk: boolean): Promise<void> {
         const rv = parseRevokeDirective(line);
         const ad = parseAllowDdlDirective(line);
         const atd = parseAllowTempDdlDirective(line);
+        const ahk = parseAllowHostKernelsDirective(line);
         const sb = /^#\s*max_scalar_bytes:/.test(line)
           ? parseMaxCostDirective(line.replace("max_scalar_bytes:", "max_cost:"))
           : null;
@@ -1171,6 +1184,8 @@ async function runFile(text: string, disk: boolean): Promise<void> {
           pendingAllowDdl = ad;
         } else if (atd !== null) {
           pendingAllowTempDdl = atd;
+        } else if (ahk !== null) {
+          pendingAllowHostKernels = ahk;
         } else if (sb !== null) {
           pendingScalarBytes = sb;
         } else if (qm !== null) {
@@ -1296,11 +1311,15 @@ async function runFile(text: string, disk: boolean): Promise<void> {
       // `# allow_temp_ddl:` overrides the temp-DDL gate (temp-tables.md §5); resetPrivileges above set
       // it back to permissive, so it decorates only its record.
       if (pendingAllowTempDdl !== null) db.setAllowTempDdl(pendingAllowTempDdl);
+      // `# allow_host_kernels:` overrides the host-kernel gate (session.md §5.3,
+      // builtin-registration.md D12 item 5) for its record only.
+      if (pendingAllowHostKernels !== null) db.setAllowHostKernels(pendingAllowHostKernels);
       pendingDefaultPrivileges = null;
       pendingGrants.length = 0;
       pendingRevokes.length = 0;
       pendingAllowDdl = null;
       pendingAllowTempDdl = null;
+      pendingAllowHostKernels = null;
       db.setMaxScalarBytes(pendingScalarBytes ?? 0n);
       pendingScalarBytes = null;
       // `# max_query_memory_bytes:` (memory.md §2) decorates only its record; absent ⇒ unlimited, or

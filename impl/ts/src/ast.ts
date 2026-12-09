@@ -917,6 +917,49 @@ export type DropDomain = {
   cascade: boolean;
 };
 
+// FuncParamDecl is one declared parameter of CREATE FUNCTION, or one argument type of a function
+// reference (builtin-registration.md D12, grammar.md §62).
+export type FuncParamDecl = {
+  name: string;
+  typeName: string;
+  array: boolean;
+  typeLoc?: SrcLoc;
+  variadic: boolean;
+  default: DefaultDef | null;
+};
+
+// CreateFunction is `CREATE [OR REPLACE] FUNCTION name(params) RETURNS type LANGUAGE internal AS
+// 'kernel' [options]` (builtin-registration.md D12 item 2). The restated facts are null when omitted
+// (the kernel's).
+export type CreateFunction = {
+  kind: "createFunction";
+  name: string;
+  orReplace: boolean;
+  params: FuncParamDecl[];
+  result: string;
+  resultArray: boolean;
+  resultLoc?: SrcLoc;
+  kernel: string;
+  volatility: "immutable" | "stable" | "volatile" | null;
+  strict: boolean | null;
+  leakproof: boolean | null;
+  cost: bigint | null;
+};
+
+// FuncRef names a function: a name alone (hasArgs false), or a name and its argument types.
+export type FuncRef = { name: string; hasArgs: boolean; args: FuncParamDecl[] };
+
+// DropFunction is `DROP FUNCTION [IF EXISTS] ref [, …] [CASCADE | RESTRICT]`.
+export type DropFunction = {
+  kind: "dropFunction";
+  ifExists: boolean;
+  funcs: FuncRef[];
+  cascade: boolean;
+};
+
+// AlterFunction is `ALTER FUNCTION ref RENAME TO new_name`.
+export type AlterFunction = { kind: "alterFunction"; func: FuncRef; newName: string };
+
 // DropType is a `DROP TYPE [IF EXISTS] <name> [RESTRICT]` statement — remove a composite type
 // (spec/design/composite.md §7). RESTRICT (the default and only behavior this slice) fails with
 // 2BP01 if a table column or another composite type still references it; CASCADE is 0A000. A
@@ -1808,6 +1851,9 @@ export type Statement =
   | CreateDomain
   | AlterDomain
   | DropDomain
+  | CreateFunction
+  | DropFunction
+  | AlterFunction
   | CreateSequence
   | AlterSequence
   | AlterTable

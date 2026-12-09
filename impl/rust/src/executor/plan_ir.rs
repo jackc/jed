@@ -366,6 +366,9 @@ pub(crate) enum SrfKind {
     /// The `jed_matviews` catalog relation (introspection.md §5.5) — one row per materialized view
     /// of the qualified database, in ascending name byte order.
     JedMatviews,
+    /// The `jed_functions` catalog relation (introspection.md §5.6) — one row per function
+    /// definition of the qualified database, in catalog key order.
+    JedFunctions,
 }
 
 impl SrfKind {
@@ -384,6 +387,7 @@ impl SrfKind {
                 | SrfKind::JedTypeFields
                 | SrfKind::JedViews
                 | SrfKind::JedMatviews
+                | SrfKind::JedFunctions
         )
     }
 }

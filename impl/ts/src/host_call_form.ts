@@ -44,8 +44,9 @@ import {
 } from "./host_signature.ts";
 import { type HostSig, type HostTypeEntry, sigName } from "./host_type.ts";
 import { ownCallInfo } from "./host_typeinfo.ts";
-import type { ParamTypes, Scope } from "./scope.ts";
+import { ParamTypes, type Scope } from "./scope.ts";
 import type { Value } from "./value.ts";
+import { coerceDomainArgs, resolveFuncDefault } from "./funcdef.ts";
 
 // resolveCallNotation validates a host function's parameter names, defaults and VARIADIC marking at
 // registration (newHostFunction), as PostgreSQL's CREATE FUNCTION does: 42P13 for a name count that
@@ -138,7 +139,7 @@ export function resolveCallNotation(
 }
 
 // slotType is the type a concrete (exact or container) slot names.
-function slotType(sl: HostSlot): ResolvedType {
+export function slotType(sl: HostSlot): ResolvedType {
   return sl.ctype ?? sigResolved(sl.sig);
 }
 
@@ -184,6 +185,8 @@ export type HostCallForm = {
   // variadicKw marks a form taking the call's VARIADIC keyword: its last argument is the variadic
   // parameter's array (HostContext.variadic).
   variadicKw: boolean;
+  // file marks a form of a database's function definition (D1's file tier, funcdef.ts).
+  file?: boolean;
 };
 
 // formIdentity reports a form that passes the call's arguments to the parameters as written.
@@ -254,7 +257,9 @@ export function callForms(
     const fn = fns[id]!;
     if (fn.name !== name) continue;
     const form = callForm(fn, id, nargs, names, named, variadicKw);
-    if (form !== null) addCallForm(out, form);
+    if (form === null) continue;
+    form.file = reg.isFileTier(id);
+    addCallForm(out, form);
   }
   return out;
 }
@@ -381,7 +386,10 @@ function addCallForm(forms: HostCallForm[], form: HostCallForm): void {
   const key = formKeyOf(form);
   for (let k = 0; k < forms.length; k++) {
     if (formKeyOf(forms[k]!) !== key) continue;
-    if (form.nvargs > 0 && forms[k]!.nvargs === 0) {
+    if (form.file === true && forms[k]!.file !== true) {
+      // a database's definition is masked by a preloaded form it cannot be told apart from
+      // (builtin-registration.md D1, D12 item 4)
+    } else if (form.nvargs > 0 && forms[k]!.nvargs === 0) {
       // the earlier non-variadic form masks the spread
     } else if (form.nvargs === 0 && forms[k]!.nvargs > 0) {
       forms[k] = form;
@@ -490,6 +498,10 @@ function buildHostCall(
   if (formIdentity(form) || (fn.variadicAny && form.nvargs > 0)) {
     // The arguments are the parameters as declared, or a VARIADIC "any" spread, each its own
     // argument of its own type.
+    if (fn.def !== null && !fn.variadicAny) {
+      rargs = [...rargs];
+      coerceDomainArgs(scope, fn, rargs, params);
+    }
     if (call !== null) {
       return genericHostCallNode(reg, id, name, rargs, call.sigs, call.ctys, call.result);
     }
@@ -534,10 +546,23 @@ function buildHostCall(
       }
     }
   }
+  coerceDomainArgs(scope, fn, out, params);
   const firstDefault = arity - fn.defaults.length;
   for (let p = 0; p < arity; p++) {
     if (out[p] !== null) continue;
-    out[p] = valueToRExpr(fn.defaults[p - firstDefault]!);
+    if (fn.defaultExprs !== null) {
+      // A definition's DEFAULT expression, evaluated where the call omits the argument
+      // (builtin-registration.md D12 item 2): so DEFAULT now() reads the statement's clock.
+      out[p] = resolveFuncDefault(
+        scope,
+        fn,
+        p,
+        fn.defaultExprs[p - firstDefault]!,
+        params ?? new ParamTypes(),
+      );
+    } else {
+      out[p] = valueToRExpr(fn.defaults[p - firstDefault]!);
+    }
     if (sigs !== null) {
       sigs[p] = fn.argTypes[p]!;
       types![p] = slotType(signatureSlots(fn)[p]!);

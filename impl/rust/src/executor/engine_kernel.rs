@@ -28,6 +28,9 @@ pub(crate) struct KernelBinding {
     /// The declared result type when it is a host type: the node computes at the class's carrier
     /// and binds the value to it, with the type's own out-of-range error.
     pub(crate) host_result: Option<HostEntry>,
+    /// The call of a database's function definition (executor/funcdef.rs): its persisted uses
+    /// name the definition and record no host dependency.
+    pub(crate) def: bool,
 }
 
 /// The built-in node shape a kernel binds to.
@@ -156,6 +159,7 @@ pub(crate) fn engine_kernel_call_node(
         label: label.to_string(),
         op,
         host_result,
+        def: f.def.is_some(),
     });
     let binder = ENGINE_KERNEL_BINDERS
         .iter()

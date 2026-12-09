@@ -9,7 +9,8 @@ use crate::host_type::{CastContext, HostCastEntry, HostGistEntry};
 
 /// The statement's frozen host registry.
 pub(crate) fn host_registry<'a>(scope: &Scope<'a>) -> &'a ExtensionRegistry {
-    scope.catalog.session.env.functions()
+    // The database's function definitions follow the preloaded functions (executor/funcdef.rs).
+    scope.catalog.host_registry()
 }
 
 /// A resolved type as a host signature type, the type a registry entry (a host function's parameter
@@ -92,6 +93,10 @@ pub(crate) fn host_call_node(
             generic: None,
             call_sigs: None,
             info: None,
+            def: f
+                .def
+                .as_ref()
+                .map(|_| std::sync::Arc::clone(registry.function_arc(id))),
         },
         sig_resolved(registry, &f.result),
     )
@@ -126,8 +131,15 @@ fn host_operator_entry(
 /// body that calls one is not attempt-safe (cost.md §6.1); a non-volatile one is, as a non-volatile
 /// built-in is (builtin-registration.md §3.3 item 4).
 pub(crate) fn note_host_call(params: &mut ParamTypes, registry: &ExtensionRegistry, id: usize) {
-    if registry.function(id).volatility == crate::extension::Volatility::Volatile {
+    let f = registry.function(id);
+    if f.volatility == crate::extension::Volatility::Volatile {
         params.attempt_unsafe = true;
+    }
+    if f.def.is_some() && f.volatility != crate::extension::Volatility::Immutable {
+        // A database's function is a built-in's peer: one not immutable keeps its call out of an
+        // index or generation expression by PostgreSQL's rule (42P17), where a preloaded host
+        // function's own rule speaks (collect_host_deps).
+        params.nonimmutable = true;
     }
 }
 

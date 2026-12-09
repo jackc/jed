@@ -597,7 +597,7 @@ impl crate::cursor::RowStream for BufferedScan {
                         EmitMode::Project => ReadAhead::for_site(
                             None,
                             &self.plan.projections,
-                            self.engine.session.env.functions(),
+                            self.engine.host_registry(),
                         ),
                         EmitMode::Identity => None,
                     },
@@ -615,7 +615,7 @@ impl crate::cursor::RowStream for BufferedScan {
                     batch: match mode {
                         EmitMode::Project => HostBatch::for_exprs(
                             &self.plan.projections,
-                            self.engine.session.env.functions(),
+                            self.engine.host_registry(),
                         ),
                         EmitMode::Identity => None,
                     },
@@ -629,7 +629,7 @@ impl crate::cursor::RowStream for BufferedScan {
                     ahead: ReadAhead::for_site(
                         None,
                         &self.plan.projections,
-                        self.engine.session.env.functions(),
+                        self.engine.host_registry(),
                     ),
                 },
                 Emitter::Columnar {
