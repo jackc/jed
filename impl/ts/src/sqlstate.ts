@@ -93,6 +93,7 @@ export type SqlState =
   | "invalid_recursion" // 42P19 — {detail}
   | "undefined_parameter" // 42P02 — there is no parameter ${index}
   | "invalid_object_definition" // 42P17 — functions in index expression must be marked IMMUTABLE
+  | "invalid_function_definition" // 42P13 — {detail}
   | "invalid_column_definition" // 42611 — cannot specify USING when altering type of generated column
   | "windowing_error" // 42P20 — {detail}
   | "collation_mismatch" // 42P21 — collation mismatch between explicit collations {left} and {right}
@@ -210,6 +211,7 @@ const CODES: Record<SqlState, string> = {
   invalid_recursion: "42P19",
   undefined_parameter: "42P02",
   invalid_object_definition: "42P17",
+  invalid_function_definition: "42P13",
   invalid_column_definition: "42611",
   windowing_error: "42P20",
   collation_mismatch: "42P21",
@@ -343,6 +345,7 @@ export const ERRORS: readonly ErrorDesc[] = [
   { code: "42P19", name: "invalid_recursion", class: "syntax error or access rule violation" },
   { code: "42P02", name: "undefined_parameter", class: "syntax error or access rule violation" },
   { code: "42P17", name: "invalid_object_definition", class: "syntax error or access rule violation" },
+  { code: "42P13", name: "invalid_function_definition", class: "syntax error or access rule violation" },
   { code: "42611", name: "invalid_column_definition", class: "syntax error or access rule violation" },
   { code: "42P20", name: "windowing_error", class: "syntax error or access rule violation" },
   { code: "42P21", name: "collation_mismatch", class: "syntax error or access rule violation" },

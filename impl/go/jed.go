@@ -358,6 +358,8 @@ var supportedCapabilities = []string{
 	// column descends the resident R-tree to candidate rows; the predicate stays the residual filter
 	// (same rows as the full scan, lower cost — spec/design/gist.md §5).
 	"query.gist_scan",
+	// GiST range bounds through a catalog commutator (builtin-registration.md §3.3 item 6).
+	"query.gist_commuted",
 	// GiST scalar `=` bounded scan (spec/design/gist.md §6): a `scalar_col = const` against a
 	// GiST-indexed fixed-width scalar column descends the resident R-tree to candidate rows; the
 	// `=` predicate stays the residual filter. The fallback bound — a PK/B-tree column wins.
@@ -791,6 +793,8 @@ var supportedCapabilities = []string{
 	"host.constant_folding",
 	// Declared traps / preserves_equality on host code (builtin-registration.md §3.3 item 1).
 	"host.planner_facts",
+	// Declared selectivity, cost and commutator facts on host operators (§3.3 items 5, 6).
+	"host.operator_facts",
 	"host.comparison_casts",
 	"host.typmods",
 	// Host lane kernels (extensibility.md §4.2.1 "Lane kernels").

@@ -1,6 +1,7 @@
 # GiST over the HOST types inet and cidr — the jed-only half (spec/design/host-types.md §7): EXPLAIN
 # pins that each of inet_ops' five operators bounds the scan by descending the tree, and that an
-# operator the opclass does not list, a commuted `const OP col`, or a non-constant operand does not;
+# operator the opclass does not list or a non-constant operand does not (the commuted `const OP col`,
+# bounded through a declared commutator, is in host_operator_facts_jed.test);
 # and the opclass-name rules of CREATE INDEX. Cross-core-checked, not oracle-checked (EXPLAIN, and
 # jed accepting the opclass name's omission, are jed's own).
 # requires: host.types, host.operators, host.gist_opclass, ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.secondary_index, ddl.exclusion_constraint, query.gist_scan, query.explain, dml.explain, dml.update, dml.delete, ddl.gist_partial_index, types.range, types.boolean, func.range_constructors, func.range_operators, query.logical_connectives, query.aggregates, dml.insert, dml.insert_select, query.select, query.where_eq, types.i32
@@ -115,28 +116,8 @@ Full scan; touched=2
 800
 804
 
-# The commuted form is a follow-on (host-types.md §12): a full scan.
-query ITTII nosort
-EXPLAIN SELECT id FROM hosts WHERE '10.5.0.0/16' >> addr
-----
-0
-Filter
-conjuncts=1
-267
-1871
-1
-Scan hosts
-Full scan; touched=2
-800
-804
-
 query I nosort
 SELECT count(*) FROM hosts WHERE addr << '10.5.0.0/16'
-----
-3
-
-query I nosort
-SELECT count(*) FROM hosts WHERE '10.5.0.0/16' >> addr
 ----
 3
 

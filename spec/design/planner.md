@@ -93,7 +93,10 @@ and **stable-sorted** by a two-part key, ascending:
    ([cost.md](cost.md) "Subqueries"); an uncorrelated subquery does not count, since it runs once;
 2. the conjunct's estimated `operator_eval` count for one evaluation, the estimator's `nodes(c)`
    ([estimator.md](estimator.md) §8.2): every interior node, every short-circuit operand counted,
-   plus a folded `IN` list's values and a quantified comparison's known elements.
+   plus a folded `IN` list's values and a quantified comparison's known elements. A call of host
+   code counts its function's declared cost in place of its one node, as the meter charges it
+   ([builtin-registration.md §3.3 item 5](builtin-registration.md); corpus
+   `query/host_operator_facts_jed.test`).
 
 Ties keep source order, and an already-ordered chain is left exactly as written; a reordered chain is
 rebuilt left-deep. The key reads the resolved tree only, after constant folding (§3.7), and a

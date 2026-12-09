@@ -14,7 +14,8 @@
 > `host.gist_opclass`; corpus `suites/types/host_inet.test`, `suites/types/host_inet_jed.test`,
 > `suites/query/host_inet_gist.test`, `suites/query/host_inet_gist_jed.test`, the `layouts`
 > extension's `suites/types/host_layouts_jed.test`; NoREC relation
-> `gist_host` (`addr OP Q` through `inet_ops` against the commuted full-scan spelling).
+> `gist_host` (`addr OP Q` and the commuted `Q OP' addr` through `inet_ops` against the `addr + 0`
+> full-scan spelling).
 
 ## 1. The decisions this slice takes
 
@@ -776,7 +777,23 @@ operator matches" are as written there. The overloadable symbols are carried as 
 
 | | Go | Rust | TS |
 |---|---|---|---|
-| register | `EnvironmentBuilder.RegisterOperator(symbol, function, left, right)` | `register_operator(symbol, function, left, right)` | `registerOperator({ symbol, function, left, right })` |
+| register | `EnvironmentBuilder.RegisterOperator(NewHostOperator(symbol, function, left, right))` | `register_operator(symbol, function, left, right)` | `registerOperator({ symbol, function, left, right })` |
+| commutator | `HostOperator.WithCommutator(symbol)` | — (port pending) | — (port pending) |
+| negator | `HostOperator.WithNegator(symbol)` | — (port pending) | — (port pending) |
+| selectivity class | `HostOperator.WithSelectivity(SelectivityMatch \| SelectivityMatching \| SelectivityOpaque)` | — (port pending) | — (port pending) |
+
+An operator may declare PostgreSQL's planner facts ([builtin-registration.md §3.3 items 5, 6](builtin-registration.md)):
+a **commutator** (the operator over (right, left) with `a OP b = b COM a`), read so a GiST bound
+serves `q SYMBOL col` as `col COM q` (§7.2); a **negator** (the boolean operator over (left, right)
+with `NOT (a OP b) = a NEG b`), recorded for the planner; and a **selectivity class** for the
+estimate of `a OP b` (default `opaque`). They are validated at registration as CREATE OPERATOR
+validates them, without shell operators: a named commutator must already be registered over
+(right, left), unless it is the operator itself over one type, and a named negator over (left,
+right), not the operator itself, both boolean; registering the later of a pair links both, so only
+the later declares it. A missing operator is `42883`; an operator as its own negator, a negator or
+non-opaque class on a non-boolean operator, and a target already linked to another operator are
+`42P13`; an unknown class is `22023`. jed trusts a declaration: a false commutator can make a GiST
+scan miss rows, as a wrong opclass can.
 
 ### 6.1 Symbols with no built-in meaning: `<<=`, `>>=` and the rest
 
@@ -882,8 +899,10 @@ uncast, and `q` is a constant or parameter as [gin.md §6](gin.md) defines one. 
 the resident tree with `consistent`, fetches candidates in storage-key order, and rechecks the full
 `WHERE`. It serves `SELECT` and GiST-bounded `UPDATE`/`DELETE`, partial GiST indexes (§5.1 of
 gist.md), and a multi-column GiST index whose every column is constrained (gist.md §5.2, a host
-component counting as accelerable). The commuted form `q SYMBOL col`, the join-sibling query
-(gist.md §6.1) and `EXCLUDE` are follow-ons. A GiST bound ranks as range_ops does
+component counting as accelerable). The commuted form `q SYMBOL col` takes the bound when the
+operator declares a commutator `COM` (§6) that the opclass lists for `q`'s type, read as `col COM q`
+(`'10.0.0.0/8'::inet >> addr` is `addr << '10.0.0.0/8'`). The join-sibling query (gist.md §6.1) and
+`EXCLUDE` are follow-ons. A GiST bound ranks as range_ops does
 ([cost.md §3](cost.md)); the scan charges the descent's `page_read` and `gist_descent`, and nothing
 for the host routines (§10). The estimator gives a host GiST bound the `matching` access class
 ([estimator.md §7](estimator.md)) — the class it gives a range `&&`.
@@ -1235,7 +1254,7 @@ type. This doc describes what is built and is edited as each step of that design
   `set_masklen('10.0.0.0/8', 16)` (an `i64` constant for the `i32` slot) is `42883`, where
   PostgreSQL selects `set_masklen(inet, integer)`.
 - A host GIN opclass.
-- `EXCLUDE` with a host operator; the commuted `q SYMBOL col` and join-sibling GiST bounds.
+- `EXCLUDE` with a host operator; the join-sibling GiST bound.
 - Built-in opclass names in `CREATE INDEX`.
 - A declared per-type cost for input/output; the §9 cost-admission gate for host types.
 - Separate storage and semantic versions, so a semantic bump invalidates indexes but not values.

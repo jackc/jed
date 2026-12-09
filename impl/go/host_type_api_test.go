@@ -134,7 +134,7 @@ func TestHostTypeRegistrationErrors(t *testing.T) {
 		{"+", "i32_add", "i32", "i32", "42723"},
 		{"@>", "bytea_has", "bytea", "bytea", ""},
 	} {
-		if got := stateOf(b.RegisterOperator(c.sym, c.fn, c.l, c.r)); got != c.want {
+		if got := stateOf(b.RegisterOperator(jed.NewHostOperator(c.sym, c.fn, c.l, c.r))); got != c.want {
 			t.Errorf("RegisterOperator(%s, %s, %s, %s): got %s, want %s", c.sym, c.fn, c.l, c.r, got, c.want)
 		}
 	}

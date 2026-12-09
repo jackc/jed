@@ -37,6 +37,13 @@ export interface OperatorDesc {
   traps: boolean;
   // With traps = false: equal arguments give equal results (functions.md §15).
   preservesEquality: boolean;
+  // The commutator symbol (PostgreSQL's COMMUTATOR): `a op b` is `b commutator a`. "" = none.
+  commutator: string;
+  // The negator symbol (PostgreSQL's NEGATOR): `NOT (a op b)` is `a negator b` for non-NULL
+  // operands. "" = none.
+  negator: string;
+  // The estimator selectivity class (estimator.md §4): "match" | "matching" | "opaque".
+  selectivity: string;
 }
 
 // Every operator in the catalog, in catalog order.
@@ -58,6 +65,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "and",
@@ -76,6 +86,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "not",
@@ -94,6 +107,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "eq",
@@ -113,6 +129,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "=",
+    negator: "<>",
+    selectivity: "opaque",
   },
   {
     name: "ne",
@@ -132,6 +151,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<>",
+    negator: "=",
+    selectivity: "opaque",
   },
   {
     name: "lt",
@@ -151,6 +173,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">",
+    negator: ">=",
+    selectivity: "opaque",
   },
   {
     name: "gt",
@@ -170,6 +195,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<",
+    negator: "<=",
+    selectivity: "opaque",
   },
   {
     name: "le",
@@ -189,6 +217,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">=",
+    negator: ">",
+    selectivity: "opaque",
   },
   {
     name: "ge",
@@ -208,6 +239,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<=",
+    negator: "<",
+    selectivity: "opaque",
   },
   {
     name: "is_distinct_from",
@@ -226,6 +260,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "is_not_distinct_from",
@@ -244,6 +281,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "eq",
@@ -263,6 +303,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "=",
+    negator: "<>",
+    selectivity: "opaque",
   },
   {
     name: "ne",
@@ -282,6 +325,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<>",
+    negator: "=",
+    selectivity: "opaque",
   },
   {
     name: "lt",
@@ -301,6 +347,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">",
+    negator: ">=",
+    selectivity: "opaque",
   },
   {
     name: "gt",
@@ -320,6 +369,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<",
+    negator: "<=",
+    selectivity: "opaque",
   },
   {
     name: "le",
@@ -339,6 +391,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">=",
+    negator: ">",
+    selectivity: "opaque",
   },
   {
     name: "ge",
@@ -358,6 +413,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<=",
+    negator: "<",
+    selectivity: "opaque",
   },
   {
     name: "is_distinct_from",
@@ -376,6 +434,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "is_not_distinct_from",
@@ -394,6 +455,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "like",
@@ -412,6 +476,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "match",
   },
   {
     name: "ilike",
@@ -430,6 +497,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "match",
   },
   {
     name: "regex_match",
@@ -449,6 +519,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "match",
   },
   {
     name: "regex_imatch",
@@ -468,6 +541,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "match",
   },
   {
     name: "eq",
@@ -487,6 +563,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "=",
+    negator: "<>",
+    selectivity: "opaque",
   },
   {
     name: "ne",
@@ -506,6 +585,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<>",
+    negator: "=",
+    selectivity: "opaque",
   },
   {
     name: "lt",
@@ -525,6 +607,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">",
+    negator: ">=",
+    selectivity: "opaque",
   },
   {
     name: "gt",
@@ -544,6 +629,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<",
+    negator: "<=",
+    selectivity: "opaque",
   },
   {
     name: "le",
@@ -563,6 +651,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">=",
+    negator: ">",
+    selectivity: "opaque",
   },
   {
     name: "ge",
@@ -582,6 +673,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<=",
+    negator: "<",
+    selectivity: "opaque",
   },
   {
     name: "is_distinct_from",
@@ -600,6 +694,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "is_not_distinct_from",
@@ -618,6 +715,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "eq",
@@ -637,6 +737,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "=",
+    negator: "<>",
+    selectivity: "opaque",
   },
   {
     name: "ne",
@@ -656,6 +759,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<>",
+    negator: "=",
+    selectivity: "opaque",
   },
   {
     name: "lt",
@@ -675,6 +781,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">",
+    negator: ">=",
+    selectivity: "opaque",
   },
   {
     name: "gt",
@@ -694,6 +803,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<",
+    negator: "<=",
+    selectivity: "opaque",
   },
   {
     name: "le",
@@ -713,6 +825,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">=",
+    negator: ">",
+    selectivity: "opaque",
   },
   {
     name: "ge",
@@ -732,6 +847,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<=",
+    negator: "<",
+    selectivity: "opaque",
   },
   {
     name: "is_distinct_from",
@@ -750,6 +868,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "is_not_distinct_from",
@@ -768,6 +889,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "eq",
@@ -787,6 +911,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "=",
+    negator: "<>",
+    selectivity: "opaque",
   },
   {
     name: "ne",
@@ -806,6 +933,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<>",
+    negator: "=",
+    selectivity: "opaque",
   },
   {
     name: "lt",
@@ -825,6 +955,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">",
+    negator: ">=",
+    selectivity: "opaque",
   },
   {
     name: "gt",
@@ -844,6 +977,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<",
+    negator: "<=",
+    selectivity: "opaque",
   },
   {
     name: "le",
@@ -863,6 +999,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">=",
+    negator: ">",
+    selectivity: "opaque",
   },
   {
     name: "ge",
@@ -882,6 +1021,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<=",
+    negator: "<",
+    selectivity: "opaque",
   },
   {
     name: "is_distinct_from",
@@ -900,6 +1042,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "is_not_distinct_from",
@@ -918,6 +1063,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "eq",
@@ -937,6 +1085,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "=",
+    negator: "<>",
+    selectivity: "opaque",
   },
   {
     name: "ne",
@@ -956,6 +1107,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<>",
+    negator: "=",
+    selectivity: "opaque",
   },
   {
     name: "lt",
@@ -975,6 +1129,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">",
+    negator: ">=",
+    selectivity: "opaque",
   },
   {
     name: "gt",
@@ -994,6 +1151,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<",
+    negator: "<=",
+    selectivity: "opaque",
   },
   {
     name: "le",
@@ -1013,6 +1173,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">=",
+    negator: ">",
+    selectivity: "opaque",
   },
   {
     name: "ge",
@@ -1032,6 +1195,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<=",
+    negator: "<",
+    selectivity: "opaque",
   },
   {
     name: "is_distinct_from",
@@ -1050,6 +1216,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "is_not_distinct_from",
@@ -1068,6 +1237,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "eq",
@@ -1087,6 +1259,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "=",
+    negator: "<>",
+    selectivity: "opaque",
   },
   {
     name: "ne",
@@ -1106,6 +1281,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<>",
+    negator: "=",
+    selectivity: "opaque",
   },
   {
     name: "lt",
@@ -1125,6 +1303,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">",
+    negator: ">=",
+    selectivity: "opaque",
   },
   {
     name: "gt",
@@ -1144,6 +1325,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<",
+    negator: "<=",
+    selectivity: "opaque",
   },
   {
     name: "le",
@@ -1163,6 +1347,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">=",
+    negator: ">",
+    selectivity: "opaque",
   },
   {
     name: "ge",
@@ -1182,6 +1369,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<=",
+    negator: "<",
+    selectivity: "opaque",
   },
   {
     name: "is_distinct_from",
@@ -1200,6 +1390,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "is_not_distinct_from",
@@ -1218,6 +1411,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "eq",
@@ -1237,6 +1433,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "=",
+    negator: "<>",
+    selectivity: "opaque",
   },
   {
     name: "ne",
@@ -1256,6 +1455,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<>",
+    negator: "=",
+    selectivity: "opaque",
   },
   {
     name: "lt",
@@ -1275,6 +1477,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">",
+    negator: ">=",
+    selectivity: "opaque",
   },
   {
     name: "gt",
@@ -1294,6 +1499,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<",
+    negator: "<=",
+    selectivity: "opaque",
   },
   {
     name: "le",
@@ -1313,6 +1521,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">=",
+    negator: ">",
+    selectivity: "opaque",
   },
   {
     name: "ge",
@@ -1332,6 +1543,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<=",
+    negator: "<",
+    selectivity: "opaque",
   },
   {
     name: "is_distinct_from",
@@ -1350,6 +1564,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "is_not_distinct_from",
@@ -1368,6 +1585,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "eq",
@@ -1387,6 +1607,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "=",
+    negator: "<>",
+    selectivity: "opaque",
   },
   {
     name: "ne",
@@ -1406,6 +1629,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<>",
+    negator: "=",
+    selectivity: "opaque",
   },
   {
     name: "lt",
@@ -1425,6 +1651,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">",
+    negator: ">=",
+    selectivity: "opaque",
   },
   {
     name: "gt",
@@ -1444,6 +1673,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<",
+    negator: "<=",
+    selectivity: "opaque",
   },
   {
     name: "le",
@@ -1463,6 +1695,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">=",
+    negator: ">",
+    selectivity: "opaque",
   },
   {
     name: "ge",
@@ -1482,6 +1717,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<=",
+    negator: "<",
+    selectivity: "opaque",
   },
   {
     name: "is_distinct_from",
@@ -1500,6 +1738,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "is_not_distinct_from",
@@ -1518,6 +1759,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "eq",
@@ -1537,6 +1781,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "=",
+    negator: "<>",
+    selectivity: "opaque",
   },
   {
     name: "ne",
@@ -1556,6 +1803,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<>",
+    negator: "=",
+    selectivity: "opaque",
   },
   {
     name: "lt",
@@ -1575,6 +1825,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">",
+    negator: ">=",
+    selectivity: "opaque",
   },
   {
     name: "gt",
@@ -1594,6 +1847,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<",
+    negator: "<=",
+    selectivity: "opaque",
   },
   {
     name: "le",
@@ -1613,6 +1869,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">=",
+    negator: ">",
+    selectivity: "opaque",
   },
   {
     name: "ge",
@@ -1632,6 +1891,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<=",
+    negator: "<",
+    selectivity: "opaque",
   },
   {
     name: "is_distinct_from",
@@ -1650,6 +1912,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "is_not_distinct_from",
@@ -1668,6 +1933,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "is_null",
@@ -1686,6 +1954,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "is_not_null",
@@ -1704,6 +1975,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "add",
@@ -1723,6 +1997,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sub",
@@ -1742,6 +2019,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "mul",
@@ -1761,6 +2041,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "div",
@@ -1780,6 +2063,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "mod",
@@ -1799,6 +2085,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "neg",
@@ -1818,6 +2107,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "add",
@@ -1837,6 +2129,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sub",
@@ -1856,6 +2151,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "mul",
@@ -1875,6 +2173,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "div",
@@ -1894,6 +2195,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "mod",
@@ -1913,6 +2217,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "neg",
@@ -1932,6 +2239,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "add",
@@ -1951,6 +2261,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sub",
@@ -1970,6 +2283,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "neg",
@@ -1989,6 +2305,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "add",
@@ -2008,6 +2327,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "add",
@@ -2027,6 +2349,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sub",
@@ -2046,6 +2371,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "add",
@@ -2065,6 +2393,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "add",
@@ -2084,6 +2415,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sub",
@@ -2103,6 +2437,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sub",
@@ -2122,6 +2459,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sub",
@@ -2141,6 +2481,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "mul",
@@ -2160,6 +2503,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "mul",
@@ -2179,6 +2525,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "mul",
@@ -2198,6 +2547,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "mul",
@@ -2217,6 +2569,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "div",
@@ -2236,6 +2591,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "div",
@@ -2255,6 +2613,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "add",
@@ -2274,6 +2635,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "add",
@@ -2293,6 +2657,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sub",
@@ -2312,6 +2679,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sub",
@@ -2331,6 +2701,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "add",
@@ -2350,6 +2723,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "add",
@@ -2369,6 +2745,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sub",
@@ -2388,6 +2767,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sub",
@@ -2407,6 +2789,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "add",
@@ -2426,6 +2811,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "add",
@@ -2445,6 +2833,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sub",
@@ -2464,6 +2855,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "add",
@@ -2483,6 +2877,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "add",
@@ -2502,6 +2899,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "add",
@@ -2521,6 +2921,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sub",
@@ -2540,6 +2943,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "mul",
@@ -2559,6 +2965,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "div",
@@ -2578,6 +2987,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "mod",
@@ -2597,6 +3009,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "neg",
@@ -2616,6 +3031,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "abs",
@@ -2634,6 +3052,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "abs",
@@ -2652,6 +3073,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "round",
@@ -2670,6 +3094,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "round",
@@ -2688,6 +3115,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "ceil",
@@ -2706,6 +3136,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "ceiling",
@@ -2724,6 +3157,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "floor",
@@ -2742,6 +3178,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "trunc",
@@ -2760,6 +3199,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "trunc",
@@ -2778,6 +3220,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "abs",
@@ -2796,6 +3241,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "ceil",
@@ -2814,6 +3262,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "ceiling",
@@ -2832,6 +3283,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "floor",
@@ -2850,6 +3304,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "trunc",
@@ -2868,6 +3325,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "round",
@@ -2886,6 +3346,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "round",
@@ -2904,6 +3367,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sqrt",
@@ -2922,6 +3388,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "exp",
@@ -2940,6 +3409,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "ln",
@@ -2958,6 +3430,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "log10",
@@ -2976,6 +3451,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "pow",
@@ -2994,6 +3472,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "power",
@@ -3012,6 +3493,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sqrt",
@@ -3030,6 +3514,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "exp",
@@ -3048,6 +3535,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "ln",
@@ -3066,6 +3556,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "log",
@@ -3084,6 +3577,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "log10",
@@ -3102,6 +3598,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "log",
@@ -3120,6 +3619,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "power",
@@ -3138,6 +3640,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "pow",
@@ -3156,6 +3661,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sin",
@@ -3174,6 +3682,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "cos",
@@ -3192,6 +3703,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "tan",
@@ -3210,6 +3724,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "cbrt",
@@ -3228,6 +3745,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "pi",
@@ -3246,6 +3766,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "radians",
@@ -3264,6 +3787,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "degrees",
@@ -3282,6 +3808,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "asin",
@@ -3300,6 +3829,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "acos",
@@ -3318,6 +3850,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "atan",
@@ -3336,6 +3871,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "atan2",
@@ -3354,6 +3892,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "cot",
@@ -3372,6 +3913,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sinh",
@@ -3390,6 +3934,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "cosh",
@@ -3408,6 +3955,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "tanh",
@@ -3426,6 +3976,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "asinh",
@@ -3444,6 +3997,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "acosh",
@@ -3462,6 +4018,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "atanh",
@@ -3480,6 +4039,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sign",
@@ -3498,6 +4060,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sign",
@@ -3516,6 +4081,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "factorial",
@@ -3534,6 +4102,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "scale",
@@ -3552,6 +4123,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "min_scale",
@@ -3570,6 +4144,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "trim_scale",
@@ -3588,6 +4165,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "make_interval",
@@ -3606,6 +4186,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "justify_hours",
@@ -3624,6 +4207,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "justify_days",
@@ -3642,6 +4228,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "justify_interval",
@@ -3660,6 +4249,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "age",
@@ -3678,6 +4270,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "age",
@@ -3696,6 +4291,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "age",
@@ -3714,6 +4312,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "age",
@@ -3732,6 +4333,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "make_timestamp",
@@ -3750,6 +4354,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "make_timestamptz",
@@ -3768,6 +4375,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "make_timestamptz",
@@ -3786,6 +4396,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "make_date",
@@ -3804,6 +4417,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "current_date",
@@ -3822,6 +4438,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "date_part",
@@ -3840,6 +4459,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "date_part",
@@ -3858,6 +4480,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "date_part",
@@ -3876,6 +4501,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "date_part",
@@ -3894,6 +4522,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "make_time",
@@ -3912,6 +4543,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "date_part",
@@ -3930,6 +4564,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "localtime",
@@ -3948,6 +4585,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "localtimestamp",
@@ -3966,6 +4606,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "to_char",
@@ -3984,6 +4627,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "to_char",
@@ -4002,6 +4648,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "to_char",
@@ -4020,6 +4669,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "to_char",
@@ -4038,6 +4690,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "to_char",
@@ -4056,6 +4711,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "to_char",
@@ -4074,6 +4732,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "to_timestamp",
@@ -4092,6 +4753,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "to_date",
@@ -4110,6 +4774,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "to_number",
@@ -4128,6 +4795,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "to_timestamp",
@@ -4146,6 +4816,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "uuid_extract_version",
@@ -4164,6 +4837,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "uuid_extract_timestamp",
@@ -4182,6 +4858,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "uuidv4",
@@ -4200,6 +4879,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "gen_random_uuid",
@@ -4218,6 +4900,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "uuidv7",
@@ -4236,6 +4921,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "uuidv7",
@@ -4254,6 +4942,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "now",
@@ -4272,6 +4963,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "clock_timestamp",
@@ -4290,6 +4984,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "nextval",
@@ -4308,6 +5005,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "currval",
@@ -4326,6 +5026,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "setval",
@@ -4344,6 +5047,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "setval",
@@ -4362,6 +5068,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "lastval",
@@ -4380,6 +5089,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "current_setting",
@@ -4398,6 +5110,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "current_setting",
@@ -4416,6 +5131,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "num_nulls",
@@ -4434,6 +5152,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "num_nonnulls",
@@ -4452,6 +5173,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_ndims",
@@ -4470,6 +5194,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_length",
@@ -4488,6 +5215,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_lower",
@@ -4506,6 +5236,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_upper",
@@ -4524,6 +5257,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "cardinality",
@@ -4542,6 +5278,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_dims",
@@ -4560,6 +5299,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_to_json",
@@ -4578,6 +5320,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_to_json",
@@ -4596,6 +5341,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_append",
@@ -4614,6 +5362,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_prepend",
@@ -4632,6 +5383,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_cat",
@@ -4650,6 +5404,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_remove",
@@ -4668,6 +5425,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_replace",
@@ -4686,6 +5446,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_position",
@@ -4704,6 +5467,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_position",
@@ -4722,6 +5488,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_positions",
@@ -4740,6 +5509,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_to_string",
@@ -4753,11 +5525,14 @@ export const OPERATORS: readonly OperatorDesc[] = [
     errors: ["42804", "54000"],
     argNames: [],
     argDefaults: [],
-    volatility: "immutable",
+    volatility: "stable",
     variadic: false,
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "array_to_string",
@@ -4771,11 +5546,14 @@ export const OPERATORS: readonly OperatorDesc[] = [
     errors: ["42804", "54000"],
     argNames: [],
     argDefaults: [],
-    volatility: "immutable",
+    volatility: "stable",
     variadic: false,
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "string_to_array",
@@ -4794,6 +5572,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "string_to_array",
@@ -4812,6 +5593,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "concat",
@@ -4831,6 +5615,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "concat",
@@ -4850,6 +5637,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "concat",
@@ -4869,6 +5659,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "concat",
@@ -4888,6 +5681,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "concat",
@@ -4907,6 +5703,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "contains",
@@ -4926,6 +5725,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<@",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "contained_by",
@@ -4945,6 +5747,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "@>",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "overlaps",
@@ -4964,6 +5769,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "&&",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "contains",
@@ -4983,6 +5791,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<@",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "contains",
@@ -5002,6 +5813,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<@",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "contained_by",
@@ -5021,6 +5835,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "@>",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "contained_by",
@@ -5040,6 +5857,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "@>",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "overlaps",
@@ -5059,6 +5879,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "&&",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "strictly_left",
@@ -5078,6 +5901,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: ">>",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "strictly_right",
@@ -5097,6 +5923,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "<<",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "not_extend_right",
@@ -5116,6 +5945,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "not_extend_left",
@@ -5135,6 +5967,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "adjacent",
@@ -5154,6 +5989,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "-|-",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "lower",
@@ -5172,6 +6010,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "upper",
@@ -5190,6 +6031,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "enum_first",
@@ -5208,6 +6052,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "enum_last",
@@ -5226,6 +6073,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "enum_range",
@@ -5244,6 +6094,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "enum_range",
@@ -5262,6 +6115,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "lower",
@@ -5280,6 +6136,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "upper",
@@ -5298,6 +6157,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "length",
@@ -5316,6 +6178,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "length",
@@ -5334,6 +6199,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "char_length",
@@ -5352,6 +6220,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "character_length",
@@ -5370,6 +6241,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "octet_length",
@@ -5388,6 +6262,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "octet_length",
@@ -5406,6 +6283,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "length",
@@ -5424,6 +6304,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "char_length",
@@ -5442,6 +6325,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "character_length",
@@ -5460,6 +6346,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "octet_length",
@@ -5478,6 +6367,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "bit_length",
@@ -5496,6 +6388,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "bit_length",
@@ -5514,6 +6409,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "substr",
@@ -5532,6 +6430,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "substr",
@@ -5550,6 +6451,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "substr",
@@ -5568,6 +6472,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "substr",
@@ -5586,6 +6493,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "substring",
@@ -5604,6 +6514,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "substring",
@@ -5622,6 +6535,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "substring",
@@ -5640,6 +6556,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "substring",
@@ -5658,6 +6577,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "substring",
@@ -5676,6 +6598,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "substring",
@@ -5694,6 +6619,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "overlay",
@@ -5712,6 +6640,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "overlay",
@@ -5730,6 +6661,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "overlay",
@@ -5748,6 +6682,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "overlay",
@@ -5766,6 +6703,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "left",
@@ -5784,6 +6724,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "right",
@@ -5802,6 +6745,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "lpad",
@@ -5820,6 +6766,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "lpad",
@@ -5838,6 +6787,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "rpad",
@@ -5856,6 +6808,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "rpad",
@@ -5874,6 +6829,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "btrim",
@@ -5892,6 +6850,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "btrim",
@@ -5910,6 +6871,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "btrim",
@@ -5928,6 +6892,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "ltrim",
@@ -5946,6 +6913,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "ltrim",
@@ -5964,6 +6934,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "ltrim",
@@ -5982,6 +6955,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "rtrim",
@@ -6000,6 +6976,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "rtrim",
@@ -6018,6 +6997,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "rtrim",
@@ -6036,6 +7018,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "replace",
@@ -6054,6 +7039,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "translate",
@@ -6072,6 +7060,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "repeat",
@@ -6090,6 +7081,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "reverse",
@@ -6108,6 +7102,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "strpos",
@@ -6126,6 +7123,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "position",
@@ -6144,6 +7144,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "position",
@@ -6162,6 +7165,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "split_part",
@@ -6180,6 +7186,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "starts_with",
@@ -6198,6 +7207,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "ascii",
@@ -6216,6 +7228,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "chr",
@@ -6234,6 +7249,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "initcap",
@@ -6252,6 +7270,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "to_hex",
@@ -6270,6 +7291,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "encode",
@@ -6288,6 +7312,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "decode",
@@ -6306,6 +7333,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "get_byte",
@@ -6324,6 +7354,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "set_byte",
@@ -6342,6 +7375,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "get_bit",
@@ -6360,6 +7396,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "set_bit",
@@ -6378,6 +7417,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "md5",
@@ -6396,6 +7438,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "md5",
@@ -6414,6 +7459,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sha224",
@@ -6432,6 +7480,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sha256",
@@ -6450,6 +7501,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sha384",
@@ -6468,6 +7522,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "sha512",
@@ -6486,6 +7543,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: false,
     preservesEquality: true,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "quote_literal",
@@ -6504,6 +7564,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "quote_ident",
@@ -6522,6 +7585,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "quote_nullable",
@@ -6540,6 +7606,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "like_escape",
@@ -6558,6 +7627,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "similar_to_escape",
@@ -6576,6 +7648,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "similar_to_escape",
@@ -6594,6 +7669,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "concat",
@@ -6612,6 +7690,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "concat_ws",
@@ -6630,6 +7711,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "format",
@@ -6648,6 +7732,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_replace",
@@ -6666,6 +7753,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_replace",
@@ -6684,6 +7774,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_match",
@@ -6702,6 +7795,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_match",
@@ -6720,6 +7816,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_split_to_array",
@@ -6738,6 +7837,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_split_to_array",
@@ -6756,6 +7858,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_like",
@@ -6774,6 +7879,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_like",
@@ -6792,6 +7900,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_count",
@@ -6810,6 +7921,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_count",
@@ -6828,6 +7942,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_count",
@@ -6846,6 +7963,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_substr",
@@ -6864,6 +7984,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_substr",
@@ -6882,6 +8005,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_substr",
@@ -6900,6 +8026,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_substr",
@@ -6918,6 +8047,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_substr",
@@ -6936,6 +8068,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_instr",
@@ -6954,6 +8089,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_instr",
@@ -6972,6 +8110,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_instr",
@@ -6990,6 +8131,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_instr",
@@ -7008,6 +8152,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_instr",
@@ -7026,6 +8173,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "regexp_instr",
@@ -7044,6 +8194,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "isempty",
@@ -7062,6 +8215,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "lower_inc",
@@ -7080,6 +8236,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "upper_inc",
@@ -7098,6 +8257,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "lower_inf",
@@ -7116,6 +8278,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "upper_inf",
@@ -7134,6 +8299,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "i32range",
@@ -7152,6 +8320,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "i32range",
@@ -7170,6 +8341,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "i64range",
@@ -7188,6 +8362,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "i64range",
@@ -7206,6 +8383,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "numrange",
@@ -7224,6 +8404,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "numrange",
@@ -7242,6 +8425,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "tsrange",
@@ -7260,6 +8446,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "tsrange",
@@ -7278,6 +8467,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "tstzrange",
@@ -7296,6 +8488,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "tstzrange",
@@ -7314,6 +8509,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "daterange",
@@ -7332,6 +8530,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "daterange",
@@ -7350,6 +8551,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "range_union",
@@ -7369,6 +8573,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "range_difference",
@@ -7388,6 +8595,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "range_intersect",
@@ -7407,6 +8617,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "range_merge",
@@ -7425,6 +8638,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "jsonb_typeof",
@@ -7443,6 +8659,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "json_typeof",
@@ -7461,6 +8680,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "jsonb_array_length",
@@ -7479,6 +8701,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "json_array_length",
@@ -7497,6 +8722,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "jsonb_strip_nulls",
@@ -7515,6 +8743,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "json_strip_nulls",
@@ -7533,6 +8764,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "jsonb_pretty",
@@ -7551,6 +8785,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "to_jsonb",
@@ -7569,6 +8806,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "to_json",
@@ -7587,6 +8827,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "json_scalar",
@@ -7605,6 +8848,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "json_serialize",
@@ -7623,6 +8869,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "json_serialize",
@@ -7641,6 +8890,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "jsonb_build_array",
@@ -7659,6 +8911,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "json_build_array",
@@ -7677,6 +8932,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "jsonb_build_object",
@@ -7695,6 +8953,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
   {
     name: "json_build_object",
@@ -7713,6 +8974,9 @@ export const OPERATORS: readonly OperatorDesc[] = [
     cost: 0,
     traps: true,
     preservesEquality: false,
+    commutator: "",
+    negator: "",
+    selectivity: "opaque",
   },
 ];
 

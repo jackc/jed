@@ -37,6 +37,13 @@ pub struct OperatorDesc {
     pub traps: bool,
     /// With `traps = false`: equal arguments give equal results (functions.md §15).
     pub preserves_equality: bool,
+    /// The commutator symbol (PostgreSQL's COMMUTATOR): `a op b` is `b commutator a`. "" = none.
+    pub commutator: &'static str,
+    /// The negator symbol (PostgreSQL's NEGATOR): `NOT (a op b)` is `a negator b` for non-NULL
+    /// operands. "" = none.
+    pub negator: &'static str,
+    /// The estimator selectivity class (estimator.md §4): "match" | "matching" | "opaque".
+    pub selectivity: &'static str,
 }
 
 /// Every operator in the catalog, in catalog order.
@@ -60,6 +67,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "and",
@@ -79,6 +89,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "not",
@@ -98,6 +111,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "eq",
@@ -117,6 +133,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "=",
+        negator: "<>",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ne",
@@ -136,6 +155,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<>",
+        negator: "=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lt",
@@ -155,6 +177,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">",
+        negator: ">=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "gt",
@@ -174,6 +199,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<",
+        negator: "<=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "le",
@@ -193,6 +221,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">=",
+        negator: ">",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ge",
@@ -212,6 +243,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<=",
+        negator: "<",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_distinct_from",
@@ -231,6 +265,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_not_distinct_from",
@@ -250,6 +287,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "eq",
@@ -269,6 +309,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "=",
+        negator: "<>",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ne",
@@ -288,6 +331,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<>",
+        negator: "=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lt",
@@ -307,6 +353,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">",
+        negator: ">=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "gt",
@@ -326,6 +375,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<",
+        negator: "<=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "le",
@@ -345,6 +397,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">=",
+        negator: ">",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ge",
@@ -364,6 +419,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<=",
+        negator: "<",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_distinct_from",
@@ -383,6 +441,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_not_distinct_from",
@@ -402,6 +463,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "like",
@@ -421,6 +485,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "match",
     },
     OperatorDesc {
         name: "ilike",
@@ -440,6 +507,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "match",
     },
     OperatorDesc {
         name: "regex_match",
@@ -459,6 +529,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "match",
     },
     OperatorDesc {
         name: "regex_imatch",
@@ -478,6 +551,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "match",
     },
     OperatorDesc {
         name: "eq",
@@ -497,6 +573,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "=",
+        negator: "<>",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ne",
@@ -516,6 +595,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<>",
+        negator: "=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lt",
@@ -535,6 +617,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">",
+        negator: ">=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "gt",
@@ -554,6 +639,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<",
+        negator: "<=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "le",
@@ -573,6 +661,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">=",
+        negator: ">",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ge",
@@ -592,6 +683,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<=",
+        negator: "<",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_distinct_from",
@@ -611,6 +705,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_not_distinct_from",
@@ -630,6 +727,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "eq",
@@ -649,6 +749,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "=",
+        negator: "<>",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ne",
@@ -668,6 +771,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<>",
+        negator: "=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lt",
@@ -687,6 +793,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">",
+        negator: ">=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "gt",
@@ -706,6 +815,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<",
+        negator: "<=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "le",
@@ -725,6 +837,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">=",
+        negator: ">",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ge",
@@ -744,6 +859,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<=",
+        negator: "<",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_distinct_from",
@@ -763,6 +881,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_not_distinct_from",
@@ -782,6 +903,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "eq",
@@ -801,6 +925,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "=",
+        negator: "<>",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ne",
@@ -820,6 +947,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<>",
+        negator: "=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lt",
@@ -839,6 +969,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">",
+        negator: ">=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "gt",
@@ -858,6 +991,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<",
+        negator: "<=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "le",
@@ -877,6 +1013,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">=",
+        negator: ">",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ge",
@@ -896,6 +1035,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<=",
+        negator: "<",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_distinct_from",
@@ -915,6 +1057,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_not_distinct_from",
@@ -934,6 +1079,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "eq",
@@ -953,6 +1101,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "=",
+        negator: "<>",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ne",
@@ -972,6 +1123,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<>",
+        negator: "=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lt",
@@ -991,6 +1145,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">",
+        negator: ">=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "gt",
@@ -1010,6 +1167,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<",
+        negator: "<=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "le",
@@ -1029,6 +1189,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">=",
+        negator: ">",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ge",
@@ -1048,6 +1211,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<=",
+        negator: "<",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_distinct_from",
@@ -1067,6 +1233,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_not_distinct_from",
@@ -1086,6 +1255,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "eq",
@@ -1105,6 +1277,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "=",
+        negator: "<>",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ne",
@@ -1124,6 +1299,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<>",
+        negator: "=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lt",
@@ -1143,6 +1321,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">",
+        negator: ">=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "gt",
@@ -1162,6 +1343,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<",
+        negator: "<=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "le",
@@ -1181,6 +1365,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">=",
+        negator: ">",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ge",
@@ -1200,6 +1387,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<=",
+        negator: "<",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_distinct_from",
@@ -1219,6 +1409,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_not_distinct_from",
@@ -1238,6 +1431,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "eq",
@@ -1257,6 +1453,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "=",
+        negator: "<>",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ne",
@@ -1276,6 +1475,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<>",
+        negator: "=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lt",
@@ -1295,6 +1497,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">",
+        negator: ">=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "gt",
@@ -1314,6 +1519,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<",
+        negator: "<=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "le",
@@ -1333,6 +1541,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">=",
+        negator: ">",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ge",
@@ -1352,6 +1563,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<=",
+        negator: "<",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_distinct_from",
@@ -1371,6 +1585,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_not_distinct_from",
@@ -1390,6 +1607,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "eq",
@@ -1409,6 +1629,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "=",
+        negator: "<>",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ne",
@@ -1428,6 +1651,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<>",
+        negator: "=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lt",
@@ -1447,6 +1673,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">",
+        negator: ">=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "gt",
@@ -1466,6 +1695,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<",
+        negator: "<=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "le",
@@ -1485,6 +1717,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">=",
+        negator: ">",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ge",
@@ -1504,6 +1739,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<=",
+        negator: "<",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_distinct_from",
@@ -1523,6 +1761,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_not_distinct_from",
@@ -1542,6 +1783,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "eq",
@@ -1561,6 +1805,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "=",
+        negator: "<>",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ne",
@@ -1580,6 +1827,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<>",
+        negator: "=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lt",
@@ -1599,6 +1849,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">",
+        negator: ">=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "gt",
@@ -1618,6 +1871,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<",
+        negator: "<=",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "le",
@@ -1637,6 +1893,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">=",
+        negator: ">",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ge",
@@ -1656,6 +1915,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<=",
+        negator: "<",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_distinct_from",
@@ -1675,6 +1937,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_not_distinct_from",
@@ -1694,6 +1959,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_null",
@@ -1713,6 +1981,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "is_not_null",
@@ -1732,6 +2003,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "add",
@@ -1751,6 +2025,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sub",
@@ -1770,6 +2047,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "mul",
@@ -1789,6 +2069,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "div",
@@ -1808,6 +2091,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "mod",
@@ -1827,6 +2113,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "neg",
@@ -1846,6 +2135,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "add",
@@ -1865,6 +2157,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sub",
@@ -1884,6 +2179,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "mul",
@@ -1903,6 +2201,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "div",
@@ -1922,6 +2223,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "mod",
@@ -1941,6 +2245,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "neg",
@@ -1960,6 +2267,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "add",
@@ -1979,6 +2289,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sub",
@@ -1998,6 +2311,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "neg",
@@ -2017,6 +2333,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "add",
@@ -2036,6 +2355,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "add",
@@ -2055,6 +2377,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sub",
@@ -2074,6 +2399,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "add",
@@ -2093,6 +2421,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "add",
@@ -2112,6 +2443,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sub",
@@ -2131,6 +2465,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sub",
@@ -2150,6 +2487,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sub",
@@ -2169,6 +2509,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "mul",
@@ -2188,6 +2531,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "mul",
@@ -2207,6 +2553,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "mul",
@@ -2226,6 +2575,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "mul",
@@ -2245,6 +2597,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "div",
@@ -2264,6 +2619,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "div",
@@ -2283,6 +2641,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "add",
@@ -2302,6 +2663,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "add",
@@ -2321,6 +2685,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sub",
@@ -2340,6 +2707,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sub",
@@ -2359,6 +2729,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "add",
@@ -2378,6 +2751,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "add",
@@ -2397,6 +2773,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sub",
@@ -2416,6 +2795,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sub",
@@ -2435,6 +2817,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "add",
@@ -2454,6 +2839,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "add",
@@ -2473,6 +2861,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sub",
@@ -2492,6 +2883,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "add",
@@ -2511,6 +2905,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "add",
@@ -2530,6 +2927,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "add",
@@ -2549,6 +2949,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sub",
@@ -2568,6 +2971,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "mul",
@@ -2587,6 +2993,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "div",
@@ -2606,6 +3015,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "mod",
@@ -2625,6 +3037,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "neg",
@@ -2644,6 +3059,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "abs",
@@ -2663,6 +3081,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "abs",
@@ -2682,6 +3103,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "round",
@@ -2701,6 +3125,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "round",
@@ -2720,6 +3147,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ceil",
@@ -2739,6 +3169,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ceiling",
@@ -2758,6 +3191,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "floor",
@@ -2777,6 +3213,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "trunc",
@@ -2796,6 +3235,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "trunc",
@@ -2815,6 +3257,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "abs",
@@ -2834,6 +3279,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ceil",
@@ -2853,6 +3301,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ceiling",
@@ -2872,6 +3323,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "floor",
@@ -2891,6 +3345,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "trunc",
@@ -2910,6 +3367,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "round",
@@ -2929,6 +3389,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "round",
@@ -2948,6 +3411,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sqrt",
@@ -2967,6 +3433,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "exp",
@@ -2986,6 +3455,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ln",
@@ -3005,6 +3477,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "log10",
@@ -3024,6 +3499,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "pow",
@@ -3043,6 +3521,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "power",
@@ -3062,6 +3543,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sqrt",
@@ -3081,6 +3565,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "exp",
@@ -3100,6 +3587,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ln",
@@ -3119,6 +3609,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "log",
@@ -3138,6 +3631,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "log10",
@@ -3157,6 +3653,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "log",
@@ -3176,6 +3675,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "power",
@@ -3195,6 +3697,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "pow",
@@ -3214,6 +3719,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sin",
@@ -3233,6 +3741,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "cos",
@@ -3252,6 +3763,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "tan",
@@ -3271,6 +3785,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "cbrt",
@@ -3290,6 +3807,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "pi",
@@ -3309,6 +3829,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "radians",
@@ -3328,6 +3851,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "degrees",
@@ -3347,6 +3873,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "asin",
@@ -3366,6 +3895,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "acos",
@@ -3385,6 +3917,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "atan",
@@ -3404,6 +3939,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "atan2",
@@ -3423,6 +3961,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "cot",
@@ -3442,6 +3983,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sinh",
@@ -3461,6 +4005,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "cosh",
@@ -3480,6 +4027,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "tanh",
@@ -3499,6 +4049,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "asinh",
@@ -3518,6 +4071,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "acosh",
@@ -3537,6 +4093,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "atanh",
@@ -3556,6 +4115,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sign",
@@ -3575,6 +4137,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sign",
@@ -3594,6 +4159,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "factorial",
@@ -3613,6 +4181,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "scale",
@@ -3632,6 +4203,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "min_scale",
@@ -3651,6 +4225,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "trim_scale",
@@ -3670,6 +4247,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "make_interval",
@@ -3689,6 +4269,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "justify_hours",
@@ -3708,6 +4291,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "justify_days",
@@ -3727,6 +4313,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "justify_interval",
@@ -3746,6 +4335,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "age",
@@ -3765,6 +4357,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "age",
@@ -3784,6 +4379,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "age",
@@ -3803,6 +4401,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "age",
@@ -3822,6 +4423,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "make_timestamp",
@@ -3841,6 +4445,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "make_timestamptz",
@@ -3860,6 +4467,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "make_timestamptz",
@@ -3879,6 +4489,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "make_date",
@@ -3898,6 +4511,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "current_date",
@@ -3917,6 +4533,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "date_part",
@@ -3936,6 +4555,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "date_part",
@@ -3955,6 +4577,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "date_part",
@@ -3974,6 +4599,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "date_part",
@@ -3993,6 +4621,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "make_time",
@@ -4012,6 +4643,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "date_part",
@@ -4031,6 +4665,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "localtime",
@@ -4050,6 +4687,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "localtimestamp",
@@ -4069,6 +4709,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "to_char",
@@ -4088,6 +4731,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "to_char",
@@ -4107,6 +4753,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "to_char",
@@ -4126,6 +4775,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "to_char",
@@ -4145,6 +4797,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "to_char",
@@ -4164,6 +4819,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "to_char",
@@ -4183,6 +4841,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "to_timestamp",
@@ -4202,6 +4863,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "to_date",
@@ -4221,6 +4885,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "to_number",
@@ -4240,6 +4907,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "to_timestamp",
@@ -4259,6 +4929,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "uuid_extract_version",
@@ -4278,6 +4951,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "uuid_extract_timestamp",
@@ -4297,6 +4973,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "uuidv4",
@@ -4316,6 +4995,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "gen_random_uuid",
@@ -4335,6 +5017,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "uuidv7",
@@ -4354,6 +5039,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "uuidv7",
@@ -4373,6 +5061,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "now",
@@ -4392,6 +5083,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "clock_timestamp",
@@ -4411,6 +5105,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "nextval",
@@ -4430,6 +5127,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "currval",
@@ -4449,6 +5149,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "setval",
@@ -4468,6 +5171,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "setval",
@@ -4487,6 +5193,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lastval",
@@ -4506,6 +5215,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "current_setting",
@@ -4525,6 +5237,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "current_setting",
@@ -4544,6 +5259,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "num_nulls",
@@ -4563,6 +5281,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "num_nonnulls",
@@ -4582,6 +5303,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_ndims",
@@ -4601,6 +5325,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_length",
@@ -4620,6 +5347,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_lower",
@@ -4639,6 +5369,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_upper",
@@ -4658,6 +5391,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "cardinality",
@@ -4677,6 +5413,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_dims",
@@ -4696,6 +5435,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_to_json",
@@ -4715,6 +5457,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_to_json",
@@ -4734,6 +5479,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_append",
@@ -4753,6 +5501,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_prepend",
@@ -4772,6 +5523,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_cat",
@@ -4791,6 +5545,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_remove",
@@ -4810,6 +5567,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_replace",
@@ -4829,6 +5589,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_position",
@@ -4848,6 +5611,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_position",
@@ -4867,6 +5633,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_positions",
@@ -4886,6 +5655,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_to_string",
@@ -4900,11 +5672,14 @@ pub const OPERATORS: &[OperatorDesc] = &[
         errors: &["42804", "54000"],
         arg_names: &[],
         arg_defaults: &[],
-        volatility: "immutable",
+        volatility: "stable",
         variadic: false,
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "array_to_string",
@@ -4919,11 +5694,14 @@ pub const OPERATORS: &[OperatorDesc] = &[
         errors: &["42804", "54000"],
         arg_names: &[],
         arg_defaults: &[],
-        volatility: "immutable",
+        volatility: "stable",
         variadic: false,
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "string_to_array",
@@ -4943,6 +5721,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "string_to_array",
@@ -4962,6 +5743,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "concat",
@@ -4981,6 +5765,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "concat",
@@ -5000,6 +5787,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "concat",
@@ -5019,6 +5809,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "concat",
@@ -5038,6 +5831,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "concat",
@@ -5057,6 +5853,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "contains",
@@ -5076,6 +5875,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<@",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "contained_by",
@@ -5095,6 +5897,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "@>",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "overlaps",
@@ -5114,6 +5919,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "&&",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "contains",
@@ -5133,6 +5941,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<@",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "contains",
@@ -5152,6 +5963,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<@",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "contained_by",
@@ -5171,6 +5985,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "@>",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "contained_by",
@@ -5190,6 +6007,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "@>",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "overlaps",
@@ -5209,6 +6029,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "&&",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "strictly_left",
@@ -5228,6 +6051,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: ">>",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "strictly_right",
@@ -5247,6 +6073,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "<<",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "not_extend_right",
@@ -5266,6 +6095,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "not_extend_left",
@@ -5285,6 +6117,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "adjacent",
@@ -5304,6 +6139,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "-|-",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lower",
@@ -5323,6 +6161,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "upper",
@@ -5342,6 +6183,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "enum_first",
@@ -5361,6 +6205,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "enum_last",
@@ -5380,6 +6227,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "enum_range",
@@ -5399,6 +6249,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "enum_range",
@@ -5418,6 +6271,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lower",
@@ -5437,6 +6293,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "upper",
@@ -5456,6 +6315,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "length",
@@ -5475,6 +6337,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "length",
@@ -5494,6 +6359,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "char_length",
@@ -5513,6 +6381,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "character_length",
@@ -5532,6 +6403,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "octet_length",
@@ -5551,6 +6425,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "octet_length",
@@ -5570,6 +6447,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "length",
@@ -5589,6 +6469,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "char_length",
@@ -5608,6 +6491,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "character_length",
@@ -5627,6 +6513,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "octet_length",
@@ -5646,6 +6535,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "bit_length",
@@ -5665,6 +6557,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "bit_length",
@@ -5684,6 +6579,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "substr",
@@ -5703,6 +6601,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "substr",
@@ -5722,6 +6623,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "substr",
@@ -5741,6 +6645,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "substr",
@@ -5760,6 +6667,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "substring",
@@ -5779,6 +6689,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "substring",
@@ -5798,6 +6711,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "substring",
@@ -5817,6 +6733,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "substring",
@@ -5836,6 +6755,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "substring",
@@ -5855,6 +6777,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "substring",
@@ -5874,6 +6799,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "overlay",
@@ -5893,6 +6821,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "overlay",
@@ -5912,6 +6843,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "overlay",
@@ -5931,6 +6865,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "overlay",
@@ -5950,6 +6887,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "left",
@@ -5969,6 +6909,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "right",
@@ -5988,6 +6931,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lpad",
@@ -6007,6 +6953,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lpad",
@@ -6026,6 +6975,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "rpad",
@@ -6045,6 +6997,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "rpad",
@@ -6064,6 +7019,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "btrim",
@@ -6083,6 +7041,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "btrim",
@@ -6102,6 +7063,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "btrim",
@@ -6121,6 +7085,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ltrim",
@@ -6140,6 +7107,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ltrim",
@@ -6159,6 +7129,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ltrim",
@@ -6178,6 +7151,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "rtrim",
@@ -6197,6 +7173,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "rtrim",
@@ -6216,6 +7195,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "rtrim",
@@ -6235,6 +7217,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "replace",
@@ -6254,6 +7239,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "translate",
@@ -6273,6 +7261,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "repeat",
@@ -6292,6 +7283,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "reverse",
@@ -6311,6 +7305,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "strpos",
@@ -6330,6 +7327,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "position",
@@ -6349,6 +7349,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "position",
@@ -6368,6 +7371,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "split_part",
@@ -6387,6 +7393,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "starts_with",
@@ -6406,6 +7415,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "ascii",
@@ -6425,6 +7437,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "chr",
@@ -6444,6 +7459,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "initcap",
@@ -6463,6 +7481,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "to_hex",
@@ -6482,6 +7503,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "encode",
@@ -6501,6 +7525,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "decode",
@@ -6520,6 +7547,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "get_byte",
@@ -6539,6 +7569,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "set_byte",
@@ -6558,6 +7591,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "get_bit",
@@ -6577,6 +7613,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "set_bit",
@@ -6596,6 +7635,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "md5",
@@ -6615,6 +7657,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "md5",
@@ -6634,6 +7679,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sha224",
@@ -6653,6 +7701,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sha256",
@@ -6672,6 +7723,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sha384",
@@ -6691,6 +7745,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "sha512",
@@ -6710,6 +7767,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: false,
         preserves_equality: true,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "quote_literal",
@@ -6729,6 +7789,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "quote_ident",
@@ -6748,6 +7811,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "quote_nullable",
@@ -6767,6 +7833,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "like_escape",
@@ -6786,6 +7855,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "similar_to_escape",
@@ -6805,6 +7877,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "similar_to_escape",
@@ -6824,6 +7899,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "concat",
@@ -6843,6 +7921,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "concat_ws",
@@ -6862,6 +7943,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "format",
@@ -6881,6 +7965,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_replace",
@@ -6900,6 +7987,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_replace",
@@ -6919,6 +8009,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_match",
@@ -6938,6 +8031,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_match",
@@ -6957,6 +8053,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_split_to_array",
@@ -6976,6 +8075,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_split_to_array",
@@ -6995,6 +8097,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_like",
@@ -7014,6 +8119,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_like",
@@ -7033,6 +8141,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_count",
@@ -7052,6 +8163,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_count",
@@ -7071,6 +8185,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_count",
@@ -7090,6 +8207,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_substr",
@@ -7109,6 +8229,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_substr",
@@ -7128,6 +8251,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_substr",
@@ -7147,6 +8273,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_substr",
@@ -7166,6 +8295,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_substr",
@@ -7185,6 +8317,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_instr",
@@ -7204,6 +8339,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_instr",
@@ -7223,6 +8361,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_instr",
@@ -7242,6 +8383,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_instr",
@@ -7261,6 +8405,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_instr",
@@ -7280,6 +8427,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "regexp_instr",
@@ -7299,6 +8449,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "isempty",
@@ -7318,6 +8471,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lower_inc",
@@ -7337,6 +8493,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "upper_inc",
@@ -7356,6 +8515,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "lower_inf",
@@ -7375,6 +8537,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "upper_inf",
@@ -7394,6 +8559,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "i32range",
@@ -7413,6 +8581,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "i32range",
@@ -7432,6 +8603,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "i64range",
@@ -7451,6 +8625,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "i64range",
@@ -7470,6 +8647,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "numrange",
@@ -7489,6 +8669,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "numrange",
@@ -7508,6 +8691,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "tsrange",
@@ -7527,6 +8713,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "tsrange",
@@ -7546,6 +8735,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "tstzrange",
@@ -7565,6 +8757,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "tstzrange",
@@ -7584,6 +8779,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "daterange",
@@ -7603,6 +8801,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "daterange",
@@ -7622,6 +8823,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "range_union",
@@ -7641,6 +8845,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "range_difference",
@@ -7660,6 +8867,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "range_intersect",
@@ -7679,6 +8889,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "range_merge",
@@ -7698,6 +8911,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "jsonb_typeof",
@@ -7717,6 +8933,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "json_typeof",
@@ -7736,6 +8955,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "jsonb_array_length",
@@ -7755,6 +8977,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "json_array_length",
@@ -7774,6 +8999,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "jsonb_strip_nulls",
@@ -7793,6 +9021,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "json_strip_nulls",
@@ -7812,6 +9043,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "jsonb_pretty",
@@ -7831,6 +9065,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "to_jsonb",
@@ -7850,6 +9087,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "to_json",
@@ -7869,6 +9109,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "json_scalar",
@@ -7888,6 +9131,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "json_serialize",
@@ -7907,6 +9153,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "json_serialize",
@@ -7926,6 +9175,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "jsonb_build_array",
@@ -7945,6 +9197,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "json_build_array",
@@ -7964,6 +9219,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "jsonb_build_object",
@@ -7983,6 +9241,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
     OperatorDesc {
         name: "json_build_object",
@@ -8002,6 +9263,9 @@ pub const OPERATORS: &[OperatorDesc] = &[
         cost: 0,
         traps: true,
         preserves_equality: false,
+        commutator: "",
+        negator: "",
+        selectivity: "opaque",
     },
 ];
 

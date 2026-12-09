@@ -297,25 +297,6 @@ func comparisonAtom(w *rExpr) (implicationAtom, bool) {
 	return implicationAtom{}, false
 }
 
-// negateCompare is the operator whose result is the negation of op's for non-NULL operands.
-func negateCompare(op binaryOp) binaryOp {
-	switch op {
-	case opEq:
-		return opNe
-	case opNe:
-		return opEq
-	case opLt:
-		return opGe
-	case opLe:
-		return opGt
-	case opGt:
-		return opLe
-	case opGe:
-		return opLt
-	}
-	return op
-}
-
 // comparisonImplies reports whether `x op1 c1` (TRUE) implies `x op2 c2`, given ord = cmp(c1, c2).
 // PostgreSQL's btree implication table (predtest.c BT_implic_table), over a total order.
 func comparisonImplies(op1, op2 binaryOp, ord int) bool {

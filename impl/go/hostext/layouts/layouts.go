@@ -299,6 +299,22 @@ func functions() []function {
 		}
 		return jed.IntValue(d), nil
 	})
+	// ord_near(a, b): whether two ords are at most 1 apart. Bound to the operator `##`, which declares
+	// itself its commutator and PostgreSQL's match selectivity (builtin-registration.md §3.3 items 5, 6).
+	add("ord_near", []string{"ord64", "ord64"}, "bool", func(args []jed.Value) (jed.Value, error) {
+		a, _ := args[0].HostInt()
+		b, _ := args[1].HostInt()
+		if a > b {
+			a, b = b, a
+		}
+		return jed.BoolValue(uint64(b)-uint64(a) <= 1), nil
+	})
+	// ord_heavy(a): ord_value with a declared cost of 25 per call, which the estimator and the
+	// conjunct order count (builtin-registration.md §3.3 item 5).
+	add("ord_heavy", []string{"ord64"}, "i64", func(args []jed.Value) (jed.Value, error) {
+		n, _ := args[0].HostInt()
+		return jed.IntValue(n), nil
+	})
 	for _, tn := range []struct {
 		t    *jed.HostType
 		name string
@@ -596,7 +612,8 @@ func componentOf(name string, args []string) string {
 // Register adds the fourteen types, their functions, json_size, jsonb_count, path_size, lower(icase),
 // mod(ord64, ord64) and twice(text), the
 // i64/ord64, i64/step64 and boolean/flag casts, the implicit label → text cast, the boolean →
-// decimal and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`, the six
+// decimal and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`,
+// `ord64 ^ ord64`, `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six
 // lane-kernel functions and the six aggregates to b.
 func Register(b *jed.EnvironmentBuilder) error {
 	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled} {
@@ -618,6 +635,8 @@ func Register(b *jed.EnvironmentBuilder) error {
 			// traps = false — an under-claim, still true — so the corpus shows a function that moves
 			// into a plain body and not into a grouped or DISTINCT one (planner.md §3.2).
 			hf.WithTraps(false)
+		case "ord_heavy":
+			hf.WithCost(25)
 		}
 		// step_value, as total as ord_value, declares neither: a call of it never moves.
 		if err := b.RegisterFunction(hf); err != nil {
@@ -633,16 +652,19 @@ func Register(b *jed.EnvironmentBuilder) error {
 	if err := b.RegisterCast("label", "text", "label_text", jed.CastImplicit); err != nil {
 		return err
 	}
-	if err := b.RegisterOperator("+", "ord_add", "ord64", "i64"); err != nil {
-		return err
-	}
-	if err := b.RegisterOperator("<->", "ord_distance", "ord64", "ord64"); err != nil {
-		return err
-	}
-	// `^` is ranked on its own rung (tighter than `* / %`) but has no built-in meaning; binding it
-	// lets the corpus witness that rung.
-	if err := b.RegisterOperator("^", "ord_distance", "ord64", "ord64"); err != nil {
-		return err
+	for _, op := range []*jed.HostOperator{
+		jed.NewHostOperator("+", "ord_add", "ord64", "i64"),
+		// The distance commutes with itself.
+		jed.NewHostOperator("<->", "ord_distance", "ord64", "ord64").WithCommutator("<->"),
+		// `^` is ranked on its own rung (tighter than `* / %`) but has no built-in meaning; binding
+		// it lets the corpus witness that rung.
+		jed.NewHostOperator("^", "ord_distance", "ord64", "ord64"),
+		// `##` (at most 1 apart) commutes with itself and estimates as PostgreSQL's match class.
+		jed.NewHostOperator("##", "ord_near", "ord64", "ord64").WithCommutator("##").WithSelectivity(jed.SelectivityMatch),
+	} {
+		if err := b.RegisterOperator(op); err != nil {
+			return err
+		}
 	}
 	if err := b.RegisterCast("i64", "step64", "step64", jed.CastAssignment); err != nil {
 		return err

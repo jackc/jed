@@ -661,7 +661,8 @@ types the built-in operators reject, such as `bytea && bytea`.
 host registers a function (§4.2) and then binds a symbol to it:
 
 ```
-register_operator(symbol, function_name, [left_type, right_type])
+register_operator(symbol, function_name, [left_type, right_type]
+                  [, commutator] [, negator] [, selectivity])
 ```
 
 The named function must already be registered with exactly that two-argument signature. The operator
@@ -671,6 +672,15 @@ identity. A resolved `a && b` is the call node
 `f(a, b)`, so it is evaluated, charged (declared cost, guarded against `max_cost`), batched (§4.2.1),
 type-checked (§4.2 checked result), and recorded as a dependency (§7/§7.1/§8.1) exactly as the
 call is. The function stays callable by its own name too, as PostgreSQL's operator functions are.
+
+The operator itself may declare PostgreSQL's operator-level planner facts
+([builtin-registration.md §3.3 items 5, 6](builtin-registration.md)): a **commutator**, which lets
+an index bound serve `const OP col` as `col COM const`; a **negator**; and a **selectivity class**
+(`match`, `matching`, default `opaque`) for the estimate. They are validated at registration as
+CREATE OPERATOR validates them (a commutator or negator must already be registered, unless the
+commutator is the operator itself over one type; the later of a pair links both; a contradiction is
+`42P13`) and trusted as declared; [host-types.md §6](host-types.md) has the rule and the per-core
+names (Go: `NewHostOperator(...).WithCommutator(s).WithNegator(s).WithSelectivity(c)`).
 
 **Which symbols.** Any symbol that lexes as exactly one operator token ([grammar.md §4](grammar.md)),
 except the closed comparison and pattern symbols below:

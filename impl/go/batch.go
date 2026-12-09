@@ -1,7 +1,5 @@
 package jed
 
-import "slices"
-
 // Vectorized batch execution (Go-core-internal; CLAUDE.md §2 "execution strategy is a per-core
 // free choice"). The PAX + vectorization program's executor track: a single-base-table aggregate
 // with no blocking operator beyond the fold runs a columnar fast path instead of the row-at-a-time
@@ -213,8 +211,10 @@ func vectorizedSpecEligible(spec *aggSpec) bool {
 	case planCount, planSumInt, planSumDecimal, planAvg, planSumFloat32, planSumFloat64,
 		planAvgFloat32, planAvgFloat64, planMin, planMax:
 		// A bare column, or an expression operand (memory.md §5.4): evaluated per survivor, and safe
-		// to discard so a run that raises can be replaced by the row path (cost.md §6.1).
-		return spec.operand != nil && (spec.operand.kind == reColumn || discardSafe(spec.operand))
+		// to discard so a run that raises can be replaced by the row path (cost.md §6.1). An operand
+		// that calls host code keeps the row path, where an aggregate operand is a host batching site
+		// (extensibility.md §4.2.1); the lane would call its kernel one survivor at a time.
+		return spec.operand != nil && (spec.operand.kind == reColumn || discardSafe(spec.operand) && !callsHost(spec.operand))
 	default:
 		// Every other plan keeps the row path — a host aggregate among them (extensibility.md §4.2.3:
 		// a statement with one does not take the columnar aggregate lane).
@@ -1378,10 +1378,12 @@ func (db *engine) laneTools() *laneTooling {
 
 // discardSafe reports whether evaluating e leaves nothing behind, so a lane attempt that evaluated it
 // can be discarded and the statement run again on the row path (cost.md §6.1). A deliberate
-// allowlist, identical in every core: columns, constants, parameters, and the operators over them
-// that read no entropy, clock, sequence, host code or subquery and keep no per-node state. Anything
-// else — every function call, a regex (its compile is charged once per node) — is not safe, and such
-// a statement keeps the row path under a ceiling.
+// allowlist, identical in every core: columns, constants, parameters, the operators over them, and
+// the calls of a built-in or host function, operator or cast whose registration is not volatile
+// (builtin-registration.md §3.3 item 4) — nothing that reads entropy, the per-call clock or a
+// sequence, runs a subquery or keeps per-node state. Anything else — a volatile call, a regex (its
+// compile is charged once per node) — is not safe, and such a statement keeps the row path under a
+// ceiling.
 func discardSafe(e *rExpr) bool {
 	if e == nil {
 		return true
@@ -1409,11 +1411,14 @@ func discardSafe(e *rExpr) bool {
 			}
 		}
 		return true
-	case reScalarFunc:
-		// A built-in call, unless the catalog marks it volatile: entropy, the per-call clock, the
-		// sequence functions (volatileScalarFuncs). now() and the other statement-clock reads are
-		// stable: the clock is resolved once per statement and survives a discarded attempt.
-		if slices.Contains(volatileScalarFuncs, e.sfunc) {
+	case reScalarFunc, reHostFunc:
+		// A built-in call, unless its resolved overload is volatile in the catalog (entropy, the
+		// per-call clock, the sequence functions); a host function, operator or registered cast,
+		// unless its function is declared volatile. now() and the other statement-clock reads are
+		// stable: the clock is resolved once per statement and survives a discarded attempt. A
+		// non-volatile host kernel may be called on rows of an attempt that is then discarded:
+		// wasted host work, as the batch prefetch already allows (extensibility.md §4.2.1).
+		if e.volatileCall || e.hostVolatile {
 			return false
 		}
 		for _, a := range e.sargs {
@@ -1450,10 +1455,21 @@ func discardSafe(e *rExpr) bool {
 	}
 }
 
-// volatileScalarFuncs is the built-in scalar functions the catalog marks volatile
-// (spec/functions/catalog.toml), which a discarded attempt cannot take back: entropy, the per-call
-// clock, and the sequence functions.
-var volatileScalarFuncs = []scalarFunc{sfUuidv4, sfUuidv7, sfClockTimestamp, sfNextval, sfCurrval, sfSetval, sfLastval}
+// callsHost reports whether e calls a host function, operator or registered cast anywhere.
+func callsHost(e *rExpr) bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == reHostFunc {
+		return true
+	}
+	for _, c := range rexprChildren(e) {
+		if callsHost(c) {
+			return true
+		}
+	}
+	return false
+}
 
 // hasExpressionOperand reports whether any of plan's aggregates folds an expression rather than a
 // bare column. Such a lane run interleaves filter and operand evaluation where the row path filters

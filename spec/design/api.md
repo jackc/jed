@@ -1737,7 +1737,8 @@ aggregate's. The folding rules, options and registration errors are in
 
 The same builder registers host **types** (`RegisterType` / `register_type` / `registerType`), casts
 (`RegisterCast` / `register_cast` / `registerCast`), operators over existing binary symbols
-(`RegisterOperator`) and a GiST operator class per type (`RegisterGistOpclass`), and the value API
+(`RegisterOperator`; in Go it takes a `*HostOperator` built by `NewHostOperator` and declaring its
+commutator, negator and `Selectivity` class) and a GiST operator class per type (`RegisterGistOpclass`), and the value API
 gains a host kind (`ValHost` / `Value::Host` / `{ kind: "host" }`). A cast may name two built-in
 types when the pair has no cast and its context is explicit or assignment (`42710` for a pair that
 has one, `0A000` for an implicit one — [host-types.md §5.2](host-types.md),

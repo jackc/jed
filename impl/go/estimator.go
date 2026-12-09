@@ -383,11 +383,28 @@ func predicateSelectivity(expr *rExpr) selectivityExpr {
 		}
 		return s
 	case reLike, reRegex:
-		s := fractionSelectivity(selectivityMatch)
+		// The pattern operators' class is catalog data (catalog.toml's selectivity field).
+		class := likeSelectivity
+		switch {
+		case expr.kind == reLike && expr.insensitive:
+			class = ilikeSelectivity
+		case expr.kind == reRegex && expr.insensitive:
+			class = iregexSelectivity
+		case expr.kind == reRegex:
+			class = regexSelectivity
+		}
+		s := estimatorSelectivityClass(class)
 		if expr.negated {
 			return s.Not()
 		}
 		return s
+	case reHostFunc:
+		// A host operator's declared selectivity class (HostOperator.WithSelectivity), opaque by
+		// default; a host function call is opaque (builtin-registration.md §3.3 item 5).
+		if expr.hostOperator != nil {
+			return estimatorSelectivityClass(expr.hostOperator.selectivity.class())
+		}
+		return estimatorSelectivityClass(accessUnsupported)
 	case reColumn:
 		return fractionSelectivity(selectivityBoolean)
 	case reQuantified:
@@ -1709,6 +1726,11 @@ func estimatorOperatorNodes(expr *rExpr) int64 {
 	// A quantified comparison charges one operator_eval per element it compares, and a folded IN
 	// list one per value (cost.md §3); the estimator counts them when the elements are known.
 	switch expr.kind {
+	case reHostFunc:
+		// A host call charges its declared cost in place of one operator_eval (cost.md §6 design (a)),
+		// so the estimate counts that, as the runtime meter does (estimator.md §2,
+		// builtin-registration.md §3.3 item 5).
+		total = expr.hostCost
 	case reQuantified:
 		if n, ok := estimatorKnownArrayLen(expr.rhs); ok {
 			total = satEstimateAdd(total, n)

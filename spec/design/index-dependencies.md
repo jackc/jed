@@ -9,8 +9,10 @@ Resolution accumulates the dependencies of every operation, including operations
 casts, CASE, COALESCE, containers, and function arguments. Column reads and constants are
 immutable regardless of their type. An operation's resolved overload, rather than the types
 mentioned anywhere in the expression, determines its own dependencies. The shared function
-catalog's volatility is authoritative for ordinary scalar calls. Specialized datetime syntax
-and overloads apply these argument-sensitive rules:
+catalog's volatility is authoritative for ordinary scalar calls: `array_to_string`, for one, is
+`stable` as in PostgreSQL (it renders a `timestamptz` element in the session zone), so an index
+over it is `42P17` whatever its element type. Specialized datetime syntax and overloads apply these
+argument-sensitive rules:
 
 | Operation | Dependency |
 |---|---|

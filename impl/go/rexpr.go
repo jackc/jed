@@ -1500,9 +1500,19 @@ type rExpr struct {
 	// reWidthBucketArray or reDateTrunc. Such a call folds over constants (planner.md §3.7,
 	// builtin-registration.md D7); the zero value never folds.
 	immutableCall bool
+	// volatileCall marks a built-in reScalarFunc call whose resolved overload the catalog marks
+	// volatile (entropy, the per-call clock, the sequence functions). Such a call is never a
+	// plan-time constant (rexprAvailable) and never safe to discard (discardSafe, cost.md §6.1).
+	volatileCall bool
 	// reHostFunc: the function is declared volatile, so the call is never a plan-time constant
-	// (rexprAvailable), as a volatile built-in is not.
+	// (rexprAvailable) nor safe to discard (discardSafe), as a volatile built-in is not.
 	hostVolatile bool
+	// reHostFunc: the function's declared per-call cost (HostFunction.WithCost), which the
+	// estimator counts in place of one operator_eval (estimator.md §8.2).
+	hostCost int64
+	// reHostFunc with hostOp: the registered operator, whose declared commutator, negator and
+	// selectivity class the planner and estimator read (builtin-registration.md §3.3 items 5, 6).
+	hostOperator *hostOperatorEntry
 	// reHostFunc: the function's declared argument types (shared with the registry entry), so a
 	// GiST match can check an operator's operand types without the registry.
 	hostArgs []hostSigType

@@ -377,54 +377,69 @@ func TestBuiltinCastArrayElementAdmission(t *testing.T) {
 	wantErr(t, s, "ALTER TABLE t ADD COLUMN g decimal GENERATED ALWAYS AS (b::decimal) STORED", "0A000")
 }
 
-// TestBuiltinCastArrayElementAttempt: an uncorrelated subquery whose body casts an array element by
-// element through a registered cast's function is not attempt-safe, as one holding the scalar cast is
-// not (cost.md §6.1, host-types.md §5.2): the cast runs host code a discarded columnar attempt could
-// not take back.
+// TestBuiltinCastArrayElementAttempt: an uncorrelated subquery whose body casts through a registered
+// cast's function — element by element or as the scalar cast — is attempt-safe exactly when that
+// function is not volatile (cost.md §6.1, builtin-registration.md §3.3 item 4): a volatile
+// function's effect could not be taken back by a discarded columnar attempt; a non-volatile one's
+// is only wasted work.
 func TestBuiltinCastArrayElementAttempt(t *testing.T) {
 	t.Parallel()
-	s := dbExt(t, builtinCastEnv(t, true, 1),
-		"CREATE TABLE t (id i64 PRIMARY KEY, b boolean, ba boolean[])",
-		"INSERT INTO t VALUES (1, true, '{t,f}')")
-	for _, c := range []struct {
-		sql  string
-		safe bool
-	}{
-		{"SELECT (SELECT ba FROM t WHERE id = 1)", true},
-		{"SELECT (SELECT b::decimal FROM t WHERE id = 1)", false},
-		{"SELECT (SELECT ba::decimal[] FROM t WHERE id = 1)", false},
-		{"SELECT (SELECT ba::text[] FROM t WHERE id = 1)", true},
-	} {
-		stmt, err := parseSQL(c.sql)
-		if err != nil {
-			t.Fatal(err)
-		}
-		qp, err := s.engine.planExplainInner(&stmt)
-		if err != nil {
-			t.Fatalf("%s: %v", c.sql, err)
-		}
-		var sub *rExpr
-		var find func(e *rExpr)
-		find = func(e *rExpr) {
-			if e == nil || sub != nil {
-				return
+	volatile := NewEnvironmentBuilder()
+	if err := volatile.RegisterFunction(NewHostFunction("bool_to_decimal", []string{"bool"}, "decimal", func(a []Value) (Value, error) {
+		return DecimalValue(Decimal{}), nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if err := volatile.RegisterCast("boolean", "decimal", "bool_to_decimal", CastExplicit); err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range []struct {
+		env      *Environment
+		volatile bool
+	}{{builtinCastEnv(t, true, 1), false}, {volatile.Build(), true}} {
+		s := dbExt(t, env.env,
+			"CREATE TABLE t (id i64 PRIMARY KEY, b boolean, ba boolean[])",
+			"INSERT INTO t VALUES (1, true, '{t,f}')")
+		for _, c := range []struct {
+			sql  string
+			safe bool
+		}{
+			{"SELECT (SELECT ba FROM t WHERE id = 1)", true},
+			{"SELECT (SELECT b::decimal FROM t WHERE id = 1)", !env.volatile},
+			{"SELECT (SELECT ba::decimal[] FROM t WHERE id = 1)", !env.volatile},
+			{"SELECT (SELECT ba::text[] FROM t WHERE id = 1)", true},
+		} {
+			stmt, err := parseSQL(c.sql)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if e.kind == reSubquery {
-				sub = e
-				return
+			qp, err := s.engine.planExplainInner(&stmt)
+			if err != nil {
+				t.Fatalf("%s: %v", c.sql, err)
 			}
-			for _, child := range rexprChildren(e) {
-				find(child)
+			var sub *rExpr
+			var find func(e *rExpr)
+			find = func(e *rExpr) {
+				if e == nil || sub != nil {
+					return
+				}
+				if e.kind == reSubquery {
+					sub = e
+					return
+				}
+				for _, child := range rexprChildren(e) {
+					find(child)
+				}
 			}
-		}
-		for _, p := range qp.sel.projections {
-			find(p)
-		}
-		if sub == nil {
-			t.Fatalf("%s: no subquery node in the plan", c.sql)
-		}
-		if sub.attemptSafe != c.safe {
-			t.Errorf("%s: attemptSafe = %v, want %v", c.sql, sub.attemptSafe, c.safe)
+			for _, p := range qp.sel.projections {
+				find(p)
+			}
+			if sub == nil {
+				t.Fatalf("%s: no subquery node in the plan", c.sql)
+			}
+			if sub.attemptSafe != c.safe {
+				t.Errorf("%s (volatile %v): attemptSafe = %v, want %v", c.sql, env.volatile, sub.attemptSafe, c.safe)
+			}
 		}
 	}
 }
@@ -523,7 +538,7 @@ func TestHostJSONFamilySignatures(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := b.RegisterOperator("+", "jb_plus", "jsonb", "i64"); err != nil {
+	if err := b.RegisterOperator(NewHostOperator("+", "jb_plus", "jsonb", "i64")); err != nil {
 		t.Fatal(err)
 	}
 	agg := NewHostAggregate("jb_count", []string{"jsonb"}, "i64", "i64", func(st Value, _ []Value) (Value, error) {

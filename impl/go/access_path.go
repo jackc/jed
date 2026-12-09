@@ -2100,27 +2100,20 @@ func ginMatchOperand(filter *rExpr, colGlobal int, jsonb bool, queryOK func(*rEx
 		return 0, nil, false
 	}
 	if filter.kind == reArrayFunc && len(filter.sargs) == 2 {
-		a, b := filter.sargs[0], filter.sargs[1]
-		switch filter.afunc {
-		case afContains, afContainedBy:
-			// `col @> Q` contains; `Q @> col` is `col <@ Q`, contained by (gin.md §2). <@ is @> with
-			// its operands swapped, so `col <@ Q` is contained by and `Q <@ col` contains.
-			container, contained := a, b
-			if filter.afunc == afContainedBy {
-				container, contained = b, a
-			}
-			if isColumn(container, colGlobal) && queryOK(contained) {
-				return ginContains, contained, true
-			}
-			if isColumn(contained, colGlobal) && queryOK(container) {
-				return ginContainedBy, container, true
-			}
-		case afOverlaps:
+		// `col OP Q` takes OP's strategy; `Q OP col` is `col OP' Q` for OP's commutator OP' (catalog
+		// data: @> and <@ commute, && commutes with itself — gin.md §2, builtin-registration.md §3.3
+		// item 6).
+		if op, ok := arrayFuncOperator(filter.afunc); ok {
+			a, b := filter.sargs[0], filter.sargs[1]
 			if isColumn(a, colGlobal) && queryOK(b) {
-				return ginOverlaps, b, true
+				if s, ok := ginArrayStrategy(op); ok {
+					return s, b, true
+				}
 			}
-			if isColumn(b, colGlobal) && queryOK(a) {
-				return ginOverlaps, a, true
+			if c, ok := commutatorOf(op); ok && isColumn(b, colGlobal) && queryOK(a) {
+				if s, ok := ginArrayStrategy(c); ok {
+					return s, a, true
+				}
 			}
 		}
 	}
@@ -2272,10 +2265,11 @@ func gistQueryOperands(filter *rExpr, gb *gistBoundPlan) []*rExpr {
 }
 
 // gistMatch finds the first WHERE AND-chain conjunct a GiST range_ops index on colGlobal accelerates
-// (spec/design/gist.md §5): `col && Q` (overlap — symmetric) or `col @> Q` (contains — asymmetric,
-// the column must be the LEFT operand; `Q @> col` is the non-accelerated <@). Q must be a constant.
-// The other range operators stay full-scan this slice. Returns the strategy and the constant query
-// operand — used at plan time (strategy) and exec time (recover from plan.filter).
+// (spec/design/gist.md §5): `col && Q` (overlap) or `col @> Q` (contains), or either written with
+// the column on the right through the operator's commutator (`Q && col`, `Q <@ col`). `Q @> col` is
+// `col <@ Q`, which range_ops does not accelerate. Q must be a constant. The other range operators
+// stay full-scan this slice. Returns the strategy and the constant query operand — used at plan
+// time (strategy) and exec time (recover from plan.filter).
 func gistMatch(filter *rExpr, colGlobal int) (gistStrategy, *rExpr, bool) {
 	return gistMatchOperand(filter, colGlobal, rexprIsConstant)
 }
@@ -2297,22 +2291,49 @@ func gistMatchOperand(filter *rExpr, colGlobal int, queryOK func(*rExpr) bool) (
 		return gistMatchOperand(filter.rhs, colGlobal, queryOK)
 	}
 	if filter.kind == reRangeOp && len(filter.sargs) == 2 {
-		a, b := filter.sargs[0], filter.sargs[1]
-		switch filter.rop {
-		case roOverlaps: // && — symmetric in its operands
+		// `col OP Q` takes OP's strategy (&& or @>); `Q OP col` is `col OP' Q` for OP's commutator
+		// OP' (catalog data: `Q && col` is `col && Q`, `Q <@ col` is `col @> Q` —
+		// builtin-registration.md §3.3 item 6).
+		if op, ok := rangeOpOperator(filter.rop); ok {
+			a, b := filter.sargs[0], filter.sargs[1]
 			if isColumn(a, colGlobal) && queryOK(b) {
-				return gistOverlaps, b, true
+				if s, ok := gistRangeStrategy(op); ok {
+					return s, b, true
+				}
 			}
-			if isColumn(b, colGlobal) && queryOK(a) {
-				return gistOverlaps, a, true
-			}
-		case roContains: // @> — the indexed column must be the container (LEFT)
-			if isColumn(a, colGlobal) && queryOK(b) {
-				return gistContains, b, true
+			if c, ok := commutatorOf(op); ok && isColumn(b, colGlobal) && queryOK(a) {
+				if s, ok := gistRangeStrategy(c); ok {
+					return s, a, true
+				}
 			}
 		}
 	}
 	return 0, nil, false
+}
+
+// gistRangeStrategy is the range_ops strategy serving `col op Q` (gist.md §5): && and @> over two
+// ranges.
+func gistRangeStrategy(op binaryOp) (gistStrategy, bool) {
+	switch op {
+	case opOverlaps:
+		return gistOverlaps, true
+	case opContains:
+		return gistContains, true
+	}
+	return 0, false
+}
+
+// ginArrayStrategy is the array_ops strategy serving `col op Q` (gin.md §2).
+func ginArrayStrategy(op binaryOp) (ginStrategy, bool) {
+	switch op {
+	case opContains:
+		return ginContains, true
+	case opContainedBy:
+		return ginContainedBy, true
+	case opOverlaps:
+		return ginOverlaps, true
+	}
+	return 0, false
 }
 
 // isColumn reports whether e is a reference to the column at global scope index colGlobal.
@@ -2383,10 +2404,11 @@ func rexprAvailable(e *rExpr, colOK func(int) bool, outer bool) bool {
 			return false
 		}
 	case reScalarFunc:
-		// A volatile built-in (entropy, the per-call clock, the sequence functions) yields a new
-		// value per evaluation, so it is never a one-time constant: an index operand built from it
-		// would be evaluated once for the gather and again per row by the residual (gin.md §6).
-		if slices.Contains(volatileScalarFuncs, e.sfunc) {
+		// A volatile built-in (entropy, the per-call clock, the sequence functions — the catalog
+		// volatility of the resolved overload) yields a new value per evaluation, so it is never a
+		// one-time constant: an index operand built from it would be evaluated once for the gather
+		// and again per row by the residual (gin.md §6).
+		if e.volatileCall {
 			return false
 		}
 	}
@@ -4204,23 +4226,6 @@ func boundSource(e *rExpr) *rExpr {
 		return &rExpr{kind: reConstText, cText: bpcharTrim(e.cText)}
 	}
 	return e
-}
-
-// flipCompare swaps a comparison's sense (for `const <op> pk` ⇒ `pk <flipped> const`). Eq is
-// symmetric.
-func flipCompare(op binaryOp) binaryOp {
-	switch op {
-	case opLt:
-		return opGt
-	case opLe:
-		return opGe
-	case opGt:
-		return opLt
-	case opGe:
-		return opLe
-	default:
-		return op
-	}
 }
 
 // buildPKEqualityPrefix encodes the PK equality prefix once, including duplicate-source and

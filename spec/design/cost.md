@@ -2314,22 +2314,26 @@ and identical in every core. An expression is safe to discard exactly when it is
   `IS [NOT] DISTINCT FROM`; `[NOT] LIKE` / `ILIKE`;
 - a scalar cast (the plain scalar-to-scalar cast node — not an array or composite cast);
 - `CASE`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`;
-- a call to a built-in scalar function that the function catalog does not mark `volatile`
-  (`spec/functions/catalog.toml`; the volatile ones are `uuidv4` / `gen_random_uuid`, `uuidv7`,
-  `clock_timestamp`, `nextval`, `currval`, `setval`, `lastval`) — `now()` and the other
-  transaction-clock reads included, since the transaction clock is resolved once and survives a
-  discarded attempt;
+- a call to a built-in scalar function whose resolved overload the function catalog does not mark
+  `volatile` (`spec/functions/catalog.toml`'s `volatility`; the volatile ones are `uuidv4` /
+  `gen_random_uuid`, `uuidv7`, `clock_timestamp`, `nextval`, `currval`, `setval`, `lastval`) —
+  `now()` and the other transaction-clock reads included, since the transaction clock is resolved
+  once and survives a discarded attempt;
+- a call to a host function, host operator or registered host cast whose function is not declared
+  `volatile` ([builtin-registration.md §3.3 item 4](builtin-registration.md)): its kernel may run
+  on the rows of an attempt that is then discarded, wasted host work of the kind the batch prefetch
+  already allows ([extensibility.md §4.2.1](extensibility.md));
 - the datetime nodes: `EXTRACT`, `date_trunc`, `AT TIME ZONE`, a datetime-family conversion, and a
   clock-relative date literal (`'today'`); and `upper` / `lower`;
 - an uncorrelated scalar or `EXISTS` subquery, and `[NOT] IN` over an uncorrelated subquery with
-  an allowlisted left operand, when the body resolved no volatile call, host function, or
-  precompiled regex (a regex charges its compile once per node). The `IN` form is excluded when its
+  an allowlisted left operand, when the body resolved no volatile call (a built-in or a host
+  function's), host aggregate, or precompiled regex (a regex charges its compile once per node). The `IN` form is excluded when its
   values are also a key's point source (cost.md §3 "OR / IN-list"; the exact rule is
   [memory.md](memory.md) §5.4 *Folded membership lists*). A literal
   `IN` list resolves to comparisons and is covered by them.
 
 Outside it: a regex match or regex function (its compile is charged once per node, so a second
-run would charge differently), a host function, the array, range, JSON and jsonpath constants,
+run would charge differently), a volatile host function, the array, range, JSON and jsonpath constants,
 operators and function families that have their own nodes, a correlated reference, and any
 subquery still present at execution. An uncorrelated scalar or
 `EXISTS` subquery that the planner folds to a constant before execution qualifies, since the lane

@@ -66,6 +66,13 @@
 #      (only a literal does — the float island). The bands hold: every row staying in its source's
 #      family is cheaper than every row leaving it, and every row entering the float family from
 #      outside costs more than every other row.
+#  19. OPTIONAL commutator (builtin-registration.md §3.3 item 6): a symbol, only on a binary
+#      operator with a symbol. A row with arg_families [L, R] has a commutator row: one with that
+#      symbol and arg_families [R, L]. SYMBOL-level: overloads sharing a symbol agree.
+#  20. OPTIONAL negator: a symbol other than the row's own, only on a binary operator with a symbol
+#      and a boolean result; its row has the same arg_families and a boolean result. SYMBOL-level.
+#  21. OPTIONAL selectivity (estimator.md §4): "match" | "matching" | "opaque", only on a boolean
+#      operator. NAME-level.
 #
 # Exit 0 = catalog is internally coherent and cross-references resolve; nonzero =
 # the offending problem.
@@ -326,6 +333,8 @@ def main
     fail!("function #{name.inspect}: overloads disagree on traps/preserves_equality (#{cls.uniq.inspect}); the classification is name-level")
   end
 
+  check_operator_facts(operators)
+
   # (9) uniqueness of overload signatures
   dup_names = name_sigs.tally.select { |_, n| n > 1 }.keys
   unless dup_names.empty?
@@ -501,6 +510,43 @@ end
 # The literal sources of the [[arg_coercion]] table and the family each belongs to (its default
 # type's family: an integer constant defaults to i64, a decimal constant to decimal).
 LITERAL_SOURCES = { "integer_literal" => "integer", "decimal_literal" => "decimal" }.freeze
+
+# (19)–(21) the operator facts the planner and estimator read: commutator, negator, selectivity.
+SELECTIVITY_CLASSES = %w[match matching opaque].to_set
+
+def check_operator_facts(operators)
+  by_symbol = Hash.new { |h, k| h[k] = [] }
+  operators.each { |op| by_symbol[op["symbol"]] << op if op.key?("symbol") }
+  agree = Hash.new { |h, k| h[k] = [] } # [field, symbol or name] => values
+  operators.each do |op|
+    id = "#{op['name']}#{op['arg_families'].inspect}"
+    %w[commutator negator].each do |field|
+      next unless op.key?(field)
+      target = op[field]
+      fail!("operator #{id}: #{field} #{target.inspect} must be a symbol") unless target.is_a?(String) && !target.empty?
+      fail!("operator #{id}: #{field} is valid only on a binary operator with a symbol") unless op.key?("symbol") && op["arity"] == 2
+      want = field == "commutator" ? op["arg_families"].reverse : op["arg_families"]
+      row = by_symbol[target].find { |o| o["arity"] == 2 && o["arg_families"] == want }
+      fail!("operator #{id}: #{field} #{target} has no row with arg_families #{want.inspect}") unless row
+      if field == "negator"
+        fail!("operator #{id}: an operator cannot be its own negator") if target == op["symbol"]
+        fail!("operator #{id}: only boolean operators can have negators") unless op["result"] == "boolean" && row["result"] == "boolean"
+      end
+      agree[[field, op["symbol"]]] << target
+    end
+    next unless op.key?("selectivity")
+    sel = op["selectivity"]
+    fail!("operator #{id}: selectivity #{sel.inspect} must be one of #{SELECTIVITY_CLASSES.to_a.join(', ')}") unless SELECTIVITY_CLASSES.include?(sel)
+    fail!("operator #{id}: selectivity is valid only on a boolean operator") unless op["result"] == "boolean" && op["kind"] != "function"
+    agree[["selectivity", op["name"]]] << sel
+  end
+  # Absent counts as a value of its own, so a symbol's overloads all carry the fact or none does.
+  agree.each_key do |field, key|
+    rows = field == "selectivity" ? operators.select { |o| o["name"] == key } : by_symbol[key].select { |o| o["arity"] == 2 }
+    vals = rows.map { |o| o[field] }.uniq
+    fail!("operator #{key}: overloads disagree on #{field} (#{vals.inspect}); it is #{field == 'selectivity' ? 'name' : 'symbol'}-level") if vals.length > 1
+  end
+end
 
 def check_arg_coercion(compare, scalars, casts)
   rows = compare["arg_coercion"] || []

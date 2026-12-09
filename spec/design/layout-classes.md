@@ -205,7 +205,8 @@ are part of parity:
   planner may move it.
 - **Safe to discard.** A host function that is not `volatile` joins the lane allowlist of
   [cost.md §6.1](cost.md). [extensibility.md §4.2.1](extensibility.md) already runs such kernels
-  speculatively.
+  speculatively. Built ([builtin-registration.md §3.3 item 4](builtin-registration.md)); an
+  aggregate operand that calls host code keeps the row path, where it is a batching site.
 
 ## 5. Methods
 

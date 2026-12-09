@@ -3600,7 +3600,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 						if !ce.preloaded() {
 							node := arrayCast(rinner)
 							// As resolveHostArrayCast's element call.
-							setHostElemCall(node, ce.host.fn, params)
+							setHostElemCall(node, reg, ce.host.fn, params)
 							return node, resultRT, nil
 						}
 					}
@@ -4163,7 +4163,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				fams, known := operatorFamilies(func(o *operatorDesc) bool { return o.Kind == "arithmetic" && o.Arity == 1 && o.Symbol == "-" }, 0)
 				if c := hostFamiliesCast(reg, ty, fams, known); c != nil {
 					if cn, ct, cerr := negNode(hostCastNode(reg, c, rop), c.target.resolved()); cerr == nil {
-						params.attemptUnsafe = true
+						noteHostCall(params, reg, c.fn)
 						return cn, ct, nil
 					}
 				}

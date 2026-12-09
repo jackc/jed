@@ -74,7 +74,7 @@ func TestGenericOperatorMessages(t *testing.T) {
 		if err := layouts.Register(b); err != nil {
 			t.Fatal(err)
 		}
-		if got := engineMessage(b.RegisterOperator(c.sym, "ord_distance", "ord64", "ord64")); got != c.want {
+		if got := engineMessage(b.RegisterOperator(jed.NewHostOperator(c.sym, "ord_distance", "ord64", "ord64"))); got != c.want {
 			t.Errorf("RegisterOperator(%q)\n got: %s\nwant: %s", c.sym, got, c.want)
 		}
 	}

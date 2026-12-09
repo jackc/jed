@@ -39,6 +39,14 @@ type operatorDesc struct {
 	Traps bool
 	// PreservesEq (with Traps false): equal arguments give equal results (preserves_equality).
 	PreservesEq bool
+	// Commutator is the commutator symbol (PostgreSQL's COMMUTATOR): `a op b` is
+	// `b Commutator a`. "" = none.
+	Commutator string
+	// Negator is the negator symbol (PostgreSQL's NEGATOR): `NOT (a op b)` is `a Negator b`
+	// for non-NULL operands. "" = none.
+	Negator string
+	// Selectivity is the estimator class (estimator.md §4): "match" | "matching" | "opaque".
+	Selectivity string
 }
 
 // Operators lists every operator in the catalog, in catalog order.
@@ -61,6 +69,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "and",
@@ -80,6 +91,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "not",
@@ -99,6 +113,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "eq",
@@ -118,6 +135,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "=",
+		Negator:       "<>",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ne",
@@ -137,6 +157,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<>",
+		Negator:       "=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lt",
@@ -156,6 +179,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">",
+		Negator:       ">=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "gt",
@@ -175,6 +201,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<",
+		Negator:       "<=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "le",
@@ -194,6 +223,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">=",
+		Negator:       ">",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ge",
@@ -213,6 +245,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<=",
+		Negator:       "<",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_distinct_from",
@@ -232,6 +267,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_not_distinct_from",
@@ -251,6 +289,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "eq",
@@ -270,6 +311,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "=",
+		Negator:       "<>",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ne",
@@ -289,6 +333,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<>",
+		Negator:       "=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lt",
@@ -308,6 +355,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">",
+		Negator:       ">=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "gt",
@@ -327,6 +377,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<",
+		Negator:       "<=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "le",
@@ -346,6 +399,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">=",
+		Negator:       ">",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ge",
@@ -365,6 +421,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<=",
+		Negator:       "<",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_distinct_from",
@@ -384,6 +443,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_not_distinct_from",
@@ -403,6 +465,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "like",
@@ -422,6 +487,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "match",
 	},
 	{
 		Name:          "ilike",
@@ -441,6 +509,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "match",
 	},
 	{
 		Name:          "regex_match",
@@ -460,6 +531,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "match",
 	},
 	{
 		Name:          "regex_imatch",
@@ -479,6 +553,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "match",
 	},
 	{
 		Name:          "eq",
@@ -498,6 +575,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "=",
+		Negator:       "<>",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ne",
@@ -517,6 +597,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<>",
+		Negator:       "=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lt",
@@ -536,6 +619,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">",
+		Negator:       ">=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "gt",
@@ -555,6 +641,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<",
+		Negator:       "<=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "le",
@@ -574,6 +663,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">=",
+		Negator:       ">",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ge",
@@ -593,6 +685,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<=",
+		Negator:       "<",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_distinct_from",
@@ -612,6 +707,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_not_distinct_from",
@@ -631,6 +729,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "eq",
@@ -650,6 +751,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "=",
+		Negator:       "<>",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ne",
@@ -669,6 +773,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<>",
+		Negator:       "=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lt",
@@ -688,6 +795,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">",
+		Negator:       ">=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "gt",
@@ -707,6 +817,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<",
+		Negator:       "<=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "le",
@@ -726,6 +839,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">=",
+		Negator:       ">",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ge",
@@ -745,6 +861,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<=",
+		Negator:       "<",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_distinct_from",
@@ -764,6 +883,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_not_distinct_from",
@@ -783,6 +905,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "eq",
@@ -802,6 +927,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "=",
+		Negator:       "<>",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ne",
@@ -821,6 +949,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<>",
+		Negator:       "=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lt",
@@ -840,6 +971,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">",
+		Negator:       ">=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "gt",
@@ -859,6 +993,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<",
+		Negator:       "<=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "le",
@@ -878,6 +1015,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">=",
+		Negator:       ">",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ge",
@@ -897,6 +1037,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<=",
+		Negator:       "<",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_distinct_from",
@@ -916,6 +1059,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_not_distinct_from",
@@ -935,6 +1081,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "eq",
@@ -954,6 +1103,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "=",
+		Negator:       "<>",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ne",
@@ -973,6 +1125,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<>",
+		Negator:       "=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lt",
@@ -992,6 +1147,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">",
+		Negator:       ">=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "gt",
@@ -1011,6 +1169,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<",
+		Negator:       "<=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "le",
@@ -1030,6 +1191,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">=",
+		Negator:       ">",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ge",
@@ -1049,6 +1213,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<=",
+		Negator:       "<",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_distinct_from",
@@ -1068,6 +1235,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_not_distinct_from",
@@ -1087,6 +1257,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "eq",
@@ -1106,6 +1279,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "=",
+		Negator:       "<>",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ne",
@@ -1125,6 +1301,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<>",
+		Negator:       "=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lt",
@@ -1144,6 +1323,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">",
+		Negator:       ">=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "gt",
@@ -1163,6 +1345,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<",
+		Negator:       "<=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "le",
@@ -1182,6 +1367,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">=",
+		Negator:       ">",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ge",
@@ -1201,6 +1389,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<=",
+		Negator:       "<",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_distinct_from",
@@ -1220,6 +1411,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_not_distinct_from",
@@ -1239,6 +1433,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "eq",
@@ -1258,6 +1455,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "=",
+		Negator:       "<>",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ne",
@@ -1277,6 +1477,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<>",
+		Negator:       "=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lt",
@@ -1296,6 +1499,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">",
+		Negator:       ">=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "gt",
@@ -1315,6 +1521,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<",
+		Negator:       "<=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "le",
@@ -1334,6 +1543,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">=",
+		Negator:       ">",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ge",
@@ -1353,6 +1565,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<=",
+		Negator:       "<",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_distinct_from",
@@ -1372,6 +1587,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_not_distinct_from",
@@ -1391,6 +1609,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "eq",
@@ -1410,6 +1631,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "=",
+		Negator:       "<>",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ne",
@@ -1429,6 +1653,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<>",
+		Negator:       "=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lt",
@@ -1448,6 +1675,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">",
+		Negator:       ">=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "gt",
@@ -1467,6 +1697,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<",
+		Negator:       "<=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "le",
@@ -1486,6 +1719,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">=",
+		Negator:       ">",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ge",
@@ -1505,6 +1741,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<=",
+		Negator:       "<",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_distinct_from",
@@ -1524,6 +1763,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_not_distinct_from",
@@ -1543,6 +1785,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "eq",
@@ -1562,6 +1807,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "=",
+		Negator:       "<>",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ne",
@@ -1581,6 +1829,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<>",
+		Negator:       "=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lt",
@@ -1600,6 +1851,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">",
+		Negator:       ">=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "gt",
@@ -1619,6 +1873,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<",
+		Negator:       "<=",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "le",
@@ -1638,6 +1895,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">=",
+		Negator:       ">",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ge",
@@ -1657,6 +1917,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<=",
+		Negator:       "<",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_distinct_from",
@@ -1676,6 +1939,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_not_distinct_from",
@@ -1695,6 +1961,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_null",
@@ -1714,6 +1983,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "is_not_null",
@@ -1733,6 +2005,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "add",
@@ -1752,6 +2027,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sub",
@@ -1771,6 +2049,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "mul",
@@ -1790,6 +2071,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "div",
@@ -1809,6 +2093,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "mod",
@@ -1828,6 +2115,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "neg",
@@ -1847,6 +2137,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "add",
@@ -1866,6 +2159,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sub",
@@ -1885,6 +2181,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "mul",
@@ -1904,6 +2203,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "div",
@@ -1923,6 +2225,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "mod",
@@ -1942,6 +2247,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "neg",
@@ -1961,6 +2269,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "add",
@@ -1980,6 +2291,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sub",
@@ -1999,6 +2313,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "neg",
@@ -2018,6 +2335,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "add",
@@ -2037,6 +2357,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "add",
@@ -2056,6 +2379,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sub",
@@ -2075,6 +2401,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "add",
@@ -2094,6 +2423,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "add",
@@ -2113,6 +2445,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sub",
@@ -2132,6 +2467,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sub",
@@ -2151,6 +2489,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sub",
@@ -2170,6 +2511,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "mul",
@@ -2189,6 +2533,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "mul",
@@ -2208,6 +2555,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "mul",
@@ -2227,6 +2577,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "mul",
@@ -2246,6 +2599,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "div",
@@ -2265,6 +2621,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "div",
@@ -2284,6 +2643,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "add",
@@ -2303,6 +2665,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "add",
@@ -2322,6 +2687,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sub",
@@ -2341,6 +2709,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sub",
@@ -2360,6 +2731,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "add",
@@ -2379,6 +2753,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "add",
@@ -2398,6 +2775,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sub",
@@ -2417,6 +2797,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sub",
@@ -2436,6 +2819,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "add",
@@ -2455,6 +2841,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "add",
@@ -2474,6 +2863,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sub",
@@ -2493,6 +2885,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "add",
@@ -2512,6 +2907,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "add",
@@ -2531,6 +2929,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "add",
@@ -2550,6 +2951,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sub",
@@ -2569,6 +2973,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "mul",
@@ -2588,6 +2995,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "div",
@@ -2607,6 +3017,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "mod",
@@ -2626,6 +3039,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "neg",
@@ -2645,6 +3061,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "abs",
@@ -2664,6 +3083,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "abs",
@@ -2683,6 +3105,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "round",
@@ -2702,6 +3127,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "round",
@@ -2721,6 +3149,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ceil",
@@ -2740,6 +3171,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ceiling",
@@ -2759,6 +3193,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "floor",
@@ -2778,6 +3215,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "trunc",
@@ -2797,6 +3237,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "trunc",
@@ -2816,6 +3259,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "abs",
@@ -2835,6 +3281,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ceil",
@@ -2854,6 +3303,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ceiling",
@@ -2873,6 +3325,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "floor",
@@ -2892,6 +3347,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "trunc",
@@ -2911,6 +3369,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "round",
@@ -2930,6 +3391,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "round",
@@ -2949,6 +3413,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sqrt",
@@ -2968,6 +3435,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "exp",
@@ -2987,6 +3457,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ln",
@@ -3006,6 +3479,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "log10",
@@ -3025,6 +3501,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "pow",
@@ -3044,6 +3523,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "power",
@@ -3063,6 +3545,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sqrt",
@@ -3082,6 +3567,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "exp",
@@ -3101,6 +3589,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ln",
@@ -3120,6 +3611,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "log",
@@ -3139,6 +3633,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "log10",
@@ -3158,6 +3655,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "log",
@@ -3177,6 +3677,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "power",
@@ -3196,6 +3699,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "pow",
@@ -3215,6 +3721,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sin",
@@ -3234,6 +3743,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "cos",
@@ -3253,6 +3765,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "tan",
@@ -3272,6 +3787,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "cbrt",
@@ -3291,6 +3809,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "pi",
@@ -3310,6 +3831,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "radians",
@@ -3329,6 +3853,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "degrees",
@@ -3348,6 +3875,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "asin",
@@ -3367,6 +3897,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "acos",
@@ -3386,6 +3919,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "atan",
@@ -3405,6 +3941,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "atan2",
@@ -3424,6 +3963,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "cot",
@@ -3443,6 +3985,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sinh",
@@ -3462,6 +4007,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "cosh",
@@ -3481,6 +4029,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "tanh",
@@ -3500,6 +4051,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "asinh",
@@ -3519,6 +4073,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "acosh",
@@ -3538,6 +4095,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "atanh",
@@ -3557,6 +4117,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sign",
@@ -3576,6 +4139,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sign",
@@ -3595,6 +4161,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "factorial",
@@ -3614,6 +4183,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "scale",
@@ -3633,6 +4205,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "min_scale",
@@ -3652,6 +4227,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "trim_scale",
@@ -3671,6 +4249,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "make_interval",
@@ -3690,6 +4271,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "justify_hours",
@@ -3709,6 +4293,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "justify_days",
@@ -3728,6 +4315,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "justify_interval",
@@ -3747,6 +4337,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "age",
@@ -3766,6 +4359,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "age",
@@ -3785,6 +4381,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "age",
@@ -3804,6 +4403,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "age",
@@ -3823,6 +4425,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "make_timestamp",
@@ -3842,6 +4447,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "make_timestamptz",
@@ -3861,6 +4469,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "make_timestamptz",
@@ -3880,6 +4491,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "make_date",
@@ -3899,6 +4513,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "current_date",
@@ -3918,6 +4535,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "date_part",
@@ -3937,6 +4557,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "date_part",
@@ -3956,6 +4579,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "date_part",
@@ -3975,6 +4601,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "date_part",
@@ -3994,6 +4623,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "make_time",
@@ -4013,6 +4645,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "date_part",
@@ -4032,6 +4667,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "localtime",
@@ -4051,6 +4689,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "localtimestamp",
@@ -4070,6 +4711,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "to_char",
@@ -4089,6 +4733,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "to_char",
@@ -4108,6 +4755,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "to_char",
@@ -4127,6 +4777,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "to_char",
@@ -4146,6 +4799,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "to_char",
@@ -4165,6 +4821,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "to_char",
@@ -4184,6 +4843,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "to_timestamp",
@@ -4203,6 +4865,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "to_date",
@@ -4222,6 +4887,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "to_number",
@@ -4241,6 +4909,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "to_timestamp",
@@ -4260,6 +4931,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "uuid_extract_version",
@@ -4279,6 +4953,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "uuid_extract_timestamp",
@@ -4298,6 +4975,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "uuidv4",
@@ -4317,6 +4997,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "gen_random_uuid",
@@ -4336,6 +5019,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "uuidv7",
@@ -4355,6 +5041,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "uuidv7",
@@ -4374,6 +5063,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "now",
@@ -4393,6 +5085,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "clock_timestamp",
@@ -4412,6 +5107,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "nextval",
@@ -4431,6 +5129,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "currval",
@@ -4450,6 +5151,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "setval",
@@ -4469,6 +5173,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "setval",
@@ -4488,6 +5195,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lastval",
@@ -4507,6 +5217,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "current_setting",
@@ -4526,6 +5239,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "current_setting",
@@ -4545,6 +5261,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "num_nulls",
@@ -4564,6 +5283,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "num_nonnulls",
@@ -4583,6 +5305,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_ndims",
@@ -4602,6 +5327,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_length",
@@ -4621,6 +5349,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_lower",
@@ -4640,6 +5371,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_upper",
@@ -4659,6 +5393,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "cardinality",
@@ -4678,6 +5415,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_dims",
@@ -4697,6 +5437,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_to_json",
@@ -4716,6 +5459,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_to_json",
@@ -4735,6 +5481,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_append",
@@ -4754,6 +5503,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_prepend",
@@ -4773,6 +5525,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_cat",
@@ -4792,6 +5547,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_remove",
@@ -4811,6 +5569,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_replace",
@@ -4830,6 +5591,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_position",
@@ -4849,6 +5613,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_position",
@@ -4868,6 +5635,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_positions",
@@ -4887,6 +5657,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_to_string",
@@ -4901,11 +5674,14 @@ var operators = []operatorDesc{
 		Errors:        []string{"42804", "54000"},
 		ArgNames:      []string{},
 		ArgDefaults:   []string{},
-		Volatility:    "immutable",
+		Volatility:    "stable",
 		Variadic:      false,
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "array_to_string",
@@ -4920,11 +5696,14 @@ var operators = []operatorDesc{
 		Errors:        []string{"42804", "54000"},
 		ArgNames:      []string{},
 		ArgDefaults:   []string{},
-		Volatility:    "immutable",
+		Volatility:    "stable",
 		Variadic:      false,
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "string_to_array",
@@ -4944,6 +5723,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "string_to_array",
@@ -4963,6 +5745,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "concat",
@@ -4982,6 +5767,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "concat",
@@ -5001,6 +5789,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "concat",
@@ -5020,6 +5811,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "concat",
@@ -5039,6 +5833,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "concat",
@@ -5058,6 +5855,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "contains",
@@ -5077,6 +5877,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<@",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "contained_by",
@@ -5096,6 +5899,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "@>",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "overlaps",
@@ -5115,6 +5921,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "&&",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "contains",
@@ -5134,6 +5943,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<@",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "contains",
@@ -5153,6 +5965,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<@",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "contained_by",
@@ -5172,6 +5987,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "@>",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "contained_by",
@@ -5191,6 +6009,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "@>",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "overlaps",
@@ -5210,6 +6031,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "&&",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "strictly_left",
@@ -5229,6 +6053,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    ">>",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "strictly_right",
@@ -5248,6 +6075,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "<<",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "not_extend_right",
@@ -5267,6 +6097,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "not_extend_left",
@@ -5286,6 +6119,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "adjacent",
@@ -5305,6 +6141,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "-|-",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lower",
@@ -5324,6 +6163,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "upper",
@@ -5343,6 +6185,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "enum_first",
@@ -5362,6 +6207,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "enum_last",
@@ -5381,6 +6229,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "enum_range",
@@ -5400,6 +6251,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "enum_range",
@@ -5419,6 +6273,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lower",
@@ -5438,6 +6295,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "upper",
@@ -5457,6 +6317,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "length",
@@ -5476,6 +6339,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "length",
@@ -5495,6 +6361,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "char_length",
@@ -5514,6 +6383,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "character_length",
@@ -5533,6 +6405,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "octet_length",
@@ -5552,6 +6427,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "octet_length",
@@ -5571,6 +6449,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "length",
@@ -5590,6 +6471,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "char_length",
@@ -5609,6 +6493,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "character_length",
@@ -5628,6 +6515,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "octet_length",
@@ -5647,6 +6537,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "bit_length",
@@ -5666,6 +6559,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "bit_length",
@@ -5685,6 +6581,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "substr",
@@ -5704,6 +6603,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "substr",
@@ -5723,6 +6625,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "substr",
@@ -5742,6 +6647,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "substr",
@@ -5761,6 +6669,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "substring",
@@ -5780,6 +6691,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "substring",
@@ -5799,6 +6713,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "substring",
@@ -5818,6 +6735,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "substring",
@@ -5837,6 +6757,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "substring",
@@ -5856,6 +6779,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "substring",
@@ -5875,6 +6801,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "overlay",
@@ -5894,6 +6823,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "overlay",
@@ -5913,6 +6845,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "overlay",
@@ -5932,6 +6867,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "overlay",
@@ -5951,6 +6889,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "left",
@@ -5970,6 +6911,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "right",
@@ -5989,6 +6933,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lpad",
@@ -6008,6 +6955,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lpad",
@@ -6027,6 +6977,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "rpad",
@@ -6046,6 +6999,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "rpad",
@@ -6065,6 +7021,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "btrim",
@@ -6084,6 +7043,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "btrim",
@@ -6103,6 +7065,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "btrim",
@@ -6122,6 +7087,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ltrim",
@@ -6141,6 +7109,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ltrim",
@@ -6160,6 +7131,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ltrim",
@@ -6179,6 +7153,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "rtrim",
@@ -6198,6 +7175,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "rtrim",
@@ -6217,6 +7197,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "rtrim",
@@ -6236,6 +7219,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "replace",
@@ -6255,6 +7241,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "translate",
@@ -6274,6 +7263,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "repeat",
@@ -6293,6 +7285,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "reverse",
@@ -6312,6 +7307,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "strpos",
@@ -6331,6 +7329,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "position",
@@ -6350,6 +7351,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "position",
@@ -6369,6 +7373,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "split_part",
@@ -6388,6 +7395,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "starts_with",
@@ -6407,6 +7417,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "ascii",
@@ -6426,6 +7439,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "chr",
@@ -6445,6 +7461,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "initcap",
@@ -6464,6 +7483,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "to_hex",
@@ -6483,6 +7505,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "encode",
@@ -6502,6 +7527,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "decode",
@@ -6521,6 +7549,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "get_byte",
@@ -6540,6 +7571,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "set_byte",
@@ -6559,6 +7593,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "get_bit",
@@ -6578,6 +7615,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "set_bit",
@@ -6597,6 +7637,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "md5",
@@ -6616,6 +7659,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "md5",
@@ -6635,6 +7681,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sha224",
@@ -6654,6 +7703,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sha256",
@@ -6673,6 +7725,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sha384",
@@ -6692,6 +7747,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "sha512",
@@ -6711,6 +7769,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         false,
 		PreservesEq:   true,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "quote_literal",
@@ -6730,6 +7791,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "quote_ident",
@@ -6749,6 +7813,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "quote_nullable",
@@ -6768,6 +7835,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "like_escape",
@@ -6787,6 +7857,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "similar_to_escape",
@@ -6806,6 +7879,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "similar_to_escape",
@@ -6825,6 +7901,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "concat",
@@ -6844,6 +7923,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "concat_ws",
@@ -6863,6 +7945,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "format",
@@ -6882,6 +7967,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_replace",
@@ -6901,6 +7989,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_replace",
@@ -6920,6 +8011,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_match",
@@ -6939,6 +8033,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_match",
@@ -6958,6 +8055,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_split_to_array",
@@ -6977,6 +8077,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_split_to_array",
@@ -6996,6 +8099,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_like",
@@ -7015,6 +8121,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_like",
@@ -7034,6 +8143,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_count",
@@ -7053,6 +8165,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_count",
@@ -7072,6 +8187,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_count",
@@ -7091,6 +8209,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_substr",
@@ -7110,6 +8231,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_substr",
@@ -7129,6 +8253,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_substr",
@@ -7148,6 +8275,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_substr",
@@ -7167,6 +8297,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_substr",
@@ -7186,6 +8319,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_instr",
@@ -7205,6 +8341,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_instr",
@@ -7224,6 +8363,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_instr",
@@ -7243,6 +8385,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_instr",
@@ -7262,6 +8407,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_instr",
@@ -7281,6 +8429,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "regexp_instr",
@@ -7300,6 +8451,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "isempty",
@@ -7319,6 +8473,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lower_inc",
@@ -7338,6 +8495,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "upper_inc",
@@ -7357,6 +8517,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "lower_inf",
@@ -7376,6 +8539,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "upper_inf",
@@ -7395,6 +8561,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "i32range",
@@ -7414,6 +8583,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "i32range",
@@ -7433,6 +8605,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "i64range",
@@ -7452,6 +8627,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "i64range",
@@ -7471,6 +8649,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "numrange",
@@ -7490,6 +8671,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "numrange",
@@ -7509,6 +8693,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "tsrange",
@@ -7528,6 +8715,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "tsrange",
@@ -7547,6 +8737,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "tstzrange",
@@ -7566,6 +8759,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "tstzrange",
@@ -7585,6 +8781,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "daterange",
@@ -7604,6 +8803,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "daterange",
@@ -7623,6 +8825,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "range_union",
@@ -7642,6 +8847,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "range_difference",
@@ -7661,6 +8869,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "range_intersect",
@@ -7680,6 +8891,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "range_merge",
@@ -7699,6 +8913,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "jsonb_typeof",
@@ -7718,6 +8935,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "json_typeof",
@@ -7737,6 +8957,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "jsonb_array_length",
@@ -7756,6 +8979,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "json_array_length",
@@ -7775,6 +9001,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "jsonb_strip_nulls",
@@ -7794,6 +9023,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "json_strip_nulls",
@@ -7813,6 +9045,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "jsonb_pretty",
@@ -7832,6 +9067,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "to_jsonb",
@@ -7851,6 +9089,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "to_json",
@@ -7870,6 +9111,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "json_scalar",
@@ -7889,6 +9133,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "json_serialize",
@@ -7908,6 +9155,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "json_serialize",
@@ -7927,6 +9177,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "jsonb_build_array",
@@ -7946,6 +9199,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "json_build_array",
@@ -7965,6 +9221,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "jsonb_build_object",
@@ -7984,6 +9243,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 	{
 		Name:          "json_build_object",
@@ -8003,6 +9265,9 @@ var operators = []operatorDesc{
 		Cost:          0,
 		Traps:         true,
 		PreservesEq:   false,
+		Commutator:    "",
+		Negator:       "",
+		Selectivity:   "opaque",
 	},
 }
 

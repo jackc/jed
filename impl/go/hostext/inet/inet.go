@@ -58,21 +58,31 @@ func Register(b *jed.EnvironmentBuilder) error {
 			return err
 		}
 	}
+	// Each operator declares PostgreSQL's commutator for it. A commutator must be registered before
+	// the operator naming it (registration then links the pair both ways), so the later of each pair
+	// declares it: networkOps lists << and <<= before >> and >>=, and && over (inet, cidr) follows
+	// && over (cidr, inet), whose pair comes first; && over one type commutes with itself.
 	pairs := [][2]string{{"inet", "inet"}, {"cidr", "inet"}, {"inet", "cidr"}, {"cidr", "cidr"}}
+	registered := map[string]bool{}
 	for _, p := range pairs {
 		for _, o := range networkOps {
-			if err := b.RegisterOperator(o.symbol, o.fn, p[0], p[1]); err != nil {
+			op := jed.NewHostOperator(o.symbol, o.fn, p[0], p[1])
+			if registered[o.commutator+" "+p[1]+" "+p[0]] || (o.commutator == o.symbol && p[0] == p[1]) {
+				op.WithCommutator(o.commutator)
+			}
+			if err := b.RegisterOperator(op); err != nil {
 				return err
 			}
+			registered[o.symbol+" "+p[0]+" "+p[1]] = true
 		}
 	}
-	for _, o := range []struct{ symbol, fn, left, right string }{
-		{"+", "inetpl", "inet", "i64"},
-		{"+", "int8pl_inet", "i64", "inet"},
-		{"-", "inetmi_int8", "inet", "i64"},
-		{"-", "inetmi", "inet", "inet"},
+	for _, op := range []*jed.HostOperator{
+		jed.NewHostOperator("+", "inetpl", "inet", "i64"),
+		jed.NewHostOperator("+", "int8pl_inet", "i64", "inet").WithCommutator("+"),
+		jed.NewHostOperator("-", "inetmi_int8", "inet", "i64"),
+		jed.NewHostOperator("-", "inetmi", "inet", "inet"),
 	} {
-		if err := b.RegisterOperator(o.symbol, o.fn, o.left, o.right); err != nil {
+		if err := b.RegisterOperator(op); err != nil {
 			return err
 		}
 	}
@@ -93,13 +103,15 @@ func Register(b *jed.EnvironmentBuilder) error {
 	return nil
 }
 
-// networkOps are the five containment/overlap operators and the functions behind them.
-var networkOps = []struct{ symbol, fn string }{
-	{"<<", "network_sub"},
-	{"<<=", "network_subeq"},
-	{">>", "network_sup"},
-	{">>=", "network_supeq"},
-	{"&&", "network_overlap"},
+// networkOps are the five containment/overlap operators, the functions behind them, and each one's
+// commutator (PostgreSQL's pg_operator: << and >> commute, as do <<= and >>=; && commutes with
+// itself).
+var networkOps = []struct{ symbol, fn, commutator string }{
+	{"<<", "network_sub", ">>"},
+	{"<<=", "network_subeq", ">>="},
+	{">>", "network_sup", "<<"},
+	{">>=", "network_supeq", "<<="},
+	{"&&", "network_overlap", "&&"},
 }
 
 // ---- input / output ---------------------------------------------------------------------------

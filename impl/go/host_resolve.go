@@ -32,9 +32,22 @@ func hostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bo
 	fn := reg.function(id)
 	node := &rExpr{
 		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: fn.result.scalar, hostOp: op, hostArgs: fn.argTypes,
-		hostVolatile: fn.volatility == VolatilityVolatile, trap: hostTrapClass(fn),
+		hostVolatile: fn.volatility == VolatilityVolatile, trap: hostTrapClass(fn), hostCost: fn.cost,
+	}
+	if op {
+		node.hostOperator = reg.operatorOf(label, id)
 	}
 	return node, fn.result.resolved()
+}
+
+// noteHostCall records, on the statement being resolved, what a call of host function id implies
+// for a lane attempt: a volatile function's effect cannot be taken back by a discarded attempt, so
+// a subquery body that calls one is not attempt-safe (cost.md §6.1); a non-volatile one is, as a
+// non-volatile built-in is (builtin-registration.md §3.3 item 4).
+func noteHostCall(params *paramTypes, reg *hostRegistry, id int) {
+	if params != nil && reg.function(id).volatility == VolatilityVolatile {
+		params.attemptUnsafe = true
+	}
 }
 
 // hostCastNode wraps arg in the registered cast's function call.
@@ -122,7 +135,7 @@ func resolveHostOperator(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx, pa
 		rargs[i], tys[i] = r, t
 	}
 	if id, ok := hostExactMatch(reg, ids, tys); ok {
-		params.attemptUnsafe = true
+		noteHostCall(params, reg, id)
 		r, t := hostCallNode(reg, id, sym, rargs, true)
 		return r, t, true, nil
 	}
@@ -148,7 +161,7 @@ func resolveHostOperator(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx, pa
 				return nil, resolvedType{}, false, err
 			}
 			tys[i] = t
-			params.attemptUnsafe = true
+			noteHostCall(params, reg, id)
 			r, rt := hostCallNode(reg, id, sym, rargs, true)
 			return r, rt, true, nil
 		}
@@ -438,7 +451,7 @@ func resolveHostFunctionCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *par
 		rargs[i], tys[i] = r, t
 	}
 	if id, ok := hostExactMatch(reg, ids, tys); ok {
-		params.attemptUnsafe = true
+		noteHostCall(params, reg, id)
 		r, t := hostCallNode(reg, id, fc.Name, rargs, false)
 		return r, t, true, nil
 	}
@@ -664,7 +677,7 @@ func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNod
 	}
 	if src, ok := sigOfResolved(ity); ok {
 		if hc := reg.cast(src, hostSig(h)); hc != nil {
-			params.attemptUnsafe = true
+			noteHostCall(params, reg, hc.fn)
 			return hostCastNode(reg, hc, rinner), target, true, nil
 		}
 	}
@@ -714,7 +727,7 @@ func resolveCastFromHost(s *scope, reg *hostRegistry, e exprNode, ag *aggCtx, pa
 		return nil, resolvedType{}, true, err
 	}
 	if hc := reg.cast(hostSig(ity.host), scalarSig(target)); hc != nil {
-		params.attemptUnsafe = true
+		noteHostCall(params, reg, hc.fn)
 		// A target with a type modifier coerces the cast function's result to it, as the built-in
 		// cast to that modifier does (host-types.md §5.2): PostgreSQL's length-coercion step.
 		node, err := registeredCastTypmod(hostCastNode(reg, hc, rinner), target, tm, params)
@@ -774,9 +787,7 @@ func hostAssignToScalar(s *scope, node *rExpr, ty resolvedType, target scalarTyp
 		}
 		cast = hostCastNode(reg, hc, node)
 	}
-	if params != nil {
-		params.attemptUnsafe = true
-	}
+	noteHostCall(params, hostRegistryOf(s), cast.index)
 	return cast, to, true
 }
 
@@ -787,13 +798,12 @@ func hostAssignToScalar(s *scope, node *rExpr, ty resolvedType, target scalarTyp
 func reconcileHostComparison(s *scope, rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType, params *paramTypes) (*rExpr, resolvedType, *rExpr, resolvedType) {
 	toR, toL := hostComparisonCasts(s, lt, rt)
 	reg := hostRegistryOf(s)
-	if (toR != nil || toL != nil) && params != nil {
-		params.attemptUnsafe = true
-	}
 	switch {
 	case toR != nil:
+		noteHostCall(params, reg, toR.fn)
 		return hostCastNode(reg, toR, rl), rt, rr, rt
 	case toL != nil:
+		noteHostCall(params, reg, toL.fn)
 		return rl, lt, hostCastNode(reg, toL, rr), lt
 	}
 	return rl, lt, rr, rt
@@ -832,13 +842,12 @@ func reconcileHostArrayComparison(s *scope, rl *rExpr, lt resolvedType, ra *rExp
 	}
 	toR, toL := hostComparisonCasts(s, lt, *at.elem)
 	reg := hostRegistryOf(s)
-	if (toR != nil || toL != nil) && params != nil {
-		params.attemptUnsafe = true
-	}
 	switch {
 	case toR != nil:
+		noteHostCall(params, reg, toR.fn)
 		return hostCastNode(reg, toR, rl), *at.elem, ra, at
 	case toL != nil:
+		noteHostCall(params, reg, toL.fn)
 		// The cast's target is the left operand's type, a built-in one (label → text) or a host one.
 		elem := toL.target.colType()
 		node := &rExpr{kind: reArrayCast, operand: ra, castElem: &elem, hostElemMode: hostElemCall, hostElemFn: toL.fn}
@@ -854,13 +863,12 @@ func reconcileHostArrayComparison(s *scope, rl *rExpr, lt resolvedType, ra *rExp
 // function elemFn to the left operand's type, as an element-wise array cast converts each element.
 func reconcileHostMembership(s *scope, rl *rExpr, lt, elem resolvedType, params *paramTypes) (*rExpr, resolvedType, resolvedType, int) {
 	toR, toL := hostComparisonCasts(s, lt, elem)
-	if (toR != nil || toL != nil) && params != nil {
-		params.attemptUnsafe = true
-	}
 	switch {
 	case toR != nil:
+		noteHostCall(params, hostRegistryOf(s), toR.fn)
 		return hostCastNode(hostRegistryOf(s), toR, rl), elem, elem, -1
 	case toL != nil:
+		noteHostCall(params, hostRegistryOf(s), toL.fn)
 		return rl, lt, lt, toL.fn
 	}
 	return rl, lt, elem, -1
@@ -968,7 +976,7 @@ func resolveHostArrayCast(s *scope, from resolvedType, elemCol colType, to resol
 	dst, ok2 := sigOfResolved(to)
 	if ok1 && ok2 {
 		if c := reg.cast(src, dst); c != nil {
-			setHostElemCall(node, c.fn, params)
+			setHostElemCall(node, reg, c.fn, params)
 			return node, nil
 		}
 	}
@@ -993,13 +1001,11 @@ func resolveHostArrayCast(s *scope, from resolvedType, elemCol colType, to resol
 }
 
 // setHostElemCall makes the element-wise array cast node convert each element by the registered
-// cast function fn. The cast calls fn, so the statement is not attempt-safe (cost.md §6.1), as for
-// the scalar cast (host-types.md §5.2).
-func setHostElemCall(node *rExpr, fn int, params *paramTypes) {
+// cast function fn. The cast calls fn, which a lane attempt treats as it does the scalar cast
+// (noteHostCall; cost.md §6.1, host-types.md §5.2).
+func setHostElemCall(node *rExpr, reg *hostRegistry, fn int, params *paramTypes) {
 	node.hostElemMode, node.hostElemFn = hostElemCall, fn
-	if params != nil {
-		params.attemptUnsafe = true
-	}
+	noteHostCall(params, reg, fn)
 }
 
 // hostCallElements converts every present element of the (non-NULL) array v by the cast function
@@ -1061,7 +1067,9 @@ func (e *rExpr) evalHostArrayCast(v Value, env *evalEnv, m *costMeter) (Value, e
 
 // gistHostMatch finds the first WHERE AND-chain conjunct a host GiST opclass on colGlobal
 // accelerates (host-types.md §7.2): a host operator call `col SYMBOL Q` whose (symbol, right type)
-// the opclass lists, with the column on the left and Q a constant. Returns Q and the symbol.
+// the opclass lists, with Q a constant; or `Q SYMBOL col` when the operator declares a commutator C
+// the opclass lists for Q's type, read as `col C Q` (builtin-registration.md §3.3 item 6). Returns
+// Q and the symbol the opclass serves.
 func gistHostMatch(_ *hostRegistry, filter *rExpr, colGlobal int, g *hostGistEntry) (*rExpr, string, bool) {
 	if filter == nil || g == nil {
 		return nil, "", false
@@ -1072,10 +1080,18 @@ func gistHostMatch(_ *hostRegistry, filter *rExpr, colGlobal int, g *hostGistEnt
 		}
 		return gistHostMatch(nil, filter.rhs, colGlobal, g)
 	}
-	if filter.kind == reHostFunc && filter.hostOp && len(filter.sargs) == 2 && len(filter.hostArgs) == 2 &&
-		isColumn(filter.sargs[0], colGlobal) && rexprIsConstant(filter.sargs[1]) &&
+	if filter.kind != reHostFunc || !filter.hostOp || len(filter.sargs) != 2 || len(filter.hostArgs) != 2 {
+		return nil, "", false
+	}
+	if isColumn(filter.sargs[0], colGlobal) && rexprIsConstant(filter.sargs[1]) &&
 		g.accelerates(filter.cText, filter.hostArgs[1]) {
 		return filter.sargs[1], filter.cText, true
+	}
+	// The commutator of `Q SYMBOL col` is registered over (col's type, Q's type), so the opclass is
+	// asked for it with Q's type as its right operand.
+	if o := filter.hostOperator; o != nil && o.commutator != "" && isColumn(filter.sargs[1], colGlobal) &&
+		rexprIsConstant(filter.sargs[0]) && g.accelerates(o.commutator, filter.hostArgs[0]) {
+		return filter.sargs[0], o.commutator, true
 	}
 	return nil, "", false
 }

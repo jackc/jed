@@ -154,7 +154,7 @@ func resolveBuiltinRegisteredCast(s *scope, e exprNode, ag *aggCtx, params *para
 		rewindProbe(ag, params, m)
 		return nil, resolvedType{}, false, nil
 	}
-	params.attemptUnsafe = true
+	noteHostCall(params, reg, hc.fn)
 	node, err := registeredCastTypmod(hostCastNode(reg, hc, rinner), target, tm, params)
 	return node, resolvedTypeOf(target), true, err
 }

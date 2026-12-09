@@ -107,6 +107,7 @@ const InvalidColumnReference SQLState
 const InvalidDatetimeFormat SQLState
 const InvalidEscapeSequence SQLState
 const InvalidForeignKey SQLState
+const InvalidFunctionDefinition SQLState
 const InvalidName SQLState
 const InvalidObjectDefinition SQLState
 const InvalidParameterValue SQLState
@@ -170,6 +171,9 @@ const SQLJSONScalarRequired SQLState
 const ScalarMemoryLimitExceeded SQLState
 const ScratchEncryptionAuto ScratchEncryption
 const ScratchEncryptionOn ScratchEncryption
+const SelectivityMatch Selectivity
+const SelectivityMatching Selectivity
+const SelectivityOpaque Selectivity
 const SequenceGeneratorLimitExceeded SQLState
 const SessionCostLimitExceeded SQLState
 const SingletonSQLJSONItemRequired SQLState
@@ -405,6 +409,7 @@ func NewHostFunction(string, []string, string, HostKernel) *HostFunction
 func NewHostIntType(string, string, HostIntClass, HostIntInput, HostIntOutput) *HostType
 func NewHostLaneAggregate(string, []string, string, string, HostAggregateLaneStep) *HostAggregate
 func NewHostLaneFunction(string, []string, string, HostLaneKernel) *HostFunction
+func NewHostOperator(string, string, string, string) *HostOperator
 func NewHostType(string, string, HostTypeInput, HostTypeOutput) *HostType
 func NewManualClock(int64) *ManualClock
 func NewSeededRandom(uint64) *SeededRandom
@@ -483,7 +488,7 @@ method (*EnvironmentBuilder) RegisterAggregate(*HostAggregate) error
 method (*EnvironmentBuilder) RegisterCast(string, string, string, CastContext) error
 method (*EnvironmentBuilder) RegisterFunction(*HostFunction) error
 method (*EnvironmentBuilder) RegisterGistOpclass(string, *HostGistOpclass) error
-method (*EnvironmentBuilder) RegisterOperator(string, string, string, string) error
+method (*EnvironmentBuilder) RegisterOperator(*HostOperator) error
 method (*EnvironmentBuilder) RegisterType(*HostType) error
 method (*EnvironmentBuilder) SetClockSource(ClockSource)
 method (*EnvironmentBuilder) SetRandomSource(RandomSource)
@@ -498,6 +503,9 @@ method (*HostFunction) WithPreservesEquality(bool) *HostFunction
 method (*HostFunction) WithSemanticVersion(uint32) *HostFunction
 method (*HostFunction) WithTraps(bool) *HostFunction
 method (*HostFunction) WithVolatility(Volatility) *HostFunction
+method (*HostOperator) WithCommutator(string) *HostOperator
+method (*HostOperator) WithNegator(string) *HostOperator
+method (*HostOperator) WithSelectivity(Selectivity) *HostOperator
 method (*HostType) BoolValue(bool) Value
 method (*HostType) IntValue(int64) Value
 method (*HostType) NotComparable() *HostType
@@ -672,6 +680,7 @@ type HostIntOutput func(int64) string
 type HostIntTypmodApply func(int64, int32, bool) (int64, error)
 type HostKernel func([]Value) (Value, error)
 type HostLaneKernel func([]Lane, *LaneOut) error
+type HostOperator struct
 type HostType struct
 type HostTypeInput func(string) ([]byte, error)
 type HostTypeKey func([]byte) []byte
@@ -714,6 +723,7 @@ type Scanner interface
 type ScratchEncryption uint8
 type ScriptSummary struct
 type SeededRandom struct
+type Selectivity int
 type Session struct
 type SessionOptions struct
 type StatementSpan struct

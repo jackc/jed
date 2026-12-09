@@ -1,10 +1,11 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: decided (2026-12-09); step 0, step 1a and §3.4 item 8 built (2026-12-09), the rest not
-> built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> **Status: decided (2026-12-09); steps 0, 1a and 1b and §3.4 item 8 built (2026-12-09; step 1b in
+> the Go core, Rust and TypeScript following), the rest not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
-> fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule) and step 4's item 8
-> (generic operator lexing, D11) are built; nothing else is. The contract docs describe what the
+> fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
+> safety, estimator facts, commutator and negator) and step 4's item 8 (generic operator lexing,
+> D11) are built; nothing else is. The contract docs describe what the
 > cores do today; §7's steps change them, each in the same change as its code.
 >
 > The goal, set by the maintainer: the only difference between a built-in and a host-provided
@@ -247,19 +248,53 @@ so.
    (an amplifier: `repeat`, the pads, `replace`, `array_replace`, a decimal transcendental) is not
    folded, because the allowance is the session's `max_scalar_bytes` and its `54P04` must still
    surface where execution reaches the call (planner.md §3.7). 103 corpus records moved (costs down,
-   `EXPLAIN` printing constants); no result, type or error changed. `array_to_string` is catalog
-   `immutable` but renders a `timestamptz` element in the session zone; a `timestamptz[]` argument is
-   outside the fold domain, so folding is unaffected, and the call is recorded as not immutable for
-   folding — its index admission (which does not mark it) is §8 item 6.
+   `EXPLAIN` printing constants); no result, type or error changed. `array_to_string`, which renders
+   a `timestamptz` element in the session zone, is catalog `stable` as in PostgreSQL since step 1b,
+   so it neither folds nor enters an index expression (`42P17`, corpus
+   `expr/array_text_conversion.test`); step 1a's special case for a `timestamptz[]` argument is gone.
+   The other session-zone renderers were checked against PostgreSQL's `provolatile`: `format`,
+   `concat` and `concat_ws` are already `stable`; `to_json`, `to_jsonb`, `array_to_json`,
+   `row_to_json` and the `json[b]_build_*` builders are `stable` in PostgreSQL but `immutable` in the
+   catalog with index-dependencies.md's argument-sensitive rule (not immutable when an argument
+   contains `timestamptz`), a deliberate narrowing that is not this bug.
 4. **Safe to discard** (layout-classes §4), read by `discardSafe`, admitting the declaring
    function to the columnar lanes. The hand-written `volatileScalarFuncs` list becomes the
-   volatility field. S–M.
+   volatility field. S–M. *Built 2026-12-09 (step 1b)*: a built-in call is safe unless the overload
+   it resolved to is catalog `volatile` (the resolver records it on the call node, which the
+   plan-time-constant test reads too); a host function, operator or registered cast is safe unless
+   its function is declared `volatile`, and a subquery body calling one stays attempt-safe
+   ([cost.md §6.1](cost.md)). A non-volatile host kernel may thus run on the rows of an attempt
+   that is then discarded — wasted host work of the kind the batch prefetch already allows. Lane
+   choice is cost-neutral by the lane contract, so no corpus cost or result moved. One exception
+   keeps a host call off a lane: an aggregate operand that calls host code keeps the row path,
+   where it is a host batching site (extensibility.md §4.2.1) the lane would call one row at a
+   time.
 5. **Estimator facts.** A selectivity class for an operator (the estimator.md §4 classes: `match`,
    `matching`, `opaque`), a cardinality estimate for a set-returning function, and the declared
    cost counted in the estimate and in conjunct order (estimator.md §2's rule that the estimate
-   follows the runtime schedule). S each.
+   follows the runtime schedule). S each. *Built 2026-12-09 (step 1b)*, except the set-returning
+   function's cardinality, which waits for host set-returning functions (§3.4 item 1, step 4): a
+   built-in operator's class is its catalog row's `selectivity` field (`like`, `ilike`, `~`, `~*`
+   are `match`; the estimator's other built-in classes stay keyed by its access paths); a host
+   operator declares one (Go `HostOperator.WithSelectivity`, default opaque) and the estimator
+   reads it from the call node; a host call counts its function's declared cost in place of one
+   `operator_eval` in the estimate and in the conjunct order (planner.md §3.0). Corpus
+   `query/host_operator_facts_jed.test`.
 6. **Commutator and negator** on operators, read where `flipCompare`, `negateCompare` and the GIN
-   `@>`/`<@` swap are hard-coded today. S–M.
+   `@>`/`<@` swap are hard-coded today. S–M. *Built 2026-12-09 (step 1b)*: catalog `commutator` and
+   `negator` fields (PostgreSQL's pairs; verify.rb checks the pairing), codegen'd and read by the
+   comparison flip and negation (key bounds, the implication prover, statistics), the GIN array
+   strategies and the GiST range strategies — `Q <@ range_col` now takes `range_col @> Q`'s bound
+   (corpus `query/gist_commuted_scan.test`). A host operator declares them (Go
+   `HostOperator.WithCommutator`, `WithNegator`), validated at registration as PostgreSQL's CREATE
+   OPERATOR validates them, without shell operators: the named commutator must already be
+   registered over (right, left), unless it is the operator itself over one type; the named
+   negator over (left, right), not the operator itself, both returning boolean; registering the
+   later operator links the pair both ways, and a target already linked to another operator is
+   `42P13`, as is a negator or selectivity class on a non-boolean operator (a missing operator is
+   `42883`). The host GiST bound reads the commutator: `'10.0.0.0/8'::inet >> addr` takes
+   `addr << '10.0.0.0/8'`'s bound. No planner path uses a host negator yet (the prover's negation
+   covers the built-in comparisons only); it is recorded for one.
 7. **An `EXPLAIN` label** (a name, or infix rendering for an operator). A host operator renders
    `&&(a, b)` today. S. *Built 2026-12-09 (step 0)*: an operator renders infix with its symbol,
    `(a && b)`, whoever registered it ([explain.md](explain.md)); a function renders by its name. No
@@ -633,7 +668,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    every immutable call and re-pins the corpus costs and `EXPLAIN` output that folding moves, the
    one step here that changes corpus costs. Split in two: **1a** (§3.3 items 1 and 3, §3.5 item 1:
    declared `traps` and `preserves_equality`, D7's fold rule) is *built 2026-12-09*; **1b** (§3.3
-   items 4–6: discard safety and the lanes, estimator facts, commutator and negator) is not.
+   items 4–6: discard safety and the lanes, estimator facts, commutator and negator) is *built
+   2026-12-09* in the Go core, with the set-returning function's cardinality deferred to step 4.
 2. **Kernel context, NULL handling and the engine-kernel catalog** (§3.2 items 1–2 and 5; §3.1
    item 3), with D3 and D4. The first named kernels are the ones a host type of an existing layout
    class can reuse (the integer arithmetic, the text functions).
@@ -674,8 +710,3 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    literal, a parameter, an outer or a sibling column, so `inet_col = $1::cidr` (the key compared
    to `inet($1)`), `dec_col = $1::i32` and `k = abs($1)` scan in full. Taking it moves built-in plans
    and costs too, so it is decided on its own, not as step 0's host-symmetry fix (§3.3 item 2).
-6. `array_to_string` (catalog `immutable`) renders a `timestamptz` element in the session zone, but
-   index admission does not mark the call nonimmutable as it does `to_jsonb` over a `timestamptz`
-   (`containsTimestamptz`), so an index over `array_to_string(tstz_array_col, ',')` is accepted and
-   its keys depend on the session zone. Found in step 1a; a catalog or admission fix (PostgreSQL
-   marks `array_to_string` stable), not taken there.

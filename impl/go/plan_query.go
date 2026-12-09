@@ -2471,12 +2471,12 @@ func (db *engine) unifyHostSetopColumn(op setOpKind, lhs, rhs queryExpr, i int, 
 			// An array converts element-wise through the cast (§5.3 "Arrays of host types").
 			if c, _ := hostArrayElemCast(reg, t, common); c != nil {
 				conv[k] = setopConvert{cast: true, array: true, fn: c.fn}
-				ptypes.attemptUnsafe = true
+				noteHostCall(ptypes, reg, c.fn)
 			}
 		case isHostRegistered(t) || isHostRegistered(common):
 			if c := hostImplicitCast(reg, t, common); c != nil {
 				conv[k] = setopConvert{cast: true, fn: c.fn}
-				ptypes.attemptUnsafe = true
+				noteHostCall(ptypes, reg, c.fn)
 			}
 		}
 	}

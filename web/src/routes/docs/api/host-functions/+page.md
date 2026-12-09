@@ -93,13 +93,15 @@ type, a kernel, and four declarations:
 
 - **`cost`** — a non-negative static weight, charged once per call. This is the load-bearing one: it
   is **guarded against a session's `max_cost`**, so a heavy host function aborts `54P01` *before its
-  kernel runs*. This admits the declared work under the [cost ceiling](../resource-limits/); the host
+  kernel runs*. The planner counts it too: a `WHERE` condition over an expensive function is checked
+  after the cheaper conditions beside it, and plan estimates include it. This admits the declared work under the [cost ceiling](../resource-limits/); the host
   remains responsible for the kernel's actual work and memory use. (Defaults to `1`.)
 - **`volatility`** — `immutable` / `stable` / `volatile` (PostgreSQL's notion). An **`immutable`**
   function may back a persisted index (below) and is computed once at planning when its arguments
   are constants; any but a `volatile` one is computed once per scan when its arguments are constants
-  or parameters, so `addr << network($1)` can use a GiST index as a built-in call would. Defaults to
-  `volatile` (the safe assumption).
+  or parameters, so `addr << network($1)` can use a GiST index as a built-in call would. Any but a
+  `volatile` function may also run inside jed's faster column-at-a-time paths, which can evaluate
+  it on rows a later step discards. Defaults to `volatile` (the safe assumption).
 - **`traps`** — whether the function may raise an error (defaults to `true`). Declaring it `false`
   (Go `WithTraps(false)`, Rust `.traps(false)`, TS `traps: false`) promises the kernel never fails
   for any arguments of its declared types, so the planner may run a `WHERE` or `ON` condition over

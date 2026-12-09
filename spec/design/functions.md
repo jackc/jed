@@ -982,6 +982,18 @@ functions (a json argument is parsed on demand), and the array and range functio
 kinds). The amplifiers (`replace`, `repeat`, the pads), the growth kernels,
 and everything that can raise stay unclassified.
 
+Operator rows carry three more planner facts, PostgreSQL's `pg_operator` columns
+([builtin-registration.md §3.3 items 5, 6](builtin-registration.md)): **`commutator`** (the symbol
+of the operator over the reversed families with `a OP b = b COM a`), **`negator`** (the symbol of
+the boolean operator over the same families with `NOT (a OP b) = a NEG b` for non-NULL operands)
+and **`selectivity`** (`match`, `matching` or the default `opaque`, the estimator.md §4 class of a
+predicate `a OP b`). The comparison flip and negation, the GIN array strategies and the GiST range
+strategies read the first two; the estimator reads the third. `verify.rb` checks that each
+commutator row exists over the reversed families and names the row back, that a negator is boolean,
+not the operator itself, and names it back, that only a boolean operator has a class, and that the
+facts agree across a symbol's rows. The comparison operators, `@>`/`<@`, `&&`, `<<`/`>>` and `-|-`
+declare PostgreSQL's pairs; `LIKE`, `ILIKE`, `~` and `~*` are `match`.
+
 Casts carry the same two fields in [../types/casts.toml](../types/casts.toml), per `(from, to)` row:
 the integer widenings, integer → `decimal` / `f32` / `f64`, `f32` → `f64`, `boolean` ↔ `i32`, and
 integer / `boolean` / `uuid` / `timestamp` / `date` → `text` are `traps = false, preserves_equality =

@@ -561,21 +561,6 @@ func statisticsColumn(expr *rExpr, rel scopeRel) (int, bool) {
 	return expr.index - rel.offset, true
 }
 
-func statisticsReverseOp(op binaryOp) binaryOp {
-	switch op {
-	case opLt:
-		return opGt
-	case opLe:
-		return opGe
-	case opGt:
-		return opLt
-	case opGe:
-		return opLe
-	default:
-		return op
-	}
-}
-
 func statisticsComparison(expr *rExpr, rel scopeRel) (int, binaryOp, *rExpr, bool) {
 	if expr == nil || expr.kind != reCompare {
 		return 0, 0, nil, false
@@ -587,7 +572,7 @@ func statisticsComparison(expr *rExpr, rel scopeRel) (int, binaryOp, *rExpr, boo
 	}
 	if column, ok := statisticsColumn(expr.rhs, rel); ok {
 		if _, err := rExprConstToValue(expr.lhs); err == nil || expr.lhs.kind == reParam {
-			return column, statisticsReverseOp(expr.op), expr.lhs, true
+			return column, flipCompare(expr.op), expr.lhs, true
 		}
 	}
 	return 0, 0, nil, false

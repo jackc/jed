@@ -1105,7 +1105,10 @@ because input has type unknown"). A non-array first argument is `42883`. A resul
 
 ### 15.3 Cost
 
-One `operator_eval` for the node. `array_to_string` is an **amplifier** ([cost.md](cost.md) §8.1):
+One `operator_eval` for the node. `array_to_string` is `stable`, as in PostgreSQL (a `timestamptz`
+element renders in the session zone), so it never folds and is not admitted to an index expression
+(`42P17`, [index-dependencies.md](index-dependencies.md)); `string_to_array` is `immutable`.
+`array_to_string` is an **amplifier** ([cost.md](cost.md) §8.1):
 the separator and the null string are repeated once per element, so an operand controls the
 output's multiple of the input. It charges `scalar_byte × payload(a)` for its input and guards,
 charges one `timezone` unit per finite `timestamptz` element it renders, renders each item (each is

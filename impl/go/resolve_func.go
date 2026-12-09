@@ -1111,7 +1111,6 @@ func resolveArrayTextFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramT
 	}
 	textHint := scalarText
 	rargs := make([]*rExpr, len(fc.Args))
-	var arrayT resolvedType
 	for i, a := range fc.Args {
 		if i == 0 && toString {
 			// An untyped operand (a bare string literal or $N) cannot bind the polymorphic type.
@@ -1129,7 +1128,7 @@ func resolveArrayTextFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramT
 			default:
 				return nil, resolvedType{}, noFuncOverload(name)
 			}
-			rargs[i], arrayT = r, t
+			rargs[i] = r
 			continue
 		}
 		r, t, err := resolve(s, *a, &textHint, ag, params)
@@ -1147,10 +1146,12 @@ func resolveArrayTextFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramT
 		elem := resolvedType{kind: rtText}
 		result = resolvedType{kind: rtArray, elem: &elem}
 	}
-	// array_to_string renders a timestamptz element in the session zone, though its catalog row says
-	// immutable: such a call is not immutable (and so never folds, planner.md §3.7).
-	immutable := !toString || !arrayT.containsTimestamptz()
-	return &rExpr{kind: reArrayFunc, afunc: arrayFuncID(name), sargs: rargs, immutableCall: immutable}, result, nil
+	// The overload's catalog volatility: array_to_string is stable (a timestamptz element renders in
+	// the session zone, as in PostgreSQL), so it neither folds nor enters an index; string_to_array
+	// is immutable.
+	desc := scalarFuncDescArity(name, len(fc.Args))
+	params.nonimmutable = params.nonimmutable || desc.Volatility != "immutable"
+	return &rExpr{kind: reArrayFunc, afunc: arrayFuncID(name), sargs: rargs, immutableCall: desc.Volatility == "immutable"}, result, nil
 }
 
 // resolveArrayFunc resolves a polymorphic array function call (array-functions.md §3): resolve the
@@ -4591,7 +4592,7 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 	// promotion. index holds the frozen-registry id; cText carries the name for EXPLAIN.
 	hostIDs := hostRegistryOf(s).overloads(name, len(tys))
 	if id, ok := hostExactMatch(hostRegistryOf(s), hostIDs, tys); ok {
-		params.attemptUnsafe = true
+		noteHostCall(params, hostRegistryOf(s), id)
 		r, t := hostCallNode(hostRegistryOf(s), id, name, rargs, false)
 		return r, t, nil
 	}
@@ -4631,7 +4632,7 @@ func resolveHostLiteralCall(s *scope, fc *funcCallExpr, cands []int, rargs []*rE
 	if err != nil || !ok {
 		return nil, resolvedType{}, false, err
 	}
-	params.attemptUnsafe = true
+	noteHostCall(params, reg, id)
 	r, t := hostCallNode(reg, id, fc.Name, rargs, op)
 	return r, t, true, nil
 }
@@ -4947,7 +4948,7 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins,
 		r, t, err := adoptScalarOverload(s, fc, chosen.builtin, rargs, ctys, nil, ag, params)
 		return r, t, true, err
 	}
-	params.attemptUnsafe = true
+	noteHostCall(params, reg, chosen.host)
 	r, t := hostCallNode(reg, chosen.host, fc.Name, rargs, op)
 	return r, t, true, nil
 }
@@ -5053,7 +5054,7 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, b
 		if chosen.casts != nil && chosen.casts[i] != nil {
 			rargs[i] = hostCastNode(reg, chosen.casts[i], rargs[i])
 			ctys[i] = chosen.casts[i].target.resolved()
-			params.attemptUnsafe = true
+			noteHostCall(params, reg, chosen.casts[i].fn)
 			continue
 		}
 		if !chosen.hasTarget[i] {
@@ -5157,7 +5158,7 @@ func adoptScalarOverload(s *scope, fc *funcCallExpr, desc *operatorDesc, rargs [
 			rargs[i] = widenFloatToF64(rargs[i], tys[i])
 		}
 	}
-	return &rExpr{kind: reScalarFunc, sfunc: fn, sargs: rargs, result: result, immutableCall: desc.Volatility == "immutable"}, resolvedTypeOf(result), nil
+	return &rExpr{kind: reScalarFunc, sfunc: fn, sargs: rargs, result: result, immutableCall: desc.Volatility == "immutable", volatileCall: desc.Volatility == "volatile"}, resolvedTypeOf(result), nil
 }
 
 // fixedSlotMatches reports whether a VARIADIC function's FIXED parameter (concat_ws's separator,

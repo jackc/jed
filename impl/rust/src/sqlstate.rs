@@ -178,6 +178,8 @@ pub enum SqlState {
     UndefinedParameter,
     /// 42P17 — functions in index expression must be marked IMMUTABLE
     InvalidObjectDefinition,
+    /// 42P13 — {detail}
+    InvalidFunctionDefinition,
     /// 42611 — cannot specify USING when altering type of generated column
     InvalidColumnDefinition,
     /// 42P20 — {detail}
@@ -331,6 +333,7 @@ impl SqlState {
             SqlState::InvalidRecursion => "42P19",
             SqlState::UndefinedParameter => "42P02",
             SqlState::InvalidObjectDefinition => "42P17",
+            SqlState::InvalidFunctionDefinition => "42P13",
             SqlState::InvalidColumnDefinition => "42611",
             SqlState::WindowingError => "42P20",
             SqlState::CollationMismatch => "42P21",
@@ -454,6 +457,7 @@ impl SqlState {
             "42P19" => Some(SqlState::InvalidRecursion),
             "42P02" => Some(SqlState::UndefinedParameter),
             "42P17" => Some(SqlState::InvalidObjectDefinition),
+            "42P13" => Some(SqlState::InvalidFunctionDefinition),
             "42611" => Some(SqlState::InvalidColumnDefinition),
             "42P20" => Some(SqlState::WindowingError),
             "42P21" => Some(SqlState::CollationMismatch),
@@ -586,6 +590,7 @@ pub const ERRORS: &[ErrorDesc] = &[
     ErrorDesc { code: "42P19", name: "invalid_recursion", class: "syntax error or access rule violation" },
     ErrorDesc { code: "42P02", name: "undefined_parameter", class: "syntax error or access rule violation" },
     ErrorDesc { code: "42P17", name: "invalid_object_definition", class: "syntax error or access rule violation" },
+    ErrorDesc { code: "42P13", name: "invalid_function_definition", class: "syntax error or access rule violation" },
     ErrorDesc { code: "42611", name: "invalid_column_definition", class: "syntax error or access rule violation" },
     ErrorDesc { code: "42P20", name: "windowing_error", class: "syntax error or access rule violation" },
     ErrorDesc { code: "42P21", name: "collation_mismatch", class: "syntax error or access rule violation" },

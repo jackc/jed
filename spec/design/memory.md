@@ -350,7 +350,8 @@ contract, because it decides what a statement reserves:
   uncorrelated pass (cost.md "Subqueries"), so an uncorrelated subquery key such as
   `GROUP BY (SELECT 1)` is a constant integer key and takes the lane. Every aggregate is one of
   `count(*)`, `count`, `sum`, `avg`, `min`, `max` (`sum`/`avg` over an integer,
-  decimal, or float) over a bare column or over an expression on the allowlist, with
+  decimal, or float) over a bare column or over an expression on the allowlist that calls no
+  host code (an aggregate operand is a host batching site, extensibility.md §4.2.1), with
   no `DISTINCT`, `FILTER`, or in-aggregate `ORDER BY`; no window or `DISTINCT`. A
   `HAVING` and an `ORDER BY` over the result are part of the shape in every form.
 - *Expression key.* Each surviving record evaluates the key expression after its

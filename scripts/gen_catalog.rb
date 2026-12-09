@@ -194,6 +194,9 @@ def rust_entry(op)
     "        cost: #{op['cost'] || 0},",
     "        traps: #{op_traps(op)},",
     "        preserves_equality: #{op_preserves_equality(op)},",
+    "        commutator: #{rust_str(op['commutator'] || '')},",
+    "        negator: #{rust_str(op['negator'] || '')},",
+    "        selectivity: #{rust_str(op['selectivity'] || 'opaque')},",
     "    },",
   ].join("\n")
 end
@@ -289,6 +292,13 @@ def rust_file(ops, aggs, srfs, wins)
         pub traps: bool,
         /// With `traps = false`: equal arguments give equal results (functions.md §15).
         pub preserves_equality: bool,
+        /// The commutator symbol (PostgreSQL's COMMUTATOR): `a op b` is `b commutator a`. "" = none.
+        pub commutator: &'static str,
+        /// The negator symbol (PostgreSQL's NEGATOR): `NOT (a op b)` is `a negator b` for non-NULL
+        /// operands. "" = none.
+        pub negator: &'static str,
+        /// The estimator selectivity class (estimator.md §4): "match" | "matching" | "opaque".
+        pub selectivity: &'static str,
     }
 
     /// Every operator in the catalog, in catalog order.
@@ -489,6 +499,9 @@ def go_entry(op)
     ["Cost",          (op["cost"] || 0).to_s],
     ["Traps",         op_traps(op).to_s],
     ["PreservesEq",   op_preserves_equality(op).to_s],
+    ["Commutator",    go_str(op["commutator"] || "")],
+    ["Negator",       go_str(op["negator"] || "")],
+    ["Selectivity",   go_str(op["selectivity"] || "opaque")],
   ]
   w = fields.map { |k, _| k.length }.max
   lines = fields.map { |k, v| "\t\t#{k}:#{' ' * (w - k.length + 1)}#{v}," }
@@ -588,6 +601,14 @@ def go_file(ops, aggs, srfs, wins)
     \tTraps bool
     \t// PreservesEq (with Traps false): equal arguments give equal results (preserves_equality).
     \tPreservesEq bool
+    \t// Commutator is the commutator symbol (PostgreSQL's COMMUTATOR): `a op b` is
+    \t// `b Commutator a`. "" = none.
+    \tCommutator string
+    \t// Negator is the negator symbol (PostgreSQL's NEGATOR): `NOT (a op b)` is `a Negator b`
+    \t// for non-NULL operands. "" = none.
+    \tNegator string
+    \t// Selectivity is the estimator class (estimator.md §4): "match" | "matching" | "opaque".
+    \tSelectivity string
     }
 
     // Operators lists every operator in the catalog, in catalog order.
@@ -784,6 +805,9 @@ def ts_entry(op)
   lines << "    cost: #{op['cost'] || 0},"
   lines << "    traps: #{op_traps(op)},"
   lines << "    preservesEquality: #{op_preserves_equality(op)},"
+  lines << "    commutator: #{ts_str(op['commutator'] || '')},"
+  lines << "    negator: #{ts_str(op['negator'] || '')},"
+  lines << "    selectivity: #{ts_str(op['selectivity'] || 'opaque')},"
   lines << "  },"
   lines.join("\n")
 end
@@ -873,6 +897,13 @@ def ts_file(ops, aggs, srfs, wins)
       traps: boolean;
       // With traps = false: equal arguments give equal results (functions.md §15).
       preservesEquality: boolean;
+      // The commutator symbol (PostgreSQL's COMMUTATOR): `a op b` is `b commutator a`. "" = none.
+      commutator: string;
+      // The negator symbol (PostgreSQL's NEGATOR): `NOT (a op b)` is `a negator b` for non-NULL
+      // operands. "" = none.
+      negator: string;
+      // The estimator selectivity class (estimator.md §4): "match" | "matching" | "opaque".
+      selectivity: string;
     }
 
     // Every operator in the catalog, in catalog order.

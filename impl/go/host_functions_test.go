@@ -3092,7 +3092,7 @@ func TestByteaIsAPreloadedType(t *testing.T) {
 		if err := b.RegisterFunction(f); err != nil {
 			t.Fatal(err)
 		}
-		if err := b.RegisterOperator("+", ty+"_op", ty, ty); err != nil {
+		if err := b.RegisterOperator(NewHostOperator("+", ty+"_op", ty, ty)); err != nil {
 			t.Fatalf("RegisterOperator(+, %s, %s) = %v", ty, ty, err)
 		}
 	}

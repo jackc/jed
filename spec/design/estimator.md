@@ -347,8 +347,11 @@ Let `N` be a base relation's exact row count.
   both bounds are NULL.
 - A structurally contradictory range or conflicting equality: `0`.
 - `IS NULL`: `scale_ceil(N, null_test)`; `IS NOT NULL`: its complement.
-- LIKE/ILIKE/regex/pattern class: the `match` or `matching` fact assigned by the operator catalog's
-  future estimator classification; absent a classification, `opaque`.
+- An operator with a selectivity class: that class's fact. A built-in operator's is its function
+  catalog row's `selectivity` field (`LIKE`, `ILIKE`, `~` and `~*` are `match`;
+  [functions.md](functions.md)); a host operator's is the class it declared at registration
+  (`match`, `matching` or the default `opaque`, [builtin-registration.md §3.3 item 5](builtin-registration.md)),
+  read the same way for `const OP col` as for `col OP const`. Absent a class, `opaque`.
 - A bare boolean column/expression: `boolean`.
 - An otherwise supported predicate with no specialized rule: `opaque`.
 
@@ -533,6 +536,9 @@ The following rules cover additional units:
 
 - fixed structural calls such as `timezone` and `sequence_advance` count once per estimated
   invocation when the corresponding built-in runs;
+- a call of a host function, host operator or registered host cast counts its function's declared
+  cost in place of the call's one `operator_eval`, as the meter charges it
+  ([extensibility.md](extensibility.md) §4.2); its arguments count as usual;
 - a quantified comparison (`x op ANY/ALL(A)`) counts one more `operator_eval` per element of `A`
   when the estimator knows the element count — an `ARRAY[...]` constructor's elements, or a
   plan-time-readable array's flattened elements (a NULL array has none) — matching the per-element
@@ -550,7 +556,8 @@ The following rules cover additional units:
   and includes each composite part's four-byte length frame;
 - `aggregate_accumulate` is `input_rows × aggregate_count`;
 - `cte_scan_row` is materialized rows per reference;
-- `generated_row` is the SRF cardinality;
+- `generated_row` is the SRF cardinality (a declared cardinality for a host set-returning function
+  waits for host set-returning functions, [builtin-registration.md §3.3 item 5](builtin-registration.md));
 - `window_result` is output rows per window function. The current model has no
   partition-size/distribution statistic for `window_frame_step`, so that size-dependent extra is
   zero;

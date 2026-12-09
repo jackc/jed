@@ -143,8 +143,9 @@
 #              both rules. The bounded and blocking spellings must return the same total-order window.
 #   gin_inl  — a GIN @> query operand from an earlier sibling bounds the inner once per outer row;
 #              the equivalent sibling <@ spelling over the wrapped COALESCE(col, col) defeats the bound.
-#   gist_inl — GiST range @> and fixed-width scalar = sibling operands bound the inner; equivalent
-#              <@ and paired-inequality spellings defeat the bounds.
+#   gist_inl — GiST range @> and fixed-width scalar = sibling operands bound the inner, as does the
+#              commuted <@ spelling (its catalog commutator is @>); <@ over the wrapped
+#              COALESCE(col, col) and paired-inequality spellings defeat the bounds.
 #   gist_scalar_wide — the GiST scalar `=` opclass over f64 and interval (layout-classes.md §3):
 #              `x = c` gathers through the index; `x >= c AND x <= c` full-scans. -0/+0, NaN and
 #              '1 mon'/'30 days' are equal-but-distinct-body values; plus an interval primary key
@@ -155,7 +156,8 @@
 #              key column constrained); `room + 0 = c AND during && Q` full-scans, and a lone
 #              `during && Q` must still find NULL-room rows. Same rows.
 #   gist_host — a GiST index over the HOST type inet (inet_ops, host-types.md §7) bounds `addr OP Q`
-#              for << <<= >> >>= &&; the commuted `Q OP' addr` spelling full-scans. Mixed IPv4/IPv6
+#              for << <<= >> >>= &&, and the commuted `Q OP' addr` through OP''s declared commutator;
+#              `Q OP' (addr + 0)` full-scans. Mixed IPv4/IPv6
 #              rows with varied masks and a NULL; expected ids are computed by construction.
 #   host_key — an inet PRIMARY KEY, secondary B-tree index and composite-PK member seek as a bytea
 #              key does (indexes.md §5.1): `k = c`, ranges, BETWEEN, IN, `= ANY (ARRAY[…])`, a
@@ -3100,9 +3102,11 @@ def gen_gist_inl(seed)
   stmt(out, "INSERT INTO p VALUES #{probes.map { |id, qv, room| "(#{id}, #{rlit.call(qv)}, #{room || 'NULL'})" }.join(', ')}")
   stmt(out, "INSERT INTO s VALUES #{slots.map { |id, r, room| "(#{id}, #{rlit.call(r)}, #{room || 'NULL'})" }.join(', ')}")
 
-  out << "# range_ops sibling @> bound versus equivalent non-accelerated <@"
+  out << "# range_ops sibling @> bound, the commuted <@ spelling (bound through the commutator), and"
+  out << "# the non-accelerated <@ over a wrapped column"
   q(out, "II", "SELECT p.id, s.id FROM p JOIN s ON s.r @> p.q ORDER BY p.id, s.id", flat.call(range_join))
   q(out, "II", "SELECT p.id, s.id FROM p JOIN s ON p.q <@ s.r ORDER BY p.id, s.id", flat.call(range_join))
+  q(out, "II", "SELECT p.id, s.id FROM p JOIN s ON p.q <@ COALESCE(s.r, s.r) ORDER BY p.id, s.id", flat.call(range_join))
   out << "# scalar = sibling bound versus equivalent paired inequalities"
   q(out, "II", "SELECT p.id, s.id FROM p JOIN s ON s.room = p.room ORDER BY p.id, s.id", flat.call(scalar_join))
   q(out, "II", "SELECT p.id, s.id FROM p JOIN s ON s.room >= p.room AND s.room <= p.room ORDER BY p.id, s.id", flat.call(scalar_join))
@@ -4248,7 +4252,7 @@ def gen_gist_host(seed)
   }
   commute = { "<<" => ">>", "<<=" => ">>=", ">>" => "<<", ">>=" => "<<=", "&&" => "&&" }
 
-  out = header(seed, GIST_HOST_REQ, "GiST over a host type (addr OP Q via inet_ops vs commuted full scan)")
+  out = header(seed, GIST_HOST_REQ, "GiST over a host type (addr OP Q and the commuted spelling via inet_ops vs a full scan)")
   out.insert(-2, "# load-extension: inet")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, addr inet)")
   stmt(out, "INSERT INTO t VALUES #{rows.map { |id, v| "(#{id}, #{v ? "'#{text.call(v)}'" : 'NULL'})" }.join(', ')}")
@@ -4261,8 +4265,10 @@ def gen_gist_host(seed)
       exp = rows.select { |_id, v| v && rel.call(v, qv) }.map { |id, _| id.to_s }
       out << "# #{op} #{text.call(qv)}: GiST bound (addr #{op} const)"
       q(out, "I", "SELECT id FROM t WHERE addr #{op} #{lit} ORDER BY id", exp)
-      out << "# full scan (const #{commute[op]} addr is the same predicate) — MUST match"
+      out << "# commuted (const #{commute[op]} addr is the same predicate, bound through the commutator) — MUST match"
       q(out, "I", "SELECT id FROM t WHERE #{lit} #{commute[op]} addr ORDER BY id", exp)
+      out << "# full scan (addr + 0 names no column) — MUST match"
+      q(out, "I", "SELECT id FROM t WHERE #{lit} #{commute[op]} (addr + 0) ORDER BY id", exp)
     end
   end
 

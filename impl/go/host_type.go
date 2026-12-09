@@ -1860,11 +1860,17 @@ type hostCastEntry struct {
 	context        CastContext
 }
 
-// hostOperatorEntry is a registered host operator (extensibility.md §4.2.2).
+// hostOperatorEntry is a registered host operator (extensibility.md §4.2.2) with its declared
+// planner facts (builtin-registration.md §3.3 items 5, 6): the symbols of its commutator (an
+// operator registered for (right, left)) and its negator (one registered for (left, right)), ""
+// when it has none, and its estimator selectivity class.
 type hostOperatorEntry struct {
 	symbol      string
 	left, right hostSigType
 	fn          int
+	commutator  string
+	negator     string
+	selectivity Selectivity
 }
 
 // isHostTypeName reports whether name is a valid host type name: a lowercase identifier of at most
@@ -2115,14 +2121,84 @@ func (b *EnvironmentBuilder) RegisterCast(source, target, function string, conte
 	return nil
 }
 
-// RegisterOperator binds the binary operator symbol, for operands of types left and right, to the
-// registered host function function taking exactly (left, right) (spec/design/extensibility.md
-// §4.2.2). Built-in operators always resolve first: a host operator serves only operand types no
-// built-in operator accepts. It fails with SQLSTATE 42601 for a symbol jed does not lex, 0A000 for
-// a symbol that cannot be overloaded (a comparison or regular-expression operator), 42704 for an
-// unknown type, 42883 when no such function is registered, and 42723 when the operator is already
-// registered or a built-in operator already accepts the operand types.
-func (b *EnvironmentBuilder) RegisterOperator(symbol, function, left, right string) error {
+// Selectivity is an operator's estimator selectivity class (spec/design/estimator.md §4): the
+// fraction of a relation's rows the planner assumes a predicate `a OP b` keeps when it has no
+// statistics for it. A built-in operator's comes from the function catalog; a host operator's is
+// declared with [HostOperator.WithSelectivity] and trusted as declared.
+type Selectivity int
+
+const (
+	// SelectivityOpaque is jed's fallback for a predicate it knows nothing about, 1/3 (the default).
+	SelectivityOpaque Selectivity = iota
+	// SelectivityMatch is PostgreSQL's DEFAULT_MATCH_SEL, 1/200: the class of LIKE and the regular
+	// expression operators.
+	SelectivityMatch
+	// SelectivityMatching is PostgreSQL's DEFAULT_MATCHING_SEL, 1/100: another matching operator
+	// (containment or overlap, for example).
+	SelectivityMatching
+)
+
+// class is the selectivity's estimator.toml class id.
+func (s Selectivity) class() string {
+	switch s {
+	case SelectivityMatch:
+		return "match"
+	case SelectivityMatching:
+		return "matching"
+	}
+	return "opaque"
+}
+
+// HostOperator is a binary operator a host binds to one of its functions (spec/design/
+// extensibility.md §4.2.2), with the planner facts PostgreSQL's CREATE OPERATOR declares. Create
+// one with [NewHostOperator], declare its facts with the With methods, and register it with
+// [EnvironmentBuilder.RegisterOperator].
+type HostOperator struct {
+	symbol, function, left, right string
+	commutator, negator           string
+	selectivity                   Selectivity
+}
+
+// NewHostOperator returns the binary operator symbol over operands of types left and right,
+// computed by the registered host function function taking exactly (left, right). It starts with
+// no commutator, no negator and the opaque selectivity class.
+func NewHostOperator(symbol, function, left, right string) *HostOperator {
+	return &HostOperator{symbol: symbol, function: function, left: left, right: right}
+}
+
+// WithCommutator declares the operator's commutator (PostgreSQL's COMMUTATOR) and returns o: the
+// operator symbol over (right, left) for which `a OP b` equals `b symbol a` for every a and b. The
+// planner reads it to serve `constant OP column` as `column symbol constant` — a GiST operator class
+// listing the commutator then bounds the scan. The commutator must already be registered when o is,
+// unless it is o itself (symbol equals o's and left equals right); registering o then records o as
+// the commutator's commutator too, so only the later of a pair declares it. jed trusts the
+// declaration: a false one can make an index scan miss rows.
+func (o *HostOperator) WithCommutator(symbol string) *HostOperator { o.commutator = symbol; return o }
+
+// WithNegator declares the operator's negator (PostgreSQL's NEGATOR) and returns o: the operator
+// symbol over (left, right) for which `NOT (a OP b)` equals `a symbol b` whenever both operands are
+// non-NULL. Both operators must return boolean, and an operator cannot be its own negator. The
+// negator must already be registered when o is; registering o records o as the negator's negator
+// too. jed trusts the declaration.
+func (o *HostOperator) WithNegator(symbol string) *HostOperator { o.negator = symbol; return o }
+
+// WithSelectivity declares the operator's selectivity class (default SelectivityOpaque) and returns
+// o: what fraction of rows the estimator assumes a predicate `a OP b` keeps. Only an operator that
+// returns boolean may declare one other than SelectivityOpaque. The estimate picks plans; it never
+// changes results.
+func (o *HostOperator) WithSelectivity(s Selectivity) *HostOperator { o.selectivity = s; return o }
+
+// RegisterOperator binds the binary operator o (spec/design/extensibility.md §4.2.2). Built-in
+// operators always resolve first: a host operator serves only operand types no built-in operator
+// accepts. It fails with SQLSTATE 42601 for a symbol jed does not lex, 0A000 for a symbol that
+// cannot be overloaded (a comparison or regular-expression operator), 42704 for an unknown type,
+// 42883 when no such function is registered or the declared commutator or negator is not
+// registered, 42723 when the operator is already registered or a built-in operator already accepts
+// the operand types, 42P13 when a declared fact contradicts itself (an operator as its own negator,
+// a negator or selectivity class on an operator that does not return boolean, a commutator or
+// negator already linked to another operator), and 22023 for an unknown selectivity class.
+func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
+	symbol := o.symbol
 	if !isOperatorSymbol(symbol) {
 		return newError(SyntaxError, "\""+symbol+"\" is not an operator")
 	}
@@ -2130,35 +2206,94 @@ func (b *EnvironmentBuilder) RegisterOperator(symbol, function, left, right stri
 		return newError(FeatureNotSupported, fmt.Sprintf("operator %s cannot be overloaded", symbol))
 	}
 	op := symbolBinaryOperator(symbol)
-	l, err := b.sigType(left)
+	l, err := b.sigType(o.left)
 	if err != nil {
 		return err
 	}
-	r, err := b.sigType(right)
+	r, err := b.sigType(o.right)
 	if err != nil {
 		return err
 	}
 	fn := -1
 	for i := range b.functions {
 		f := &b.functions[i]
-		if f.name == function && sameSig(f.argTypes, []hostSigType{l, r}) {
+		if f.name == o.function && sameSig(f.argTypes, []hostSigType{l, r}) {
 			fn = i
 			break
 		}
 	}
 	if fn < 0 {
-		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s, %s) does not exist", function, l.CanonicalName(), r.CanonicalName()))
+		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s, %s) does not exist", o.function, l.CanonicalName(), r.CanonicalName()))
 	}
-	for _, o := range b.operators {
-		if o.symbol == symbol && o.left.equal(l) && o.right.equal(r) {
-			return newError(DuplicateFunction, fmt.Sprintf("operator %s(%s, %s) already exists", symbol, l.CanonicalName(), r.CanonicalName()))
-		}
-	}
-	if builtinOperatorAccepts(op, l, r) {
+	if b.hostOperatorIndex(symbol, l, r) >= 0 || builtinOperatorAccepts(op, l, r) {
 		return newError(DuplicateFunction, fmt.Sprintf("operator %s(%s, %s) already exists", symbol, l.CanonicalName(), r.CanonicalName()))
 	}
-	b.operators = append(b.operators, hostOperatorEntry{symbol: symbol, left: l, right: r, fn: fn})
+	if o.selectivity < SelectivityOpaque || o.selectivity > SelectivityMatching {
+		return newError(InvalidParameterValue, fmt.Sprintf("operator %s: unknown selectivity class %d", symbol, int(o.selectivity)))
+	}
+	boolResult := func(fn int) bool {
+		res := b.functions[fn].result
+		return res.host == nil && res.scalar == scalarBool
+	}
+	if !boolResult(fn) {
+		if o.negator != "" {
+			return newError(InvalidFunctionDefinition, "only boolean operators can have negators")
+		}
+		if o.selectivity != SelectivityOpaque {
+			return newError(InvalidFunctionDefinition, "only boolean operators can have restriction selectivity")
+		}
+	}
+	entry := hostOperatorEntry{symbol: symbol, left: l, right: r, fn: fn, selectivity: o.selectivity}
+	// The commutator and negator are validated before anything is recorded, so a failed registration
+	// changes nothing (PostgreSQL's link fill-in, pg_operator.c OperatorUpd, without shell operators).
+	com, neg := -1, -1
+	if o.commutator != "" {
+		self := o.commutator == symbol && l.equal(r)
+		if !self {
+			if com = b.hostOperatorIndex(o.commutator, r, l); com < 0 {
+				return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", r.CanonicalName(), o.commutator, l.CanonicalName()))
+			}
+			if c := b.operators[com].commutator; c != "" {
+				return newError(InvalidFunctionDefinition, fmt.Sprintf("commutator operator %s is already the commutator of operator %s", o.commutator, c))
+			}
+		}
+		entry.commutator = o.commutator
+	}
+	if o.negator != "" {
+		if o.negator == symbol {
+			return newError(InvalidFunctionDefinition, "operator cannot be its own negator")
+		}
+		if neg = b.hostOperatorIndex(o.negator, l, r); neg < 0 {
+			return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", l.CanonicalName(), o.negator, r.CanonicalName()))
+		}
+		if !boolResult(b.operators[neg].fn) {
+			return newError(InvalidFunctionDefinition, "only boolean operators can have negators")
+		}
+		if n := b.operators[neg].negator; n != "" {
+			return newError(InvalidFunctionDefinition, fmt.Sprintf("negator operator %s is already the negator of operator %s", o.negator, n))
+		}
+		entry.negator = o.negator
+	}
+	if com >= 0 {
+		b.operators[com].commutator = symbol
+	}
+	if neg >= 0 {
+		b.operators[neg].negator = symbol
+	}
+	b.operators = append(b.operators, entry)
 	return nil
+}
+
+// hostOperatorIndex is the index of the host operator symbol over (left, right) in b.operators, or
+// -1.
+func (b *EnvironmentBuilder) hostOperatorIndex(symbol string, left, right hostSigType) int {
+	for i := range b.operators {
+		o := &b.operators[i]
+		if o.symbol == symbol && o.left.equal(left) && o.right.equal(right) {
+			return i
+		}
+	}
+	return -1
 }
 
 // ---- the frozen registry ---------------------------------------------------------------------
@@ -2252,6 +2387,20 @@ func (r *hostRegistry) storesNonHostInto(e *hostTypeEntry) bool {
 func (r *hostRegistry) implicitCast(source, target hostSigType) *hostCastEntry {
 	if c := r.cast(source, target); c != nil && c.context == CastImplicit {
 		return c
+	}
+	return nil
+}
+
+// operatorOf is the host operator symbol whose function is fn (within one symbol a function's exact
+// signature names one operator), or nil. nil-safe.
+func (r *hostRegistry) operatorOf(symbol string, fn int) *hostOperatorEntry {
+	if r == nil {
+		return nil
+	}
+	for i := range r.operators {
+		if o := &r.operators[i]; o.symbol == symbol && o.fn == fn {
+			return o
+		}
 	}
 	return nil
 }
