@@ -784,6 +784,12 @@ module JedNative
       expression
     end
 
+    # The spilling min/max fold charges a host comparison as the evaluated fold does.
+    def minmax_fold_work(running, value)
+      return scalar_work('<', running, value) if running.is_a?(HostValue) && value.is_a?(HostValue)
+      super
+    end
+
     def compute_aggregate(expression, group)
       return host_fold_aggregate(expression, group) if expression.extra.is_a?(Hash) && expression.extra[:host_aggregate]
       name = expression.value
