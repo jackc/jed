@@ -178,13 +178,16 @@ final class Engine {
     private Database storageDatabase() { return mutationDatabase == null ? database : mutationDatabase; }
     private boolean explicit;
     private boolean readOnly;
+    /** The current transaction's clock cell (transactions.md §7): new at every begin and at each autocommit statement. */
+    private TransactionClock clock = new TransactionClock();
+    TransactionClock statementClock() { if (!explicit) clock = new TransactionClock(); return clock; }
     private boolean failed;
     private boolean writer;
     private final List<Savepoint> savepoints = new ArrayList<>();
 
     Engine(Database database, Session session) { this.database = database; this.session = session; }
     void openReadHandle() {
-        transactionPin = database.pinSnapshot(session); base = working = transactionPin.snapshot(); explicit = true; readOnly = true; transactionHistory = sequenceHistory;
+        transactionPin = database.pinSnapshot(session); base = working = transactionPin.snapshot(); explicit = true; readOnly = true; transactionHistory = sequenceHistory; clock = new TransactionClock();
     }
     QueryPlan prepare(SqlParser.Statement statement, SqlValue[] args, CostMeter meter) { return prepare(statement, args, meter, args.length); }
     QueryPlan prepare(SqlParser.Statement statement, SqlValue[] args, CostMeter meter, int parameterCount) {
@@ -506,7 +509,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             case "begin" -> {
                 if (explicit) throw new SqlException("25001", "transaction already active");
                 if (!command.readOnly()) { database.acquireWriter(session, meter); writer = true; }
-                transactionPin = command.readOnly() ? database.pinSnapshot(session) : database.pinWriterSnapshot(session); base = working = transactionPin.snapshot(); explicit = true; readOnly = command.readOnly(); transactionHistory = sequenceHistory;
+                transactionPin = command.readOnly() ? database.pinSnapshot(session) : database.pinWriterSnapshot(session); base = working = transactionPin.snapshot(); explicit = true; readOnly = command.readOnly(); transactionHistory = sequenceHistory; clock = new TransactionClock();
             }
             case "commit" -> {
                 try {

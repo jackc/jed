@@ -36,6 +36,7 @@ public final class Session implements AutoCloseable {
     private final Engine engine;
     private final boolean readHandle;
     boolean readHandle() { return readHandle; }
+    TransactionClock statementClock() { return engine.statementClock(); }
     boolean hasWriteTransaction() { return engine.hasWriteTransaction(); }
     private final Object gate = new Object();
     private boolean busy;

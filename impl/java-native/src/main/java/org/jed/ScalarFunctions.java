@@ -190,7 +190,7 @@ final class ScalarFunctions {
         if (name.equals("age")) {
             if (a.length == 2) return SqlValue.ofInterval(TemporalFunctions.age(a[0], a[1], meter));
             meter.charge(Costs.TIMEZONE); meter.guard();
-            long local = meter.zone().toLocal(meter.statementTime());
+            long local = meter.zone().toLocal(meter.transactionTime());
             long midnight = Temporal.assemble(Math.floorDiv(local, Temporal.DAY_MICROS), 0);
             if (a[0].type().kind() == SqlType.Kind.TIMESTAMPTZ) { meter.charge(Costs.TIMEZONE); meter.guard(); midnight = meter.zone().toInstant(midnight); }
             return SqlValue.ofInterval(TemporalFunctions.age(SqlValue.ofTimestamp(a[0].type(), midnight), a[0], meter));

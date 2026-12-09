@@ -149,7 +149,7 @@ final class TemporalFunctions {
             if (!args.isEmpty()) throw new SqlException("42883", "clock function takes no arguments");
             SqlType result = name.equals("current_date") ? SqlType.DATE : SqlType.TIMESTAMPTZ;
             return new ScalarPlan.Expression(result, meter -> {
-                meter.operation(); long instant = name.equals("clock_timestamp") ? meter.clockTime() : meter.statementTime();
+                meter.operation(); long instant = name.equals("clock_timestamp") ? meter.clockTime() : meter.transactionTime();
                 if (TemporalOps.infinite(instant)) throw Temporal.overflow();
                 if (!name.equals("current_date")) return SqlValue.ofTimestamp(result, instant);
                 meter.charge(Costs.TIMEZONE); meter.guard();

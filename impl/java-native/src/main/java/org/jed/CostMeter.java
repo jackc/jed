@@ -33,14 +33,17 @@ final class CostMeter {
     private final TimeZoneData.Zone zone;
     private final Environment environment;
     private Long statementTime;
+    private final TransactionClock transactionClock;
     private int uuidCounter;
     private final java.util.IdentityHashMap<Object, Boolean> regexCompiles = new java.util.IdentityHashMap<>();
     void regexCompile(Object node, RegexProgram program) { if (regexCompiles.put(node, Boolean.TRUE) == null) program.chargeCompile(this); }
 
     /** A plan-time fold meter (planner.md §3.7): its own ceiling, never charged to the session. */
-    static CostMeter folding(CostMeter base, long ceiling) { CostMeter meter = new CostMeter(base.session, base.cancellation, ceiling, true); meter.collations(base.collations); return meter; }
-    CostMeter(Session session, Cancellation cancellation) { this(session, cancellation, session.maxCost(), false); }
-    private CostMeter(Session session, Cancellation cancellation, long limit, boolean detached) {
+    static CostMeter folding(CostMeter base, long ceiling) { CostMeter meter = new CostMeter(base.session, base.cancellation, ceiling, true, base.transactionClock); meter.collations(base.collations); return meter; }
+    /** A statement's meter: outside an explicit block the statement is its own transaction, with a new clock cell. */
+    CostMeter(Session session, Cancellation cancellation) { this(session, cancellation, session.maxCost(), false, session.statementClock()); }
+    private CostMeter(Session session, Cancellation cancellation, long limit, boolean detached, TransactionClock transactionClock) {
+        this.transactionClock = transactionClock;
         this.session = session;
         this.cancellation = cancellation;
         this.limit = limit;
@@ -61,12 +64,27 @@ final class CostMeter {
         if (memory.used() != saved.memory()) throw new IllegalStateException("discarded lane retained query memory");
         accrued = saved.cost(); session.restoreCost(saved.lifetime()); ceilingHit = saved.ceiling(); scalarUsed = saved.scalar();
     }
-    CostMeter fork() { CostMeter child = new CostMeter(session, cancellation); child.collations(collations); child.pendingBytes(pendingBytes); return child; }
+    CostMeter fork() { CostMeter child = new CostMeter(session, cancellation, session.maxCost(), false, transactionClock); child.statementTime = statementTime; child.collations(collations); child.pendingBytes(pendingBytes); return child; }
     TimeZoneData.Zone zone() { return zone; }
     TimeZoneData.Zone zone(String name) { return environment.zone(name); }
     TimeZoneData.Zone constructorZone(String name) { return environment.zone(name, true); }
-    long statementTime() { if (statementTime == null) statementTime = environment.clock(); return statementTime; }
-    long clockTime() { return environment.clock(); }
+    /**
+     * The statement clock (entropy.md §1): only uuidv7 reads it. Its source read also resolves the
+     * transaction clock when that is unresolved.
+     */
+    long statementTime() { if (statementTime == null) { long now = environment.clock(); transactionClock.resolve(now); statementTime = now; } return statementTime; }
+    /**
+     * The transaction clock read by now(), CURRENT_DATE, LOCALTIMESTAMP, the clock-relative date
+     * literals and age(x): resolved by the transaction's first clock read. A read made for it also
+     * resolves the statement clock if that is unresolved.
+     */
+    long transactionTime() {
+        if (transactionClock.resolved()) return transactionClock.instant();
+        long now = environment.clock(); if (statementTime == null) statementTime = now;
+        return transactionClock.resolve(now);
+    }
+    /** clock_timestamp(): a fresh read every call, which resolves the transaction clock if still unresolved. */
+    long clockTime() { long now = environment.clock(); transactionClock.resolve(now); return now; }
     void random(byte[] bytes) { environment.random(bytes); }
     int nextUuidCounter() { return uuidCounter++ & 4095; }
     long cost() { return accrued; }

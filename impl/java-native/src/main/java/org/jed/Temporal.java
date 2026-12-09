@@ -53,7 +53,7 @@ final class Temporal {
     }
     static int clockDate(String input, CostMeter meter) {
         meter.charge(Costs.TIMEZONE); meter.guard();
-        long instant = meter.zone().toLocal(meter.statementTime());
+        long instant = meter.zone().toLocal(meter.transactionTime());
         if (TemporalOps.infinite(instant)) throw overflow();
         String word = input.trim().toLowerCase(Locale.ROOT);
         long day = Math.floorDiv(instant, DAY_MICROS) + (word.equals("tomorrow") ? 1 : word.equals("yesterday") ? -1 : 0);
