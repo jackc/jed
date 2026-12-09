@@ -57,7 +57,47 @@ public final class CatalogCodecTest {
             }
         }
         invalidDefinitions();
-        System.out.println("CatalogCodecTest: passed " + names.size() + " shared catalogs and trees; dangling and cyclic type references rejected");
+        typeDirectory();
+        System.out.println("CatalogCodecTest: passed " + names.size() + " shared catalogs and trees; dangling and cyclic type references and malformed type directories rejected");
+    }
+    /** v74 type directory: a composite field `x` naming a directory entry, valid and in each malformed form. */
+    private static void typeDirectory() throws Exception {
+        byte[] i32 = TypeDirectory.body(TypeDirectory.preloadedIdentity(TypeDirectory.preloaded("i32")), List.of());
+        byte[] i64 = TypeDirectory.body(TypeDirectory.preloadedIdentity(TypeDirectory.preloaded("i64")), List.of());
+        byte[] f64Version2 = TypeDirectory.body(new TypeDirectory.Identity("f64", "", 2, 6, 0, 0), List.of());
+        java.util.function.Function<byte[], byte[]> field = reference -> {
+            Encoding.Sink out = new Encoding.Sink(); out.u16(1); out.sized(SqlText.encode("x")); out.raw(reference); out.u8(0); return out.bytes();
+        };
+        byte[] valid = {26, 0, 0, -1, -1, -1, -1};
+        record Case(String name, byte[] body, java.util.Map<String, byte[]> directory, String state) { }
+        for (Case c : List.of(
+                new Case("valid", field.apply(valid), java.util.Map.of("i32", i32), null),
+                new Case("unused entry", field.apply(valid), java.util.Map.of("i32", i32, "i64", i64), "XX001"),
+                new Case("index past the directory", field.apply(new byte[] {26, 0, 1, -1, -1, -1, -1}), java.util.Map.of("i32", i32), "XX001"),
+                new Case("retired scalar code", field.apply(new byte[] {2}), java.util.Map.of(), "XX001"),
+                new Case("typmod i32 does not pack", field.apply(new byte[] {26, 0, 0, 0, 0, 0, 4}), java.util.Map.of("i32", i32), "XX001"),
+                new Case("typmod below -1", field.apply(new byte[] {26, 0, 0, -1, -1, -1, -2}), java.util.Map.of("i32", i32), "XX001"),
+                new Case("trailing entry bytes", field.apply(valid), java.util.Map.of("i32", java.util.Arrays.copyOf(i32, i32.length + 1)), "XX001"),
+                new Case("unknown class", field.apply(valid), java.util.Map.of("i32", new byte[] {0, 0, 0, 0, 0, 1, 11, 0}), "XX001"),
+                new Case("preloaded float of another version", field.apply(valid), java.util.Map.of("f64", f64Version2), "XX002"))) {
+            var entries = CatalogTree.newEntries(); entries.put(new byte[] {0}, new byte[0]);
+            entries.put(CatalogTree.key(1, "a"), c.body());
+            c.directory().forEach((name, body) -> entries.put(CatalogTree.key(TypeDirectory.GROUP, name), body));
+            var written = new java.util.ArrayList<ManifestEncoder.Write>();
+            var catalog = CatalogTree.build(entries, 256, PageCodec.PLAINTEXT).writeImage(new PageAllocator(2, new long[0]), 1, PageCodec.PLAINTEXT, (page, bytes) -> written.add(new ManifestEncoder.Write(page, bytes)));
+            try (var store = new MemoryBlockStore(256)) {
+                for (var write : written) store.writeAt(write.page() * 256, write.bytes());
+                byte[] encoded = ManifestEncoder.encode(256, 1, catalog.root(), catalog.allocator().highWater(), 0, written.size(), List.of(), new long[0], List.of()).meta();
+                try (var pager = new Pager(store, 256, 256, false)) {
+                    try {
+                        var snapshot = CatalogCodec.read(pager, PlaintextRecovery.parseMeta(encoded));
+                        check(c.state() == null, c.name() + ": accepted");
+                        check(snapshot.types().get("a").fields().getFirst().type().equals(SqlType.I32), c.name() + ": field type");
+                        check(java.util.Arrays.equals(CatalogTree.entries(snapshot, java.util.Map.of(), 0).get(CatalogTree.key(1, "a")), c.body()), c.name() + ": re-encoded body");
+                    } catch (SqlException failure) { check(failure.sqlState().equals(c.state()), c.name() + ": " + failure.sqlState() + " " + failure.getMessage()); }
+                }
+            }
+        }
     }
     private static void checkGin(Engine.Table table, Engine.Index index) throws Exception {
         var postings = new java.util.TreeMap<byte[], java.util.List<byte[]>>(java.util.Arrays::compareUnsigned);

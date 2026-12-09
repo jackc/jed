@@ -303,7 +303,7 @@ final class TypeDirectory {
         for (int i = 0; i < bytes.length; i++) {
             int c = bytes[i] & 255;
             boolean letter = c >= 'a' && c <= 'z' || c == '_', digit = c >= '0' && c <= '9';
-            if (!letter && !(i > 0 && (digit || c == '$'))) return false;
+            if (!letter && !(i > 0 && digit)) return false;
         }
         return true;
     }
