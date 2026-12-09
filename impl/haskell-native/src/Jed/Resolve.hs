@@ -2035,6 +2035,11 @@ coerceArg r e slot
   | Just c <- hostCastBetween (hostRegistry r) (exType e) slot = hostCall r (hcFunc c) [e]
   | otherwise = foldWith r (mkExpr slot (\m -> exRun e m >>= \v -> castValue (Just m) v slot)) {exNode = NAdmitted "cast" [e], exConstant = exConstant e}
 
+isIntLiteral :: Expr -> Bool
+isIntLiteral a = case unwrap a of
+  Lit LInteger _ -> True
+  _ -> False
+
 -- | A built-in call; when no overload takes a host-typed argument, each host argument with exactly one
 -- registered implicit cast to a built-in type converts through it and the call is tried again
 -- (host-types.md §5.2 "A built-in function's slot").
@@ -2074,7 +2079,8 @@ callBuiltin' r f = do
               loop (a : rest) t acc
                 | isBareString a || textParam r a = loop rest t (Nothing : acc)
                 | otherwise = do
-                    e <- resolve r a t
+                    -- an integer literal is no-context here, i64 (types.md §6, grammar.md §51)
+                    e <- resolve r a (if isIntLiteral a then Nothing else t)
                     t' <- if isNullLit a then pure t else Just <$> maybe (pure (exType e)) (\x -> throwR (common x (exType e))) t
                     loop rest t' (Just e : acc)
           -- categories are checked before any conversion: an array beside a non-array is 42804
