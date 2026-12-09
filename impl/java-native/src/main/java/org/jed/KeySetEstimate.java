@@ -10,7 +10,8 @@ final class KeySetEstimate {
     private record Set(List<List<Term>> branches, long intervals, long arrays) {}
     private record Member(String name, SqlType type, List<List<Term>> branches, List<Term> clip,
                           long intervals, long arrays, boolean points) {}
-    record Selection(List<String> columns, long intervals, long arrays, long rows, long pages, long cost, long fetches) {}
+    /** {@code empty}: readable sources build no interval, so the set provably reads nothing (estimator.md §9.1). */
+    record Selection(List<String> columns, long intervals, long arrays, long rows, long pages, long cost, long fetches, boolean empty) {}
     private final Engine.Table table;
     private final List<String> names;
     private final String alias;
@@ -50,14 +51,14 @@ final class KeySetEstimate {
         long rows = rows(members, table.rows().size(), uniqueTuple, product);
         var facts = table.rows().structuralFacts();
         long pages = rows == 0 ? 0 : Math.min(facts.nodeCount(), Math.max(facts.height(), rows(members, facts.nodeCount(), uniqueTuple, product)));
-        long fetches = pointProbes(members, predicate);
+        List<KeyIntervals.Interval> exact = readableIntervals(members, predicate);
+        long fetches = pointProbes(members, exact);
         return new Selection(members.stream().map(Member::name).toList(), intervals, arrays, rows, pages,
-            PlanEstimate.add(PlanEstimate.add(pages, PlanEstimate.mul(fetches, Costs.INDEX_FETCH)), PlanEstimate.mul(rows, 1 + PlanEstimate.operations(predicate, resolver, meter))), fetches);
+            PlanEstimate.add(PlanEstimate.add(pages, PlanEstimate.mul(fetches, Costs.INDEX_FETCH)), PlanEstimate.mul(rows, 1 + PlanEstimate.operations(predicate, resolver, meter))), fetches, exact != null && exact.isEmpty());
     }
     /** estimator.md §8.1: the PK point descents (index_fetch) the interval set will make. */
-    private long pointProbes(List<Member> members, SqlParser.Expr predicate) throws IOException {
+    private long pointProbes(List<Member> members, List<KeyIntervals.Interval> exact) throws IOException {
         if (table.rows().height() < 2) return 0;
-        List<KeyIntervals.Interval> exact = readableIntervals(members, predicate);
         if (exact != null) return exact.stream().filter(interval -> interval.point() != null).count();
         if (table.primaryKey().length == 1) {
             Member member = members.getFirst(); if (member.branches() == null) return 0;
@@ -172,7 +173,8 @@ final class KeySetEstimate {
                 if (!source(element)) return null;
                 SqlValue value = known(element, q.array() instanceof SqlParser.ArrayConstructor ? type : null);
                 if (value != null && !value.isNull() && value.type().kind() != type.kind()
-                    && !((value.type().isInteger() || value.type().kind() == SqlType.Kind.DECIMAL) && (type.isInteger() || type.kind() == SqlType.Kind.DECIMAL))) return null;
+                    && !((value.type().isInteger() || value.type().kind() == SqlType.Kind.DECIMAL) && (type.isInteger() || type.kind() == SqlType.Kind.DECIMAL))
+                    && !(value.type().isFloat() && type.isFloat())) return null;
                 if (value != null && !value.isNull() && value.type().isNumeric() && type.isNumeric()) {
                     try { SqlValue converted = SqlCasts.cast(value, type); element = new SqlParser.StoredValue(ScalarPlan.compare(value, converted, null) == 0 ? converted : SqlValue.nullValue(type)); }
                     catch (SqlException failure) { if (!failure.sqlState().equals("22003")) throw failure; element = new SqlParser.StoredValue(SqlValue.nullValue(type)); }

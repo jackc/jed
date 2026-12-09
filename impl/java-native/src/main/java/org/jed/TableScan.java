@@ -104,7 +104,7 @@ final class TableScan implements AutoCloseable {
                 long rows = tuple.intervals().isEmpty() ? 0 : statistics.rows(tuple.predicate(), table.rows().size(), List.of());
                 long pages = PlanEstimate.mul(tuple.intervals().size(), table.rows().structuralFacts().height());
                 long cost = PlanEstimate.add(pages, PlanEstimate.mul(rows, 1 + PlanEstimate.operations(predicate, constants, meter)));
-                if (primary == null || cost < primary.cost()) {
+                if (primary == null || cost < primary.cost() || cost == primary.cost() && tuple.intervals().isEmpty()) {
                     intervals = reverse ? new ArrayList<>(tuple.intervals().reversed()) : tuple.intervals();
                     if (touched != null) {
                         prepass = true;

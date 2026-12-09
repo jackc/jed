@@ -65,7 +65,7 @@ final class TableExplanation {
             GinEstimate.Selection gin = forceFull || storageOnly ? null : GinEstimate.select(table, names, alias, query.where(), resolver, meter, incumbent, false, rank > 3);
             if (gin != null) { detail = "GIN bound: using " + gin.bound().name(); scanRows = gin.rows(); pages = gin.pages(); extra = gin.entries(); incumbent = gin.cost(); bounded = true; rank = 3; pointFetches = 0; }
             KeySetEstimate.Selection keySet = forceFull ? null : KeySetEstimate.primary(table, names, alias, query.where(), resolver, meter);
-            if (keySet != null && (keySet.cost() < incumbent || keySet.cost() == incumbent && rank > 4)) {
+            if (keySet != null && (keySet.cost() < incumbent || keySet.cost() == incumbent && (rank > 4 || keySet.empty()))) {
                 detail = "PK interval set: " + String.join(", ", keySet.columns()) + "; intervals=" + keySet.intervals() + (keySet.arrays() == 0 ? "" : "; arrays=" + keySet.arrays());
                 scanRows = keySet.rows(); pages = keySet.pages(); extra = 0; incumbent = keySet.cost(); bounded = true; rank = 4; pointFetches = keySet.fetches();
             }

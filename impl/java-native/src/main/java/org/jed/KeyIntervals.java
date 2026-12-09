@@ -155,12 +155,19 @@ final class KeyIntervals {
         if (array.type().kind() != SqlType.Kind.ARRAY || constructor && array.type().element().kind() != type.kind()) return null;
         List<Interval> result = new ArrayList<>();
         for (SqlValue value : array.asArray().elements()) {
-            List<Interval> point = pointValue(value); if (point == null) return null; result.addAll(point);
+            List<Interval> point = pointValue(value, true); if (point == null) return null; result.addAll(point);
         }
         return canonical(result);
     }
-    private List<Interval> pointValue(SqlValue value) {
+    private List<Interval> pointValue(SqlValue value) { return pointValue(value, false); }
+    /** {@code arrayForm}: the float pair is an array-only promotion (cost.md §3 "OR / IN-list"). */
+    private List<Interval> pointValue(SqlValue value, boolean arrayForm) {
         if (value.isNull()) return List.of();
+        if (arrayForm && value.type().isFloat() && type.isFloat() && value.type().kind() != type.kind()) {
+            double number = value.asFloat();
+            if (type.kind() == SqlType.Kind.F32 && !Double.isNaN(number) && (double)(float)number != number) return List.of();
+            value = SqlValue.ofFloat(type, type.kind() == SqlType.Kind.F32 ? (double)(float)number : number);
+        }
         if (value.type().kind() != type.kind()) {
             if (!((value.type().isInteger() || value.type().kind() == SqlType.Kind.DECIMAL) && (type.isInteger() || type.kind() == SqlType.Kind.DECIMAL))) return null;
             try {
