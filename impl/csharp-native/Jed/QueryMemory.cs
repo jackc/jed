@@ -25,6 +25,7 @@ internal static class MemorySize
         {
             case SqlKind.Text: case SqlKind.Bpchar: case SqlKind.Json: case SqlKind.Jsonpath: return bytes + value.TextBytes;
             case SqlKind.Bytea: return bytes + value.ByteSpan.Length;
+            case SqlKind.Enum: return bytes + System.Text.Encoding.UTF8.GetByteCount(value.AsEnum().Label); // memory.md: payload(enum)
             case SqlKind.Decimal: return bytes + DecimalBytes(value.AsDecimal());
             case SqlKind.Jsonb: return JsonBytes(value.AsJsonb());
             case SqlKind.Array:

@@ -7,8 +7,13 @@ internal static class KeyIntervals
         range.LowerInclusive && range.UpperInclusive && range.Lower.AsSpan().SequenceEqual(range.Upper);
     // cost.md §3 "index_fetch": a whole-key PK point descent charges one, hit or miss,
     // except into a one-leaf tree; a range (merged points included) charges none.
-    internal static long PointFetch(StorageTree tree, TableScan range) =>
-        !range.Empty && Point(range) && tree.Height >= 2 ? Costs.IndexFetch : 0;
+    // A point's descent reads one page per level, so its page count is the tree's height,
+    // read without needing a retained shape.
+    internal static async ValueTask<long> PointPagesAsync(StorageTree tree, TableScan range, CancellationToken token)
+    {
+        var pages = await tree.CountRangePagesAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, token).ConfigureAwait(false);
+        return !range.Empty && Point(range) && pages >= 2 ? pages + Costs.IndexFetch : pages;
+    }
     internal static TableScan? Intersect(TableScan a, TableScan b)
     {
         var lower = a.Lower; var li = a.LowerInclusive;

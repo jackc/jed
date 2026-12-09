@@ -37,7 +37,7 @@ internal sealed record PackedSelectInput(CatalogTable Table, StorageTree Tree, T
         using var memory = new QueryInputMemory(meter);
         meter.Checkpoint(token);
         if (!Scan.Empty)
-            meter.Charge(await Tree.CountRangePagesAsync(Scan.Lower, Scan.LowerInclusive, Scan.Upper, Scan.UpperInclusive, token).ConfigureAwait(false) + KeyIntervals.PointFetch(Tree, Scan));
+            meter.Charge(await KeyIntervals.PointPagesAsync(Tree, Scan, token).ConfigureAwait(false));
         meter.Checkpoint(token);
         SqlValue[]? row = null;
         if (!Scan.Empty && await Tree.FindRowAsync(Scan.Lower!, token).ConfigureAwait(false) is { } found)
@@ -66,7 +66,7 @@ internal sealed record PackedSelectInput(CatalogTable Table, StorageTree Tree, T
         long bytes = 0, skipped = 0, produced = 0;
         meter.Checkpoint(token);
         if (!Scan.Empty)
-            meter.Charge(await Tree.CountRangePagesAsync(Scan.Lower, Scan.LowerInclusive, Scan.Upper, Scan.UpperInclusive, token).ConfigureAwait(false) + KeyIntervals.PointFetch(Tree, Scan));
+            meter.Charge(await KeyIntervals.PointPagesAsync(Tree, Scan, token).ConfigureAwait(false));
         meter.Checkpoint(token);
         if (!Scan.Empty)
             await foreach (var chunk in Tree.ScanRangeChunksAsync(Scan.Lower, Scan.LowerInclusive, Scan.Upper, Scan.UpperInclusive, Reverse, token).ConfigureAwait(false))

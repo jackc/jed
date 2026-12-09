@@ -150,7 +150,7 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
     private static async ValueTask ChargeRange(StorageTree tree, TableScan range, Meter meter, IReadOnlySet<int>? touched, CancellationToken token)
     {
         if (range.Empty) return;
-        meter.Charge(await tree.CountRangePagesAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, token).ConfigureAwait(false) + KeyIntervals.PointFetch(tree, range));
+        meter.Charge(await KeyIntervals.PointPagesAsync(tree, range, token).ConfigureAwait(false));
         if (tree.HasValueReadUnits(touched))
             await foreach (var record in tree.ScanRangeAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, cancellationToken: token).ConfigureAwait(false))
                 meter.Charge(tree.ValueReadUnits(record, touched));
@@ -188,14 +188,14 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
             {
                 meter.Checkpoint(token);
                 foreach (var range in ranges)
-                    if (!range.Empty) meter.Charge(await tree.CountRangePagesAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, token).ConfigureAwait(false) + KeyIntervals.PointFetch(tree, range));
+                    if (!range.Empty) meter.Charge(await KeyIntervals.PointPagesAsync(tree, range, token).ConfigureAwait(false));
                 meter.Checkpoint(token);
             }
             foreach (var range in reverse ? ranges.Reverse() : ranges)
             {
                 if (range.Empty) continue;
                 if (Streaming && Ranges is not null)
-                    meter.Charge(await tree.CountRangePagesAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, token).ConfigureAwait(false) + KeyIntervals.PointFetch(tree, range));
+                    meter.Charge(await KeyIntervals.PointPagesAsync(tree, range, token).ConfigureAwait(false));
                 // Keep the single-descent point path. General ranges cross an
                 // async boundary only at leaves; each emitted row still owns
                 // its values and observes cancellation before its row charge.
@@ -262,7 +262,7 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
         foreach (var range in ranges)
         {
             if (range.Empty) continue;
-            meter.Charge(await tree.CountRangePagesAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, token).ConfigureAwait(false) + KeyIntervals.PointFetch(tree, range));
+            meter.Charge(await KeyIntervals.PointPagesAsync(tree, range, token).ConfigureAwait(false));
             if (tree.HasValueReadUnits(touched))
                 await foreach (var record in tree.ScanRangeAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, cancellationToken: token).ConfigureAwait(false))
                     meter.Charge(tree.ValueReadUnits(record, touched));
