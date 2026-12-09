@@ -263,7 +263,7 @@ intervalSet sibling cs col t =
           NParam _ _ -> True
           NConst -> True
           _ -> False
-        elemOk = maybe False (\et -> tKind et == tKind t || (isInteger et && isInteger t) || (isInteger et && tKind t == KDecimal) || (tKind et == KDecimal && isInteger t)) (tElement (exType arr))
+        elemOk = maybe False (\et -> tKind et == tKind t || (isInteger et && isInteger t) || (isInteger et && tKind t == KDecimal) || (tKind et == KDecimal && isInteger t) || (isFloat et && isFloat t)) (tElement (exType arr))
     reduce e = case exNode e of
       NOr l r -> (++) <$> reduce l <*> reduce r
       NIn _ comps -> concat <$> mapM reduce comps
@@ -666,6 +666,9 @@ rangeTermsSel t ts
       Just v | isInteger t, isInteger (vType v), not (isNull v) -> let n = toInteger (intOf v) in n < intMin t || n > intMax t
       -- a non-integral decimal equals no key of an integer column
       Just v | isInteger t, not (isNull v), DDec (Decimal c sc) <- vDatum v -> sc > 0 && c `mod` (10 ^ sc) /= 0
+      -- an f64 that no f32 holds exactly equals no key of an f32 column
+      Just v | tKind t == KF32, tKind (vType v) == KF64, not (isNull v) ->
+        let d = floatOf v in not (isNaN d) && (realToFrac (realToFrac d :: Float) :: Double) /= d
       _ -> False
 
 foldEqPrefix :: Int -> Sel
@@ -947,6 +950,13 @@ keyOf m v
         | n > intMax (mType m) -> pure (Just (KOut GT))
         | otherwise -> enc (vInt (mType m) (fromInteger n))
       Left _ -> pure (Just KNoMatch)
+  -- the float pair (cost.md §3): an f32 element widens exactly; an f64 element is an f32 key point
+  -- only when it holds exactly (a NaN is the NaN)
+  | tKind (mType m) == KF64 && tKind (vType v) == KF32 = enc (vFloat (mType m) (floatOf v))
+  | tKind (mType m) == KF32 && tKind (vType v) == KF64 =
+      let d = floatOf v
+          f = realToFrac d :: Float
+       in if isNaN d || realToFrac f == d then enc (vFloat (mType m) (if isNaN d then d else realToFrac f)) else pure (Just KNoMatch)
   | tKind (mType m) == tKind (vType v) = enc v {vType = mType m}
   | otherwise = pure Nothing
   where
