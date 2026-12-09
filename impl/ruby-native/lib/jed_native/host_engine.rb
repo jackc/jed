@@ -2125,4 +2125,17 @@ module JedNative
     end
   end
   ParameterBindings.prepend(HostBindings)
+
+  # A point cursor decodes its row when pulled, after the statement returned: host values decode
+  # under the environment's registry, as inside Engine#run.
+  module HostPointRows
+    private
+
+    def pull
+      environment = @plan&.environment
+      return super unless environment.respond_to?(:host) && !environment.host.types.empty?
+      HostRegistry.with_current(environment.host) { super }
+    end
+  end
+  PointRows.prepend(HostPointRows)
 end
