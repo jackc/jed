@@ -98,17 +98,24 @@ module RubyIntegrityTest
 
         begin
           credential = name.start_with?('encrypted_') ? JedNative::Credential.key("\x4A".b * 32) : nil
-          with_copy(path, dir, environment: environment, credential: credential) do |database|
+          # host_inet_table checks under the inet extension; host_layouts_table opens without the
+          # layouts extension, so icase's custom key is unknown (host-types.md §2.3).
+          golden_env = name == 'host_inet_table.jed' ? JedNative::HostExt.load('inet', environment) : environment
+          expected_skips = name == 'host_layouts_table.jed' ? [{ 'object' => 's_v', 'reason' => 'missing_host_type' }] : []
+          with_copy(path, dir, environment: golden_env, credential: credential) do |database|
             %i[quick full].each do |level|
               report = database.integrity_check(level: level, max_findings: 0)
               assert(report.findings.empty?, "#{name} #{level}: #{contract(report)['findings']}")
-              assert(report.skipped.empty?, "#{name} #{level} skipped #{contract(report)['skipped']}") unless name == 'unparsable_definitions.jed' && level == :full
+              next if name == 'unparsable_definitions.jed' && level == :full
+
+              skips = contract(report)['skipped']
+              assert(skips == (level == :full ? expected_skips : []), "#{name} #{level} skipped #{skips}")
             end
             report = database.integrity_check(max_findings: 0, constraints: true)
             assert(report.findings.empty?, "#{name} constraints: #{contract(report)['findings']}")
             next if name == 'unparsable_definitions.jed'
 
-            assert(report.skipped.empty?, "#{name} constraints skipped #{contract(report)['skipped']}")
+            assert(contract(report)['skipped'] == expected_skips, "#{name} constraints skipped #{contract(report)['skipped']}")
           end
         rescue JedNative::Error => e
           # Files this experimental core does not open (pinned time-zone index data).

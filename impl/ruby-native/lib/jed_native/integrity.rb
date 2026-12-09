@@ -386,6 +386,21 @@ module JedNative
       table && table[:indexes].find { |index| (index[:local_name] || index[:name]) == name }
     end
 
+    # An index whose entries this environment cannot derive (host-types.md §9): a GiST index over a
+    # host type without its opclass, or a key over a custom-key host type whose key code is absent.
+    def host_index_underivable?(t, ix)
+      if ix[:kind] == 'gist' && ix[:cols].all? { |c| c.is_a?(Integer) }
+        return true if @codec.gist_opclasses_for(t, ix).any? { |op| op[:kind] == :host && op[:opclass].nil? }
+      end
+      ix[:cols].any? do |c|
+        next false unless c.is_a?(Integer) && (type = t[:columns][c] && t[:columns][c][:type]).is_a?(HostStandIn)
+        host = type.host
+        next false unless host[:slot] && host[:slot][:kind] == TypeDirectory::HOST_KIND_CUSTOM_KEY
+        registered = HostRegistry.current.type(host[:name])
+        !(registered&.custom_key? && HostStorageValues.same_identity?(registered, host))
+      end
+    end
+
     # The decoded index with evaluators for its expression keys and predicate, or the skip reason its
     # definition and the environment decide (§3.5).
     def resolve_index(t, ix)
@@ -395,6 +410,7 @@ module JedNative
       return 'unparsable_definition' if index && index[:unparsed]
       return 'missing_host_function' unless (ix[:host_deps] || []).empty? || (index && @engine.send(:host_index_usable?, index))
       return 'missing_loaded_data' if ix[:timezone_deps]
+      return 'missing_host_type' if host_index_underivable?(t, ix)
 
       exported = nil
       if expressions
@@ -1243,6 +1259,13 @@ module JedNative
       ops.each_index.all? do |k|
         a = outer[k]
         b = inner[k]
+        if ops[k][:kind] == :host
+          # A host bound covers another when their union is the outer bound itself; an unavailable
+          # opclass (routines unknown) or an empty stored bound is not checked (host-types.md §9).
+          opclass = ops[k][:opclass]
+          next true unless opclass && !a.to_s.empty?
+          next opclass.union.call(a, b).b == a.b
+        end
         if ops[k][:kind] == :range
           next true if b == :empty
           next false if a == :empty
@@ -1281,8 +1304,10 @@ module JedNative
                    memory_integrity_target(name)
                  end
       end
-      IntegrityCheck.new(database: name, engine: reader.engine, catalog_engine: reader.engine,
-                         level: level, constraints: constraints, max_findings: max_findings, **target).run
+      check = -> { IntegrityCheck.new(database: name, engine: reader.engine, catalog_engine: reader.engine,
+                                      level: level, constraints: constraints, max_findings: max_findings, **target).run }
+      # Host GiST opclasses and stand-ins resolve through the environment's registry.
+      reader.engine.respond_to?(:host_registry, true) ? HostRegistry.with_current(reader.engine.send(:host_registry), &check) : check.call
     ensure
       reader&.close
     end

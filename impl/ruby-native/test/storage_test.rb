@@ -9,9 +9,10 @@ require_relative '../lib/jed_native/storage'
 
 module RubyStorageTest
   FIXTURES = File.expand_path('../../../spec/fileformat/fixtures', __dir__)
-  REJECTED = %w[cow_invalid_free_list.jed malformed_decimal_group.jed malformed_fk_type.jed
+  REJECTED = %w[cow_invalid_free_list.jed malformed_bool_bits.jed malformed_decimal_group.jed malformed_fk_type.jed
                 malformed_generated_flags.jed malformed_interior_cycle.jed malformed_leaf_directory.jed malformed_missing_type.jed
-                malformed_overflow_cycle.jed malformed_row_count.jed malformed_wrong_tree_leaf.jed].freeze
+                malformed_overflow_cycle.jed malformed_row_count.jed malformed_wrong_tree_leaf.jed malformed_decimal_scale.jed malformed_time_value.jed
+                malformed_virtual_flags.jed malformed_wide_slot_region.jed].freeze
 
   def self.assert(value, message = 'assertion failed')
     raise message unless value
@@ -51,40 +52,46 @@ module RubyStorageTest
         raise "#{name}: #{exception.message}" unless REJECTED.include?(name)
       end
     end
-    assert(accepted == 113, "expected 113 readable fixtures, got #{accepted}")
+    assert(accepted == 129, "expected 129 readable fixtures, got #{accepted}")
   end
 
   def self.golden_encode
     count = 0
     Dir[File.join(FIXTURES, '*_table.jed')].sort.each do |path|
       name = File.basename(path)
-      next if name.match?(/collation|expr_index|partial_index|timezone_index|hostfunc_index|exclude_followon|rekey/)
+      # A partial or expression index needs an evaluator, and a custom-key host index the host's key
+      # code over engine values: those goldens are checked by replaying their SQL instead.
+      next if name.match?(/collation|expr_index|partial_index|timezone_index|hostfunc_index|exclude_followon|gist_followon|host_inet|host_layouts|rekey/)
 
-      expected = File.binread(path)
-      state = golden_codec(name, expected).decode_image(expected)
-      # An encrypted golden re-encodes under a fresh key block from the goldens' seeded stream.
-      codec = if name.start_with?('encrypted_')
-                key = JedNative::Credential.key("\x4A".b * 32)
-                JedNative::FileFormat.new(crypto: JedNative::PageCodec.create(key, nil, JedNative::SeededRandom.new(0x4A454442)))
-              else
-                JedNative::FileFormat.new
-              end
-      # The compact fixture's index existed before its rows and was inserted in table-key order.
-      # Preserve that authored index shape while independently re-encoding every page.
-      if name == 'compact_leaf_table.jed'
-        state[:tables].each do |table|
-          table[:indexes].each do |index|
-            index[:physical_tree] = codec.tree_from_profile(index[:tree_profile], codec.index_entries(table, index))
-          end
-        end
-      end
-      page_size = name.start_with?('encrypted_') ? 1024 : 256
-      actual = codec.build_image(state[:types], state[:sequences], state[:tables], page_size,
-                                 state[:collations], views: state[:views])
-      assert(expected == actual, "encoded bytes differ from #{File.basename(path)}")
+      golden_encode_one(name, path)
       count += 1
     end
-    assert(count == 72, "expected 72 byte comparisons, got #{count}")
+    assert(count == 85, "expected 85 byte comparisons, got #{count}")
+  end
+
+  def self.golden_encode_one(name, path)
+    expected = File.binread(path)
+    state = golden_codec(name, expected).decode_image(expected)
+    # An encrypted golden re-encodes under a fresh key block from the goldens' seeded stream.
+    codec = if name.start_with?('encrypted_')
+              key = JedNative::Credential.key("\x4A".b * 32)
+              JedNative::FileFormat.new(crypto: JedNative::PageCodec.create(key, nil, JedNative::SeededRandom.new(0x4A454442)))
+            else
+              JedNative::FileFormat.new
+            end
+    # The compact fixture's index existed before its rows and was inserted in table-key order.
+    # Preserve that authored index shape while independently re-encoding every page.
+    if name == 'compact_leaf_table.jed'
+      state[:tables].each do |table|
+        table[:indexes].each do |index|
+          index[:physical_tree] = codec.tree_from_profile(index[:tree_profile], codec.index_entries(table, index))
+        end
+      end
+    end
+    page_size = expected.byteslice(8, 4).unpack1('N')
+    actual = codec.build_image(state[:types], state[:sequences], state[:tables], page_size,
+                               state[:collations], views: state[:views])
+    assert(expected == actual, "encoded bytes differ from #{File.basename(path)}")
   end
 
   def self.durable_recovery
@@ -339,7 +346,7 @@ module RubyStorageTest
       public_send(name)
       puts "ruby-native storage: #{name} passed"
     end
-    puts "ruby-native storage: #{tests.length} tests passed (113 shared images, 72 byte-exact encodes)"
+    puts "ruby-native storage: #{tests.length} tests passed (129 shared images, 85 byte-exact encodes)"
   end
 
   def self.temporal_containers_reopen
