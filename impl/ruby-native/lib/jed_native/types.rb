@@ -396,13 +396,61 @@ module JedNative
       if @empty then @lower = @upper = nil; @lower_inc = @upper_inc = false end
       freeze
     end
+    RANGE_SPACE = [' ', "\t", "\n", "\r", "\v", "\f"].freeze
+
+    # PostgreSQL's range_parse, step for step (ranges.md §5, error-fields.md §9.9.1). Each bound's
+    # text goes to the element input unchanged, after the whole literal scanned.
     def self.parse(text, element_type: 'i32')
       return text if text.is_a?(self) && text.element_type == element_type
-      return new(nil, nil, element_type: element_type, empty: true) if text == 'empty'
-      raise Error.new('22P02', 'malformed range literal') unless text.is_a?(String) && ['[', '('].include?(text[0]) && [']', ')'].include?(text[-1])
-      parts = Types.split_container(text[1...-1])
-      raise Error.new('22P02', 'malformed range literal') unless parts.length == 2
-      new(parts[0], parts[1], text[0] + text[-1], element_type: element_type)
+      malformed = ->(_detail) { raise Error.new('22P02', 'malformed range literal') }
+      malformed.call('') unless text.is_a?(String)
+      length, index = text.length, 0
+      skip_space = -> { index += 1 while index < length && RANGE_SPACE.include?(text[index]) }
+      skip_space.call
+      if text[index, 5]&.casecmp?('empty')
+        index += 5
+        skip_space.call
+        malformed.call('Junk after "empty" key word.') if index < length
+        return new(nil, nil, element_type: element_type, empty: true)
+      end
+      malformed.call('Missing left parenthesis or bracket.') unless ['[', '('].include?(text[index])
+      open = text[index]
+      index += 1
+      read_bound = lambda do
+        next nil if index >= length || [',', ')', ']'].include?(text[index])
+        value, quoted = +'', false
+        loop do
+          malformed.call('Unexpected end of input.') if index >= length
+          char = text[index]
+          break if !quoted && [',', ')', ']'].include?(char)
+          index += 1
+          if char == '\\'
+            malformed.call('Unexpected end of input.') if index >= length
+            value << text[index]
+            index += 1
+          elsif char == '"'
+            if quoted && text[index] == '"'
+              value << '"'
+              index += 1
+            else
+              quoted = !quoted
+            end
+          else
+            value << char
+          end
+        end
+        value
+      end
+      lower = read_bound.call
+      malformed.call('Missing comma after lower bound.') unless text[index] == ','
+      index += 1
+      upper = read_bound.call
+      malformed.call('Too many commas.') unless [']', ')'].include?(text[index])
+      close = text[index]
+      index += 1
+      skip_space.call
+      malformed.call('Junk after right parenthesis or bracket.') if index < length
+      new(lower, upper, open + close, element_type: element_type)
     end
     def to_s
       return 'empty' if @empty
@@ -988,98 +1036,165 @@ end
 module JedNative
   module Types
     module_function
+    ARRAY_SPACE = [' ', "\t", "\n", "\r", "\v", "\f"].freeze
+
+    # PostgreSQL 18's array_in, step for step (array.md §7, error-fields.md §9.9.2): an optional
+    # dimension decoration, then a token loop converting each element as it is read.
     def parse_array(source, element_type)
-      text = source.strip
+      text = source.to_s
+      length = text.length
+      index = 0
+      malformed = ->(_detail) { raise Error.new('22P02', 'malformed array literal') }
+      skip_space = -> { index += 1 while index < length && ARRAY_SPACE.include?(text[index]) }
+      read_bound = lambda do
+        start = index
+        index += 1 if ['+', '-'].include?(text[index])
+        digits = index
+        index += 1 while index < length && text[index].between?('0', '9')
+        if index == digits
+          index = start
+          next nil
+        end
+        value = text[start...index].to_i
+        raise Error.new('54000', 'array bound is out of integer range') unless value.between?(-2**31, 2**31 - 1)
+        value
+      end
       dimensions, lower_bounds = [], []
-      # Each dimension is [u] or [l:u] with optionally signed bounds;
-      # whitespace may separate dimensions and precede the `=` (array.md §7).
-      while (match = /\A\[([+-]?\d+)(?::([+-]?\d+))?\]\s*/.match(text))
-        lower, upper = match[2] ? [match[1].to_i, match[2].to_i] : [1, match[1].to_i]
+      loop do
+        skip_space.call
+        break unless text[index] == '['
+        index += 1
+        first = read_bound.call
+        malformed.call('"[" must introduce explicitly-specified array dimensions.') unless first
+        if text[index] == ':'
+          index += 1
+          upper = read_bound.call
+          malformed.call('Missing array dimension value.') unless upper
+          lower = first
+        else
+          lower, upper = 1, first
+        end
+        malformed.call('Missing "]" after array dimensions.') unless text[index] == ']'
+        index += 1
         raise Error.new('2202E', 'upper bound cannot be less than lower bound') if upper < lower
-        raise Error.new('54000', 'array bound out of range') unless lower.between?(-2**31, 2**31 - 1) && upper < 2**31 - 1 && (upper - lower + 1) < 2**31
+        raise Error.new('54000', 'array upper bound is too large: 2147483647') if upper == 2**31 - 1
+        raise Error.new('54000', 'array size exceeds the maximum allowed') if upper - lower + 1 > 2**31 - 1
+        raise Error.new('22P02', 'number of array dimensions exceeds six') if dimensions.length >= 6
         dimensions << upper - lower + 1
         lower_bounds << lower
-        text = text[match[0].length..]
       end
-      unless dimensions.empty?
-        raise Error.new('22P02', 'malformed array literal') unless text.start_with?('=')
-        text = text[1..]
-      end
-      raise Error.new('22P02', 'malformed array literal') unless text.start_with?('{') && text.end_with?('}')
-      index, values = 0, []
-      parse_level = nil
-      parse_level = lambda do |depth|
-        raise Error.new('22P02', 'number of array dimensions exceeds six') if depth > 6
-        raise Error.new('22P02', 'malformed array literal') unless text[index] == '{'
+      if dimensions.empty?
+        malformed.call('Array value must start with "{" or dimension information.') unless text[index] == '{'
+      else
+        malformed.call('Missing "=" after array dimensions.') unless text[index] == '='
         index += 1
-        count, subshape, nested = 0, nil, nil
-        loop do
-          index += 1 while index < text.length && /\s/.match?(text[index])
-          if text[index] == '}'
+        skip_space.call
+        malformed.call('Array contents must start with "{".') unless text[index] == '{'
+      end
+      declared = !dimensions.empty?
+      dimension_error = lambda do
+        malformed.call(declared ? 'Specified array dimensions do not match array contents.' : 'Multidimensional arrays must have sub-arrays with matching dimensions.')
+      end
+      # One token: :open, :close, :comma, or [:element, text, null].
+      next_token = lambda do
+        skip_space.call
+        malformed.call('Unexpected end of input.') if index >= length
+        char = text[index]
+        case char
+        when '{' then index += 1; next :open
+        when '}' then index += 1; next :close
+        when ',' then index += 1; next :comma
+        end
+        value = +''
+        if char == '"'
+          index += 1
+          loop do
+            malformed.call('Unexpected end of input.') if index >= length
+            char = text[index]
             index += 1
-            break
-          end
-          is_nested = text[index] == '{'
-          raise Error.new('22P02', 'malformed array dimensions') unless nested.nil? || nested == is_nested
-          nested = is_nested
-          if is_nested
-            shape = parse_level.call(depth + 1)
-            raise Error.new('22P02', 'multidimensional arrays must have matching dimensions') if subshape && shape != subshape
-            subshape = shape
-          else
-            quoted, escaped, was_quoted, value = false, false, false, +''
-            had_escape, closed, kept = false, false, 0
-            while index < text.length
-              char = text[index]
-              break if !quoted && !escaped && [',', '}'].include?(char)
+            if char == '\\'
+              malformed.call('Unexpected end of input.') if index >= length
+              value << text[index]
               index += 1
-              if escaped
-                value << char
-                escaped = false
-                kept = value.length
-              elsif closed
-                # Only whitespace may follow a closing quote.
-                raise Error.new('22P02', 'malformed array literal') unless /\s/.match?(char)
-              elsif char == '\\'
-                escaped = had_escape = true
-              elsif char == '"'
-                # A quote opens only at the element's start.
-                raise Error.new('22P02', 'malformed array literal') if !quoted && (!value.empty? || had_escape)
-                closed = quoted
-                quoted = !quoted
-                was_quoted = true
-              else
-                value << char
-                kept = value.length if quoted || !/\s/.match?(char)
-              end
+            elsif char == '"'
+              break
+            else
+              value << char
             end
-            raise Error.new('22P02', 'malformed array literal') if quoted || escaped
-            # Unescaped trailing whitespace is dropped; an escaped one is kept.
-            value = value[0, kept] unless was_quoted
-            raise Error.new('22P02', 'malformed array literal') if value.empty? && !was_quoted && !had_escape
-            null = !was_quoted && !had_escape && value.upcase == 'NULL'
-            values << (null ? nil : block_given? ? yield(value) : cast(value, element_type))
           end
-          count += 1
-          index += 1 while index < text.length && /\s/.match?(text[index])
-          if text[index] == ','
+          skip_space.call
+          malformed.call('Unexpected end of input.') if index >= length
+          malformed.call('Incorrectly quoted array element.') unless [',', '{', '}'].include?(text[index])
+          next [:element, value, false]
+        end
+        escaped_any, kept = false, 0
+        loop do
+          malformed.call('Unexpected end of input.') if index >= length
+          char = text[index]
+          break if char == ',' || char == '}'
+          malformed.call('Unexpected "{" character.') if char == '{'
+          malformed.call('Incorrectly quoted array element.') if char == '"'
+          index += 1
+          if char == '\\'
+            malformed.call('Unexpected end of input.') if index >= length
+            value << text[index]
             index += 1
-            raise Error.new('22P02', 'malformed array literal') if text[index] == '}'
-          elsif text[index] == '}'
-            index += 1
-            break
-          else raise Error.new('22P02', 'malformed array literal')
+            escaped_any = true
+            kept = value.length
+          else
+            value << char
           end
         end
-        [count] + (subshape || [])
+        value = value[0, kept] + value[kept..].sub(/[ \t\n\r\v\f]+\z/, '')
+        [:element, value, !escaped_any && value.casecmp?('NULL')]
       end
-      shape = parse_level.call(1)
-      raise Error.new('22P02', 'malformed array literal') unless index == text.length
-      raise Error.new('22P02', 'array dimensions do not match contents') if !dimensions.empty? && dimensions != shape
-      dimensions = shape if dimensions.empty?
-      dimensions = [] if values.empty?
-      lower_bounds = [1] * dimensions.length if lower_bounds.empty?
-      ArrayValue.new(values, element_type: element_type, dimensions: dimensions, lower_bounds: lower_bounds)
+      level, dimension_count = 0, dimensions.length
+      lengths = dimensions.dup
+      counts = []
+      frozen, expect_delimiter = declared, false
+      values = []
+      loop do
+        token = next_token.call
+        case token
+        when :open
+          malformed.call('Unexpected "{" character.') if expect_delimiter
+          raise Error.new('22P02', 'number of array dimensions exceeds six') if level >= 6
+          level += 1
+          counts[level - 1] = 0
+          if level > dimension_count
+            dimension_error.call if frozen
+            dimension_count = level
+          end
+        when :close
+          malformed.call('Unexpected "}" character.') if counts[level - 1].positive? && !expect_delimiter
+          closed = counts[level - 1]
+          level -= 1
+          counts[level - 1] += 1 if level.positive?
+          if lengths[level].nil?
+            lengths[level] = closed
+          elsif lengths[level] != closed
+            dimension_error.call
+          end
+          expect_delimiter = true
+          break if level.zero?
+        when :comma
+          malformed.call('Unexpected "," character.') unless expect_delimiter
+          expect_delimiter = false
+        else
+          malformed.call('Unexpected array element.') if expect_delimiter
+          _, value, null = token
+          values << (null ? nil : block_given? ? yield(value) : cast(value, element_type))
+          frozen = true
+          dimension_error.call if level != dimension_count
+          counts[level - 1] += 1
+          expect_delimiter = true
+        end
+      end
+      skip_space.call
+      malformed.call('Junk after closing right brace.') if index < length
+      return ArrayValue.new([], element_type: element_type, dimensions: [], lower_bounds: []) if values.empty?
+      lower_bounds = [1] * lengths.length unless declared
+      ArrayValue.new(values, element_type: element_type, dimensions: lengths, lower_bounds: lower_bounds)
     end
   end
 end
