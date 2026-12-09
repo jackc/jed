@@ -238,6 +238,23 @@ DROP CAST IF EXISTS (nosuchtype AS i64)
 statement error 2BP01
 DROP CAST (ord64 AS i64)
 
+# Cast DDL is DDL under allow_ddl (42501). A cast through a callback's preloaded function needs
+# nothing more: allow_host_kernels gates binding a kernel in CREATE FUNCTION, not a use of a function.
+# allow_ddl: off
+statement error 42501
+DROP CAST (json AS i64)
+
+# allow_ddl: off
+statement error 42501
+CREATE CAST (jsonb AS i64) WITH FUNCTION jsonb_count(jsonb)
+
+# allow_host_kernels: off
+statement ok
+CREATE CAST (jsonb AS i64) WITH FUNCTION jsonb_count(jsonb)
+
+statement ok
+DROP CAST (jsonb AS i64)
+
 statement ok
 DROP CAST (json AS i64)
 

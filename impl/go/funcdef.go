@@ -514,8 +514,9 @@ type funcRegCache struct {
 }
 
 // funcRegistry is the database's view of the host registry base: base itself when it has no
-// definitions, else base's preloaded functions followed by its definitions in key order (ids from
-// base.fileBase), built once per catalog generation.
+// definitions, else base's preloaded functions followed by its function definitions in key order
+// (ids from base.fileBase), then its operator, aggregate and cast definitions bound after the
+// preloaded ones (bindDefinitions), built once per catalog generation.
 func (s *snapshot) funcRegistry(base *hostRegistry) *hostRegistry {
 	if s == nil || base == nil || !s.hasDefinitions() {
 		return base

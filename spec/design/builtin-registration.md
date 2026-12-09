@@ -3,7 +3,9 @@
 > **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b, 3a, 3b and 3c and §3.4 item 8 built (2026-12-09),
 > the rest not built; D12 (kernels in the environment, definitions in SQL) was decided 2026-12-09
 > and adds steps D12a and D12b after 3c; D12a (the kernel registry, `CREATE` / `DROP` / `ALTER
-> FUNCTION … LANGUAGE internal`, format v76) is built (2026-12-09).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> FUNCTION … LANGUAGE internal`, format v76) is built (2026-12-09); D12b (`CREATE` / `DROP
+> OPERATOR`, `AGGREGATE` and `CAST`, format v77) is built in the Go core (2026-12-09), Rust and
+> TypeScript following.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -961,7 +963,90 @@ weakens the first and third.
      - **Not built here.** Temporary (`pg_temp`) definitions; `SET SCHEMA` (`0A000`); a
        definition's `SECURITY`, `SET`, `PARALLEL`, `ROWS`, `SUPPORT`, `WINDOW`, `SETOF`/`TABLE`
        results and `OUT` parameters (`0A000`).
-   - **D12b**: `CREATE OPERATOR`, `CREATE AGGREGATE` and `CREATE CAST`.
+   - **D12b**: `CREATE OPERATOR`, `CREATE AGGREGATE` and `CREATE CAST`. *Built 2026-12-09 in the
+     Go core* (Rust and TypeScript following): corpus `ddl/create_operator_jed.test`,
+     `ddl/create_operator_facts_jed.test`, `ddl/create_operator_tx_jed.test`,
+     `ddl/create_aggregate_jed.test`, `ddl/create_aggregate_host_jed.test` and
+     `ddl/create_cast_jed.test`; capabilities `ddl.create_operator`, `ddl.create_aggregate` and
+     `ddl.create_cast`; format v77 (catalog groups 12, 13 and 14, format.md *Operator entry*,
+     *Aggregate entry*, *Cast entry*); grammar.md §63. As built:
+     - **The registry view.** A database's operators, aggregates and casts are bound into its view
+       of the registry after the preloaded ones, once per catalog generation, and resolve as the
+       preloaded tier's do (`RegisterOperator`, `RegisterAggregate`, `RegisterCast`). A preloaded
+       entry with the same key masks the file's (D1). Each names its functions by name and exact
+       argument types, found among the preloaded functions and then the file's definitions
+       (non-generic only), and its types by their spellings.
+     - **Signature types.** An operand, argument, state, source or target type is a built-in
+       scalar or a host type, as a preloaded registration's is. An array, a pseudo-type or a
+       database's own type (an enum, composite, domain or table row type) is `0A000`. Operators,
+       aggregates and casts over database types are a follow-on: they need the registry's operator,
+       aggregate and cast slots to take catalog types as 3a's function slots do.
+     - **`CREATE OPERATOR`.** `FUNCTION` (or `PROCEDURE`) names a function over exactly the operand
+       types (`42883`); omitting `LEFTARG` makes a prefix operator, and omitting `RIGHTARG` is
+       `42P13` (PostgreSQL 14 removed postfix operators). A symbol that is not an operator is
+       `42601`, a closed comparison or pattern symbol (D8) is `0A000`, and a prefix form of a symbol
+       the grammar parses only as infix (`+`, `*`, `<`, …) is `0A000`. An existing operator of the
+       symbol and types, or a built-in operator that accepts them, is `42723`, as
+       `RegisterOperator`'s rule is. The facts are checked as `RegisterOperator` checks them
+       (extensibility.md §4.2.2): `NEGATOR` and `RESTRICT` need a `boolean` result, `COMMUTATOR` a
+       binary operator, and an operator is not its own negator (`42P13`); `RESTRICT` names a class
+       (`match`, `matching`, `opaque`; another name is `22023`). An unknown attribute is `42601`, and
+       `JOIN`, `HASHES`, `MERGES` and `CREATE OPERATOR CLASS` / `FAMILY` are `0A000`.
+     - **Shells.** PostgreSQL creates a shell operator for a `COMMUTATOR` or `NEGATOR` that does not
+       exist yet and fills it in when the operator is created. jed stores the partner's name on the
+       declaring operator (a link with no operator behind it is inert) and, when an operator of
+       that symbol and the matching types is created, links the two both ways, rewriting the
+       earlier operator's stored definition. A partner already linked to another operator is
+       `42P13`. `DROP OPERATOR` clears its partners' links, as PostgreSQL's does.
+     - **`CREATE AGGREGATE`.** `SFUNC` names a function over `(STYPE, args…)` (`42883`) returning
+       `STYPE` (`42804`); `FINALFUNC` one over `(STYPE)`, whose result is the aggregate's. Both must
+       be strict and immutable with no prepare hook (`0A000`), the fold a host aggregate has
+       (extensibility.md §4.2.3); an engine kernel's function is allowed, evaluated as its built-in
+       node is. The semantics are PostgreSQL's strict transition: a `NULL` argument row is skipped;
+       without `INITCOND` the first non-null argument becomes the state, so the first argument type
+       must be `STYPE` (`42P13`, PostgreSQL's rule); a group with no state is `NULL` and the final
+       function is not called on it. `INITCOND` is read as a string literal of `STYPE` (a host
+       type's input), at `CREATE` time and when the definition is bound; a zone-less `timestamptz`
+       reads as UTC, where PostgreSQL reads it in the session's zone. **Cost**: each step charges
+       the transition function's declared cost as a host aggregate's step charges its own (an
+       engine kernel's node charges what it charges), and a final function's call charges its
+       declared cost once per group. One kind per name (D10): a function's name is `42723`, and a
+       built-in aggregate's name may take new argument types, as `RegisterAggregate`'s may. `OR
+       REPLACE`, the old `BASETYPE` syntax, `*`, `VARIADIC`, ordered-set (`ORDER BY` in the argument
+       list), the moving-aggregate, combine, serial, `SORTOP` and `PARALLEL` options are `0A000`.
+     - **`CREATE CAST … WITH FUNCTION f[(type)]`** in the three contexts (default explicit, `AS
+       ASSIGNMENT`, `AS IMPLICIT`). The function takes the source exactly and returns the target
+       (`42P17`, also for a cast of a type to itself); a bare name with several overloads is `42725`.
+       `RegisterCast`'s rules hold: an engine kernel's function or a prepare hook is `0A000`, a pair
+       that already has a cast (preloaded, built-in or the database's) is `42710`, and an implicit
+       cast between two built-in types is `0A000`. `WITHOUT FUNCTION` and `WITH INOUT` are `0A000`. A
+       file cast applies wherever a registered cast of its context does (arg-coercion.md §4.2).
+     - **Dependencies.** A persisted use (a `CHECK`, default or generated expression, index key
+       or predicate, domain check, function `DEFAULT` or view) is stored text re-resolved on every
+       load, so it depends on whatever it resolves through. `DROP` of an operator, aggregate or cast
+       re-resolves every persisted use without the dropped definitions; one whose resolution
+       changes (an error, another operator, or a fallback such as the I/O cast) is a dependent:
+       `2BP01`, with `CASCADE` dropping the views and `0A000` for a stored expression, as D12a's
+       `DROP FUNCTION`. `DROP FUNCTION` of a function an operator, aggregate or cast names is
+       `2BP01`, `CASCADE` dropping them; `ALTER FUNCTION … RENAME TO` is `0A000` while one names it;
+       `CREATE OR REPLACE FUNCTION` re-checks the aggregate and cast requirements (`0A000`). A
+       preloaded operator, aggregate or cast is the system's (`2BP01` on `DROP`); `DROP AGGREGATE` of
+       a function is `42809`, and `DROP FUNCTION` of an aggregate is `42809`.
+     - **Gates.** Each statement is DDL under `allow_ddl` (`42501`). `allow_host_kernels` is **not**
+       transitive: it gates binding a host kernel in `CREATE FUNCTION`, and an operator, aggregate
+       or cast over a function (preloaded or defined) needs `allow_ddl` alone, since the function's
+       binding was already permitted.
+     - **Loading.** A malformed entry, or one naming a type no catalog or environment has, is
+       `XX001`. An entry whose function the environment lacks loads inert: it is listed by
+       introspection, and SQL finds no such operator, aggregate or cast.
+     - **Introspection.** `jed_operators`, `jed_aggregates` and `jed_casts` (introspection.md
+       §5.7–§5.9), each with a `definition` that recreates the row. A dump writes types, then
+       functions, operators, aggregates and casts.
+     - **Divergences from PostgreSQL** (ledgered in `oracle_overrides.toml`): the signature types
+       above; `RESTRICT` as a class; an unknown attribute `42601` (PostgreSQL warns); a built-in
+       operator that accepts the types `42723`; `DROP CAST` with dependents `2BP01` (PostgreSQL's
+       uses reference the function, so its `DROP CAST` has none); `CASCADE` not dropping stored
+       expressions; `INITCOND`'s UTC reading. EXPLAIN renders a prefix operator `(!! #0)`.
    - Step 6 then registers the built-ins as preloaded definitions, as planned.
      Step 7's dependency items are largely subsumed by definitions carrying their own.
    - `LANGUAGE sql` stays deferred (functions.md §13), but becomes a small step on top.

@@ -3,10 +3,11 @@
 > How a query (and through it, a host) discovers what a database contains: the decision —
 > **`jed_`-prefixed virtual catalog relations**, scoped per database by the existing qualifier —
 > plus the **`jed_` name reservation** that keeps their namespace clear (§4, **implemented**).
-> Eleven relations are implemented — **`jed_tables` + `jed_columns`** (slice I1 — §5),
+> Fourteen relations are implemented — **`jed_tables` + `jed_columns`** (slice I1 — §5),
 > **`jed_indexes` + `jed_constraints`** (slice I2 — §5.1), **`jed_statistics`** (P9 — §5.2),
 > **`jed_sequences` + `jed_types` + `jed_type_fields`** (slice I3 — §5.3), **`jed_views`** (§5.4),
-> **`jed_matviews`** (§5.5), and **`jed_functions`** (§5.6).
+> **`jed_matviews`** (§5.5), **`jed_functions`** (§5.6), and **`jed_operators`**, **`jed_aggregates`**
+> and **`jed_casts`** (§5.7–§5.9; Go, Rust and TypeScript following).
 > [attached-databases.md](attached-databases.md) §3 owns the qualifier model the scoping rides;
 > [session.md](session.md) owns the privilege gating; [api.md](api.md) §7 owns the host handle —
 > which deliberately exposes **no** introspection convenience (the old `table_names()` was removed
@@ -607,6 +608,56 @@ are not rows: they are the environment's, not the database's. A type is its stor
 `CREATE FUNCTION` and recreates the definition; it restates no fact, since a definition's facts are its
 kernel's. A dump writes the `definition` of each row after the types it names. Corpus:
 `suites/ddl/create_function_jed.test`.
+
+## 5.7 `jed_operators` (operator definitions) — implemented (Go; Rust and TypeScript following)
+
+```
+jed_operators(
+  name        text NOT NULL,  -- the operator's symbol
+  left_type   text,           -- the left operand type's spelling; NULL for a prefix operator
+  right_type  text NOT NULL,  -- the right operand type's spelling
+  function    text NOT NULL,  -- the function the operator calls
+  commutator  text,           -- the declared commutator's symbol, or NULL
+  negator     text,           -- the declared negator's symbol, or NULL
+  restrict    text NOT NULL,  -- the selectivity class: match, matching or opaque
+  definition  text NOT NULL   -- a CREATE OPERATOR statement that recreates it
+)
+```
+
+## 5.8 `jed_aggregates` (aggregate definitions) — implemented (Go; Rust and TypeScript following)
+
+```
+jed_aggregates(
+  name                 text NOT NULL,  -- the aggregate's name
+  arguments            text NOT NULL,  -- its argument types' spellings, comma-separated
+  transition_function  text NOT NULL,  -- SFUNC
+  state_type           text NOT NULL,  -- STYPE
+  final_function       text,           -- FINALFUNC, or NULL
+  initial_condition    text,           -- INITCOND's text, or NULL
+  definition           text NOT NULL   -- a CREATE AGGREGATE statement that recreates it
+)
+```
+
+## 5.9 `jed_casts` (cast definitions) — implemented (Go; Rust and TypeScript following)
+
+```
+jed_casts(
+  source      text NOT NULL,  -- the source type's spelling
+  target      text NOT NULL,  -- the target type's spelling
+  function    text NOT NULL,  -- the function the cast calls
+  context     text NOT NULL,  -- explicit, assignment or implicit
+  definition  text NOT NULL   -- a CREATE CAST … WITH FUNCTION statement that recreates it
+)
+```
+
+One row per operator, aggregate or cast definition of the qualified database
+([builtin-registration.md](builtin-registration.md) D12, step D12b), generated in catalog key order
+(format.md *Operator entry*, *Aggregate entry*, *Cast entry*), with every §5 gate inherited unchanged;
+`temp.` and an attachment list none. Preloaded operators, aggregates and casts are not rows. An
+operator's links are the ones it stores, including a partner created later (builtin-registration.md
+D12b, *Shells*). A row is listed even when the environment lacks its function (the definition is then
+inert). A dump writes the `definition`s after the functions': operators, then aggregates, then casts.
+Corpus: `suites/ddl/create_operator_jed.test`, `create_aggregate_jed.test` and `create_cast_jed.test`.
 
 ## 6. The host API carries no introspection convenience
 

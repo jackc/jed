@@ -494,6 +494,9 @@ not permitted in this session"). One binding a jed engine kernel (`int64_add`) n
 alone, since those keep jed's guarantees. Calling a defined function needs neither: only `EXECUTE`,
 as any function. Only a kernel registered by name is visible to SQL, so the envelope needs no
 allow-list. The corpus runner's `# allow_host_kernels: on|off` directive sets it for one record.
+`CREATE` / `DROP OPERATOR`, `AGGREGATE` and `CAST` (step D12b) are DDL under `allow_ddl` alone:
+`allow_host_kernels` is not transitive, since an operator, aggregate or cast uses a function whose
+binding was already permitted (corpus `ddl/create_aggregate_host_jed.test`).
 
 **`ANALYZE` (P9)** is SQL-reachable maintenance that reads every requested target-column value and
 publishes planner metadata. It therefore requires target-table `SELECT` **and** `allow_ddl`, is a

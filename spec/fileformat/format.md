@@ -17,12 +17,25 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 76)
+## Version scope (`format_version` 77)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **77** — **operator, aggregate and cast definitions**
+([../design/builtin-registration.md](../design/builtin-registration.md) D12, step D12b). `CREATE
+OPERATOR`, `CREATE AGGREGATE` and `CREATE CAST … WITH FUNCTION` definitions are catalog objects: group
+**12** holds one *Operator entry* per operator, keyed `symbol(left,right)` (`left` empty for a prefix
+operator); group **13** one *Aggregate entry* per aggregate, keyed `name(type,…)`; group **14** one
+*Cast entry* per cast, keyed `source,target`. Each names its functions and types by text, so it adds
+no *Type directory entry*. No other byte changes: a file with no such definition is byte-identical to
+v76 apart from the version byte and the meta CRC, and the new `operator_table` golden pins a binary
+operator with a commutator, a prefix operator, two aggregates (one with a final function and an
+initial condition) and an assignment cast. A file opens whether or not its environment has the
+functions a definition names: such a definition loads inert. Readers accept only the exact current
+version.
 
 `format_version` **76** — **function definitions** ([../design/builtin-registration.md](../design/builtin-registration.md)
 D12, step D12a). A `CREATE FUNCTION … LANGUAGE internal` definition is a catalog object: catalog group
@@ -1311,6 +1324,9 @@ body's bytes, whatever form the leaf stores them in (inline, compressed, or on a
 | `9` | domain | the domain's name | none | *Domain entry* (v58) |
 | `10` | type directory | the type's name | none | *Type directory entry* (v74) |
 | `11` | function definition | `name(type,…)` | none | *Function entry* (v76) |
+| `12` | operator definition | `symbol(left,right)` | none | *Operator entry* (v77) |
+| `13` | aggregate definition | `name(type,…)` | none | *Aggregate entry* (v77) |
+| `14` | cast definition | `source,target` | none | *Cast entry* (v77) |
 
 `name_key` is the `text-terminated-escape` key encoding of the name's exact bytes
 ([../design/encoding.md §2.4](../design/encoding.md)): each `00` byte is written `00 FF`, and the
@@ -1320,7 +1336,7 @@ big-endian. A reader recovers an entry's name from its key, and **no body repeat
 carries**: a body is the v55 entry without its `entry_kind` and name (and, for statistics, without
 the suffix fields). The name keeps its original case, as it did in the entry.
 
-A key whose group is above `11`, whose `name_key` is malformed or unterminated, that has bytes after
+A key whose group is above `14`, whose `name_key` is malformed or unterminated, that has bytes after
 the terminator in a group with no suffix, whose group-`6` suffix is not exactly 5 bytes, or whose
 name is not valid UTF-8, is `XX001`. Two records cannot share a key, so a name is unique within its
 group. A name is an identifier of at most 63 bytes ([../design/api.md](../design/api.md),
@@ -1960,6 +1976,81 @@ body
 00 09 69 6E 74 36 34 5F 61 64 64   kernel "int64_add"
 00 00 00 00                    kernel_version 0
 ```
+
+### Operator entry (group `12`, v77)
+
+One entry per operator definition (`CREATE OPERATOR`,
+[../design/builtin-registration.md](../design/builtin-registration.md) D12b). The key's name is the
+symbol, `(`, the left operand type's spelling (empty for a prefix operator), `,`, the right operand
+type's spelling and `)`: `###(i64,i64)`, `!!(,i64)`. Every text field is `u16` byte length ‖ UTF-8,
+and a type is a *Function entry* type spelling. The body:
+
+| field | encoding |
+|---|---|
+| `symbol` | the operator's symbol, non-empty (the key's, repeated so the key can be checked) |
+| `left` | the left operand type; empty for a prefix operator |
+| `right` | the right operand type, non-empty |
+| `function` | the function's name, non-empty; the function takes exactly the operand types |
+| `commutator` | the declared commutator's symbol, or empty |
+| `negator` | the declared negator's symbol, or empty |
+| `restrict` | `u8`: the selectivity class, `0` opaque, `1` match, `2` matching; another value `XX001` |
+
+A link names a symbol, the partner's operand types following from the operator's (a commutator over
+`(right,left)`, a negator over the same types); a link with no such operator is kept and inert.
+
+**Worked example.** `CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR =
+###)` is the key `0C 23 23 23 28 69 36 34 2C 69 36 34 29 00 01` (group 12, `###(i64,i64)`) and the body
+
+```
+00 03 23 23 23                 symbol "###"
+00 03 69 36 34                 left "i64"
+00 03 69 36 34                 right "i64"
+00 04 61 64 64 38              function "add8"
+00 03 23 23 23                 commutator "###"
+00 00                          negator (none)
+00                             restrict opaque
+```
+
+### Aggregate entry (group `13`, v77)
+
+One entry per aggregate definition (`CREATE AGGREGATE`). The key's name is the aggregate's name, `(`,
+its argument types' spellings joined by `,`, and `)`: `s2(i64)`. The body:
+
+| field | encoding |
+|---|---|
+| `name` | `u16` length ‖ UTF-8, non-empty (the key's) |
+| `arg_count` | `u16`, at least 1 |
+| per argument: `type` | `u16` length ‖ UTF-8 |
+| `sfunc` | `u16` length ‖ UTF-8, non-empty: the transition function, over `(stype, args…)` |
+| `stype` | `u16` length ‖ UTF-8, non-empty: the state type |
+| `finalfunc` | `u16` length ‖ UTF-8: the final function over `(stype)`, or empty |
+| `flags` | `u8`: bit 0 has an initial condition; other bits `XX001` |
+| `initcond` | `u32` length ‖ UTF-8: the `INITCOND` text — **only when bit 0 is set** |
+
+`CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10')` is the body
+`00 02 73 32 | 00 01 | 00 03 69 36 34 | 00 04 61 64 64 38 | 00 03 69 36 34 | 00 04 6E 65 67 38 | 01 | 00
+00 00 02 31 30`.
+
+### Cast entry (group `14`, v77)
+
+One entry per cast definition (`CREATE CAST … WITH FUNCTION`). The key's name is the source type's
+spelling, `,`, and the target type's: `json,i64`. The body:
+
+| field | encoding |
+|---|---|
+| `source` | `u16` length ‖ UTF-8, non-empty |
+| `target` | `u16` length ‖ UTF-8, non-empty |
+| `function` | `u16` length ‖ UTF-8, non-empty: the function over exactly `(source)` returning `target` |
+| `context` | `u8`: `0` explicit, `1` assignment, `2` implicit; another value `XX001` |
+
+`CREATE CAST (json AS i64) WITH FUNCTION json_len(json) AS ASSIGNMENT` is the body `00 04 6A 73 6F 6E |
+00 03 69 36 34 | 00 08 6A 73 6F 6E 5F 6C 65 6E | 01`.
+
+For all three, a reader recomputes the key from the body and rejects a mismatch, an empty required
+field, trailing bytes, a body that ends early, or a type spelling that names no type of the file or
+the environment (`XX001`). The functions are **not** checked at load: an entry whose function the
+opening environment lacks (or which no longer meets the definition's rules) loads, is listed by
+introspection, and is absent from SQL. Entries are bound after every *Function entry*, in key order.
 
 ### Type reference (v74)
 

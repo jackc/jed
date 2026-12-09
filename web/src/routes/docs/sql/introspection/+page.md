@@ -99,6 +99,13 @@ Nine relations ship today:
   FUNCTION`: `name`, `arguments` (the parameter list as written, defaults included), `result`,
   `kernel`, and `definition` (a `CREATE FUNCTION` statement that recreates it). Built-in and
   application-preloaded functions are not listed. Go core only for now.
+- **`jed_operators`**, **`jed_aggregates`** and **`jed_casts`** — one row per
+  [operator](../operators/), [aggregate](../aggregates/) or [cast](../casts/) the database defines:
+  an operator's `name`, `left_type` (`NULL` for a prefix operator), `right_type`, `function`,
+  `commutator`, `negator` and `restrict`; an aggregate's `name`, `arguments`,
+  `transition_function`, `state_type`, `final_function` and `initial_condition`; a cast's
+  `source`, `target`, `function` and `context` (`explicit`, `assignment` or `implicit`). Each
+  has a `definition` that recreates it. Go core only for now.
 
 <LiveSql {seed} {query} rows={10} />
 

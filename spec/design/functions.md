@@ -915,7 +915,9 @@ non-SQL languages. [builtin-registration.md](builtin-registration.md) D12 (decid
 step D12a built 2026-12-09) narrows it for one language:
 `CREATE FUNCTION … LANGUAGE internal AS '<kernel>'`, which binds one of jed's engine kernels
 (`int64_add`) or a kernel the host registered by name, is legal DDL under `allow_ddl` (and
-`allow_host_kernels` for a host kernel; corpus `ddl/create_function_jed.test`). Every other
+`allow_host_kernels` for a host kernel; corpus `ddl/create_function_jed.test`), as are `CREATE
+OPERATOR`, `CREATE AGGREGATE` and `CREATE CAST … WITH FUNCTION` over such functions (step D12b,
+`allow_ddl` alone; corpus `ddl/create_operator_jed.test` and its siblings). Every other
 language (`sql`, `c`, `plpgsql`), a SQL-standard body (`RETURN` / `BEGIN ATOMIC`), `DO`, `LOAD` and
 `CREATE EXTENSION` stay `42601`. Host-registered functions are separate and unaffected
 ([extensibility.md](extensibility.md) §7).

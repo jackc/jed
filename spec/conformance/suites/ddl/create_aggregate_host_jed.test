@@ -5,7 +5,7 @@
 # function's declared cost, as a host aggregate's step charges its own (extensibility.md §4.2.3), and
 # a final function's call charges its declared cost once per group. Disk mode reopens before every
 # record. Cross-core-checked, not oracle-checked (the layouts types have no PostgreSQL counterpart).
-# requires: ddl.create_aggregate, ddl.create_function, host.types, host.typed_kernels, host.aggregates, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.group_by, query.order_by, types.i32, types.i64, types.text, types.enum, resource.cost_metering
+# requires: ddl.create_aggregate, ddl.create_operator, ddl.create_function, host.types, host.typed_kernels, host.aggregates, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.group_by, query.order_by, types.i32, types.i64, types.text, types.enum, resource.cost_metering
 # load-extension: layouts
 
 statement ok
@@ -77,6 +77,42 @@ query I nosort
 SELECT heavy_total(o) FROM a
 ----
 15
+
+# Aggregate and operator DDL is DDL under allow_ddl (42501). allow_host_kernels gates binding a host
+# kernel (CREATE FUNCTION isum), not what then uses the definition: an aggregate or operator over
+# isum needs allow_ddl alone.
+# allow_ddl: off
+statement error 42501
+CREATE AGGREGATE isum_gated(i64) (SFUNC = isum, STYPE = i64)
+
+# allow_host_kernels: off
+statement ok
+CREATE AGGREGATE isum_gated(i64) (SFUNC = isum, STYPE = i64)
+
+# allow_host_kernels: off
+statement ok
+CREATE OPERATOR #+# (FUNCTION = isum, LEFTARG = i64, RIGHTARG = i64)
+
+# allow_ddl: off
+statement error 42501
+DROP AGGREGATE isum_gated(i64)
+
+# allow_ddl: off
+statement error 42501
+DROP OPERATOR #+# (i64, i64)
+
+# types: i64, i64
+query II nosort
+SELECT isum_gated(n), max(n #+# 10) FROM a
+----
+15
+15
+
+statement ok
+DROP AGGREGATE isum_gated(i64)
+
+statement ok
+DROP OPERATOR #+# (i64, i64)
 
 # ---- errors ---------------------------------------------------------------------------------------------
 

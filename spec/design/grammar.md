@@ -4222,3 +4222,36 @@ ignored, as in PostgreSQL. `ALTER FUNCTION … SET SCHEMA` and every other actio
 `CALLED` is reserved. The checks, codes and storage are in
 [builtin-registration.md](builtin-registration.md) D12 item 7 and [format.md](../fileformat/format.md)
 *Function entry*.
+
+## 63. `CREATE` / `DROP OPERATOR`, `AGGREGATE` and `CAST` ([builtin-registration.md](builtin-registration.md) D12b)
+
+```
+CREATE OPERATOR symbol ( {FUNCTION | PROCEDURE} = f [, LEFTARG = type] , RIGHTARG = type
+    [, COMMUTATOR = symbol] [, NEGATOR = symbol] [, RESTRICT = match | matching | opaque] )
+DROP OPERATOR [IF EXISTS] symbol ( {type | NONE} , type ) [, …] [CASCADE | RESTRICT]
+CREATE AGGREGATE name ( [argname] type [, …] ) ( SFUNC = f , STYPE = type
+    [, FINALFUNC = f] [, INITCOND = 'text'] )
+DROP AGGREGATE [IF EXISTS] name ( [argname] type [, …] ) [, …] [CASCADE | RESTRICT]
+CREATE CAST ( source AS target ) WITH FUNCTION f [( type )] [AS ASSIGNMENT | AS IMPLICIT]
+DROP CAST [IF EXISTS] ( source AS target ) [CASCADE | RESTRICT]
+```
+
+`create_operator`, `drop_operator`, `create_aggregate`, `drop_aggregate`, `create_cast` and
+`drop_cast` in the grammar are PostgreSQL's, narrowed. An operator symbol is any operator token the
+lexer produces (grammar.md §4's generic operators and the placed ones, `<>` included). Attributes come
+in any order, their names case-insensitive; a repeated attribute takes its last value, as in
+PostgreSQL. `COMMUTATOR` and `NEGATOR` take a bare symbol (PostgreSQL's schema-qualifying
+`OPERATOR(schema.symbol)` form is `42601`: jed has one namespace). An attribute name
+PostgreSQL knows but jed does not build is `0A000` (`JOIN`, `HASHES`, `MERGES`; `COMBINEFUNC`,
+`SERIALFUNC`, `DESERIALFUNC`, `MSFUNC`, `MINVFUNC`, `MSTYPE`, `MSSPACE`, `MFINALFUNC`,
+`MFINALFUNC_EXTRA`, `MFINALFUNC_MODIFY`, `MINITCOND`, `SSPACE`, `FINALFUNC_EXTRA`,
+`FINALFUNC_MODIFY`, `SORTOP`, `PARALLEL`, `HYPOTHETICAL`); any other is `42601`. `sfunc1`, `stype1`
+and `initcond1` are accepted as PostgreSQL accepts them. `CREATE OR REPLACE AGGREGATE`, the old
+syntax (`CREATE AGGREGATE name (BASETYPE = …)`), `*` and `VARIADIC` arguments, and `ORDER BY` in the
+argument list (an ordered-set aggregate) are `0A000`. `DROP AGGREGATE` requires its argument list
+(`42601`), and `DROP OPERATOR` its operand list (`42601`, with PostgreSQL's hint to write `NONE` for a
+prefix operator's left operand). `CREATE CAST … WITHOUT FUNCTION` and `WITH INOUT` are `0A000`, as are
+`ALTER OPERATOR`, `ALTER AGGREGATE` and `CREATE OPERATOR CLASS` / `FAMILY`. No word is newly reserved:
+the attribute names are identifiers, and `NONE` is recognized only before a comma. The checks, codes and storage are
+in [builtin-registration.md](builtin-registration.md) D12 item 7 (D12b) and
+[format.md](../fileformat/format.md) *Operator entry*, *Aggregate entry* and *Cast entry*.

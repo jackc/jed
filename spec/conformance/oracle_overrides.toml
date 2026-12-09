@@ -2503,6 +2503,139 @@ sql = "WITH RECURSIVE c(x, n) AS (SELECT 1.5::f64, 1 UNION ALL SELECT 2, n + 1 F
 reason = "jed: a bare integer literal with no context is i64 (types.md §6), and f64 and i64 have no common type (no implicit int→float promotion, float.md §6), so the UNION of the two terms is 42804, as SELECT 1.5::f64 UNION SELECT 2 is. PostgreSQL types the literal int4, unifies it to float8 and returns rows."
 
 
+# --- Operator, aggregate and cast definitions (builtin-registration.md D12 item 7, step D12b): jed's
+# narrower surface (the D8 closures, a selectivity class for RESTRICT, no parallel or moving
+# aggregates) and its text-persisted uses.
+[[override]]
+file = "ddl/create_operator_jed.test"
+sql = "CREATE OPERATOR + (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64)"
+reason = "jed: a built-in operator that accepts the operand types makes CREATE OPERATOR 42723, as RegisterOperator's rule is (extensibility.md §4.2.2): jed has one namespace, so the operator could never be reached. PostgreSQL creates it in the public schema, behind pg_catalog's. builtin-registration.md D12 item 7."
+
+[[override]]
+file = "ddl/create_operator_jed.test"
+sql = "CREATE OPERATOR = (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64)"
+reason = "jed: comparison and pattern operators are closed (builtin-registration.md D8): CREATE OPERATOR of one is 0A000, as RegisterOperator's is. PostgreSQL creates it."
+
+[[override]]
+file = "ddl/create_operator_jed.test"
+sql = "CREATE OPERATOR ~~ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64)"
+reason = "jed: comparison and pattern operators are closed (builtin-registration.md D8): 0A000. PostgreSQL creates it."
+
+[[override]]
+file = "ddl/create_operator_jed.test"
+sql = "CREATE OPERATOR + (FUNCTION = neg8, RIGHTARG = i64)"
+reason = "jed: the grammar parses no prefix form of + and the other arithmetic and comparison symbols (unary minus is its own rule, grammar.md §4), so a prefix operator of one is 0A000. PostgreSQL creates it. builtin-registration.md D12 item 7."
+
+[[override]]
+file = "ddl/create_operator_jed.test"
+sql = "CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64[], RIGHTARG = i64)"
+reason = "jed: an operator's operand types are built-in scalar and host types, as a preloaded operator's are (0A000 for an array or a database's own type). PostgreSQL looks the function up and reports 42883. builtin-registration.md D12 item 7."
+
+[[override]]
+file = "ddl/create_operator_jed.test"
+sql = "CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COLOR = red)"
+reason = "jed: an attribute CREATE OPERATOR does not know is 42601, as an unknown CREATE FUNCTION option is (D12a). PostgreSQL warns and ignores it."
+
+[[override]]
+file = "ddl/create_operator_jed.test"
+sql = "CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, HASHES)"
+reason = "jed: HASHES, MERGES and JOIN describe an equality operator's join strategies, and comparisons are closed (D8), so they are 0A000. PostgreSQL accepts them. builtin-registration.md D12 item 7."
+
+[[override]]
+file = "ddl/create_operator_jed.test"
+sql = "CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, MERGES)"
+reason = "jed: HASHES, MERGES and JOIN are 0A000 (builtin-registration.md D12 item 7). PostgreSQL accepts them."
+
+[[override]]
+file = "ddl/create_operator_jed.test"
+sql = "CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, JOIN = eqjoinsel)"
+reason = "jed: HASHES, MERGES and JOIN are 0A000 (builtin-registration.md D12 item 7). PostgreSQL accepts them."
+
+[[override]]
+file = "ddl/create_operator_jed.test"
+sql = "CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, RESTRICT = eqsel)"
+reason = "jed: RESTRICT names a selectivity class — match, matching or opaque, PostgreSQL's matchingsel and the default — not an estimator function (22023), as RegisterOperator's selectivity does (extensibility.md §4.2.2). PostgreSQL accepts any restriction estimator. builtin-registration.md D12 item 7."
+
+[[override]]
+file = "ddl/create_operator_jed.test"
+sql = "ALTER OPERATOR ### (i64, i64) OWNER TO someone"
+reason = "jed: ALTER OPERATOR is 0A000 (builtin-registration.md D12 item 7; jed has no owners, session.md). PostgreSQL reports the missing role."
+
+[[override]]
+file = "ddl/create_operator_jed.test"
+sql = "CREATE OPERATOR CLASS c FOR TYPE i64 USING btree AS OPERATOR 1 ###"
+reason = "jed: operator classes are the host's (RegisterGistOpclass); CREATE OPERATOR CLASS is 0A000."
+
+[[override]]
+file = "ddl/create_operator_jed.test"
+sql = "DROP OPERATOR ### (i64, i64) CASCADE"
+reason = "jed: DROP OPERATOR … CASCADE does not drop a CHECK constraint, index, column default or generated column that resolves through the operator (0A000; drop those first), as DROP FUNCTION … CASCADE does not (D12a). PostgreSQL drops them. CASCADE still drops the views. builtin-registration.md D12 item 7."
+
+[[override]]
+file = "ddl/create_operator_jed.test"
+sql = "ALTER FUNCTION add8 RENAME TO add9"
+reason = "jed: an operator names its function by text (format.md *Operator entry*), so renaming a function an operator, aggregate or cast uses is 0A000, as renaming one a stored expression uses is (D12a). PostgreSQL's operator references the function's oid. builtin-registration.md D12 item 7."
+
+[[override]]
+file = "ddl/create_aggregate_jed.test"
+sql = "CREATE AGGREGATE add8(i64) (SFUNC = add8, STYPE = i64)"
+reason = "jed: one kind per name (builtin-registration.md D10): an aggregate may not take a function's name, whatever its argument types (42723). PostgreSQL allows an aggregate add8(bigint) beside a function add8(bigint, bigint)."
+
+[[override]]
+file = "ddl/create_aggregate_jed.test"
+sql = "CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, COLOR = red)"
+reason = "jed: an attribute CREATE AGGREGATE does not know is 42601, as an unknown CREATE FUNCTION option is (D12a). PostgreSQL warns and ignores it."
+
+[[override]]
+file = "ddl/create_aggregate_jed.test"
+sql = "CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, COMBINEFUNC = add8)"
+reason = "jed: a database's aggregate is a strict-transition fold with an optional final function and initial condition, as a host aggregate is; the parallel, moving-aggregate and ordered-set options are 0A000 (builtin-registration.md D12 item 7). PostgreSQL accepts them."
+
+[[override]]
+file = "ddl/create_aggregate_jed.test"
+sql = "CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, MSFUNC = add8, MINVFUNC = add8, MSTYPE = i64)"
+reason = "jed: the moving-aggregate options are 0A000 (builtin-registration.md D12 item 7). PostgreSQL accepts them."
+
+[[override]]
+file = "ddl/create_aggregate_jed.test"
+sql = "CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, PARALLEL = SAFE)"
+reason = "jed: PARALLEL is 0A000 (builtin-registration.md D12 item 7). PostgreSQL accepts it."
+
+[[override]]
+file = "ddl/create_aggregate_jed.test"
+sql = "CREATE OR REPLACE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64)"
+reason = "jed: CREATE OR REPLACE AGGREGATE is 0A000 (builtin-registration.md D12 item 7). PostgreSQL replaces the aggregate."
+
+[[override]]
+file = "ddl/create_aggregate_jed.test"
+sql = "CREATE AGGREGATE bad(*) (SFUNC = add8, STYPE = i64)"
+reason = "jed: an aggregate over * is 0A000 (builtin-registration.md D12 item 7). PostgreSQL looks for a transition function of the state alone and reports 42883."
+
+[[override]]
+file = "ddl/create_aggregate_jed.test"
+sql = "CREATE AGGREGATE bad (BASETYPE = i64, SFUNC = add8, STYPE = i64)"
+reason = "jed: the old CREATE AGGREGATE syntax is 0A000 (builtin-registration.md D12 item 7). PostgreSQL accepts it."
+
+[[override]]
+file = "ddl/create_aggregate_jed.test"
+sql = "CREATE AGGREGATE bad(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64)"
+reason = "jed: an ordered-set aggregate is 0A000 (builtin-registration.md D12 item 7). PostgreSQL checks the transition function's signature."
+
+[[override]]
+file = "ddl/create_aggregate_jed.test"
+sql = "ALTER AGGREGATE s1(i64) RENAME TO s9"
+reason = "jed: ALTER AGGREGATE is 0A000 (builtin-registration.md D12 item 7). PostgreSQL renames the aggregate."
+
+[[override]]
+file = "ddl/create_cast_jed.test"
+sql = "DROP CAST (hex8 AS text)"
+reason = "jed: a persisted use is stored text, re-resolved on every load, so a CHECK or view that resolves through a database's cast depends on the cast: DROP CAST is 2BP01 while one does (CASCADE drops the views, 0A000 for a stored expression). PostgreSQL's uses reference the cast's function, not the cast, so DROP CAST succeeds and they keep calling the function. builtin-registration.md D12 item 7."
+
+[[override]]
+file = "ddl/create_cast_jed.test"
+sql = "DROP CAST (hex8 AS text) CASCADE"
+reason = "jed: DROP CAST … CASCADE does not drop a stored expression that resolves through the cast (0A000). PostgreSQL's DROP CAST has no dependents. builtin-registration.md D12 item 7."
+
 # --- Function definitions (builtin-registration.md D12, step D12a): a persisted use names the
 # function, and a signature names a table, by text, so jed refuses what would leave that text stale.
 [[override]]

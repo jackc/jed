@@ -65,6 +65,12 @@ sql_statement  ::= create_table
                  | create_function
                  | drop_function
                  | alter_function
+                 | create_operator
+                 | drop_operator
+                 | create_aggregate
+                 | drop_aggregate
+                 | create_cast
+                 | drop_cast
                  | create_view
                  | drop_view
                  | alter_view
@@ -499,6 +505,29 @@ func_ref        ::= identifier ("(" (func_param_type ("," func_param_type)*)? ")
 func_param_type ::= "VARIADIC"? identifier? type_name ("[" "]")?
 drop_function   ::= "DROP" "FUNCTION" ("IF" "EXISTS")? func_ref ("," func_ref)* ("CASCADE" | "RESTRICT")?
 alter_function  ::= "ALTER" "FUNCTION" func_ref "RENAME" "TO" identifier
+
+/* CREATE / DROP OPERATOR, AGGREGATE and CAST (../design/builtin-registration.md D12b,
+ * ../design/grammar.md §63). operator_symbol is any operator token (§4's generic operators and the
+ * placed ones). An attribute name PostgreSQL knows but jed does not build (JOIN, HASHES, MERGES,
+ * COMBINEFUNC, MSFUNC, SORTOP, PARALLEL, …) is 0A000; any other unknown name is 42601. CREATE OR
+ * REPLACE AGGREGATE, BASETYPE, * and VARIADIC arguments, ORDER BY in the argument list, WITHOUT
+ * FUNCTION, WITH INOUT, ALTER OPERATOR / AGGREGATE and CREATE OPERATOR CLASS / FAMILY are 0A000. */
+create_operator  ::= "CREATE" "OPERATOR" operator_symbol "(" def_attribute ("," def_attribute)* ")"
+def_attribute    ::= identifier ("=" def_value)?
+def_value        ::= type_name ("[" "]")? | operator_symbol
+                   | string_literal | numeric_literal
+operator_ref     ::= operator_symbol "(" (type_name ("[" "]")? | "NONE") "," type_name ("[" "]")? ")"
+drop_operator    ::= "DROP" "OPERATOR" ("IF" "EXISTS")? operator_ref ("," operator_ref)*
+                     ("CASCADE" | "RESTRICT")?
+create_aggregate ::= "CREATE" "AGGREGATE" identifier "(" func_param_type ("," func_param_type)* ")"
+                     "(" def_attribute ("," def_attribute)* ")"
+aggregate_ref    ::= identifier "(" func_param_type ("," func_param_type)* ")"
+drop_aggregate   ::= "DROP" "AGGREGATE" ("IF" "EXISTS")? aggregate_ref ("," aggregate_ref)*
+                     ("CASCADE" | "RESTRICT")?
+create_cast      ::= "CREATE" "CAST" "(" type_name ("[" "]")? "AS" type_name ("[" "]")? ")"
+                     "WITH" "FUNCTION" func_ref ("AS" ("ASSIGNMENT" | "IMPLICIT"))?
+drop_cast        ::= "DROP" "CAST" ("IF" "EXISTS")? "(" type_name ("[" "]")? "AS" type_name ("[" "]")? ")"
+                     ("CASCADE" | "RESTRICT")?
 
 /* CREATE [OR REPLACE] [TEMP] [RECURSIVE] VIEW / DROP VIEW / ALTER VIEW (../design/views.md,
  * ../design/grammar.md §54). A view is a named, persisted query in the relation namespace (a

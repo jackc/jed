@@ -350,6 +350,8 @@ func (p *parser) parseCreateAggregate() (*createAggregate, error) {
 	if p.peek().Kind == tokStar {
 		return nil, newError(FeatureNotSupported, "an aggregate over * is not supported")
 	}
+	// An ordered-set aggregate's argument list has ORDER BY at its own depth (a type's own
+	// parentheses do not count); refuse it before parsing parameters, which would read ORDER as a name.
 	for i, depth := p.pos, 0; i < len(p.tokens) && depth >= 0; i++ {
 		switch t := p.tokens[i]; {
 		case t.Kind == tokLParen:
@@ -362,9 +364,6 @@ func (p *parser) parseCreateAggregate() (*createAggregate, error) {
 	}
 	if p.peek().Kind != tokRParen {
 		for {
-			if p.peekKeyword() == "order" {
-				return nil, newError(FeatureNotSupported, "an ordered-set aggregate is not supported")
-			}
 			d, err := p.parseFuncParam(false)
 			if err != nil {
 				return nil, err
@@ -373,9 +372,6 @@ func (p *parser) parseCreateAggregate() (*createAggregate, error) {
 				return nil, newError(FeatureNotSupported, "a VARIADIC aggregate is not supported")
 			}
 			ca.Args = append(ca.Args, d)
-			if p.peekKeyword() == "order" {
-				return nil, newError(FeatureNotSupported, "an ordered-set aggregate is not supported")
-			}
 			if p.peek().Kind != tokComma {
 				break
 			}

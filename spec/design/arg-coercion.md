@@ -285,7 +285,9 @@ column was `42883`; the pass gives them the same implicit conversions built-ins 
   a registered implicit cast into one type of the slot's family, at cost 10 (above every band of
   §3, so any built-in conversion is cheaper), and converts through the cast before the kernel runs
   ([host-types.md §5.2](host-types.md)). Casts reaching two types of the family admit neither. The
-  scored set and the built-in-first tie rule then apply as for any candidate.
+  scored set and the built-in-first tie rule then apply as for any candidate. A database's
+  implicit cast (`CREATE CAST … AS IMPLICIT`, [builtin-registration.md](builtin-registration.md)
+  D12b) is such a registered cast, and an assignment cast applies on store as a registered one does.
 - **Unknown arguments among host candidates** are narrowed by category and preferred type
   ([host-types.md §6.2](host-types.md)), PostgreSQL's `func_select_candidate` rule, in place of
   §9.1 step 3's family rule; built-in candidates keep §9.1's rule.
