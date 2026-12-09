@@ -420,6 +420,8 @@ internal struct AggregateQueryPlan {
         let savedCalls = calls, savedGrouping = grouping, savedResolved = resolvedCalls
         try windows?.validateDefinitions()
         calls = savedCalls; grouping = savedGrouping; resolvedCalls = savedResolved
+        // Grouping keys fold after every match against them (planner.md §3.7).
+        keys = keys.map { ConstantFolding.fold($0, unicode: resolver.unicode) }
         return Self(keys: keys, keyColumns: keyColumns, sets: sets, grouping: grouping, calls: calls, having: having, projections: projections,
                     columns: columns, order: resolvedOrder, sourceWidth: scope.count, layoutWidth: width)
     }

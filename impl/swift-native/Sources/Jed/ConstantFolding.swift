@@ -63,12 +63,52 @@ internal enum ConstantFolding {
                 wrapper: json.wrapper, uniqueKeys: json.uniqueKeys, onEmpty: behavior(json.onEmpty), onError: behavior(json.onError)))
         }
         guard admitted(output) else { return output }
-        if operandsConstant(output), let value = evaluate(output, unicode: unicode), inDomain(value) {
+        if operandsConstant(output), let value = evaluate(output, unicode: unicode), inDomain(value), sizeAdmitted(output, value) {
             var folded = output
             folded.node = .constant(value)
             return folded
         }
-        return connective(output)
+        return prune(connective(output))
+    }
+
+    /// The output-size bound on a folded function call (planner.md §3.7).
+    static let maximumCallBytes: Int64 = 1024
+    private static func sizeAdmitted(_ expression: ResolvedExpression, _ value: SQLValue) -> Bool {
+        if case .call = expression.node { return MemorySizes.payload(value) <= maximumCallBytes }
+        return true
+    }
+
+    /// CASE and COALESCE arm pruning (planner.md §3.7). A decimal node is
+    /// left as written: it widens integer results, which a bare one would not.
+    private static func prune(_ expression: ResolvedExpression) -> ResolvedExpression {
+        if expression.type?.type == .scalar(.decimal) { return expression }
+        switch expression.node {
+        case .conditional(let arms, var fallback):
+            var kept: [(ResolvedExpression, ResolvedExpression)] = []
+            for arm in arms {
+                if case .constant(let value) = arm.0.node {
+                    if case .boolean(true) = value { fallback = arm.1; break }
+                    if value.isNull { continue }
+                    if case .boolean(false) = value { continue }
+                }
+                kept.append(arm)
+            }
+            if kept.isEmpty {
+                return fallback ?? ResolvedExpression(type: expression.type, node: .constant(.null), position: expression.position)
+            }
+            var output = expression; output.node = .conditional(kept, fallback); return output
+        case .coalesce(let children):
+            var kept: [ResolvedExpression] = []
+            for child in children {
+                if case .constant(let value) = child.node, value.isNull { continue }
+                kept.append(child)
+                if constant(child) { break }
+            }
+            if kept.isEmpty { return ResolvedExpression(type: expression.type, node: .constant(.null), position: expression.position) }
+            if kept.count == 1 { return kept[0] }
+            var output = expression; output.node = .coalesce(kept); return output
+        default: return expression
+        }
     }
 
     /// The admitted interior kinds: cast to a scalar type, unary minus/plus,
@@ -85,13 +125,27 @@ internal enum ConstantFolding {
         case .binary(let op, _, _, _):
             return ["+", "-", "*", "/", "%", "=", "<>", "<", "<=", ">", ">=", "and", "or"].contains(op)
         case .isNull, .distinct, .conditional, .coalesce, .extreme, .array: return true
+        case .pattern(let pattern): return pattern.like && !pattern.similar
+        case .call(let function):
+            // A built-in the catalog classifies traps = false (functions.md §15).
+            guard function.hostID == nil, function.regex == nil,
+                  !["||", "text_concat", "bytea_concat"].contains(function.name) else { return false }
+            return function.metadata.metadata["traps"] == .boolean(false)
         default: return false
         }
     }
 
     private static func operandsConstant(_ expression: ResolvedExpression) -> Bool {
         switch expression.node {
-        case .cast(let source, _, _), .unary(_, let source), .isNull(let source, _): return constant(source)
+        case .cast(let source, let target, _):
+            // Text to date / timestamp / interval parses the clock-relative
+            // specials (date.md §6).
+            if case .constant(let value) = source.node, { if case .text = value { return true }; if case .bpchar = value { return true }; return false }(),
+               [.scalar(.date), .scalar(.timestamp), .scalar(.interval)].contains(target.type) { return false }
+            return constant(source)
+        case .unary(_, let source), .isNull(let source, _): return constant(source)
+        case .pattern(let pattern): return constant(pattern.subject) && constant(pattern.pattern)
+        case .call(let function): return function.arguments.allSatisfy(constant)
         case .binary(_, let a, let b, _), .distinct(let a, let b, _, _): return constant(a) && constant(b)
         case .conditional(let arms, let fallback):
             return arms.allSatisfy { constant($0.0) && constant($0.1) } && (fallback.map(constant) ?? true)
@@ -116,7 +170,7 @@ internal enum ConstantFolding {
     /// arrays of those.
     static func inDomain(_ value: SQLValue) -> Bool {
         switch value {
-        case .null, .integer, .boolean, .text, .decimal, .bytea, .uuid, .f32, .f64: return true
+        case .null, .integer, .boolean, .text, .bpchar, .decimal, .bytea, .uuid, .f32, .f64, .date, .timestamp, .interval: return true
         case .array(let array):
             return array.elements.allSatisfy {
                 if case .array = $0 { return false }
@@ -128,6 +182,7 @@ internal enum ConstantFolding {
 
     private static func evaluate(_ expression: ResolvedExpression, unicode: UnicodeDatabase) -> SQLValue? {
         var context = ExpressionContext(meter: CostMeter(limit: costLimit))
+        context.functions.unicode = unicode
         context.collatedKey = { try unicode.key($0, collation: $1) }
         return try? context.evaluate(expression)
     }

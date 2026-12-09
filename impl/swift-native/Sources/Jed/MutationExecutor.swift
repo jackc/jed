@@ -145,7 +145,8 @@ internal enum MutationExecutor {
             let expression = try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean)))
             try StoredExpressionDependencies.validateHosts($0.hosts, expressions: [expression], environment: environment)
             guard expression.type == nil || expression.type?.type == .scalar(.boolean) else { throw JedError("42804", "CHECK requires a boolean expression") }
-            return Check(name: $0.name, expression: expression)
+            // A CHECK folds like any other expression (planner.md §3.7).
+            return Check(name: $0.name, expression: ConstantFolding.fold(expression, unicode: resolver.unicode))
         }
     }
     private static func referenced(_ expressions: [ResolvedExpression]) -> Set<Int> {
@@ -216,7 +217,8 @@ internal enum MutationExecutor {
                     }
                 } else if let syntax = item.expression {
                     let expression = try resolver.resolve(syntax)
-                    expressions.append(expression)
+                    // A RETURNING item folds like a select list (planner.md §3.7).
+                    expressions.append(ConstantFolding.fold(expression, unicode: resolver.unicode))
                     columns.append(ResultColumn(name: item.alias ?? SelectPlan.outputName(syntax), type: expression.type))
                 }
             }

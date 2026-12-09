@@ -349,7 +349,12 @@ internal struct SelectPlan {
         resolver.checkFunction = { try settings.privileges.require(.execute, on: $0, function: true) }
         var predicate = try select.predicate.map { try resolver.resolve($0, expected: TypeDescriptor(.scalar(.boolean))) }
         guard predicate?.type == nil || predicate?.type?.type == .scalar(.boolean) else { throw JedError("42804", "WHERE requires a boolean expression").at(select.predicate?.expressionLocation ?? 0) }
-        predicate = ConstantFolding.fold(predicate, unicode: resolver.unicode)
+        if let resolved = predicate {
+            let folded = ConstantFolding.fold(resolved, unicode: resolver.unicode)
+            // A column only a pruned arm read is no longer touched.
+            resolver.referencedColumns.subtract(PushdownSafety.columns(resolved).subtracting(PushdownSafety.columns(folded)))
+            predicate = folded
+        }
         predicate = predicate.map { PredicateOrdering.order($0, planningProbe: settings.planningProbe) }
         let completePredicate = predicate
         let proofValues = ParameterBinding.proofValues(settings.planningParameters,
@@ -438,6 +443,7 @@ internal struct SelectPlan {
         // Plan-time constant folding of the select list (planner.md §3.7),
         // after every ORDER BY / DISTINCT match against the written items.
         projections = projections.map { ConstantFolding.fold($0, unicode: resolver.unicode) }
+        order = order.map { var term = $0; term.fold(resolver.unicode); return term }
 
         var plan = SelectPlan(columns: columns, projections: projections, predicate: predicate, store: source,
                           touched: resolver.referencedColumns.union((relation?.initialFunctionOuterTouched ?? []).filter { index in scope.contains { $0.index == index } }).sorted(), parameters: parameters,

@@ -13,7 +13,13 @@ internal enum AssignmentValues {
         }
     }
 
+    /// An assigned value folds like any other expression (planner.md §3.7).
     static func resolve(_ syntax: SQLExpression, to target: TypeDescriptor,
+                        resolver: ExpressionResolver, assignmentPosition: Int? = nil) throws -> ResolvedExpression {
+        ConstantFolding.fold(try resolveUnfolded(syntax, to: target, resolver: resolver, assignmentPosition: assignmentPosition),
+                             unicode: resolver.unicode)
+    }
+    private static func resolveUnfolded(_ syntax: SQLExpression, to target: TypeDescriptor,
                         resolver: ExpressionResolver, assignmentPosition: Int? = nil) throws -> ResolvedExpression {
         if case .parenthesized(let child) = syntax.kind {
             return try resolve(child, to: target, resolver: resolver, assignmentPosition: assignmentPosition)

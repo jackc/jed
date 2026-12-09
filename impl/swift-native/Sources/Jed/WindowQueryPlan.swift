@@ -80,7 +80,8 @@ internal final class WindowQueryBuilder {
     }
     func finish(inputWidth: Int, aggregation: AggregateQueryPlan?) -> WindowQueryPlan? {
         guard !calls.isEmpty else { return nil }
-        return WindowQueryPlan(calls: calls, keys: keys, inputWidth: inputWidth,
+        // Window keys fold after the definitions are matched (planner.md §3.7).
+        return WindowQueryPlan(calls: calls, keys: keys.map { ConstantFolding.fold($0, unicode: resolver.unicode) }, inputWidth: inputWidth,
             groupingBase: aggregation.map { $0.layoutWidth + $0.calls.count } ?? inputWidth)
     }
     func validateDefinitions() throws {

@@ -481,6 +481,8 @@ internal struct ExpressionContext {
                                                 constant: sources.allSatisfy(FunctionResolver.isConstant), meter: meter)
         case .subscriptValue(let source, let subscripts):
             let value = try evaluate(source)
+            // Only a NULL array skips its subscripts.
+            if value.isNull { return .null }
             var bounds: [ArrayFunctions.Subscript] = []
             func bound(_ expression: ResolvedExpression?) throws -> ArrayFunctions.Bound {
                 guard let expression else { return .omitted }

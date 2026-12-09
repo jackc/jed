@@ -1,5 +1,7 @@
 internal struct ResolvedOrderTerm {
-    let expression: ResolvedExpression
+    private(set) var expression: ResolvedExpression
+    /// Plan-time constant folding of a sort key (planner.md §3.7).
+    mutating func fold(_ unicode: UnicodeDatabase) { expression = ConstantFolding.fold(expression, unicode: unicode) }
     let type: TypeDescriptor
     let descending: Bool
     let nullsFirst: Bool

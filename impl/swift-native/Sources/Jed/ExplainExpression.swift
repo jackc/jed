@@ -70,7 +70,11 @@ internal enum ExplainExpression {
             case .quantified(let op, let all, let a, let b, _):
                 pieces = [.text("("), .node(a), .text(" \(op) \(all ? "all" : "any")("), .node(b), .text("))")]
             case .call(let call):
-                if call.arguments.count == 2, ["||", "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&", "-", "#-", "@?", "@@", "&&"].contains(call.name) {
+                if call.arguments.count == 2, case .array = call.arguments[0].type?.type,
+                   let name = ["@>": "contains", "<@": "contained_by", "&&": "overlaps"][call.name] {
+                    // Array containment renders as its function (the supported cores' form).
+                    pieces = list(call.arguments, start: name + "(", end: ")")
+                } else if call.arguments.count == 2, ["||", "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&", "-", "#-", "@?", "@@", "&&"].contains(call.name) {
                     pieces = binary(call.name, call.arguments[0], call.arguments[1])
                 } else {
                     let name = ["substring": "substr", "position": "strpos"][call.name] ?? call.name
