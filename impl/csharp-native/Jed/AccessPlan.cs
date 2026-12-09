@@ -104,9 +104,11 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
                 Collation: CollationRules.Collatable(table.Columns[slot].Type.Type) ? new(table.Columns[slot].Collation ?? "C", Table: table.Columns[slot].CollationData) : null)).ToArray();
             rows = KeySetEstimate.Rows(table, storage.Catalog, filter!, keys, true, table.RowCount);
             pages = rows == 0 ? 0 : Math.Clamp(KeySetEstimate.Rows(table, storage.Catalog, filter!, keys, true, tree.NodeCount), tree.Height, tree.NodeCount);
-            var fetches = tree.Height >= 2 ? ranges.Count(range => !range.Empty && KeyIntervals.Point(range)) : 0;
+            // estimator.md §8.1: readable sources count canonical points; others their disjuncts.
+            var unknown = KeySetShape.Read(filter, keys) is { Unknown: true };
+            var fetches = tree.Height < 2 ? 0 : unknown ? KeySetEstimate.Descents(filter!, keys) : ranges.Count(range => !range.Empty && KeyIntervals.Point(range));
             yield return new(AccessKind.PrimaryIntervals, rows, pages, 0, Estimate.Add(ScanCost(rows, pages, filter), Estimate.Multiply(fetches, Costs.IndexFetch)), filter, Ranges: ranges)
-                { Fetches = fetches, ProvablyEmpty = ranges.All(range => range.Empty) };
+                { Fetches = fetches, ProvablyEmpty = !unknown && ranges.All(range => range.Empty) };
         }
         foreach (var set in IndexSetAccess.Candidates(table, tree, filter, storage))
             yield return new(AccessKind.IndexIntervals, set.EstimatedRows, set.EstimatedPages, 0, set.EstimatedCost,

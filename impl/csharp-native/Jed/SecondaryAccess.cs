@@ -40,7 +40,8 @@ internal sealed record SecondaryAccess(CatalogIndex Index, StorageTree Tree, Tab
         (pin.UnicodeVersion != data.UnicodeVersion || pin.CldrVersion != data.CldrVersion) || expression.Args.Any(arg => VersionSkew(arg, catalog));
 
     internal static bool Implies(Resolved filter, Resolved predicate) => IndexImplication.Proves(filter, predicate);
-    internal static bool Steppable(SqlType type) => type.Kind is not (SqlKind.Array or SqlKind.Range or SqlKind.Composite or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Unknown);
+    // indexes.md §5.1: every keyable type has a slot rule (containers and enums by structure); only the unkeyed JSON types do not.
+    internal static bool Steppable(SqlType type) => type.Kind is not (SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Unknown);
     internal static Resolved? PartialPredicate(Resolved? access, Resolved? partial)
     {
         if (partial is null) return access;
@@ -108,7 +109,7 @@ internal sealed record SecondaryAccess(CatalogIndex Index, StorageTree Tree, Tab
                     return (new(Empty: true), PredicatePlan.Combine(consumed), equalities);
                 prefix = prefix.Concat(equal).ToArray(); equalities++; continue;
             }
-            if (!matched && prefix.Length == 0) return null;
+            if (!matched && prefix.Length == 0 && equalities == 0) return null;
             var low = lower is null ? prefix.Length == 0 ? null : prefix : prefix.Concat(lower).ToArray();
             var high = upper is null ? Successor(prefix) : prefix.Concat(upper).ToArray();
             return (new(low, true, high, false, Empty: low is not null && high is not null && low.AsSpan().SequenceCompareTo(high) >= 0), PredicatePlan.Combine(consumed), equalities);
