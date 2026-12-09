@@ -46,13 +46,20 @@ module JedNative
     end
 
     def select(statement)
+      profile_select(statement) { super }
+    end
+
+    # EXPLAIN ANALYZE: a SELECT with its own runtime plan is its own actual-cost
+    # frame. A select path that runs ahead of this module in the prepend chain
+    # (the spill select) opens the frame through this same helper.
+    def profile_select(statement)
       plan = @explain_runtime_plans && @explain_runtime_plans[statement.object_id]
-      return super unless plan
-      return super if @explain_profile_frames&.last&.dig(:plan).equal?(plan)
+      return yield unless plan
+      return yield if @explain_profile_frames&.last&.dig(:plan).equal?(plan)
       @explain_profile_frames ||= []
       frame = { start: @cost, nodes: plan_nodes(plan), plan: plan }
       @explain_profile_frames << frame
-      result = super
+      result = yield
       plan.actual = @cost - frame[:start]
       result
     ensure

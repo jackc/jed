@@ -9,6 +9,10 @@ module JedNative
 
     def select(statement)
       return super unless spill_select_shape?(statement)
+      profile_select(statement) { spill_select(statement) }
+    end
+
+    def spill_select(statement)
       owners = []
       old_scan = [@native_stream_scan, @native_scan_columns]
       @native_stream_scan = true
@@ -193,7 +197,7 @@ module JedNative
 
     def spill_group_lane(source, scope, node, aggregates, predicate, contradiction, owners, statement)
       stored = @tables.fetch(source[:name])
-      key_expression = compile(node, scope)
+      key_expression = fold_constants(compile(node, scope))
       resident = spill_owner(owners, SpillOwner)
       entries = {}
       groups = key_rows = nil
@@ -552,9 +556,9 @@ module JedNative
         node = order[:expr]
         expression = if node[:kind] == :literal && node[:value].is_a?(Integer)
           raise Error.new('42P10', 'ORDER BY position out of range') unless node[:value].between?(1, expressions.length)
-          compile(Marshal.load(Marshal.dump(statement[:columns][node[:value] - 1][:expr])), scope)
+          fold_constants(compile(Marshal.load(Marshal.dump(statement[:columns][node[:value] - 1][:expr])), scope))
         elsif node[:kind] == :column && !node[:table] && (index = columns.index { |column| column[:name] == node[:name] })
-          compile(Marshal.load(Marshal.dump(statement[:columns][index][:expr])), scope)
+          fold_constants(compile(Marshal.load(Marshal.dump(statement[:columns][index][:expr])), scope))
         else
           fold_constants(compile(node, scope))
         end
@@ -599,7 +603,7 @@ module JedNative
       argument_kernels = aggregates.map { |aggregate| native_compiled_aggregate_arguments(aggregate) }
       sets = expand_grouping_sets(nodes)
       master = sets.flatten(1).uniq
-      keys = master.map { |node| compile(node, scope) }
+      keys = master.map { |node| fold_constants(compile(node, scope)) }
       output = spill_owner(owners, RowSpool)
       decorated = keys.each_index.select { |index| keys[index].kind != :column }
       unless decorated.empty?
