@@ -354,8 +354,7 @@ finds no function, `42883`; a call whose polymorphic arguments are all untyped i
 `anyelement` result with no polymorphic argument, is `42P13` at registration. When an exact and a
 generic overload both fit a call equally well, the one whose parameters more of the arguments match
 exactly wins. A generic function cannot yet back an index or `CHECK` (`0A000`), bind an operator or
-cast, or be a lane kernel or an engine kernel. The Rust and TypeScript cores do not have
-generic signatures yet.
+cast, or be a lane kernel or an engine kernel.
 
 <CodeTabs topic="host-generic-functions" />
 
@@ -366,11 +365,11 @@ generic signatures yet.
 A function can take PostgreSQL's call notation, as jed's own `make_interval`, `jsonb_set` and
 `concat` do:
 
-- **Parameter names** (`WithParamNames`): a call may pass arguments by name, `f(b => 2, a => 1)`, or
+- **Parameter names** (Go `WithParamNames`, Rust `.param_names`, TypeScript `paramNames`): a call may pass arguments by name, `f(b => 2, a => 1)`, or
   mix the two, positional ones first. An empty name leaves its parameter positional-only.
-- **Defaults** (`WithDefaults`): constant values for the last parameters. A call may omit those
+- **Defaults** (Go `WithDefaults`, Rust `.defaults`, TypeScript `defaults`): constant values for the last parameters. A call may omit those
   arguments — trailing positional ones, or any named one — and the kernel receives the default.
-- **`VARIADIC`** (`WithVariadic`): the last parameter is an array (`T[]`, `anyarray` or
+- **`VARIADIC`** (Go `WithVariadic`, Rust `.variadic()`, TypeScript `variadic: true`): the last parameter is an array (`T[]`, `anyarray` or
   `anycompatiblearray`). A call passes one or more trailing arguments, which the kernel receives
   collected into one array of their element type, or an array directly with the `VARIADIC` keyword:
   `csv(1, 2, 3)` or `csv(VARIADIC ARRAY[1, 2, 3])`.
@@ -385,8 +384,7 @@ take a call alike — `f(i64)` beside `f(i64, i64 DEFAULT 1)` called `f(1)` — 
 (`42725`), except that a function taking the arguments as declared wins over a variadic one.
 
 A bare string literal is read by an array or range parameter's input, as PostgreSQL reads it:
-`f('{1,2,3}')` for an `i64[]` parameter, `g('[1,5)')` for an `int8range` one. The Rust and
-TypeScript cores do not have call notation yet.
+`f('{1,2,3}')` for an `i64[]` parameter, `g('[1,5)')` for an `int8range` one.
 
 <CodeTabs topic="host-call-notation" />
 

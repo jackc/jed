@@ -70,6 +70,7 @@ import {
   sigIsHost,
   uuidHostValue,
 } from "./host_type.ts";
+import { resolveCallNotation } from "./host_call_form.ts";
 import {
   type HostResultRule,
   type HostSlot,
@@ -212,7 +213,50 @@ export interface HostFunctionSpec {
   // ceiling before the kernel runs. A negative value fails at registration with 22023. A kernel can
   // also charge as it works, through HostContext.charge.
   sizeCost?: bigint;
+  // The function's parameter names, one per parameter in order (default none): a call may then pass
+  // arguments by name in PostgreSQL's named notation, f(a => 1, b => 2), or mix positional and named
+  // arguments, f(1, b => 2), positional ones first. A name is matched exactly against the call's
+  // (case-folded) identifier, so a name callable unquoted is lower case. An empty name leaves its
+  // parameter unnamed: it can be passed by position only. A different number of names than
+  // parameters, or one name twice, fails registration with 42P13.
+  paramNames?: string[];
+  // Default values for the last defaults.length parameters (default none): a call may omit those
+  // arguments, trailing positional ones or named ones, and the kernel receives the default in their
+  // place. defaults[i] is the default of parameter argTypes.length - defaults.length + i, so only
+  // trailing parameters have defaults, as PostgreSQL requires. A default is a constant of its
+  // parameter's type (a NULL value is that type's NULL); one of another type fails registration with
+  // 42804, more defaults than parameters with 42P13, and a default for a family or polymorphic
+  // parameter, whose type only a call decides, with 0A000. When two functions of a name both match a
+  // call through defaults, the call is ambiguous (42725), as in PostgreSQL.
+  defaults?: Value[];
+  // Whether the last parameter is VARIADIC (default false), as PostgreSQL's VARIADIC: the parameter
+  // is an array (T[], anyarray or anycompatiblearray), and a call passes it either as one or more
+  // trailing arguments of its element type, which the engine collects into an array of their bound
+  // element type — f(1, 2, 3) — or, with the VARIADIC keyword before the last argument, as an array
+  // directly — f(VARIADIC ARRAY[1, 2, 3]). A VARIADIC parameter that is not an array, or a function
+  // with no parameter, fails registration with 42P13. A call in named notation does not reach a
+  // variadic function.
+  variadic?: boolean;
 }
+
+// CallNotation is a registered function's call notation (builtin-registration.md §3.1 item 4,
+// extensibility.md §4.2.7; host_call_form.ts): its parameter names (null: none), the defaults of its
+// trailing parameters (validated against their types at registration), and whether its last
+// parameter collects trailing arguments (variadic; varElem is its element slot).
+export type CallNotation = {
+  paramNames: readonly string[] | null;
+  defaults: readonly Value[];
+  variadic: boolean;
+  varElem: HostSlot | null;
+};
+
+// NO_NOTATION is the call notation of a function declaring none.
+export const NO_NOTATION: CallNotation = {
+  paramNames: null,
+  defaults: [],
+  variadic: false,
+  varElem: null,
+};
 
 // A registered host function (the internal, defaults-resolved form).
 export class HostFuncEntry {
@@ -258,14 +302,21 @@ export class HostFuncEntry {
   // decided.
   readonly slots: HostSlot[] | null;
   readonly rule: HostResultRule | null;
+  // The call notation (CallNotation, extensibility.md §4.2.7; host_call_form.ts).
+  readonly notation: CallNotation;
+  readonly paramNames: readonly string[] | null;
+  readonly defaults: readonly Value[];
+  readonly variadic: boolean;
+  readonly varElem: HostSlot | null;
 
   // withSigs is this entry with its signature types re-pointed (freezing / thawing a registry's host
-  // type entries).
+  // type entries), or (host_call_form.ts) with its slots and result rule in a call's order.
   withSigs(
     argTypes: HostSig[],
     result: HostSig,
     slots: HostSlot[] | null = this.slots,
     rule: HostResultRule | null = this.rule,
+    notation: CallNotation = this.notation,
   ): HostFuncEntry {
     return new HostFuncEntry(
       this.name,
@@ -280,6 +331,18 @@ export class HostFuncEntry {
       this.kfacts,
       slots,
       rule,
+      notation,
+    );
+  }
+
+  // takesArgCount reports whether a call of n positional arguments may reach the function: its
+  // parameter count, fewer down to the defaults, or, for a variadic function, more.
+  takesArgCount(n: number): boolean {
+    const arity = this.argTypes.length;
+    return (
+      n === arity ||
+      (n < arity && n + this.defaults.length >= arity) ||
+      (this.variadic && n >= arity)
     );
   }
 
@@ -305,10 +368,16 @@ export class HostFuncEntry {
     kfacts: EngineKernelFacts | null = null,
     slots: HostSlot[] | null = null,
     rule: HostResultRule | null = null,
+    notation: CallNotation = NO_NOTATION,
   ) {
     this.name = name;
     this.slots = slots;
     this.rule = rule;
+    this.notation = notation;
+    this.paramNames = notation.paramNames;
+    this.defaults = notation.defaults;
+    this.variadic = notation.variadic;
+    this.varElem = notation.varElem;
     this.spec = spec;
     this.argTypes = argTypes;
     this.result = result;
@@ -653,6 +722,8 @@ export function newHostFunction(
   const { argTypes, result } = sig;
   const laneForms = laneKernel === null ? null : resolveLaneForms(name, argTypes, result);
   const kfacts = namesKernel ? resolveEngineKernel(spec, argTypes, result) : null;
+  // The call notation (extensibility.md §4.2.7), checked as CREATE FUNCTION checks it.
+  const notation = resolveCallNotation(spec, { slots: sig.slots, argTypes });
   // One kind per name (builtin-registration.md D10): no host function under a built-in or host
   // aggregate's, a window function's or a set-returning function's name.
   checkNameKind(
@@ -681,6 +752,7 @@ export function newHostFunction(
     kfacts,
     sig.slots,
     sig.rule,
+    notation,
   );
 }
 
@@ -732,7 +804,7 @@ export class HostFunctions {
   // collation).
   functionResultCollatable(name: string, arity: number): boolean {
     return this.functions.some(
-      (f) => f.name === name && f.argTypes.length === arity && resultMayCollate(f),
+      (f) => f.name === name && f.takesArgCount(arity) && resultMayCollate(f),
     );
   }
 
@@ -904,14 +976,17 @@ export class HostFunctions {
     return i < 0 ? null : i;
   }
 
-  // Every registered function with this name and arity, with its id, in registration order — the
-  // host candidates of the argument-coercion pass (spec/design/arg-coercion.md §4.2).
-  overloads(name: string, arity: number): { id: number; fn: HostFuncEntry }[] {
-    const out: { id: number; fn: HostFuncEntry }[] = [];
-    this.functions.forEach((fn, id) => {
-      if (fn.name === name && fn.argTypes.length === arity) out.push({ id, fn });
-    });
-    return out;
+  // takesCall reports whether a registered function of this name may take a call of n arguments: its
+  // parameter count, or fewer down to its defaults, or more into its variadic parameter
+  // (extensibility.md §4.2.7) — a host candidate of the argument-coercion pass
+  // (spec/design/arg-coercion.md §4.2).
+  takesCall(name: string, n: number): boolean {
+    return this.functions.some((f) => f.name === name && f.takesArgCount(n));
+  }
+
+  // hasVariadic reports a variadic host function of name, which the VARIADIC keyword may call.
+  hasVariadic(name: string): boolean {
+    return this.functions.some((f) => f.name === name && f.variadic);
   }
 
   // The registered function at `id` (an index from resolveHost).

@@ -16,7 +16,9 @@
 //! kernel context, non-strict registration and size-scaled cost (builtin-registration.md §3.2 items
 //! 1–2, §3.1 item 3; extensibility.md §4.2.4) — and twelve functions naming engine kernels instead
 //! of callbacks, four of them bound to operators (builtin-registration.md §3.2 item 5, D3;
-//! extensibility.md §4.2.5). It has no PostgreSQL counterpart.
+//! extensibility.md §4.2.5) — and generic signatures (§3.1 items 1–2, extensibility.md §4.2.6) and
+//! call notation: named parameters, defaults and VARIADIC (§3.1 item 4, extensibility.md §4.2.7). It
+//! has no PostgreSQL counterpart.
 //!
 //! ```
 //! let env = jed::hostext::layouts::register(jed::Environment::builder())?.build();
@@ -763,8 +765,9 @@ fn component_of(name: &str, args: &[&str]) -> String {
 /// `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag` casts, the implicit `label → text` cast, the `boolean → decimal` and `i16 → boolean` casts between
 /// built-in types, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`, `ord64 ## ord64` (ord_near),
 /// ord_heavy (declared cost 25), the six lane-kernel functions, the six aggregates, the seven
-/// context functions, the twelve engine-kernel functions with their four operators, and the
-/// thirteen generic-signature functions ([`signature_functions`]) to `b`.
+/// context functions, the twelve engine-kernel functions with their four operators, the thirteen
+/// generic-signature functions ([`signature_functions`]) and the nine call-notation functions
+/// ([`notation_functions`]) to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
         ("ord16", HostIntClass::Int16),
@@ -1178,7 +1181,126 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
                 .component_id(id),
         )?;
     }
+    for f in notation_functions() {
+        b = b.register_function(f)?;
+    }
     Ok(b)
+}
+
+/// The host functions with named parameters, defaults and a VARIADIC parameter
+/// (builtin-registration.md §3.1 item 4, extensibility.md §4.2.7), registered last in this order:
+/// greet(name text, greeting text DEFAULT 'hello', punct text DEFAULT '!') → text,
+/// span_days(weeks i32 DEFAULT 0, days i32 DEFAULT 0) → i64 (make_interval's shape), dflt(i64) and
+/// dflt(i64, i64 DEFAULT 10) → text (ambiguous through a default), total(VARIADIC i64[]) → i64,
+/// joined(sep text, VARIADIC items anyarray) → text, first_of(VARIADIC anycompatiblearray) →
+/// anycompatible, and one_or_many(i64) beside one_or_many(VARIADIC i64[]) → text. All immutable,
+/// with their component identities.
+fn notation_functions() -> Vec<HostFunction> {
+    fn text(v: &Value) -> &str {
+        match v {
+            Value::Text(s) => s.as_str(),
+            _ => "",
+        }
+    }
+    fn elements(v: &Value) -> &[Value] {
+        match v {
+            Value::Array(a) => &a.elements,
+            _ => &[],
+        }
+    }
+    let f = |name: &'static str, args: &[&'static str], result: &'static str, k: HostKernel| {
+        HostFunction::new(name, args.to_vec(), result, k)
+            .volatility(Volatility::Immutable)
+            .component_id(component_of(name, args))
+    };
+    vec![
+        // greeting || ', ' || name || punct.
+        f(
+            "greet",
+            &["text", "text", "text"],
+            "text",
+            Box::new(|_ctx, a| {
+                Ok(Value::Text(format!(
+                    "{}, {}{}",
+                    text(&a[1]),
+                    text(&a[0]),
+                    text(&a[2])
+                )))
+            }),
+        )
+        .param_names(&["name", "greeting", "punct"])
+        .defaults(vec![
+            Value::Text("hello".to_string()),
+            Value::Text("!".to_string()),
+        ]),
+        // 7 × weeks + days.
+        f(
+            "span_days",
+            &["i32", "i32"],
+            "i64",
+            Box::new(|_ctx, a| Ok(Value::Int(7 * int_arg(&a[0]) + int_arg(&a[1])))),
+        )
+        .param_names(&["weeks", "days"])
+        .defaults(vec![Value::Int(0), Value::Int(0)]),
+        f(
+            "dflt",
+            &["i64"],
+            "text",
+            Box::new(|_ctx, _a| Ok(Value::Text("one".to_string()))),
+        ),
+        f(
+            "dflt",
+            &["i64", "i64"],
+            "text",
+            Box::new(|_ctx, a| Ok(Value::Text(format!("two {}", int_arg(&a[1]))))),
+        )
+        .defaults(vec![Value::Int(10)]),
+        // The sum of the non-NULL elements.
+        f(
+            "total",
+            &["i64[]"],
+            "i64",
+            Box::new(|_ctx, a| Ok(Value::Int(elements(&a[0]).iter().map(int_arg).sum()))),
+        )
+        .variadic(),
+        // The non-NULL elements' text, joined by sep.
+        f(
+            "joined",
+            &["text", "anyarray"],
+            "text",
+            Box::new(|_ctx, a| {
+                let parts: Vec<String> = elements(&a[1])
+                    .iter()
+                    .filter(|e| !matches!(e, Value::Null))
+                    .map(Value::render)
+                    .collect();
+                Ok(Value::Text(parts.join(text(&a[0]))))
+            }),
+        )
+        .param_names(&["sep", "items"])
+        .variadic(),
+        // The first element, of the arguments' common type.
+        f(
+            "first_of",
+            &["anycompatiblearray"],
+            "anycompatible",
+            Box::new(|_ctx, a| Ok(elements(&a[0]).first().cloned().unwrap_or(Value::Null))),
+        )
+        .variadic(),
+        f(
+            "one_or_many",
+            &["i64"],
+            "text",
+            Box::new(|_ctx, _a| Ok(Value::Text("one".to_string()))),
+        ),
+        f(
+            "one_or_many",
+            &["i64[]"],
+            "text",
+            Box::new(|_ctx, a| Ok(Value::Text(format!("many {}", elements(&a[0]).len())))),
+        )
+        .variadic(),
+    ]
 }
 
 /// The generic host functions (builtin-registration.md §3.1 items 1–2, extensibility.md §4.2.6),

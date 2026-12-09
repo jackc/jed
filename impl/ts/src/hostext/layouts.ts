@@ -15,9 +15,10 @@
 // item 1) — seven functions over the kernel context, non-strict registration and size-scaled
 // cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3; extensibility.md §4.2.4) — twelve
 // functions naming engine kernels instead of callbacks, four of them bound to operators
-// (builtin-registration.md §3.2 item 5, D3; extensibility.md §4.2.5) — and thirteen functions with
-// family, polymorphic and container signatures (extensibility.md §4.2.6). It has no PostgreSQL
-// counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
+// (builtin-registration.md §3.2 item 5, D3; extensibility.md §4.2.5) — thirteen functions with
+// family, polymorphic and container signatures (extensibility.md §4.2.6) — and nine with call
+// notation: named parameters, defaults and VARIADIC (§3.1 item 4, extensibility.md §4.2.7). It has
+// no PostgreSQL counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
 // errors.
 //
 //   const b = new EnvironmentBuilder();
@@ -26,7 +27,7 @@
 
 import type { EnvironmentBuilder } from "../environment.ts";
 import { EngineError } from "../errors.ts";
-import type { HostBatchKernel, HostKernel, Volatility } from "../extension.ts";
+import type { HostBatchKernel, HostFunctionSpec, HostKernel, Volatility } from "../extension.ts";
 import type { HostContext } from "../host_context.ts";
 import type { HostAggregateSpec } from "../host_aggregate.ts";
 import { type FixedLane, type HostLaneKernel, HostLaneError, type VarLane } from "../host_lane.ts";
@@ -39,6 +40,7 @@ import {
   decimalValue,
   intValue,
   nullValue,
+  render,
   textValue,
   type Value,
 } from "../value.ts";
@@ -873,6 +875,94 @@ function signatureFunctions(): Fn[] {
   return fs;
 }
 
+// notationFunctions are the host functions with named parameters, defaults and a VARIADIC parameter
+// (builtin-registration.md §3.1 item 4, extensibility.md §4.2.7), registered last in this order:
+// greet(name text, greeting text DEFAULT 'hello', punct text DEFAULT '!') → text,
+// span_days(weeks i32 DEFAULT 0, days i32 DEFAULT 0) → i64 (make_interval's shape), dflt(i64) and
+// dflt(i64, i64 DEFAULT 10) → text (ambiguous through a default), total(VARIADIC i64[]) → i64,
+// joined(sep text, VARIADIC items anyarray) → text, first_of(VARIADIC anycompatiblearray) →
+// anycompatible, and one_or_many(i64) beside one_or_many(VARIADIC i64[]) → text. All immutable, with
+// their component identities.
+function notationFunctions(): HostFunctionSpec[] {
+  const text = (v: Value): string => (v.kind === "text" ? v.text : "");
+  const elements = (v: Value): Value[] => (v.kind === "array" ? v.elements : []);
+  const fn = (
+    name: string,
+    args: string[],
+    result: string,
+    kernel: HostKernel,
+  ): HostFunctionSpec => ({
+    name,
+    argTypes: args,
+    result,
+    kernel,
+    volatility: "immutable",
+    componentId: componentOf(name, args),
+  });
+  return [
+    // greeting || ', ' || name || punct.
+    {
+      ...fn("greet", ["text", "text", "text"], "text", (_ctx, a) =>
+        textValue(`${text(a[1]!)}, ${text(a[0]!)}${text(a[2]!)}`),
+      ),
+      paramNames: ["name", "greeting", "punct"],
+      defaults: [textValue("hello"), textValue("!")],
+    },
+    // 7 × weeks + days.
+    {
+      ...fn("span_days", ["i32", "i32"], "i64", (_ctx, a) =>
+        intValue(BigInt.asIntN(64, 7n * intArg(a[0]!) + intArg(a[1]!))),
+      ),
+      paramNames: ["weeks", "days"],
+      defaults: [intValue(0n), intValue(0n)],
+    },
+    fn("dflt", ["i64"], "text", () => textValue("one")),
+    {
+      ...fn("dflt", ["i64", "i64"], "text", (_ctx, a) => textValue(`two ${intArg(a[1]!)}`)),
+      defaults: [intValue(10n)],
+    },
+    // The sum of the non-NULL elements.
+    {
+      ...fn("total", ["i64[]"], "i64", (_ctx, a) => {
+        let sum = 0n;
+        for (const e of elements(a[0]!)) {
+          if (e.kind !== "null") sum = BigInt.asIntN(64, sum + intArg(e));
+        }
+        return intValue(sum);
+      }),
+      variadic: true,
+    },
+    // The non-NULL elements' text, joined by sep.
+    {
+      ...fn("joined", ["text", "anyarray"], "text", (_ctx, a) =>
+        textValue(
+          elements(a[1]!)
+            .filter((e) => e.kind !== "null")
+            .map(render)
+            .join(text(a[0]!)),
+        ),
+      ),
+      paramNames: ["sep", "items"],
+      variadic: true,
+    },
+    // The first element, of the arguments' common type.
+    {
+      ...fn("first_of", ["anycompatiblearray"], "anycompatible", (_ctx, a) => {
+        const es = elements(a[0]!);
+        return es.length > 0 ? es[0]! : nullValue();
+      }),
+      variadic: true,
+    },
+    fn("one_or_many", ["i64"], "text", () => textValue("one")),
+    {
+      ...fn("one_or_many", ["i64[]"], "text", (_ctx, a) =>
+        textValue(`many ${elements(a[0]!).length}`),
+      ),
+      variadic: true,
+    },
+  ];
+}
+
 // componentOf is a function's component identity: the extension's, its name and its argument types.
 function componentOf(name: string, args: string[]): string {
   return `${LAYOUTS_COMPONENT_ID}/${name}(${args.join(",")})`;
@@ -884,7 +974,8 @@ function componentOf(name: string, args: string[]): string {
 // and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`,
 // `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six lane-kernel functions, the six
 // aggregates, the seven context functions, the twelve engine-kernel functions with their four
-// operators, and the thirteen generic-signature functions (signatureFunctions) to b.
+// operators, the thirteen generic-signature functions (signatureFunctions) and the nine
+// call-notation functions (notationFunctions) to b.
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [
@@ -1099,5 +1190,6 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
       componentId: componentOf(f.name, f.args),
     });
   }
+  for (const f of notationFunctions()) b.registerFunction(f);
   return b;
 }

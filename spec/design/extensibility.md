@@ -1124,7 +1124,7 @@ hooks are step 3c. Exercised by the `layouts` extension's generic functions
 (`types/host_signature_jed.test`; the built-ins they mirror, oracle-checked, in
 `types/host_signature_builtin.test`).
 
-### 4.2.7 Call notation — named parameters, defaults, `VARIADIC` ([builtin-registration.md](builtin-registration.md) §3.1 items 4–5; step 3b, built in the Go core 2026-12-09, Rust and TypeScript following)
+### 4.2.7 Call notation — named parameters, defaults, `VARIADIC` ([builtin-registration.md](builtin-registration.md) §3.1 items 4–5; step 3b, built 2026-12-09)
 
 A host function may declare PostgreSQL's call notation, as jed's own `make_interval` (names and
 defaults, [functions.md §11](functions.md)), `jsonb_set` (a text default) and `num_nulls` / `concat`

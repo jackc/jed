@@ -1099,6 +1099,9 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // Host functions with family, polymorphic and container signatures
     // (builtin-registration.md §3.1 items 1–2, extensibility.md §4.2.6).
     "host.generic_signatures",
+    // Host functions with named parameters, defaults and VARIADIC, and bare literals adapting into
+    // container slots (builtin-registration.md §3.1 items 4–5, extensibility.md §4.2.7).
+    "host.call_notation",
     "func.local_clock",
     "grammar.datetime_typmod_zone_literal",
     // interval ± interval → interval and unary minus (interval.md §5).

@@ -201,7 +201,12 @@ import {
 import { Decimal, workDiv, workLinear, workLinearInt, workMod, workMul } from "./decimal.ts";
 import type { Interval } from "./interval.ts";
 import { type EngineError, engineError } from "./errors.ts";
-import { checkHostResult, type HostCallFrame, type HostFuncEntry } from "./extension.ts";
+import {
+  checkHostResult,
+  coerceSigArg,
+  type HostCallFrame,
+  type HostFuncEntry,
+} from "./extension.ts";
 import { checkGenericResult } from "./host_signature.ts";
 import { convertMembershipValues, evalHostArrayCast } from "./host_resolve.ts";
 import {
@@ -836,6 +841,11 @@ function evalArrayNode(e: Of<"array">, row: Row, env: EvalEnv, m: Meter): EvalRe
 function applyArray(e: Of<"array">, vals: Value[], _env: EvalEnv, m: Meter): Value {
   // A decimal[] constructor widens its integer elements (scale 0), as COALESCE does.
   const elems = e.coerceDecimal ? vals.map((v) => coerceCaseValue(v, true)) : vals;
+  if (e.elemSig !== undefined) {
+    // A host call's spread variadic arguments convert to their element type as arguments do
+    // (extensibility.md §4.2.7), charging nothing.
+    for (let i = 0; i < elems.length; i++) elems[i] = coerceSigArg(e.elemSig, elems[i]!);
+  }
   const out = e.nested ? buildNestedArray(elems) : arrayValue(elems);
   // A growth kernel (cost.md §8.1), free when every element is constant.
   if (!e.elements.every(rexprIsConstant)) chargeOutput(m, out);

@@ -702,7 +702,7 @@ export function hostSlotArgs(
   params: ParamTypes,
 ): Expr[] {
   const reg = hostRegistryOf(scope);
-  if (reg !== null && reg.overloads(name, args.length).length > 0) return args;
+  if (reg?.takesCall(name, args.length)) return args;
   return hostSlotConvert(scope, name, args, star, ag, params);
 }
 
@@ -737,7 +737,7 @@ export function hostSlotConvert(
       a.kind === "funcCall" &&
       isScalarFuncName(a.name) &&
       !isAggregateName(a.name) &&
-      reg.overloads(a.name, a.args.length).length === 0
+      !reg.takesCall(a.name, a.args.length)
     ) {
       continue;
     }

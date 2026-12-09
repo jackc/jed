@@ -579,11 +579,7 @@ pub(crate) fn host_slot_args(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Option<Vec<Expr>> {
-    if host_registry(scope)
-        .overloads(name, args.len())
-        .next()
-        .is_some()
-    {
+    if host_registry(scope).takes_call(name, args.len()) {
         return None;
     }
     host_slot_convert(scope, name, args, star, agg, params)
@@ -628,7 +624,7 @@ pub(crate) fn host_slot_convert(
         } = a
             && is_scalar_func_name(fname)
             && !is_aggregate_name(fname)
-            && registry.overloads(fname, fargs.len()).next().is_none()
+            && !registry.takes_call(fname, fargs.len())
         {
             continue;
         }

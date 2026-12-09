@@ -45,7 +45,8 @@ import {
   registerHostType,
   remapSig,
 } from "./host_type.ts";
-import { remapRule, remapSlot } from "./host_signature.ts";
+import { remapRule, remapSlot, signatureSlots } from "./host_signature.ts";
+import { remapNotation } from "./host_call_form.ts";
 import { isOperatorSymbol, operatorToken } from "./lexer.ts";
 import { OVERLOADABLE_OPERATORS } from "./operators.ts";
 import { crc32Ieee } from "./format.ts";
@@ -84,16 +85,18 @@ function freezeHosts(
   const remap = new Map<HostTypeEntry, HostTypeEntry>();
   const copied = copyRegistration(hosts, remap);
   return {
-    functions: functions.map((f) =>
-      remap.size === 0
-        ? f
-        : f.withSigs(
-            f.argTypes.map((t) => remapSig(t, remap)),
-            remapSig(f.result, remap),
-            f.slots === null ? null : f.slots.map((sl) => remapSlot(sl, remap)),
-            f.rule === null ? null : remapRule(f.rule, remap),
-          ),
-    ),
+    functions: functions.map((f) => {
+      if (remap.size === 0) return f;
+      const argTypes = f.argTypes.map((t) => remapSig(t, remap));
+      const slots = f.slots === null ? null : f.slots.map((sl) => remapSlot(sl, remap));
+      return f.withSigs(
+        argTypes,
+        remapSig(f.result, remap),
+        slots,
+        f.rule === null ? null : remapRule(f.rule, remap),
+        remapNotation(f.notation, signatureSlots({ slots, argTypes }), remap),
+      );
+    }),
     aggregates: aggregates.map((a) => a.remapped(remap)),
     hosts: copied,
   };

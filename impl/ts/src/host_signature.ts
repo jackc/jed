@@ -144,7 +144,7 @@ function concreteScalar(sl: HostSlot): boolean {
 }
 
 // slotName is the slot's canonical spelling, for messages and the duplicate-signature check.
-function slotName(sl: HostSlot): string {
+export function slotName(sl: HostSlot): string {
   switch (sl.kind) {
     case "exact":
       return sl.ctype !== null ? rtName(sl.ctype) : sigName(sl.sig);
@@ -379,7 +379,7 @@ export function remapRule(
 
 // signatureSlots is a host function's signature as slots: its declared slots when generic, else one
 // exact slot per concrete argument type.
-function signatureSlots(f: {
+export function signatureSlots(f: {
   slots: readonly HostSlot[] | null;
   argTypes: readonly HostSig[];
 }): readonly HostSlot[] {
@@ -515,11 +515,12 @@ export function bindGeneric(
 }
 
 // literalFits reports whether a bare string literal may be read as a value of a non-polymorphic slot
-// in the literal retry (functions.md §9.1): a host type's input, or a family literalAdapts admits; a
-// container slot does not adapt a literal yet (builtin-registration.md §3.1 item 5).
+// in the literal retry (functions.md §9.1): a host type's input, a family literalAdapts admits, or an
+// array or range slot's input — '{a,b}' into text[], '[1,5)' into int8range, as PostgreSQL coerces an
+// unknown literal to its slot's type (builtin-registration.md §3.1 item 5).
 function literalFits(sl: HostSlot): boolean {
   if (sl.kind === "family") return literalAdapts(sl.family);
-  if (sl.ctype !== null) return false;
+  if (sl.ctype !== null) return true;
   if (sigIsHost(sl.sig)) return true;
   const fam = argFamily(sigResolved(sl.sig));
   return fam !== null && literalAdapts(fam);
@@ -1020,7 +1021,7 @@ export function checkGenericResult(fn: HostFuncEntry, out: Value, t: ResolvedTyp
 // checkValueOf is checkGenericResult's walk: the value to keep (rewritten when the check rewrote it:
 // a host value rebound, an enum label made its type's, a jsonpath canonicalized, or a container
 // holding one), or null for a value not of type t.
-function checkValueOf(v: Value, t: ResolvedType): Value | null {
+export function checkValueOf(v: Value, t: ResolvedType): Value | null {
   if (v.kind === "null") return v;
   switch (t.kind) {
     case "array": {

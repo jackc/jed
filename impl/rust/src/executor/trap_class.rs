@@ -383,11 +383,7 @@ mod host_planner_facts_tests {
                 .register_function(f.traps(false).preserves_equality(true))
                 .unwrap_or_else(|e| panic!("{name}: register: {}", e.message))
                 .build();
-            let (_, e) = env
-                .functions()
-                .overloads("f", 1)
-                .next()
-                .expect("the registered function");
+            let e = env.functions().function(0);
             assert!(
                 !e.traps && e.preserves_equality,
                 "{name}: the registered entry must carry the declarations"

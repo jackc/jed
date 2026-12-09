@@ -58,7 +58,8 @@ pub(crate) fn resolve_func_call(
     // cannot decorate make_interval / an aggregate / an ordinary scalar function (PG: "VARIADIC
     // argument must be an array" arises only on a variadic function; a non-variadic function with
     // VARIADIC is 42883 — no such overload). Caught here before the per-kind dispatch.
-    if variadic && !is_variadic_func_name(&lname) {
+    // A host function marked VARIADIC (extensibility.md §4.2.7) takes the keyword too.
+    if variadic && !is_variadic_func_name(&lname) && !host_registry(scope).has_variadic(&lname) {
         return Err(no_func_overload(&lname));
     }
     // A host-registered argument reaches a built-in function's slot through a registered implicit
@@ -141,6 +142,11 @@ pub(crate) fn resolve_host_overloaded_call(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
+    // The VARIADIC keyword on a name with no built-in variadic function reaches the host variadic
+    // functions alone (extensibility.md §4.2.7).
+    if variadic && !is_variadic_func_name(name) {
+        return resolve_host_only_call(scope, name, args, arg_names, star, variadic, agg, params);
+    }
     let m = mark_probe(agg, params);
     let generic = std::cell::Cell::new(false);
     let first = resolve_func_call_dispatch(
@@ -159,7 +165,15 @@ pub(crate) fn resolve_host_overloaded_call(
         Some(&generic),
     );
     if generic.get() {
-        // No dedicated resolver owns the call: the built-in scalar rows, then the host functions.
+        // No dedicated resolver owns the call: the built-in scalar rows, then the host functions. A
+        // built-in scalar row has no parameter names (those that do have dedicated resolvers), so a
+        // call in named notation reaches the host functions of the name alone (extensibility.md
+        // §4.2.7).
+        if named_call(arg_names) {
+            return resolve_host_only_call(
+                scope, name, args, arg_names, star, variadic, agg, params,
+            );
+        }
         reject_named(name, arg_names)?;
         return resolve_scalar_func(scope, name, args, star, agg, params);
     }
@@ -624,8 +638,14 @@ fn resolve_func_call_dispatch(
     }
     // A built-in scalar function OR a host-registered one (extensibility.md §4.2 — a host-only name
     // routes here too; `resolve_scalar_func` tries the built-in catalog first, then the host
-    // registry). Host functions are positional-only, so `reject_named` applies to them as well.
+    // registry). A built-in scalar row has no parameter names, so a call in named notation reaches
+    // the host functions of the name alone (extensibility.md §4.2.7).
     if is_scalar_func_name(&lname) || scope.catalog.session.env.functions().has_function(&lname) {
+        if named_call(arg_names) && scope.catalog.session.env.functions().has_function(&lname) {
+            return resolve_host_only_call(
+                scope, &lname, args, arg_names, star, variadic, agg, params,
+            );
+        }
         reject_named(&lname, arg_names)?;
         return resolve_scalar_func(scope, &lname, args, star, agg, params);
     }
@@ -1248,20 +1268,21 @@ pub(crate) fn resolve_scalar_func(
         return adopt_scalar_overload(scope, name, args, desc, rargs, tys, None, agg, params);
     }
     // Host-registered scalar function (extensibility.md §4.2): exact signature, no implicit
-    // promotion. `id` indexes the frozen registry; the kernel is reached by id at eval.
+    // promotion. `id` indexes the frozen registry; the kernel is reached by id at eval. A function
+    // with defaults or a variadic parameter takes the call in the form its notation gives it
+    // (extensibility.md §4.2.7).
     let registry = scope.catalog.session.env.functions();
-    let host_ids: Vec<usize> = registry
-        .overloads(name, tys.len())
-        .map(|(id, _)| id)
-        .collect();
-    if let Some(id) = host_exact_match(registry, &host_ids, &tys) {
-        note_host_call(params, registry, id);
-        return Ok(host_call_node(registry, id, name, rargs, false));
+    let forms = call_forms(registry, name, tys.len(), None, false);
+    let sig_of = |k: usize| forms[k].arg_types.as_ref();
+    if let Some(k) = host_exact_sig_match(&sig_of, &form_indexes(&forms), &tys) {
+        return finish_host_call(scope, name, &forms[k], rargs, None, false, params);
     }
     // No signature matches as written: the cheapest implicit argument coercions select among the
     // built-in and host overloads (arg-coercion.md §4) — sqrt(2) takes sqrt(decimal), sin(1)
     // sin(float), a host f(i64) an i32 argument.
-    if let Some(r) = resolve_coerced_call(scope, name, args, &mut rargs, &tys, agg, params)? {
+    if let Some(r) = resolve_coerced_call_with(
+        scope, name, args, &forms, true, false, &mut rargs, &tys, agg, params,
+    )? {
         return Ok(r);
     }
     // No overload takes the bare string literals as text, so retry with them unknown-typed, as
@@ -1282,7 +1303,7 @@ pub(crate) fn resolve_scalar_func(
             );
         }
         if let Some(r) = resolve_host_literal_call(
-            scope, name, args, &host_ids, rargs, &tys, &literals, false, agg, params,
+            scope, name, args, &forms, rargs, &tys, &literals, false, agg, params,
         )? {
             return Ok(r);
         }
@@ -1301,7 +1322,7 @@ pub(crate) fn resolve_host_literal_call(
     scope: &Scope,
     name: &str,
     args: &[Expr],
-    cands: &[usize],
+    forms: &[HostCallForm],
     mut rargs: Vec<RExpr>,
     tys: &[ResolvedType],
     literals: &[bool],
@@ -1309,15 +1330,15 @@ pub(crate) fn resolve_host_literal_call(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<Option<(RExpr, ResolvedType)>> {
-    let registry = scope.catalog.session.env.functions();
-    let sig_of = |id: usize| registry.function(id).arg_types.as_slice();
-    let Some((id, call)) = match_host_literal(
+    let sig_of = |k: usize| forms[k].arg_types.as_ref();
+    let gen_of = |k: usize| forms[k].generic.as_deref();
+    let Some((k, call)) = match_host_literal(
         scope,
         name,
         args,
-        cands,
+        &form_indexes(forms),
         &sig_of,
-        Some(registry),
+        &gen_of,
         &mut rargs,
         tys,
         literals,
@@ -1328,18 +1349,12 @@ pub(crate) fn resolve_host_literal_call(
     else {
         return Ok(None);
     };
-    note_host_call(params, registry, id);
-    if let Some(call) = call {
-        return Ok(Some(generic_host_call_node(
-            registry, id, name, rargs, call,
-        )));
-    }
-    Ok(Some(host_call_node(registry, id, name, rargs, op)))
+    finish_host_call(scope, name, &forms[k], rargs, call, op, params).map(Some)
 }
 
 /// [`resolve_host_literal_call`]'s matching over candidates whose argument types `sig_of` reads (a
-/// host function's or a host aggregate's — extensibility.md §4.2.3), and whose generic functions
-/// `gen_of` holds (`None` for the host aggregates, which have none): the chosen candidate, its
+/// host call form's or a host aggregate's — extensibility.md §4.2.3, §4.2.7), and whose generic
+/// signatures `gen_of` reads (none for the host aggregates): the chosen candidate, its
 /// unknown arguments adopted into `rargs`, and for a generic one its per-call types
 /// (extensibility.md §4.2.6). `Ok(None)` when none matches.
 #[allow(clippy::too_many_arguments)]
@@ -1349,7 +1364,7 @@ pub(crate) fn match_host_literal<'r>(
     args: &[Expr],
     cands: &[usize],
     sig_of: &dyn Fn(usize) -> &'r [SigType],
-    gen_of: Option<&'r crate::extension::ExtensionRegistry>,
+    gen_of: &dyn Fn(usize) -> Option<&'r GenericSig>,
     rargs: &mut [RExpr],
     tys: &[ResolvedType],
     literals: &[bool],
@@ -1367,7 +1382,7 @@ pub(crate) fn match_host_literal<'r>(
     let mut gens: Vec<(usize, Box<GenericBinding>)> = Vec::new();
     let mut cargs: Option<Vec<GenCallArg>> = None;
     for &id in cands {
-        if let Some(g) = generic_of(gen_of, id) {
+        if let Some(g) = gen_of(id) {
             let cargs = cargs.get_or_insert_with(|| gen_call_args(args, tys));
             if let Some(b) = bind_generic(registry, g, cargs, true) {
                 ids.push(id);
@@ -1417,7 +1432,7 @@ pub(crate) fn match_host_literal<'r>(
     let id = ids[k];
     if let Some(at) = gens.iter().position(|(g, _)| *g == id) {
         let (_, b) = gens.swap_remove(at);
-        let sig = generic_of(gen_of, id).expect("a generic candidate");
+        let sig = gen_of(id).expect("a generic candidate");
         let cargs = cargs.expect("bound above");
         let (_, call) = adopt_generic(scope, name, args, sig, b, &cargs, rargs, tys, agg, params)?;
         return Ok(Some((id, Some(call))));
@@ -1438,15 +1453,6 @@ pub(crate) fn match_host_literal<'r>(
         )?;
     }
     Ok(Some((id, None)))
-}
-
-/// Host candidate `id`'s generic signature, when `gen_of` holds the candidates' functions and the
-/// function is generic (extensibility.md §4.2.6).
-fn generic_of(
-    gen_of: Option<&crate::extension::ExtensionRegistry>,
-    id: usize,
-) -> Option<&crate::executor::GenericSig> {
-    gen_of?.function(id).generic.as_deref()
 }
 
 /// Keep the candidates with the most positions an argument fills with its own type (PostgreSQL's
@@ -1744,58 +1750,19 @@ fn score_host(
 }
 
 /// The argument-coercion pass (arg-coercion.md §4), reached when no built-in row and no host
-/// signature matches the call as written. Every built-in row and host function of the call's name
-/// and arity is scored by the summed cost of its coercions; the minimum wins. Among tied
-/// candidates a built-in beats a host function, the §9.1 unknown-position rule picks among the tied
-/// built-ins (or, with none, the host rule of host-types.md §6.2 among the tied host functions), and
-/// anything still tied is 42725. `Ok(None)`
-/// when no candidate admits the call.
+/// signature matches the call as written. Every built-in row of the call's name and arity (when
+/// `builtins`) and every host form (extensibility.md §4.2.7) is scored by the summed cost of its
+/// coercions; the minimum wins. Among tied candidates a built-in beats a host function, the §9.1
+/// unknown-position rule picks among the tied built-ins (or, with none, the host rule of
+/// host-types.md §6.2 among the tied host functions), and anything still tied is 42725. Over host
+/// candidates alone it is a host operator's pass (`op`, extensibility.md §4.2.2) or that of a call
+/// only host functions can take. `Ok(None)` when no candidate admits the call.
 #[allow(clippy::too_many_arguments)]
-fn resolve_coerced_call(
+pub(crate) fn resolve_coerced_call_with(
     scope: &Scope,
     name: &str,
     args: &[Expr],
-    rargs: &mut Vec<RExpr>,
-    tys: &[ResolvedType],
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<Option<(RExpr, ResolvedType)>> {
-    let host_ids: Vec<usize> = scope
-        .catalog
-        .session
-        .env
-        .functions()
-        .overloads(name, args.len())
-        .map(|(id, _)| id)
-        .collect();
-    resolve_coerced_call_with(
-        scope, name, args, &host_ids, true, false, rargs, tys, agg, params,
-    )
-}
-
-/// The argument-coercion pass over host candidates alone (a host operator's,
-/// extensibility.md §4.2.2).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_coerced_host_call(
-    scope: &Scope,
-    name: &str,
-    args: &[Expr],
-    ids: &[usize],
-    rargs: &mut Vec<RExpr>,
-    tys: &[ResolvedType],
-    op: bool,
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<Option<(RExpr, ResolvedType)>> {
-    resolve_coerced_call_with(scope, name, args, ids, false, op, rargs, tys, agg, params)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_coerced_call_with(
-    scope: &Scope,
-    name: &str,
-    args: &[Expr],
-    host_ids: &[usize],
+    forms: &[HostCallForm],
     builtins: bool,
     op: bool,
     rargs: &mut Vec<RExpr>,
@@ -1803,15 +1770,15 @@ fn resolve_coerced_call_with(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<Option<(RExpr, ResolvedType)>> {
-    let registry = scope.catalog.session.env.functions();
-    let sig_of = |id: usize| registry.function(id).arg_types.as_slice();
+    let sig_of = |k: usize| forms[k].arg_types.as_ref();
+    let gen_of = |k: usize| forms[k].generic.as_deref();
     let Some((chosen, tys)) = match_coerced(
         scope,
         name,
         args,
-        host_ids,
+        &form_indexes(forms),
         &sig_of,
-        Some(registry),
+        &gen_of,
         builtins,
         op,
         rargs,
@@ -1827,20 +1794,14 @@ fn resolve_coerced_call_with(
         return adopt_scalar_overload(scope, name, args, desc, rargs, tys, None, agg, params)
             .map(Some);
     }
-    let id = chosen.host.expect("a host candidate");
-    note_host_call(params, registry, id);
-    if let Some(call) = chosen.call {
-        return Ok(Some(generic_host_call_node(
-            registry, id, name, rargs, call,
-        )));
-    }
-    Ok(Some(host_call_node(registry, id, name, rargs, op)))
+    let k = chosen.host.expect("a host candidate");
+    finish_host_call(scope, name, &forms[k], rargs, chosen.call, op, params).map(Some)
 }
 
 /// The coercion pass of [`resolve_coerced_call_with`] over the built-in rows (when `builtins`) and
-/// the host candidates `host_ids`, whose argument types `sig_of` reads (a host function's or a host
-/// aggregate's — extensibility.md §4.2.3) and whose generic functions `gen_of` holds (bound by
-/// [`bind_generic`], extensibility.md §4.2.6; `None` for the host aggregates): the chosen candidate
+/// the host candidates `host_ids`, whose argument types `sig_of` reads (a host call form's or a host
+/// aggregate's — extensibility.md §4.2.3, §4.2.7) and whose generic signatures `gen_of` reads (bound
+/// by [`bind_generic`], extensibility.md §4.2.6; none for the host aggregates): the chosen candidate
 /// and the argument types after its coercions, `rargs` rewritten for them (a re-resolved literal, a
 /// cast node, an unknown argument adopting its host slot). `Ok(None)` when no candidate admits the
 /// call.
@@ -1851,7 +1812,7 @@ pub(crate) fn match_coerced<'r>(
     args: &[Expr],
     host_ids: &[usize],
     sig_of: &dyn Fn(usize) -> &'r [SigType],
-    gen_of: Option<&'r crate::extension::ExtensionRegistry>,
+    gen_of: &dyn Fn(usize) -> Option<&'r GenericSig>,
     builtins: bool,
     op: bool,
     rargs: &mut [RExpr],
@@ -1876,7 +1837,7 @@ pub(crate) fn match_coerced<'r>(
     let registry = scope.catalog.session.env.functions();
     let mut cargs: Option<Vec<GenCallArg>> = None;
     for &id in host_ids {
-        if let Some(g) = generic_of(gen_of, id) {
+        if let Some(g) = gen_of(id) {
             let cargs = cargs.get_or_insert_with(|| gen_call_args(args, tys));
             if let Some(b) = bind_generic(registry, g, cargs, false) {
                 cands.push(CoercedCandidate {
@@ -1924,7 +1885,7 @@ pub(crate) fn match_coerced<'r>(
             .iter()
             .map(|c| {
                 let id = c.host.expect("a host candidate");
-                match generic_of(gen_of, id) {
+                match gen_of(id) {
                     Some(g) if c.gen_bind.is_some() => slot_pairs(registry, &g.slots),
                     _ => sig_of(id)
                         .iter()
@@ -2006,11 +1967,11 @@ pub(crate) fn match_coerced<'r>(
 /// resolve path of a concrete call (spec/design/cost.md §7.1).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn adopt_coerced_generic(
+fn adopt_coerced_generic<'r>(
     scope: &Scope,
     name: &str,
     args: &[Expr],
-    gen_of: Option<&crate::extension::ExtensionRegistry>,
+    gen_of: &dyn Fn(usize) -> Option<&'r GenericSig>,
     mut chosen: CoercedCandidate,
     cargs: Option<Vec<GenCallArg>>,
     rargs: &mut [RExpr],
@@ -2019,7 +1980,7 @@ fn adopt_coerced_generic(
     params: &mut ParamTypes,
 ) -> Result<(CoercedCandidate, Vec<ResolvedType>)> {
     let id = chosen.host.expect("a host candidate");
-    let sig = generic_of(gen_of, id).expect("a generic candidate");
+    let sig = gen_of(id).expect("a generic candidate");
     let b = chosen.gen_bind.take().expect("a generic candidate");
     let cargs = cargs.expect("bound in the pass");
     let (ctys, call) = adopt_generic(scope, name, args, sig, b, &cargs, rargs, tys, agg, params)?;
@@ -6394,6 +6355,7 @@ fn array_ctor_node(
                 elems: nodes,
                 nested: true,
                 coerce_decimal: false,
+                widen_float: false,
             },
             common,
         ));
@@ -6423,6 +6385,7 @@ fn array_ctor_node(
             elems: nodes,
             nested: false,
             coerce_decimal: widen_ints,
+            widen_float: false,
         },
         ResolvedType::Array(Box::new(common)),
     ))

@@ -49,7 +49,7 @@ pub(crate) struct GenSlot {
 }
 
 impl GenSlot {
-    fn exact(sig: SigType) -> GenSlot {
+    pub(crate) fn exact(sig: SigType) -> GenSlot {
         GenSlot {
             kind: GenSlotKind::Exact,
             sig,
@@ -58,7 +58,7 @@ impl GenSlot {
         }
     }
 
-    fn of_kind(kind: GenSlotKind) -> GenSlot {
+    pub(crate) fn of_kind(kind: GenSlotKind) -> GenSlot {
         GenSlot {
             kind,
             sig: no_sig(),
@@ -172,6 +172,7 @@ pub(crate) enum GenResultRule {
 }
 
 /// A generic host function's signature (extensibility.md §4.2.6): its slots and result rule.
+#[derive(Clone)]
 pub(crate) struct GenericSig {
     pub(crate) slots: Vec<GenSlot>,
     pub(crate) rule: GenResultRule,
@@ -196,7 +197,7 @@ pub(crate) fn no_sig() -> SigType {
 }
 
 /// A signature type as a resolved type over the host registry being built.
-fn hosts_resolved(hosts: &HostTypeRegistry, t: &SigType) -> ResolvedType {
+pub(crate) fn hosts_resolved(hosts: &HostTypeRegistry, t: &SigType) -> ResolvedType {
     match t {
         SigType::Scalar(s) => resolved_type_of(*s),
         SigType::Host(h) => ResolvedType::Host(
@@ -592,14 +593,15 @@ pub(crate) fn bind_generic(
 }
 
 /// Whether a bare string literal may be read as a value of a non-polymorphic slot in the literal
-/// retry (functions.md §9.1): a host type's input, or a family `literal_adapts` admits; a container
-/// slot does not adapt a literal yet (builtin-registration.md §3.1 item 5).
+/// retry (functions.md §9.1): a host type's input, a family `literal_adapts` admits, or an array or
+/// range slot's input — `'{a,b}'` into `text[]`, `'[1,5)'` into `int8range`, as PostgreSQL coerces
+/// an unknown literal to its slot's type (builtin-registration.md §3.1 item 5).
 fn literal_fits(sl: &GenSlot) -> bool {
     if sl.kind == GenSlotKind::Family {
         return literal_adapts(sl.family);
     }
     if sl.ctype.is_some() {
-        return false;
+        return true;
     }
     if sl.sig.is_host() {
         return true;
@@ -670,7 +672,7 @@ fn slot_conversion(
 
 /// `t` with every host type entry it holds replaced by the registry's current one (a type gains a
 /// GiST opclass after the functions over it are registered, host-types.md §7).
-fn fresh_type(reg: &ExtensionRegistry, t: &ResolvedType) -> ResolvedType {
+pub(crate) fn fresh_type(reg: &ExtensionRegistry, t: &ResolvedType) -> ResolvedType {
     match t {
         ResolvedType::Host(h) => match reg.hosts.host_type(&h.name) {
             Some(e) => ResolvedType::Host(e.clone()),
@@ -1210,7 +1212,7 @@ pub(crate) fn generic_host_call_node(
     (
         RExpr::HostFunc {
             id,
-            name: label.to_string(),
+            name: label.into(),
             args,
             result: sig_of_resolved(&result).unwrap_or_else(no_sig),
             op: None,
@@ -1220,6 +1222,7 @@ pub(crate) fn generic_host_call_node(
             strict: f.strict,
             coll: None,
             generic: Some(Box::new(call)),
+            call_sigs: None,
         },
         result,
     )
@@ -1253,7 +1256,7 @@ pub(crate) fn check_generic_result(
 /// [`check_generic_result`]'s walk: the value to keep (rewritten when the check rebinds it: a host
 /// value bound, an enum label made its type's, a jsonpath canonicalized, or a container holding
 /// one), or `None` for a value not of type `t`.
-fn check_value_of(v: Value, t: &ResolvedType) -> Result<Option<Value>> {
+pub(crate) fn check_value_of(v: Value, t: &ResolvedType) -> Result<Option<Value>> {
     if matches!(v, Value::Null) {
         return Ok(Some(v));
     }

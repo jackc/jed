@@ -127,6 +127,8 @@ mod resolve_func;
 pub(crate) use resolve_func::*;
 mod resolve_agg;
 pub(crate) use resolve_agg::*;
+mod host_call_form;
+pub(crate) use host_call_form::*;
 mod host_resolve;
 pub(crate) use host_resolve::*;
 mod host_signature;

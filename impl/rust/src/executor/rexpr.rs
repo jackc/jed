@@ -904,6 +904,14 @@ pub(crate) enum JsonGetOp {
     HashArrowText,
 }
 
+/// The argument types of a host call reached through its notation (extensibility.md §4.2.7), in the
+/// call's order ([`RExpr::HostFunc`]'s `call_sigs`): behind one pointer, so the call node stays
+/// within its size.
+#[derive(Clone)]
+pub(crate) struct HostCallSigs {
+    pub(crate) sigs: Vec<SigType>,
+}
+
 pub(crate) enum RExpr {
     Column(usize),
     ConstInt(i64),
@@ -959,11 +967,14 @@ pub(crate) enum RExpr {
     /// the elements are themselves arrays and are **stacked** into a value of one higher dimension
     /// (all sub-arrays must share dims/lbounds — else `2202E`); otherwise it is a flat 1-D array
     /// (lower bound 1). One `operator_eval` per node. `coerce_decimal` (a flat constructor whose
-    /// element type is decimal, as `Coalesce`'s) widens its integer elements to decimal at eval.
+    /// element type is decimal, as `Coalesce`'s) widens its integer elements to decimal at eval;
+    /// `widen_float` (a host call's spread variadic arguments of an f64 element, extensibility.md
+    /// §4.2.7) widens its f32 elements to f64, as an argument converts inside a call.
     Array {
         elems: Vec<RExpr>,
         nested: bool,
         coerce_decimal: bool,
+        widen_float: bool,
     },
     /// A constant array value (the folded form of an array constant — `value_to_rexpr` — preserving
     /// its shape). Boxed so the (rarely-used) shaped payload does not widen every `RExpr` frame.
@@ -1401,7 +1412,7 @@ pub(crate) enum RExpr {
         /// The (exact) function name, carried on the node so EXPLAIN can render it without the
         /// registry (which the `&RExpr`-only printer does not have). Redundant with the registry
         /// entry at `id`; a few bytes per node.
-        name: String,
+        name: Box<str>,
         args: Vec<RExpr>,
         result: crate::host_type::SigType,
         /// For a host OPERATOR (extensibility.md §4.2.2, rendered infix with `name` its symbol): the
@@ -1432,6 +1443,11 @@ pub(crate) enum RExpr {
         /// which the kernel's result is checked. `None` for a concrete function, whose declared
         /// types serve.
         generic: Option<Box<GenericCall>>,
+        /// A call reached through named notation, a default or a variadic spread (extensibility.md
+        /// §4.2.7): the type of each argument as the call spells them, in the call's order, from
+        /// which its input collation is derived; `None` when the call's arguments are the
+        /// parameters as declared.
+        call_sigs: Option<Box<HostCallSigs>>,
     },
     /// A polymorphic array-function call (spec/design/array-functions.md §3). Resolved over the
     /// `anyarray`/`anyelement` pseudo-families (§2); the resolved element/array type lives in the

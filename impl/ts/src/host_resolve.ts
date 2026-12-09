@@ -23,6 +23,7 @@ import {
   type FuncCallArgs,
   type RExpr,
   type ResolvedType,
+  isVariadicFuncName,
   resolveCoercedHostCall,
   resolveHostLiteralCall,
   resolveFuncCall,
@@ -51,6 +52,15 @@ import {
 } from "./host_type.ts";
 import { hostTypmodIn, hostTypmodNode } from "./host_typmod.ts";
 import { genericResult, NO_SIG } from "./host_signature.ts";
+import {
+  callForms,
+  checkNamedCall,
+  finishHostCall,
+  formIndexes,
+  formSigs,
+  namedCallNoMatch,
+  plainForms,
+} from "./host_call_form.ts";
 import {
   castsHostToBuiltin,
   hostSlotConvert,
@@ -274,11 +284,13 @@ export function hostCastNode(reg: HostFunctions, c: HostCastEntry, arg: RExpr): 
 // conflict is the derivation's own error; two implicit collations are recorded indeterminate, an
 // error only when the kernel reads it (PostgreSQL's rule for a function's input collation).
 export function noteHostInputCollation(scope: Scope, r: RExpr, args: readonly Expr[]): void {
-  if (r.kind !== "hostFunc" || args.length !== r.argTypes.length) return;
+  if (r.kind !== "hostFunc") return;
+  const sigs = r.callSigs ?? r.argTypes;
+  if (args.length !== sigs.length) return;
   let collatable = false;
   let d: Deriv = { kind: "none" };
   for (let i = 0; i < args.length; i++) {
-    if (!sigCollatable(r.argTypes[i]!)) continue;
+    if (!sigCollatable(sigs[i]!)) continue;
     collatable = true;
     d = combineDeriv(d, deriveCollation(scope, args[i]!));
   }
@@ -416,10 +428,11 @@ function resolveHostOperatorCall(
       return hostCallNode(reg, id, sym, rargs, true);
     }
   }
-  const coerced = resolveCoercedHostCall(scope, sym, ids, true, args, rargs, tys, ag, params);
+  const forms = plainForms(reg, ids);
+  const coerced = resolveCoercedHostCall(scope, sym, forms, true, args, rargs, tys, ag, params);
   if (coerced !== null) return coerced;
   if (literals !== null) {
-    return resolveHostLiteralCall(scope, sym, ids, true, args, rargs, tys, literals, ag, params);
+    return resolveHostLiteralCall(scope, sym, forms, true, args, rargs, tys, literals, ag, params);
   }
   return null;
 }
@@ -745,6 +758,9 @@ export function resolveFuncCallWithHosts(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
+  // The VARIADIC keyword on a name with no built-in variadic function reaches the host variadic
+  // functions alone (extensibility.md §4.2.7).
+  if (e.variadic && !isVariadicFuncName(e.name)) return resolveHostOnlyCall(scope, e, ag, params);
   const m = markProbe(ag, params);
   let firstErr: unknown;
   try {
@@ -774,20 +790,22 @@ export function resolveFuncCallWithHosts(
 
 // resolveHostFunctionCall matches a call against the host functions of its name alone, as
 // resolveScalarFunc matches its host half (extensibility.md §4.2): an exact signature, the
-// argument-coercion pass, then the bare-string-literal retry. It serves a name a dedicated resolver
-// owns once that resolver declines the call (resolveFuncCall). null when none matches, and for a
-// call no host function can take (named arguments, `*`, VARIADIC).
+// argument-coercion pass, then the bare-string-literal retry, over the forms the call's notation
+// gives them (named arguments, defaults, VARIADIC; extensibility.md §4.2.7). It serves a name a
+// dedicated resolver owns once that resolver declines the call (resolveFuncCall), and a call only a
+// host function can take (named notation or the VARIADIC keyword where no built-in row takes it).
+// null when none matches, and for `*`.
 export function resolveHostFunctionCall(
   scope: Scope,
   e: FuncCallArgs,
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } | null {
-  if (e.star || e.variadic || e.argNames.some((n) => n !== null)) return null;
+  if (e.star) return null;
+  checkNamedCall(e);
   const reg = hostRegistryOf(scope);
-  if (reg === null) return null;
-  const ids = reg.overloads(e.name, e.args.length).map((o) => o.id);
-  if (ids.length === 0) return null;
+  const forms = callForms(reg, e.name, e.args.length, e.argNames, e.variadic);
+  if (forms.length === 0) return null;
   const rargs: RExpr[] = [];
   const tys: ResolvedType[] = [];
   for (const a of e.args) {
@@ -795,19 +813,27 @@ export function resolveHostFunctionCall(
     rargs.push(r.node);
     tys.push(r.type);
   }
-  const exact = hostExactMatch(reg, ids, tys);
-  if (exact !== null) {
-    noteHostCall(params, reg, exact);
-    return hostCallNode(reg, exact, e.name, rargs, false);
-  }
-  const coerced = resolveCoercedHostCall(scope, e.name, ids, false, e.args, rargs, tys, ag, params);
+  const exact = hostExactSigMatch(formSigs(forms), formIndexes(forms), tys);
+  if (exact !== null)
+    return finishHostCall(scope, e.name, forms[exact]!, rargs, null, false, params);
+  const coerced = resolveCoercedHostCall(
+    scope,
+    e.name,
+    forms,
+    false,
+    e.args,
+    rargs,
+    tys,
+    ag,
+    params,
+  );
   if (coerced !== null) return coerced;
   const literals = bareStringLiterals(e.args);
   if (literals !== null) {
     return resolveHostLiteralCall(
       scope,
       e.name,
-      ids,
+      forms,
       false,
       e.args,
       rargs,
@@ -818,6 +844,22 @@ export function resolveHostFunctionCall(
     );
   }
   return null;
+}
+
+// resolveHostOnlyCall resolves a call only host functions can take — named notation on a name whose
+// built-in rows have no parameter names, or the VARIADIC keyword on a name with no built-in variadic
+// function — against the host functions of its name (extensibility.md §4.2.7). No match is 42883,
+// naming an argument no function of the name has as a parameter when there is one.
+export function resolveHostOnlyCall(
+  scope: Scope,
+  e: FuncCallArgs,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const r = resolveHostFunctionCall(scope, e, ag, params);
+  if (r !== null) return r;
+  if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
+  throw namedCallNoMatch(hostRegistryOf(scope), e);
 }
 
 // anyBuiltinFamily is the slot family of a resolver-routed function's argument: every built-in type.

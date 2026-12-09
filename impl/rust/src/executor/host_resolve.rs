@@ -75,7 +75,7 @@ pub(crate) fn host_call_node(
     (
         RExpr::HostFunc {
             id,
-            name: label.to_string(),
+            name: label.into(),
             args,
             result: f.result.clone(),
             op,
@@ -85,6 +85,7 @@ pub(crate) fn host_call_node(
             strict: f.strict,
             coll: None,
             generic: None,
+            call_sigs: None,
         },
         sig_resolved(registry, &f.result),
     )
@@ -203,16 +204,28 @@ pub(crate) fn note_host_input_collation<'e>(
     r: &mut RExpr,
     args: impl ExactSizeIterator<Item = &'e Expr>,
 ) -> Result<()> {
-    let RExpr::HostFunc { id, coll, .. } = r else {
+    let RExpr::HostFunc {
+        id,
+        coll,
+        call_sigs,
+        ..
+    } = r
+    else {
         return Ok(());
     };
     let f = host_registry(scope).function(*id);
-    if args.len() != f.arg_types.len() {
+    // A call reached through its notation derives over its arguments as written (extensibility.md
+    // §4.2.7).
+    let sigs: &[SigType] = match call_sigs {
+        Some(s) => &s.sigs,
+        None => &f.arg_types,
+    };
+    if args.len() != sigs.len() {
         return Ok(());
     }
     let mut collatable = false;
     let mut d = Deriv::None;
-    for (a, t) in args.zip(&f.arg_types) {
+    for (a, t) in args.zip(sigs) {
         if !t.collatable() {
             continue;
         }
@@ -304,14 +317,15 @@ fn resolve_host_operator_call(
             return Ok(Some(host_call_node(registry, id, sym, rargs, true)));
         }
     }
-    if let Some(r) =
-        resolve_coerced_host_call(scope, sym, &args, &ids, &mut rargs, &tys, true, agg, params)?
-    {
+    let forms = plain_forms(registry, &ids);
+    if let Some(r) = resolve_coerced_call_with(
+        scope, sym, &args, &forms, false, true, &mut rargs, &tys, agg, params,
+    )? {
         return Ok(Some(r));
     }
     if let Some(literals) = literals {
         return resolve_host_literal_call(
-            scope, sym, &args, &ids, rargs, &tys, &literals, true, agg, params,
+            scope, sym, &args, &forms, rargs, &tys, &literals, true, agg, params,
         );
     }
     Ok(None)
@@ -703,10 +717,11 @@ pub(crate) fn resolve_hand_routed_call(
 
 /// Match a call against the host functions of its name alone, as [`resolve_scalar_func`] matches
 /// its host half (extensibility.md §4.2): an exact signature, the argument-coercion pass, then the
-/// bare-string-literal retry. It serves a name a dedicated resolver owns once that resolver
-/// declines the call ([`resolve_host_overloaded_call`](super::resolve_host_overloaded_call)).
-/// `None` when none matches, and for a call no host function can take (named arguments, `*`,
-/// `VARIADIC`).
+/// bare-string-literal retry, over the forms the call's notation gives them (named arguments,
+/// defaults, VARIADIC; extensibility.md §4.2.7). It serves a name a dedicated resolver owns once
+/// that resolver declines the call ([`resolve_host_overloaded_call`](super::resolve_host_overloaded_call)),
+/// and a call only a host function can take (named notation or the VARIADIC keyword where no
+/// built-in row takes it, [`resolve_host_only_call`]). `None` when none matches, and for `*`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_host_function_call(
@@ -719,15 +734,13 @@ pub(crate) fn resolve_host_function_call(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<Option<(RExpr, ResolvedType)>> {
-    if star || variadic || arg_names.is_some_and(|n| n.iter().any(Option::is_some)) {
+    if star {
         return Ok(None);
     }
+    check_named_call(arg_names, variadic)?;
     let registry = host_registry(scope);
-    let ids: Vec<usize> = registry
-        .overloads(name, args.len())
-        .map(|(id, _)| id)
-        .collect();
-    if ids.is_empty() {
+    let forms = call_forms(registry, name, args.len(), arg_names, variadic);
+    if forms.is_empty() {
         return Ok(None);
     }
     let mut rargs = Vec::with_capacity(args.len());
@@ -737,21 +750,51 @@ pub(crate) fn resolve_host_function_call(
         rargs.push(r);
         tys.push(t);
     }
-    if let Some(id) = host_exact_match(registry, &ids, &tys) {
-        note_host_call(params, registry, id);
-        return Ok(Some(host_call_node(registry, id, name, rargs, false)));
+    let sig_of = |k: usize| forms[k].arg_types.as_ref();
+    if let Some(k) = host_exact_sig_match(&sig_of, &form_indexes(&forms), &tys) {
+        return finish_host_call(scope, name, &forms[k], rargs, None, false, params).map(Some);
     }
-    if let Some(r) = resolve_coerced_host_call(
-        scope, name, args, &ids, &mut rargs, &tys, false, agg, params,
+    if let Some(r) = resolve_coerced_call_with(
+        scope, name, args, &forms, false, false, &mut rargs, &tys, agg, params,
     )? {
         return Ok(Some(r));
     }
     if let Some(literals) = bare_string_literals(args) {
         return resolve_host_literal_call(
-            scope, name, args, &ids, rargs, &tys, &literals, false, agg, params,
+            scope, name, args, &forms, rargs, &tys, &literals, false, agg, params,
         );
     }
     Ok(None)
+}
+
+/// Resolve a call only host functions can take — named notation on a name whose built-in rows have
+/// no parameter names, or the VARIADIC keyword on a name with no built-in variadic function —
+/// against the host functions of its name (extensibility.md §4.2.7). No match is 42883, naming an
+/// argument no function of the name has as a parameter when there is one.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_host_only_call(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    arg_names: Option<&[Option<String>]>,
+    star: bool,
+    variadic: bool,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    if let Some(r) =
+        resolve_host_function_call(scope, name, args, arg_names, star, variadic, agg, params)?
+    {
+        return Ok(r);
+    }
+    if star {
+        return Err(EngineError::new(
+            SqlState::SyntaxError,
+            "* is only valid as the argument of COUNT",
+        ));
+    }
+    Err(named_call_no_match(host_registry(scope), name, arg_names))
 }
 
 /// The slot family of a resolver-routed function's argument: every built-in type.
@@ -1526,7 +1569,7 @@ pub(crate) fn gist_host_match<'e>(
                 && rexpr_is_constant(&args[1])
                 && g.accelerates(name, &op.right)
             {
-                return Some((&args[1], name.as_str()));
+                return Some((&args[1], name));
             }
             // The commutator of `Q SYMBOL col` is registered over (col's type, Q's type), so the
             // opclass is asked for it with Q's type as its right operand.

@@ -486,28 +486,34 @@ import {
   missingGistErr,
   opclassIsDefault,
   unavailableHostColumn,
-  hostCallNode,
   hostCastNode,
-  genericHostCallNode,
   gistHostMatch,
-  hostExactMatch,
   hostExactSigMatch,
   hostFamiliesCast,
   hostLiteralConst,
   hostOperandStep,
   hostRegistryOf,
-  hostCallId,
   noteHostCall,
   GENERIC_FUNC_CALL,
   isHandResolvedName,
   polymorphicFamily,
   resolveFuncCallWithHosts,
   resolveHandRoutedCall,
+  resolveHostOnlyCall,
   setReturningFamilies,
   sigColType,
   sigOfResolved,
   sigResolved,
 } from "./host_resolve.ts";
+import {
+  callForms,
+  finishHostCall,
+  formGens,
+  formIndexes,
+  formSigs,
+  type HostCallForm,
+  namedCall,
+} from "./host_call_form.ts";
 import {
   type HostCastEntry,
   type HostGistEntry,
@@ -45703,7 +45709,16 @@ export type RExpr =
   // An ARRAY[...] constructor (spec/design/array.md §1): evaluate each element and assemble an array
   // value. `nested` stacks sub-arrays into one higher dimension (§4). One operator_eval per node.
   // `coerceDecimal` widens integer elements of a flat decimal[] constructor (scale 0), as COALESCE's.
-  | { kind: "array"; elements: RExpr[]; nested: boolean; coerceDecimal: boolean }
+  // `elemSig`, on the constructor collecting a host call's spread variadic arguments (extensibility.md
+  // §4.2.7), is the element type each value converts to, as an argument converts inside a call (an
+  // integer to decimal, an f32 to f64); absent on any other constructor.
+  | {
+      kind: "array";
+      elements: RExpr[];
+      nested: boolean;
+      coerceDecimal: boolean;
+      elemSig?: HostSig;
+    }
   // A folded array constant (the valueToRExpr form), preserving its shape; evaluates to it directly.
   | { kind: "constArray"; value: Value }
   // A folded range constant ('[1,5)'::i32range, already canonicalized); evaluates to it directly.
@@ -45997,6 +46012,11 @@ export type RExpr =
       // are then its declared ones (a generic call's are the per-call types, NO_SIG where a value is
       // not converted).
       res?: ResolvedType;
+      // A call reached through named notation, a default or a variadic spread (extensibility.md
+      // §4.2.7): the type of each argument as the call spells them, in the call's order, from which
+      // its input collation is derived; absent when the call's arguments are the parameters as
+      // declared.
+      callSigs?: readonly HostSig[];
     }
   // A polymorphic array-function call (spec/design/array-functions.md §3), evaluated per row.
   // Distinct from "scalarFunc": it resolves over anyarray/anyelement (§2) and its builders return an
@@ -53332,9 +53352,16 @@ export function resolveFuncCall(
         `FILTER specified, but ${lname} is not an aggregate function`,
       );
     }
-    // The VARIADIC keyword is valid only on a VARIADIC function (array-functions.md §12); on any
-    // other (non-variadic) name it is 42883 (no such overload). Caught before the per-kind dispatch.
-    if (e.variadic && !isVariadicFuncName(lname)) throw noFuncOverload(lname);
+    // The VARIADIC keyword is valid only on a VARIADIC function (array-functions.md §12), built-in
+    // or host-registered (extensibility.md §4.2.7); on any other (non-variadic) name it is 42883 (no
+    // such overload). Caught before the per-kind dispatch.
+    if (
+      e.variadic &&
+      !isVariadicFuncName(lname) &&
+      !(hostRegistryOf(scope)?.hasVariadic(lname) ?? false)
+    ) {
+      throw noFuncOverload(lname);
+    }
     // A host-registered argument reaches a built-in function's slot through a registered implicit
     // cast (host-types.md §5.2).
     if (!isAgg) {
@@ -53624,9 +53651,14 @@ export function resolveFuncCall(
   if (mode === "byName") throw GENERIC_FUNC_CALL;
   // A built-in scalar function OR a host-registered one (extensibility.md §4.2 — a host-only name
   // routes here too; resolveScalarFunc tries the built-in catalog first, then the host registry).
-  // Host functions are positional-only, so rejectNamed applies to them as well.
   const hostFns = scope.catalog.environment.hostFunctions();
   if (isScalarFuncName(lname) || (hostFns?.hasFunction(lname) ?? false)) {
+    // A built-in scalar row has no parameter names (those that do have dedicated resolvers), so a
+    // call in named notation reaches the host functions of the name alone (extensibility.md
+    // §4.2.7).
+    if (namedCall(e.argNames) && (hostFns?.hasFunction(lname) ?? false)) {
+      return resolveHostOnlyCall(scope, e, ag, params);
+    }
     rejectNamed(lname, e.argNames);
     return resolveScalarFunc(scope, e, ag, params);
   }
@@ -54107,17 +54139,18 @@ export function resolveScalarFunc(
   if (!desc) {
     // Host-registered scalar function (extensibility.md §4.2): exact scalar signature, no implicit
     // promotion. A built-in overload (above) always wins; a host function is reached only when no
-    // built-in matches. `id` indexes the frozen registry; the kernel is reached by id at eval.
-    const host = resolveHostScalar(scope, e.name, rargs, tys);
-    if (host) {
-      const hid = hostCallId(host.node);
-      if (hid !== null) noteHostCall(params, hostRegistryOf(scope)!, hid);
-      return host;
+    // built-in matches. `id` indexes the frozen registry; the kernel is reached by id at eval. A
+    // function with defaults or a variadic parameter takes the call in the form its notation gives
+    // it (extensibility.md §4.2.7).
+    const forms = callForms(hostRegistryOf(scope), e.name, tys.length, null, false);
+    const exact = hostExactSigMatch(formSigs(forms), formIndexes(forms), tys);
+    if (exact !== null) {
+      return finishHostCall(scope, e.name, forms[exact]!, rargs, null, false, params);
     }
     // No signature matches as written: the cheapest implicit argument coercions select among the
     // built-in and host overloads (arg-coercion.md §4) — sqrt(2) takes sqrt(decimal), sin(1)
     // sin(float), a host f(i64) an i32 argument.
-    const coerced = resolveCoercedCall(scope, name, e.args, rargs, tys, ag, params);
+    const coerced = resolveCoercedCall(scope, name, forms, e.args, rargs, tys, ag, params);
     if (coerced !== null && "node" in coerced) return coerced;
     if (coerced !== null) desc = coerced.desc;
     if (!desc) {
@@ -54131,7 +54164,7 @@ export function resolveScalarFunc(
           const host = resolveHostLiteralCall(
             scope,
             name,
-            null,
+            forms,
             false,
             e.args,
             rargs,
@@ -54414,23 +54447,22 @@ function scoreHost(
 function resolveCoercedCall(
   scope: Scope,
   name: string,
+  forms: HostCallForm[],
   args: Expr[],
   rargs: RExpr[],
   tys: ResolvedType[],
   ag: AggCtx,
   params: ParamTypes,
 ): { desc: OperatorDesc } | { node: RExpr; type: ResolvedType } | null {
-  const registry = hostRegistryOf(scope);
-  const ids = registry === null ? [] : registry.overloads(name, args.length).map((o) => o.id);
-  return resolveCoercedCallWith(scope, name, ids, true, false, args, rargs, tys, ag, params);
+  return resolveCoercedCallWith(scope, name, forms, true, false, args, rargs, tys, ag, params);
 }
 
-// resolveCoercedHostCall is the argument-coercion pass over host candidates alone (a host
-// operator's, extensibility.md §4.2.2).
+// resolveCoercedHostCall is the argument-coercion pass over host forms alone (a host operator's,
+// extensibility.md §4.2.2, or that of a call only host functions can take, §4.2.7).
 export function resolveCoercedHostCall(
   scope: Scope,
   name: string,
-  ids: number[],
+  forms: HostCallForm[],
   op: boolean,
   args: Expr[],
   rargs: RExpr[],
@@ -54438,14 +54470,16 @@ export function resolveCoercedHostCall(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } | null {
-  const r = resolveCoercedCallWith(scope, name, ids, false, op, args, rargs, tys, ag, params);
+  const r = resolveCoercedCallWith(scope, name, forms, false, op, args, rargs, tys, ag, params);
   return r !== null && "node" in r ? r : null;
 }
 
+// resolveCoercedCallWith scores every built-in row of the call's name and arity (when builtins) and
+// every host form (extensibility.md §4.2.7) as resolveCoercedCall describes.
 function resolveCoercedCallWith(
   scope: Scope,
   name: string,
-  hostIds: number[],
+  forms: HostCallForm[],
   builtins: boolean,
   op: boolean,
   args: Expr[],
@@ -54454,14 +54488,12 @@ function resolveCoercedCallWith(
   ag: AggCtx,
   params: ParamTypes,
 ): { desc: OperatorDesc } | { node: RExpr; type: ResolvedType } | null {
-  const registry = hostRegistryOf(scope);
-  const sigOf = (id: number): readonly HostSig[] => registry!.functionAt(id).argTypes;
   const chosen = matchCoerced(
     scope,
     name,
-    hostIds,
-    sigOf,
-    registry === null ? null : (id) => genericFunction(registry, id),
+    formIndexes(forms),
+    formSigs(forms),
+    formGens(forms),
     builtins,
     op,
     args,
@@ -54472,29 +54504,12 @@ function resolveCoercedCallWith(
   );
   if (chosen === null) return null;
   if (chosen.builtin !== null) return { desc: chosen.builtin };
-  noteHostCall(params, registry!, chosen.host);
-  if (chosen.call !== null) {
-    return genericHostCallNode(
-      registry!,
-      chosen.host,
-      name,
-      rargs,
-      chosen.call.sigs,
-      chosen.call.result,
-    );
-  }
-  return hostCallNode(registry!, chosen.host, name, rargs, op);
+  return finishHostCall(scope, name, forms[chosen.host]!, rargs, chosen.call, op, params);
 }
 
 // HostGenericOf reads host candidate id's generic function (extensibility.md §4.2.6), or null for a
 // concrete one; a null HostGenericOf (the host aggregates) has none.
 type HostGenericOf = ((id: number) => HostFuncEntry | null) | null;
-
-// genericFunction is HostGenericOf over the registry's functions.
-function genericFunction(reg: HostFunctions, id: number): HostFuncEntry | null {
-  const f = reg.functionAt(id);
-  return f.generic() ? f : null;
-}
 
 // callArgs is the call's arguments as a generic binding reads them.
 function callArgs(args: Expr[], srcs: readonly ArgSource[], tys: readonly ResolvedType[]): CallArg[] {
@@ -54668,7 +54683,7 @@ function mostExactCoerced(
 export function resolveHostLiteralCall(
   scope: Scope,
   name: string,
-  cands: number[] | null,
+  forms: HostCallForm[],
   op: boolean,
   args: Expr[],
   rargs: RExpr[],
@@ -54677,16 +54692,13 @@ export function resolveHostLiteralCall(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } | null {
-  const registry = hostRegistryOf(scope);
-  if (registry === null) return null;
-  const candIds = cands ?? registry.overloads(name, args.length).map((o) => o.id);
-  const sigOf = (id: number): readonly HostSig[] => registry.functionAt(id).argTypes;
+  if (forms.length === 0) return null;
   const m = matchHostLiteral(
     scope,
     name,
-    candIds,
-    sigOf,
-    (id) => genericFunction(registry, id),
+    formIndexes(forms),
+    formSigs(forms),
+    formGens(forms),
     op,
     args,
     rargs,
@@ -54696,11 +54708,7 @@ export function resolveHostLiteralCall(
     params,
   );
   if (m === null) return null;
-  noteHostCall(params, registry, m.id);
-  if (m.call !== null) {
-    return genericHostCallNode(registry, m.id, name, rargs, m.call.sigs, m.call.result);
-  }
-  return hostCallNode(registry, m.id, name, rargs, op);
+  return finishHostCall(scope, name, forms[m.id]!, rargs, m.call, op, params);
 }
 
 // matchHostLiteral is resolveHostLiteralCall's matching over the candidates cands, whose argument
@@ -54819,24 +54827,6 @@ export function scalarFuncNode(
     node: { kind: "scalarFunc", func, args, result, argWidth, immutableCall, volatileCall },
     type: resolvedTypeOf(result),
   };
-}
-
-// resolveHostScalar resolves (name, arg types) against the session's frozen host-function registry
-// (spec/design/extensibility.md §4.2): the whole signature must match a registered function exactly
-// (a container/NULL argument matches none). Returns a "hostFunc" node + its public type, or null (the
-// caller falls through to the coercion pass and 42883).
-function resolveHostScalar(
-  scope: Scope,
-  name: string,
-  rargs: RExpr[],
-  tys: ResolvedType[],
-): { node: RExpr; type: ResolvedType } | null {
-  const registry = hostRegistryOf(scope);
-  if (registry === null) return null;
-  const ids = registry.overloads(name, tys.length).map((o) => o.id);
-  const id = hostExactMatch(registry, ids, tys);
-  if (id === null) return null;
-  return hostCallNode(registry, id, name, rargs, false);
 }
 
 // fixedSlotMatches reports whether a VARIADIC function's FIXED parameter (concat_ws's separator,

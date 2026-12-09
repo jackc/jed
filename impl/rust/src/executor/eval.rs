@@ -86,12 +86,18 @@ impl RExpr {
                 elems,
                 nested,
                 coerce_decimal,
+                widen_float,
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
                 let mut vals = Vec::with_capacity(elems.len());
                 for e in elems {
                     // A decimal[] constructor widens its integer elements (scale 0), as COALESCE.
-                    vals.push(coerce_case(e.eval(row, env, m)?, *coerce_decimal));
+                    let v = coerce_case(e.eval(row, env, m)?, *coerce_decimal);
+                    // A host call's spread f64 elements widen an f32 (extensibility.md §4.2.7).
+                    vals.push(match v {
+                        Value::Float32(f) if *widen_float => Value::Float64(f64::from(f)),
+                        v => v,
+                    });
                 }
                 let out = if *nested {
                     build_nested_array(vals)?

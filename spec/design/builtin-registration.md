@@ -1,7 +1,7 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b, 3a and 3b and §3.4 item 8 built (2026-12-09;
-> step 3b in the Go core, Rust and TypeScript following), the rest not built; D12 (kernels in the
+> **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b, 3a and 3b and §3.4 item 8 built (2026-12-09),
+> the rest not built; D12 (kernels in the
 > environment, definitions in SQL) was decided 2026-12-09 and adds steps D12a and D12b after 3c.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
@@ -203,7 +203,7 @@ so.
    its class's zero and the lane's NULL mask; a registered cast and a host aggregate's step stay
    strict (extensibility.md §4.2, §4.2.4).
 4. **Named parameters, defaults and `VARIADIC`** (`make_interval`, `jsonb_set`, `concat`,
-   `format`). S–M; `VARIADIC "any"` needs item 2. *Built (step 3b, Go;
+   `format`). S–M; `VARIADIC "any"` needs item 2. *Built (step 3b;
    [extensibility.md §4.2.7](extensibility.md)):* `WithParamNames`, `WithDefaults` (constants for
    the trailing parameters) and `WithVariadic` (the last parameter an array slot: `T[]`, `anyarray`,
    `anycompatiblearray`), validated as PostgreSQL's `CREATE FUNCTION` validates them (`42P13`; a
@@ -236,7 +236,7 @@ so.
    typed kernels of item 2's list — step 3c. None migrates in step 3b; step 6 moves them.
 5. **Adapting literals into non-scalar slots** (a bare `'{a,b}'` as `text[]`, a jsonpath literal
    compiled at resolve). Follows from item 2 plus a resolve-time hook (§3.2 item 4). M. *Built (step
-   3b, Go; [extensibility.md §4.2.7](extensibility.md)), the jsonpath compilation excepted:* a bare
+   3b; [extensibility.md §4.2.7](extensibility.md)), the jsonpath compilation excepted:* a bare
    string literal no candidate takes as `text` is read by an array or range slot's input in the
    bare-string-literal retry, as PostgreSQL coerces an unknown literal (`'{1,2}'` into `i64[]`,
    `'[1,5)'` into `int8range`, `VARIADIC '{4,5}'`); a polymorphic container slot leaves it

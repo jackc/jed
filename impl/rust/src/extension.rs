@@ -419,6 +419,15 @@ pub struct HostFunction {
     /// concrete scalar slots and a placeholder elsewhere, and a call's node carries the types its
     /// binding decided.
     pub(crate) generic: Option<Box<crate::executor::GenericSig>>,
+    /// The call notation (builtin-registration.md §3.1 item 4, extensibility.md §4.2.7):
+    /// [`param_names`](Self::param_names) (`None`: none), [`defaults`](Self::defaults) (the trailing
+    /// parameters', validated against their types at registration) and
+    /// [`variadic`](Self::variadic) (the last parameter collects trailing arguments; `var_elem` is
+    /// its element slot, set at registration). Matched by executor/host_call_form.rs.
+    pub(crate) param_names: Option<Vec<String>>,
+    pub(crate) defaults: Vec<Value>,
+    pub(crate) variadic: bool,
+    pub(crate) var_elem: Option<crate::executor::GenSlot>,
 }
 
 /// The kernel a host registered — any shape serves every evaluation (§4.2.1): a single-row kernel
@@ -579,6 +588,10 @@ impl HostFunction {
             ekernel: None,
             declared: 0,
             generic: None,
+            param_names: None,
+            defaults: Vec::new(),
+            variadic: false,
+            var_elem: None,
         }
     }
 
@@ -644,6 +657,42 @@ impl HostFunction {
     pub fn strict(mut self, strict: bool) -> Self {
         self.strict = strict;
         self.declared |= crate::engine_kernel::DECL_STRICT;
+        self
+    }
+
+    /// Name the function's parameters, one name per parameter in order. A call may then pass
+    /// arguments by name in PostgreSQL's named notation, `f(a => 1, b => 2)`, or mix positional and
+    /// named arguments, `f(1, b => 2)`, positional ones first. A name is matched exactly against the
+    /// call's (case-folded) identifier, so a name callable unquoted is lower case. An empty name
+    /// leaves its parameter unnamed: it can be passed by position only. Registering a different
+    /// number of names than parameters, or one name twice, fails with SQLSTATE `42P13`.
+    pub fn param_names(mut self, names: &[&str]) -> Self {
+        self.param_names = Some(names.iter().map(|n| n.to_string()).collect());
+        self
+    }
+
+    /// Give the last `values.len()` parameters default values: a call may omit those arguments,
+    /// trailing positional ones or named ones, and the kernel receives the default in their place.
+    /// `values[i]` is the default of parameter `params - values.len() + i`, so only trailing
+    /// parameters have defaults, as PostgreSQL requires. A default is a constant of its parameter's
+    /// type (a [`Value::Null`] is that type's NULL); one of another type fails at registration with
+    /// SQLSTATE `42804`, more defaults than parameters with `42P13`, and a default for a family or
+    /// polymorphic parameter, whose type only a call decides, with `0A000`. When two functions of a
+    /// name both match a call through defaults, the call is ambiguous (`42725`), as in PostgreSQL.
+    pub fn defaults(mut self, values: Vec<Value>) -> Self {
+        self.defaults = values;
+        self
+    }
+
+    /// Mark the last parameter VARIADIC, as PostgreSQL's VARIADIC: the parameter is an array
+    /// (`T[]`, `anyarray` or `anycompatiblearray`), and a call passes it either as one or more
+    /// trailing arguments of its element type, which the engine collects into an array of their
+    /// bound element type — `f(1, 2, 3)` — or, with the VARIADIC keyword before the last argument,
+    /// as an array directly — `f(VARIADIC ARRAY[1, 2, 3])`. A VARIADIC parameter that is not an
+    /// array, or a function with no parameter, fails at registration with SQLSTATE `42P13`. A call
+    /// in named notation does not reach a variadic function.
+    pub fn variadic(mut self) -> Self {
+        self.variadic = true;
         self
     }
 
@@ -996,6 +1045,15 @@ impl HostFunction {
         }
         m.charge(self.size_charge(args));
         m.guard()
+    }
+
+    /// Whether a call of `n` positional arguments may reach the function: its parameter count,
+    /// fewer down to the defaults, or, for a variadic function, more (extensibility.md §4.2.7).
+    pub(crate) fn takes_arg_count(&self, n: usize) -> bool {
+        let arity = self.arg_types.len();
+        n == arity
+            || (n < arity && n + self.defaults.len() >= arity)
+            || (self.variadic && n >= arity)
     }
 
     /// Whether this function's signature matches `arg_tys` exactly (arity + per-position type).
@@ -1402,6 +1460,8 @@ impl ExtensionRegistry {
                 &mut f, &kernel,
             )?);
         }
+        // The call notation: names, defaults and VARIADIC (extensibility.md §4.2.7).
+        crate::executor::resolve_call_notation(&self.hosts, &mut f)?;
         // One kind per name (builtin-registration.md D10): whether a call is an aggregate, window
         // or set-returning function is decided from its name alone (extensibility.md §4.2.3).
         self.check_name_kind("host function", &f.name, crate::executor::FuncKind::Scalar)?;
@@ -1484,18 +1544,24 @@ impl ExtensionRegistry {
             .position(|f| f.name == name && f.signature_matches(arg_tys))
     }
 
-    /// Every registered function with this name and arity, with its id, in registration order —
-    /// the host candidates of the argument-coercion pass (spec/design/arg-coercion.md §4.2).
-    pub(crate) fn overloads<'a>(
-        &'a self,
-        name: &'a str,
-        arity: usize,
-    ) -> impl Iterator<Item = (usize, &'a HostFunction)> + 'a {
+    /// Whether a registered function of this name may take a call of `n` arguments: its parameter
+    /// count, or fewer down to its defaults, or more into its variadic parameter (extensibility.md
+    /// §4.2.7) — a host candidate of the argument-coercion pass (spec/design/arg-coercion.md §4.2).
+    pub(crate) fn takes_call(&self, name: &str, n: usize) -> bool {
         self.functions
             .iter()
-            .enumerate()
-            .filter(move |(_, f)| f.name == name && f.arg_types.len() == arity)
-            .map(|(id, f)| (id, f.as_ref()))
+            .any(|f| f.name == name && f.takes_arg_count(n))
+    }
+
+    /// The number of registered functions (ids are `0..len`).
+    pub(crate) fn function_count(&self) -> usize {
+        self.functions.len()
+    }
+
+    /// Whether a variadic host function of this name exists, which the VARIADIC keyword may call
+    /// (extensibility.md §4.2.7).
+    pub(crate) fn has_variadic(&self, name: &str) -> bool {
+        self.functions.iter().any(|f| f.name == name && f.variadic)
     }
 
     /// The registered function at `id` (an index returned by [`resolve`](Self::resolve); stable for
@@ -1507,8 +1573,9 @@ impl ExtensionRegistry {
     /// Whether a host function of this name and arity declares a collatable result (collation.md
     /// §1 "Function results": its call carries its arguments' collation).
     pub(crate) fn function_result_collatable(&self, name: &str, arity: usize) -> bool {
-        self.overloads(name, arity)
-            .any(|(_, f)| crate::executor::result_may_collate(f))
+        self.functions.iter().any(|f| {
+            f.name == name && f.takes_arg_count(arity) && crate::executor::result_may_collate(f)
+        })
     }
 
     /// [`function_result_collatable`](Self::function_result_collatable) for the host aggregates.
