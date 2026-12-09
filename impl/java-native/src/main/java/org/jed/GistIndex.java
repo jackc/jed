@@ -9,8 +9,9 @@ final class GistIndex {
     private GistIndex() {}
     static void validateType(SqlType type) {
         switch (type.kind()) {
-            case RANGE, I16, I32, I64, BOOLEAN, UUID, DATE, TIMESTAMP, TIMESTAMPTZ -> { }
-            case TEXT, BYTEA, DECIMAL, INTERVAL -> throw new SqlException("0A000", "GiST operator class is not supported for " + type);
+            // The scalar = opclass admits every class with a constant key width (layout-classes.md §3).
+            case RANGE, I16, I32, I64, F32, F64, INTERVAL, BOOLEAN, UUID, DATE, TIMESTAMP, TIMESTAMPTZ -> { }
+            case TEXT, BYTEA, DECIMAL -> throw new SqlException("0A000", "GiST operator class is not supported for " + type);
             default -> throw new SqlException("42704", "type has no default GiST operator class: " + type);
         }
     }
