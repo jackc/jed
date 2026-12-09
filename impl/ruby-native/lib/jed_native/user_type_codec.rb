@@ -159,7 +159,12 @@ module JedNative
       base, tm = erase_domain_decl(d[:base], dtypes) ||
                  [d[:base], { precision: d[:precision], scale: d[:scale], varchar_len: d[:varchar_len],
                               temporal: d[:temporal] }]
-      return ["#{base}[]", tm] if element
+      if element
+        # An array of a domain over a host type stays a host stand-in (its element class and typmod).
+        return [HostStandIn.make("#{base}[]", base.host), tm] if base.is_a?(HostStandIn)
+
+        return ["#{base}[]", tm]
+      end
 
       [base, tm]
     end
