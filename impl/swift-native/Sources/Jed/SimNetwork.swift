@@ -136,8 +136,13 @@ fileprivate final class SimStreamEnd: PageTransport, ServiceReaderLifetime, @unc
         guard let network else { throw JedError("08006", "simulated network ended") }
         network.condition.lock(); defer { network.condition.unlock() }
         guard !closed, !eof, let peer else { throw JedError("08006", "simulated connection is closed") }
-        network.frames += 1
-        if network.disconnectAt > 0 && network.frames == network.disconnectAt {
+        // A page read and its reply are not counted: which pages a client
+        // fetches depends on what its buffer pool holds, which is each core's
+        // own (simulation-testing.md, S8 Faults). A frame is length u32 ‖
+        // code u8 ‖ …; read_pages is 0x03 and its pages reply 0x43.
+        let pageRead = bytes.count > 4 && (bytes[4] == 0x03 || bytes[4] == 0x43)
+        if !pageRead { network.frames += 1 }
+        if !pageRead && network.disconnectAt > 0 && network.frames == network.disconnectAt {
             network.disconnected = true; dropLocked(); network.condition.broadcast()
             throw JedError("08006", "simulated connection dropped")
         }

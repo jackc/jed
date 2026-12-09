@@ -305,7 +305,9 @@ private final class PageServiceOwnerConnection: @unchecked Sendable {
             reads[pin.selected.meta.txid, default: []].append(pin)
             try send(frame.request, .readBegun(pin.reply))
         case .readPages(let txid, let indices):
-            if revoked == txid { revoked = nil; throw JedError("25P03", "idle write transaction was revoked") }
+            // A read pin on the txid serves the read; only a read naming the revoked
+            // write pin's txid alone reports the revocation (README §3.5).
+            if reads[txid] == nil, revoked == txid { revoked = nil; throw JedError("25P03", "idle write transaction was revoked") }
             let selected = reads[txid]?.first?.selected ?? (writer?.selected.meta.txid == txid ? writer?.selected : nil)
             guard let selected, !indices.isEmpty,
                   indices.count <= PageServiceProtocol.readLimit(pageSize: selected.meta.pageSize),

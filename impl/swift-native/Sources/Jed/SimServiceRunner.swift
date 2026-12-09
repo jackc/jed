@@ -187,6 +187,11 @@ extension SimRunner {
         }
         return nil
     }
+    func resolvedPastMaintenance(_ domain: Domain, base: UInt64, now: UInt64) throws -> Bool {
+        guard service, domain.name == "main", networkDisconnected, now == base + 2,
+              roleName(domain) == "client", let owner = ownerProcess(domain) else { return false }
+        return try handle(domain, process: owner).version == now
+    }
     func serviceCommitted(_ domain: Domain, base: UInt64, now: UInt64, digest: String, client: Bool) throws {
         guard service, client else { return }
         if let before = freeList(domain, version: base), let after = freeList(domain, version: now), !after.isSubset(of: before) {

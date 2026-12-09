@@ -84,7 +84,13 @@ extension SimRunner {
             (service ? ",\"role\":" + SimText.quote(roles["main"]!) : ""))
         let quiet = sessions.isEmpty && !service && currentFault == nil
         for domain in orderedDomains where active.pins[domain.name] != nil {
-            let base = domain.version, now = versions[domain.name]!
+            let base = domain.version
+            var now = versions[domain.name]!
+            // A client commit whose acknowledgement a disconnect dropped resolves
+            // after reconnecting at the owner's maintenance commit (base + 2): the
+            // commit published base + 1, and serviceCommitted adds the maintenance
+            // version to the history, as when the acknowledgement arrives.
+            if try resolvedPastMaintenance(domain, base: base, now: now) { now = base + 1 }
             if now == domain.version {
                 if let value = before[domain.name], value != domain.digest { throw SimViolation("commit omitted changes to \(domain.name)") }
                 continue

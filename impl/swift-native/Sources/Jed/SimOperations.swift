@@ -87,10 +87,12 @@ extension SimRunner {
         emit("backup", field + ",\"version\":\(facts.version),\"digest\":\(SimText.quote(actual)),\"live\":\(facts.livePages),\"pages\":\(facts.pageCount),\"free\":\(facts.freePages.count),\"image\":\(SimText.quote(SimText.hex(SimText.hash(bytes.prefix(Int(facts.pageCount) * pageSize)))))")
     }
     func inspectionDatabase(_ bytes: [UInt8], credential: Credential?, environment: Environment) throws -> Database {
-        let storage = try StorageDomain.open(store: SimText.store(bytes), catalogID: Database.allocateCatalogID(),
-            credential: credential, readOnly: true, collatedKey: { try environment.unicode.key($0, collation: $1) },
-            collationVerdict: { try CatalogEnvironment.verdict($0, environment: environment) },
-            validateCatalog: { try CatalogEnvironment.validate($0, environment: environment) })
+        let storage = try HostScope.with(environment) {
+            try StorageDomain.open(store: SimText.store(bytes), catalogID: Database.allocateCatalogID(),
+                credential: credential, readOnly: true, collatedKey: { try environment.unicode.key($0, collation: $1) },
+                collationVerdict: { try CatalogEnvironment.verdict($0, environment: environment) },
+                validateCatalog: { try CatalogEnvironment.validate($0, environment: environment) })
+        }
         return Database(core: DatabaseCore(storage: storage), environment: environment)
     }
     func closeAllClean() throws {
@@ -143,7 +145,9 @@ extension SimRunner {
     }
     /// Oracle-only environment keeps entropy/opening ordinals untouched.
     func inspectionEnvironment() -> Environment {
-        var builder = Environment.builder(); builder.setRandomSource(random); builder.setClockSource(clock); return builder.build()
+        var builder = Environment.builder(); builder.setRandomSource(random); builder.setClockSource(clock)
+        try! JedInetExtension.register(&builder); try! JedLayoutsExtension.register(&builder)
+        return builder.build()
     }
     func replay(_ kind: String) throws {
         filesystem.beginStep(UInt64(stepIndex)); try closeAllClean()

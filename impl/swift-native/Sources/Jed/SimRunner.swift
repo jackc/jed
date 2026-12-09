@@ -78,6 +78,9 @@ internal final class SimRunner {
     }
     func environment(_ process: Int) -> Environment {
         var builder = Environment.builder(); builder.setRandomSource(random); builder.setClockSource(clock)
+        // Every simulated opening registers the inet and layouts extensions
+        // (simulation-testing.md `host_inet` / `host_layouts` / `bool` knobs).
+        try! JedInetExtension.register(&builder); try! JedLayoutsExtension.register(&builder)
         if encrypted { builder.useInsecureKeyEntropy(seed: SimDecision.value(seed: seed, lane: 14, step: openings, offset: UInt64(process))) }
         openings &+= 1; return builder.build()
     }
@@ -96,6 +99,10 @@ internal final class SimRunner {
         try created.close()
     }
     func openFile(_ domain: Domain, environment: Environment) throws -> Database {
+        // As Database.open does: the catalog's host types resolve against this registry.
+        try HostScope.with(environment) { try openFileScoped(domain, environment: environment) }
+    }
+    private func openFileScoped(_ domain: Domain, environment: Environment) throws -> Database {
         let options = OpenOptions(environment: environment, cacheBytes: cacheBytes, maxStorageBytes: storageLimit,
             credential: Self.credential(domain.key), locking: .none, synchronous: !relaxed, flushIntervalMilliseconds: flushInterval, scratchEncryption: encrypted ? .on : .automatic)
         let opened: Database

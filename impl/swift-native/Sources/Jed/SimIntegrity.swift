@@ -11,7 +11,12 @@ internal enum SimIntegrity {
         let pointerKinds: [String: [UInt32]]
     }
 
+    /// The image's host types resolve against the simulated opening's registry
+    /// (inet and layouts), as every core's checker reads them.
     static func image(bytes: [UInt8], credential: Credential?, environment: Environment) throws -> Image {
+        try HostScope.with(environment) { try imageScoped(bytes: bytes, credential: credential, environment: environment) }
+    }
+    private static func imageScoped(bytes: [UInt8], credential: Credential?, environment: Environment) throws -> Image {
         let copy = MemoryBlockStore()
         try copy.write(at: 0, bytes: bytes)
         let storage = try StorageDomain.open(store: copy, catalogID: 0, credential: credential, readOnly: true,
