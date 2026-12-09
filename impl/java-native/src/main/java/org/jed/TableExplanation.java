@@ -83,7 +83,7 @@ final class TableExplanation {
             }
             int touched = 0; boolean[] columns = resolver.touched(); for (int c = 0; c < Math.min(columns.length, table.columns().size()); c++) if (columns[c]) touched++;
             if (touched != 0) detail += "; touched=" + touched;
-            if (!query.order().isEmpty() && !sort) detail += orderedIndex == null ? "; ordered: pk ordered" + (reverse ? " (reverse)" : "") : "; ordered: index order: " + orderedIndex.name();
+            if (!query.order().isEmpty() && !sort) detail += orderedIndex == null ? "; ordered: pk ordered" + (reverse ? " (reverse)" : "") : "; ordered: index order: " + orderedIndex.name() + (reverse ? " (reverse)" : "");
             boolean contradiction = resolver.provenContradiction(query.where());
             long filtered = Math.min(scanRows, statistics.rows(query.where(), n, unique));
             if (contradiction) { scanRows = 0; filtered = 0; pages = 0; extra = 0; pointFetches = 0; }

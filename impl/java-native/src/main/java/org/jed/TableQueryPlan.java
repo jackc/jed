@@ -162,8 +162,10 @@ final class TableQueryPlan implements QueryPlan {
                 }
             } catch (IOException failure) { throw Engine.storageError(failure); }
         }
-        storageOrder = forceStorage; reverse = reversed;
+        storageOrder = forceStorage;
         orderedIndex = !hostAttachment && !elided && !orders.isEmpty() && !distinct && distinctOn == null ? orderIndex(orderedSyntax) : null;
+        // indexes.md §11.1: an ORDER BY inverting every element walks the index backward.
+        reverse = reversed || orderedIndex != null && walkDirection(orderedIndex, orderedSyntax) < 0;
         elided |= orderedIndex != null;
         sort = distinctOn != null || distinct && (orders.isEmpty() || !elided) || !orders.isEmpty() && !elided;
         if (environment != null) environment.viewTable(table, resolver.touched());
@@ -179,17 +181,37 @@ final class TableQueryPlan implements QueryPlan {
     private Engine.Index orderIndex(List<SqlParser.Expr> syntax) {
         for (int key : table.primaryKey()) if (table.columns().get(key).type().kind() == SqlType.Kind.DECIMAL || Encoding.fixedWidth(table.columns().get(key).type()) == 0) return null;
         return table.indexes().stream().filter(index -> {
-            if (!StoredDefinitions.parsed(index) || index.kind() != 0 || index.keys().size() != orders.size() || !CollationCompatibility.index(index, environment.meter()) || (!IndexDependencies.matches(index.timezoneDependencies(), environment.meter().environment()) || !HostDependencies.matches(index.hostDependencies(), environment.meter().environment()))) return false;
-            for (int i = 0; i < orders.size(); i++) {
-                Engine.IndexKey key = index.keys().get(i); SqlParser.Order order = orders.get(i);
-                if (key.column() < 0 || !(syntax.get(i) instanceof SqlParser.Name name) || !name.parts().getLast().equals(sourceNames.get(key.column())) || order.descending() != key.descending() || (order.nullsFirst() == null ? order.descending() : order.nullsFirst()) != key.nullsFirst() || !orderKeys.get(i).collation().require().equals(key.collation())) return false;
-            }
+            if (!StoredDefinitions.parsed(index) || index.kind() != 0 || !CollationCompatibility.index(index, environment.meter()) || (!IndexDependencies.matches(index.timezoneDependencies(), environment.meter().environment()) || !HostDependencies.matches(index.hostDependencies(), environment.meter().environment()))) return false;
+            if (walkDirection(index, syntax) == 0) return false;
             if (index.predicate() != null && !PredicateImplication.implies(predicateSyntax, index.predicate(), table, sourceAlias, environment)) return false;
             return orderCost(index) != Long.MAX_VALUE;
         }).min((a,b) -> {
             int cost = Long.compare(orderCost(a), orderCost(b));
             return cost != 0 ? cost : java.util.Arrays.compareUnsigned(SqlText.encode(a.name()), SqlText.encode(b.name()));
         }).orElse(null);
+    }
+    /**
+     * 1 when the ORDER BY matches every index element's declared order, -1 when it inverts every one
+     * (direction and NULL placement, indexes.md §11.1), else 0. Keys past the elements must be a
+     * leading ASC prefix of the PK columns, the walk's own tie-break.
+     */
+    private int walkDirection(Engine.Index index, List<SqlParser.Expr> syntax) {
+        int elements = index.keys().size();
+        if (orders.size() < elements || orders.size() > elements + table.primaryKey().length) return 0;
+        boolean forward = true, backward = true;
+        for (int i = 0; i < elements; i++) {
+            Engine.IndexKey key = index.keys().get(i); SqlParser.Order order = orders.get(i);
+            if (key.column() < 0 || !(syntax.get(i) instanceof SqlParser.Name name) || !name.parts().getLast().equals(sourceNames.get(key.column())) || !orderKeys.get(i).collation().require().equals(key.collation())) return 0;
+            boolean nullsFirst = order.nullsFirst() == null ? order.descending() : order.nullsFirst();
+            forward &= order.descending() == key.descending() && nullsFirst == key.nullsFirst();
+            backward &= order.descending() != key.descending() && nullsFirst != key.nullsFirst();
+        }
+        for (int i = elements; i < orders.size(); i++) {
+            int column = table.primaryKey()[i - elements]; SqlParser.Order order = orders.get(i);
+            if (order.descending() || !(syntax.get(i) instanceof SqlParser.Name name) || !name.parts().getLast().equals(sourceNames.get(column))
+                || !orderKeys.get(i).collation().require().equals(table.columns().get(column).collation())) return 0;
+        }
+        return forward ? 1 : backward ? -1 : 0;
     }
     private long orderCost(Engine.Index index) {
         try {

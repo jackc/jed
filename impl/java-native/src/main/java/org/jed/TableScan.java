@@ -93,7 +93,7 @@ final class TableScan implements AutoCloseable {
             indexBound = IndexAccess.find(table, names, alias == null ? table.name() : alias, predicate, constants, meter, orderedIndex, allowPartialFull);
             if (indexBound == null) indexBound = new IndexAccess.Bound(orderedIndex, List.of(new IndexAccess.Range(new byte[0], null)), 0, table.rows().size());
             // Ordered LIMIT walks account external values only for rows actually fetched.
-            ginTouched = touched;
+            ginTouched = touched; orderedWalk = true;
             return;
         }
         List<ScalarPlan.Expression> key = TableQueryPlan.point(predicate, table, names, alias == null ? table.name() : alias, constants);
@@ -357,6 +357,7 @@ final class TableScan implements AutoCloseable {
             }
             done = true; return null;
         }
+        if (indexBound != null && reverse && orderedWalk) return backwardIndexEntry();
         if (indexBound != null) {
             while (indexAt < indexBound.ranges().size()) {
                 IndexAccess.Range range = indexBound.ranges().get(reverse ? indexBound.ranges().size() - indexAt - 1 : indexAt);
@@ -382,6 +383,44 @@ final class TableScan implements AutoCloseable {
         done = true;
         return table.rows().getEntry(point);
     }
+    private boolean orderedWalk;
+    private PersistentTree.Cursor groupCursor;
+    private PersistentTree.Entry groupNext;
+    /**
+     * indexes.md §11.1: backward over tie groups (equal key bytes before the storage-key suffix),
+     * forward within each, so ties still break PK-ascending; ranges are taken high to low.
+     */
+    private PersistentTree.Entry backwardIndexEntry() throws IOException {
+        PersistentTree entries = indexBound.index().entries();
+        while (indexAt < indexBound.ranges().size()) {
+            IndexAccess.Range range = indexBound.ranges().get(indexBound.ranges().size() - indexAt - 1);
+            if (indexCursor == null && groupCursor == null) {
+                if (!prepass) { meter.charge(entries.rangePageCount(range.lower(), true, range.upper(), false) * Costs.PAGE_READ); meter.guard(); }
+                groupCursor = entries.reverseCursor(range.lower(), true, range.upper(), false);
+                groupNext = groupCursor.next();
+            }
+            if (indexCursor != null) {
+                PersistentTree.Entry entry = indexCursor.next();
+                if (entry != null) {
+                    byte[] rowKey = IndexKeyReader.primaryKey(entry.key(), indexBound.index().keys());
+                    if (!prepass) { meter.charge(table.rows().pointPageCount(rowKey) * Costs.PAGE_READ + Costs.INDEX_FETCH); meter.guard(); }
+                    PersistentTree.Entry row = table.rows().getEntry(rowKey);
+                    if (row != null && ginTouched != null) charge(row, ginTouched, meter);
+                    return row;
+                }
+                indexCursor.close(); indexCursor = null;
+            }
+            if (groupNext == null) { groupCursor.close(); groupCursor = null; indexAt++; continue; }
+            PersistentTree.Entry high = groupNext;
+            byte[] prefix = groupPrefix(high.key());
+            do groupNext = groupCursor.next(); while (groupNext != null && Arrays.equals(groupPrefix(groupNext.key()), prefix));
+            indexCursor = entries.cursor(prefix, true, high.key(), true);
+        }
+        done = true; return null;
+    }
+    private byte[] groupPrefix(byte[] key) {
+        return Arrays.copyOf(key, key.length - IndexKeyReader.primaryKey(key, indexBound.index().keys()).length);
+    }
     static boolean keyCompatible(SqlType source, SqlType target) {
         return source.kind() == target.kind() || (source.isInteger() || source.kind() == SqlType.Kind.DECIMAL) && (target.isInteger() || target.kind() == SqlType.Kind.DECIMAL);
     }
@@ -399,5 +438,5 @@ final class TableScan implements AutoCloseable {
         try { ScalarPlan.Expression result = resolver.resolve(value, value instanceof SqlParser.Parameter ? null : type); return value instanceof SqlParser.Parameter && result.type() == SqlType.UNKNOWN ? resolver.resolve(value, type) : result; }
         catch (SqlException error) { if (value instanceof SqlParser.Name && (error.sqlState().equals("42703") || error.sqlState().equals("42P01"))) return null; throw error; }
     }
-    @Override public void close() { done = true; if (cursor != null) cursor.close(); if (indexCursor != null) indexCursor.close(); if (ginCandidates != null) { ginCandidates.close(); ginCandidates = null; ginKeys = null; } }
+    @Override public void close() { done = true; if (cursor != null) cursor.close(); if (indexCursor != null) indexCursor.close(); if (groupCursor != null) { groupCursor.close(); groupCursor = null; } if (ginCandidates != null) { ginCandidates.close(); ginCandidates = null; ginKeys = null; } }
 }
