@@ -4641,10 +4641,36 @@ def table_statistics(table)
   table[:statistics] || (table[:term_statistics_columns] || []).map { |c| term_column_statistics(table, c) }
 end
 
-# The GIN-admitted array element types (gin.md §3); with jsonb, the term-eligible column types.
-GIN_ELEMENT_TYPES = %w[i16 i32 i64 boolean uuid date time timestamp timestamptz f32 f64 interval text bytea
-                       decimal].freeze
-def term_eligible?(type) = type == "jsonb" || GIN_ELEMENT_TYPES.include?(array_elem(type))
+# The GIN-admitted array element types (gin.md §1, §3): every key scalar, jsonb, an enum, a keyable
+# composite, and a host element of any class — which a decoded catalog has erased to its class's type
+# (erase_host_member), so a generic bytes(n) is admitted too. With jsonb, the term-eligible column
+# types (statistics.md §4.5).
+GIN_ELEMENT_TYPES = %w[i16 i32 i64 boolean uuid date time timestamp timestamptz f32 f64 interval text bpchar
+                       bytea decimal jsonb].freeze
+def gin_element_admitted?(elem)
+  return false if elem.nil?
+  return true if GIN_ELEMENT_TYPES.include?(elem) || bytes_n_width(elem) || enum_labels(elem)
+
+  (fields = composite_fields(elem)) ? fields.all? { |f| key_member?(f) } : false
+end
+
+# Whether a composite field is a key type (composite.md §6, encoding.md §2.15): a key scalar (not json,
+# jsonb or jsonpath), a range, an enum, a scalar- or enum-element array, a keyable composite, or a
+# comparable host type.
+def key_member?(field)
+  return field[:host][:kind] != HOST_KIND_NOT_COMPARABLE if field[:host]
+
+  type = field[:type]
+  return key_scalar?(array_elem(type)) if array_elem(type)
+  return true if range_elem(type)
+
+  (fields = composite_fields(type)) ? fields.all? { |f| key_member?(f) } : key_scalar?(type)
+end
+
+# A scalar (or enum) with a key encoding: every one but json, jsonb and jsonpath.
+def key_scalar?(type) = !composite_fields(type) && !%w[json jsonb jsonpath].include?(type)
+
+def term_eligible?(type) = type == "jsonb" || gin_element_admitted?(array_elem(type))
 
 # One value's GIN term set (gin.md §4): distinct terms in ascending byte order; NULL has none.
 def gin_value_terms(type, value)
@@ -7968,6 +7994,7 @@ def decode_catalog(entries)
   views = []
   statistics = []
   expected = {}
+  stats_entries = []
   states = {}
   database = false
   whole = lambda do |what, buf, pos|
@@ -8021,9 +8048,9 @@ def decode_catalog(entries)
       ordinal = suffix.byteslice(3, 2)
       raise "a statistics summary's item_ordinal is not 0" if kind.zero? && ordinal != u16(0)
 
-      buf = [kind].pack("C") + named + column + (kind.zero? ? "".b : ordinal) + body
-      pos = decode_statistics_entry(buf, 0, tables, statistics, expected)
-      whole.call("statistics", buf, pos)
+      # Decoded once every column's type is erased (below): a host or domain column's statistics
+      # values are its class's (base type's) values.
+      stats_entries << ([kind].pack("C") + named + column + (kind.zero? ? "".b : ordinal) + body)
     when CAT_VIEW
       buf = named + body
       v, pos = decode_view_entry(buf, 0)
@@ -8083,6 +8110,10 @@ def decode_catalog(entries)
   end
   tables.each do |t|
     t[:columns] = t[:columns].map(&erase)
+  end
+  stats_entries.each do |buf|
+    pos = decode_statistics_entry(buf, 0, tables, statistics, expected)
+    whole.call("statistics", buf, pos)
   end
 
   # Every table definition has exactly one state entry, and the reverse.
@@ -8165,7 +8196,23 @@ def decode_decimal_body(buf, pos)
 end
 
 # Reconstruct a value from the P(v) content gathered from its overflow chain (large-values.md §12).
+# An array, range or composite — spillable like the other variable-width types (format.md *Column
+# classes*) — has its value body as its payload, which must be wholly consumed.
 def value_from_payload(type, payload)
+  container = if (elem = array_elem(type))
+                ->(buf) { decode_array_body(elem, buf, 0) }
+              elsif (relem = range_elem(type))
+                ->(buf) { decode_range_body(relem, buf, 0) }
+              elsif (fields = composite_fields(type))
+                ->(buf) { decode_composite_body(fields, buf, 0) }
+              end
+  if container
+    value, pos = container.call(payload)
+    raise "a #{type} payload has #{payload.bytesize - pos} trailing byte(s)" unless pos == payload.bytesize
+
+    return value
+  end
+
   case type
   when "text", "bpchar" then payload.dup.force_encoding("UTF-8")
   when "bytea" then payload.dup.force_encoding("ASCII-8BIT")
