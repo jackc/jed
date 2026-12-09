@@ -1930,7 +1930,28 @@ exprNodesIO r = go
         l <- go lo
         h <- go hi
         pure (3 + (if neg then 1 else 0) + 2 * ns + l + h)
+      -- a quantified comparison counts one more per element the estimator knows (estimator.md §8.2)
+      Quantified _ subj _ (Just arr) Nothing -> do
+        ns <- go subj
+        na <- go arr
+        k <- knownElements arr
+        pure (1 + ns + na + k)
       e -> (1 +) . sum <$> mapM go (children e)
+    knownElements arr = case unwrap arr of
+      ArrayCtor es Nothing -> pure (fromIntegral (length es))
+      Param i
+        | i >= 1 && i <= length (rArgs r) ->
+            let v = rArgs r !! (i - 1)
+             in pure (if tKind (vType v) == KArray && not (isNull v) then fromIntegral (length (arrElems (arrOf v))) else 0)
+        | otherwise -> pure 0
+      e | constantShape e -> case rMeter r of
+            Just m -> do
+              res <- try (unmetered m (resolve r e Nothing))
+              pure $ case (res :: Either SqlError Expression) of
+                Right x | Just v <- exFolded x, tKind (vType v) == KArray, not (isNull v) -> fromIntegral (length (arrElems (arrOf v)))
+                _ -> 0
+            Nothing -> pure 0
+      _ -> pure 0
     folds e = case rMeter r of
       Nothing -> pure (foldsToConstant e)
       Just m -> do

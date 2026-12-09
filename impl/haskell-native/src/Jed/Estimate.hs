@@ -827,7 +827,10 @@ opNodes e = case exFolded e of
           let arrNodes = case (exFolded arr, exNode arr) of
                 (Nothing, NLeaf) | exConstant arr -> 1
                 _ -> opNodes arr
-           in 1 + opNodes (head os) + arrNodes + maybe 0 (\v -> if isNull v then 0 else fromIntegral (length (arrElems (arrOf v)))) (literalValueOf arr)
+              known = case (exFolded arr, exNode arr) of
+                (Nothing, NAdmitted "array" es) | not (any (\x -> tKind (exType x) == KArray) es) -> fromIntegral (length es)
+                _ -> maybe 0 (\v -> if isNull v then 0 else fromIntegral (length (arrElems (arrOf v)))) (literalValueOf arr)
+           in 1 + opNodes (head os) + arrNodes + known
     NCall _ os -> 1 + sum (map opNodes os)
     NSub _ _ os -> 1 + sum (map opNodes os)
     NInSub _ s _ -> 1 + opNodes s
