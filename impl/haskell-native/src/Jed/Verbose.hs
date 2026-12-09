@@ -63,6 +63,7 @@ binaryCalls = ["like", "not like", "ilike", "not ilike", "~", "~*", "!~", "!~*",
 -- | A function's kernel name where it differs from the spelling written (substring → substr).
 callName :: String -> String
 callName n = case n of
+  _ | take 5 n == "host:" -> drop 5 n
   "substring" -> "substr"
   "position" -> "strpos"
   _ -> n

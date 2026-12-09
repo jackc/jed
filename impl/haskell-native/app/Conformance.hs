@@ -12,6 +12,8 @@ import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe, isJust)
 import Jed.Engine
 import Jed.Env
+import Jed.Host (emptyRegistry)
+import Jed.HostExt.Inet (inetRegistry)
 import Jed.Error
 import Jed.Render
 import Jed.Session
@@ -150,7 +152,10 @@ buildEnvironment file fds = do
         files = map trim (splitComma (drop 1 rest))
     table <- compiledFor root files
     pure (trim name, ucaCollation (trim name) table)
-  pure emptyEnvironment {envTimeZones = tzs, envCollations = colls}
+  -- `# load-extension: inet` registers the example host extension (conformance.md §1)
+  let exts = [trim v | (k, v) <- fds, k == "load-extension"]
+      host = if "inet" `elem` exts then inetRegistry else emptyRegistry
+  pure emptyEnvironment {envTimeZones = tzs, envCollations = colls, envHost = host}
   where
     splitComma t = case break (== ',') t of
       (a, _ : more) -> a : splitComma more

@@ -29,6 +29,8 @@ library
     hs-source-dirs:   src
     exposed-modules:
         Jed.Error
+        Jed.Host
+        Jed.HostExt.Inet
         Jed.Utf8
         Jed.Verbose
         Jed.Lexer

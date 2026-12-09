@@ -72,6 +72,7 @@ import Jed.Value
 import Jed.Verbose (spell, spellBinary)
 import Jed.Collation
 import Jed.Env
+import Jed.Host
 import Jed.Zone (utcZone)
 import qualified Data.ByteString as B
 import Jed.JsonTypes
@@ -432,6 +433,10 @@ literal r k text context = case k of
       Just t | isFloat t -> constExpr <$> castValue Nothing (vDec d) t
       _ -> pure (constExpr (vDec d))
   LString -> case context of
+    -- an untyped string literal in a host-type context reads through the type's input (host-types.md §5.1)
+    Just t | Just h <- hostInfo t -> case hiInput h text of
+      Right b -> pure (constExpr (Value t (DBytes b)))
+      Left (c, msg) -> throwIO (sqlError c msg)
     Just t | tKind t == KDate && isClockDate text -> pure (dateLiteralExpr text)
     Just t | tKind t `elem` [KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval, KJson, KJsonb, KJsonpath, KArray, KRange, KComposite, KEnum] ->
       constExpr <$> literalValue (rMeter r) text t
@@ -806,7 +811,7 @@ castTo r value target =
             | tKind target == KBool && isIntegerLit value = Just tI32
             | otherwise = Nothing
       operand <- resolve r value inputContext
-      if isNullLit value
+      if isHost target || isHost (exType operand) then hostCastExpr r value operand target else if isNullLit value
         then do
           let v = nullOf target
           if tKind target `elem` [KArray, KRange, KText, KJsonpath] || isComposite target
@@ -1870,6 +1875,64 @@ nonTrappingCalls =
 
 -- | Fold an admitted node whose operands are fold-domain constants, then drop a constant AND/OR
 -- operand that cannot change the value. A failing evaluation leaves the node as written.
+-- | The environment's host registry (host-types.md).
+hostRegistry :: Resolver -> HostRegistry
+hostRegistry r = maybe emptyRegistry (envHost . mEnv) (rMeter r)
+
+-- | A host function call node (extensibility.md §4.2): it charges the declared cost and guards,
+-- evaluates every argument, yields NULL for a NULL one, then runs the kernel.
+hostCall :: Resolver -> HostFunc -> [Expression] -> IO Expression
+hostCall r f args = foldWith r (mkExpr (hfResult f) run) {exNode = NCall ("host:" ++ hfName f) args}
+  where
+    run m = do
+      chargeN m (fromIntegral (hfCost f))
+      vs <- mapM (\a -> exRun a m) args
+      if any isNull vs
+        then pure (nullOf (hfResult f))
+        else case hfKernel f vs of
+          Right v -> pure v
+          Left (c, msg) -> throwIO (sqlError c msg)
+
+-- | A cast to or from a host type (host-types.md §5): identity, a registered cast, the I/O casts
+-- through text, else 42804 to a host type and 0A000 from one.
+hostCastExpr :: Resolver -> Expr -> Expression -> SqlType -> IO Expression
+hostCastExpr r value operand target
+  | isNullLit value = pure (constExpr (nullOf target))
+  | from == target = pure operand
+  | Just c <- hostCastBetween (hostRegistry r) from target = do
+      e <- hostCall r (hcFunc c) [operand]
+      -- a varchar(n) target coerces the cast's result (host-types.md §5.2)
+      if tKind target == KText && tMaxLength target >= 0 then pure e {exType = target, exRun = \m -> exRun e m >>= \v -> castValue (Just m) v target} else pure e
+  | Just h <- hostInfo target, isStr value = case hiInput h (strOf value) of
+      Right b -> pure (constExpr (Value target (DBytes b)))
+      Left (c, msg) -> throwIO (sqlError c msg)
+  | Just h <- hostInfo target, tKind from `elem` [KText, KBpchar, KUnknown] =
+      foldWith r (mkExpr target (\m -> do
+        operation m
+        v <- exRun operand m
+        if isNull v then pure (nullOf target) else case hiInput h (renderValue utcZone v) of
+          Right b -> pure (Value target (DBytes b))
+          Left (c, msg) -> throwIO (sqlError c msg))) {exNode = NAdmitted "cast" [operand]}
+  | Just h <- hostInfo from, tKind target `elem` [KText, KBpchar] =
+      foldWith r (mkExpr target (\m -> do
+        operation m
+        v <- exRun operand m
+        if isNull v then pure (nullOf target) else case vDatum v of
+          DBytes b -> castValue (Just m) (Value tText (DText (hiOutput h b))) target
+          _ -> pure (nullOf target))) {exNode = NAdmitted "cast" [operand]}
+  | isHost target = throwIO (sqlError "42804" ("cannot cast " ++ typeName from ++ " to " ++ typeName target))
+  | otherwise = throwIO (featureNotSupported ("casting from " ++ typeName from ++ " is not supported yet"))
+  where
+    from = exType operand
+    isStr v = case v of
+      Lit LString _ -> True
+      Paren x -> isStr x
+      _ -> False
+    strOf v = case v of
+      Lit LString t -> t
+      Paren x -> strOf x
+      _ -> ""
+
 foldWith :: Resolver -> Expression -> IO Expression
 foldWith r e = do
   on <- readIORef (rFold r)
@@ -1883,6 +1946,8 @@ foldExpression env e = do
     NColumn _ -> pure x
     NParam _ _ -> pure x
     NCall n args | n `elem` ["like", "not like", "ilike", "not ilike"] || n `elem` nonTrappingCalls -> attempt x args True
+    -- an immutable host call over constants folds: host code under the purity rule (host-types.md §10)
+    NCall n args | "host:" `isPrefixOf` n -> attempt x args True
     NCall _ _ -> pure x
     NSub {} -> pure x
     NInSub {} -> pure x

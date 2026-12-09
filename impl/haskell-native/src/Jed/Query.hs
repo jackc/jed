@@ -63,6 +63,8 @@ import Jed.Encoding
 import Jed.Error
 import Jed.Expr
 import Jed.Gen.Costs
+import Jed.Env
+import Jed.Host
 import Jed.Env (envCollation)
 import qualified Jed.Collation as JC
 import Jed.Gen.Scalars (castFacts)
@@ -804,9 +806,12 @@ baseHooks ctx h =
                             tb <- textBuildCall r f
                             maybe (hkCall h r f) (pure . Just) tb
     , hkField = fieldSelect
-    , hkNamedType = \n -> case M.lookup n (snTypes (qcSnapshot ctx)) of
-        Just t -> recordDep ctx 3 n >> pure (Just t)
-        Nothing -> pure Nothing
+    -- host types are found after the built-ins and before the database's own (host-types.md §2)
+    , hkNamedType = \n -> case hostTypeNamed (envHost (mEnv (qcMeter ctx))) n of
+        Just t -> pure (Just t)
+        Nothing -> case M.lookup n (snTypes (qcSnapshot ctx)) of
+          Just t -> recordDep ctx 3 n >> pure (Just t)
+          Nothing -> pure Nothing
     , hkDomainPlan = domainPlanAt ctx 0
     }
 

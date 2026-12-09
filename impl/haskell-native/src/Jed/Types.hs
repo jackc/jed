@@ -50,8 +50,14 @@ module Jed.Types
   , intervalQualifierNames
   , intervalQualifierLeast
   , rangeElementOk
+  , HostClass (..)
+  , HostInfo (..)
+  , tHostType
+  , isHost
+  , hostInfo
   ) where
 
+import qualified Data.ByteString as B
 import Data.Int (Int64)
 import Data.Maybe (isJust)
 
@@ -82,7 +88,30 @@ data Kind
   | KEnum
   | KDomain
   | KBpchar
+  | KHost -- ^ a host-registered type (host-types.md): identified by its name
   deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | A host type's layout class (host-types.md §2.1, layout-classes.md §3).
+data HostClass = HcVarbytes | HcBytes Int | HcInt16 | HcInt32 | HcInt64 | HcBool
+  deriving (Eq, Ord, Show)
+
+-- | A host type's registration as the type system needs it: its class, category (host-types.md
+-- §2.4), comparability (§2.3: 0 class, 1 custom key, 2 not comparable), component identity, and its
+-- input and output (§2). The functions are host code; identity is the type's name.
+data HostInfo = HostInfo
+  { hiClass :: HostClass
+  , hiCategory :: Char
+  , hiPreferred :: Bool
+  , hiComparable :: Int
+  , hiComponent :: String
+  , hiVersion :: Int
+  , hiInput :: String -> Either (String, String) B.ByteString -- ^ text → body, or (SQLSTATE, message)
+  , hiOutput :: B.ByteString -> String
+  , hiKey :: Maybe (B.ByteString -> B.ByteString)
+  }
+
+instance Show HostInfo where
+  show h = "HostInfo " ++ show (hiClass h, hiCategory h, hiComponent h)
 
 data Field = TField {fieldName :: String, fieldType :: SqlType, fieldNotNull :: Bool}
   deriving (Eq, Ord, Show)
@@ -98,6 +127,7 @@ data SqlType = SqlType
   , tLabels :: [(String, String)] -- ^ an enum's (label, sort key) table in sort-key order (enum.md §3)
   , tDomain :: Maybe String -- ^ a declaration site's domain use (domain.md §2); not part of the type
   , tDomainDef :: Maybe DomainDef -- ^ a domain's catalog entry (KDomain only)
+  , tHost :: Maybe HostInfo -- ^ a host type's registration (KHost only); not part of the identity
   }
   deriving (Show)
 
@@ -123,7 +153,17 @@ identity :: SqlType -> (Kind, Int, Int, Int, Maybe SqlType, Maybe String, [Field
 identity t = (tKind t, tPrecision t, tScale t, tMaxLength t, tElement t, tName t, tFields t)
 
 scalar :: Kind -> SqlType
-scalar k = SqlType k (-1) (-1) (-1) Nothing Nothing [] [] Nothing Nothing
+scalar k = SqlType k (-1) (-1) (-1) Nothing Nothing [] [] Nothing Nothing Nothing
+
+-- | A host type of this name and registration.
+tHostType :: String -> HostInfo -> SqlType
+tHostType n h = (scalar KHost) {tName = Just n, tHost = Just h}
+
+isHost :: SqlType -> Bool
+isHost t = tKind t == KHost
+
+hostInfo :: SqlType -> Maybe HostInfo
+hostInfo t = if tKind t == KHost then tHost t else Nothing
 
 -- | A type with every domain use removed (an expression's type, domain.md §2).
 stripDomain :: SqlType -> SqlType
@@ -265,6 +305,7 @@ kindName = \case
   KEnum -> "enum"
   KDomain -> "domain"
   KBpchar -> "bpchar"
+  KHost -> "host"
 
 -- | Display name with modifiers (error messages, catalog).
 typeName :: SqlType -> String
@@ -290,6 +331,7 @@ typeName t = case tKind t of
     _ -> "range"
   KComposite -> maybe "record" id (tName t)
   KEnum -> maybe "enum" id (tName t)
+  KHost -> maybe "host" id (tName t)
   k -> kindName k
   where
     prec = if tPrecision t < 0 then "" else "(" ++ show (tPrecision t) ++ ")"

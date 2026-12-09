@@ -11,6 +11,7 @@ import qualified Data.ByteString as B
 import Data.Int (Int64)
 import Jed.Collation
 import Jed.Error
+import Jed.Host
 import Jed.Zone
 
 data Environment = Environment
@@ -18,10 +19,11 @@ data Environment = Environment
   , envCollations :: [(String, Collation)]
   , envRandom :: Int -> IO B.ByteString
   , envClock :: IO Int64
+  , envHost :: HostRegistry -- ^ host types, functions, casts, operators, opclasses (host-types.md)
   }
 
 emptyEnvironment :: Environment
-emptyEnvironment = Environment [] [] (\n -> pure (B.replicate n 0)) (pure 0)
+emptyEnvironment = Environment [] [] (\n -> pure (B.replicate n 0)) (pure 0) emptyRegistry
 
 envZone :: Environment -> String -> Bool -> Result Zone
 envZone env name iso = do
