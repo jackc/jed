@@ -133,27 +133,35 @@ module JedNative
         charge
         value = evaluate(expr.args[0], row, group)
         return nil unless value
+        # Every subscript is evaluated, left to right, before any decides.
+        bounds = expr.extra.map do |spec|
+          if spec[:slice]
+            [spec[:low] && evaluate(spec[:low], row, group), spec[:high] && evaluate(spec[:high], row, group)]
+          else
+            evaluate(spec[:index], row, group)
+          end
+        end
         if value.respond_to?(:dimensions) && !expr.extra.any? { |spec| spec[:slice] }
           return nil unless value.dimensions.length == expr.extra.length
           offset = 0
-          expr.extra.each_with_index do |spec, axis|
-            index = evaluate(spec[:index], row, group)
+          expr.extra.each_index do |axis|
+            index = bounds[axis]
             base = value.lower_bounds[axis]
             return nil unless index && index >= base && index < base + value.dimensions[axis]
             offset = offset * value.dimensions[axis] + index - base
           end
           return value[offset]
         end
-        expr.extra.each do |spec|
+        expr.extra.each_with_index do |spec, position|
           base = value.respond_to?(:lower_bound) ? value.lower_bound : 1
           if spec[:slice]
-            low = spec[:low] ? evaluate(spec[:low], row, group) : base
-            high = spec[:high] ? evaluate(spec[:high], row, group) : base + value.length - 1
+            low = spec[:low] ? bounds[position][0] : base
+            high = spec[:high] ? bounds[position][1] : base + value.length - 1
             return nil unless low && high
             low, high = [low - base, 0].max, [high - base, value.length - 1].min
             value = ArrayValue.new(low > high ? [] : value[low..high], element_type: expr.type[0...-2])
           else
-            index = evaluate(spec[:index], row, group)
+            index = bounds[position]
             return nil unless index && index >= base && index < base + value.length
             value = value[index - base]
           end

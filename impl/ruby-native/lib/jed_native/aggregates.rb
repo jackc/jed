@@ -456,8 +456,7 @@ module JedNative
           sum = Types.binary('+', sum, value, type: expression.type)
         end
         name == 'sum' ? sum : Types.binary('/', sum, cast_value(nonnull.length, expression.type), type: expression.type)
-      when 'min' then nonnull.min { |a, b| Types.compare(a, b) }
-      when 'max' then nonnull.max { |a, b| Types.compare(a, b) }
+      when 'min', 'max' then minmax_fold(nonnull, name)
       when 'bool_and', 'every' then nonnull.empty? ? nil : nonnull.all?
       when 'bool_or' then nonnull.empty? ? nil : nonnull.any?
       when 'bit_and' then nonnull.empty? ? nil : nonnull.reduce { |a, b| a & b }

@@ -35,10 +35,10 @@ module JedNative
     def evaluate(expression, row, group = nil)
       return super unless expression.kind == :width_bucket_array
       charge
+      # A strict call evaluates every argument before a NULL decides it.
       operand = evaluate(expression.args[0], row, group)
-      return nil if operand.nil?
       thresholds = evaluate(expression.args[1], row, group)
-      return nil if thresholds.nil?
+      return nil if operand.nil? || thresholds.nil?
       raise Error.new('2202E', 'thresholds must be one-dimensional') if thresholds.dimensions.length > 1
       raise Error.new('22004', 'thresholds cannot contain NULL') if thresholds.any?(&:nil?)
       return thresholds.length if operand.is_a?(Float) && operand.nan?

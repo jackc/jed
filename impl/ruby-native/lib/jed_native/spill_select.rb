@@ -712,6 +712,7 @@ module JedNative
           state[1] = name == 'sum' ? true : state[1] + 1
         end
       when 'min', 'max'
+        minmax_fold_work(state[0], value) unless value.nil? || state[0].nil?
         state[0] = value if !value.nil? && (state[0].nil? || (name == 'min' ? Types.compare(value, state[0]).negative? : Types.compare(value, state[0]).positive?))
       when 'bool_and', 'every', 'bool_or'
         state[0] = state[0].nil? ? value : name == 'bool_or' ? state[0] || value : state[0] && value unless value.nil?

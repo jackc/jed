@@ -488,8 +488,10 @@ module JedNative
         number = Types.cast(value, type)
         state[:value] = state[:value].nil? ? number : Types.binary('+', state[:value], number, type: type)
       when 'min'
+        minmax_fold_work(state[:value], value) unless state[:value].nil?
         state[:value] = value if state[:value].nil? || Types.compare(value, state[:value]).negative?
       when 'max'
+        minmax_fold_work(state[:value], value) unless state[:value].nil?
         state[:value] = value if state[:value].nil? || Types.compare(value, state[:value]).positive?
       when 'bool_and', 'every'
         state[:value] = state[:value].nil? ? value : state[:value] && value

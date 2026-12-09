@@ -42,6 +42,36 @@ module JedNative
   end
   Engine.prepend(ScalarWork)
 
+  # A MIN/MAX fold over text or bytea meters each comparison after the
+  # group's first non-NULL input as GREATEST/LEAST do (cost.md "Aggregate folds").
+  module MinMaxFoldWork
+    def minmax_fold_work(running, value)
+      return unless running.is_a?(String) && value.is_a?(String) && !running.is_a?(UUID) && !value.is_a?(UUID)
+      label = CollationRules.combine([CollationRules.label(running), CollationRules.label(value)])
+      if label&.table
+        charge(collation_comparison_points(running, value))
+      else
+        scalar_work('<', running, value)
+      end
+    end
+
+    def minmax_fold(values, name)
+      result = nil
+      values.each do |value|
+        next if value.nil?
+        if result.nil?
+          result = value
+          next
+        end
+        minmax_fold_work(result, value)
+        comparison = Types.compare(value, result)
+        result = value if name == 'min' ? comparison.negative? : comparison.positive?
+      end
+      result
+    end
+  end
+  Engine.prepend(MinMaxFoldWork)
+
   module FoldComparisonWork
     def call(name, args, context: nil, arg_types: nil)
       if context && %w[greatest least nullif].include?(name)
