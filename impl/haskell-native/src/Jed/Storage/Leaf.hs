@@ -11,6 +11,7 @@ module Jed.Storage.Leaf
   , leafKeys
   ) where
 
+import Control.Exception (throw)
 import Control.Monad (forM, forM_, unless, when)
 import Data.Bits (shiftL, shiftR, testBit, (.&.), (.|.))
 import Data.Array (Array, listArray, (!))
@@ -387,15 +388,17 @@ decodeRegion t tagBytes region n = do
       body = B.drop 1 region
       bitmapLen = (n + 7) `div` 8
       isNullAt bm i = testBit (B.index bm (i `div` 8)) (7 - i `mod` 8)
-      mk bytes = do
-        v <-
-          if tKind t == KDecimal
-            then do
-              let u = beSigned bytes
-                  s = tScale t
-              Right (Value t (DDec (if s >= 0 then Decimal u s else Decimal (u * 10 ^ negate s) 0)))
-            else runReader (decodeBody t) bytes
-        Right (Cell t (Just v) 0 B.empty 0 0 0 B.empty (fixedBytesOf v))
+      mk bytes =
+        if tKind t == KDecimal
+          then do
+            let u = beSigned bytes
+                s = tScale t
+                v = Value t (DDec (if s >= 0 then Decimal u s else Decimal (u * 10 ^ negate s) 0))
+            Right (Cell t (Just v) 0 B.empty 0 0 0 B.empty (fixedBytesOf v))
+          else case runReader (decodeBody t) bytes of
+            Right v -> Right (Cell t (Just v) 0 B.empty 0 0 0 B.empty (fixedBytesOf v))
+            -- a fixed slot that does not decode (a forged time past 24:00) faults when touched
+            Left err -> Right (Cell t (Just (Value t (throw err))) 0 B.empty 0 0 0 B.empty (Just bytes))
       nullCell = Cell t (Just (nullOf t)) 0 B.empty 0 0 0 B.empty Nothing
   if w /= 0
     then do

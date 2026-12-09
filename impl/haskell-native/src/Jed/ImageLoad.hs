@@ -210,6 +210,7 @@ typeSql td = case td of
     18 -> "json"
     19 -> "jsonb"
     20 -> "jsonpath"
+    24 -> "time" ++ (if tp /= 0xFF && tp <= 6 then "(" ++ show tp ++ ")" else "")
     _ -> "text"
 
 createTableSql :: CatTable -> String
