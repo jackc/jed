@@ -54,7 +54,7 @@ module JedNative
       raise Error.new('0A000', "#{method} does not support unique indexes") if statement[:unique]
       if method == 'gin'
         raise Error.new('54011', 'an index may contain at most 32 keys') if elements.length > 32
-      elsif elements.length != 1 || stored[:temporary]
+      elsif elements.length != 1
         raise Error.new('0A000', 'standalone GiST requires one column and a persistent table')
       end
       raise Error.new('0A000', "partial #{method} indexes are not supported") if statement[:where]

@@ -130,7 +130,6 @@ module JedNative
       table[:constraints].each do |constraint|
         next unless constraint[:kind] == :exclude
         method = constraint[:method] || 'btree'
-        raise Error.new('0A000', 'temporary exclusion constraints are not supported') if table[:temporary]
         raise Error.new('0A000', 'GIN cannot enforce exclusion constraints') if method == 'gin'
         raise Error.new('42704', 'unknown exclusion access method') unless %w[btree gist].include?(method)
         names = constraint[:elements].map { |element| element[:expr][:name] }
