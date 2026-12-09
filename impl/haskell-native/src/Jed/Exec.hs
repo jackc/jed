@@ -2963,7 +2963,6 @@ createIndex ctx snap st = do
     "btree" -> pure ()
     "gist" -> do
       when (ciUnique st) $ throwIO (featureNotSupported "access method gist does not support unique indexes")
-      when (length (ciKeys st) /= 1) $ throwIO (featureNotSupported "a multi-column gist index is not supported yet")
     "gin" -> pure ()
     other -> throwIO (sqlError "42704" ("access method \"" ++ other ++ "\" does not exist"))
   virtualIndexGuard t (map ikdExpr (ciKeys st) ++ maybe [] pure (ciWhere st))
@@ -3011,10 +3010,9 @@ createIndex ctx snap st = do
       )
       ([], [])
       (ciKeys st)
-  when gin $ do
-    when (ciUnique st) $ throwIO (featureNotSupported "access method gin does not support unique indexes")
-    when (length keys > 32) $ throwIO (sqlError "54011" "cannot use more than 32 columns in an index")
-  when (gist && isJust (ciWhere st)) $ throwIO (featureNotSupported "a partial (WHERE) gist index is not supported yet")
+  when gin $ when (ciUnique st) $ throwIO (featureNotSupported "access method gin does not support unique indexes")
+  -- GIN and GiST take up to 32 key columns (gin.md §4.4, gist.md §5.2)
+  when ((gin || gist) && length keys > 32) $ throwIO (sqlError "54011" "cannot use more than 32 columns in an index")
   predicate <- forM (ciWhere st) $ \w -> do
     validateIndexExpression (unwrap w)
     noWholeRow t (unwrap w)

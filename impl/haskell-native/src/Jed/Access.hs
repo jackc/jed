@@ -101,7 +101,7 @@ data Bound
   | BIndexSet Index Member [Spec] [Term]
   | BGinMulti [(Index, GinArm)] -- ^ an OR whose arms resolve to several (index, key column) pairs (gin.md §6.3 BitmapOr)
   | BGin Index Bool [GinArm] -- ^ an OR of arms (one arm for a single accelerable conjunct), or with True the AND of key columns' arms (gin.md §4.4)
-  | BGist Index GStrategy SqlType Expression -- ^ the index, strategy, column type, query operand (gist.md §5/§6)
+  | BGist Index [(GStrategy, SqlType, Expression)] -- ^ the index and, per key column in key order, its strategy, column type, query operand (gist.md §5/§6, §5.2)
   | BFull
 
 -- | One GIN-accelerable conjunct (gin.md §6): its strategy, key position, and query operand.
@@ -647,15 +647,19 @@ inventory off t ixPreds single sibling wh = case wh of
           , Just pairs <- [ginMultiBound off t ginIndexes cs]
           ]
         distinctNames pairs = foldl (\acc (ix, _) -> if ixName ix `elem` acc then acc else acc ++ [ixName ix]) [] pairs
+        -- a GiST bound constrains every key column (a row has an entry only when all are non-NULL,
+        -- gist.md §5.2); a partial index needs its predicate implied (§5.1); a sibling operand
+        -- stays single-column (§6.1)
         gist =
-          [ Candidate AkGist (ixName ix) (BGist ix strat ct q) (siblingSource q) off
-          | (ix, Nothing) <- ixPreds
+          [ Candidate AkGist (ixName ix) (BGist ix comps) (any (\(_, _, q) -> siblingSource q) comps) off
+          | (ix, p) <- ixPreds
           , ixKind ix == 2
-          , null (ixExclude ix)
-          , [k] <- [ixKeys ix]
-          , ikColumn k >= 0
-          , let ct = colType (tblColumns t !! ikColumn k)
-          , Just (strat, q) <- [gistBound sibling (off + ikColumn k) ct cs]
+          , partialImplied cs p
+          , let keys = ixKeys ix
+          , not (null keys)
+          , all ((>= 0) . ikColumn) keys
+          , let sib = if length keys > 1 then const False else sibling
+          , Just comps <- [mapM (\k -> let ct = colType (tblColumns t !! ikColumn k) in fmap (\(strat, q) -> (strat, ct, q)) (gistBound sib (off + ikColumn k) ct cs)) keys]
           ]
      in sortCandidates (pk ++ btree ++ partialScans ++ gist ++ gin ++ ginMulti ++ pkSet ++ pkTuple ++ ixSets) ++ [fullCandidate {cOffset = off}]
 
@@ -924,7 +928,7 @@ candidateSel t ixPreds c = case cBound c of
   BIndexTuple ix tms _ -> partialExtra ix (length tms) (tupleSelWith memberSelS tms (length (ixKeys ix)) (ixUnique ix))
   BGinMulti pairs -> orSels [SFrac fracMatching | _ <- pairs]
   BGin ix conj arms -> partialExtra ix 0 ((if conj then foldl1 SAnd else orSels) [SFrac fracMatching | _ <- arms])
-  BGist _ strat _ _ -> SFrac (if strat == GEqual then fracEquality else fracMatching)
+  BGist ix comps -> partialExtra ix 0 (foldl1 SAnd [SFrac (if strat == GEqual then fracEquality else fracMatching) | (strat, _, _) <- comps])
   where
     stat m = mCol m >>= columnStat t
     -- each equality member refined by its column's facts, then the range member (statistics.md §6)
@@ -1522,7 +1526,7 @@ runAccess m t c = case cBound c of
   BIndexTuple ix tms fixed -> indexTupleIntervals m tms fixed >>= indexIntervals ix
   BGinMulti pairs -> ginGatherMulti m pairs >>= gathered
   BGin ix conj arms -> ginGather m ix conj arms >>= gathered
-  BGist ix strat ct q -> gistGather m t ix strat ct q >>= gathered
+  BGist ix comps -> gistGather m t ix comps >>= gathered
   where
     gathered g = case g of
       Nothing -> do
@@ -1575,7 +1579,7 @@ streamAccess m t c rev sink = case cBound c of
             pure ()
           _ -> pure ()
   BIndexScan ix -> walkIndex m t ix rev sink
-  BGist ix strat ct q -> gistGather m t ix strat ct q >>= streamGathered
+  BGist ix comps -> gistGather m t ix comps >>= streamGathered
   BGinMulti pairs -> ginGatherMulti m pairs >>= streamGathered
   BGin ix conj arms -> ginGather m ix conj arms >>= streamGathered
   BIndexSet ix mem specs clip -> do
@@ -1660,7 +1664,7 @@ accessBlockOnly m t c = case cBound c of
   BIndexScan ix -> charge' (scanPageCount (ixTree ix))
   BGinMulti pairs -> () <$ ginGatherMulti m pairs
   BGin ix conj arms -> () <$ ginGather m ix conj arms
-  BGist ix strat ct q -> () <$ gistGather m t ix strat ct q
+  BGist ix comps -> () <$ gistGather m t ix comps
   BPkSet {} -> pure ()
   BIndexSet {} -> pure ()
   BPkTuple {} -> pure ()
@@ -1745,7 +1749,7 @@ candidateDetail c = prefix ++ case cBound c of
   BIndexTuple ix tms _ -> let specs = concatMap (fromMaybe [] . tmSpecs) tms in "Index interval set: using " ++ ixName ix ++ " (" ++ commaJoin (map (mName . tmMem) tms) ++ "); intervals=" ++ show (length specs) ++ arraysNote specs
   BGin ix _ _ -> "GIN bound: using " ++ ixName ix
   BGinMulti pairs -> "GIN bound: using " ++ intercalate ", " (map ixName (distinctIx pairs))
-  BGist ix _ _ _ -> "GiST bound: using " ++ ixName ix
+  BGist ix _ -> "GiST bound: using " ++ ixName ix
   where
     prefix = if cSibling c then "Index-nested-loop " else ""
     commaJoin xs = case xs of
@@ -1764,25 +1768,30 @@ _unusedA = (fromMaybe 0, mapMaybe id)
 -- | A GiST-bounded scan's candidate storage keys (gist.md §5/§6), sorted; Nothing for the full-scan
 -- fallback (`col @> 'empty'`). Charges page_read per resident-tree node visited and gist_descent
 -- per interior node. A NULL (or empty-&&) query matches nothing.
-gistGather :: Meter -> Table -> Index -> GStrategy -> SqlType -> Expression -> IO (Maybe [B.ByteString])
-gistGather m _ ix strat ct q = do
-  v <- unmetered m (exRun q m)
-  let query = case (strat, vDatum v) of
+gistGather :: Meter -> Table -> Index -> [(GStrategy, SqlType, Expression)] -> IO (Maybe [B.ByteString])
+gistGather m _ ix comps = do
+  -- every component's operand first, in key order (gist.md §5.2)
+  vs <- mapM (\(_, _, q) -> unmetered m (exRun q m)) comps
+  let query (strat, ct, _) v = case (strat, vDatum v) of
         (_, DNull) -> Left True
         (GEqual, _) -> case elementEqual v ct >>= either (const Nothing) Just . encodeKey of
           Just k -> Right (QScalar k)
           Nothing -> Left True
+        -- an empty @> query leaves its column unconstrained
         (GContains, DRange r) | rgEmpty r -> Left False
         (_, DRange r) | rgEmpty r -> Left True
         (_, DRange r) -> Right (QRange r)
         _ -> Left True
-  case query of
-    Left True -> pure (Just [])
-    Left False -> pure Nothing
-    Right gq -> do
+      qs = zipWith query comps vs
+  if any (either id (const False)) qs
+    then pure (Just [])
+    else if all (either not (const False)) qs
+    then pure Nothing
+    else do
       let ops = [gistOpFor (ikType k) | k <- ixKeys ix]
           leaves = [lf | e <- treeEntries (ixTree ix), Right lf <- [decodeGistLeaf ops (eKey e)]]
-          (keys, nodes, interior) = searchGist (buildGist ops leaves) [gq] [strat]
+          gqs = [either (const QAll) id q | q <- qs]
+          (keys, nodes, interior) = searchGist (buildGist ops leaves) gqs [strat | (strat, _, _) <- comps]
       chargeN m (fromIntegral nodes * costPageRead)
       chargeN m (fromIntegral interior * costGistDescent)
       guard m

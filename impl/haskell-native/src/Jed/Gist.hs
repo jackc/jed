@@ -45,7 +45,7 @@ data GBound = GRange SqlRange | GScalar B.ByteString B.ByteString
 data GStrategy = GOverlaps | GContains | GEqual
   deriving (Eq)
 
-data GQuery = QRange SqlRange | QScalar B.ByteString
+data GQuery = QRange SqlRange | QScalar B.ByteString | QAll -- ^ QAll: an unconstrained component
 
 -- | A column's opclass: range_ops over a range type, or scalar `=`.
 data GOp = OpRange SqlType | OpScalar
@@ -166,12 +166,14 @@ buildGist ops entries = foldl (insertTree ops) (GTree (GLeaf [])) (sortLeaf entr
 
 descendComp :: GBound -> GQuery -> GStrategy -> Bool
 descendComp u q s = case (u, q, s) of
+  (_, QAll, _) -> True
   (GRange r, QRange qr, _) | s /= GEqual -> rangeOverlaps r qr
   (GScalar lo hi, QScalar k, GEqual) -> lo <= k && k <= hi
   _ -> False
 
 matchComp :: GBound -> GQuery -> GStrategy -> Bool
 matchComp b q s = case (b, q, s) of
+  (_, QAll, _) -> True
   (GRange r, QRange qr, GOverlaps) -> rangeOverlaps r qr
   (GRange r, QRange qr, GContains) -> rangeContains r qr
   (GScalar lo _, QScalar k, GEqual) -> lo == k
