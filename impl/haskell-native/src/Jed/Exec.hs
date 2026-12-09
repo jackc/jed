@@ -21,7 +21,7 @@ import Data.Int (Int64)
 import Data.Bits (complement, (.&.), (.|.))
 import Data.List (zip3, find, intercalate, isPrefixOf, nub, sortBy, sortOn)
 import qualified Data.Map.Strict as M
-import Data.Maybe (maybeToList, catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (fromJust, maybeToList, catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Jed.Ast
 import Jed.AstUtil
 import Jed.Casts
@@ -115,7 +115,20 @@ executeStatement pages committed tx hooksFor meter stmt args = case stmt of
             applyOnCommit (publishStaging snap') >>= writeIORef committed
         pure out
   where
-    run ctx base = runSt ctx base stmt
+    run ctx base = do
+      out <- runSt ctx base stmt
+      -- the unpopulated gate (materialized-views.md §4), for a statement that executes
+      let executes = case stmt of
+            SExplain _ analyze _ _ _ -> analyze
+            SCreateTable {ctQuery = Just _} -> ctWithData stmt
+            SExplain SCreateMatview {} _ _ _ _ -> False
+            SCreateView {} -> False
+            SCreateMatview {} -> False
+            SRefreshMatview {} -> False
+            SAnalyze {} -> False
+            _ -> True
+      when executes $ readIORef (qcDeps ctx) >>= unpopulatedGate base
+      pure out
     runSt ctx base st0 = case st0 of
       SWith recursive ctes primary | any (dmlBody . cteBody) ctes -> withStatement ctx base recursive ctes primary >>= stale base
       _ | isQueryStatement st0 -> do
@@ -162,6 +175,10 @@ executeStatement pages committed tx hooksFor meter stmt args = case stmt of
       SCreateSequence qn ine opts -> (,) noRows <$> createSequence ctx base (last qn) ine opts
       SAlterSequence qn ie newName opts -> (,) noRows <$> alterSequence ctx base (last qn) ie newName opts
       SDropSequence names ie cascade -> (,) noRows <$> dropSequences base (map last names) ie cascade
+      SCreateMatview {} -> createMatview ctx base st0
+      SRefreshMatview qn conc wd -> (,) noRows <$> refreshMatview ctx base qn conc wd
+      SDropMatview names ifExists cascade -> (,) noRows <$> dropMatviews base names ifExists cascade
+      SAlterMatview qn ie acts -> (,) noRows <$> alterMatview ctx base qn ie acts
       SDropView names ifExists cascade -> do
         mapM_ (checkQualifier base) names
         (,) noRows <$> dropViews base (map last names) ifExists cascade
@@ -338,6 +355,10 @@ writes = \case
   SAlterSequence {} -> True
   SCreateView {} -> True
   SDropView {} -> True
+  SCreateMatview {} -> True
+  SRefreshMatview {} -> True
+  SDropMatview {} -> True
+  SAlterMatview {} -> True
   SCreateType {} -> True
   SCreateEnum {} -> True
   SAlterTypeAddValue {} -> True
@@ -437,6 +458,7 @@ transaction pages committed tx action name ro = do
 isCtas :: Statement -> Bool
 isCtas = \case
   SCreateTable {ctQuery = Just _} -> True
+  SCreateMatview {} -> True
   _ -> False
 
 explain :: (QCtx -> Statement -> IO (ExecResult, Snapshot)) -> QCtx -> Snapshot -> Statement -> Bool -> Bool -> Bool -> Bool -> IO (ExecResult, Snapshot)
@@ -575,7 +597,9 @@ explainNode ctx inner = do
       pctx = ctx {qcArgs = probeArgs}
   if isCtas inner
     then do
-      let SCreateTable {ctName = qn, ctQuery = Just q, ctIfNotExists = ine} = inner
+      let (qn, q, ine) = case inner of
+            SCreateMatview qn' ine' _ q' _ _ -> (qn', q', ine')
+            _ -> (ctName inner, fromMaybe (SValues [] [] Nothing Nothing) (ctQuery inner), ctIfNotExists inner)
           name = last qn
       when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("relation name \"" ++ name ++ "\" is reserved"))
       node <- explainNode ctx q
@@ -907,6 +931,7 @@ dropTables snap0 names ifExists cascade = do
   let ns = nub (map last names)
   forM_ ns $ \n -> when (n `elem` catalogNames) $ throwIO (sqlError "42809" ("cannot drop system relation \"" ++ n ++ "\""))
   forM_ ns $ \n -> case lookupTable snap0 n of
+    Just _ | isMatview snap0 n -> throwIO (sqlError "42809" ("\"" ++ n ++ "\" is not a table"))
     Just _ -> pure ()
     Nothing
       | M.member n (snViews snap0) || M.member n (snSequences snap0) || any (any ((== n) . ixName) . tblIndexes) (M.elems (snTables snap0)) ->
@@ -923,7 +948,7 @@ dropTables snap0 names ifExists cascade = do
   snap' <-
     if null dependents
       then pure snap
-      else if cascade then dropViews snap dependents False True else throwIO (sqlError "2BP01" ("cannot drop table " ++ head ns ++ " because other objects depend on it"))
+      else if cascade then dropViewClosure snap dependents True else throwIO (sqlError "2BP01" ("cannot drop table " ++ head ns ++ " because other objects depend on it"))
   let owned = [seqName q | q <- M.elems (snSequences snap'), Just (o, _) <- [seqOwner q], o `elem` ns]
   pure (foldl (flip dropTable) snap' {snSequences = foldr M.delete (snSequences snap') owned} ns)
 
@@ -962,6 +987,18 @@ alterTable ctx snap0 name ifExists actions viewOnly = do
 
 alterTable0 :: QCtx -> Snapshot -> Name -> Bool -> [AlterAction] -> Bool -> IO Snapshot
 alterTable0 ctx snap0 name ifExists actions viewOnly
+  | isMatview snap0 name = do
+      when viewOnly $ throwIO (sqlError "42809" ("\"" ++ name ++ "\" is not a view"))
+      unless (all ((`elem` ["rename_table", "rename_column"]) . aaAction) actions) $
+        throwIO (sqlError "42809" ("ALTER action cannot be performed on relation \"" ++ name ++ "\""))
+      -- both halves: the view entry (and its dependents' text), then the table
+      snapV <- alterViewNamed
+      let renamed = case actions of
+            [a] | aaAction a == "rename_column", Just old <- aaName a, Just nn <- aaNewName a -> case lookupTable snapV name of
+              Just t -> putTable t {tblColumns = [if colName c == old then c {colName = nn} else c | c <- tblColumns t]} snapV
+              Nothing -> snapV
+            _ -> snapV
+      pure renamed
   | M.member name (snViews snap0) = alterViewNamed
   | otherwise = case lookupTable snap0 name of
       Nothing
@@ -1003,7 +1040,11 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
         when (relationTaken snap0 nn) $ throwIO (sqlError "42P07" ("relation \"" ++ nn ++ "\" already exists"))
         let v = (snViews snap0) M.! name
             moved = M.map (\w -> w {viewDeps = [if d == (1, name) then (1, nn) else d | d <- viewDeps w]}) (M.insert nn v {viewName = nn} (M.delete name (snViews snap0)))
-        snapR <- rewriteDependents snap0 {snViews = moved} (1, nn) (renameRelationIn name nn)
+        -- a materialized view's table half moves with it (materialized-views.md §9)
+        let withHalf sx = case lookupTable snap0 name of
+              Just t | isMatview snap0 name -> putTable t {tblName = nn} (dropTable name sx)
+              _ -> sx
+        snapR <- rewriteDependents (withHalf snap0 {snViews = moved}) (1, nn) (renameRelationIn name nn)
         -- views.md §8: each direct dependent re-plans to the same dependencies (a capture fails)
         forM_ [w | w <- M.elems (snViews snapR), (1, nn) `elem` viewDeps w, viewName w /= nn] $ \w -> do
           depsRef <- newIORef []
@@ -1944,6 +1985,7 @@ createView0 ctx snap st = do
           then do
             unless (cvReplace st) $ throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
             prev <- maybe (throwIO (sqlError "42809" ("\"" ++ name ++ "\" is not a view"))) pure (M.lookup name (snViews snap))
+            when (viewMaterialized prev) $ throwIO (sqlError "42809" ("\"" ++ name ++ "\" is not a view"))
             -- a persistent view is not replaced by a temporary one (nor the reverse): the name is taken
             let wantTemp = cvTemp st || take 1 (cvName st) == ["temp"] && length (cvName st) > 1
             when (wantTemp && viewFlags prev .&. 4 == 0) $ throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
@@ -1968,7 +2010,7 @@ createView0 ctx snap st = do
           -- a replacement of a temporary view stays temporary
           replacedTemp = taken && maybe False (\w -> viewFlags w .&. 4 /= 0) (M.lookup name (snViews snap))
           isTempView = cvTemp st || take 1 (cvName st) == ["temp"] && length (cvName st) > 1 || tempDep || replacedTemp
-          v = View name cols definition query deps checkOption ((flags .&. 3) .|. (if isTempView then 4 else 0))
+          v = View name cols definition query deps checkOption ((flags .&. 3) .|. (if isTempView then 4 else 0)) False False
           snap' = snap {snViews = M.insert name v (snViews snap)}
       when (viewCycle snap' name name []) $ throwIO (sqlError "42P17" ("infinite recursion detected in rules for relation \"" ++ name ++ "\""))
       pure snap'
@@ -2017,11 +2059,17 @@ dropViews snap names ifExists cascade = do
     if M.member n (snViews snap)
       then pure [n]
       else if ifExists then pure [] else throwIO (undefinedTable ("view \"" ++ n ++ "\" does not exist"))
+  dropViewClosure snap (nub drops0) cascade
+
+-- | Drop views (and materialized views, both halves) with their dependents under CASCADE.
+dropViewClosure :: Snapshot -> [Name] -> Bool -> IO Snapshot
+dropViewClosure snap drops0 cascade = do
   let close ds =
         let more = [viewName v | v <- M.elems (snViews snap), viewName v `notElem` ds, any (\(k, d) -> k == 1 && d `elem` ds) (viewDeps v)]
          in if null more then pure ds else if cascade then close (ds ++ more) else throwIO (sqlError "2BP01" ("cannot drop view " ++ head ds ++ " because other objects depend on it"))
-  drops <- close (nub drops0)
-  pure snap {snViews = foldr M.delete (snViews snap) drops}
+  drops <- close drops0
+  let halves = [d | d <- drops, isMatview snap d]
+  pure (foldl (flip dropTable) snap {snViews = foldr M.delete (snViews snap) drops} halves)
 
 createType :: QCtx -> Snapshot -> Name -> [ColumnDef] -> IO Snapshot
 createType ctx snap name defs = do
@@ -2878,7 +2926,7 @@ createIndex ctx snap st = do
   let tname = last (ciTable st)
       gin = ciMethod st == "gin"
       gist = ciMethod st == "gist"
-  when (M.member tname (snViews snap)) $ throwIO (sqlError "42809" ("\"" ++ tname ++ "\" is not a table"))
+  when (M.member tname (snViews snap) && not (isMatview snap tname)) $ throwIO (sqlError "42809" ("\"" ++ tname ++ "\" is not a table"))
   t <- tableOf snap (ciTable st)
   case ciMethod st of
     "btree" -> pure ()
@@ -4751,3 +4799,165 @@ typeExprUsers snap skip n =
         ++ [e | c <- tblColumns t, Just (_, e) <- [colGenerated c]]
         ++ [e | ix <- tblIndexes t, k <- ixKeys ix, Just (_, e) <- [ikExpr k]]
         ++ [e | ix <- tblIndexes t, Just (_, e) <- [ixPredicate ix]]
+
+-- Materialized views (materialized-views.md) ------------------------------------------------------
+
+-- | The unpopulated gate (§4): the first unpopulated materialized view, in name byte order, that
+-- the statement's plan reads.
+unpopulatedGate :: Snapshot -> [(Int, Name)] -> IO ()
+unpopulatedGate snap deps =
+  case sortOn encode (nub [n | (1, n) <- deps, Just v <- [M.lookup n (snViews snap)], viewMaterialized v, not (viewPopulated v)]) of
+    (n : _) -> throwIO (sqlError "55000" ("materialized view \"" ++ n ++ "\" has not been populated"))
+    [] -> pure ()
+
+createMatview :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
+createMatview ctx snap st = case st of
+  SCreateMatview qn ine colNames body def withData -> do
+    let name = last qn
+    case qn of
+      [q, _]
+        | q == "temp" -> throwIO (featureNotSupported "materialized views cannot be temporary")
+        | q `elem` snAttached snap -> throwIO (featureNotSupported "a materialized view in an attached database is not supported")
+        | q /= "main" -> throwIO (undefinedTable ("database \"" ++ q ++ "\" is not attached"))
+      _ -> pure ()
+    when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("relation name \"" ++ name ++ "\" is reserved"))
+    writeIORef (qcDeps ctx) []
+    starLog <- newIORef []
+    p <- planStatement ctx {qcStars = Just starLog, qcCtes = M.empty, qcOuter = Nothing} body
+    when (writes body) $ throwIO (featureNotSupported "materialized views must not use data-modifying statements in WITH")
+    -- a body has no parameters (42P02); bound values on DDL are 42601 (api.md §5)
+    unless (null (qcArgs ctx)) $ throwIO (sqlError "42601" ("bind message supplies " ++ show (length (qcArgs ctx)) ++ " parameters, but the statement requires 0"))
+    use <- readIORef (mParamUse (qcMeter ctx))
+    forM_ (M.lookupMin use) $ \(i, _) -> throwIO (sqlError "42P02" ("there is no parameter $" ++ show i))
+    deps <- nub . reverse <$> readIORef (qcDeps ctx)
+    let tempDep = or [case d of
+                        (0, n) -> maybe False tblTemp (M.lookup n (snTables snap))
+                        (1, n) -> maybe False (\w -> viewFlags w .&. 4 /= 0) (M.lookup n (snViews snap))
+                        _ -> False
+                     | d <- deps]
+    when tempDep $ throwIO (featureNotSupported "materialized views must not use temporary tables or views")
+    if relationTaken snap name
+      then if ine then pure (ExecResult [] [] [], snap) else throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
+      else do
+        forM_ (zip (plNames p) (plColls p)) $ \(n, c) -> when (cConflict c) $ throwIO (sqlError "42P22" ("no collation was derived for column \"" ++ n ++ "\" with collatable type text"))
+        when (length colNames > length (plNames p)) $ throwIO (syntaxError "too many column names were specified")
+        let names = colNames ++ drop (length colNames) (plNames p)
+        forM_ (zip [0 :: Int ..] names) $ \(i, n) -> when (n `elem` take i names) $ throwIO (sqlError "42701" ("column \"" ++ n ++ "\" specified more than once"))
+        cols <- forM (zip3 names (plTypes p) (plColls p)) $ \(n, t0, c) -> do
+          let t = if tKind t0 == KUnknown then tText else t0
+          when (tKind t == KRecord) $ throwIO (sqlError "42P16" ("column \"" ++ n ++ "\" has pseudo-type record"))
+          when (tKind t == KArray && fmap tKind (tElement t) == Just KRecord) $ throwIO (sqlError "42P16" ("column \"" ++ n ++ "\" has pseudo-type record[]"))
+          storable t
+          when (tKind t == KJsonpath || (tKind t == KArray && fmap tKind (tElement t) `elem` [Just KArray, Just KRange])) $ throwIO (featureNotSupported ("column type " ++ typeName t ++ " is not supported"))
+          pure (Column n t False Nothing 0 (fromMaybe "C" (cName c)) Nothing False)
+        when (null cols) $ throwIO (featureNotSupported "materialized views must have at least one column")
+        -- freeze `*` in the stored text (views.md §5)
+        expansions <- readIORef starLog
+        (definition, query) <- case freezeStars def expansions of
+          Nothing -> pure (def, body)
+          Just txt -> do
+            q <- either throwIO pure (parseStatement txt)
+            p2 <- (Just <$> planStatement ctx q) `catch` (\(_ :: SqlError) -> pure Nothing)
+            case p2 of
+              Just p2' | plNames p2' == plNames p && plTypes p2' == plTypes p -> pure (txt, q)
+              _ -> throwIO (featureNotSupported "cannot freeze the view's * expansion: an expanded column is ambiguous")
+        let t = Table name cols [] [] (emptyTree pageSizeDefault (tableCodec (map colType cols) [])) 0 [] [] [] M.empty False 0 0 M.empty
+            v = View name [ViewColumn n Nothing | n <- names] definition query deps 0 0 True withData
+            snap1 = (putTable t snap) {snViews = M.insert name v (snViews snap)}
+        if not withData
+          then pure (ExecResult [] [] [], snap1)
+          else do
+            unpopulatedGate snap deps
+            snap2 <- fillMatview ctx snap1 name
+            pure (ExecResult [] [] [], snap2)
+  _ -> throwIO (featureNotSupported "statement is not implemented yet")
+
+-- | The fill (§3.1): empty the table half, then run the stored body as `INSERT INTO mv <body>`.
+fillMatview :: QCtx -> Snapshot -> Name -> IO Snapshot
+fillMatview ctx snap name = do
+  let v = snViews snap M.! name
+  t <- maybe (throwIO (undefinedTable ("relation \"" ++ name ++ "\" does not exist"))) pure (lookupTable snap name)
+  let rowsGone = treeSize (tblRows t) > 0
+      t0 = t
+        { tblRows = (tblRows t) {tRoot = Nothing, tCount = 0}
+        , tblNextRowId = 0
+        , tblIndexes = [ix {ixTree = (ixTree ix) {tRoot = Nothing, tCount = 0}} | ix <- tblIndexes t]
+        , tblStats = if rowsGone then M.map (\f -> f {csStale = True}) (tblStats t) else tblStats t
+        }
+      -- the internal INSERT is the one writer of the table half: it runs with the view entry aside
+      snapE = (putTable t0 snap) {snViews = M.delete name (snViews snap)}
+  writeIORef (mAffected (qcMeter ctx)) 0
+  (_, snapF) <- insert ctx {qcSnapshot = snapE, qcCtes = M.empty, qcOuter = Nothing} snapE (SInsert [name] [] [] (Just (viewQuery v)) False Nothing Nothing Nothing Nothing)
+  writeIORef (mAffected (qcMeter ctx)) 0
+  pure snapF {snViews = M.insert name v {viewPopulated = True} (snViews snapF)}
+
+-- | REFRESH MATERIALIZED VIEW (§3.2).
+refreshMatview :: QCtx -> Snapshot -> QName -> Bool -> Bool -> IO Snapshot
+refreshMatview ctx snap qn conc withData = do
+  let name = last qn
+  case qn of
+    [q, _]
+      | q == "temp" -> throwIO (undefinedTable ("relation \"" ++ intercalate "." qn ++ "\" does not exist"))
+      | q `elem` snAttached snap -> throwIO (featureNotSupported "a materialized view in an attached database is not supported")
+      | q /= "main" -> throwIO (undefinedTable ("database \"" ++ q ++ "\" is not attached"))
+    _ -> pure ()
+  when (name `elem` catalogNames) $ throwIO (sqlError "42809" ("\"" ++ name ++ "\" is not a table or materialized view"))
+  v <- case M.lookup name (snViews snap) of
+    Just v | viewMaterialized v -> pure v
+    _ | isJust (lookupTable snap name) -> throwIO (featureNotSupported ("\"" ++ name ++ "\" is not a materialized view"))
+      | relationTaken snap name -> throwIO (sqlError "42809" ("\"" ++ name ++ "\" is not a table or materialized view"))
+      | otherwise -> throwIO (undefinedTable ("relation \"" ++ name ++ "\" does not exist"))
+  case viewQuery v of
+    SUnparsed d -> throwIO (unparsedError d)
+    _ -> pure ()
+  when conc $ do
+    unless (viewPopulated v) $ throwIO (featureNotSupported "CONCURRENTLY cannot be used when the materialized view is not populated")
+    unless withData $ throwIO (syntaxError "CONCURRENTLY and WITH NO DATA options cannot be used together")
+    let t = fromJust (lookupTable snap name)
+        qualifies ix = ixUnique ix && ixKind ix == 0 && isNothing (ixPredicate ix) && all (isNothing . ikExpr) (ixKeys ix) && null (ixExclude ix)
+    unless (any qualifies (tblIndexes t)) $ throwIO (sqlError "55000" ("cannot refresh materialized view \"" ++ name ++ "\" concurrently"))
+  if not withData
+    then do
+      let t = fromJust (lookupTable snap name)
+          rowsGone = treeSize (tblRows t) > 0
+          t0 = t
+            { tblRows = (tblRows t) {tRoot = Nothing, tCount = 0}
+            , tblNextRowId = 0
+            , tblIndexes = [ix {ixTree = (ixTree ix) {tRoot = Nothing, tCount = 0}} | ix <- tblIndexes t]
+            , tblStats = if rowsGone then M.map (\f -> f {csStale = True}) (tblStats t) else tblStats t
+            }
+      pure (putTable t0 snap) {snViews = M.insert name v {viewPopulated = False} (snViews snap)}
+    else do
+      -- the body's own unpopulated references (planned now, against the current catalog)
+      writeIORef (qcDeps ctx) []
+      inits <- newIORef []
+      _ <- unmetered (qcMeter ctx) (planStatement ctx {qcCtes = M.empty, qcOuter = Nothing, qcInits = inits} (viewQuery v))
+      deps <- readIORef (qcDeps ctx)
+      unpopulatedGate snap deps
+      writeIORef (qcDeps ctx) []
+      fillMatview ctx snap name
+
+-- | DROP MATERIALIZED VIEW (§9).
+dropMatviews :: Snapshot -> [QName] -> Bool -> Bool -> IO Snapshot
+dropMatviews snap qns ifExists cascade = do
+  drops0 <- fmap concat . forM qns $ \qn -> do
+    let n = last qn
+    if isMatview snap n
+      then pure [n]
+      else if relationTaken snap n || n `elem` catalogNames
+        then throwIO (sqlError "42809" ("\"" ++ n ++ "\" is not a materialized view"))
+        else if ifExists then pure [] else throwIO (undefinedTable ("materialized view \"" ++ n ++ "\" does not exist"))
+  dropViewClosure snap (nub drops0) cascade
+
+-- | ALTER MATERIALIZED VIEW … RENAME (§9).
+alterMatview :: QCtx -> Snapshot -> QName -> Bool -> [AlterAction] -> IO Snapshot
+alterMatview ctx snap qn ifExists actions = do
+  let name = last qn
+  if isMatview snap name
+    then do
+      forM_ actions $ \a -> unless (aaAction a `elem` ["rename_table", "rename_column"]) $
+        throwIO (featureNotSupported "ALTER MATERIALIZED VIEW action is not supported")
+      alterTable ctx snap name ifExists actions False
+    else if relationTaken snap name
+      then throwIO (sqlError "42809" ("\"" ++ name ++ "\" is not a materialized view"))
+      else if ifExists then pure snap else throwIO (undefinedTable ("relation \"" ++ name ++ "\" does not exist"))

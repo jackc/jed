@@ -1316,7 +1316,8 @@ planFrom ctx from = case from of
         Just t | (take 1 qn == ["temp"] && length qn > 1 && not (tblTemp t)) || (take 1 qn == ["main"] && length qn > 1 && tblTemp t) ->
           throwIO (undefinedTable ("relation \"" ++ intercalate "." qn ++ "\" does not exist"))
         Just t0 -> do
-          recordDep ctx 0 name
+          -- a materialized view reads its table half; what a reader depends on is the view (§5)
+          recordDep ctx (if isMatview (qcSnapshot ctx) name then 1 else 0) name
           -- a version-skewed table's indexes are never seeked (collation.md §12)
           -- nor is an index whose stored definition did not parse (unparsable-definitions.md §3.4)
           let t1 = t0 {tblIndexes = [ix | ix <- tblIndexes t0, ixName ix `notElem` map fst (unparsedIndexes t0)]}
@@ -5086,7 +5087,7 @@ viewTemp snap v = go (5 :: Int) v
       _ -> False
 
 catalogNames :: [Name]
-catalogNames = ["jed_tables", "jed_columns", "jed_indexes", "jed_constraints", "jed_sequences", "jed_types", "jed_type_fields", "jed_views", "jed_statistics"]
+catalogNames = ["jed_tables", "jed_columns", "jed_indexes", "jed_constraints", "jed_sequences", "jed_types", "jed_type_fields", "jed_views", "jed_statistics", "jed_matviews"]
 
 catalogColumns :: Name -> [(Name, SqlType)]
 catalogColumns = \case
@@ -5098,6 +5099,7 @@ catalogColumns = \case
   "jed_types" -> [("name", tText), ("kind", tText)]
   "jed_type_fields" -> [("type_name", tText), ("name", tText), ("ordinal", tI32), ("type", tText), ("not_null", tBool)]
   "jed_views" -> [("name", tText), ("definition", tText), ("columns", tArray tText), ("check_option", tText), ("security_barrier", tBool), ("security_invoker", tBool)]
+  "jed_matviews" -> [("name", tText), ("definition", tText), ("columns", tArray tText), ("populated", tBool)]
   "jed_statistics" -> [("table_name", tText), ("column_name", tText), ("analyzed_rows", tI64), ("is_stale", tBool), ("null_count", tI64), ("distinct_count", tI64), ("sample_rows", tI64), ("average_width", tI64), ("mcv_count", tI32), ("histogram_count", tI32), ("term_count", tI32)]
   _ -> []
 
@@ -5109,9 +5111,13 @@ catalogRelation name
   | otherwise = Just $ \ctx -> do
       let snap = qcSnapshot ctx
           tables = sortOn (encode . tblName) (M.elems (snTables snap))
-          views = sortOn (encode . viewName) (M.elems (snViews snap))
+          -- a materialized view is neither a jed_tables nor a jed_views row (materialized-views.md §10)
+          views = sortOn (encode . viewName) [v | v <- M.elems (snViews snap), not (viewMaterialized v)]
+          matviews = sortOn (encode . viewName) [v | v <- M.elems (snViews snap), viewMaterialized v]
       case name of
-        "jed_tables" -> pure (pure [[vText (tblName t)] | t <- tables])
+        "jed_tables" -> pure (pure [[vText (tblName t)] | t <- tables, not (isMatview snap (tblName t))])
+        "jed_matviews" -> pure . pure $
+          [[vText (viewName v), vText (viewDefinition v), textArray (map vcName (viewColumns v)), vBool (viewPopulated v)] | v <- matviews]
         "jed_columns" -> do
           viewRows <- fmap concat . forM views $ \v -> do
             p <- planStatement ctx {qcCtes = M.empty, qcOuter = Nothing, qcSnapshot = fromMaybe (qcSnapshot ctx) (qcCatalogBase ctx)} (viewQuery v)

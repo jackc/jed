@@ -273,6 +273,21 @@ statement = do
         pure (SAnalyze tbl cols)
     | tokIs "explain" t -> advance >> explain
     | tokIs "reindex" t -> advance >> reindex
+    | tokIs "refresh" t -> do
+        _ <- advance
+        expect "materialized"
+        expect "view"
+        conc <- take' "concurrently"
+        n <- qualifiedName
+        wd <- do
+          wt <- take' "with"
+          if wt
+            then do
+              no <- take' "no"
+              expect "data"
+              pure (not no)
+            else pure True
+        pure (SRefreshMatview n conc wd)
     | qs -> query
     | tokIs "create" t -> advance >> create
     | tokIs "drop" t -> advance >> drop'
@@ -579,7 +594,7 @@ explain = do
   bad <- isAny ["explain", "analyze"]
   when bad $ syntax "invalid EXPLAIN statement prefix"
   inner <- statement
-  let ok = isQueryOrDml inner || case inner of SCreateTable {ctQuery = Just _} -> True; _ -> False
+  let ok = isQueryOrDml inner || case inner of SCreateTable {ctQuery = Just _} -> True; SCreateMatview {} -> True; _ -> False
   unless ok $ syntax "statement cannot be explained"
   pure (SExplain inner analyze' verbose costs lane)
 
@@ -1120,46 +1135,73 @@ create = do
   u <- take' "unlogged"
   when u $ failP (featureNotSupported "unlogged tables are not supported")
   m <- take' "materialized"
-  when m $ expect "view" >> failP (featureNotSupported "materialized views are not supported")
-  recursive <- take' "recursive"
-  v <- take' "view"
-  if v
-    then createView temporary replace recursive
-    else do
-      when recursive $ syntax "expected VIEW after RECURSIVE"
-      when replace $ syntax "expected VIEW after OR REPLACE"
-      t <- take' "table"
-      if t
-        then createTable temporary
-        else do
-          when temporary $ syntax "expected TABLE after TEMP"
-          dom <- take' "domain"
-          s <- if dom then pure False else take' "sequence"
-          if dom then createDomain else if s
-            then do
-              ine <- ifNotExists
-              n <- qualifiedName
-              SCreateSequence n ine <$> sequenceOptions False
-            else do
-              ty <- take' "type"
-              if ty
-                then do
-                  n <- qualifiedName
-                  expect "as"
-                  en <- take' "enum"
-                  expect "("
-                  e <- take' ")"
-                  if en
-                    then do
-                      ls <- if e then pure [] else sepBy1 stringToken <* expect ")"
-                      pure (SCreateEnum n ls)
-                    else do
-                      fs <- if e then pure [] else sepBy1 column <* expect ")"
-                      pure (SCreateType n fs)
-                else do
-                  unique <- take' "unique"
-                  i <- take' "index"
-                  if i then createIndex unique else syntax "syntax error at or near CREATE object kind"
+  when m $ do
+    when temporary $ syntax "syntax error at or near \"MATERIALIZED\""
+    when replace $ syntax "syntax error at or near \"MATERIALIZED\""
+    expect "view"
+  if m then createMatview else do
+    recursive <- take' "recursive"
+    v <- take' "view"
+    if v
+      then createView temporary replace recursive
+      else do
+        when recursive $ syntax "expected VIEW after RECURSIVE"
+        when replace $ syntax "expected VIEW after OR REPLACE"
+        t <- take' "table"
+        if t
+          then createTable temporary
+          else do
+            when temporary $ syntax "expected TABLE after TEMP"
+            dom <- take' "domain"
+            s <- if dom then pure False else take' "sequence"
+            if dom then createDomain else if s
+              then do
+                ine <- ifNotExists
+                n <- qualifiedName
+                SCreateSequence n ine <$> sequenceOptions False
+              else do
+                ty <- take' "type"
+                if ty
+                  then do
+                    n <- qualifiedName
+                    expect "as"
+                    en <- take' "enum"
+                    expect "("
+                    e <- take' ")"
+                    if en
+                      then do
+                        ls <- if e then pure [] else sepBy1 stringToken <* expect ")"
+                        pure (SCreateEnum n ls)
+                      else do
+                        fs <- if e then pure [] else sepBy1 column <* expect ")"
+                        pure (SCreateType n fs)
+                  else do
+                    unique <- take' "unique"
+                    i <- take' "index"
+                    if i then createIndex unique else syntax "syntax error at or near CREATE object kind"
+
+-- | CREATE MATERIALIZED VIEW (materialized-views.md §1).
+createMatview :: P Statement
+createMatview = do
+  ine <- ifNotExists
+  n <- qualifiedName
+  cols <- optionalNames
+  w <- isAny ["with", "using", "tablespace"]
+  when w $ syntax "syntax error: storage parameters, access methods and tablespaces are not supported"
+  expect "as"
+  start <- getAt
+  q <- nested query
+  end <- getAt
+  def <- sliceText start end
+  wd <- do
+    wt <- take' "with"
+    if wt
+      then do
+        no <- take' "no"
+        expect "data"
+        pure (not no)
+      else pure True
+  pure (SCreateMatview n ine cols q def wd)
 
 createView :: Bool -> Bool -> Bool -> P Statement
 createView temporary replace recursive = do
@@ -1678,6 +1720,7 @@ drop' = do
       | tokIs "type" t -> advance >> pure "type"
       | tokIs "table" t -> advance >> pure "table"
       | tokIs "view" t -> advance >> pure "view"
+      | tokIs "materialized" t -> advance >> expect "view" >> pure "matview"
       | tokIs "index" t -> advance >> pure "index"
       | otherwise -> failP (featureNotSupported "DROP object kind is not implemented")
   ie <- ifExists
@@ -1690,6 +1733,7 @@ drop' = do
     "domain" -> SDropDomain ns ie cascade
     "table" -> SDropTable ns ie cascade
     "view" -> SDropView ns ie cascade
+    "matview" -> SDropMatview ns ie cascade
     _ -> SDropIndex ns ie cascade
 
 -- DML -------------------------------------------------------------------------------------------
@@ -2066,6 +2110,18 @@ alter' = do
           when (null opts) $ syntax "syntax error: expected sequence options"
           pure (SAlterSequence n ie Nothing opts)
     else do
+     mat <- take' "materialized"
+     if mat
+      then do
+        expect "view"
+        ie <- ifExists
+        tbl <- qualifiedName
+        rn <- is "rename"
+        -- the other PostgreSQL actions change objects jed does not have (materialized-views.md §9)
+        unless rn $ failP (featureNotSupported "this ALTER MATERIALIZED VIEW action is not supported")
+        acts <- sepBy1 (alterItem False (pure ()))
+        pure (SAlterMatview tbl ie (concat acts))
+      else do
       view <- take' "view"
       unless view (expect "table")
       ie <- ifExists

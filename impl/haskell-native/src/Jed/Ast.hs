@@ -311,6 +311,10 @@ data Statement
       , cvOptions :: [(Name, String)]
       }
   | SDropView [QName] Bool Bool
+  | SCreateMatview QName Bool [Name] Statement String Bool -- ^ name, IF NOT EXISTS, column names, body, definition, WITH DATA (materialized-views.md §1)
+  | SRefreshMatview QName Bool Bool -- ^ name, CONCURRENTLY, WITH DATA
+  | SDropMatview [QName] Bool Bool
+  | SAlterMatview QName Bool [AlterAction] -- ^ ALTER MATERIALIZED VIEW … RENAME
   | SCreateSequence QName Bool [SeqOption]
   | SAlterSequence QName Bool (Maybe Name) [SeqOption]
   | SDropSequence [QName] Bool Bool

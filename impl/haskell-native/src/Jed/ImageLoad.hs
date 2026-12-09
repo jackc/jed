@@ -88,7 +88,7 @@ openImage env bytes = do
   let viewRecord v =
         View (cvwName v) [ViewColumn c dflt | (c, dflt) <- cvwColumns v] (cvwDef v)
           (either (const (SUnparsed ("view \"" ++ cvwName v ++ "\""))) id (parseStatement (cvwDef v)))
-          [(k, d) | (k, d, _) <- cvwDeps v] (cvwCheckOption v) (cvwFlags v)
+          [(k, d) | (k, d, _) <- cvwDeps v] (cvwCheckOption v) (cvwFlags v .&. 3) (cvwFlags v .&. 4 /= 0) (cvwFlags v .&. 8 /= 0)
   writeCommitted db snapV {snViews = foldl (\m v -> M.insert (cvwName v) (viewRecord v) m) (snViews snapV) views}
   -- the persisted sequence state and constant defaults
   snap0 <- readIORef' db

@@ -14,6 +14,7 @@ module Jed.Catalog
   , TermStats (..)
   , Sequence (..)
   , View (..)
+  , isMatview
   , ViewColumn (..)
   , Snapshot (..)
   , emptySnapshot
@@ -157,7 +158,13 @@ data View = View
   , viewDeps :: [(Int, Name)] -- ^ (0 table, 1 view, 3 type)
   , viewCheckOption :: Int
   , viewFlags :: Int
+  , viewMaterialized :: Bool -- ^ a materialized view: its rows are the table half of the same name (materialized-views.md)
+  , viewPopulated :: Bool
   }
+
+-- | A materialized view of this name (materialized-views.md §5).
+isMatview :: Snapshot -> Name -> Bool
+isMatview snap n = maybe False viewMaterialized (M.lookup n (snViews snap))
 
 data Snapshot = Snapshot
   { snTables :: M.Map Name Table

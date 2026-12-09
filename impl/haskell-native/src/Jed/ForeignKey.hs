@@ -84,6 +84,7 @@ resolveForeignKey snap t taken schemaTaken c = do
     if pname == name
       then pure t
       else case lookupTable snap pname of
+        Just _ | isMatview snap pname -> throwIO (sqlError "42809" ("referenced relation " ++ quoted pname ++ " is not a table"))
         Just p -> pure p
         Nothing
           | M.member pname (snViews snap) -> throwIO (sqlError "42809" ("referenced relation " ++ quoted pname ++ " is not a table"))

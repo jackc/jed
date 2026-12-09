@@ -101,6 +101,8 @@ shapeOf snap checkCols st = case st of
       , length qn == 1 || init qn == ["main"]
       , name <- last qn
       , name `notElem` catalogNames
+      -- a materialized view is not an updatable base (materialized-views.md §6)
+      , not (isMatview snap name)
       , isJust (lookupTable snap name) || M.member name (snViews snap) =
           let label = fromMaybe name alias
               plain = any (isPlain label . unwrapP . itemExpr) (selItems s)
@@ -144,7 +146,10 @@ targetView snap qn
 -- target. @targets@ are the statement's target view columns (Nothing: every view column, an
 -- INSERT without a list); @setTargets@ an ON CONFLICT DO UPDATE's SET columns.
 prepareViewWrite :: QCtx -> QName -> WKind -> Maybe [Name] -> [Name] -> IO (Maybe VTarget)
-prepareViewWrite ctx qn kind targets setTargets = case targetView snap qn of
+prepareViewWrite ctx qn kind targets setTargets = do
+ when ((length qn == 1 || init qn == ["main"]) && isMatview snap (last qn)) $
+   throwIO (sqlError "42809" ("cannot change materialized view \"" ++ last qn ++ "\""))
+ case targetView snap qn of
   Nothing -> pure Nothing
   Just top -> do
     -- an unparsed view cannot be written through (unparsable-definitions.md §3.1)

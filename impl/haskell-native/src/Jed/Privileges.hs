@@ -33,6 +33,7 @@ preflight :: Envelope -> [Name] -> Snapshot -> Statement -> IO ()
 preflight env catalog snap stmt = do
   let gated = case stmt of
         SExplain inner@SCreateTable {} _ _ _ _ -> inner
+        SExplain inner@SCreateMatview {} _ _ _ _ -> inner
         _ -> stmt
       tempOnly = tempDdl snap gated
   when (isDdl gated && not tempOnly && not (enAllowDdl env)) $ throwIO (sqlError "42501" "permission denied: schema changes are disabled for this session")
@@ -76,6 +77,10 @@ isDdl = \case
   SDropTable {} -> True
   SCreateView {} -> True
   SDropView {} -> True
+  SCreateMatview {} -> True
+  SRefreshMatview {} -> True
+  SDropMatview {} -> True
+  SAlterMatview {} -> True
   SCreateSequence {} -> True
   SAlterSequence {} -> True
   SDropSequence {} -> True
@@ -119,6 +124,12 @@ needs catalog snap = stmtNeeds []
       SCreateTable {ctQuery = Just q} | ctWithData st -> stmtNeeds ctes q
       SCreateTable {ctQuery = Just _} -> []
       SCreateView {cvQuery = q} -> stmtNeeds ctes q
+      -- a materialized view needs its body's privileges at creation, WITH NO DATA too; a refresh
+      -- needs EXECUTE on the body's functions only (materialized-views.md §8)
+      SCreateMatview _ _ _ q _ _ -> stmtNeeds ctes q
+      SRefreshMatview qn _ _ -> case M.lookup (last qn) (snViews snap) of
+        Just v | viewMaterialized v -> [nd | nd@("execute", _) <- stmtNeeds [] (viewQuery v)]
+        _ -> []
       SInsert {} -> let xs = insertNeeds ctes st in xs ++ invokerWrite (relKey (insTable st)) False xs
       SUpdate {} -> let xs = updateNeeds ctes st in xs ++ invokerWrite (relKey (updTable st)) True xs
       SDelete {} -> let xs = deleteNeeds ctes st in xs ++ invokerWrite (relKey (delTable st)) True xs
@@ -268,6 +279,8 @@ needs catalog snap = stmtNeeds []
              in [("select", n) | isRelation n] ++ virtualNeeds n ++ case M.lookup n (snViews snap) of
                   -- a security_invoker view's body is checked against the reader too (views.md §9);
                   -- a definer view's body only for its functions
+                  -- a materialized view's body is not run by a read (materialized-views.md §8)
+                  Just v | viewMaterialized v -> []
                   Just v | not (M.member n (snTables snap)) && invoker v -> stmtNeeds [] (viewQuery v)
                   Just v -> [nd | nd@("execute", _) <- stmtNeeds [] (viewQuery v)]
                   Nothing -> []

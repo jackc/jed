@@ -163,7 +163,7 @@ execute h meter stmt args = do
         throwIO (e :: SqlError)
   case stmt of
     -- a view body has no parameters (42P02)
-    SCreateView {} -> do
+    _ | isViewDdl stmt -> do
       use <- readIORef (mParamUse meter)
       case M.lookupMin use of
         Just (i, _) -> undo (sqlError "42P02" ("there is no parameter $" ++ show i))
@@ -273,3 +273,10 @@ _unusedMap = M.empty
 
 _unusedUnless :: IO ()
 _unusedUnless = unless True (pure ())
+
+-- | A view or materialized view definition: its body has no parameters (42P02).
+isViewDdl :: Statement -> Bool
+isViewDdl st = case st of
+  SCreateView {} -> True
+  SCreateMatview {} -> True
+  _ -> False
