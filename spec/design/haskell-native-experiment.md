@@ -21,6 +21,54 @@ evaluation is the one property no current core has.
   page service — then an independent review. Evaluator findings settle before storage builds on
   them.
 
+### Refresh toward `6788ec9b6`, 2026-12-08 (second pass)
+
+The branch was rebased onto `6788ec9b6` and continued from the spec, in the order of how many
+failing files each item unlocked. No file that passed at the first pass regressed. Added:
+
+- **Arrays.** Flat `ARRAY[…]` elements unify by COALESCE's rule: `f32` elements widen through a
+  charged cast, and stacked arrays charge their growth. An untyped `ARRAY[…]` right operand of a
+  container operator re-resolves with the other side's array type.
+- **ON CONFLICT.** Expression elements in the target. Every inferable unique index is an arbiter
+  (PK first, then by name), and the first conflicting arbiter decides. `WHERE index_predicate`
+  works through views.
+- **Recursive CTEs.**
+  - Set-operation recursive terms, and self-references inside derived tables and nested `WITH`.
+  - PostgreSQL's context walk for recursive well-formedness.
+  - The SEARCH/CYCLE top-level-reference rule.
+  - Recursive `UNION` dedup releases each duplicate as soon as it is met.
+- **Parameters.** Parameter typing follows the spec's SELECT clause order (FINDINGS 57, resolved).
+- **Folding and proofs.**
+  - Safe-conjunct value proofs: integer `/` and `%` by a plan-time literal, and compiled regex
+    patterns.
+  - Costed hash candidates take the full gate.
+  - Inlined CTE bodies drop their type-probe setups.
+  - An IN list folds as its left-deep OR chain, and EXPLAIN VERBOSE spells it that way.
+- **GIN.**
+  - Container-element queries: anonymous record keys, and `jsonb[]` queries over `array_ops`.
+  - Combined multi-column gathers, and multi-arm `BitmapOr` across indexes.
+  - Operands that read outer columns (correlated subqueries) or sibling expressions
+    (index-nested-loop).
+- **GiST.**
+  - Partial and multi-column indexes serving reads, with the 32-column limit. Exclusion backing
+    indexes serve reads too.
+  - Scalar `=` over `f32`, `f64` and `interval`.
+- **Index keys.** A range, array, composite, enum or `bpchar` key element after the equality prefix
+  (self-delimiting key bodies).
+- **Casts.** A text → text cast with no varchar length is the identity, in a ROW field too
+  (FINDINGS 61).
+
+**Not yet done** (each a failing corpus file):
+- Host types and layout classes: `inet`/`cidr`, the `types/host_*` and `query/host_inet_*` files,
+  and `query/layout_class_widening.test`.
+- The layout-class memory pins: `resource/query_memory_*` and `resource/storage_memory_catalog_*`.
+- One LATERAL key-set cost (FINDINGS 60, `subquery/fold_bodies.test`).
+- One outer-join virtual-column cost (`expr/generated_column_virtual_cost.test`).
+
+New findings: 59–61.
+
+Result at branch tip: 884 of 904 applicable corpus files pass in memory mode (913 files, 9 inapplicable; 26,248 of 27,337 records), up from 855 at the first pass.
+
 ### Refresh toward `c7d5df45b`, 2026-12-08 (partial)
 
 Explicitly requested, breadth-first and best-effort. Master had moved from `637bd3e7a` (format v56)
