@@ -1,5 +1,38 @@
 # C# experiment — verification history
 
+## Sync to master — 2026-12-08
+
+Semantic baseline: `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, format **v75**. Source SHA-256
+(`csharp-native:build` digest): `68ab38e85428e4488337baf03ae7d83b08f0ec4fa06ea584f7d9544bdb84bea4`.
+Default Release JIT only; every corpus gate below ran `conformance --all` against a captured copy
+of that build. Linux x86-64, .NET SDK 11.0.100.
+
+| Storage mode | Selected files | Passing files | Records | Failures | Declared mode exclusions |
+|---|---:|---:|---:|---:|---:|
+| Memory | 922 | 920 | 27,409 | 0 | 2 |
+| Reopened plain file | 922 | 812 | 24,849 | 0 | 110 |
+| Reopened encrypted file | 922 | 811 | 24,814 | 0 | 111 |
+
+- `conformance-peer`: independent pinned Go matches all **811 encrypted files and 3,568
+  cost/EXPLAIN events**, 0 mismatches.
+- `csharp-native:test`: all 67 check groups pass. These include every shared v75 fixture (decode
+  and re-encode, the host-type goldens resolved against the inet and layouts extensions) and the
+  new change-notification checks, which mirror `impl/rust/tests/change_notifications.rs`.
+- `codegen --check`: every catalog matches.
+- `csharp-native:process`: all **34** scenarios pass with C# actors, including
+  `change_notifications.process.toml` and `backup.process.toml`'s re-pinned image counts.
+- `simulation-sweep --regress`: **25 of 26** saved traces match pinned Go exactly. The exception is
+  `analyze-custom-key-unavailable.sim`: its check step reopens the image without the layouts
+  extension, and the C# core does not open a file whose host type is unavailable (host-types.md §9,
+  unported; see [csharp-native-scope.md](../../spec/design/csharp-native-scope.md)).
+- **An unexplained abort.** One of three memory-mode runs of this source was killed by SIGABRT after
+  175 files, with no runtime message and nothing on stderr. Two reruns, one with .NET crash reports
+  and minidumps enabled, completed with the counts above and left no dump. The cause is not known.
+  It is recorded here rather than counted as a flake fixed.
+
+NativeAOT and Runtime Async variants, Rust/Node process pairings, and the benchmarks were not rerun
+for this sync.
+
 ## Sync to master — 2026-12-01
 
 Semantic baseline: `637bd3e7a701fcc4f571cc24b39ac6198af14d36` (master with the

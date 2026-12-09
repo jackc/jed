@@ -1,5 +1,46 @@
 # C# experiment progress
 
+## Sync to master — 2026-12-08
+
+This sync targets `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, **format v75** (922 pinned SQL files,
+34 process scenarios, 26 saved simulation regressions). `baseline.json` pins it and the generated
+catalogs were regenerated. Everything was ported from the spec, with Go, Rust and TypeScript read
+only as pattern references. No dependency was added and no benchmark was run.
+
+Ported (the branch's `csharp-native:` commits from `a3fd37b2f` on):
+
+- **Storage formats v57–v75**: the per-type catalog entries, v72 one-bit `bool` regions (kind 7),
+  kind 4 for temporal and integer-class host arrays, the varbytes-class dictionary, the v74
+  per-file type directory, and v75 storable `jsonpath`.
+- **SQL surface**: enums, domains, array typmods, `bpchar`, wide decimals, virtual generated
+  columns, materialized views, `time`, and the GIN and GiST follow-ons.
+- **Layout classes and host types**: inet/cidr and the layouts test extension, typmods, class
+  rules, custom keys, host functions, operators and aggregates, host/built-in array unification,
+  unknown polymorphic arguments, and common-type literals.
+- **Planner, estimator and cost**: every change in range, including owner-relation join-filter
+  statistics. A PK range term is half-open, so `BETWEEN x AND x` is a range, not an
+  `index_fetch` point; a saved simulation trace caught this.
+- **Large values**: chains kept by `ON CONFLICT DO UPDATE`, by `ALTER TABLE` rewrites, and by a
+  committed root leaf re-read as written.
+- **Change notifications**: `Database.DataVersionAsync`, `Database.SetCommitHookAsync` and
+  `CommitEvent`; page-service protocol v2 (table sets, `watch_commits`, `commit_notice`, check C,
+  the 256-notice fold); and the owner answering `hello` only after a client commit's finish.
+- **Simulator**: `revoke [commit]`, the commit-event oracle, the stale-key host reopen, inet and
+  layouts registered in every opening, the reconnect-past-maintenance commit oracle, and the
+  maintenance commit due when the free list ends at the high-water.
+
+Fixed along the way:
+
+- Enum and domain columns keep expression defaults only (enum.md §4, domain.md §7).
+- A table may have zero columns after `DROP COLUMN … CASCADE`.
+- Statistics validation runs after enum labels are bound.
+- An attachment's owner reports its commits under the attachment's name.
+
+Still open: opening a file whose host type is unavailable (host-types.md §9), and the
+`verify_live` walk. Both are listed with reasons in
+[csharp-native-scope.md](../../spec/design/csharp-native-scope.md); the counts are in
+[VERIFICATION.md](VERIFICATION.md).
+
 ## Authorized sync to master — 2026-12-01
 
 The maintainer asked for every experimental core to be brought up to the
