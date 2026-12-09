@@ -26,7 +26,8 @@ final class PlanEstimate {
         if (syntax instanceof SqlParser.Name || syntax instanceof SqlParser.Literal || syntax instanceof SqlParser.Parameter || syntax instanceof SqlParser.StoredValue || syntax instanceof SqlParser.ColumnSlot || syntax instanceof SqlParser.Star) return 0;
         if (syntax instanceof SqlParser.Cast cast && cast.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) return 0;
         if (syntax instanceof SqlParser.Cast cast && cast.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null") && cast.target().dimensions() > 0) return 0;
-        long count = syntax instanceof SqlParser.Collate ? 0 : syntax instanceof SqlParser.Between ? 3 : 1;
+        // ROW(...)::type resolves to one row node with per-field casts (composite.md §8): the cast adds no operation.
+        long count = syntax instanceof SqlParser.Collate || syntax instanceof SqlParser.Cast rowCast && DefaultExpression.unwrap(rowCast.value()) instanceof SqlParser.RowConstructor ? 0 : syntax instanceof SqlParser.Between ? 3 : 1;
         if (syntax instanceof SqlParser.In in && in.query() == null) count = Math.max(1, 2L * in.values().size() - 1);
         if (syntax instanceof SqlParser.Quantified value && value.array() instanceof SqlParser.ArrayConstructor array) count = add(count, array.values().size());
         if (syntax instanceof SqlParser.Quantified value && value.query() == null && value.array() instanceof SqlParser.StoredValue stored && stored.value().type().kind() == SqlType.Kind.ARRAY)
@@ -40,7 +41,8 @@ final class PlanEstimate {
         if (syntax instanceof SqlParser.Name || syntax instanceof SqlParser.Literal || syntax instanceof SqlParser.Parameter || syntax instanceof SqlParser.StoredValue || syntax instanceof SqlParser.ColumnSlot || syntax instanceof SqlParser.Star) return 0;
         if (syntax instanceof SqlParser.Cast cast && cast.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) return 0;
         if (syntax instanceof SqlParser.Cast cast && cast.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null") && cast.target().dimensions() > 0) return 0;
-        long count = syntax instanceof SqlParser.Collate ? 0 : syntax instanceof SqlParser.Between ? 3 : 1;
+        // ROW(...)::type resolves to one row node with per-field casts (composite.md §8): the cast adds no operation.
+        long count = syntax instanceof SqlParser.Collate || syntax instanceof SqlParser.Cast rowCast && DefaultExpression.unwrap(rowCast.value()) instanceof SqlParser.RowConstructor ? 0 : syntax instanceof SqlParser.Between ? 3 : 1;
         if (syntax instanceof SqlParser.In in && in.query() == null) count = Math.max(1, 2L * in.values().size() - 1);
         if (syntax instanceof SqlParser.Quantified q && q.query() == null) {
             Long length = q.array() instanceof SqlParser.ArrayConstructor array ? (long)array.values().size() : null;

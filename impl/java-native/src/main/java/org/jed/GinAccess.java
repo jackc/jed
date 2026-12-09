@@ -67,6 +67,8 @@ final class GinAccess {
                     boolean json=key.type().kind()==SqlType.Kind.JSONB;
                     if(json && List.of("=","&&","member","<@").contains(strategy) ||!json && List.of("?","?|","?&","@?","@@").contains(strategy))continue;
                     SqlType expected=List.of("@?","@@").contains(strategy)?SqlType.JSONPATH:strategy.equals("member")?key.type().element():strategy.equals("?")?SqlType.TEXT:List.of("?|","?&").contains(strategy)?SqlType.array(SqlType.TEXT):key.type();
+                    // An anonymous-record member resolves as itself: it keys only when its fields already match (gin.md §4.6).
+                    if(strategy.equals("member") && expected.kind()==SqlType.Kind.COMPOSITE && DefaultExpression.unwrap(operand) instanceof SqlParser.RowConstructor)expected=null;
                     ScalarPlan.Expression expression;
                     long[]usage=constants.referenceUsage();
                     try {expression=constants.resolve(operand,expected);}catch(SqlException failure){if(List.of("42703","42P01").contains(failure.sqlState()))continue;throw failure;}
@@ -76,8 +78,9 @@ final class GinAccess {
                     if(!expression.constant() && !(operand instanceof SqlParser.Name) && !available(operand,constants))continue;
                     if(unknown) {
                         // Plan time: an operand read only at execution (a correlated outer column) estimates as an unknown value.
-                        // So does a constant holding an uncorrelated subquery, which runs on first use, never at planning.
-                        if(!correlated && !(expression.constant() && subquery(operand)))continue;
+                        // So does any other constant the planner has not folded to a literal (a ROW(...)::type, a call), and one
+                        // holding an uncorrelated subquery, which runs on first use, never at planning.
+                        if(!correlated && !expression.constant())continue;
                         return new Bound(index,List.of(),List.of("&&","?|","<@").contains(strategy),List.of(),false).withPredicate(conjunct);
                     }
                     SqlValue value=meter.unmetered(()->expression.run(meter));boolean any=List.of("&&","?|","<@").contains(strategy);
@@ -97,7 +100,13 @@ final class GinAccess {
                         List<SqlValue>elements=strategy.equals("member")?List.of(value):value.asArray().elements();
                         for(SqlValue element:elements) {
                             if(element.isNull()){if(strategy.equals("@>"))impossible=true;continue;}
-                            SqlValue converted=convert(element,key.type().element());
+                            SqlValue converted;
+                            if(key.type().element().kind()==SqlType.Kind.COMPOSITE && !element.type().equals(key.type().element())) {
+                                // An anonymous record keys like a stored element only when every field already has the
+                                // composite field's type; otherwise the full scan and the residual decide (gin.md §4.6).
+                                converted=record(element,key.type().element());
+                                if(converted==null)return new Bound(index,List.of(),false,List.of(),true).withPredicate(conjunct);
+                            } else converted=convert(element,key.type().element());
                             if(converted==null){if(!any)impossible=true;continue;}set.add(GinIndex.elementTerm(converted));
                         }
                         terms=impossible?List.of():List.copyOf(set);
@@ -198,6 +207,23 @@ final class GinAccess {
         return true;
     }
     private static void flattenOr(SqlParser.Expr expression,List<SqlParser.Expr>result){if(expression instanceof SqlParser.Binary binary && binary.op().equals("or")){flattenOr(binary.left(),result);flattenOr(binary.right(),result);}else result.add(expression);}
+    private static SqlValue record(SqlValue value,SqlType target) {
+        if(value.type().kind()!=SqlType.Kind.RECORD && value.type().kind()!=SqlType.Kind.COMPOSITE)return null;
+        List<SqlValue>fields=value.asComposite();if(fields.size()!=target.fields().size())return null;
+        List<SqlValue>result=new ArrayList<>();
+        for(int i=0;i<fields.size();i++) {
+            SqlValue field=fields.get(i);SqlType type=target.fields().get(i).type();
+            if(field.isNull()){result.add(SqlValue.nullValue(type));continue;}
+            if(field.type().kind()!=type.kind() && !(field.type().isInteger() && type.isInteger()))return null;
+            if(type.kind()==SqlType.Kind.COMPOSITE){SqlValue nested=record(field,type);if(nested==null)return null;result.add(nested);continue;}
+            if(!field.type().equals(type)) {
+                // The same kind: an integer within the field's width, or a typmod-only difference.
+                try{field=SqlCasts.cast(field,type);}catch(SqlException failure){return null;}
+            }
+            result.add(field);
+        }
+        return SqlValue.ofComposite(target,result);
+    }
     private static SqlValue convert(SqlValue value,SqlType target) {
         if(value.type().equals(target))return value;
         if(target.kind()==SqlType.Kind.F32 && value.type().kind()==SqlType.Kind.F64 && !Double.isNaN(value.asFloat()) && (double)(float)value.asFloat()!=value.asFloat())return null;

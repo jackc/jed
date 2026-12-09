@@ -15,10 +15,25 @@ final class GinIndex {
     static void validateType(SqlType type) {
         if(type.kind()==SqlType.Kind.JSONB)return;
         if(type.kind()!=SqlType.Kind.ARRAY)throw new SqlException("42704","type has no GIN operator class: "+type);
-        switch(type.element().kind()) {
-            case I16,I32,I64,BOOLEAN,UUID,DATE,TIMESTAMP,TIMESTAMPTZ,F32,F64,INTERVAL,TEXT,BYTEA,DECIMAL -> {}
-            default -> throw new SqlException("0A000","array element type has no supported GIN operator class: "+type.element());
-        }
+        SqlType element=type.element();
+        // json has no equality, so array containment cannot compare its elements (PostgreSQL's 42883).
+        if(element.kind()==SqlType.Kind.JSON)throw new SqlException("42883","could not identify a comparison function for type json");
+        boolean admitted=switch(element.kind()) {
+            case I16,I32,I64,BOOLEAN,UUID,DATE,TIMESTAMP,TIMESTAMPTZ,F32,F64,INTERVAL,TEXT,BYTEA,DECIMAL,JSONB -> true;
+            // A keyable composite: every field, recursively, a key type (gin.md §3/§4.6).
+            case COMPOSITE -> keyable(element);
+            default -> false;
+        };
+        if(!admitted)throw new SqlException("0A000","array element type has no supported GIN operator class: "+element);
+    }
+    /** The composite key gate (composite.md §6): no jsonb, json, or array-of-composite field. */
+    private static boolean keyable(SqlType type) {
+        return switch(type.kind()) {
+            case COMPOSITE -> type.fields().stream().allMatch(field->keyable(field.type()));
+            case ARRAY -> type.element().kind()!=SqlType.Kind.COMPOSITE && keyable(type.element());
+            case JSON,JSONB,JSONPATH,UNKNOWN,RECORD -> false;
+            default -> true;
+        };
     }
     static Engine.Index definition(SqlParser.CreateIndex syntax,Engine.Table table,Engine.Snapshot snapshot,QueryEnvironment environment,Database database) {
         List<Engine.IndexKey>keys=new ArrayList<>();List<String>parts=new ArrayList<>();
@@ -78,7 +93,8 @@ final class GinIndex {
         return switch(value.type().kind()) {
             case TEXT -> escaped(cut(SqlText.encode(value.asText())));
             case BYTEA -> escaped(cut(value.asBytes()));
-            case DECIMAL -> cut(Encoding.key(value));
+            // Composite and jsonb elements term by the first 128 bytes of their key (gin.md §4.6).
+            case DECIMAL,COMPOSITE,JSONB -> cut(Encoding.key(value));
             default -> Encoding.key(value);
         };
     }

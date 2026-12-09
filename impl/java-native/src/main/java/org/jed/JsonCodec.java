@@ -6,8 +6,9 @@ import java.util.ArrayList;
 final class JsonCodec {
     private JsonCodec() {}
     static void key(Encoding.Sink out, JsonNode node, boolean root) {
-        if (root && node.kind() == JsonNode.Kind.ARRAY && node.elements().isEmpty()) { out.u8(0); return; }
-        int rank = switch (node.kind()) { case NULL -> 1; case STRING -> 2; case NUMBER -> 3; case BOOLEAN -> node.booleanValue() ? 5 : 4; case ARRAY -> 6; case OBJECT -> 7; };
+        // jsonb-order-preserving (encoding.md §2.13, spec/encoding/jsonb.toml): the root empty array ranks 0x01.
+        if (root && node.kind() == JsonNode.Kind.ARRAY && node.elements().isEmpty()) { out.u8(1); return; }
+        int rank = switch (node.kind()) { case NULL -> 2; case STRING -> 3; case NUMBER -> 4; case BOOLEAN -> node.booleanValue() ? 6 : 5; case ARRAY -> 7; case OBJECT -> 8; };
         out.u8(rank);
         switch (node.kind()) {
             case STRING -> out.raw(Encoding.key(SqlValue.ofText(node.string())));

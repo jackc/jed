@@ -63,13 +63,14 @@ final class IndexKeyReader {
             if (depth > 256) throw invalid();
             int kind = byteValue();
             switch (kind) {
-                case 0 -> { if (!root) throw invalid(); }
-                case 1, 4, 5 -> { }
-                case 2 -> terminated();
-                case 3 -> decimal();
-                case 6, 7 -> {
-                    long count = unsigned4(); if (count > bytes.length - at || kind == 7 && count > (bytes.length - at) / 3) throw invalid();
-                    for (long i = 0; i < count; i++) { if (kind == 7) terminated(); json(depth + 1, false); }
+                // encoding.md §2.13 ranks: 0x01 root [], 0x02 null, 0x03 string, 0x04 number, 0x05/0x06 booleans, 0x07 array, 0x08 object.
+                case 1 -> { if (!root) throw invalid(); }
+                case 2, 5, 6 -> { }
+                case 3 -> terminated();
+                case 4 -> decimal();
+                case 7, 8 -> {
+                    long count = unsigned4(); if (count > bytes.length - at || kind == 8 && count > (bytes.length - at) / 3) throw invalid();
+                    for (long i = 0; i < count; i++) { if (kind == 8) terminated(); json(depth + 1, false); }
                 }
                 default -> throw invalid();
             }
