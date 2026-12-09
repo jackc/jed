@@ -139,6 +139,8 @@ internal static class OpenExpression
         }
         var source = Jed.Evaluate.Expr(expression.Args[0], meter, row: row);
         if (expression.Op == "field") return source.IsNull ? SqlValue.Null(expression.Type) : source.AsComposite().Fields[expression.Slot];
+        // functions.md §3: only a NULL array skips its subscripts.
+        if (source.IsNull) return SqlValue.Null(expression.Type);
         var bounds = expression.Args.Skip(1).Select(dimension => dimension.Args.Select(bound => bound.Op == "omitted" ? (SqlValue?)null : Jed.Evaluate.Expr(bound, meter, row: row)).ToArray()).ToArray();
         if (source.IsNull || bounds.Any(dimension => dimension.Any(bound => bound.HasValue && bound.Value.IsNull))) return SqlValue.Null(expression.Type);
         if (expression.Text != "slice") return source.AsArray().Element(bounds.Select(dimension => (long?)dimension[0]!.Value.AsInteger()).ToArray());

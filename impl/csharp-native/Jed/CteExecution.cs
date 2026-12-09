@@ -6,6 +6,9 @@ internal sealed record CteSyntax(string Name, string[]? Columns, SelectSyntax Qu
 internal sealed record WithStatementSyntax(CteSyntax[] Definitions, bool Recursive, StatementSyntax Body) : StatementSyntax;
 internal sealed class QueryScope(QueryScope? parent = null, OuterFrame? frame = null, bool sameLevel = false, bool forbidden = false)
 {
+    // cost.md "Subqueries": inside a nested WITH node (any WITH but the statement's own
+    // leading one) an uncorrelated subquery runs with its body, per run.
+    internal bool NestedWith { get; init; } = parent?.NestedWith ?? false;
     internal BoundColumn[] OuterColumns { get; } = Columns(parent, frame, sameLevel, forbidden);
     private static BoundColumn[] Columns(QueryScope? parent, OuterFrame? frame, bool sameLevel, bool forbidden)
     {

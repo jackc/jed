@@ -170,8 +170,7 @@ internal static class SubqueryExecution
         }, StringComparer.Ordinal);
         var items = query.Items.Select(item => item with { Expression = BindExpression(item.Expression) }).ToArray();
         var distinctOn = query.DistinctOn?.Select(BindExpression).ToArray();
-        // A VALUES body's ORDER BY is outside the plan-setup fold: its scalar
-        // subquery still runs per row, as in the supported cores.
+        // A VALUES body's ORDER BY inside a nested WITH node: its scalar subquery runs per row.
         Expression BindValuesOrder(Expression expression)
         {
             Resolved PerRow(Resolved value)
@@ -187,7 +186,8 @@ internal static class SubqueryExecution
             Expression Visit(Expression node) => node with { Binding = node.Binding is null ? null : PerRow(node.Binding), Args = node.Args.Select(Visit).ToArray() };
             return Visit(BindExpression(expression));
         }
-        var order = query.Order?.Select(key => key with { Expression = query.ValuesQuery ? BindValuesOrder(key.Expression) : BindExpression(key.Expression) }).ToArray();
+        // cost.md "Subqueries": only inside a nested WITH node does it run per row.
+        var order = query.Order?.Select(key => key with { Expression = query.ValuesQuery && scope?.NestedWith == true ? BindValuesOrder(key.Expression) : BindExpression(key.Expression) }).ToArray();
         return query with { DistinctOn = distinctOn, Items = items, Windows = windows, Filter = filter, Order = order, GroupBy = groupBy, Having = having };
     }
     internal static async IAsyncEnumerable<SqlValue[]> Initialized(Func<ValueTask> initialize, IAsyncEnumerable<SqlValue[]> source,

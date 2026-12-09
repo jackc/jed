@@ -63,9 +63,15 @@ if (set.Operation != "union" || !set.All)
                 SqlType Column(BoundColumn a, BoundColumn b)
                 {
                     // types.md §5: a bare string literal column is read as the other arm's type.
-                    if (a.Literal is { } literal && Resolve.AdaptsBareLiteral(b.Type)) { _ = Resolve.Cast(literal.Constant, b.Type); return b.Type; }
-                    if (b.Literal is { } other && Resolve.AdaptsBareLiteral(a.Type)) { _ = Resolve.Cast(other.Constant, a.Type); return a.Type; }
+                    if (a.Literal is { } literal && Resolve.AdaptsBareLiteral(b.Type)) { Validate(literal.Constant, b.Type); return b.Type; }
+                    if (b.Literal is { } other && Resolve.AdaptsBareLiteral(a.Type)) { Validate(other.Constant, a.Type); return a.Type; }
                     return Resolve.Common(a.Type, b.Type);
+                }
+                // A clock-relative date literal reads the clock when the conversion runs (date.md §6).
+                static void Validate(SqlValue literal, SqlType type)
+                {
+                    if (type == SqlType.Date && literal.Type == SqlType.Text && TemporalText.IsClockDate(literal.AsText())) return;
+                    _ = Resolve.Cast(literal, type);
                 }
 var columns = left.Columns.Select((column, index) => column with { Type = Column(column, right.Columns[index]), Qualifier = null, Literal = null,
                     Collation = CollationRules.Merge(new[] { column.Collation, right.Columns[index].Collation })?.Implicit() }).ToArray();
@@ -415,7 +421,7 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
         var ctePlans = new List<(ExplainNode Node, bool Executed)>();
         if (query.With is { Length: > 0 } definitions)
         {
-            scope = new(scope);
+            scope = new(scope) { NestedWith = derived || scope is not null };
             for (var i = 0; i < definitions.Length; i++)
             {
                 var definition = definitions[i];
@@ -449,7 +455,7 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
             var columns = StatementExecution.Columns(table, query.TableAlias); frame = new(columns);
             query = SubqueryExecution.Bind(query, frame, database, snapshot, pending, catalog, meter, cancellationToken, scope, subqueries);
             plan = Resolve.Select(query, columns.Concat(scope?.OuterColumns ?? []).ToArray());
-            baseInput = new(table, database.Tree(table, pending, snapshot), null, new(database, snapshot, pending, catalog, MembershipBounds: !derived));
+            baseInput = new(table, database.Tree(table, pending, snapshot), null, new(database, snapshot, pending, catalog, MembershipBounds: !derived || scope?.NestedWith != true));
         }
         else
         {
@@ -470,7 +476,7 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
             _ = PlanTransform.Map(plan, expression => { Reach(expression); return expression; });
             subqueries.RemoveAll(cell => !cell.IsCorrelated && !reachable.Contains(cell));
         }
-        if (derived) foreach (var subquery in subqueries) subquery.DeferMembership();
+        if (derived && scope?.NestedWith == true) foreach (var subquery in subqueries) subquery.DeferMembership();
         if (derived && query.ValuesQuery && query.Order is not { Length: > 0 } && query.Limit is null && query.Offset == 0) plan = plan with { ChargeRows = false };
 
         async ValueTask Constants()
