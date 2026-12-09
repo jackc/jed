@@ -11,6 +11,9 @@ final class ReorderedRelation implements RelationPlan {
     private List<SqlParser.Expr> pushed;
     private Boolean ordered;
     private java.util.function.UnaryOperator<PlanNode> estimate = node -> node;
+    private java.util.function.ToLongBiFunction<SqlParser.Expr, Long> filterRows;
+    ReorderedRelation filterRows(java.util.function.ToLongBiFunction<SqlParser.Expr, Long> rows) { filterRows = rows; return this; }
+    java.util.function.ToLongBiFunction<SqlParser.Expr, Long> filterRows() { return filterRows; }
     ReorderedRelation orderedEstimate(boolean ordered, java.util.function.UnaryOperator<PlanNode> estimate) { this.ordered = ordered; this.estimate = estimate; return this; }
     ReorderedRelation(RelationPlan source, List<ScalarPlan.Binding> logical, int leftWidth, int rightWidth) {
         this.source = source; bindings = List.copyOf(logical); physical = new int[logical.size()];

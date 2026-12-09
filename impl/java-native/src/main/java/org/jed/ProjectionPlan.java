@@ -90,11 +90,16 @@ final class ProjectionPlan implements QueryPlan {
     public void requireAnalyze() { source.requireAnalyze(); }
     public PlanNode actualPlan(boolean verbose) { return describe(verbose, true); }
     @Override public PlanNode explain(boolean verbose) { return describe(verbose, false); }
+    /** A WHERE over a reordered join island is priced by its relations' column statistics (estimator.md §7.1). */
+    private long filterRows(SqlParser.Expr where, long rows) {
+        if (source instanceof ReorderedRelation reordered && reordered.filterRows() != null) return Math.min(rows, reordered.filterRows().applyAsLong(where, rows));
+        return PlanEstimate.rows(where, rows, List.of());
+    }
     private PlanNode describe(boolean verbose, boolean actual) {
         PlanNode node = actual ? source.actualPlan(verbose) : source.explain(verbose);
         if (orderElided && !(source instanceof WindowPlan)) node = node.finish(TableExplanation.append(node.detail(), "ordered: join pk ordered"), 0, node.lane());
         ExplainExpression printer = new ExplainExpression(bindingMetadata, resolverMetadata, environmentMetadata.meter());
-        if (querySyntax.where() != null) node = node.wrap("Filter", (verbose ? "filter=" + printer.print(TableExplanation.orderedPredicate(querySyntax.where(), environmentMetadata)) : "conjuncts=" + FilterRules.terms(querySyntax.where()).size()) + (environmentMetadata.contradiction(querySyntax.where()) ? "; contradiction" : ""), PlanEstimate.rows(TableExplanation.orderedPredicate(querySyntax.where(), environmentMetadata), node.rows(), List.of()), actual ? metrics.phase("Filter") : PlanEstimate.mul(node.rows(), PlanEstimate.operations(querySyntax.where())));
+        if (querySyntax.where() != null) node = node.wrap("Filter", (verbose ? "filter=" + printer.print(TableExplanation.orderedPredicate(querySyntax.where(), environmentMetadata)) : "conjuncts=" + FilterRules.terms(querySyntax.where()).size()) + (environmentMetadata.contradiction(querySyntax.where()) ? "; contradiction" : ""), filterRows(TableExplanation.orderedPredicate(querySyntax.where(), environmentMetadata), node.rows()), actual ? metrics.phase("Filter") : PlanEstimate.mul(node.rows(), PlanEstimate.operations(querySyntax.where())));
         if (distinct) node = node.wrap("Distinct", "", PlanEstimate.groups(node.rows(), projections.size()), actual ? metrics.phase("Distinct") : 0);
         long take = TableExplanation.boundEstimate(querySyntax.limit(), Long.MAX_VALUE, resolverMetadata, environmentMetadata.meter()), skip = TableExplanation.boundEstimate(querySyntax.offset(), 0, resolverMetadata, environmentMetadata.meter());
         if (!order.isEmpty() && !orderElided) {

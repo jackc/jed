@@ -270,6 +270,7 @@ final class IslandPlanner {
         for (int i = 0; i < physical.length; i++) physical[i] = rawToPhysical[origins.get(i)];
         ReorderedRelation remapped = new ReorderedRelation(result, logical, physical, pushed);
         State selected = winner;
+        remapped.filterRows((expression, count) -> statistics.rows(qualify(expression, logical, origins, raw), count));
         return remapped.orderedEstimate(selected.ordered(), node -> prefixPlan(selected, node));
     }
     private RelationPlan input(int index) { return index == 0 && fixed != null ? fixed : tables.get(index); }

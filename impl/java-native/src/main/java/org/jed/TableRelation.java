@@ -273,7 +273,8 @@ final class TableRelation implements RelationPlan {
                 }
             }
             if (count != 0) detail += "; touched=" + count;
-            if (predicate != null) { detail += "; filter:conjuncts=" + FilterRules.terms(predicate).size(); cost = PlanEstimate.add(cost, PlanEstimate.mul(rows, PlanEstimate.operations(predicate))); rows = PlanEstimate.rows(predicate, rows, List.of()); }
+            // An index-nested-loop inner's pushed filter scales its per-call rows by its statistics-refined selectivity.
+            if (predicate != null) { detail += "; filter:conjuncts=" + FilterRules.terms(predicate).size(); cost = PlanEstimate.add(cost, PlanEstimate.mul(rows, PlanEstimate.operations(predicate))); rows = statistics().rows(predicate, rows, List.of()); }
             return new PlanNode("Scan " + table.name(), detail, rows, cost, List.of(), "buffered");
         } catch (IOException failure) { throw Engine.storageError(failure); }
     }

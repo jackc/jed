@@ -144,16 +144,18 @@ final class StatisticsEstimate {
         return below == null || above == null ? null : Math.max(0, above - below);
     }
     private Long in(Fact fact, List<SqlParser.Expr> items, boolean negated, long n) {
-        long rows = 0; List<byte[]> seen = new ArrayList<>();
+        // The equality disjunction's matched rows sum over the analyzed population (capped at its non-NULL rows);
+        // NOT IN is their complement (a known NULL proves none); one fraction then scales the input rows.
+        long matched = 0; List<byte[]> seen = new ArrayList<>();
         for (SqlParser.Expr item : items) {
             SqlValue value = known(item, fact.definition.type());
-            if (value == null) { if (item instanceof SqlParser.Parameter) { rows = Math.min(n, PlanEstimate.add(rows, scale(n, average(fact), population))); continue; } return null; }
+            if (value == null) { if (item instanceof SqlParser.Parameter) { matched = Math.min(fact.nonnull(), PlanEstimate.add(matched, average(fact))); continue; } return null; }
             if (value.isNull()) { if (negated) return 0L; continue; }
             SqlValue converted = exact(value, fact.definition.type()); if (converted == null) continue;
             byte[] key = ColumnStatistics.key(converted, fact.definition, meter); if (seen.stream().anyMatch(previous -> Arrays.equals(previous, key))) continue; seen.add(key);
-            rows = Math.min(n, PlanEstimate.add(rows, scale(n, equality(fact, converted), population)));
+            matched = Math.min(fact.nonnull(), PlanEstimate.add(matched, equality(fact, converted)));
         }
-        return negated ? Math.max(0, scale(n, fact.nonnull(), population) - rows) : rows;
+        return scale(n, negated ? fact.nonnull() - matched : matched, population);
     }
     private Long compare(Fact fact, String op, SqlParser.Expr syntax) {
         SqlValue value = known(syntax, fact.definition.type());
