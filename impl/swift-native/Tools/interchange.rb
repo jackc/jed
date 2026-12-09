@@ -9,17 +9,17 @@ require "tmpdir"
 
 # Opt-in public-host interchange. No engine or default task imports this file.
 module SwiftInterchange
-  BASELINE = "637bd3e7a701fcc4f571cc24b39ac6198af14d36"
+  BASELINE = "c7d5df45b37f4fb14339ef8118e4d889cc2513f1"
   FIXTURES = File.join(SwiftNativeTasks::PACKAGE, "Tests/JedTests/Fixtures")
   TOOLS = File.join(SwiftNativeTasks::PACKAGE, "Tools/Interop")
   PEERS = %w[rust go ts].freeze
   KEY = "4a" * 32
   PASS = "Jed interchange test passphrase — 2026".unpack1("H*")
   CHECKERS = {
-    "verify.rb" => "ab0fccfbec55cef6d38ae994081c08de9dd2645310e6bd92ba31fdf8e2085bb0",
+    "verify.rb" => "8a03a47b632754a8fc5c5db2b2e14db33a5d5ab6973486012d2911e5e0926bc5",
     "lz4.rb" => "c4eb2a3fd9fe6d455d83351deb6512f8277661f1b6c3e287125e65417663e609",
     "xaes.rb" => "aeebcb1541f0c3312006852ec0928ce2aef0fa50fce328bc0b8bbde24b7d1882",
-    "expr.rb" => "7b09424c5beb719a4527d8fed113010cd219bfc55752b1ccf9120bdff6111e76"
+    "expr.rb" => "ec1403a32543a02c3195d3e87c9244017eda9717b339ffd41c8be8471a8015b1"
   }.freeze
   CATALOGS = {
     "jed_tables" => %w[name], "jed_columns" => %w[table_name name ordinal type not_null pk_ordinal column_default identity_generation],
@@ -30,20 +30,24 @@ module SwiftInterchange
     "jed_types" => %w[name kind], "jed_type_fields" => %w[type_name name ordinal type not_null],
     "jed_views" => %w[name definition columns check_option security_barrier security_invoker]
   }.freeze
-  OPEN_ERRORS = %w[cow_invalid_free_list malformed_fk_type malformed_missing_type malformed_interior_cycle malformed_generated_flags].freeze
+  OPEN_ERRORS = %w[cow_invalid_free_list malformed_fk_type malformed_missing_type malformed_interior_cycle malformed_generated_flags
+                   malformed_virtual_flags malformed_decimal_scale].freeze
   LAZY = {
     "malformed_leaf_directory" => ["SELECT v::text FROM t WHERE id=1", [["10"]], "SELECT id,v FROM t ORDER BY id"],
     "malformed_wrong_tree_leaf" => ["SELECT id::text,a::text,b::text,c::text FROM u ORDER BY id", [["1","x","y","true"],["2","z",nil,"false"]], "SELECT id,v FROM t ORDER BY id"],
     "malformed_decimal_group" => ["SELECT count(*)::text FROM t", [["5"]], "SELECT d FROM t WHERE id=2"],
     "malformed_overflow_cycle" => ["SELECT id::text FROM t ORDER BY id", [["1"],["2"],["3"]], "SELECT body,blob FROM t WHERE id=1"],
-    "malformed_row_count" => ["SELECT v::text FROM t WHERE id=20", [["200"]], "DELETE FROM t"]
+    "malformed_row_count" => ["SELECT v::text FROM t WHERE id=20", [["200"]], "DELETE FROM t"],
+    "malformed_time_value" => ["SELECT v::text FROM t WHERE id=1", [["00:00:00"]], "SELECT v FROM t WHERE id=2"],
+    "malformed_bool_bits" => ["SELECT v::text FROM t WHERE id=1", [["true"]], "SELECT v FROM t WHERE id=200"],
+    "malformed_wide_slot_region" => ["SELECT w::text FROM t WHERE id=2", [["20000000000000000.00"]], "SELECT w FROM t WHERE id=60"]
   }.freeze
   PROBE = "__swift_interop_probe"
   RANGE_TYPES = %w[i32range i64range numrange daterange tsrange tstzrange].freeze
   # The untouched opaque-definition fixture cannot materialize jed_columns,
   # even with a table filter: its invalid views are planned before filtering.
   # These authored schemas come from the SHA-pinned fixture generator's
-  # UNPARSABLE_DEFINITIONS value (spec/fileformat/verify.rb:1846–1873).
+  # UNPARSABLE_DEFINITIONS value (spec/fileformat/verify.rb:3312–3346).
   OPAQUE_COLUMNS = {
     "c" => [%w[id i32], %w[v i32]], "d" => [%w[id i32], %w[v i32], %w[k i32]],
     "e" => [%w[id i32], %w[r i32range]], "p" => [%w[id i32], %w[v i32]],
@@ -56,7 +60,7 @@ module SwiftInterchange
     snapshot = JSON.parse(File.read(File.join(FIXTURES, "SpecSnapshot.json")))
     raise "unexpected frozen baseline" unless snapshot.fetch("baseline") == BASELINE
     hashes = snapshot.fetch("source_hashes").select { |path, _| path.start_with?("spec/fileformat/fixtures/") && path.end_with?(".jed") }
-    raise "frozen fixture inventory must contain 123 images" unless hashes.length == 123
+    raise "frozen fixture inventory must contain 144 images" unless hashes.length == 144
     entries = hashes.sort.map do |path, hash|
       name = File.basename(path, ".jed")
       file = File.join(FIXTURES, File.basename(path))
@@ -613,7 +617,7 @@ module SwiftInterchange
     end
     entries = inventory
     wanted = wanted_phases(entries, PEERS)
-    raise "coverage inventory changed" unless wanted.length == 2943
+    raise "coverage inventory changed" unless wanted.length == 3387
     key = wanted.first
     records = {}; record(records, key, checked: true)
     begin
@@ -626,7 +630,7 @@ module SwiftInterchange
     record(records, ["outside", "go", "swift-first", "extra"])
     raise "extra coverage not reported" unless coverage(wanted, records).any? { _1.start_with?("unexpected") }
     checker_paths
-    puts "interchange adapter: 123 pinned applicability entries, #{wanted.length} required phases; framing/coverage guards PASS"
+    puts "interchange adapter: 144 pinned applicability entries, #{wanted.length} required phases; framing/coverage guards PASS"
     0
   end
 
@@ -697,7 +701,7 @@ module SwiftInterchange
     end
     failures.concat(coverage(wanted, records))
     report = {baseline: BASELINE, fixtures: entries.length, peers: peers, generated: generated,
-      complete_matrix: entries.length == 123 && peers.to_set == PEERS.to_set && generated && !filter,
+      complete_matrix: entries.length == 144 && peers.to_set == PEERS.to_set && generated && !filter,
       expected_phases: wanted.length, completed_phases: records.length, completed_cases: completed,
       records: records.values, failures: failures, source_identity: identity}
     report[:accepted] = report[:complete_matrix] && failures.empty?

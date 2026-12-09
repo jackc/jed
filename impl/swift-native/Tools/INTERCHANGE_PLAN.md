@@ -1,9 +1,13 @@
 # Frozen file interchange acceptance (V10)
 
-The authorized 2026-12-01 refresh targets `637bd3e7a701fcc4f571cc24b39ac6198af14d36`
-(v56, 782 SQL files, 123 database fixtures, 20 saved simulations). See
+The authorized 2026-12-08 refresh targets `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`
+(v75, 922 SQL files, 144 database fixtures, 26 saved simulations). See
 [current verification](../VERIFICATION.md) for its results and actor provenance.
 The investigation and measurements below retain their original baseline.
+At this refresh the pinned gate is 144 images and 3,387 required phases; six of
+the images (`bool_bits_table`, `host_bool_table`, `host_class_rule_table`,
+`host_inet_table`, `host_layouts_table`, `type_directory_table`) need the inet or
+layouts example extension, which no interop actor registers yet.
 
 `mise run swift-native:interop` is opt-in. It builds four small transports using
 only each native core's public host API, copies the three native executables and

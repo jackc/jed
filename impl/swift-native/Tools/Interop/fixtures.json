@@ -1,131 +1,183 @@
 {
-  "baseline": "637bd3e7a701fcc4f571cc24b39ac6198af14d36",
-  "scope": "123 frozen spec/fileformat/fixtures images; excludes separate 24 integrity finding images",
+  "baseline": "c7d5df45b37f4fb14339ef8118e4d889cc2513f1",
+  "scope": "144 frozen spec/fileformat/fixtures images; excludes separate 37 integrity finding images",
   "classes": {
-    "ordinary_writable": 82,
+    "ordinary_writable": 98,
     "skewed_collation": 1,
     "writable_recovery": 22,
-    "expected_open_error": 5,
+    "expected_open_error": 7,
     "encrypted_writable": 7,
-    "lazy_corruption": 5,
+    "lazy_corruption": 8,
     "unparsable_definitions": 1
   },
   "fixtures": [
     {
       "file": "array_composite_table.jed",
-      "sha256": "d48946cca73b41cab53025722140289a9ce0aaeab55cf51baa102d7039235c2c",
+      "sha256": "261ba72787f5fbbaf46dd374cb94c8f395612db4cf7acc42ad1cc5c12a5a0e98",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "array_pk_table.jed",
-      "sha256": "bd3cd64f13f807baab175f1a0b2cc143033ab53d68039e6311d860fe26a254ca",
+      "sha256": "c1c0fe0c357e0cdca67283371d583fd798b835f2a06d5b1db9409541508a2fcd",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "array_table.jed",
-      "sha256": "0c4ce6cd4768097e4ca5c9ce25ae34aa57a079fe5261a6a3c4285d555d116221",
+      "sha256": "dde220f287ef431de0f7c82fea43880de2c2758bfe7c1bfc2059f69586419ced",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
+      ]
+    },
+    {
+      "file": "array_typmod_table.jed",
+      "sha256": "24aa953abc7149064322dcddd99083cb0026d36c186ccface85f363cbcc86630",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3649",
+        "impl/go/fileformat_golden_test.go:1546"
+      ]
+    },
+    {
+      "file": "bool_bits_table.jed",
+      "sha256": "afcef259262c5b7ca76c8ae32dbabee32002b3d4c3621821d7dfc2d17f11a1ce",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [
+        "layouts example extension (JedLayoutsExtension.register, Sources/Jed/HostExtLayouts.swift:239; Go hostext/layouts.Register, Rust jed::hostext::layouts::register, TS registerLayouts); not registered by the interop actors' \"full\" environment"
+      ],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3657",
+        "spec/fileformat/verify.rb:2174",
+        "impl/go/host_bool_golden_test.go:169",
+        "impl/ts/tests/host_types.test.ts:3511"
       ]
     },
     {
       "file": "bool_pk_table.jed",
-      "sha256": "d177ffdd6155868c62a67e32bd3e9012a0a1665d94990044927fc2a1314443d3",
+      "sha256": "2ff083b9714a2b01f60414c02504f77c4fb2d73954efc51094427a1918413723",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "bool_table.jed",
-      "sha256": "fc0026bf78c845213d4b81326fe945f49e245eea04baab2b09e2f567af7995d2",
+      "sha256": "044f3d9795a005be73876c522593d244eff61e06b3b5cb133478dd54a5f2eed9",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
+      ]
+    },
+    {
+      "file": "bpchar_table.jed",
+      "sha256": "fe171ab647ed2ad2f6e8ab25ba25b983d6f6ff1e61c53149613ff10dffe1dee9",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3651",
+        "impl/go/fileformat_golden_test.go:1547"
       ]
     },
     {
       "file": "bytea_pk_table.jed",
-      "sha256": "9eea8801ec9233eec4e77f0733239983591a859ab9965d54dd613e099c474ced",
+      "sha256": "d3003fe2260ac51840f7276e54f63a0dfd4497bd899cc88e87f893cd6fcdf5d1",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "bytea_table.jed",
-      "sha256": "1d6f9728dfe938ed6b28ccf607773845ab040121618237caf1d3f335c2c1a534",
+      "sha256": "5f0bbeadc13adecbc5324e35aea99abd2354591d4c644c39ed6e92ac5b7dc362",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "check_table.jed",
-      "sha256": "efdfe4dba0e2b0b447dc0c42c81b16bcc92d9ca3c926e89121218d36c37d5a2b",
+      "sha256": "d062f2c38fcfbb4f8072798caf90b2ebd3c5e67ae39020d7bf313a62d3c1fef7",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "collation_array_table.jed",
-      "sha256": "bf92d787714a6ca2b5350ed71194482faa4c8f0002a89f908604451708a474a4",
+      "sha256": "578e3fb209eb410d00afdc1222c2631c37afdaa86c007c5fddaed75919a0295c",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -134,14 +186,14 @@
       ],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "collation_pk_table.jed",
-      "sha256": "a890f6fac7b93c9f4a027f702b67a23490e3fa36dba2f13d3e718d5a8c95acd0",
+      "sha256": "bf0bd57569049d05cb53bd0e8b4af4a5a14eb58b3b3144af7403bc28b92780a4",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -150,14 +202,14 @@
       ],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "collation_skew_corrupt.jed",
-      "sha256": "3545179ab541a64c41cc1ebea4009c27753bdbf9dd57ace0e56497de21845b32",
+      "sha256": "1df091ca23402726c0a47d0b3de4b68d98776c521da97142aec76e726fb16092",
       "class": "skewed_collation",
       "open": "success",
       "sidecar_mutation": true,
@@ -166,12 +218,12 @@
       ],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
         "spec/conformance/suites/collation/skew.test",
         "spec/conformance/suites/collation/collation_upgrade.test",
-        "impl/ts/tests/integrity.test.ts:185"
+        "impl/ts/tests/integrity.test.ts:202"
       ],
       "original_table_write": "XX002 until sanctioned upgrade_collations",
       "probes": [
@@ -211,7 +263,7 @@
     },
     {
       "file": "collation_skew_twin.jed",
-      "sha256": "61572a0b1b107c6a04dec9a4e940a4c2134e9fa4ccc4355c0623f357e3af530e",
+      "sha256": "460897f18b5823a38b126a39179e727bdc5b3d12510b22d4c8107fb7ed6adeb1",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -220,14 +272,14 @@
       ],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "collation_table.jed",
-      "sha256": "d0be18d3a0ff85566fabbb2c76f935969feb9ed1d900285c5bb609aa368afe05",
+      "sha256": "542957fad635723f9773b3e9e9987cadaa9af187d39ffcd5cea0b743271197a0",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -236,9 +288,9 @@
       ],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
@@ -251,105 +303,105 @@
       "sources": [
         "spec/fileformat/format.md"
       ],
-      "sha256": "919b30d906d7cdc2b318133ef82ae63d0a3b8df5e880801fe55f3c69062c4267"
+      "sha256": "ab7f9039e80fcf55314816c74aa9dbc9b208c590ef8a9c4dc9241d99d6dbb0e4"
     },
     {
       "file": "composite_array_field_table.jed",
-      "sha256": "373aaa7c1d3dc3bae4c8f20893f1e0ea45474446553e2d743740bc9427cea0c9",
+      "sha256": "0cd23eb8b7254aef1b3a57f03c44b236f84f50e006c49c010e36fa24506507c1",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "composite_key_table.jed",
-      "sha256": "665241ac840920a6f85b9f7c4b88f8951df0b11ceb65d09902d184a267dec242",
+      "sha256": "220e950a68f9836f583b9b97ae1063bea764076f95877f0229b7da255cc64199",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "composite_pk_table.jed",
-      "sha256": "14a1ebe011bb52dd88b012061634d68fed44ce369618d061b002dffd1f7b67bd",
+      "sha256": "cea2f38ca63b8952c7d9feb86ae5d5e7adee40e0968594495b687db206a524f9",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "composite_range_field_table.jed",
-      "sha256": "ce66b8ae0367b362f9893be7f22c84f318fafbae86d58cbf67689c7259edc5c7",
+      "sha256": "b3b81fe1c6003addd8dfcd185a5570b57528caeff3ec601bb3b1208bca30142f",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "composite_type_table.jed",
-      "sha256": "cdb54036a35278795ad50943c6239888d9888a0026c78df7c01ca4543bb1af52",
+      "sha256": "df8768e055d36a26acf7ff2d9071389452903ec87040afdb005027a8ff71c64d",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "compressed_table.jed",
-      "sha256": "aca510d3571f40a97e000f68f2bde3efc67cae5a3ade5a9b59130c5bb57db0e1",
+      "sha256": "f10e6b471a99ad7d9f20c46e00e92ed3ddbd50cfe6630ce00b6f700ea1f28b25",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "cow_bad_padding.jed",
-      "sha256": "d46b20c446e421f2d218c5fe17ee8aaa63cde9b6f000062f6846fc59f451741f",
+      "sha256": "947b16f747116ae2cd752ae1f128b1e9c36810fcec3c18bb908ab8120fdbaa35",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1889"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3355"
       ],
       "initial_version": 1,
       "probes": [
@@ -385,7 +437,7 @@
     },
     {
       "file": "cow_deferred_fold.jed",
-      "sha256": "a1ba402952245ce5b06fd0f575ee1885972e45d8afad701f60a116814c25ec71",
+      "sha256": "f84920a1796a7f47fefd3087f3951152bafcb0af580f460faf64f7b48345b09e",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -766,7 +818,7 @@
     },
     {
       "file": "cow_deferred_overwrite.jed",
-      "sha256": "fd5c9879558e48f6c200e38370ad4b6d68ac3b3f13fb1e6834206160a5a2aac1",
+      "sha256": "d22b3dbb262830eb8f59324d53592bd04c1f3ebdc6a53d0589c08064a23d6fa8",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -1147,7 +1199,7 @@
     },
     {
       "file": "cow_deferred_retained.jed",
-      "sha256": "e8a8c70d9f3d836e9e4faa2433c538c31045bd3ccc312f8bd3180b09aa7c9f18",
+      "sha256": "566b13acad4edcdf8a9972528d85396ef5974cb0729381e50aa80a2514217003",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -1528,7 +1580,7 @@
     },
     {
       "file": "cow_deferred_retire.jed",
-      "sha256": "d4a86d33d2a34f73b35156ac07ba047d6725147bfe61926f3cdeec96881dc800",
+      "sha256": "8f4e6e2f0e062940cad68c056f9dc1bc08aba20b05a5b8017be54ab203e12d88",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -1909,17 +1961,17 @@
     },
     {
       "file": "cow_duplicate_entry.jed",
-      "sha256": "1109389df8b05c15d9a935d3ef5a161c74b088d706b748e88132ec63023b1638",
+      "sha256": "b32a970e207b15a709c09c60f6c95087310a216791c4658e8cac464756a21ff8",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1889"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3355"
       ],
       "initial_version": 1,
       "probes": [
@@ -1955,17 +2007,17 @@
     },
     {
       "file": "cow_empty_tail.jed",
-      "sha256": "b8badd4471ccf97643ed99ffdde5a4bbb8f6761522c9f35d6ef6123a8df5a4d0",
+      "sha256": "a2b5d738fddb017657e7ba8476d968fccf5ab5e747c99ad5e180233ead600251",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1889"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3355"
       ],
       "initial_version": 2,
       "probes": [
@@ -2001,17 +2053,17 @@
     },
     {
       "file": "cow_free_head_manifest.jed",
-      "sha256": "c5f4e3d3bce6d348c3017f2fd4e1b498c0cee2266734103bbf1f4dcd38f6d88c",
+      "sha256": "9343837c1e13ddf72cc3a84d17d1aee6bcb8d9501b071bb5fdbb97533bbc1dba",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1889"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3355"
       ],
       "initial_version": 1,
       "probes": [
@@ -2047,17 +2099,17 @@
     },
     {
       "file": "cow_inline.jed",
-      "sha256": "de23af61102646861b926b7c545f1c8c5f737614c3124e14167017421bed2dbc",
+      "sha256": "1eabe2b654ef9cfc0c45e1e7d790013d4aaa0b065904300f96e263a2148c9b18",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1889"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3355"
       ],
       "initial_version": 2,
       "probes": [
@@ -2093,31 +2145,31 @@
     },
     {
       "file": "cow_invalid_free_list.jed",
-      "sha256": "ff9e7e1cd321343bdbe00d431457685b359b349d84215f581b8abcabefde18dc",
+      "sha256": "49c50f9e0e8968639958db840471f94fc1c0e567e1725c442a0715149225fd3b",
       "class": "expected_open_error",
       "open": "XX001",
       "sidecar_mutation": false,
       "environment": [],
       "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
       "sources": [
-        "spec/fileformat/verify.rb:1889",
-        "spec/fileformat/verify.rb:1935",
+        "spec/fileformat/verify.rb:3355",
+        "spec/fileformat/verify.rb:3449",
         "spec/design/conformance.md:155"
       ]
     },
     {
       "file": "cow_manifest_cycle.jed",
-      "sha256": "db851cf1843a33546f444c9e4d22bde013dab1e9c228dd2582eb3058cffe8fe4",
+      "sha256": "0323a51913e1c7439192f93d3941fca474baa771ca3bbb35ff73e79764c91dd2",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1889"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3355"
       ],
       "initial_version": 1,
       "probes": [
@@ -2153,17 +2205,17 @@
     },
     {
       "file": "cow_missing_root.jed",
-      "sha256": "8004f9e3aa15474925c7509973cc54103537c5e09f8ba886de6878f33e9c0061",
+      "sha256": "44fdbd0625d52875b3194f5208394d00483245e4ac914b0723a62051ee6d1b95",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1889"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3355"
       ],
       "initial_version": 2,
       "probes": [
@@ -2199,17 +2251,17 @@
     },
     {
       "file": "cow_out_of_bounds.jed",
-      "sha256": "340391318299858d7c6e00139816103996176c20431d5308bedcf3a3f925da71",
+      "sha256": "c14315b8f3f47d6bf04182cd54c92fd6f92459cd5ec679caa728b13d3d2e450f",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1889"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3355"
       ],
       "initial_version": 1,
       "probes": [
@@ -2245,17 +2297,17 @@
     },
     {
       "file": "cow_overflow.jed",
-      "sha256": "06c9ed1289a6d87f433d2ccfda4d7c427777a596961d4993e6a6e957caf46142",
+      "sha256": "041eb89e5c59caa88c8bd861165705aa64bb69c5a027135dabd6f75aa46ff1be",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1889"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3355"
       ],
       "initial_version": 2,
       "probes": [
@@ -2291,17 +2343,17 @@
     },
     {
       "file": "cow_root_manifest.jed",
-      "sha256": "ca5f62023bb94da2b70955b8a5bebf993deea5a13fa3e9b10b278ad25ee40da6",
+      "sha256": "b8900fefa8bac5620e00ee1b7c1165b102bf550c577bae9e435025d6e19872cc",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1889"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3355"
       ],
       "initial_version": 1,
       "probes": [
@@ -2337,17 +2389,17 @@
     },
     {
       "file": "cow_stale_body.jed",
-      "sha256": "465a5eb244b6113150f46b9e007895e310ec936444043b9cadb9ee01acba9e9a",
+      "sha256": "457309cde7e8aef058080dfe7e2e832acf5c0b4ef07b2a46bd81ac226c21d775",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1889"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3355"
       ],
       "initial_version": 1,
       "probes": [
@@ -2383,17 +2435,17 @@
     },
     {
       "file": "cow_stale_orphan.jed",
-      "sha256": "7b213bfbbc013013d99a085648b99db651e73d3bd87293f79255732c27c5f523",
+      "sha256": "c6fd1a30925948e2d61393dfaf1c7db94cd00457a7df2014445761426537eed5",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1889"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3355"
       ],
       "initial_version": 1,
       "probes": [
@@ -2429,17 +2481,17 @@
     },
     {
       "file": "cow_torn_body.jed",
-      "sha256": "74b37ba55e9bfd0cf3b956a2971eebc0f26af84a48455aa874e78c754ef7ae51",
+      "sha256": "8e12e8f37089355eb066c564efcb5b249052d62cdd1e27c05bc78308bcc10fc0",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1889"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3355"
       ],
       "initial_version": 1,
       "probes": [
@@ -2475,17 +2527,17 @@
     },
     {
       "file": "cow_torn_manifest.jed",
-      "sha256": "5785c86f5adbbe3f7bb38b2cb721aac2791b267c7448e606a3fb2c006e7c086f",
+      "sha256": "f0083cdaed9679c9960a542bd9a852e83394c1ae592f9def2bff4f2d4a4f1f62",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1889"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3355"
       ],
       "initial_version": 1,
       "probes": [
@@ -2521,17 +2573,17 @@
     },
     {
       "file": "cow_torn_meta.jed",
-      "sha256": "69cddc4d41c3fa96ec98908691b3e65798746b20cc7ce7431dd765496793eff7",
+      "sha256": "f17208874778756484ebf95b8a5a068af22a227096c0032164aa747bee62a6cb",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1889"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3355"
       ],
       "initial_version": 1,
       "probes": [
@@ -2567,17 +2619,17 @@
     },
     {
       "file": "cow_wrong_manifest_txid.jed",
-      "sha256": "131186dd6379c2e740e8f8d7f6bd3c8a4d20717765fcba5f0276c9e95921032c",
+      "sha256": "2e3d6bc71253a3f84b5cfbc65ac1b0b46c5a048d088aacc3d3dc5c16a7a000fe",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1889"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3355"
       ],
       "initial_version": 1,
       "probes": [
@@ -2613,16 +2665,16 @@
     },
     {
       "file": "date_table.jed",
-      "sha256": "7835af8d14ef4dcedb78ad94631999035b043d6f4ff4a44292cef4bf4e6933f2",
+      "sha256": "473fb1c1515fb3b230a3b976def5024cc4f1059e7a6ca3399c53101cacedae40",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
@@ -2635,91 +2687,123 @@
       "sources": [
         "spec/fileformat/format.md"
       ],
-      "sha256": "13f9f971aa894d682674694f39f0e3781bd1016d73c71f5a7047c46ee8dd8f8b"
+      "sha256": "48d795ce91c12f9b6c186edce5ded81a92b82968dbdb3b2c7731565929e97f90"
     },
     {
       "file": "decimal_pk_table.jed",
-      "sha256": "d241c132e879f9333b2c27898bc8b4b1c7b1b7a2fd29e59f07331ba27e6d9fe3",
+      "sha256": "70f3f5e4732a8ce96fc080edafbe2d215e3ade4046f40218226ff5d06852e72f",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "decimal_table.jed",
-      "sha256": "9b7b8707ab4f025a96b3e381dd5e82ad509fc951d4812b3c3c782c62ad8df2ea",
+      "sha256": "20d77ce6da7900b76654ecdfac11fa6f198f357de31e916babea403b7a407699",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
+      ]
+    },
+    {
+      "file": "decimal_wide_table.jed",
+      "sha256": "2cead12580e48145ab8129985ea8799643574842d297de15ad51eefb050e9d07",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3664",
+        "impl/go/fileformat_golden_test.go:1500"
       ]
     },
     {
       "file": "default_expr_table.jed",
-      "sha256": "e84dfcc74c19b990c5b3e2492c1a414f2cbb16c0f46a2d58a326f60af856c540",
+      "sha256": "bf33474483c94ccef50f3ef60435cacf05bbcaec425a839b2bd90621d8607651",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "default_table.jed",
-      "sha256": "116249a0d1c24e94e02e54a86427541e28c8f6dd3718e6ac37396b908f109a51",
+      "sha256": "b1daaa4360300447ffdb2bfb0e807fcd3da8626f4393da3c6f9bf52b9a9827d3",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
+      ]
+    },
+    {
+      "file": "domain_table.jed",
+      "sha256": "a983f5f1af8e8ff56540adddd1ce16b56042a54b75d10de58b32928177fe5229",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3648",
+        "impl/go/fileformat_golden_test.go:1545"
       ]
     },
     {
       "file": "empty_db.jed",
-      "sha256": "1e15b1bde1bc5a8ddb6189bc0a0581552f0daa681239e8065dd57c7349e7aafc",
+      "sha256": "86ecb703ca4af11ff36ecc1cec8ffd570110fa00e2f15c75063a8eba67d3ed88",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "encrypted_catalog.jed",
-      "sha256": "2f1ba238b3081d35352a3ce39787089ecb629c8defe717af3733f90dec19c9f7",
+      "sha256": "31d68e798c81ba762bd0c2ef14a1232648d75b1f7b356d6bee2adadafaaaf818",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit. Use actual file handoff/backup, not the plaintext-only serialize API. Deterministic byte comparisons require identical injected key/page entropy streams on both branches.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1956",
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3562",
         "spec/fileformat/encrypted.md",
         "impl/go/encrypted_golden_test.go:20",
         "impl/rust/tests/encrypted_golden.rs:16"
@@ -2733,7 +2817,7 @@
     },
     {
       "file": "encrypted_cow_deferred_retained.jed",
-      "sha256": "82f84d2c9370f9f2ce30324834cf4a5801e5f5917c83dc9bdb30fc25b75e0f4a",
+      "sha256": "e789c819a3213456c3f71bc1f1fd5790a629693523196560daa242b441dd0e8e",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2752,17 +2836,17 @@
     },
     {
       "file": "encrypted_empty_db.jed",
-      "sha256": "fdc39f39c8458fc7b5efa022e2e9014f04bbf18247592b99154462661558606f",
+      "sha256": "4926ac1cebd4e3196b33bf9372987c5b13eeed707dfecdda1e70aebbae8974d5",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit. Use actual file handoff/backup, not the plaintext-only serialize API. Deterministic byte comparisons require identical injected key/page entropy streams on both branches.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1956",
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3562",
         "spec/fileformat/encrypted.md",
         "impl/go/encrypted_golden_test.go:20",
         "impl/rust/tests/encrypted_golden.rs:16"
@@ -2776,17 +2860,17 @@
     },
     {
       "file": "encrypted_index_table.jed",
-      "sha256": "1e1875c06dae12caf98a6828657505dd4f3da0f1f2e545a70c1216ae7b5866e8",
+      "sha256": "0050bb35d6387bc527438337aeec68abbe9925e8616c1444cb87e2949990b264",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit. Use actual file handoff/backup, not the plaintext-only serialize API. Deterministic byte comparisons require identical injected key/page entropy streams on both branches.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1956",
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3562",
         "spec/fileformat/encrypted.md",
         "impl/go/encrypted_golden_test.go:20",
         "impl/rust/tests/encrypted_golden.rs:16"
@@ -2800,17 +2884,17 @@
     },
     {
       "file": "encrypted_overflow_table.jed",
-      "sha256": "8e364e63f411f0e33526ff385318b88c31924228cf25a9ebbfb8ad28ca1b04bd",
+      "sha256": "bae01d95fa3a4088074215962c1f824cde8ab673d55352c7553e40da9174010a",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit. Use actual file handoff/backup, not the plaintext-only serialize API. Deterministic byte comparisons require identical injected key/page entropy streams on both branches.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1956",
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3562",
         "spec/fileformat/encrypted.md",
         "impl/go/encrypted_golden_test.go:20",
         "impl/rust/tests/encrypted_golden.rs:16"
@@ -2824,17 +2908,17 @@
     },
     {
       "file": "encrypted_pk_table.jed",
-      "sha256": "0795ca95966e76960133c76c4dd98ed84670f048c373f133960ac5bc18479493",
+      "sha256": "07194d8b24c42ad230287731f5c7871775d422f8504701859810e19ca9404a7b",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit. Use actual file handoff/backup, not the plaintext-only serialize API. Deterministic byte comparisons require identical injected key/page entropy streams on both branches.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1956",
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3562",
         "spec/fileformat/encrypted.md",
         "impl/go/encrypted_golden_test.go:20",
         "impl/rust/tests/encrypted_golden.rs:16"
@@ -2848,17 +2932,17 @@
     },
     {
       "file": "encrypted_rekey_index_table.jed",
-      "sha256": "c09eaeedf1f2e52ab2745b6c74b62ac5c2f856517ada55beabe0896712280294",
+      "sha256": "105cff155838a52060b8e56b550133341533c7dc1e6036709221b49f4f124185",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit. Use actual file handoff/backup, not the plaintext-only serialize API. Deterministic byte comparisons require identical injected key/page entropy streams on both branches.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1956",
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3562",
         "spec/fileformat/encrypted.md",
         "impl/go/encrypted_golden_test.go:20",
         "impl/rust/tests/encrypted_golden.rs:16"
@@ -2871,106 +2955,122 @@
       "initial_version": 155
     },
     {
-      "file": "exclude_followon_table.jed",
-      "sha256": "14b3d6a6d2dd622bbf0eadc8635dd08de383046f2d3abcb1b7601fb6e24cbbff",
+      "file": "enum_table.jed",
+      "sha256": "05e6de3eafbed3fdf82dec4f7aea6cf650350fd208742ad3fbe3f81480e97fce",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3647",
+        "impl/go/fileformat_golden_test.go:1544"
+      ]
+    },
+    {
+      "file": "exclude_followon_table.jed",
+      "sha256": "b19c9b91665a6842b4bf4c3ca510f85c492bea5e47c006e6e2667ae13edbc780",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "expr_index_table.jed",
-      "sha256": "9f9ac6a7fb35b44484c163545dbcedd46fc8d65644d0e1b24af610647b10e61d",
+      "sha256": "cc8f75a995f7f084e0c95c79d1b568c71c67cee00e8387816fb683ccc0c979b0",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "fk_table.jed",
-      "sha256": "093c6fe80a1766e424160dd2b700d223dcf959b4248207ce7a7de5a5dce5e5e2",
+      "sha256": "af075c0e0ee0b9aa5901f0062fce94052ade3452db33994a141443b73e3e66b9",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "float32_pk_table.jed",
-      "sha256": "45c1e481992b7927501bf8d2c3eb99f078bb83439269836b7e282269eec4bf0a",
+      "sha256": "9bce4ee285d409cee17f1ebd9051c652b61590a10946e6eb3e2816717431df8b",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "float32_table.jed",
-      "sha256": "eb24104ee264f926e362e884576834273004a6e6105ae8724076abd2f8b6a61d",
+      "sha256": "cfc2120541d07e981b2c40c4d687c8e12ae8f141efcb8c9201945f0e91ce0c49",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "float64_pk_table.jed",
-      "sha256": "610940c19c47d13138be63e41401bac431088241190cf35e026453d769a5dced",
+      "sha256": "a102ccf3524c05b46bf0ede522f26c19bdba8a4fd510ab5d114183593ec809f0",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "float64_table.jed",
-      "sha256": "b98574227168338998d51f7d4d91b28032e9f662c892791732cd2e7d33025bd1",
+      "sha256": "924824df0e943b40001d0f7af245852df50c8ba044fdd7c83182233b40568c06",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "generated_table.jed",
-      "sha256": "77ce82b114aa31e9be1a038824cc226c5cadca9c5e21643ec95862af85abc448",
+      "sha256": "bbef8172d9fb621809182656a1ab4ca1a575e1bf4ee6b97928e456837f0e0730",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2982,162 +3082,272 @@
       ]
     },
     {
-      "file": "gin_array_table.jed",
-      "sha256": "da6e53d222dc737d941346d1390130c2fd7357f94c982d3e0fb3ece3da32797a",
+      "file": "generated_virtual_table.jed",
+      "sha256": "ac7cd71e93055f6db3c3f7d4eb480f4ab400ac92e0eda403925b73b08c402053",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3597",
+        "impl/go/fileformat_golden_test.go:1511",
+        "spec/design/generated-columns.md:205"
+      ]
+    },
+    {
+      "file": "gin_array_table.jed",
+      "sha256": "546f94ce8711d1bf3151cac3993e193c1118a06715f8eb779e028b7ecffb1eac",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "gin_decimal_bytea_table.jed",
-      "sha256": "d230c92699b21d103c888772f6a71ef3aa1667474ee961e5b7012829f5af94a0",
+      "sha256": "29ef13c166cf8f09182e59c45180565d8ada032963a1273173fc2bb3f6e61fea",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "gin_float_table.jed",
-      "sha256": "51c2905aa672da540cb594e8c026810342dcf480b4bbd5185002d2461fa2e5bc",
+      "sha256": "d2945ef5dc8e11f0bade6dc522a694d0124d2375afaced7064c1aa837bb2b07e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "gin_interval_table.jed",
-      "sha256": "c0b4f89bfb5dab61735c55582b4970ce66a670842c2fc84f99139acebfb3f9f5",
+      "sha256": "20e1c8e982d7cc31dd1dc978f45f6070e502b43866b7ca3e7c108bfe22e3f40d",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "gin_jsonb_table.jed",
-      "sha256": "f7742d239731b7826d5b2a2b03049c3b2bbb928cefb4b6782350df2025321ee8",
+      "sha256": "87ac16d67e7618905a22d4df35849e2b527e26488e7bc5c2d2d94c7e10b6d6b9",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "gin_multi_table.jed",
-      "sha256": "b6bf3f7ebef1ed028de2f6722070bb9f10d8f2588a4e45c4db2012c965a21aeb",
+      "sha256": "e9be7044c71c28708bfb0b38eb047d0b86f53b2e4ee5e44230020b92395ea81b",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "gin_text_table.jed",
-      "sha256": "5dc67a9708fb7af323fa631138ff29fca9cc1b1b0cd88897d5b397a50fb6ca09",
+      "sha256": "8a68724876ab701d3e656aab4fc1754559e722f66245b5ca9ebeee52b81225ba",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "gin_uuid_table.jed",
-      "sha256": "58901e1aa9f15b9f89e1fae2ae49ee7bb5fd10cde7f220efb31a1f31ef130293",
+      "sha256": "317905a5dce1bbdc3663bd285b10c1c720e26b3a0b043fd9e864d851daece989",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "gist_exclude_table.jed",
-      "sha256": "6b938be6b531a3220ff4343913cb86b42bc7fca224f0aef25551c400f01a6d05",
+      "sha256": "34d758d1fc7c296e1e96065681273959e5f1cfa08b86c00de8b87d02d188a2ba",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
+      ]
+    },
+    {
+      "file": "gist_followon_table.jed",
+      "sha256": "482f404a9066fcddf47e47f891b6ceb838c9acf1e05701ca9b298171dc78e76a",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3637",
+        "impl/go/fileformat_golden_test.go:1558"
       ]
     },
     {
       "file": "gist_range_table.jed",
-      "sha256": "b76e318a7da694d3e8072960e4f0be3c7de4a5205127a441fa6494577e054b6e",
+      "sha256": "8ab20d728bd1bedf14404d3558dc7658122c2d8ab4f16d05d01a779f1615ec60",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "gist_scalar_table.jed",
-      "sha256": "3a5174e010aa02e43d1f5fe642c719a2f0113a4d759da6cf36cf4320d2605b08",
+      "sha256": "fa8369cbaf646480e8ed498a6053d2951f821af42a6a585c2c47d61191a9f7a0",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
+      ]
+    },
+    {
+      "file": "host_bool_table.jed",
+      "sha256": "99ebe7c207781152b5c3fea71064c97c43ed89c6bc4c825de1145767febed036",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [
+        "layouts example extension (JedLayoutsExtension.register, Sources/Jed/HostExtLayouts.swift:239; Go hostext/layouts.Register, Rust jed::hostext::layouts::register, TS registerLayouts); not registered by the interop actors' \"full\" environment"
+      ],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3658",
+        "impl/go/host_bool_golden_test.go:74",
+        "impl/ts/tests/host_types.test.ts:3447"
+      ]
+    },
+    {
+      "file": "host_class_rule_table.jed",
+      "sha256": "dbf0e6082b6680f136d96e2c53a332008a81e1768cd85170d6bc94b97257792d",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [
+        "layouts example extension (JedLayoutsExtension.register, Sources/Jed/HostExtLayouts.swift:239; Go hostext/layouts.Register, Rust jed::hostext::layouts::register, TS registerLayouts); not registered by the interop actors' \"full\" environment"
+      ],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3660",
+        "impl/go/host_class_rule_golden_test.go:78",
+        "impl/ts/tests/host_types.test.ts:3574"
+      ]
+    },
+    {
+      "file": "host_inet_table.jed",
+      "sha256": "aa4e90c0c6640e122e8d1f10641ab2356f8721de1b44d2d2aa7a717f8c0aabd6",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [
+        "inet example extension (JedInetExtension.register, Sources/Jed/HostExtInet.swift:11; Go hostext/inet.Register, Rust jed::hostext::inet::register, TS registerInet); not registered by the interop actors' \"full\" environment"
+      ],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3653",
+        "impl/go/host_inet_golden_test.go:93",
+        "impl/go/integrity_test.go:199",
+        "impl/ts/tests/host_types.test.ts:1095"
+      ]
+    },
+    {
+      "file": "host_layouts_table.jed",
+      "sha256": "d8fd651c95524cfac92c68eb9748e257549e7d51542e1c532edd06cc094786a4",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [
+        "layouts example extension (JedLayoutsExtension.register, Sources/Jed/HostExtLayouts.swift:239; Go hostext/layouts.Register, Rust jed::hostext::layouts::register, TS registerLayouts); not registered by the interop actors' \"full\" environment"
+      ],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3655",
+        "impl/go/host_layouts_golden_test.go:91",
+        "impl/ts/tests/host_types.test.ts:1175"
       ]
     },
     {
       "file": "hostfunc_check_table.jed",
-      "sha256": "bccb85f4950e4c91010a99a6951fb3792256a1263699bb979018c74a3a532245",
+      "sha256": "82901c8d3a83608d2368cca3440699d608dee03b36d9406a20b8e22f1d968550",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3146,14 +3356,14 @@
       ],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "hostfunc_index_table.jed",
-      "sha256": "dcd44876f57dbf183d4f0f07c85545ebf7b2ed2d5963a5ccc641ff4227c57e3a",
+      "sha256": "7d906d980603041e2c54ef9796dbfb9d657a437e41c3b431d5095f3eed6fe20f",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3162,98 +3372,157 @@
       ],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "identity_table.jed",
-      "sha256": "ba7fe1830fb3dbe550f0b18be36b3f5b7ce7e85bcea919956323bccca3f61bb5",
+      "sha256": "84b7a14b475ea038b57abcd8a88edf9acea2cd77c209c2fae8c19bc45a4f5e91",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "index_table.jed",
-      "sha256": "6f887103555f1731dea58e05d87fa08e06d4d0ef84ad8c83b5043be9baaff77f",
+      "sha256": "63ee4d9ba8e8af15e08ea0319c4e406efde6dbcebd756bec29a8d5fea16b0cb5",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "interval_pk_table.jed",
-      "sha256": "418836a65c8bb9e5a91dcfccb0f2edcb91ca95ef3f8c1dc810aafed0e681ca9c",
+      "sha256": "4f995bc4825c2deec49b2add7629a42b1a1fdcdadef670ec15bc471749aa6fb2",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "interval_table.jed",
-      "sha256": "e62c006501e93e886df5fc8844cc2af7a37272b6c269da5ba2b73ebbd055250c",
+      "sha256": "e72f045a9015821e0747b8440d79477d6aa854381b2c1275590bd848256ae4fa",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "json_table.jed",
-      "sha256": "d9d88bb13e63ede550585370c8df53f3d1f629e3397cf62ff5eff0b1829aabb7",
+      "sha256": "ef512a8a3bfd4dcdaa51165fe0f04d97bedc310ed2289ae1638f320ed5657901",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "jsonb_table.jed",
-      "sha256": "cf52439144905f85708a0251529045faf275307ff66f8e5d827b3d8659c78cbe",
+      "sha256": "83b0173c175eed270cfa508254dcbf39a9c605f8b7c03c0211f92e33f478d82f",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
+      ]
+    },
+    {
+      "file": "jsonpath_table.jed",
+      "sha256": "a60c466c41d2cd44b067b23ca80bdeb61b8fd5b800e713ebe70989b10915138d",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3640",
+        "impl/go/fileformat_golden_test.go:1573"
+      ]
+    },
+    {
+      "file": "malformed_bool_bits.jed",
+      "sha256": "a36ffe2063fed847c71bff13188452d328ced51ab7b7290244eb93c717728675",
+      "class": "lazy_corruption",
+      "open": "success",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Run the ordered probes on an untouched copy. Successful open alone is insufficient; final operation must produce XX001.",
+      "sources": [
+        "spec/conformance/suites/storage/malformed_bool_bits.test",
+        "spec/fileformat/verify.rb:3460"
+      ],
+      "probes": [
+        {
+          "sql": "SELECT v FROM t WHERE id = 1",
+          "rows": [
+            [
+              "true"
+            ]
+          ]
+        },
+        {
+          "sql": "SELECT v FROM t WHERE id = 170",
+          "rows": [
+            [
+              null
+            ]
+          ]
+        },
+        {
+          "sql": "SELECT v FROM t WHERE id = 200",
+          "error": "XX001"
+        },
+        {
+          "sql": "SELECT v FROM t WHERE id = 281",
+          "error": "XX001"
+        },
+        {
+          "sql": "SELECT count(*) FROM t WHERE v",
+          "error": "XX001"
+        }
       ]
     },
     {
       "file": "malformed_decimal_group.jed",
-      "sha256": "0a5074ffe550a79ea0b54a808c9b8ffdf40a641e5c18bf884f039d8845d1fca9",
+      "sha256": "9f5a352386fa519797478ecb3fe931fd3c8d73bc35f96c7e73cc2c317a9229bd",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3261,7 +3530,7 @@
       "verification": "Run the ordered probes on an untouched copy. Successful open alone is insufficient; final operation must produce XX001.",
       "sources": [
         "spec/conformance/suites/storage/malformed_decimal_group.test",
-        "spec/fileformat/verify.rb:1935"
+        "spec/fileformat/verify.rb:3449"
       ],
       "probes": [
         {
@@ -3279,22 +3548,35 @@
       ]
     },
     {
-      "file": "malformed_fk_type.jed",
-      "sha256": "f58b7a83c79c31067ea4bec220fadf3b24b563456e5e1c7e65dd5d06a9d1fb45",
+      "file": "malformed_decimal_scale.jed",
+      "sha256": "b83042758fb9c64d10c57c2e0cd2b680c7c8096c41914b0487bcda07bbfc0167",
       "class": "expected_open_error",
       "open": "XX001",
       "sidecar_mutation": false,
       "environment": [],
       "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
       "sources": [
-        "spec/fileformat/verify.rb:1889",
-        "spec/fileformat/verify.rb:1935",
+        "spec/fileformat/verify.rb:3487",
+        "spec/conformance/suites/storage/malformed_decimal_scale.test"
+      ]
+    },
+    {
+      "file": "malformed_fk_type.jed",
+      "sha256": "b5680c145a01d2a6aee4d2ad1cf5e3076aa5faf8448adff073c18cf06524eaf3",
+      "class": "expected_open_error",
+      "open": "XX001",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
+      "sources": [
+        "spec/fileformat/verify.rb:3355",
+        "spec/fileformat/verify.rb:3449",
         "spec/design/conformance.md:155"
       ]
     },
     {
       "file": "malformed_generated_flags.jed",
-      "sha256": "31b4dc2ae08281b998e7951f448e93276a1ca30aad8d0add2a34081f0fa5c408",
+      "sha256": "2f38da2c010949edc3deb6849f7ed479d755da516172cabef5eb0a8ce15facbc",
       "class": "expected_open_error",
       "open": "XX001",
       "sidecar_mutation": false,
@@ -3307,21 +3589,21 @@
     },
     {
       "file": "malformed_interior_cycle.jed",
-      "sha256": "ff7bd90df62e116bd3c6151fd734587a5e02d4dc3d550cf37d30be9ed7dfda8e",
+      "sha256": "10211480299f5c426fc12324487166739cab9cf12f8e5ccff8a731c887aa7e61",
       "class": "expected_open_error",
       "open": "XX001",
       "sidecar_mutation": false,
       "environment": [],
       "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
       "sources": [
-        "spec/fileformat/verify.rb:1889",
-        "spec/fileformat/verify.rb:1935",
+        "spec/fileformat/verify.rb:3355",
+        "spec/fileformat/verify.rb:3449",
         "spec/design/conformance.md:155"
       ]
     },
     {
       "file": "malformed_leaf_directory.jed",
-      "sha256": "b386b271c0616c3e4652a2dad758e9e04d0d22f87edf74cd372200e2917f98fa",
+      "sha256": "12909347a4f1156def1cd05d37aeccfe1f31b9be43fb6f3d47d4f7a65f70e05e",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3329,7 +3611,7 @@
       "verification": "Run the ordered probes on an untouched copy. Successful open alone is insufficient; final operation must produce XX001.",
       "sources": [
         "spec/conformance/suites/storage/malformed_leaf_directory.test",
-        "spec/fileformat/verify.rb:1935"
+        "spec/fileformat/verify.rb:3449"
       ],
       "probes": [
         {
@@ -3348,21 +3630,21 @@
     },
     {
       "file": "malformed_missing_type.jed",
-      "sha256": "55ae2526d500f2bafeb923d9b5dce6a153d5c821c727f519c55a632fe2e9ef8d",
+      "sha256": "5c1ac4362cd8bfd806c4bbf1c1483880f6b383297bb62747dc8a160b2b0837df",
       "class": "expected_open_error",
       "open": "XX001",
       "sidecar_mutation": false,
       "environment": [],
       "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
       "sources": [
-        "spec/fileformat/verify.rb:1889",
-        "spec/fileformat/verify.rb:1935",
+        "spec/fileformat/verify.rb:3355",
+        "spec/fileformat/verify.rb:3449",
         "spec/design/conformance.md:155"
       ]
     },
     {
       "file": "malformed_overflow_cycle.jed",
-      "sha256": "ddc7432380a636aa061413224294d34acc2296f1c28096cdacd20740598e405b",
+      "sha256": "cb7ccea109de53fcc716d699dd5cb725d0ab70ad1a1729a2ad701141fbd8f24a",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3370,7 +3652,7 @@
       "verification": "Run the ordered probes on an untouched copy. Successful open alone is insufficient; final operation must produce XX001.",
       "sources": [
         "spec/conformance/suites/storage/malformed_overflow_cycle.test",
-        "spec/fileformat/verify.rb:1935"
+        "spec/fileformat/verify.rb:3449"
       ],
       "probes": [
         {
@@ -3395,7 +3677,7 @@
     },
     {
       "file": "malformed_row_count.jed",
-      "sha256": "0e84c6f46b6eab98a2dbf0f4e97494efbec5f9c62ba18165a0790a566e697d9a",
+      "sha256": "4ffb3f0c86c3459007463d2f270218492e2785cb59687d6878b181c3fa583674",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3403,7 +3685,7 @@
       "verification": "Run the ordered probes on an untouched copy. Successful open alone is insufficient; final operation must produce XX001.",
       "sources": [
         "spec/conformance/suites/storage/malformed_row_count.test",
-        "spec/fileformat/verify.rb:1935"
+        "spec/fileformat/verify.rb:3449"
       ],
       "probes": [
         {
@@ -3421,8 +3703,83 @@
       ]
     },
     {
+      "file": "malformed_time_value.jed",
+      "sha256": "000b198758e99e38afbd62b2ac6b03096af6debe0c1ddc6c7b26d6ce9cd5c422",
+      "class": "lazy_corruption",
+      "open": "success",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Run the ordered probes on an untouched copy. Successful open alone is insufficient; final operation must produce XX001.",
+      "sources": [
+        "spec/conformance/suites/storage/malformed_time_value.test",
+        "spec/fileformat/verify.rb:3458"
+      ],
+      "probes": [
+        {
+          "sql": "SELECT count(*) FROM t",
+          "rows": [
+            [
+              "3"
+            ]
+          ]
+        },
+        {
+          "sql": "SELECT v FROM t WHERE id = 1",
+          "rows": [
+            [
+              "00:00:00"
+            ]
+          ]
+        },
+        {
+          "sql": "SELECT v FROM t WHERE id = 2",
+          "error": "XX001"
+        }
+      ]
+    },
+    {
+      "file": "malformed_virtual_flags.jed",
+      "sha256": "fbc76d132882c1d2ab2e64b063469bfabe51d45a3ea883e7f59f1d269210f52a",
+      "class": "expected_open_error",
+      "open": "XX001",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
+      "sources": [
+        "spec/fileformat/verify.rb:3481",
+        "spec/conformance/suites/storage/malformed_virtual_flags.test"
+      ]
+    },
+    {
+      "file": "malformed_wide_slot_region.jed",
+      "sha256": "cefd70da54974fc4f7d4e04d38c262e718126a73a491127a61a3e0bb957e78da",
+      "class": "lazy_corruption",
+      "open": "success",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Run the ordered probes on an untouched copy. Successful open alone is insufficient; final operation must produce XX001.",
+      "sources": [
+        "spec/conformance/suites/storage/malformed_wide_slot_region.test",
+        "spec/fileformat/verify.rb:3495"
+      ],
+      "probes": [
+        {
+          "sql": "SELECT w FROM t WHERE id = 2",
+          "rows": [
+            [
+              "20000000000000000.00"
+            ]
+          ]
+        },
+        {
+          "sql": "SELECT w FROM t WHERE id = 60",
+          "error": "XX001"
+        }
+      ]
+    },
+    {
       "file": "malformed_wrong_tree_leaf.jed",
-      "sha256": "bede25f9063c665489d73949a49413f49b30473cb3711094eed7f18374f4ee9a",
+      "sha256": "8a7d6b2a7210fcf25f0de965c4da6be6b49d22a45ec42b31c44bb6c268e94fae",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3430,7 +3787,7 @@
       "verification": "Run the ordered probes on an untouched copy. Successful open alone is insufficient; final operation must produce XX001.",
       "sources": [
         "spec/conformance/suites/storage/malformed_wrong_tree_leaf.test",
-        "spec/fileformat/verify.rb:1935"
+        "spec/fileformat/verify.rb:3449"
       ],
       "probes": [
         {
@@ -3457,17 +3814,34 @@
       ]
     },
     {
+      "file": "matview_table.jed",
+      "sha256": "8158f067c2af455ea5696390ba8712fba56c4c0b5519fc6973e6a07bdd29a228",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit. Materialized views are not rows of jed_tables/jed_views (materialized-views.md \u00a710), so their stored rows and jed_matviews are outside the catalog snapshot.",
+      "sources": [
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3681",
+        "impl/go/fileformat_golden_test.go:1566",
+        "spec/design/materialized-views.md:354"
+      ]
+    },
+    {
       "file": "max_sep_table.jed",
-      "sha256": "c4fab37bce30399164dfc5ce630d5db7c1710a516a55386afa41031899359062",
+      "sha256": "461a155e9b77f2c7f6407f3adc3048a6ab4f8622a9995d5e139c34a72dbcf446",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
@@ -3480,174 +3854,174 @@
       "sources": [
         "spec/fileformat/format.md"
       ],
-      "sha256": "4ebfff2802b7228cf0f363ee86c441bd6bb108249e7499c074e570f6dcc54b6b"
+      "sha256": "e9db0893506e0771114523ac1d370e27162c9540eb69e6b9757e0d7565559c85"
     },
     {
       "file": "nested_composite_table.jed",
-      "sha256": "b6b82a50016165c04c233d7337383c7b83b0f2d86eedbde6c6d4c3410b93ae51",
+      "sha256": "e4aec896cf790281cfb433bbbed60c3c086a3b49f47bfc0ea2390c2f590cb92c",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "nopk_table.jed",
-      "sha256": "890af7e4552c50dcb25660bc51cb5ba8061dc8b2a0d240a782f546b1ab68c547",
+      "sha256": "fbf6e2e76a9424989db240c334e07b09c57a763eea79418c8f6d9f32155f9174",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "one_table_empty.jed",
-      "sha256": "7a31d832722c120e2105104acc09deaaf692c51abb68f23e3b2a2883d5de3b68",
+      "sha256": "6e112bf5530023202ce0f14f914d2ac8410059841c7c3c75c28af9eeea68c783",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "ordered_index_table.jed",
-      "sha256": "a253601ec5a7b83b9bea1982ce2ac744f8990da4ad939a4d2da7efd77e3b141e",
+      "sha256": "b453220fe330a1843c4bd4ff010c1e25226d7909c6617287e6ca1584caeb08cd",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "overflow_table.jed",
-      "sha256": "10aee60c7a729721ac35e149dc68a450b483dcb0043f6e1fa0893f889e41d7a9",
+      "sha256": "4f6d38b576586b20ff01513c319dc17bd447b1c96bf7692d3eae4fab3509204b",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "partial_index_table.jed",
-      "sha256": "b902df7580fd49941f1c8f5c6e93b32aa4b8c1745b0d2941d0ca7ab1884a164e",
+      "sha256": "3219ece9cd29c94645764d92d1da56d912898e65698c28dd05720cb31b77d7c2",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "pk_table.jed",
-      "sha256": "cb9e5e47794fc32edd1f1343758c149c0e295e865434f3819bb9e7cb01ff0e0f",
+      "sha256": "db2b390cefc8fa7f8c524ab7a1c617b074a40d864b3bf80b8d0cf3177ad70c55",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "range_pk_table.jed",
-      "sha256": "9fc3c0ff586cff39f2a00d49c6732c790c0456c3b4248080b6e0ecfea91b4e29",
+      "sha256": "33c9e24b7ee19699804f27041b14fde96160d60146a570d5dceb7ba994486d9f",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "range_table.jed",
-      "sha256": "c9f992758aefa38c72c061d34441943d4023acdc35f9d587933537d11cec525a",
+      "sha256": "1ecbf037df60c69180090a4595b02491addebd9b2bee15c9f1328074a750d46c",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "row_count_table.jed",
-      "sha256": "418d4fbd6a553edc4e35b7480d1dab1f5554c54ac3f99fe13da003c98d41e32e",
+      "sha256": "b064f2f82588c093300061ab5856a0eadbc2888cf65d1631d5431873215f82e7",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "sequence_table.jed",
-      "sha256": "5124ab7b0d2fc0d3af135c88e6ddaee1bb7e38a6a53b9af8b99a3b60718db36e",
+      "sha256": "b1cfbda19a7bb01e3afc750cf79756b0758d9f2780b461ab2b14a7d7030e9b22",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "serial_table.jed",
-      "sha256": "3ba9fc8930233570307dd1669a444348a919cae02e2a270033a6851772d354dc",
+      "sha256": "91fbfab475488ac02b664c3b185dd3636f8228d3ee7f7c2d946aaf837f08375e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
@@ -3660,123 +4034,139 @@
       "sources": [
         "spec/fileformat/format.md"
       ],
-      "sha256": "06155aca83c41b59248e19f3790f33a6b9e4248e4bfba8d7e7937f34dda3a6bf"
+      "sha256": "68244a0f07d2dc4250584ed74bb88552ea265bdc2dec6fcacdce43f66135a180"
     },
     {
       "file": "statistics_table.jed",
-      "sha256": "df71b499f831440994c835230520022d9929c4fca3359a221540ded9c5b49360",
+      "sha256": "b9cb079dd6a23fbd7c3fca28380dff6e2daf0a9526eae17bd4331c05ec599f85",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "statistics_terms_table.jed",
-      "sha256": "e8175cc0d0b295c761990e6604f4c003c0820d9e05040bea2fc0adb73026a942",
+      "sha256": "1b92952a3ea726120e3d070a8a84e44ff880c76fe88c505a0cc088182c3c78b4",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "tall_tree.jed",
-      "sha256": "8a5393b158a293993bbdd64e88b83c84e443ab57615d23f6a925ba229b1e4748",
+      "sha256": "ca79558d2bd494a9c530a6197c6fdd3e9ebd6a8673f4e98ff2ec0b8dad9582cb",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "temporal_typmod_table.jed",
-      "sha256": "706a997c33c2ac59bbdbf9f707abe7618d08c2ddaa5c5521232c201852d7f57e",
+      "sha256": "b547a7d6589cdd2ab3d1dad643b9c5adb10fdd5e250a1f23e312445713b4191e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "text_pk_table.jed",
-      "sha256": "8c4fe94279d0600cbb08a11095359b4570d7397b93f09d96586feb88ec99f77e",
+      "sha256": "124388a32554f977fe17a57a93fa52bb1f6046dccdf68b3f90671d61770cfb6c",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "text_table.jed",
-      "sha256": "0ccc48e1aa07df54eb2c0e386bf33261c6c9606c1ae09d78fad5d779ddd63754",
+      "sha256": "b31814e2d7aef4c23b2530d689c0f3b3e2a370ff04c49e1bdbfb570707f2e291",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
+      ]
+    },
+    {
+      "file": "time_table.jed",
+      "sha256": "011f7ed150c8cb7685ce64009b073bc2ca1bcd55161e86f60cf66b0d5f377330",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3652",
+        "impl/go/fileformat_golden_test.go:1548"
       ]
     },
     {
       "file": "timestamp_table.jed",
-      "sha256": "2a18e9733e0a76d36bd811a790392b1004467e3a5767a358a025098d8c69dd83",
+      "sha256": "051a9d095aa3b4e178c2464c46ead3d5326988b30a5596bedf5e70be246da029",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "timestamptz_table.jed",
-      "sha256": "e72f71636f28be98ceeb19ee4b395aabb1e561677dc673be63e65938882a2a3f",
+      "sha256": "2b2c443ce9da9d54ba472346776053991b915077ee0b7cb4e72c97e09817878d",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "timezone_index_table.jed",
-      "sha256": "70154a7c9eb9d84136467aa88f21aac92b0c1a1aca6f576047724db94b5c386b",
+      "sha256": "cf0b1fc53d6b4db8c895ad6aa620f2a5cc4a955a67d135acfd4eb5ab44681a51",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3785,24 +4175,24 @@
       ],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "torn_meta_slot0.jed",
-      "sha256": "038fc9e7920891afed2cb4127bb54173a8b9034e0ba55cb94c951ac637f977e7",
+      "sha256": "c0e3c9639672f7e47ab7e5fb38a15edb9e18f2912de159a54f693117ef48e90a",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:2110"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3703"
       ],
       "probes": [
         {
@@ -3894,17 +4284,17 @@
     },
     {
       "file": "torn_meta_slot1.jed",
-      "sha256": "3c27ff3ae509241fa1ea8e536128ee54055d4fae4a1c50623a6a0052740caff2",
+      "sha256": "c075e65988cc459ea6d39c93c270a7af8f56c900d202e89cd501cf56900cfda1",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:2110"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3703"
       ],
       "probes": [
         {
@@ -3995,35 +4385,54 @@
       ]
     },
     {
+      "file": "type_directory_table.jed",
+      "sha256": "75428a4d385274a2e77d62b30de9575b6c912410643fb0f4baaeb4b6be77ef53",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [
+        "layouts example extension (JedLayoutsExtension.register, Sources/Jed/HostExtLayouts.swift:239; Go hostext/layouts.Register, Rust jed::hostext::layouts::register, TS registerLayouts); not registered by the interop actors' \"full\" environment"
+      ],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3662",
+        "impl/go/fileformat_golden_test.go:2647",
+        "impl/ts/tests/fileformat_golden.test.ts:2481"
+      ]
+    },
+    {
       "file": "unique_table.jed",
-      "sha256": "60083caa4229482a14a36b7c421750fecdbba506b30f41e81e17b7dc967a3f3d",
+      "sha256": "bd18815d5259bfaf4126af18216f508edb547153a4a171a55fd22af85d43ac0c",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "unparsable_definitions.jed",
-      "sha256": "9932c075b83b872a97d0ae34440267961800091472deb8e5713e3995454083d4",
+      "sha256": "c37f8fb52a2ff370c8ad8723fa67daa0049077b3584528854d2dc2476e9d11ff",
       "class": "unparsable_definitions",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145",
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156",
         "spec/conformance/suites/storage/unparsable_definitions.test",
         "spec/design/unparsable-definitions.md",
-        "impl/ts/tests/integrity.test.ts:145",
-        "spec/fileformat/verify.rb:1846-1873"
+        "impl/ts/tests/integrity.test.ts:156",
+        "spec/fileformat/verify.rb:3312-3346"
       ],
       "original_table_write": "Per-object restrictions; sidecar is safe. Do not implicitly repair unknown SQL.",
       "probes": [
@@ -4117,58 +4526,58 @@
     },
     {
       "file": "uuid_table.jed",
-      "sha256": "61066238726276fd8604d1343a6ce3bbce1b9a74f6ac031cfc9c275f8a3fe1cc",
+      "sha256": "25a3d4ea3646335be104954a9d3dab12ccb237341d546e521a823e634aff81ba",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "varchar_table.jed",
-      "sha256": "a21a4874e5bf51e132c34120a8f5ed3c591df4c026e7817b4379446efe4607ee",
+      "sha256": "efbeb25c62ea54a6c30f4397fb0d4f837404d9eff39b6c9538de52a97959f6ac",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "view_options_table.jed",
-      "sha256": "8211bb3bd0be16a119b75846b95130a1e64d07768fffe195fd2ccd1488d3f89a",
+      "sha256": "b7923fa90b61fc85505f4cc6ec4e4150a2c97e395caf56fd67db9f556707bfe1",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     },
     {
       "file": "view_table.jed",
-      "sha256": "6d7b30d29cb3301cb88d59a7fe4b5ab30d461f5a9c82cce4505792e954a4f2e7",
+      "sha256": "b0a879d6adef79c156c8fc8ff9986a2987578bc64941231b6c68f8c9a8623ad7",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
-        "spec/fileformat/verify.rb:1995",
-        "impl/go/fileformat_golden_test.go:1280",
-        "impl/ts/tests/integrity.test.ts:145"
+        "spec/fileformat/verify.rb:3560",
+        "impl/go/fileformat_golden_test.go:1477",
+        "impl/ts/tests/integrity.test.ts:156"
       ]
     }
   ]

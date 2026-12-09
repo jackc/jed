@@ -1,7 +1,7 @@
 # Frozen public integrity acceptance
 
-The authorized 2026-12-01 refresh targets `637bd3e7a701fcc4f571cc24b39ac6198af14d36`
-(v56, 782 SQL files, 123 database fixtures, 20 saved simulations). See
+The authorized 2026-12-08 refresh targets `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`
+(v75, 922 SQL files, 144 database fixtures, 26 saved simulations). See
 [current verification](../VERIFICATION.md) for its results and actor provenance.
 The investigation and measurements below retain their original baseline.
 
