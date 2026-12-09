@@ -237,7 +237,8 @@ final class TableRelation implements RelationPlan {
             String detail = "Index-nested-loop " + candidate.kind() + " bound: ";
             if (candidate.kind().equals("PK interval")) {
                 KeySetEstimate.Selection selected = KeySetEstimate.primary(table, names(), syntax.alias() == null ? table.name() : syntax.alias(), candidate.access(), candidate.estimates(), environment.meter());
-                rows = selected.rows(); cost = PlanEstimate.add(selected.pages(), rows);
+                // Each point descent the set makes per probe charges index_fetch (estimator.md §8.1).
+                rows = selected.rows(); cost = PlanEstimate.add(PlanEstimate.add(selected.pages(), rows), PlanEstimate.mul(selected.fetches(), Costs.INDEX_FETCH));
                 detail = "Index-nested-loop PK interval set: " + String.join(", ", selected.columns()) + "; intervals=" + selected.intervals() + (selected.arrays() == 0 ? "" : "; arrays=" + selected.arrays());
             } else if (candidate.index() == null && candidate.keys().isEmpty()) {
                 TableScan.PrimarySelection selected = TableScan.primary(table, names(), syntax.alias() == null ? table.name() : syntax.alias(), candidate.access(), candidate.estimates(), environment.meter());

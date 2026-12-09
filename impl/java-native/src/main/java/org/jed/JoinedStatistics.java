@@ -35,6 +35,12 @@ final class JoinedStatistics {
         // Let a single table retain its full contradiction/paired-range/statistics program.
         if (!containsSlot(expression)) for (TableRelation table : tables)
             if (table != null && FilterRules.belongs(expression, table.bindings())) return table.statistics().rows(expression, population, List.of());
+        // A flat IN list is its left-deep OR chain (cost.md §7f): each prefix is priced by its owner.
+        if (expression instanceof SqlParser.In in && in.query() == null && !in.values().isEmpty()) {
+            SqlParser.Expr chain = null;
+            for (SqlParser.Expr value : in.values()) { SqlParser.Expr equal = new SqlParser.Binary("=", in.subject(), value); chain = chain == null ? equal : new SqlParser.Binary("or", chain, equal); }
+            return rows(in.negated() ? new SqlParser.Unary("not", chain) : chain, population);
+        }
         if (expression instanceof SqlParser.Binary binary) {
             if (binary.op().equals("and")) return rows(binary.right(), rows(binary.left(), population));
             if (binary.op().equals("or")) return Math.min(population, PlanEstimate.add(rows(binary.left(), population), rows(binary.right(), population)));
