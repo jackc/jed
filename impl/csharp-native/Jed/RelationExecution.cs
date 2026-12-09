@@ -419,8 +419,9 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
         query = QueryCounts.Resolve(Resolve.BindTypes(query, catalog, meter.Temporal));
         var buffers = new List<CteBuffer>();
         var ctePlans = new List<(ExplainNode Node, bool Executed)>();
-        if (query.With is { Length: > 0 } definitions)
+        if (query.With is { Length: > 0 } written)
         {
+            var definitions = query.Recursive ? RecursiveExecution.DependencyOrder(written) : written;
             scope = new(scope) { NestedWith = derived || scope is not null };
             for (var i = 0; i < definitions.Length; i++)
             {

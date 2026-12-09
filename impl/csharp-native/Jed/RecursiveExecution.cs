@@ -12,12 +12,10 @@ internal static class RecursiveExecution
         var body = definition.Query;
         if (body.Relation is not SetRelation { Operation: "union" } set)
             throw Invalid("recursive CTE requires an anchor UNION recursive term");
-        if (CteBuffer.References(set.Left, definition.Name) != 0) throw Invalid("recursive reference in anchor");
-        if (CteBuffer.References(set.Right, definition.Name) != 1) throw Invalid("recursive term must reference itself once");
         if (body.Order is { Length: > 0 } || body.Limit is not null || body.Offset != 0) throw Errors.Unsupported("recursive body ordering or limit");
+        WellFormed(set, definition.Name);
         if (decorated && set.Left.SetQuery) throw Errors.Unsupported("set operation in SEARCH/CYCLE anchor");
-        if (set.Right.SetQuery) { if (decorated) throw Errors.Syntax("set operation in SEARCH/CYCLE recursive term"); throw Errors.Unsupported("set operation in recursive term"); }
-        ValidateTerm(set.Right, definition.Name);
+        if (decorated && set.Right.SetQuery) throw Errors.Syntax("set operation in SEARCH/CYCLE recursive term");
         StatementExecution.ValidateRecursiveModifiers(definition, set, catalog);
         var anchor = RelationExecution.Query(set.Left, database, snapshot, pending, catalog, meter, cancellationToken, scope: scope);
         var columns = RelationExecution.Alias(anchor.Columns, definition.Name, definition.Columns);
@@ -131,37 +129,104 @@ internal static class RecursiveExecution
         }
         finally { ReleaseRows(working.Rows); working.Rows = []; meter.Memory.Release(seenBytes); }
     }
-    private static void ValidateTerm(SelectSyntax query, string name)
+    private enum Context { NonRecursive, Ok, Subquery, OuterJoin, Intersect, Except }
+    // recursive-cte.md §6: PostgreSQL's checkWellFormedRecursion walk, one context per
+    // position; the first offending reference is reported, then aggregates over it.
+    private static void WellFormed(SetRelation set, string name)
     {
-        void Expression(Expression expression)
+        var count = 0; var readers = new List<SelectSyntax>();
+        void Query(SelectSyntax query, Context context)
         {
-            if (AggregateResolve.IsAggregate(expression)) throw Invalid("aggregate in recursive term");
-            if (expression.Query is { } nested && CteBuffer.References(nested, name) > 0) throw Invalid("recursive reference inside expression subquery");
-            foreach (var child in expression.Args) Expression(child);
-            if (expression.Predicate is { } predicate) Expression(predicate);
+            var shadowed = false;
+            foreach (var local in query.With ?? [])
+            {
+                if (query.Recursive && local.Name == name) shadowed = true;
+                if (!shadowed) Query(local.Query, context);
+                if (local.Name == name) shadowed = true;
+            }
+            if (shadowed) return;
+            if (query.Relation is SetRelation operation && query.SetQuery)
+            {
+                var (left, right) = context != Context.Ok ? (context, context) : (operation.Operation, operation.All) switch
+                {
+                    ("intersect", true) => (Context.Intersect, Context.Intersect),
+                    ("except", false) => (Context.Ok, Context.Except),
+                    ("except", true) => (Context.Except, Context.Except),
+                    _ => (Context.Ok, Context.Ok)
+                };
+                Query(operation.Left, left); Query(operation.Right, right);
+                return;
+            }
+            foreach (var item in query.Items) Expression(item.Expression);
+            if (query.Relation is null && query.Table == name) Reference(context, query);
+            Relation(query.Relation, context, query);
+            if (query.Filter is { } filter) Expression(filter);
+            foreach (var key in query.GroupBy ?? []) Expression(key);
+            if (query.Having is { } having) Expression(having);
         }
-        void Relation(RelationSyntax? source, bool nullable = false)
+        void Relation(RelationSyntax? source, Context context, SelectSyntax owner)
         {
             switch (source)
             {
-                case TableRelation table when table.Name == name && nullable: throw Invalid("recursive reference on nullable side of outer join");
-                case DerivedRelation derived when CteBuffer.References(derived.Query, name) > 0: throw Errors.Unsupported("recursive reference inside derived table");
-                case GroupedRelation group: Relation(group.Source, nullable); break;
+                case TableRelation table when table.Name == name: Reference(context, owner); break;
+                case DerivedRelation derived: Query(derived.Query, context); break;
+                case LateralRelation lateral: Relation(lateral.Source, context, owner); break;
+                case AliasedRelation aliased: Relation(aliased.Source, context, owner); break;
+                case GroupedRelation group: Relation(group.Source, context, owner); break;
+                case SetRelation operation: Query(operation.Left, context); Query(operation.Right, context); break;
                 case JoinedRelation join:
-                    Relation(join.Left, nullable || join.Kind is "right" or "full");
-                    Relation(join.Right, nullable || join.Kind is "left" or "full");
+                    var ok = context == Context.Ok;
+                    Relation(join.Left, ok && join.Kind is "right" or "full" ? Context.OuterJoin : context, owner);
+                    Relation(join.Right, ok && join.Kind is "left" or "full" ? Context.OuterJoin : context, owner);
                     if (join.On is { } on) Expression(on);
                     break;
                 case FunctionRelation function: Expression(function.Function); break;
                 case ValuesRelation values: foreach (var row in values.Values) foreach (var value in row) Expression(value); break;
             }
         }
-        Relation(query.Relation);
-        foreach (var item in query.Items) Expression(item.Expression);
-        if (query.Filter is { } filter) Expression(filter);
-        if (query.Having is { } having) Expression(having);
-        foreach (var key in query.GroupBy ?? []) Expression(key);
-        foreach (var key in query.Order ?? []) Expression(key.Expression);
+        // An expression reaches the CTE only through a sublink: within a subquery.
+        void Expression(Expression expression)
+        {
+            if (expression.Query is { } nested) Query(nested, Context.Subquery);
+            foreach (var child in expression.Args) Expression(child);
+            if (expression.Predicate is { } predicate) Expression(predicate);
+            foreach (var key in expression.AggregateOrder ?? []) Expression(key.Expression);
+        }
+        void Reference(Context context, SelectSyntax owner)
+        {
+            switch (context)
+            {
+                case Context.NonRecursive: throw Invalid($"recursive reference to query \"{name}\" must not appear within its non-recursive term");
+                case Context.Subquery: throw Invalid($"recursive reference to query \"{name}\" must not appear within a subquery");
+                case Context.OuterJoin: throw Invalid($"recursive reference to query \"{name}\" must not appear within an outer join");
+                case Context.Intersect: throw Invalid($"recursive reference to query \"{name}\" must not appear within INTERSECT");
+                case Context.Except: throw Invalid($"recursive reference to query \"{name}\" must not appear within EXCEPT");
+            }
+            if (++count > 1) throw Invalid($"recursive reference to query \"{name}\" must not appear more than once");
+            readers.Add(owner);
+        }
+        Query(set.Left, Context.NonRecursive);
+        Query(set.Right, Context.Ok);
+        foreach (var reader in readers)
+            if (reader.Items.Any(item => Aggregate(item.Expression)) || reader.Having is { } having && Aggregate(having))
+                throw Invalid("aggregate functions are not allowed in a recursive query's recursive term");
+        static bool Aggregate(Expression expression) => AggregateResolve.IsAggregate(expression) || expression.Args.Any(Aggregate);
+    }
+    // recursive-cte.md §3: a RECURSIVE list plans in PostgreSQL's TopologicalSort order;
+    // a cycle between CTEs is mutual recursion (0A000).
+    internal static CteSyntax[] DependencyOrder(CteSyntax[] definitions)
+    {
+        var order = definitions.ToArray();
+        bool Reads(CteSyntax reader, CteSyntax target) => reader != target && CteBuffer.References(reader.Query, target.Name) > 0;
+        for (var position = 0; position < order.Length; position++)
+        {
+            var found = -1;
+            for (var candidate = position; candidate < order.Length && found < 0; candidate++)
+                if (order.Skip(position).All(other => other == order[candidate] || !Reads(order[candidate], other))) found = candidate;
+            if (found < 0) throw Errors.Unsupported("mutual recursion between WITH items is not implemented");
+            (order[position], order[found]) = (order[found], order[position]);
+        }
+        return order;
     }
     private static SqlException Invalid(string message) => new(SqlStates.InvalidRecursion, message);
 }
