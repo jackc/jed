@@ -2261,6 +2261,7 @@ data Upsert = Upsert
   , upExFrame :: Maybe Frame -- ^ a view target's excluded frame (its excluded.c columns are virtual)
   , upCheck :: [Value] -> IO () -- ^ the check-option checks of a write through a view
   , upExcl :: [Index] -- ^ the exclusion constraints a DO NOTHING arbitrates
+  , upVisible :: [Value] -> IO () -- ^ a view target's conflicting-row visibility (views.md §15.7)
   }
 
 primaryKeyName :: Name -> Name
@@ -2270,6 +2271,12 @@ primaryKeyName t = fit t ++ "_pkey"
 
 newUpsert :: QCtx -> TScope -> Table -> Statement -> Conflict -> [IxKeyFn] -> ([Value] -> IO ()) -> IO Upsert
 newUpsert ctx sc t st cf fns check = do
+  let visibility = case tsView sc of
+        Nothing -> pure (\_ -> pure ())
+        Just vt -> do
+          vframe <- newFrame
+          cs <- viewVisibility vt vframe
+          pure (runViewVisibility (qcMeter ctx) vframe cs)
   let m = qcMeter ctx
       label = fromMaybe (tsName sc) (insAlias st)
       cols = tblColumns t
@@ -2311,7 +2318,7 @@ newUpsert ctx sc t st cf fns check = do
     when (exType e /= tBool) $ throwIO (typeMismatch "argument of WHERE must be type boolean")
     pure e
   Upsert t cf fns arbiters frame (map fst assigns) (map snd assigns) wh
-    <$> newIORef (tblRows t) <*> newIORef (tblNextRowId t) <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef True <*> newIORef False <*> newIORef [] <*> pure exFrame <*> pure check <*> pure exclArbiters
+    <$> newIORef (tblRows t) <*> newIORef (tblNextRowId t) <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef True <*> newIORef False <*> newIORef [] <*> pure exFrame <*> pure check <*> pure exclArbiters <*> visibility
 
 ambiguousExcluded :: Expr -> IO ()
 ambiguousExcluded e = do
@@ -2457,6 +2464,7 @@ upsertProceed ctx up ret proposed = do
         Nothing -> pure (Just (proposed, Nothing))
         Just e -> do
           old <- tableRowValues t e
+          upVisible up old
           case upExFrame up of
             Nothing -> setFrame (upFrame up) (old ++ proposed)
             Just fe -> setFrame (upFrame up) old >> setFrame fe proposed

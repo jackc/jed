@@ -17,6 +17,8 @@ module Jed.ViewWrite
   , viewFilters
   , viewChecks
   , runViewChecks
+  , viewVisibility
+  , runViewVisibility
   , viewSetDefault
   , viewDefaultExpr
   , andChain
@@ -325,6 +327,27 @@ viewChecks vt frame = do
         e <- filterPredicate rb w
         pure (Just (viewName (vlView lv), e))
       _ -> pure Nothing
+
+-- | The conflicting row's visibility through the chain (§15.7): every view's WHERE, checked or
+-- not, nearest the table first.
+viewVisibility :: VTarget -> Frame -> IO [(Name, Expression)]
+viewVisibility vt frame = do
+  let levels = vtLevels vt
+  fmap catMaybes . forM (reverse [0 .. length levels - 1]) $ \k -> do
+    let lv = levels !! k
+    case vlFilter lv of
+      Just w -> do
+        rb <- bodyResolver vt frame k
+        e <- filterPredicate rb w
+        pure (Just (viewName (vlView lv), e))
+      _ -> pure Nothing
+
+runViewVisibility :: Meter -> Frame -> [(Name, Expression)] -> [Value] -> IO ()
+runViewVisibility m frame checks row = unless (null checks) $ do
+  setFrame frame row
+  forM_ checks $ \(n, e) -> do
+    v <- exRun e m
+    unless (not (isNull v) && boolOf v) $ throwIO (sqlError "55000" ("conflicting row is not visible through view \"" ++ n ++ "\""))
 
 runViewChecks :: Meter -> Frame -> [(Name, Expression)] -> [Value] -> IO ()
 runViewChecks m frame checks row = unless (null checks) $ do
