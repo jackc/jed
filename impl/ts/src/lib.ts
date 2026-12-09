@@ -1134,6 +1134,9 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "host.kernel_context",
   // Host functions naming engine kernels (builtin-registration.md §3.2 item 5, D3).
   "host.engine_kernels",
+  // Host functions with family, polymorphic and container signatures (builtin-registration.md §3.1
+  // items 1–2, extensibility.md §4.2.6).
+  "host.generic_signatures",
   // The `# attach: <name>` directive attaches a fresh empty read-write in-memory database to the
   // running handle before the records run, so the corpus can populate + join across attachments
   // (spec/design/attached-databases.md §6). In-memory attachments cannot survive the disk reopen, so

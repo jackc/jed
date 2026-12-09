@@ -1427,6 +1427,11 @@ pub(crate) enum RExpr {
         /// collatable arguments; `None` when none is collatable or the call was not spelled as a
         /// call.
         coll: Option<Box<HostInputColl>>,
+        /// A generic function's call (extensibility.md §4.2.6): the per-call types its arguments
+        /// convert to before the kernel runs, and the result type its binding decided, against
+        /// which the kernel's result is checked. `None` for a concrete function, whose declared
+        /// types serve.
+        generic: Option<Box<GenericCall>>,
     },
     /// A polymorphic array-function call (spec/design/array-functions.md §3). Resolved over the
     /// `anyarray`/`anyelement` pseudo-families (§2); the resolved element/array type lives in the

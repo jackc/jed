@@ -1311,19 +1311,37 @@ pub(crate) fn resolve_host_literal_call(
 ) -> Result<Option<(RExpr, ResolvedType)>> {
     let registry = scope.catalog.session.env.functions();
     let sig_of = |id: usize| registry.function(id).arg_types.as_slice();
-    let Some(id) = match_host_literal(
-        scope, name, args, cands, &sig_of, &mut rargs, tys, literals, op, agg, params,
+    let Some((id, call)) = match_host_literal(
+        scope,
+        name,
+        args,
+        cands,
+        &sig_of,
+        Some(registry),
+        &mut rargs,
+        tys,
+        literals,
+        op,
+        agg,
+        params,
     )?
     else {
         return Ok(None);
     };
     note_host_call(params, registry, id);
+    if let Some(call) = call {
+        return Ok(Some(generic_host_call_node(
+            registry, id, name, rargs, call,
+        )));
+    }
     Ok(Some(host_call_node(registry, id, name, rargs, op)))
 }
 
 /// [`resolve_host_literal_call`]'s matching over candidates whose argument types `sig_of` reads (a
-/// host function's or a host aggregate's — extensibility.md §4.2.3): the chosen candidate, its
-/// unknown arguments adopted into `rargs`. `Ok(None)` when none matches.
+/// host function's or a host aggregate's — extensibility.md §4.2.3), and whose generic functions
+/// `gen_of` holds (`None` for the host aggregates, which have none): the chosen candidate, its
+/// unknown arguments adopted into `rargs`, and for a generic one its per-call types
+/// (extensibility.md §4.2.6). `Ok(None)` when none matches.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn match_host_literal<'r>(
     scope: &Scope,
@@ -1331,20 +1349,34 @@ pub(crate) fn match_host_literal<'r>(
     args: &[Expr],
     cands: &[usize],
     sig_of: &dyn Fn(usize) -> &'r [SigType],
+    gen_of: Option<&'r crate::extension::ExtensionRegistry>,
     rargs: &mut [RExpr],
     tys: &[ResolvedType],
     literals: &[bool],
     op: bool,
     agg: &mut AggCtx,
     params: &mut ParamTypes,
-) -> Result<Option<usize>> {
+) -> Result<Option<(usize, Option<GenericCall>)>> {
     let registry = scope.catalog.session.env.functions();
     let unknown: Vec<bool> = (0..args.len())
         .map(|i| literals[i] || matches!(tys[i], ResolvedType::Null))
         .collect();
     let mut ids: Vec<usize> = Vec::new();
-    let mut slot_types: Vec<&[SigType]> = Vec::new();
+    let mut pairs: Vec<Vec<(u8, bool)>> = Vec::new();
+    let mut exact: Vec<usize> = Vec::new();
+    let mut gens: Vec<(usize, Box<GenericBinding>)> = Vec::new();
+    let mut cargs: Option<Vec<GenCallArg>> = None;
     for &id in cands {
+        if let Some(g) = generic_of(gen_of, id) {
+            let cargs = cargs.get_or_insert_with(|| gen_call_args(args, tys));
+            if let Some(b) = bind_generic(registry, g, cargs, true) {
+                ids.push(id);
+                pairs.push(slot_pairs(registry, &g.slots));
+                exact.push(b.exact);
+                gens.push((id, b));
+            }
+            continue;
+        }
         let arg_types = sig_of(id);
         let matched = arg_types.iter().enumerate().all(|(i, slot)| {
             if literals[i] {
@@ -1357,11 +1389,20 @@ pub(crate) fn match_host_literal<'r>(
         });
         if matched {
             ids.push(id);
-            slot_types.push(arg_types);
+            pairs.push(
+                arg_types
+                    .iter()
+                    .map(|t| sig_category(registry, t))
+                    .collect(),
+            );
+            exact.push((0..args.len()).filter(|&i| !unknown[i]).count());
         }
     }
     if ids.is_empty() {
         return Ok(None);
+    }
+    if !gens.is_empty() {
+        (ids, pairs) = most_exact(ids, pairs, &exact);
     }
     // A host operator with every operand unknown-typed weighs the symbol's built-in operators too,
     // as PostgreSQL's candidate set holds them.
@@ -1370,10 +1411,17 @@ pub(crate) fn match_host_literal<'r>(
     } else {
         Vec::new()
     };
-    let Some(k) = pick_host_unknown_candidate(registry, &slot_types, &unknown, &extra) else {
+    let Some(k) = pick_host_unknown_candidate(&pairs, &unknown, &extra) else {
         return Err(ambiguous_func_overload(name));
     };
     let id = ids[k];
+    if let Some(at) = gens.iter().position(|(g, _)| *g == id) {
+        let (_, b) = gens.swap_remove(at);
+        let sig = generic_of(gen_of, id).expect("a generic candidate");
+        let cargs = cargs.expect("bound above");
+        let (_, call) = adopt_generic(scope, name, args, sig, b, &cargs, rargs, tys, agg, params)?;
+        return Ok(Some((id, Some(call))));
+    }
     for (i, slot) in sig_of(id).iter().enumerate() {
         if !unknown[i] {
             continue;
@@ -1389,11 +1437,34 @@ pub(crate) fn match_host_literal<'r>(
             params,
         )?;
     }
-    Ok(Some(id))
+    Ok(Some((id, None)))
 }
 
-/// PostgreSQL's `func_select_candidate` unknown-position rule over host candidates' declared types
-/// (host-types.md §6.2), with `extra` the slots of built-in candidates that take part too (a host
+/// Host candidate `id`'s generic signature, when `gen_of` holds the candidates' functions and the
+/// function is generic (extensibility.md §4.2.6).
+fn generic_of(
+    gen_of: Option<&crate::extension::ExtensionRegistry>,
+    id: usize,
+) -> Option<&crate::executor::GenericSig> {
+    gen_of?.function(id).generic.as_deref()
+}
+
+/// Keep the candidates with the most positions an argument fills with its own type (PostgreSQL's
+/// `func_select_candidate` first step), a polymorphic slot never counting: among tied host
+/// candidates of which one is generic (extensibility.md §4.2.6), a concrete `f(i32, i32)` is
+/// preferred over `f(anyelement, anyelement)` for an i32 pair.
+fn most_exact<T>(ids: Vec<usize>, pairs: Vec<T>, exact: &[usize]) -> (Vec<usize>, Vec<T>) {
+    let best = exact.iter().copied().max().unwrap_or(0);
+    std::iter::zip(ids, pairs)
+        .zip(exact)
+        .filter(|(_, n)| **n == best)
+        .map(|(p, _)| p)
+        .unzip()
+}
+
+/// PostgreSQL's `func_select_candidate` unknown-position rule over host candidates' slots as
+/// (category, preferred) pairs (host-types.md §6.2; a concrete candidate's declared types, a
+/// generic one's `slot_pairs`), with `extra` the slots of built-in candidates that take part too (a host
 /// operator's symbol's built-in rows, when every operand is unknown): at each unknown position the
 /// category is `S` when any candidate's slot there is a string type, else the one category every
 /// slot there shares (a conflict is ambiguous); candidates whose slot there is of another category
@@ -1401,18 +1472,14 @@ pub(crate) fn match_host_literal<'r>(
 /// index of the one host candidate left, or `None` when the call is ambiguous (42725) — a built-in
 /// candidate left included, which jed's built-in resolution has already declined.
 pub(crate) fn pick_host_unknown_candidate(
-    registry: &crate::extension::ExtensionRegistry,
-    candidates: &[&[SigType]],
+    candidates: &[Vec<(u8, bool)>],
     unknown: &[bool],
     extra: &[Vec<(u8, bool)>],
 ) -> Option<usize> {
     if candidates.len() == 1 && extra.is_empty() {
         return Some(0);
     }
-    let mut pairs: Vec<Vec<(u8, bool)>> = candidates
-        .iter()
-        .map(|c| c.iter().map(|t| sig_category(registry, t)).collect())
-        .collect();
+    let mut pairs: Vec<Vec<(u8, bool)>> = candidates.to_vec();
     pairs.extend(extra.iter().cloned());
     pick_category_candidate(&pairs, unknown).filter(|&k| k < candidates.len())
 }
@@ -1481,7 +1548,7 @@ fn family_category(fam: &str) -> (u8, bool) {
 /// typed value (`None` for a container), a bare numeric constant — which may also take the literal
 /// rows of the cost table — or an unknown-typed bare `NULL` / `$N` (functions.md §9.1).
 #[derive(Clone)]
-enum ArgSource {
+pub(crate) enum ArgSource {
     Typed(Option<ScalarType>),
     /// A typed value of a host type.
     Host(SigType),
@@ -1490,7 +1557,7 @@ enum ArgSource {
     Unknown,
 }
 
-fn arg_source(e: &Expr, t: &ResolvedType) -> ArgSource {
+pub(crate) fn arg_source(e: &Expr, t: &ResolvedType) -> ArgSource {
     match (e, t) {
         (_, ResolvedType::Null) => ArgSource::Unknown,
         (Expr::Literal(Literal::Int(v), _), _) => ArgSource::IntLiteral(*v),
@@ -1504,7 +1571,7 @@ fn arg_source(e: &Expr, t: &ResolvedType) -> ArgSource {
 /// (arg-coercion.md §3): the target type and its cost, the first row in table order on a tie.
 /// A literal also takes the rows of its default type (i64, decimal); an integer constant takes a
 /// narrower integer type only when its value fits. Its own type is not considered here.
-fn cheapest_coercion(
+pub(crate) fn cheapest_coercion(
     src: &ArgSource,
     accept: impl Fn(ScalarType) -> bool,
 ) -> Option<(u32, ScalarType)> {
@@ -1558,6 +1625,10 @@ pub(crate) struct CoercedCandidate {
     targets: Vec<Option<ScalarType>>,
     /// Per position, the registered implicit host cast that converts it (host-types.md §6.2).
     casts: Vec<Option<crate::host_type::HostCastEntry>>,
+    /// A generic host function's binding (extensibility.md §4.2.6), `None` otherwise; `call` is its
+    /// per-call types once adopted.
+    gen_bind: Option<Box<GenericBinding>>,
+    pub(crate) call: Option<GenericCall>,
 }
 
 /// Score a built-in row against the call (arg-coercion.md §4): a family slot costs 0 for any member
@@ -1602,17 +1673,19 @@ fn score_builtin(
         score,
         targets,
         casts,
+        gen_bind: None,
+        call: None,
     })
 }
 
 /// The cost of one registered implicit host cast in matching (host-types.md §6.2): above every
 /// built-in band, so a built-in conversion is always preferred.
-const HOST_CAST_COST: u32 = 10;
+pub(crate) const HOST_CAST_COST: u32 = 10;
 
 impl ArgSource {
     /// A typed source's signature type; `None` for an unknown or container argument. A literal is
     /// its default type.
-    fn sig(&self) -> Option<SigType> {
+    pub(crate) fn sig(&self) -> Option<SigType> {
         match self {
             ArgSource::Host(h) => Some(h.clone()),
             ArgSource::Typed(t) => t.map(SigType::Scalar),
@@ -1665,6 +1738,8 @@ fn score_host(
         score,
         targets,
         casts,
+        gen_bind: None,
+        call: None,
     })
 }
 
@@ -1731,7 +1806,18 @@ fn resolve_coerced_call_with(
     let registry = scope.catalog.session.env.functions();
     let sig_of = |id: usize| registry.function(id).arg_types.as_slice();
     let Some((chosen, tys)) = match_coerced(
-        scope, name, args, host_ids, &sig_of, builtins, op, rargs, tys, agg, params,
+        scope,
+        name,
+        args,
+        host_ids,
+        &sig_of,
+        Some(registry),
+        builtins,
+        op,
+        rargs,
+        tys,
+        agg,
+        params,
     )?
     else {
         return Ok(None);
@@ -1743,14 +1829,21 @@ fn resolve_coerced_call_with(
     }
     let id = chosen.host.expect("a host candidate");
     note_host_call(params, registry, id);
+    if let Some(call) = chosen.call {
+        return Ok(Some(generic_host_call_node(
+            registry, id, name, rargs, call,
+        )));
+    }
     Ok(Some(host_call_node(registry, id, name, rargs, op)))
 }
 
 /// The coercion pass of [`resolve_coerced_call_with`] over the built-in rows (when `builtins`) and
 /// the host candidates `host_ids`, whose argument types `sig_of` reads (a host function's or a host
-/// aggregate's — extensibility.md §4.2.3): the chosen candidate and the argument types after its
-/// coercions, `rargs` rewritten for them (a re-resolved literal, a cast node, an unknown argument
-/// adopting its host slot). `Ok(None)` when no candidate admits the call.
+/// aggregate's — extensibility.md §4.2.3) and whose generic functions `gen_of` holds (bound by
+/// [`bind_generic`], extensibility.md §4.2.6; `None` for the host aggregates): the chosen candidate
+/// and the argument types after its coercions, `rargs` rewritten for them (a re-resolved literal, a
+/// cast node, an unknown argument adopting its host slot). `Ok(None)` when no candidate admits the
+/// call.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn match_coerced<'r>(
     scope: &Scope,
@@ -1758,6 +1851,7 @@ pub(crate) fn match_coerced<'r>(
     args: &[Expr],
     host_ids: &[usize],
     sig_of: &dyn Fn(usize) -> &'r [SigType],
+    gen_of: Option<&'r crate::extension::ExtensionRegistry>,
     builtins: bool,
     op: bool,
     rargs: &mut [RExpr],
@@ -1780,7 +1874,23 @@ pub(crate) fn match_coerced<'r>(
         Vec::new()
     };
     let registry = scope.catalog.session.env.functions();
+    let mut cargs: Option<Vec<GenCallArg>> = None;
     for &id in host_ids {
+        if let Some(g) = generic_of(gen_of, id) {
+            let cargs = cargs.get_or_insert_with(|| gen_call_args(args, tys));
+            if let Some(b) = bind_generic(registry, g, cargs, false) {
+                cands.push(CoercedCandidate {
+                    builtin: None,
+                    host: Some(id),
+                    score: b.score,
+                    targets: Vec::new(),
+                    casts: Vec::new(),
+                    gen_bind: Some(b),
+                    call: None,
+                });
+            }
+            continue;
+        }
         if let Some(c) = score_host(registry, id, sig_of(id), &srcs) {
             cands.push(c);
         }
@@ -1807,20 +1917,40 @@ pub(crate) fn match_coerced<'r>(
             .find(|c| std::ptr::eq(c.builtin.expect("built-in"), pick))
             .expect("the picked candidate")
     } else {
-        let slots: Vec<&[SigType]> = cands
+        if cands.iter().any(|c| c.gen_bind.is_some()) {
+            cands = most_exact_coerced(cands, sig_of, &srcs, &unknown);
+        }
+        let pairs: Vec<Vec<(u8, bool)>> = cands
             .iter()
-            .map(|c| sig_of(c.host.expect("a host candidate")))
+            .map(|c| {
+                let id = c.host.expect("a host candidate");
+                match generic_of(gen_of, id) {
+                    Some(g) if c.gen_bind.is_some() => slot_pairs(registry, &g.slots),
+                    _ => sig_of(id)
+                        .iter()
+                        .map(|t| sig_category(registry, t))
+                        .collect(),
+                }
+            })
             .collect();
         let extra = if op && !unknown.contains(&false) {
             builtin_operator_slots(name)
         } else {
             Vec::new()
         };
-        let Some(k) = pick_host_unknown_candidate(registry, &slots, &unknown, &extra) else {
+        let Some(k) = pick_host_unknown_candidate(&pairs, &unknown, &extra) else {
             return Err(ambiguous_func_overload(name));
         };
         cands.swap_remove(k)
     };
+    if chosen.gen_bind.is_some() {
+        // A generic function's binding converts its arguments and decides its result
+        // (extensibility.md §4.2.6).
+        return adopt_coerced_generic(
+            scope, name, args, gen_of, chosen, cargs, rargs, tys, agg, params,
+        )
+        .map(Some);
+    }
     let mut tys = tys.to_vec();
     // Adopt the coerced types. A bare numeric constant is resolved again in its slot's type (an
     // f64 or f32 float slot, a narrower host integer), as literal adaptation; an integer bound for
@@ -1869,6 +1999,55 @@ pub(crate) fn match_coerced<'r>(
         }
     }
     Ok(Some((chosen, tys)))
+}
+
+/// [`match_coerced`]'s adoption of a chosen generic candidate (extensibility.md §4.2.6): its binding
+/// converts the arguments and decides the result. Its own never-inlined frame, off the recursive
+/// resolve path of a concrete call (spec/design/cost.md §7.1).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn adopt_coerced_generic(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    gen_of: Option<&crate::extension::ExtensionRegistry>,
+    mut chosen: CoercedCandidate,
+    cargs: Option<Vec<GenCallArg>>,
+    rargs: &mut [RExpr],
+    tys: &[ResolvedType],
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(CoercedCandidate, Vec<ResolvedType>)> {
+    let id = chosen.host.expect("a host candidate");
+    let sig = generic_of(gen_of, id).expect("a generic candidate");
+    let b = chosen.gen_bind.take().expect("a generic candidate");
+    let cargs = cargs.expect("bound in the pass");
+    let (ctys, call) = adopt_generic(scope, name, args, sig, b, &cargs, rargs, tys, agg, params)?;
+    chosen.call = Some(call);
+    Ok((chosen, ctys))
+}
+
+/// [`most_exact`] over the coercion pass's tied host candidates: a concrete candidate counts the
+/// typed arguments of its slots' own types, a generic one its binding's count.
+fn most_exact_coerced<'r>(
+    cands: Vec<CoercedCandidate>,
+    sig_of: &dyn Fn(usize) -> &'r [SigType],
+    srcs: &[ArgSource],
+    unknown: &[bool],
+) -> Vec<CoercedCandidate> {
+    let counts: Vec<usize> = cands
+        .iter()
+        .map(|c| match &c.gen_bind {
+            Some(b) => b.exact,
+            None => sig_of(c.host.expect("a host candidate"))
+                .iter()
+                .enumerate()
+                .filter(|(i, slot)| !unknown[*i] && srcs[*i].sig().as_ref() == Some(*slot))
+                .count(),
+        })
+        .collect();
+    let ids: Vec<usize> = (0..cands.len()).collect();
+    most_exact(ids, cands, &counts).1
 }
 
 /// Which arguments are bare string literals (`'…'`, not a typed literal or a cast), or `None` when

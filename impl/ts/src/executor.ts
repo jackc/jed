@@ -488,6 +488,7 @@ import {
   unavailableHostColumn,
   hostCallNode,
   hostCastNode,
+  genericHostCallNode,
   gistHostMatch,
   hostExactMatch,
   hostExactSigMatch,
@@ -541,15 +542,25 @@ import {
 import {
   applySetopConverts,
   builtinOperatorSlots,
+  type CatPair,
   castsHostToBuiltin,
   hostSlotArgs,
   hostSlotCast,
   isHostRegistered,
   pickHostUnknownCandidate,
   type SetopConvert,
+  sigCategory,
   unifyHostInputs,
   unifySetopArms,
 } from "./host_unify.ts";
+import {
+  adoptGeneric,
+  bindGeneric,
+  type CallArg,
+  type GenericBinding,
+  type GenericCall,
+  slotPairs,
+} from "./host_signature.ts";
 import { type ScriptSummary, splitStatements } from "./split.ts";
 import type { FileHost } from "./filehost.ts";
 import type { StorageRewriter } from "./shared.ts";
@@ -44563,6 +44574,14 @@ function collectHostDeps(
         `host function ${hostCallText(c, hf)} used in ${site} must declare a component identity`,
       );
     }
+    if (hf.generic()) {
+      // A dependency records the function's exact signature by type codes (format.md v31), which a
+      // family, polymorphic or container slot has none of (extensibility.md §4.2.6).
+      throw engineError(
+        "feature_not_supported",
+        `host function ${hostCallText(c, hf)} has a family, polymorphic or container signature and cannot be used in ${site}`,
+      );
+    }
     if (!out.some((d) => d.name === hf.name && sameSig(d.argTypes, hf.argTypes))) {
       out.push({
         name: hf.name,
@@ -45975,6 +45994,11 @@ export type RExpr =
       operator: HostOperatorEntry | null;
       strict: boolean;
       coll: HostInputColl | null;
+      // A generic function's call (extensibility.md §4.2.6): the result type its binding decided,
+      // against which the kernel's result is checked; absent for a concrete function, whose argTypes
+      // are then its declared ones (a generic call's are the per-call types, NO_SIG where a value is
+      // not converted).
+      res?: ResolvedType;
     }
   // A polymorphic array-function call (spec/design/array-functions.md §3), evaluated per row.
   // Distinct from "scalarFunc": it resolves over anyarray/anyelement (§2) and its builders return an
@@ -51452,6 +51476,7 @@ function resolveHostAggregateCall(
       name,
       ids,
       sigOf,
+      null,
       false,
       false,
       e.args,
@@ -51465,19 +51490,21 @@ function resolveHostAggregateCall(
   if (id === null) {
     const literals = bareStringLiterals(e.args);
     if (literals !== null) {
-      id = matchHostLiteral(
-        scope,
-        name,
-        ids,
-        sigOf,
-        false,
-        e.args,
-        rargs,
-        tys,
-        literals,
-        sub,
-        params,
-      );
+      id =
+        matchHostLiteral(
+          scope,
+          name,
+          ids,
+          sigOf,
+          null,
+          false,
+          e.args,
+          rargs,
+          tys,
+          literals,
+          sub,
+          params,
+        )?.id ?? null;
     }
   }
   if (id === null) throw noAggOverload(name);
@@ -52801,6 +52828,11 @@ const LITERAL_FAMILIES = new Set([
   "jsonb",
   "jsonpath",
 ]);
+
+// literalAdapts reports a slot family a bare string literal can be read as (LITERAL_FAMILIES).
+export function literalAdapts(family: string): boolean {
+  return LITERAL_FAMILIES.has(family);
+}
 
 // selectUnknownOverload is the unknown-argument rule of functions.md §9.1. An argument of the
 // untyped NULL type is unknown and matches any slot; so is a position marked in literals (a bare
@@ -54214,13 +54246,13 @@ export function resolveScalarFunc(
 // An argument's source for the argument-coercion pass (arg-coercion.md §4): a typed value (ty null
 // for a container), a bare numeric constant — which may also take the literal rows of the cost table
 // — or an unknown-typed bare NULL / $N (functions.md §9.1).
-type ArgSource =
+export type ArgSource =
   | { kind: "typed"; ty: ScalarType | null; host?: HostTypeEntry }
   | { kind: "intLiteral"; value: bigint }
   | { kind: "decimalLiteral" }
   | { kind: "unknown" };
 
-function argSource(e: Expr, t: ResolvedType): ArgSource {
+export function argSource(e: Expr, t: ResolvedType): ArgSource {
   if (t.kind === "null") return { kind: "unknown" };
   if (e.kind === "literal" && e.literal.kind === "int")
     return { kind: "intLiteral", value: e.literal.int };
@@ -54231,7 +54263,7 @@ function argSource(e: Expr, t: ResolvedType): ArgSource {
 
 // argSourceSig is a typed source's host signature type; null for an unknown or container argument. A
 // literal is its default type.
-function argSourceSig(src: ArgSource): HostSig | null {
+export function argSourceSig(src: ArgSource): HostSig | null {
   if (src.kind === "typed") return src.host ?? src.ty;
   if (src.kind === "intLiteral") return "i64";
   if (src.kind === "decimalLiteral") return "decimal";
@@ -54243,7 +54275,7 @@ function argSourceSig(src: ArgSource): HostSig | null {
 // table order on a tie. A literal also takes the rows of its default type (i64, decimal); an
 // integer constant takes a narrower integer type only when its value fits. Its own type is not
 // considered here.
-function cheapestCoercion(
+export function cheapestCoercion(
   src: ArgSource,
   accept: (to: ScalarType) => boolean,
 ): { cost: number; to: ScalarType } | null {
@@ -54285,6 +54317,8 @@ interface CoercedCandidate {
   targets: (ScalarType | null)[];
   // Per position, the registered implicit host cast that converts it (host-types.md §6.2), or null.
   casts?: (HostCastEntry | null)[];
+  // A generic host function's binding (extensibility.md §4.2.6); absent otherwise.
+  gen?: GenericBinding;
 }
 
 // scoreBuiltin scores a built-in row against the call (arg-coercion.md §4): a family slot costs 0
@@ -54327,7 +54361,7 @@ function scoreBuiltin(
 
 // HOST_CAST_COST is the cost of one registered implicit host cast in matching (host-types.md §6.2):
 // above every built-in band, so a built-in conversion is always preferred.
-const HOST_CAST_COST = 10;
+export const HOST_CAST_COST = 10;
 
 // scoreHost scores a host function against the call: a host slot names one type, which only that
 // type, or an unknown-typed argument (functions.md §9.1), matches at 0; a registered implicit cast
@@ -54429,6 +54463,7 @@ function resolveCoercedCallWith(
     name,
     hostIds,
     sigOf,
+    registry === null ? null : (id) => genericFunction(registry, id),
     builtins,
     op,
     args,
@@ -54439,20 +54474,53 @@ function resolveCoercedCallWith(
   );
   if (chosen === null) return null;
   if (chosen.builtin !== null) return { desc: chosen.builtin };
-  noteHostCall(params, registry!, chosen.host!);
-  return hostCallNode(registry!, chosen.host!, name, rargs, op);
+  noteHostCall(params, registry!, chosen.host);
+  if (chosen.call !== null) {
+    return genericHostCallNode(
+      registry!,
+      chosen.host,
+      name,
+      rargs,
+      chosen.call.sigs,
+      chosen.call.result,
+    );
+  }
+  return hostCallNode(registry!, chosen.host, name, rargs, op);
+}
+
+// HostGenericOf reads host candidate id's generic function (extensibility.md §4.2.6), or null for a
+// concrete one; a null HostGenericOf (the host aggregates) has none.
+type HostGenericOf = ((id: number) => HostFuncEntry | null) | null;
+
+// genericFunction is HostGenericOf over the registry's functions.
+function genericFunction(reg: HostFunctions, id: number): HostFuncEntry | null {
+  const f = reg.functionAt(id);
+  return f.generic() ? f : null;
+}
+
+// callArgs is the call's arguments as a generic binding reads them.
+function callArgs(args: Expr[], srcs: readonly ArgSource[], tys: readonly ResolvedType[]): CallArg[] {
+  const literals = bareStringLiterals(args);
+  return tys.map((ty, i) => ({ src: srcs[i]!, ty, literal: literals !== null && literals[i]! }));
+}
+
+// sigPairs is a concrete host candidate's (category, preferred) pair per slot.
+function sigPairs(sigs: readonly HostSig[]): CatPair[] {
+  return sigs.map(sigCategory);
 }
 
 // matchCoerced is the coercion pass of resolveCoercedCallWith over the built-in rows (when
 // builtins) and the host candidates hostIds, whose argument types sigOf reads (a host function's or
-// a host aggregate's — extensibility.md §4.2.3): the chosen candidate, with rargs and tys rewritten
-// for its coercions (a re-resolved literal, a cast node, an unknown argument adopting its host
-// slot). null when no candidate admits the call.
+// a host aggregate's — extensibility.md §4.2.3), and generic functions genOf reads, bound by
+// bindGeneric: the chosen candidate, with rargs and tys rewritten for its coercions (a re-resolved
+// literal, a cast node, an unknown argument adopting its host slot) and, for a generic one, its
+// per-call types. null when no candidate admits the call.
 function matchCoerced(
   scope: Scope,
   name: string,
   hostIds: number[],
   sigOf: (id: number) => readonly HostSig[],
+  genOf: HostGenericOf,
   builtins: boolean,
   op: boolean,
   args: Expr[],
@@ -54460,7 +54528,10 @@ function matchCoerced(
   tys: ResolvedType[],
   ag: AggCtx,
   params: ParamTypes,
-): { builtin: OperatorDesc; host: null } | { builtin: null; host: number } | null {
+):
+  | { builtin: OperatorDesc; host: null; call: null }
+  | { builtin: null; host: number; call: GenericCall | null }
+  | null {
   const srcs = args.map((a, i) => argSource(a, tys[i]!));
   let cands: CoercedCandidate[] = [];
   if (builtins) {
@@ -54473,8 +54544,16 @@ function matchCoerced(
     }
   }
   const registry = hostRegistryOf(scope);
+  let cargs: CallArg[] | null = null;
   if (registry !== null) {
     for (const id of hostIds) {
+      const fn = genOf === null ? null : genOf(id);
+      if (fn !== null) {
+        cargs ??= callArgs(args, srcs, tys);
+        const b = bindGeneric(registry, fn, cargs, false);
+        if (b !== null) cands.push({ builtin: null, host: id, score: b.score, targets: [], gen: b });
+        continue;
+      }
       const c = scoreHost(registry, id, sigOf(id), srcs);
       if (c !== null) cands.push(c);
     }
@@ -54495,15 +54574,27 @@ function matchCoerced(
     );
     chosen = cands.find((c) => c.builtin === pick)!;
   } else {
+    if (cands.some((c) => c.gen !== undefined)) {
+      cands = mostExactCoerced(cands, sigOf, srcs, unknown);
+    }
     // A host operator with every operand unknown-typed weighs the symbol's built-in operators too,
     // as PostgreSQL's candidate set holds them (host-types.md §6.2).
     const k = pickHostUnknownCandidate(
-      cands.map((c) => sigOf(c.host!)),
+      cands.map((c) =>
+        c.gen !== undefined ? slotPairs(genOf!(c.host!)!.slots!) : sigPairs(sigOf(c.host!)),
+      ),
       unknown,
       op && !unknown.includes(false) ? builtinOperatorSlots(name) : [],
     );
     if (k < 0) throw ambiguousFuncOverload(name);
     chosen = cands[k]!;
+  }
+  if (chosen.gen !== undefined) {
+    // A generic function's binding converts its arguments and decides its result
+    // (extensibility.md §4.2.6).
+    const id = chosen.host!;
+    const call = adoptGeneric(scope, name, genOf!(id)!, chosen.gen, cargs!, args, rargs, tys, ag, params);
+    return { builtin: null, host: id, call };
   }
   // Adopt the coerced types. A bare numeric constant is resolved again in its slot's type (an f64
   // or f32 float slot, a narrower host integer), as literal adaptation; an integer bound for a
@@ -54533,7 +54624,7 @@ function matchCoerced(
       tys[i] = resolvedTypeOf(to);
     }
   }
-  if (chosen.builtin !== null) return { builtin: chosen.builtin, host: null };
+  if (chosen.builtin !== null) return { builtin: chosen.builtin, host: null, call: null };
   const id = chosen.host!;
   // An unknown-typed argument adopts its slot's declared type (functions.md §9.1).
   const argTypes = sigOf(id);
@@ -54543,7 +54634,31 @@ function matchCoerced(
     rargs[i] = r.node;
     tys[i] = r.type;
   }
-  return { builtin: null, host: id };
+  return { builtin: null, host: id, call: null };
+}
+
+// mostExactCoerced keeps, among the coercion pass's tied host candidates of which one is generic
+// (extensibility.md §4.2.6), those with the most positions an argument fills with its own type
+// (PostgreSQL's func_select_candidate first step), a polymorphic slot never counting: a concrete
+// candidate counts the typed arguments of its slots' own types, a generic one its binding's count. A
+// concrete f(i32, i32) is so preferred over f(anyelement, anyelement) for an i32 pair.
+function mostExactCoerced(
+  kept: CoercedCandidate[],
+  sigOf: (id: number) => readonly HostSig[],
+  srcs: readonly ArgSource[],
+  unknown: readonly boolean[],
+): CoercedCandidate[] {
+  const counts = kept.map((c) => {
+    if (c.gen !== undefined) return c.gen.exact;
+    let n = 0;
+    sigOf(c.host!).forEach((slot, i) => {
+      const own = argSourceSig(srcs[i]!);
+      if (own !== null && !unknown[i] && sigEqual(own, slot)) n++;
+    });
+    return n;
+  });
+  const best = Math.max(...counts);
+  return kept.filter((_, k) => counts[k] === best);
 }
 
 // resolveHostLiteralCall is the host half of the bare-string-literal retry (functions.md §9.1): the
@@ -54568,11 +54683,12 @@ export function resolveHostLiteralCall(
   if (registry === null) return null;
   const candIds = cands ?? registry.overloads(name, args.length).map((o) => o.id);
   const sigOf = (id: number): readonly HostSig[] => registry.functionAt(id).argTypes;
-  const id = matchHostLiteral(
+  const m = matchHostLiteral(
     scope,
     name,
     candIds,
     sigOf,
+    (id) => genericFunction(registry, id),
     op,
     args,
     rargs,
@@ -54581,19 +54697,24 @@ export function resolveHostLiteralCall(
     ag,
     params,
   );
-  if (id === null) return null;
-  noteHostCall(params, registry, id);
-  return hostCallNode(registry, id, name, rargs, op);
+  if (m === null) return null;
+  noteHostCall(params, registry, m.id);
+  if (m.call !== null) {
+    return genericHostCallNode(registry, m.id, name, rargs, m.call.sigs, m.call.result);
+  }
+  return hostCallNode(registry, m.id, name, rargs, op);
 }
 
 // matchHostLiteral is resolveHostLiteralCall's matching over the candidates cands, whose argument
-// types sigOf reads (a host function's or a host aggregate's — extensibility.md §4.2.3): the chosen
-// candidate, its unknown arguments adopted into rargs and tys. null when none matches.
+// types sigOf reads (a host function's or a host aggregate's — extensibility.md §4.2.3) and generic
+// functions genOf reads: the chosen candidate, its unknown arguments adopted into rargs and tys, and
+// for a generic one its per-call types. null when none matches.
 function matchHostLiteral(
   scope: Scope,
   name: string,
   cands: number[],
   sigOf: (id: number) => readonly HostSig[],
+  genOf: HostGenericOf,
   op: boolean,
   args: Expr[],
   rargs: RExpr[],
@@ -54601,12 +54722,32 @@ function matchHostLiteral(
   literals: boolean[],
   ag: AggCtx,
   params: ParamTypes,
-): number | null {
+): { id: number; call: GenericCall | null } | null {
+  const reg = hostRegistryOf(scope);
   const unknown = args.map((_, i) => literals[i]! || tys[i]!.kind === "null");
-  const ids: number[] = [];
-  const slots: (readonly HostSig[])[] = [];
+  let cargs: CallArg[] | null = null;
+  let ids: number[] = [];
+  let pairs: CatPair[][] = [];
+  const exact: number[] = [];
+  const gens = new Map<number, GenericBinding>();
   for (const id of cands) {
+    const fn = genOf === null ? null : genOf(id);
+    if (fn !== null) {
+      cargs ??= callArgs(
+        args,
+        args.map((a, i) => argSource(a, tys[i]!)),
+        tys,
+      );
+      const b = bindGeneric(reg, fn, cargs, true);
+      if (b === null) continue;
+      gens.set(id, b);
+      ids.push(id);
+      pairs.push(slotPairs(fn.slots!));
+      exact.push(b.exact);
+      continue;
+    }
     const argTypes = sigOf(id);
+    let n = 0;
     const match = argTypes.every((slot, i) => {
       if (literals[i]) {
         // A literal is read by a host type's input, or a scalar family's.
@@ -54616,23 +54757,37 @@ function matchHostLiteral(
       }
       if (unknown[i]) return true;
       const sig = sigOfResolved(tys[i]!);
+      n++;
       return sig !== null && sigEqual(sig, slot);
     });
     if (match) {
       ids.push(id);
-      slots.push(argTypes);
+      pairs.push(sigPairs(argTypes));
+      exact.push(n);
     }
   }
   if (ids.length === 0) return null;
+  if (gens.size > 0) {
+    // The most exact matches first (PostgreSQL's func_select_candidate), a polymorphic slot never
+    // counting (mostExactCoerced).
+    const best = Math.max(...exact);
+    ids = ids.filter((_, k) => exact[k] === best);
+    pairs = pairs.filter((_, k) => exact[k] === best);
+  }
   // A host operator with every operand unknown-typed weighs the symbol's built-in operators too, as
   // PostgreSQL's candidate set holds them.
   const k = pickHostUnknownCandidate(
-    slots,
+    pairs,
     unknown,
     op && !unknown.includes(false) ? builtinOperatorSlots(name) : [],
   );
   if (k < 0) throw ambiguousFuncOverload(name);
   const id = ids[k]!;
+  const g = gens.get(id);
+  if (g !== undefined) {
+    const call = adoptGeneric(scope, name, genOf!(id)!, g, cargs!, args, rargs, tys, ag, params);
+    return { id, call };
+  }
   const argTypes = sigOf(id);
   for (let i = 0; i < argTypes.length; i++) {
     if (!unknown[i]) continue;
@@ -54641,7 +54796,7 @@ function matchHostLiteral(
     rargs[i] = r.node;
     tys[i] = r.type;
   }
-  return id;
+  return { id, call: null };
 }
 
 // bareStringLiterals marks the arguments that are bare string literals ('…', not a typed literal or

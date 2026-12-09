@@ -138,6 +138,16 @@ fn collect_host_deps(
                 format!("host function {name} used in {site} must declare a component identity"),
             ));
         };
+        if hf.generic.is_some() {
+            // A dependency records the function's exact signature by type codes (format.md v31),
+            // which a family, polymorphic or container slot has none of (extensibility.md §4.2.6).
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!(
+                    "host function {name} has a family, polymorphic or container signature and cannot be used in {site}"
+                ),
+            ));
+        }
         if !out
             .iter()
             .any(|d| d.name == hf.name && d.arg_types == hf.arg_types)

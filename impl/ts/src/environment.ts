@@ -45,6 +45,7 @@ import {
   registerHostType,
   remapSig,
 } from "./host_type.ts";
+import { remapRule, remapSlot } from "./host_signature.ts";
 import { isOperatorSymbol, operatorToken } from "./lexer.ts";
 import { OVERLOADABLE_OPERATORS } from "./operators.ts";
 import { crc32Ieee } from "./format.ts";
@@ -89,6 +90,8 @@ function freezeHosts(
         : f.withSigs(
             f.argTypes.map((t) => remapSig(t, remap)),
             remapSig(f.result, remap),
+            f.slots === null ? null : f.slots.map((sl) => remapSlot(sl, remap)),
+            f.rule === null ? null : remapRule(f.rule, remap),
           ),
     ),
     aggregates: aggregates.map((a) => a.remapped(remap)),

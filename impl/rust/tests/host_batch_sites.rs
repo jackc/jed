@@ -673,7 +673,7 @@ fn host_call_path_reuses_its_storage() {
             let mut args = [Value::Int(1), Value::Int(2)];
             let mut ctx = jed::HostContext::for_func(f, None, None, None, None);
             let out = f
-                .call_one(&mut ctx, &mut args)
+                .call_one(&mut ctx, &mut args, &f.arg_types)
                 .and_then(|out| functions.checked_result(0, out))
                 .unwrap_or_else(|e| panic!("{name}: {}", e.message));
             assert_eq!(out.host_type_name(), Some("word"), "{name}");

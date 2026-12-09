@@ -50,6 +50,7 @@ import {
   BYTEA_HOST,
 } from "./host_type.ts";
 import { hostTypmodIn, hostTypmodNode } from "./host_typmod.ts";
+import { genericResult, NO_SIG } from "./host_signature.ts";
 import {
   castsHostToBuiltin,
   hostSlotConvert,
@@ -159,6 +160,15 @@ export function hostCallNode(
 ): { node: RExpr; type: ResolvedType } {
   const fn = reg.functionAt(id);
   if (fn.ekernel !== null) return engineKernelCallNode(fn, id, label, args, op);
+  if (fn.rule !== null) {
+    // A generic function matched exactly has only concrete scalar argument slots, so its rule is a
+    // fixed (container) type or the type of one of them (extensibility.md §4.2.6).
+    const result =
+      fn.rule.kind === "sameAs"
+        ? sigResolved(fn.argTypes[fn.rule.arg]!)
+        : genericResult(fn, null, null);
+    return genericHostCallNode(reg, id, label, args, fn.argTypes, result);
+  }
   return {
     node: {
       kind: "hostFunc",
@@ -176,6 +186,39 @@ export function hostCallNode(
       coll: null,
     },
     type: sigResolved(fn.result),
+  };
+}
+
+// genericHostCallNode builds the call node of generic host function id (extensibility.md §4.2.6) for
+// one call: argSigs are the per-call types its arguments convert to and result the type its rule
+// decided, which the kernel's result is checked against.
+export function genericHostCallNode(
+  reg: HostFunctions,
+  id: number,
+  label: string,
+  args: RExpr[],
+  argSigs: readonly HostSig[],
+  result: ResolvedType,
+): { node: RExpr; type: ResolvedType } {
+  const fn = reg.functionAt(id);
+  return {
+    node: {
+      kind: "hostFunc",
+      id,
+      name: label,
+      args,
+      result: sigOfResolved(result) ?? NO_SIG,
+      op: false,
+      argTypes: argSigs,
+      volatile: fn.volatility === "volatile",
+      trap: hostTrapClass(fn),
+      cost: fn.cost,
+      operator: null,
+      strict: fn.strict,
+      coll: null,
+      res: result,
+    },
+    type: result,
   };
 }
 

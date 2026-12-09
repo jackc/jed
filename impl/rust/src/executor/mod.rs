@@ -129,6 +129,8 @@ mod resolve_agg;
 pub(crate) use resolve_agg::*;
 mod host_resolve;
 pub(crate) use host_resolve::*;
+mod host_signature;
+pub(crate) use host_signature::*;
 mod operator_facts;
 pub(crate) use operator_facts::*;
 mod host_typmod;

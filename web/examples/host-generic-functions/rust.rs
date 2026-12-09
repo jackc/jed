@@ -1,0 +1,68 @@
+use jed::{Database, Environment, HostFunction, MemoryOptions, Value, Volatility};
+
+fn main() -> jed::Result<()> {
+    let env = Environment::builder()
+        // last_item(anyarray) -> anyelement: the last element of an array of any type, returned as
+        // that element type (i64 for an i64[], text for a text[]). An empty array gives NULL.
+        .register_function(
+            HostFunction::new(
+                "last_item",
+                vec!["anyarray"],
+                "anyelement",
+                Box::new(|_ctx, args: &[Value]| -> jed::Result<Value> {
+                    Ok(match &args[0] {
+                        Value::Array(a) => a.elements.last().cloned().unwrap_or(Value::Null),
+                        _ => Value::Null,
+                    })
+                }),
+            )
+            .volatility(Volatility::Immutable),
+        )?
+        // halve(family:integer) -> same_as_input: any integer width at no conversion cost, the
+        // result of the argument's own width (an i16 column gives an i16).
+        .register_function(
+            HostFunction::new(
+                "halve",
+                vec!["family:integer"],
+                "same_as_input",
+                Box::new(|_ctx, args: &[Value]| -> jed::Result<Value> {
+                    let Value::Int(n) = args[0] else {
+                        unreachable!("strict, and an integer slot")
+                    };
+                    Ok(Value::Int(n / 2))
+                }),
+            )
+            .volatility(Volatility::Immutable),
+        )?
+        // either(anycompatible, anycompatible) -> anycompatible: the arguments' common type, as
+        // COALESCE unifies them. The kernel receives both converted to it (an i32 and a numeric
+        // arrive as numeric).
+        .register_function(
+            HostFunction::new(
+                "either",
+                vec!["anycompatible", "anycompatible"],
+                "anycompatible",
+                Box::new(|_ctx, args: &[Value]| -> jed::Result<Value> {
+                    Ok(match &args[0] {
+                        Value::Null => args[1].clone(),
+                        v => v.clone(),
+                    })
+                }),
+            )
+            .volatility(Volatility::Immutable)
+            .strict(false),
+        )?
+        .build();
+
+    let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+
+    for row in db.query(
+        "SELECT last_item(ARRAY['a', 'b']), halve(CAST(9 AS i16)), either(NULL, 2.5), either(CAST(1 AS i32), 2.5)",
+        &[],
+    )? {
+        let row = row?;
+        // b 4 2.5 1
+        println!("{} {} {} {}", row[0].render(), row[1].render(), row[2].render(), row[3].render());
+    }
+    Ok(())
+}

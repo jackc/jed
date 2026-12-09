@@ -13,9 +13,10 @@
 // names dedicated resolvers own and a collatable host result (builtin-registration.md §3.8, §3.3
 // item 8) — declared planner facts on ord_value and flag_value (builtin-registration.md §3.3
 // item 1) — seven functions over the kernel context, non-strict registration and size-scaled
-// cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3; extensibility.md §4.2.4) — and twelve
+// cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3; extensibility.md §4.2.4) — twelve
 // functions naming engine kernels instead of callbacks, four of them bound to operators
-// (builtin-registration.md §3.2 item 5, D3; extensibility.md §4.2.5). It has no PostgreSQL
+// (builtin-registration.md §3.2 item 5, D3; extensibility.md §4.2.5) — and thirteen functions with
+// family, polymorphic and container signatures (extensibility.md §4.2.6). It has no PostgreSQL
 // counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
 // errors.
 //
@@ -32,6 +33,7 @@ import { type FixedLane, type HostLaneKernel, HostLaneError, type VarLane } from
 import { hostBoolValue, hostIntValue, hostValue } from "../host_type.ts";
 import { Decimal } from "../decimal.ts";
 import {
+  arrayValue,
   boolValue,
   byteaValue,
   decimalValue,
@@ -777,6 +779,93 @@ function engineKernelFunctions(): KernelFn[] {
   ];
 }
 
+// WHITE_SPACE is a run of the characters Go's strings.Fields splits on (unicode.IsSpace): ASCII space,
+// tab, newline, carriage return, vertical tab, form feed, and the Unicode spaces.
+const WHITE_SPACE = /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/;
+
+// signatureFunctions are the generic host functions (builtin-registration.md §3.1 items 1–2,
+// extensibility.md §4.2.6), registered last in this order: a family slot beside an exact overload
+// (fam_double), a promoted family result (fam_max), the polymorphic same, first_elem, pick,
+// append_to, range_lo, enum_text and enum_first, and the container fixed slots arr_total, span_len and
+// words.
+function signatureFunctions(): Fn[] {
+  const fs: Fn[] = [];
+  const add = (name: string, args: string[], result: string, kernel: HostKernel): void => {
+    fs.push({ name, args, result, kernel });
+  };
+  // Any integer width, the result of the argument's own width: 2n, out of the width's range 22003.
+  add("fam_double", ["family:integer"], "same_as_input", (_ctx, args) => {
+    const n = intArg(args[0]!);
+    if (n > I64_MAX / 2n || n < I64_MIN / 2n) {
+      throw new EngineError("numeric_value_out_of_range", "bigint out of range");
+    }
+    return intValue(2n * n);
+  });
+  // The exact i32 overload, which an i32 argument selects over the family slot.
+  add("fam_double", ["i32"], "text", (_ctx, args) => textValue(`exact ${intArg(args[0]!)}`));
+  // The larger of two integers of any widths, as their promoted type.
+  add("fam_max", ["family:integer", "family:integer"], "promoted", (_ctx, args) => {
+    const a = intArg(args[0]!);
+    const b = intArg(args[1]!);
+    return intValue(a > b ? a : b);
+  });
+  // The argument itself, of its own type.
+  add("same", ["anyelement"], "anyelement", (_ctx, args) => args[0]!);
+  // An array's first element (NULL for an empty array).
+  add("first_elem", ["anyarray"], "anyelement", (_ctx, args) => {
+    const a = args[0]!;
+    return a.kind === "array" && a.elements.length > 0 ? a.elements[0]! : nullValue();
+  });
+  // The first argument, converted to the two arguments' common type.
+  add("pick", ["anycompatible", "anycompatible"], "anycompatible", (_ctx, args) => args[0]!);
+  // An array with one more element, all of their common type.
+  add("append_to", ["anycompatiblearray", "anycompatible"], "anycompatiblearray", (_ctx, args) => {
+    const a = args[0]!;
+    const elems = a.kind === "array" ? a.elements : [];
+    return arrayValue([...elems, args[1]!]);
+  });
+  // A range's lower bound, of its subtype (NULL when unbounded below or empty).
+  add("range_lo", ["anyrange"], "anyelement", (_ctx, args) => {
+    const r = args[0]!;
+    return r.kind === "range" && !r.empty && r.lower !== null ? r.lower : nullValue();
+  });
+  // An enum value's label.
+  add("enum_text", ["anyenum"], "text", (_ctx, args) => {
+    const v = args[0]!;
+    return textValue(v.kind === "enum" ? v.e.label : "");
+  });
+  // The first of two values of one enum type.
+  add("enum_first", ["anyenum", "anyenum"], "anyenum", (_ctx, args) => args[0]!);
+  // The sum of an i64 array's non-NULL elements (an i16[] or i32[] argument widens to it).
+  add("arr_total", ["i64[]"], "i64", (_ctx, args) => {
+    const a = args[0]!;
+    let total = 0n;
+    if (a.kind === "array") {
+      for (const e of a.elements)
+        if (e.kind !== "null") total = BigInt.asIntN(64, total + intArg(e));
+    }
+    return intValue(total);
+  });
+  // An int8range's width (NULL when unbounded or empty).
+  add("span_len", ["int8range"], "i64", (_ctx, args) => {
+    const r = args[0]!;
+    if (r.kind !== "range" || r.empty || r.lower === null || r.upper === null) return nullValue();
+    return intValue(intArg(r.upper) - intArg(r.lower));
+  });
+  // A text's space-separated words, a fixed text[] result.
+  add("words", ["text"], "text[]", (_ctx, args) => {
+    const v = args[0]!;
+    const s = v.kind === "text" ? v.text : "";
+    return arrayValue(
+      s
+        .split(WHITE_SPACE)
+        .filter((w) => w !== "")
+        .map(textValue),
+    );
+  });
+  return fs;
+}
+
 // componentOf is a function's component identity: the extension's, its name and its argument types.
 function componentOf(name: string, args: string[]): string {
   return `${LAYOUTS_COMPONENT_ID}/${name}(${args.join(",")})`;
@@ -787,8 +876,8 @@ function componentOf(name: string, args: string[]): string {
 // i64/ord64, i64/step64 and boolean/flag casts, the implicit label → text cast, the boolean → decimal
 // and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`,
 // `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six lane-kernel functions, the six
-// aggregates, the seven context functions, and the twelve engine-kernel functions with their four
-// operators to b.
+// aggregates, the seven context functions, the twelve engine-kernel functions with their four
+// operators, and the thirteen generic-signature functions (signatureFunctions) to b.
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [
@@ -986,5 +1075,15 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
     right: "ord16",
     commutator: "+",
   });
+  for (const f of signatureFunctions()) {
+    b.registerFunction({
+      name: f.name,
+      argTypes: f.args,
+      result: f.result,
+      kernel: f.kernel,
+      volatility: "immutable",
+      componentId: componentOf(f.name, f.args),
+    });
+  }
   return b;
 }

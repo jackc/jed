@@ -202,6 +202,7 @@ import { Decimal, workDiv, workLinear, workLinearInt, workMod, workMul } from ".
 import type { Interval } from "./interval.ts";
 import { type EngineError, engineError } from "./errors.ts";
 import { checkHostResult, type HostCallFrame, type HostFuncEntry } from "./extension.ts";
+import { checkGenericResult } from "./host_signature.ts";
 import { convertMembershipValues, evalHostArrayCast } from "./host_resolve.ts";
 import {
   BYTEA_HOST,
@@ -2312,7 +2313,7 @@ function evalHostFuncNode(e: Of<"hostFunc">, row: Row, env: EvalEnv, m: Meter): 
   const batch = env.hostBatch;
   if (batch !== undefined) {
     const taken = batch.take(e, m);
-    if (taken !== undefined) return hostCallResult(hf, taken);
+    if (taken !== undefined) return hostCallResult(e, hf, taken);
   }
   // STRICT (the default, and every registered cast): every argument is evaluated, then a NULL one
   // yields NULL before the kernel runs (§4.2), exactly like the built-in scalar-function arm. A
@@ -2365,11 +2366,14 @@ function finishHostCall(
   }
   hf.chargeSize(m, frame.args);
   frame.ctx.bindFunc(hf, env.exec, env.rng, m, e.coll, false);
-  return hostCallResult(hf, hf.callFrame(frame));
+  return hostCallResult(e, hf, hf.callFrame(frame, e.argTypes));
 }
 
 // hostCallResult checks a kernel's result for this row.
-function hostCallResult(hf: HostFuncEntry, out: Value): Value {
+function hostCallResult(e: Of<"hostFunc">, hf: HostFuncEntry, out: Value): Value {
+  // A generic function's result is checked against the type its call's binding decided
+  // (extensibility.md §4.2.6), its integer widths included.
+  if (e.res !== undefined) return checkGenericResult(hf, out, e.res);
   // Defend jed's own strict type system against a misbehaving host kernel (CLAUDE.md §13 — the
   // host owns its consequences, but a wrong-typed value must never reach jed's codecs /
   // comparators): the returned value must be NULL or match the declared scalar result type, and a

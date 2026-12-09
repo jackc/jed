@@ -1096,6 +1096,9 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "host.kernel_context",
     // Host functions naming engine kernels (builtin-registration.md §3.2 item 5, D3).
     "host.engine_kernels",
+    // Host functions with family, polymorphic and container signatures
+    // (builtin-registration.md §3.1 items 1–2, extensibility.md §4.2.6).
+    "host.generic_signatures",
     "func.local_clock",
     "grammar.datetime_typmod_zone_literal",
     // interval ± interval → interval and unary minus (interval.md §5).

@@ -762,7 +762,8 @@ fn component_of(name: &str, args: &[&str]) -> String {
 /// `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag` casts, the implicit `label → text` cast, the `boolean → decimal` and `i16 → boolean` casts between
 /// built-in types, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`, `ord64 ## ord64` (ord_near),
 /// ord_heavy (declared cost 25), the six lane-kernel functions, the six aggregates, the seven
-/// context functions, and the twelve engine-kernel functions with their four operators to `b`.
+/// context functions, the twelve engine-kernel functions with their four operators, and the
+/// thirteen generic-signature functions ([`signature_functions`]) to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
         ("ord16", HostIntClass::Int16),
@@ -1164,5 +1165,168 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     ] {
         b = b.register_operator(op)?;
     }
+    for f in signature_functions() {
+        let id = component_of(f.name, &f.args);
+        b = b.register_function(
+            HostFunction::new(f.name, f.args, f.result, f.kernel)
+                .volatility(Volatility::Immutable)
+                .component_id(id),
+        )?;
+    }
     Ok(b)
+}
+
+/// The generic host functions (builtin-registration.md §3.1 items 1–2, extensibility.md §4.2.6),
+/// registered last in this order: a family slot beside an exact overload (fam_double), a promoted
+/// family result (fam_max), the polymorphic same, first_elem, pick, append_to, range_lo, enum_text
+/// and enum_first, and the container fixed slots arr_total, span_len and words.
+fn signature_functions() -> Vec<Function> {
+    let f = |name, args: &[&'static str], result, kernel: HostKernel| Function {
+        name,
+        args: args.to_vec(),
+        result,
+        kernel,
+    };
+    let array_of = |v: &Value| match v {
+        Value::Array(a) => a.elements.clone(),
+        _ => Vec::new(),
+    };
+    vec![
+        // Any integer width, the result of the argument's own width: 2n, out of the width's range
+        // 22003.
+        f(
+            "fam_double",
+            &["family:integer"],
+            "same_as_input",
+            Box::new(|_ctx, args| {
+                let n = int_arg(&args[0]);
+                if n > i64::MAX / 2 || n < i64::MIN / 2 {
+                    return Err(EngineError::new(
+                        SqlState::NumericValueOutOfRange,
+                        "bigint out of range",
+                    ));
+                }
+                Ok(Value::Int(2 * n))
+            }),
+        ),
+        // The exact i32 overload, which an i32 argument selects over the family slot.
+        f(
+            "fam_double",
+            &["i32"],
+            "text",
+            Box::new(|_ctx, args| Ok(Value::Text(format!("exact {}", int_arg(&args[0]))))),
+        ),
+        // The larger of two integers of any widths, as their promoted type.
+        f(
+            "fam_max",
+            &["family:integer", "family:integer"],
+            "promoted",
+            Box::new(|_ctx, args| Ok(Value::Int(int_arg(&args[0]).max(int_arg(&args[1]))))),
+        ),
+        // The argument itself, of its own type.
+        f(
+            "same",
+            &["anyelement"],
+            "anyelement",
+            Box::new(|_ctx, args| Ok(args[0].clone())),
+        ),
+        // An array's first element (NULL for an empty array).
+        f(
+            "first_elem",
+            &["anyarray"],
+            "anyelement",
+            Box::new(move |_ctx, args| {
+                Ok(array_of(&args[0]).into_iter().next().unwrap_or(Value::Null))
+            }),
+        ),
+        // The first argument, converted to the two arguments' common type.
+        f(
+            "pick",
+            &["anycompatible", "anycompatible"],
+            "anycompatible",
+            Box::new(|_ctx, args| Ok(args[0].clone())),
+        ),
+        // An array with one more element, all of their common type.
+        f(
+            "append_to",
+            &["anycompatiblearray", "anycompatible"],
+            "anycompatiblearray",
+            Box::new(move |_ctx, args| {
+                let mut elements = array_of(&args[0]);
+                elements.push(args[1].clone());
+                Ok(Value::Array(crate::value::ArrayVal::one_dim(elements)))
+            }),
+        ),
+        // A range's lower bound, of its subtype (NULL when unbounded below or empty).
+        f(
+            "range_lo",
+            &["anyrange"],
+            "anyelement",
+            Box::new(|_ctx, args| {
+                Ok(match &args[0] {
+                    Value::Range(r) => r.lower.as_deref().cloned().unwrap_or(Value::Null),
+                    _ => Value::Null,
+                })
+            }),
+        ),
+        // An enum value's label.
+        f(
+            "enum_text",
+            &["anyenum"],
+            "text",
+            Box::new(|_ctx, args| {
+                Ok(match &args[0] {
+                    Value::Enum(e) => Value::Text(e.label.clone()),
+                    _ => Value::Null,
+                })
+            }),
+        ),
+        // The first of two values of one enum type.
+        f(
+            "enum_first",
+            &["anyenum", "anyenum"],
+            "anyenum",
+            Box::new(|_ctx, args| Ok(args[0].clone())),
+        ),
+        // The sum of an i64 array's non-NULL elements (an i16[] or i32[] argument widens to it).
+        f(
+            "arr_total",
+            &["i64[]"],
+            "i64",
+            Box::new(move |_ctx, args| {
+                Ok(Value::Int(array_of(&args[0]).iter().map(int_arg).sum()))
+            }),
+        ),
+        // An int8range's width (NULL when unbounded or empty).
+        f(
+            "span_len",
+            &["int8range"],
+            "i64",
+            Box::new(|_ctx, args| {
+                Ok(match &args[0] {
+                    Value::Range(r) => match (&r.lower, &r.upper) {
+                        (Some(lo), Some(hi)) => Value::Int(int_arg(hi) - int_arg(lo)),
+                        _ => Value::Null,
+                    },
+                    _ => Value::Null,
+                })
+            }),
+        ),
+        // A text's space-separated words, a fixed text[] result.
+        f(
+            "words",
+            &["text"],
+            "text[]",
+            Box::new(|_ctx, args| {
+                let s = match &args[0] {
+                    Value::Text(s) => s.as_str(),
+                    _ => "",
+                };
+                let words = s.split_whitespace().map(|w| Value::Text(w.to_string()));
+                Ok(Value::Array(crate::value::ArrayVal::one_dim(
+                    words.collect(),
+                )))
+            }),
+        ),
+    ]
 }

@@ -157,6 +157,8 @@ mod host_operator_slot;
 mod host_planner_facts;
 #[path = "../tests/host_registration.rs"]
 mod host_registration;
+#[path = "../tests/host_signature.rs"]
+mod host_signature;
 #[path = "../tests/host_step0.rs"]
 mod host_step0;
 #[path = "../tests/host_types.rs"]

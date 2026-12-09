@@ -1567,6 +1567,18 @@ const BUILTIN_TYPE_ALIASES = new Set([
   "i64range",
 ]);
 
+// POLYMORPHIC_TYPE_NAMES are PostgreSQL's polymorphic pseudo-type names a host function signature
+// reads as a polymorphic slot (host_signature.ts, extensibility.md §4.2.6), so no host type may take
+// one.
+export const POLYMORPHIC_TYPE_NAMES: readonly string[] = [
+  "anyelement",
+  "anyarray",
+  "anycompatible",
+  "anycompatiblearray",
+  "anyrange",
+  "anyenum",
+];
+
 // builtinTypeName reports whether name is a built-in type name or alias.
 export function builtinTypeName(name: string): boolean {
   return scalarTypeFromName(name) !== undefined || BUILTIN_TYPE_ALIASES.has(name);
@@ -2041,7 +2053,11 @@ export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
   if (typeof t.name !== "string" || !isHostTypeName(t.name)) {
     throw engineError("invalid_name", `invalid host type name ${JSON.stringify(t.name)}`);
   }
-  if (builtinTypeName(t.name) || findHostType(reg.types, t.name) !== null) {
+  if (
+    builtinTypeName(t.name) ||
+    POLYMORPHIC_TYPE_NAMES.includes(t.name) ||
+    findHostType(reg.types, t.name) !== null
+  ) {
     throw engineError("duplicate_object", `type ${JSON.stringify(t.name)} already exists`);
   }
   if (typeof t.componentId !== "string" || t.componentId === "") {
@@ -2322,13 +2338,20 @@ export function registerHostGistOpclass(
 }
 
 // A host function as registration needs it: its name, argument types and result.
-// ekernel is set (non-null) on a function naming an engine kernel (HostFuncEntry.ekernel).
+// ekernel is set (non-null) on a function naming an engine kernel (HostFuncEntry.ekernel); slots on
+// a generic one (HostFuncEntry.slots, extensibility.md §4.2.6), which no cast or operator binds.
 type FnSig = {
   name: string;
   argTypes: readonly HostSig[];
   result: HostSig;
   ekernel?: object | null;
+  slots?: readonly object[] | null;
 };
+
+// concreteFn reports a function a cast or operator may bind: one of concrete scalar types.
+function concreteFn(f: FnSig): boolean {
+  return (f.slots ?? null) === null;
+}
 
 // registerHostCast adds a cast (host-types.md §5.2). A cast between two built-in types is accepted for
 // a pair with no cast in the explicit and assignment contexts (layout-classes.md §13.9 item 4). It
@@ -2350,7 +2373,11 @@ export function registerHostCast(
     );
   }
   const fn = functions.findIndex(
-    (f) => f.name === c.function && sameSig(f.argTypes, [src]) && sigEqual(f.result, dst),
+    (f) =>
+      f.name === c.function &&
+      concreteFn(f) &&
+      sameSig(f.argTypes, [src]) &&
+      sigEqual(f.result, dst),
   );
   if (fn < 0) {
     throw engineError(
@@ -2417,7 +2444,9 @@ export function registerHostOperator(
   }
   const l = sigType(reg.types, o.left);
   const r = sigType(reg.types, o.right);
-  const fn = functions.findIndex((f) => f.name === o.function && sameSig(f.argTypes, [l, r]));
+  const fn = functions.findIndex(
+    (f) => f.name === o.function && concreteFn(f) && sameSig(f.argTypes, [l, r]),
+  );
   if (fn < 0) {
     throw engineError(
       "undefined_function",

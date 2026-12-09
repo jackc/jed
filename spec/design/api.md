@@ -1710,7 +1710,7 @@ cost** — the defaults match):
 | index-backing | `HostFunction::new(…).volatility(Volatility::Immutable).component_id("com.example/f").semantic_version(1)` | `NewHostFunction(…).WithVolatility(VolatilityImmutable).WithComponentID("com.example/f").WithSemanticVersion(1)` | `{ …, volatility: "immutable", componentId: "com.example/f", semanticVersion: 1 }` |
 | planner facts | `HostFunction::new(…).traps(false).preserves_equality(true)` | `NewHostFunction(…).WithTraps(false).WithPreservesEquality(true)` | `{ …, traps: false, preservesEquality: true }` |
 | engine kernel | `HostFunction::engine_kernel("money_add", vec![money, money], money, "int64_add")`; `engine_kernels() -> Vec<EngineKernelInfo>` | `NewEngineKernelFunction("money_add", []string{"money","money"}, "money", "int64_add")`; `EngineKernels() []EngineKernelInfo` | `b.registerFunction({ name: "money_add", argTypes: ["money","money"], result: "money", engineKernel: "int64_add" })`; `engineKernels()` |
-| generic signature | *(following)* | `NewHostFunction("first", []string{"anyarray"}, "anyelement", k)`; `NewHostFunction("twice", []string{"family:integer"}, "same_as_input", k)`; `NewHostFunction("sum", []string{"i64[]"}, "i64", k)` | *(following)* |
+| generic signature | `HostFunction::new("first", vec!["anyarray"], "anyelement", k)`; the same strings as Go | `NewHostFunction("first", []string{"anyarray"}, "anyelement", k)`; `NewHostFunction("twice", []string{"family:integer"}, "same_as_input", k)`; `NewHostFunction("sum", []string{"i64[]"}, "i64", k)` | `b.registerFunction({ name: "first", argTypes: ["anyarray"], result: "anyelement", kernel })`; the same strings as Go |
 | install | `Database::create_memory(MemoryOptions { environment: b.build(), ..Default::default() })` | `CreateMemory(MemoryOptions{Environment: b.Build()})` | `createMemoryDatabase({ environment: b.build() })` |
 
 Then a query calls the function by name: `SELECT f(a, b) FROM t`. The kernel receives its call
@@ -1743,8 +1743,8 @@ PostgreSQL's rule) or an array or range type (`text[]`, `int8range`), and the re
 back from the binding. The kernel receives each argument converted to the type the call bound and
 its result is checked against the type the rule decided. A result the slots cannot decide is
 `42P13` at registration. Such a function cannot back an index or `CHECK` (`0A000`), nor a cast or
-operator, nor use a lane or engine kernel (`22023`). Go has it (step 3a of
-[builtin-registration.md](builtin-registration.md)); Rust and TypeScript follow.
+operator, nor use a lane or engine kernel (`22023`) (step 3a of
+[builtin-registration.md](builtin-registration.md)).
 
 The planner facts are the two a built-in function's catalog row carries (functions.md §15), with
 the same defaults: a function may trap and does not preserve equality. Declaring `traps = false`

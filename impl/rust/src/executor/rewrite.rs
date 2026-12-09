@@ -852,6 +852,7 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
             trap,
             strict,
             coll,
+            generic,
         } => RExpr::HostFunc {
             id: *id,
             name: name.clone(),
@@ -866,6 +867,7 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
             trap: *trap,
             strict: *strict,
             coll: coll.clone(),
+            generic: generic.clone(),
         },
         RExpr::ConstInt(v) => RExpr::ConstInt(*v),
         RExpr::ConstBool(v) => RExpr::ConstBool(*v),

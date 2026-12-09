@@ -1,0 +1,457 @@
+//! Host functions with family, polymorphic and container signatures (builtin-registration.md §3.1
+//! items 1–2; extensibility.md §4.2.6): what the corpus (types/host_signature_jed.test) cannot
+//! express — the registration's rejections, the values a kernel receives, the checked result, and
+//! the candidate tie rule. Mirrors impl/go/host_signature_test.go.
+
+use std::sync::{Arc, Mutex};
+
+use jed::value::{ArrayVal, Value};
+use jed::{
+    EngineError, Environment, EnvironmentBuilder, HostFunction, HostIntClass, HostKernel,
+    HostOperator, HostType, MemoryOptions, Outcome, Session, SessionOptions, SqlState,
+};
+
+fn identity() -> HostKernel {
+    Box::new(|_ctx, args| Ok(args[0].clone()))
+}
+
+fn db_ext(environment: Environment) -> Session {
+    jed::Database::create_memory(MemoryOptions {
+        environment,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default())
+}
+
+fn register(fs: Vec<HostFunction>) -> Environment {
+    fs.into_iter()
+        .fold(Environment::builder(), |b, f| {
+            let name = f.name.clone();
+            b.register_function(f)
+                .unwrap_or_else(|e| panic!("register {name}: {}", e.message))
+        })
+        .build()
+}
+
+/// The one value of a one-row, one-column query over `params`, rendered.
+fn one_val_p(db: &mut Session, sql: &str, params: &[Value]) -> String {
+    match db
+        .query_outcome(sql, params)
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+    {
+        Outcome::Query { rows, .. } => {
+            assert_eq!(rows.len(), 1, "{sql}");
+            rows[0][0].render()
+        }
+        Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
+    }
+}
+
+fn one_val(db: &mut Session, sql: &str) -> String {
+    one_val_p(db, sql, &[])
+}
+
+fn err_of_p(db: &mut Session, sql: &str, params: &[Value]) -> EngineError {
+    match db.query_outcome(sql, params) {
+        Ok(_) => panic!("{sql:?}: expected an error, got success"),
+        Err(e) => e,
+    }
+}
+
+fn err_of(db: &mut Session, sql: &str) -> EngineError {
+    err_of_p(db, sql, &[])
+}
+
+fn want_code(r: jed::Result<EnvironmentBuilder>, code: &str) -> EngineError {
+    match r {
+        Ok(_) => panic!("registered, want {code}"),
+        Err(e) => {
+            assert_eq!(e.state.code(), code, "{}", e.message);
+            e
+        }
+    }
+}
+
+// A signature the slots cannot decide, or a name no type or family spells, is rejected at
+// registration.
+#[test]
+fn generic_signature_registration_errors() {
+    for (args, result, code, message) in [
+        (
+            vec!["family:nope"],
+            "i64",
+            "42704",
+            "unknown argument type family:nope",
+        ),
+        (
+            vec!["nope[]"],
+            "i64",
+            "42704",
+            "unknown argument type nope[]",
+        ),
+        (vec!["i64"], "nope[]", "42704", "unknown result type nope[]"),
+        (
+            vec!["i32"],
+            "anyelement",
+            "42P13",
+            "requires at least one input of type anyelement, anyarray, anyenum or anyrange",
+        ),
+        (
+            vec!["anycompatible"],
+            "anyarray",
+            "42P13",
+            "requires at least one input of type anyelement",
+        ),
+        (
+            vec!["anyelement"],
+            "anyrange",
+            "42P13",
+            "requires at least one input of type anyrange",
+        ),
+        (
+            vec!["anyarray"],
+            "anycompatible",
+            "42P13",
+            "requires at least one input of type anycompatible",
+        ),
+        (
+            vec!["i32"],
+            "promoted",
+            "42P13",
+            "requires at least one family slot",
+        ),
+        (
+            vec!["family:integer", "family:float"],
+            "promoted",
+            "42P13",
+            "from one family",
+        ),
+        (
+            vec!["i32"],
+            "same_as_input:2",
+            "42P13",
+            "names argument 2 of 1",
+        ),
+        (
+            vec!["i32"],
+            "same_as_input:0",
+            "42P13",
+            "names argument 0 of 1",
+        ),
+        (vec!["i32"], "same_as_input:x", "42P13", "names no argument"),
+        (
+            vec!["family:integer"],
+            "family:integer",
+            "42P13",
+            "a family is not a result type",
+        ),
+    ] {
+        let label = format!("{args:?} -> {result}");
+        let e = want_code(
+            Environment::builder().register_function(HostFunction::new(
+                "f",
+                args,
+                result,
+                identity(),
+            )),
+            code,
+        );
+        assert!(
+            e.message.contains(message),
+            "{label}: message {:?}, want it to contain {message:?}",
+            e.message
+        );
+    }
+    // The signatures PostgreSQL's CREATE FUNCTION accepts are accepted.
+    let mut b = Environment::builder();
+    for (args, result) in [
+        (vec!["anyelement"], "anyarray"),
+        (vec!["anyarray"], "anyelement"),
+        (vec!["anyrange"], "anyelement"),
+        (vec!["anyenum"], "anyelement"),
+        (vec!["anycompatiblearray"], "anycompatible"),
+        (vec!["family:integer", "family:integer"], "promoted"),
+        (vec!["i32", "text"], "same_as_input:2"),
+        (vec!["i32[][]"], "i32range"),
+        (vec!["family:float"], "text"),
+    ] {
+        let label = format!("{args:?} -> {result}");
+        b = b
+            .register_function(HostFunction::new("ok", args, result, identity()))
+            .unwrap_or_else(|e| panic!("{label}: {}", e.message));
+    }
+    // One signature per name: a one-member family is its type, and T[][] is T[].
+    let dup = |b: &EnvironmentBuilder, args: Vec<&str>, result: &str| {
+        b.clone()
+            .register_function(HostFunction::new("ok", args, result, identity()))
+    };
+    want_code(dup(&b, vec!["anyelement"], "anyelement"), "42723");
+    want_code(dup(&b, vec!["i32[]"], "i64"), "42723");
+    b = b
+        .register_function(HostFunction::new("one", vec!["text"], "text", identity()))
+        .unwrap();
+    want_code(
+        b.clone().register_function(HostFunction::new(
+            "one",
+            vec!["family:text"],
+            "text",
+            identity(),
+        )),
+        "42723",
+    );
+    // A lane kernel and an engine kernel take concrete scalar types only.
+    let lane = || -> jed::HostLaneKernel { Box::new(|_ctx, _lanes, _out| Ok(())) };
+    want_code(
+        b.clone().register_function(HostFunction::lanes(
+            "l",
+            vec!["family:integer"],
+            "i64",
+            lane(),
+        )),
+        "22023",
+    );
+    want_code(
+        b.clone()
+            .register_function(HostFunction::lanes("l", vec!["i64"], "i64[]", lane())),
+        "22023",
+    );
+    want_code(
+        b.clone().register_function(HostFunction::engine_kernel(
+            "k",
+            vec!["anyelement", "anyelement"],
+            "anyelement",
+            "int64_add",
+        )),
+        "22023",
+    );
+    // A polymorphic pseudo-type name is no host type's.
+    want_code(
+        b.clone().register_type(HostType::new_int(
+            "anyelement",
+            "test/anyelement",
+            HostIntClass::Int64,
+            |s: &str| {
+                s.parse::<i64>()
+                    .map_err(|_| EngineError::new(SqlState::InvalidTextRepresentation, "bad"))
+            },
+            |v: i64| v.to_string(),
+        )),
+        "42710",
+    );
+    // A cast or operator binds a concrete function only.
+    b = b
+        .register_function(HostFunction::new(
+            "to_text",
+            vec!["anyelement"],
+            "text",
+            identity(),
+        ))
+        .unwrap();
+    want_code(
+        b.register_operator(HostOperator::new("+", "ok", "i32", "i32")),
+        "42883",
+    );
+}
+
+/// A value's kind, as a kernel sees it.
+fn kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Int(_) => "int",
+        Value::Decimal(_) => "decimal",
+        Value::Float32(_) => "f32",
+        Value::Float64(_) => "f64",
+        Value::Text(_) => "text",
+        _ => "other",
+    }
+}
+
+// The kernel receives each argument converted to the type its call's binding decided: an integer
+// family member as itself, anycompatible arguments as their common type, an array whose elements
+// widen with them widened.
+#[test]
+fn generic_kernel_receives_call_types() {
+    let seen: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let record = || -> HostKernel {
+        let seen = Arc::clone(&seen);
+        Box::new(move |_ctx, args| {
+            *seen.lock().unwrap() = args.iter().map(kind).collect();
+            Ok(args[args.len() - 1].clone())
+        })
+    };
+    let env = register(vec![
+        HostFunction::new(
+            "pick",
+            vec!["anycompatible", "anycompatible"],
+            "anycompatible",
+            record(),
+        ),
+        HostFunction::new("fl", vec!["family:float"], "same_as_input", record()),
+        HostFunction::new(
+            "dec",
+            vec!["family:decimal", "anyelement"],
+            "same_as_input:2",
+            record(),
+        ),
+    ]);
+    let mut db = db_ext(env);
+    for (sql, want) in [
+        (
+            "SELECT pick(CAST(1 AS i32), 2.5)",
+            vec!["decimal", "decimal"],
+        ),
+        (
+            "SELECT pick(2.5, CAST(1 AS i16))",
+            vec!["decimal", "decimal"],
+        ),
+        (
+            "SELECT pick(CAST(1 AS f32), CAST(2 AS f64))",
+            vec!["f64", "f64"],
+        ),
+        ("SELECT fl(CAST(1 AS f32))", vec!["f32"]),
+        ("SELECT fl(CAST(1 AS f64))", vec!["f64"]),
+        // An integer fills a decimal (one-member family) slot converted to decimal.
+        (
+            "SELECT dec(CAST(3 AS i32), 'x'::text)",
+            vec!["decimal", "text"],
+        ),
+    ] {
+        one_val(&mut db, sql);
+        assert_eq!(*seen.lock().unwrap(), want, "{sql}");
+    }
+}
+
+// A generic call's result is checked against the type its rule decided for the call: another kind
+// is 22000, an integer outside the decided width 22003, an array element or enum label not of the
+// type 22000.
+#[test]
+fn generic_result_checked() {
+    let env = register(vec![
+        HostFunction::new(
+            "as_text",
+            vec!["anyelement"],
+            "anyelement",
+            Box::new(|_ctx, _args| Ok(Value::Text("x".into()))),
+        ),
+        HostFunction::new(
+            "big",
+            vec!["family:integer"],
+            "same_as_input",
+            Box::new(|_ctx, _args| Ok(Value::Int(40000))),
+        ),
+        HostFunction::new(
+            "mixed",
+            vec!["anyelement"],
+            "anyarray",
+            Box::new(|_ctx, _args| {
+                Ok(Value::Array(ArrayVal::one_dim(vec![
+                    Value::Int(1),
+                    Value::Text("y".into()),
+                ])))
+            }),
+        ),
+        HostFunction::new(
+            "fixed_arr",
+            vec!["i32"],
+            "i64[]",
+            Box::new(|_ctx, _args| {
+                Ok(Value::Array(ArrayVal::one_dim(vec![
+                    Value::Int(1),
+                    Value::Null,
+                ])))
+            }),
+        ),
+    ]);
+    let mut db = db_ext(env);
+    for (sql, code) in [
+        ("SELECT as_text(CAST(1 AS i32))", "22000"),
+        ("SELECT big(CAST(1 AS i16))", "22003"),
+        ("SELECT mixed(CAST(1 AS i64))", "22000"),
+    ] {
+        let e = err_of(&mut db, sql);
+        assert_eq!(e.state.code(), code, "{sql}: {}", e.message);
+    }
+    assert_eq!(one_val(&mut db, "SELECT as_text('a'::text)"), "x");
+    assert_eq!(one_val(&mut db, "SELECT big(CAST(1 AS i32))"), "40000");
+    assert_eq!(one_val(&mut db, "SELECT fixed_arr(1)"), "{1,NULL}");
+}
+
+// Among host candidates tied on cost, the one whose slots more arguments fill with their own type
+// wins, a polymorphic slot never counting (PostgreSQL's func_select_candidate).
+#[test]
+fn generic_tie_most_exact() {
+    let env = register(vec![
+        HostFunction::new(
+            "tie",
+            vec!["i64", "i64"],
+            "text",
+            Box::new(|_ctx, _args| Ok(Value::Text("concrete".into()))),
+        )
+        .strict(false),
+        HostFunction::new(
+            "tie",
+            vec!["anyelement", "anyelement"],
+            "text",
+            Box::new(|_ctx, _args| Ok(Value::Text("generic".into()))),
+        )
+        .strict(false),
+    ]);
+    let mut db = db_ext(env);
+    for (sql, want) in [
+        ("SELECT tie(CAST(1 AS i64), NULL)", "concrete"),
+        ("SELECT tie(CAST(1 AS i32), CAST(2 AS i32))", "generic"),
+        ("SELECT tie('a'::text, NULL)", "generic"),
+    ] {
+        assert_eq!(one_val(&mut db, sql), want, "{sql}");
+    }
+    // Two NULLs: both admit them at no cost, neither counts an exact argument, and the unknown
+    // positions' categories (N against P) leave both: ambiguous (42725).
+    assert_eq!(
+        err_of(&mut db, "SELECT tie(NULL, NULL)").state.code(),
+        "42725"
+    );
+}
+
+// A bind parameter in a polymorphic slot takes the type the other arguments bind (PostgreSQL's
+// rule for an unknown argument); alone in the anyelement family it cannot be typed (42804).
+#[test]
+fn generic_parameters() {
+    let env = register(vec![
+        HostFunction::new(
+            "pick",
+            vec!["anycompatible", "anycompatible"],
+            "anycompatible",
+            identity(),
+        ),
+        HostFunction::new("same", vec!["anyelement"], "anyelement", identity()),
+        HostFunction::new(
+            "twice",
+            vec!["family:integer"],
+            "same_as_input",
+            Box::new(|_ctx, args| match &args[0] {
+                Value::Int(n) => Ok(Value::Int(2 * n)),
+                _ => Ok(Value::Null),
+            }),
+        ),
+    ]);
+    let mut db = db_ext(env);
+    assert_eq!(
+        one_val_p(&mut db, "SELECT pick($1, CAST(2 AS i64))", &[Value::Int(7)]),
+        "7"
+    );
+    assert_eq!(
+        one_val_p(&mut db, "SELECT twice($1)", &[Value::Int(21)]),
+        "42"
+    );
+    assert_eq!(
+        err_of_p(&mut db, "SELECT same($1)", &[Value::Int(1)])
+            .state
+            .code(),
+        "42804"
+    );
+    assert_eq!(
+        one_val_p(&mut db, "SELECT same(CAST($1 AS i32))", &[Value::Int(5)]),
+        "5"
+    );
+}

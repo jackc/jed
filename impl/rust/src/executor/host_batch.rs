@@ -36,6 +36,9 @@ struct Slot {
     /// The call node's NULL handling and input collation (extensibility.md §4.2.4).
     strict: bool,
     coll: Option<HostInputColl>,
+    /// The call's argument types, to which the kernel's arguments are converted: the function's
+    /// declared types, or a generic call's per-call types (extensibility.md §4.2.6).
+    arg_types: Vec<SigType>,
     /// The site row index of `outcomes[0]`.
     base: Cell<usize>,
     /// How many chunk rows the prefetch settled: the whole chunk, or through the row the kernel
@@ -152,6 +155,7 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
             args,
             strict,
             coll,
+            generic,
             ..
         } => {
             // A zero-argument call is never prefetched: its kernel receives no columns, so it could
@@ -166,6 +170,9 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
                     args: args.iter().map(clone_trivial).collect(),
                     strict: *strict,
                     coll: coll.as_deref().cloned(),
+                    arg_types: generic
+                        .as_deref()
+                        .map_or_else(|| ext.function(*id).arg_types.clone(), |g| g.args.clone()),
                     base: Cell::new(0),
                     valid: Cell::new(0),
                     values: RefCell::new(Vec::new()),
@@ -365,6 +372,7 @@ fn prefetch<'r>(
         members.len(),
         &mut out,
         &mut slot.lanes.borrow_mut(),
+        &slot.arg_types,
     );
     for col in cols.iter_mut() {
         col.clear();
@@ -483,7 +491,7 @@ impl<'r> HostValueRun<'r> {
         let hf = self.registry.function(self.id);
         let mut one = [v];
         let mut ctx = HostContext::for_func(hf, Some(self.exec), None, Some(meter), None);
-        let out = hf.call_one(&mut ctx, &mut one)?;
+        let out = hf.call_one(&mut ctx, &mut one, &hf.arg_types)?;
         self.registry.checked_result(self.id, out)
     }
 
@@ -567,7 +575,14 @@ impl<'r> HostValueRun<'r> {
         }
         let rows = col.len();
         let mut ctx = HostContext::speculative(hf, self.exec, None, Some(meter), None);
-        self.error = hf.call_batch_into(&mut ctx, &self.col, rows, &mut self.out, &mut self.lanes);
+        self.error = hf.call_batch_into(
+            &mut ctx,
+            &self.col,
+            rows,
+            &mut self.out,
+            &mut self.lanes,
+            &hf.arg_types,
+        );
         if ctx.abandoned() {
             self.batchable = false;
             self.error = None;

@@ -68,9 +68,15 @@ import {
   retagHost,
   sameSig,
   sigIsHost,
-  sigType,
   uuidHostValue,
 } from "./host_type.ts";
+import {
+  type HostResultRule,
+  type HostSlot,
+  resolveGenericSignature,
+  resultMayCollate,
+  sameSignature,
+} from "./host_signature.ts";
 
 // A host function's planning volatility (PostgreSQL's notion). Recorded on registration; only
 // "immutable" admits plan-time constant folding (planner.md §3.7) and an index-backing expression.
@@ -245,10 +251,22 @@ export class HostFuncEntry {
   private readonly coerces: boolean;
   // The free batch-of-one call frames (HostCallFrame).
   private readonly frames: HostCallFrame[] = [];
+  // slots and rule are a generic function's signature (host_signature.ts, extensibility.md §4.2.6): a
+  // family, polymorphic or container slot, or a result rule. null for a function of concrete scalar
+  // types, whose argTypes and result then say everything; for a generic one argTypes and result hold
+  // the concrete scalar slots and NO_SIG elsewhere, and a call's node carries the types its binding
+  // decided.
+  readonly slots: HostSlot[] | null;
+  readonly rule: HostResultRule | null;
 
   // withSigs is this entry with its signature types re-pointed (freezing / thawing a registry's host
   // type entries).
-  withSigs(argTypes: HostSig[], result: HostSig): HostFuncEntry {
+  withSigs(
+    argTypes: HostSig[],
+    result: HostSig,
+    slots: HostSlot[] | null = this.slots,
+    rule: HostResultRule | null = this.rule,
+  ): HostFuncEntry {
     return new HostFuncEntry(
       this.name,
       this.spec,
@@ -260,7 +278,15 @@ export class HostFuncEntry {
       this.laneKernel,
       this.laneForms,
       this.kfacts,
+      slots,
+      rule,
     );
+  }
+
+  // generic reports a function whose signature uses a family, polymorphic or container slot or a
+  // result rule (host_signature.ts).
+  generic(): boolean {
+    return this.slots !== null;
   }
 
   // The facts a function naming an engine kernel resolved to (resolveEngineKernel), or null.
@@ -277,8 +303,12 @@ export class HostFuncEntry {
     laneKernel: HostLaneKernel | null = null,
     laneForms: { args: LaneForm[]; result: LaneForm } | null = null,
     kfacts: EngineKernelFacts | null = null,
+    slots: HostSlot[] | null = null,
+    rule: HostResultRule | null = null,
   ) {
     this.name = name;
+    this.slots = slots;
+    this.rule = rule;
     this.spec = spec;
     this.argTypes = argTypes;
     this.result = result;
@@ -344,9 +374,15 @@ export class HostFuncEntry {
   // single-row kernel's throw propagates unchanged (the frame is then dropped); a batch kernel is
   // handed a one-row batch built in the frame, and a lane kernel one-row lanes, held to the same shape
   // rules as callBatch. A context method's failure the kernel did not let propagate fails the call.
-  callFrame(frame: HostCallFrame): Value {
+  // argTypes are the call's argument types the values convert to: the declared ones, or for a generic
+  // function the per-call types its binding decided (host_signature.ts).
+  callFrame(frame: HostCallFrame, argTypes: readonly HostSig[] = this.argTypes): Value {
     const args = frame.args;
-    if (this.coerces) for (let i = 0; i < args.length; i++) args[i] = this.coerceArg(i, args[i]!);
+    if (argTypes !== this.argTypes) {
+      for (let i = 0; i < args.length; i++) args[i] = coerceSigArg(argTypes[i]!, args[i]!);
+    } else if (this.coerces) {
+      for (let i = 0; i < args.length; i++) args[i] = this.coerceArg(i, args[i]!);
+    }
     let out: Value;
     const ctx = frame.ctx;
     if (this.kernel !== null) {
@@ -390,15 +426,18 @@ export class HostFuncEntry {
   // fails at the first unanswered row; too many results, or a throw after answering every row, fails
   // at the first row (out is emptied). Results are NOT type-checked here — the replay does that per
   // row, so a type error surfaces at its own row. A lane kernel runs through `lanes`, the caller's
-  // reusable lane storage (runLanes).
+  // reusable lane storage (runLanes). argTypes are the call's argument types (callFrame).
   callBatch(
     ctx: HostContext,
     args: Value[][],
     n: number,
     out: Value[],
     lanes: HostLaneScratch,
+    argTypes: readonly HostSig[] = this.argTypes,
   ): HostBatchFailure | null {
-    if (this.coerces && this.needsCoercion(args)) {
+    if (argTypes !== this.argTypes) {
+      args = args.map((col, i) => col.map((v) => coerceSigArg(argTypes[i]!, v)));
+    } else if (this.coerces && this.needsCoercion(args)) {
       args = args.map((col, i) => col.map((v) => this.coerceArg(i, v)));
     }
     return this.runBatch(ctx, args, n, out, lanes);
@@ -602,23 +641,16 @@ export function newHostFunction(
       "invalid_parameter_value",
       `host function ${name}: exactly one of kernel, batchKernel, laneKernel or engineKernel must be given`,
     );
-  const argTypes: HostSig[] = [];
-  for (const t of spec.argTypes) {
-    try {
-      argTypes.push(sigType(types, t));
-    } catch {
-      throw engineError("undefined_object", `host function ${name}: unknown argument type ${t}`);
-    }
-  }
-  let result: HostSig;
-  try {
-    result = sigType(types, spec.result);
-  } catch {
-    throw engineError(
-      "undefined_object",
-      `host function ${name}: unknown result type ${spec.result}`,
-    );
-  }
+  // The signature: concrete scalar types, or a generic one (host_signature.ts) with family,
+  // polymorphic or container slots or a result rule.
+  const sig = resolveGenericSignature(
+    types,
+    name,
+    spec.argTypes,
+    spec.result,
+    laneKernel !== null ? "lane" : namesKernel ? "engine" : null,
+  );
+  const { argTypes, result } = sig;
   const laneForms = laneKernel === null ? null : resolveLaneForms(name, argTypes, result);
   const kfacts = namesKernel ? resolveEngineKernel(spec, argTypes, result) : null;
   // One kind per name (builtin-registration.md D10): no host function under a built-in or host
@@ -631,7 +663,7 @@ export function newHostFunction(
     existing.map((g) => g.name),
   );
   for (const g of existing)
-    if (g.name === name && sameSig(g.argTypes, argTypes))
+    if (g.name === name && sameSignature(g, { slots: sig.slots, argTypes }))
       throw engineError(
         "duplicate_function",
         `host function ${name} already registered with this signature`,
@@ -647,6 +679,8 @@ export function newHostFunction(
     laneKernel,
     laneForms,
     kfacts,
+    sig.slots,
+    sig.rule,
   );
 }
 
@@ -698,7 +732,7 @@ export class HostFunctions {
   // collation).
   functionResultCollatable(name: string, arity: number): boolean {
     return this.functions.some(
-      (f) => f.name === name && f.argTypes.length === arity && sigCollatable(f.result),
+      (f) => f.name === name && f.argTypes.length === arity && resultMayCollate(f),
     );
   }
 

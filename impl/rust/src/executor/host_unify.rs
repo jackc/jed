@@ -324,7 +324,7 @@ pub(crate) fn fixed_mismatch(
 /// built-in element cast (`builtin_array_convert`); a bpchar to text is stripped. Any other built-in
 /// pair is converted by the form itself (an integer to decimal, an f32 to f64), so `node` is left
 /// unchanged. Returns (changed, a host cast was applied).
-fn convert_to_common(
+pub(crate) fn convert_to_common(
     registry: &ExtensionRegistry,
     node: &mut RExpr,
     from: &ResolvedType,

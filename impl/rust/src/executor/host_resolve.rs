@@ -58,6 +58,15 @@ pub(crate) fn host_call_node(
         // A function naming an engine kernel is the built-in node that runs the kernel.
         return engine_kernel_call_node(registry, id, label, args, op);
     }
+    if f.generic.is_some() {
+        // A generic function matched exactly has only concrete scalar argument slots, so its rule
+        // is a fixed (container) type or the type of one of them (extensibility.md §4.2.6).
+        let call = GenericCall {
+            args: f.arg_types.clone(),
+            result: exact_generic_result(registry, f),
+        };
+        return generic_host_call_node(registry, id, label, args, call);
+    }
     let op = if op && f.arg_types.len() == 2 {
         Some(host_operator_entry(registry, label, id))
     } else {
@@ -75,6 +84,7 @@ pub(crate) fn host_call_node(
             trap: host_trap_class(f),
             strict: f.strict,
             coll: None,
+            generic: None,
         },
         sig_resolved(registry, &f.result),
     )

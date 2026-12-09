@@ -124,7 +124,8 @@ function familyCategory(fam: string): CatPair {
 // ---- unknown arguments among host candidates (host-types.md §6.2) ----------------------------
 
 // pickHostUnknownCandidate is PostgreSQL's func_select_candidate unknown-position rule over host
-// candidates' declared types (host-types.md §6.2), with extra the slots of built-in candidates that
+// candidates' slots as (category, preferred) pairs (host-types.md §6.2; sigPairs for a concrete
+// candidate, slotPairs for a generic one), with extra the slots of built-in candidates that
 // take part too (a host operator's symbol's built-in rows, when every operand is unknown): at each
 // unknown position the category is S when any candidate's slot there is a string type, else the one
 // category every slot there shares (a conflict is ambiguous); candidates whose slot there is of
@@ -133,14 +134,12 @@ function familyCategory(fam: string): CatPair {
 // (42725) — a built-in candidate left included, which jed's built-in resolution has already
 // declined.
 export function pickHostUnknownCandidate(
-  candidates: readonly (readonly HostSig[])[],
+  candidates: readonly CatPair[][],
   unknown: readonly boolean[],
   extra: readonly CatPair[][],
 ): number {
   if (candidates.length === 1 && extra.length === 0) return 0;
-  const pairs: CatPair[][] = candidates.map((c) => c.map(sigCategory));
-  pairs.push(...extra);
-  const k = pickCategoryCandidate(pairs, unknown);
+  const k = pickCategoryCandidate([...candidates, ...extra], unknown);
   return k >= candidates.length ? -1 : k;
 }
 
@@ -417,7 +416,7 @@ export function fixedMismatch(msg: string): (a: ResolvedType, b: ResolvedType) =
 // element-wise by the built-in element cast (builtinArrayConvert); a bpchar to text is stripped.
 // Any other built-in pair is converted by the form itself (an integer to decimal, an f32 to f64),
 // so node is returned unchanged. cast reports a host cast was applied.
-function convertToCommon(
+export function convertToCommon(
   reg: HostFunctions | null,
   node: RExpr,
   from: ResolvedType,

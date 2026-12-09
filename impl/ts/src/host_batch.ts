@@ -297,7 +297,7 @@ export class HostBatch {
     }
     if (batchRows === 0) return;
     slot.ctx.bindFunc(hf, env.exec, env.rng, meter, call.coll, true);
-    slot.failure = hf.callBatch(slot.ctx, cols, batchRows, slot.results, slot.lanes);
+    slot.failure = hf.callBatch(slot.ctx, cols, batchRows, slot.results, slot.lanes, call.argTypes);
     if (slot.ctx.abandoned) {
       // The kernel charged, reserved or failed through its context: those must happen at replay's
       // point, so the chunk is dropped and the site calls the kernel row by row.

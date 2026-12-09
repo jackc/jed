@@ -2577,7 +2577,7 @@ pub(crate) fn host_aggregate_over(
     let mut id = host_exact_sig_match(&sig_of, &ids, tys);
     if id.is_none()
         && let Some((chosen, _)) = match_coerced(
-            scope, name, args, &ids, &sig_of, false, false, rargs, tys, sub, params,
+            scope, name, args, &ids, &sig_of, None, false, false, rargs, tys, sub, params,
         )?
     {
         id = chosen.host;
@@ -2586,8 +2586,9 @@ pub(crate) fn host_aggregate_over(
         && let Some(literals) = bare_string_literals(args)
     {
         id = match_host_literal(
-            scope, name, args, &ids, &sig_of, rargs, tys, &literals, false, sub, params,
-        )?;
+            scope, name, args, &ids, &sig_of, None, rargs, tys, &literals, false, sub, params,
+        )?
+        .map(|(id, _)| id);
     }
     let Some(id) = id else {
         return Err(no_agg_overload(name));

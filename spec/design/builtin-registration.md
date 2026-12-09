@@ -1,7 +1,7 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b and 3a and §3.4 item 8 built (2026-12-09;
-> step 3a in the Go core, Rust and TypeScript following), the rest not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b and 3a and §3.4 item 8 built (2026-12-09), the
+> rest not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -156,7 +156,7 @@ so.
 
 1. **Family slots.** A slot that admits every member of a scalars.toml family at no conversion
    cost (`integer`, `text`, `float`), as a catalog row's does. Today a host slot is one exact
-   type and widening has a cost (arg-coercion.md §4.2). M. *Built (step 3a, Go;
+   type and widening has a cost (arg-coercion.md §4.2). M. *Built (step 3a;
    [extensibility.md §4.2.6](extensibility.md)):* a slot spelled `family:integer` admits every
    member at 0 and is scored with the built-in rows as a row's family slot is; the kernel receives
    the argument as its own type; a one-member family is that type's exact slot; an unknown family is
@@ -166,7 +166,7 @@ so.
    a fixed type, *same as argument n*, *array of*, *element of*, *promoted over the arguments*
    (`gcd`, the arithmetic). Container argument types (arrays, ranges, composites, enums, domains)
    as fixed slots too (extensibility.md §16 defers them). Gates about 60% of the dedicated
-   resolvers. L. *Built (step 3a, Go; [extensibility.md §4.2.6](extensibility.md)), except the
+   resolvers. L. *Built (step 3a; [extensibility.md §4.2.6](extensibility.md)), except the
    composite, enum and domain fixed slots (§8 item 6):* the six pseudo-types with PostgreSQL's
    binding (the anyelement family exactly — an inconsistent binding leaves no candidate, `42883`;
    the anycompatible family to a common type), an unknown argument adopting the bound type (all
@@ -739,7 +739,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    `host.engine_kernels`).
 3. **Signature language** (§3.1 items 1–5; §3.2 items 3–4), in three parts:
    - **3a** (§3.1 items 1–2): family, polymorphic and container slots and result rules. *Built
-     2026-12-09* in the Go core (corpus `types/host_signature_jed.test` and the oracle-checked
+     2026-12-09* (corpus `types/host_signature_jed.test` and the oracle-checked
      `types/host_signature_builtin.test`, capability `host.generic_signatures`); the composite,
      enum and domain fixed slots wait on §8 item 6. No built-in resolver migrates.
    - **3b** (§3.1 items 4–5): named parameters, defaults, `VARIADIC`, and adapting a bare literal

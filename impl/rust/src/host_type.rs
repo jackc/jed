@@ -2922,7 +2922,11 @@ impl HostTypeRegistry {
                 format!("invalid host type name \"{}\"", t.name),
             ));
         }
-        if builtin_type_name(&t.name) || self.host_type(&t.name).is_some() {
+        // A polymorphic pseudo-type name is a host signature's slot (extensibility.md §4.2.6).
+        if builtin_type_name(&t.name)
+            || crate::executor::is_polymorphic_type_name(&t.name)
+            || self.host_type(&t.name).is_some()
+        {
             return Err(EngineError::new(
                 SqlState::DuplicateObject,
                 format!("type \"{}\" already exists", t.name),

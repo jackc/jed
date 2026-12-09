@@ -201,7 +201,7 @@ fn host_context_charges_through_a_batch_of_one_call() {
     for _ in 0..101 {
         let mut args = [Value::Int(7)];
         let mut ctx = HostContext::for_func(hf, None, None, Some(&mut m), None);
-        let out = hf.call_one(&mut ctx, &mut args).unwrap();
+        let out = hf.call_one(&mut ctx, &mut args, &hf.arg_types).unwrap();
         assert_eq!(out, Value::Int(7));
     }
     assert_eq!(m.accrued, 101 * 2);

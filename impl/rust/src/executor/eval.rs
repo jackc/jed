@@ -2219,8 +2219,21 @@ impl RExpr {
                 args,
                 strict,
                 coll,
+                generic,
                 ..
-            } => outline(|| eval_host_func(self, *id, args, *strict, coll.as_deref(), row, env, m)),
+            } => outline(|| {
+                eval_host_func(
+                    self,
+                    *id,
+                    args,
+                    *strict,
+                    coll.as_deref(),
+                    generic.as_deref(),
+                    row,
+                    env,
+                    m,
+                )
+            }),
             RExpr::ScalarFunc {
                 func,
                 args,
@@ -4081,7 +4094,8 @@ const HOST_INLINE_ARGS: usize = 4;
 /// Evaluate host function call `node` (function `id` over `args`; spec/design/extensibility.md
 /// §4.2 / §5.1): the injection seam. The kernel is reached BY ID through the frozen registry — the
 /// path a compiled `match` on the closed `ScalarFunc` enum cannot offer a host. `strict` is the
-/// node's NULL handling and `coll` its input collation (§4.2.4).
+/// node's NULL handling, `coll` its input collation (§4.2.4) and `generic` a generic function's
+/// per-call types (§4.2.6).
 #[allow(clippy::too_many_arguments)]
 fn eval_host_func(
     node: &RExpr,
@@ -4089,12 +4103,14 @@ fn eval_host_func(
     args: &[RExpr],
     strict: bool,
     coll: Option<&HostInputColl>,
+    generic: Option<&GenericCall>,
     row: &[Value],
     env: &EvalEnv,
     m: &mut Meter,
 ) -> Result<Value> {
     let reg = env.exec.session.env.functions();
     let hf = reg.function(id);
+    let arg_types = generic.map_or(hf.arg_types.as_slice(), |g| g.args.as_slice());
     // The declared static cost (cost.md §6 design (a)), charged once per call; arguments charge their
     // own. Guard immediately after (the size-scaled-charge discipline, cost.md §3) so a large
     // declared weight aborts BEFORE the kernel runs.
@@ -4133,7 +4149,7 @@ fn eval_host_func(
             if any_null && strict {
                 return Ok(Value::Null); // NULL propagates
             }
-            call_host_one(hf, coll, vals, env, m)?
+            call_host_one(hf, coll, vals, arg_types, env, m)?
         }
         None => {
             let mut vals = Vec::with_capacity(args.len());
@@ -4143,10 +4159,15 @@ fn eval_host_func(
             if strict && vals.iter().any(|v| matches!(v, Value::Null)) {
                 return Ok(Value::Null); // NULL propagates
             }
-            call_host_one(hf, coll, &mut vals, env, m)?
+            call_host_one(hf, coll, &mut vals, arg_types, env, m)?
         }
     };
     m.poll()?;
+    if let Some(g) = generic {
+        // A generic function's result is checked against the type its call's binding decided
+        // (extensibility.md §4.2.6), its integer widths included.
+        return check_generic_result(hf, out, &g.result);
+    }
     // Defend jed's own strict type system against a misbehaving host kernel (CLAUDE.md §13 — the
     // host owns its consequences, but a wrong-typed value must never reach jed's codecs /
     // comparators): the returned value must be NULL or match the declared result type, and a host
@@ -4172,12 +4193,13 @@ fn call_host_one(
     hf: &crate::extension::HostFunction,
     coll: Option<&HostInputColl>,
     vals: &mut [Value],
+    arg_types: &[SigType],
     env: &EvalEnv,
     m: &mut Meter,
 ) -> Result<Value> {
     hf.charge_size(m, vals)?;
     let mut ctx = HostContext::for_func(hf, Some(env.exec), Some(env.rng), Some(m), coll);
-    hf.call_one(&mut ctx, vals)
+    hf.call_one(&mut ctx, vals, arg_types)
 }
 
 /// Whether every present element of `a` already holds the scalar target element type of an array

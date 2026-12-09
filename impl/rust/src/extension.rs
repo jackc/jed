@@ -413,6 +413,12 @@ pub struct HostFunction {
     /// Which facts a builder setter declared (`engine_kernel::DECL_*`), so a function naming an
     /// engine kernel takes the kernel's value for the rest.
     pub(crate) declared: u8,
+    /// A generic function's signature (extensibility.md §4.2.6): its family, polymorphic or
+    /// container slots and result rule, resolved at registration. `None` for a function of concrete
+    /// scalar types, whose `arg_types` and `result` say everything; for a generic one they hold the
+    /// concrete scalar slots and a placeholder elsewhere, and a call's node carries the types its
+    /// binding decided.
+    pub(crate) generic: Option<Box<crate::executor::GenericSig>>,
 }
 
 /// The kernel a host registered — any shape serves every evaluation (§4.2.1): a single-row kernel
@@ -470,6 +476,16 @@ impl HostFunction {
     ///
     /// An argument or result type is a [`ScalarType`] or a type name ([`DeclaredType`]) — a host
     /// type's name once that type is registered (spec/design/host-types.md §2).
+    ///
+    /// The signature may be **generic** (extensibility.md §4.2.6): an argument type may be a family
+    /// (`"family:integer"`, every member at no cost), a polymorphic pseudo-type (`"anyelement"`,
+    /// `"anyarray"`, `"anycompatible"`, `"anycompatiblearray"`, `"anyrange"`, `"anyenum"`, bound per
+    /// call by PostgreSQL's rule) or an array or range type (`"text[]"`, `"int8range"`), and the
+    /// result a fixed type (arrays and ranges too), `"promoted"`, `"same_as_input"` /
+    /// `"same_as_input:N"` or a polymorphic type read back from the binding:
+    /// `HostFunction::new("first", vec!["anyarray"], "anyelement", k)`. The kernel receives each
+    /// argument converted to the type its call bound, and its result is checked against the type
+    /// the rule decided. A result the slots cannot decide is `42P13` at registration.
     pub fn new<A: Into<DeclaredType>>(
         name: impl Into<String>,
         arg_types: Vec<A>,
@@ -562,6 +578,7 @@ impl HostFunction {
             lane: None,
             ekernel: None,
             declared: 0,
+            generic: None,
         }
     }
 
@@ -663,10 +680,16 @@ impl HostFunction {
     /// allocates nothing for its arguments, columns or result (extensibility.md §4.2.1 "The call
     /// path's floor"). A batch or lane kernel is held to the same shape rules as
     /// [`call_batch_into`](Self::call_batch_into). A context method's failure the kernel did not
-    /// return fails the call. `args` is left holding NULLs or the converted values.
-    pub(crate) fn call_one(&self, ctx: &mut HostContext<'_>, args: &mut [Value]) -> Result<Value> {
-        for (i, v) in args.iter_mut().enumerate() {
-            *v = self.coerce_arg(i, std::mem::replace(v, Value::Null));
+    /// return fails the call. `args` is left holding NULLs or the values converted to `arg_types`,
+    /// the call's argument types (the declared ones, or a generic call's per-call types).
+    pub(crate) fn call_one(
+        &self,
+        ctx: &mut HostContext<'_>,
+        args: &mut [Value],
+        arg_types: &[SigType],
+    ) -> Result<Value> {
+        for (v, t) in args.iter_mut().zip(arg_types) {
+            *v = coerce_sig_arg(t, std::mem::replace(v, Value::Null));
         }
         match &self.kernel {
             Kernel::Row(k) => {
@@ -693,6 +716,7 @@ impl HostFunction {
                     1,
                     &mut sc.out,
                     &mut sc.lanes,
+                    arg_types,
                 );
                 let out = match error {
                     Some(e) => Err(e),
@@ -720,7 +744,8 @@ impl HostFunction {
     /// lane kernel runs through `lanes`, the caller's reusable lane storage
     /// ([`call_lanes`](Self::call_lanes)). The kernel runs under `ctx`, built by the caller: a
     /// speculative prefetch's when `n > 1` (whose abandonment the caller checks), a one-row call's
-    /// otherwise, where a context method's failure the kernel did not return fails the row.
+    /// otherwise, where a context method's failure the kernel did not return fails the row. The
+    /// arguments are converted to `arg_types`, the call's argument types.
     pub(crate) fn call_batch_into(
         &self,
         ctx: &mut HostContext<'_>,
@@ -728,6 +753,7 @@ impl HostFunction {
         n: usize,
         out: &mut Vec<Value>,
         lanes: &mut LaneScratch,
+        arg_types: &[SigType],
     ) -> Option<EngineError> {
         // A kernel learns the row count only from its columns, so a zero-argument call is always a
         // one-row batch (§4.2.1).
@@ -737,11 +763,9 @@ impl HostFunction {
         );
         debug_assert!(out.is_empty(), "the result storage is handed in empty");
         let coerced;
-        let args = if self.needs_coercion(args) {
-            coerced = args
-                .iter()
-                .enumerate()
-                .map(|(i, col)| col.iter().map(|v| self.coerce_arg(i, v.clone())).collect())
+        let args = if needs_coercion(arg_types, args) {
+            coerced = std::iter::zip(args, arg_types)
+                .map(|(col, t)| col.iter().map(|v| coerce_sig_arg(t, v.clone())).collect())
                 .collect::<Vec<Vec<Value>>>();
             &coerced[..]
         } else {
@@ -954,37 +978,6 @@ impl HostFunction {
         })
     }
 
-    /// Convert an argument the coercion pass admitted to this function's declared type
-    /// (spec/design/arg-coercion.md §4): an integer for a `decimal` parameter at scale 0, an `f32`
-    /// for an `f64` one. Integer widths share one value form, so integer widening needs nothing.
-    /// The kernel only ever sees values of its declared types.
-    fn coerce_arg(&self, i: usize, v: Value) -> Value {
-        match (&self.arg_types[i], v) {
-            (SigType::Scalar(ScalarType::Decimal), Value::Int(n)) => {
-                Value::Decimal(crate::decimal::Decimal::from_i64(n))
-            }
-            (SigType::Scalar(ScalarType::Float64), Value::Float32(f)) => {
-                Value::Float64(f64::from(f))
-            }
-            (_, v) => v,
-        }
-    }
-
-    /// Whether any column of a batch holds a value [`coerce_arg`](Self::coerce_arg) converts.
-    fn needs_coercion(&self, args: &[Vec<Value>]) -> bool {
-        args.iter()
-            .enumerate()
-            .any(|(i, col)| match self.arg_types[i] {
-                SigType::Scalar(ScalarType::Decimal) => {
-                    col.iter().any(|v| matches!(v, Value::Int(_)))
-                }
-                SigType::Scalar(ScalarType::Float64) => {
-                    col.iter().any(|v| matches!(v, Value::Float32(_)))
-                }
-                _ => false,
-            })
-    }
-
     /// This function's size-scaled argument charge for one call (extensibility.md §9 design (b)):
     /// its declared units per byte times the arguments' payload bytes (memory.md §3's payload, the
     /// measure `scalar_byte` charges), saturating. A NULL argument has no payload.
@@ -1010,6 +1003,30 @@ impl HostFunction {
         self.arg_types.len() == arg_tys.len()
             && std::iter::zip(&self.arg_types, arg_tys).all(|(a, b)| a == b)
     }
+}
+
+/// Convert an argument the coercion pass admitted to its call's type at its position, `slot`
+/// (spec/design/arg-coercion.md §4): an integer for a `decimal` parameter at scale 0, an `f32` for an
+/// `f64` one. Integer widths share one value form, so integer widening needs nothing. The kernel only
+/// ever sees values of its call's types: a function's declared types, or for a generic function the
+/// types its call's binding decided (the placeholder converts nothing).
+fn coerce_sig_arg(slot: &SigType, v: Value) -> Value {
+    match (slot, v) {
+        (SigType::Scalar(ScalarType::Decimal), Value::Int(n)) => {
+            Value::Decimal(crate::decimal::Decimal::from_i64(n))
+        }
+        (SigType::Scalar(ScalarType::Float64), Value::Float32(f)) => Value::Float64(f64::from(f)),
+        (_, v) => v,
+    }
+}
+
+/// Whether any column of a batch holds a value [`coerce_sig_arg`] converts to its slot.
+fn needs_coercion(slots: &[SigType], args: &[Vec<Value>]) -> bool {
+    std::iter::zip(args, slots).any(|(col, slot)| match slot {
+        SigType::Scalar(ScalarType::Decimal) => col.iter().any(|v| matches!(v, Value::Int(_))),
+        SigType::Scalar(ScalarType::Float64) => col.iter().any(|v| matches!(v, Value::Float32(_))),
+        _ => false,
+    })
 }
 
 // ---- lane kernels (extensibility.md §4.2.1 "Lane kernels", layout-classes.md §13.6) -------------
@@ -1331,12 +1348,15 @@ pub(crate) struct ExtensionRegistry {
 
 impl ExtensionRegistry {
     /// Register a host scalar function. Errors on a **negative cost** or size cost, or an empty
-    /// component identity (`22023`), an unknown type name (`42704`), a lane kernel over a type with no lane form
-    /// (`22023`), a name a built-in or host function of another kind has (an aggregate, window or
-    /// set-returning function, `42723`), or a second function with an **identical
-    /// `(name, arg_types)` signature** (`42723` — signature-level, not name-level: a host may
-    /// overload a name across argument types, a built-in function's included, §4.2). A signature
-    /// that shadows a built-in is accepted but never reached at resolve (built-ins win, §4.2).
+    /// component identity (`22023`), an unknown type or family name (`42704`), a generic result the
+    /// slots cannot decide (`42P13`, extensibility.md §4.2.6), a lane or engine kernel with a
+    /// generic signature or a lane kernel over a type with no lane form (`22023`), a name a
+    /// built-in or host function of another kind has (an aggregate, window or set-returning
+    /// function, `42723`), or a second function with an **identical `(name, arg_types)`
+    /// signature** after canonicalization (`family:text` is `text`, `T[][]` is `T[]`; `42723` —
+    /// signature-level, not name-level: a host may overload a name across argument types, a
+    /// built-in function's included, §4.2). A signature that shadows a built-in is accepted but
+    /// never reached at resolve (built-ins win, §4.2).
     pub(crate) fn register_function(&mut self, mut f: HostFunction) -> Result<()> {
         if f.cost < 0 {
             return Err(EngineError::new(
@@ -1355,30 +1375,22 @@ impl ExtensionRegistry {
             &f.name,
             f.component_id.as_deref(),
         )?;
-        // Resolve the declared type names (a host type must be registered first, host-types.md §2).
-        let mut arg_types = Vec::with_capacity(f.declared_args.len());
-        for d in &f.declared_args {
-            arg_types.push(self.hosts.declared(d).map_err(|_| {
-                EngineError::new(
-                    SqlState::UndefinedObject,
-                    format!(
-                        "host function {}: unknown argument type {}",
-                        f.name,
-                        declared_name(d)
-                    ),
-                )
-            })?);
-        }
-        let result = self.hosts.declared(&f.declared_result).map_err(|_| {
-            EngineError::new(
-                SqlState::UndefinedObject,
-                format!(
-                    "host function {}: unknown result type {}",
-                    f.name,
-                    declared_name(&f.declared_result)
-                ),
-            )
-        })?;
+        // Resolve the declared type names (a host type must be registered first, host-types.md §2):
+        // concrete scalar types, or a generic signature (extensibility.md §4.2.6) with family,
+        // polymorphic or container slots or a result rule.
+        let fixed_kernel = match f.kernel {
+            Kernel::Lane(_) => Some("a lane kernel"),
+            Kernel::Engine(_) => Some("an engine kernel"),
+            _ => None,
+        };
+        let (arg_types, result, generic) = crate::executor::resolve_host_signature(
+            &self.hosts,
+            &f.name,
+            &f.declared_args,
+            &f.declared_result,
+            fixed_kernel,
+        )?;
+        f.generic = generic;
         if matches!(f.kernel, Kernel::Lane(_)) {
             f.lane = Some(self.lane_sig(&f.name, &arg_types, &result)?);
         }
@@ -1393,10 +1405,11 @@ impl ExtensionRegistry {
         // One kind per name (builtin-registration.md D10): whether a call is an aggregate, window
         // or set-returning function is decided from its name alone (extensibility.md §4.2.3).
         self.check_name_kind("host function", &f.name, crate::executor::FuncKind::Scalar)?;
+        let slots = crate::executor::signature_slot_names(&f);
         if self
             .functions
             .iter()
-            .any(|g| g.name == f.name && g.arg_types == f.arg_types)
+            .any(|g| g.name == f.name && crate::executor::signature_slot_names(g) == slots)
         {
             return Err(EngineError::new(
                 SqlState::DuplicateFunction,
@@ -1495,7 +1508,7 @@ impl ExtensionRegistry {
     /// §1 "Function results": its call carries its arguments' collation).
     pub(crate) fn function_result_collatable(&self, name: &str, arity: usize) -> bool {
         self.overloads(name, arity)
-            .any(|(_, f)| f.result.collatable())
+            .any(|(_, f)| crate::executor::result_may_collate(f))
     }
 
     /// [`function_result_collatable`](Self::function_result_collatable) for the host aggregates.
@@ -1589,14 +1602,6 @@ fn result_type_error(hf: &HostFunction) -> EngineError {
     )
 }
 
-/// A declared type's name, for a registration message.
-fn declared_name(d: &DeclaredType) -> String {
-    match d {
-        DeclaredType::Scalar(s) => s.canonical_name().to_string(),
-        DeclaredType::Named(n) => n.clone(),
-    }
-}
-
 impl ExtensionRegistry {
     /// Register a cast (spec/design/host-types.md §5.2). A cast between two built-in types is
     /// accepted for a pair with no cast, in the explicit and assignment contexts (layout-classes.md
@@ -1619,8 +1624,12 @@ impl ExtensionRegistry {
                 "source data type and target data type are the same",
             ));
         }
+        // A cast binds a concrete function only (extensibility.md §4.2.6).
         let Some(func) = self.functions.iter().position(|f| {
-            f.name == function && f.signature_matches(std::slice::from_ref(&src)) && f.result == dst
+            f.name == function
+                && f.generic.is_none()
+                && f.signature_matches(std::slice::from_ref(&src))
+                && f.result == dst
         }) else {
             return Err(EngineError::new(
                 SqlState::UndefinedFunction,
@@ -1699,7 +1708,7 @@ impl ExtensionRegistry {
         let Some(func) = self
             .functions
             .iter()
-            .position(|f| f.name == o.function && f.signature_matches(&sig))
+            .position(|f| f.name == o.function && f.generic.is_none() && f.signature_matches(&sig))
         else {
             return Err(EngineError::new(
                 SqlState::UndefinedFunction,
