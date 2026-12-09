@@ -569,17 +569,56 @@ module JedNative
       end
     end
 
-    # Whether the column's write-time typmod coercion leaves the stored value unchanged.
+    # Whether the column's write-time typmod coercion leaves the stored value unchanged: a scalar
+    # against the column's typmod, each array element against the array's element typmod, each
+    # composite field against its field's (integrity-check.md §3.4).
     def typmod_fixed?(table, c, ci, v)
-      case c[:type]
+      if c[:type] == 'interval'
+        return true unless c[:temporal] && table
+
+        column = table[:columns][ci]
+        begin
+          value = @catalog_engine.send(:from_storage_value, 'interval', v)
+          return @catalog_engine.send(:storage_value, 'interval', @catalog_engine.send(:assign, value, column.merge(nullable: true))) == v
+        rescue Error
+          return false
+        end
+      end
+      value_typmod_fixed?(c[:type], c, v)
+    end
+
+    def value_typmod_fixed?(type, c, v)
+      return true if v.nil?
+      if (elem = @codec.array_elem(type))
+        elems = v.is_a?(Hash) ? v[:elements] : v
+        return elems.all? { |e| value_typmod_fixed?(elem, c, e) }
+      end
+      if (fields = @codec.composite_fields(type))
+        return fields.each_with_index.all? { |f, i| value_typmod_fixed?(f[:type], f, v[i]) }
+      end
+
+      case type
       when 'text'
         c[:varchar_len].nil? || c[:varchar_len].zero? || v.length <= c[:varchar_len]
+      when 'bpchar'
+        # a char(n) value is exactly n characters (the coercion pads or cuts — bpchar.md §8)
+        c[:varchar_len].nil? || c[:varchar_len].zero? || v.length == c[:varchar_len]
       when 'decimal'
         return true if c[:precision].nil?
 
-        m = v.match(/\A-?(\d+)(?:\.(\d+))?\z/) or return false
-        int_digits = m[1].sub(/\A0+/, '').size
-        (m[2] || '').size == c[:scale] && int_digits <= c[:precision] - c[:scale]
+        m = v.to_s.match(/\A-?(\d+)(?:\.(\d+))?\z/) or return false
+        # the display scale is max(s, 0); a negative scale's integer is a multiple of 10^|s|; the
+        # unscaled integer is below 10^p in magnitude (decimal.md §2)
+        s = c[:scale] || 0
+        frac = m[2] || ''
+        return false unless frac.size == [s, 0].max
+
+        u = (m[1] + frac).to_i
+        if s.negative?
+          u, r = u.divmod(10**-s)
+          return false unless r.zero?
+        end
+        u < 10**c[:precision]
       when 'timestamp', 'timestamptz'
         p = c[:temporal]&.dig(:precision)
         return true if p.nil? || v >= 2**63 - 1 || v <= -(2**63)
@@ -588,16 +627,10 @@ module JedNative
         half = unit / 2
         rounded = v >= 0 ? (v + half) / unit * unit : -((-v + half) / unit * unit)
         rounded == v
-      when 'interval'
-        return true unless c[:temporal] && table
-
-        column = table[:columns][ci]
-        begin
-          value = @catalog_engine.send(:from_storage_value, 'interval', v)
-          @catalog_engine.send(:storage_value, 'interval', @catalog_engine.send(:assign, value, column.merge(nullable: true))) == v
-        rescue Error
-          false
-        end
+      when 'time'
+        # a time(p) value is a multiple of 10^(6-p) µs (time.md §4)
+        p = c[:temporal]&.dig(:precision)
+        p.nil? || (v % 10**(6 - p)).zero?
       else
         true
       end
