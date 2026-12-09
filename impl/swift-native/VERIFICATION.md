@@ -27,7 +27,7 @@ platforms remain unverified.
 | Saved simulations (`swift-native:sim:regress`) | **26/26 traces** pass. |
 | Concurrency, examples, integrity CLI smoke, stress | Pass: 3 schedule tests; examples; 76 frozen integrity reports + 11 boundary probes; 5 core/storage stress runs, 20,000 snapshot checks. |
 | Codegen (`swift-native:codegen --check`) | Passes at `6788ec9b6`. |
-| Generated sweep (`swift-native:sim:sweep`, 22 profiles × seeds 1–8) | 176 traces, 459 transcript comparisons, 6,716 independently checked images; **23 failures, all from `spec/fileformat/verify.rb`** (9 "a non-spillable type was stored external", 6 `key not found: "flag"`, 5 statistics term-eligibility mismatches, 3 checker exits with no message). The images are byte-identical to the supported cores' images, which the checker rejects the same way: a spec checker gap, not a Swift difference. The gate stays red until the checker is updated. |
+| Generated sweep (`swift-native:sim:sweep`, 22 profiles × seeds 1–8, release) | 176 traces, 459 transcript comparisons, 6,716 independently checked images, **0 failures**, with verify.rb pinned at 76a4aa37e. The earlier 23 failures were a spec checker gap (spilled containers, host-column statistics, GIN term eligibility) that Go's identical images also hit; 76a4aa37e fixed the checker. |
 
 Known residuals: upsert and table rewrite resolve a kept overflow chain eagerly where Go defers it
 (no observable: page numbers, bytes and cost agree), and the encrypted process scenario names

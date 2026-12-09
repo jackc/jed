@@ -43,10 +43,10 @@ generated simulation sweep against Go, Rust and TS then found, and these commits
   retention; DISTINCT ON over a generalized bound buffering scan output.
 
 Residual, unported or blocked: the upsert and table-rewrite paths resolve a kept chain eagerly
-(unmetered) where Go defers it — page numbers, bytes and cost agree. `spec/fileformat/verify.rb`
-rejects 23 generated images (9 "a non-spillable type was stored external", 6 `key not found:
-"flag"`, 5 statistics term-eligibility mismatches, 3 checker exits with no message) that Go's byte-identical images fail the same way: a spec checker gap
-that keeps `swift-native:sim:sweep` red. The encrypted process scenario names backup forms
+(unmetered) where Go defers it — page numbers, bytes and cost agree. The 23 generated images
+`spec/fileformat/verify.rb` used to reject (Go's byte-identical images failed the same way) were a
+checker gap, fixed on master at 76a4aa37e; the sweep pins that verify.rb revision
+(`SOURCE_REVISIONS` in `Tools/simulation_sweep.rb`) and passes with 0 failures. The encrypted process scenario names backup forms
 `pages` and `compact`, which the spec does not define; the Swift actor follows the supported
 actors (anything but `page_identical` is compacted).
 

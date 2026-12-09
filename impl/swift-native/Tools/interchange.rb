@@ -16,7 +16,7 @@ module SwiftInterchange
   KEY = "4a" * 32
   PASS = "Jed interchange test passphrase — 2026".unpack1("H*")
   CHECKERS = {
-    "verify.rb" => "8a03a47b632754a8fc5c5db2b2e14db33a5d5ab6973486012d2911e5e0926bc5",
+    "verify.rb" => "6d9d1045f82c8b3d1e34489cab738c0caa04015d4ef77a21ebc5ed3a19506eba",
     "lz4.rb" => "c4eb2a3fd9fe6d455d83351deb6512f8277661f1b6c3e287125e65417663e609",
     "xaes.rb" => "aeebcb1541f0c3312006852ec0928ce2aef0fa50fce328bc0b8bbde24b7d1882",
     "expr.rb" => "ec1403a32543a02c3195d3e87c9244017eda9717b339ffd41c8be8471a8015b1"
