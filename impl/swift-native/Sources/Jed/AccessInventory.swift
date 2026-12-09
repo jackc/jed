@@ -211,7 +211,7 @@ internal enum AccessInventory {
     static func resolve(table: CatalogTable, store: TableStore, snapshot: DomainSnapshot, domain: SQLText,
                         predicate: ResolvedExpression?, base: BaseScanPlan, settings: SessionSettings,
                         context: ExpressionContext, orderOnly: [ResolvedOrderTerm] = [],
-                        forJoin: Bool = false, allowOuter: Bool = false) throws -> [ScanCandidate] {
+                        forJoin: Bool = false, allowOuter: Bool = false, subqueryOperands: Bool = false) throws -> [ScanCandidate] {
         let unkeyed = BaseScanPlan(predicate: predicate, keys: [], types: store.tree.types)
         func candidate(_ path: ScanCandidate.Path) -> ScanCandidate {
             ScanCandidate(path: path, table: table, store: store, snapshot: snapshot, predicate: predicate, check: unkeyed)
@@ -251,7 +251,7 @@ internal enum AccessInventory {
         for index in table.indexes.filter({ $0.kind == 2 }).sorted(by: { $0.name < $1.name }) {
             guard let tree = snapshot.gistTrees[index.name],
                   let plan = GistScanPlan.resolve(index: index, tree: tree, predicate: predicate,
-                    types: store.tree.types, allowOuter: allowOuter) else { continue }
+                    types: store.tree.types, allowOuter: allowOuter, subqueryOperands: subqueryOperands) else { continue }
             do {
                 try CatalogEnvironment.checkIndex(index, table: table, image: snapshot.catalog, environment: settings.environment,
                     borrowedTypes: snapshot.types, rowTypes: store.tree.types)
@@ -261,7 +261,7 @@ internal enum AccessInventory {
         for index in table.indexes.filter({ $0.kind == 1 }).sorted(by: { $0.name < $1.name }) {
             guard let tree = snapshot.indexes[index.name],
                   let plan = GinScanPlan.resolve(index: index, store: tree, predicate: predicate, types: store.tree.types,
-                    allowOuter: allowOuter) else { continue }
+                    allowOuter: allowOuter, subqueryOperands: subqueryOperands) else { continue }
             do {
                 try CatalogEnvironment.checkIndex(index, table: table, image: snapshot.catalog, environment: settings.environment,
                     borrowedTypes: snapshot.types, rowTypes: store.tree.types)

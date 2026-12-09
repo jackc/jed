@@ -24,7 +24,7 @@ internal final class CompoundQueryExecution {
     }
     private func collect(_ plan: SelectPlan) throws -> [[SQLValue]] {
         var current = compound.context(from: context)
-        current.eagerSubqueries = true
+        current.enterBlock()
         let execution = SelectExecution(plan: plan, context: current)
         defer { execution.close() }
         var result: [[SQLValue]] = []

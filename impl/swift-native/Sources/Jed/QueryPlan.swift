@@ -601,10 +601,11 @@ internal final class SelectExecution {
     }
     private func initializeSubqueries() throws {
         if !initializedSubqueries {
-            if context.eagerSubqueries {
+            // A WITH or set-operation body sets up its own blocks.
+            if context.eagerSubqueries, plan.withQuery == nil, plan.compound == nil {
                 try context.profile(plan.profileIdentity, .folded) {
                     if preparedRequirements?.needsEagerSubqueryPreparation ?? true {
-                        try context.subqueries.prepare(plan.foldExpressions, context: context)
+                        try context.subqueries.prepare(plan.predicate.map { [$0] } ?? [], context: context)
                     }
                 }
             }

@@ -12,7 +12,7 @@ extension MutationExecutor.MutationPreparation {
         } else {
             candidates = try AccessInventory.resolve(table: relation.table, store: relation.store,
                 snapshot: read, domain: settings.targetDomain, predicate: accessPredicate, base: scan,
-                settings: settings, context: context)
+                settings: settings, context: context, subqueryOperands: true)
             if let cache = accessCache {
                 cache.inventory = candidates.map { PreparedAccessPlan($0, domain: settings.targetDomain) }
                 cache.unkeyed = BaseScanPlan(predicate: accessPredicate, keys: [], types: relation.store.tree.types)

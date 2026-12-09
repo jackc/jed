@@ -206,6 +206,8 @@ internal final class GroupedSelectExecution {
             for index in group.states.indices { try group.ordering[index]?.fold(into: group.states[index]) }
             var row = Array(repeating: SQLValue.null, count: aggregate.layoutWidth)
             for (index, value) in zip(aggregate.keyColumns, group.keys) { row[index] = value }
+            // A direct argument's subquery runs on first use, charged to the statement.
+            try context.subqueries.foldReached(aggregate.calls.flatMap(\.direct), context: context)
             let directContext = unmeteredGroup(row)
             let results = try group.states.indices.map { index in
                 let direct = try aggregate.calls[index].direct.map { try directContext.evaluate($0) }

@@ -372,9 +372,20 @@ internal enum FunctionResolver {
         if case .constant(.integer(let value)) = argument.node { return target.admits(value) }
         return false
     }
-    static func isConstant(_ expression: ResolvedExpression) -> Bool {
+    /// With `subqueries`, an uncorrelated subquery that has run (or will run
+    /// once for the statement) is one value, as Go's marked initplan is: a
+    /// membership one is constant when its left operand is. An UPDATE /
+    /// DELETE marks them before choosing its access path; execution marks
+    /// them outside a nested WITH (cost.md "Subqueries").
+    static func isConstant(_ expression: ResolvedExpression) -> Bool { isConstant(expression, subqueries: false) }
+    static func isConstant(_ expression: ResolvedExpression, subqueries: Bool) -> Bool {
+        func isConstant(_ expression: ResolvedExpression) -> Bool { FunctionResolver.isConstant(expression, subqueries: subqueries) }
         switch expression.node {
         case .constant, .parameter: return true
+        case .subquery(let query):
+            guard subqueries, !query.correlated else { return false }
+            if case .membership(_, _, _, _, let operand) = query.kind { return isConstant(operand) }
+            return true
         case .json(let expression): return expression.isConstant
         case .pattern(let pattern): return pattern.isConstant
         case .cast(let child, _, _), .convert(let child, _), .unary(_, let child), .isNull(let child, _), .field(let child, _): return isConstant(child)

@@ -129,6 +129,12 @@ internal struct ExpressionContext {
         var errorDetail: ErrorDetail?
         var planningProbe: PlanningProbe?
         var eagerSubqueries: Bool
+        /// Inside a query block other than the statement's own (a subquery,
+        /// derived, CTE or set-operation body).
+        var nestedBlock = false
+        /// Inside a nested WITH node: no uncorrelated subquery folds there
+        /// (cost.md §3 "Where an uncorrelated subquery is not folded").
+        var nestedWith = false
         init(scalar: ScalarCasts.Context, functions: ScalarFunctions.Environment, sequences: SequenceExecution?, patterns: PatternExecution, subqueries: SubqueryExecution, ctes: CTEExecution?, writeScope: StatementWriteScope?, executionProfile: ExecutionProfile?, spill: SpillConfig?, errorDetail: ErrorDetail?, planningProbe: PlanningProbe?, eagerSubqueries: Bool) {
             self.scalar = scalar
             self.functions = functions
@@ -144,7 +150,9 @@ internal struct ExpressionContext {
             self.eagerSubqueries = eagerSubqueries
         }
         func copy() -> Storage {
-            Storage(scalar: scalar, functions: functions, sequences: sequences, patterns: patterns, subqueries: subqueries, ctes: ctes, writeScope: writeScope, executionProfile: executionProfile, spill: spill, errorDetail: errorDetail, planningProbe: planningProbe, eagerSubqueries: eagerSubqueries)
+            let copy = Storage(scalar: scalar, functions: functions, sequences: sequences, patterns: patterns, subqueries: subqueries, ctes: ctes, writeScope: writeScope, executionProfile: executionProfile, spill: spill, errorDetail: errorDetail, planningProbe: planningProbe, eagerSubqueries: eagerSubqueries)
+            copy.nestedBlock = nestedBlock; copy.nestedWith = nestedWith
+            return copy
         }
     }
     private var storage: Storage
@@ -195,6 +203,17 @@ internal struct ExpressionContext {
         get { storage.planningProbe }
         _modify { unique(); yield &storage.planningProbe }
     }
+    var nestedBlock: Bool {
+        get { storage.nestedBlock }
+        _modify { unique(); yield &storage.nestedBlock }
+    }
+    var nestedWith: Bool {
+        get { storage.nestedWith }
+        _modify { unique(); yield &storage.nestedWith }
+    }
+    /// Entering a nested query block: uncorrelated subqueries fold once for
+    /// the statement unless inside a nested WITH node.
+    mutating func enterBlock() { nestedBlock = true; eagerSubqueries = !nestedWith }
     // Derived/CTE bodies execute surviving subqueries at expression evaluation.
     var eagerSubqueries: Bool {
         get { storage.eagerSubqueries }
@@ -233,7 +252,8 @@ internal struct ExpressionContext {
                 return try matches(right)
             }
         }
-        if case .boolean(true) = try evaluate(expression) { return true }
+        let value = try evaluate(expression)
+        if case .boolean(true) = value { return true }
         return false
     }
 
@@ -298,7 +318,7 @@ internal struct ExpressionContext {
         case .cast(let source, let target, let mode):
             let value = try evaluate(source)
             guard let sourceType = source.type else { return .null }
-            return try ContainerCasts.cast(value, from: sourceType, to: target, mode: mode, context: scalar, growth: !FunctionResolver.isConstant(source))
+            return try ContainerCasts.cast(value, from: sourceType, to: target, mode: mode, context: scalar, growth: !FunctionResolver.isConstant(source, subqueries: eagerSubqueries))
         case .unary(let op, let source):
             let value = try evaluate(source)
             if value.isNull { return .null }
@@ -401,7 +421,7 @@ internal struct ExpressionContext {
             return try Self.integerArithmetic(code, x, y, width: width)
         }
         return try arithmetic(op, a, b, type: operandType,
-            constant: FunctionResolver.isConstant(left) && FunctionResolver.isConstant(right))
+            constant: FunctionResolver.isConstant(left, subqueries: eagerSubqueries) && FunctionResolver.isConstant(right, subqueries: eagerSubqueries))
     }
 
     /// The integer arm of `arithmetic`, dispatched by operator code. Integer
@@ -478,7 +498,7 @@ internal struct ExpressionContext {
             return .composite(try fields.map(evaluate))
         case .array(let sources, let nested):
             return try ArrayFunctions.construct(sources.map(evaluate), nested: nested,
-                                                constant: sources.allSatisfy(FunctionResolver.isConstant), meter: meter)
+                                                constant: sources.allSatisfy { FunctionResolver.isConstant($0, subqueries: eagerSubqueries) }, meter: meter)
         case .subscriptValue(let source, let subscripts):
             let value = try evaluate(source)
             // Only a NULL array skips its subscripts.

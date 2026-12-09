@@ -549,7 +549,7 @@ internal final class RelationExecution {
         current.executionProfile = profile
         // An uncorrelated subquery in a derived or LATERAL body folds once per
         // statement, on first use (cost.md §3 "Subqueries").
-        current.eagerSubqueries = true
+        current.enterBlock()
         if lateral {
             current.outerRows = [context.column] + context.outerRows
             current.encloseHostBatchRow(from: context)

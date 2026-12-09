@@ -9,7 +9,7 @@ internal struct GinPredicate {
     let isArrayEquality: Bool
 
     static func match(_ expression: ResolvedExpression, columns: [Int], types: [TypeDescriptor],
-                      allowOuter: Bool = false) -> GinPredicate? {
+                      allowOuter: Bool = false, subqueryOperands: Bool = false) -> GinPredicate? {
         func column(_ expression: ResolvedExpression) -> Int? {
             if case .column(let ordinal) = expression.node, columns.contains(ordinal), types.indices.contains(ordinal) { return ordinal }
             return nil
@@ -19,7 +19,7 @@ internal struct GinPredicate {
             // sibling expressions remain residual, even when row independent
             // after binding that particular outer row.
             if allowOuter { if case .outerColumn = expression.node { return true }; return false }
-            return FunctionResolver.isConstant(expression)
+            return FunctionResolver.isConstant(expression, subqueries: subqueryOperands)
         }
         func result(_ key: ResolvedExpression, _ value: ResolvedExpression, operation: String, member: Bool = false) -> GinPredicate? {
             guard let ordinal = column(key), source(value), let opclass = try? GinOpclass(type: types[ordinal]) else { return nil }
@@ -100,6 +100,9 @@ internal struct GinPredicate {
         unmetered.outerRows = context.outerRows
         unmetered.functions = context.functions
         unmetered.collatedKey = context.collatedKey
+        // A subquery in the operand first runs here, charged to the statement.
+        try context.subqueries.foldReached([operand], context: context)
+        unmetered.subqueries = context.subqueries
         return try extracted(unmetered.evaluate(operand))
     }
 }
@@ -113,14 +116,14 @@ internal struct GinScanPlan {
     var columns: [Int] { index.keys.compactMap { if case .column(let ordinal) = $0 { return ordinal }; return nil } }
 
     static func resolve(index: CatalogIndex, store: TableStore, predicate: ResolvedExpression?,
-                        types: [TypeDescriptor], allowOuter: Bool = false) -> GinScanPlan? {
+                        types: [TypeDescriptor], allowOuter: Bool = false, subqueryOperands: Bool = false) -> GinScanPlan? {
         guard index.kind == 1, let predicate else { return nil }
         let columns = index.keys.compactMap { if case .column(let ordinal) = $0 { return ordinal }; return nil }
         guard columns.count == index.keys.count else { return nil }
         let conjuncts = QueryEstimate.conjuncts(predicate)
         for ordinal in columns.indices {
             for conjunct in conjuncts {
-                if let arm = GinPredicate.match(conjunct, columns: [columns[ordinal]], types: types, allowOuter: allowOuter) {
+                if let arm = GinPredicate.match(conjunct, columns: [columns[ordinal]], types: types, allowOuter: allowOuter, subqueryOperands: subqueryOperands) {
                     return GinScanPlan(index: index, store: store, column: columns[ordinal], keyOrdinal: ordinal, arms: [arm])
                 }
             }
@@ -137,7 +140,7 @@ internal struct GinScanPlan {
                 var arms: [GinPredicate] = []
                 for disjunct in disjuncts {
                     let matched = QueryEstimate.conjuncts(disjunct).compactMap {
-                        GinPredicate.match($0, columns: [columns[ordinal]], types: types)
+                        GinPredicate.match($0, columns: [columns[ordinal]], types: types, subqueryOperands: subqueryOperands)
                     }.first
                     guard let matched else { arms = []; break }
                     arms.append(matched)

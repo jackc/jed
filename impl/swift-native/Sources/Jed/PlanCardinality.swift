@@ -44,7 +44,7 @@ internal struct PlanCardinality {
         guard case .binary(let op, let a, let b, let type) = expression.node,
               ["=", "<>", "!=", "<", "<=", ">", ">="].contains(op) else { return nil }
         func source(_ expression: ResolvedExpression) -> Bool {
-            switch expression.node { case .constant, .parameter, .outerColumn, .subquery: true; case .convert(let value, _): source(value); default: false }
+            switch expression.node { case .constant, .parameter, .outerColumn: true; case .convert(let value, _): source(value); default: false }
         }
         if let slot = column(a), source(b) { return Comparison(slot: slot, operation: op, value: b, type: type) }
         if let slot = column(b), source(a) {

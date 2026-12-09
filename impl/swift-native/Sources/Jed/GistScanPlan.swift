@@ -20,7 +20,7 @@ internal struct GistScanPlan {
     var usesOuter: Bool { if case .outerColumn = Self.representationOperand(operand).node { return true }; return false }
 
     static func resolve(index: CatalogIndex, tree: GistTree, predicate: ResolvedExpression?,
-                        types: [TypeDescriptor], allowOuter: Bool = false) -> GistScanPlan? {
+                        types: [TypeDescriptor], allowOuter: Bool = false, subqueryOperands: Bool = false) -> GistScanPlan? {
         guard index.kind == 2, index.predicate == nil, index.keys.count == 1,
               case .column(let column) = index.keys[0], types.indices.contains(column),
               let opclass = try? GistOpclass(type: types[column]) else { return nil }
@@ -29,7 +29,7 @@ internal struct GistScanPlan {
         }
         func isSource(_ expression: ResolvedExpression) -> Bool {
             if allowOuter { if case .outerColumn = representationOperand(expression).node { return true }; return false }
-            return FunctionResolver.isConstant(expression)
+            return FunctionResolver.isConstant(expression, subqueries: subqueryOperands)
         }
         func result(_ source: ResolvedExpression, _ strategy: GistStrategy) -> GistScanPlan? {
             guard isSource(source) else { return nil }
@@ -61,6 +61,8 @@ internal struct GistScanPlan {
         unmetered.outerRows = context.outerRows
         unmetered.functions = context.functions
         unmetered.collatedKey = context.collatedKey
+        try context.subqueries.foldReached([operand], context: context)
+        unmetered.subqueries = context.subqueries
         let value = try unmetered.evaluate(operand)
         // A wider integer probe outside the key type cannot equal any row.
         // Do not narrow it with a value cast (or wrap its key bytes).

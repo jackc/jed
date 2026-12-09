@@ -510,7 +510,7 @@ final class SQLCorpusRunner {
     }
     private static func list(_ text: String) -> [String] { text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } }
     private static func preview(_ values: [String]) -> String {
-        let items = values.prefix(12).map { String($0.prefix(100)) }
+        let items = values.prefix(Int(ProcessInfo.processInfo.environment["JED_SWIFT_CELLS"] ?? "12") ?? 12).map { String($0.prefix(100)) }
         return "\(items)\(values.count > 12 ? " (\(values.count) cells)" : "")"
     }
     static func match(_ expected: [String], _ actual: [String], tags: [UInt8], sort: SQLCorpusFile.Sort) -> Bool {

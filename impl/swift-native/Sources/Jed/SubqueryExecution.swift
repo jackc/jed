@@ -14,12 +14,42 @@ internal final class SubqueryExecution {
 
     func values(_ query: ResolvedSubquery) -> [[SQLValue]]? { folded[ObjectIdentifier(query)]?.rows }
 
+    /// The key-bound sources among `predicate`'s roots: an uncorrelated
+    /// `col IN / = ANY (SELECT …)` reached through AND / OR alone. These run
+    /// when their block is set up; every other uncorrelated subquery runs on
+    /// first use (grammar.md §26, cost.md §3).
+    static func keyBound(_ predicates: [ResolvedExpression]) -> [ResolvedExpression] {
+        var pending = Array(predicates.reversed()), result: [ResolvedExpression] = []
+        while let expression = pending.popLast() {
+            switch expression.node {
+            case .binary("and", let a, let b, _), .binary("or", let a, let b, _): pending.append(b); pending.append(a)
+            case .subquery(let query):
+                if !query.correlated, query.rowArity == nil, case .membership("=", false, false, _, let operand) = query.kind {
+                    var inner = operand
+                    while case .convert(let value, _) = inner.node { inner = value }
+                    if case .column = inner.node { result.append(expression) }
+                }
+            default: break
+            }
+        }
+        return result
+    }
+    /// Block setup runs only the key-bound sources; every other uncorrelated
+    /// subquery runs on first use (an initplan, grammar.md §26).
     func prepare(_ expressions: [ResolvedExpression], context: ExpressionContext) throws {
+        try fold(Self.keyBound(expressions), context: context)
+    }
+    /// Fold every uncorrelated subquery the expressions reach, against the
+    /// caller's (statement) meter — for a site that then evaluates them with
+    /// an unmetered scratch meter (an ordered-set direct argument).
+    func foldReached(_ expressions: [ResolvedExpression], context: ExpressionContext) throws {
+        guard context.eagerSubqueries else { return }
+        try fold(expressions, context: context)
+    }
+    private func fold(_ expressions: [ResolvedExpression], context: ExpressionContext) throws {
         var pending = Array(expressions.reversed())
         while let expression = pending.popLast() {
             if case .subquery(let query) = expression.node {
-                if let operand = query.operand { try prepare([operand], context: context) }
-                try prepare(query.plan.foldExpressions, context: context)
                 if !query.correlated, folded[ObjectIdentifier(query)] == nil {
                     let result = try execute(query, context: context)
                     if case .scalar = query.kind, result.rows.count > 1 { throw JedError("21000", "more than one row returned by a subquery used as an expression") }
@@ -41,9 +71,9 @@ internal final class SubqueryExecution {
         }
         current.outerRows = [context.column] + context.outerRows
         current.encloseHostBatchRow(from: context)
-        // The owning fold already visited this subplan. Runtime-only bodies do
-        // not acquire a new eager fold when entered from an expression.
-        current.eagerSubqueries = false
+        // A nested uncorrelated subquery folds once for the statement, on
+        // first use, even when this body runs per outer row.
+        current.enterBlock()
         current.patterns = PatternExecution()
         StatementServices(settings: query.settings, meter: current.meter).install(into: &current)
         var plan = query.plan
@@ -75,7 +105,7 @@ internal final class SubqueryExecution {
             if folded[ObjectIdentifier(query)] == nil {
                 // Standalone expression callers also use the same once-only
                 // machinery; query drivers eagerly prepare before their scan.
-                try prepare([ResolvedExpression(type: query.type, node: .subquery(query), position: 0)], context: context)
+                try fold([ResolvedExpression(type: query.type, node: .subquery(query), position: 0)], context: context)
             }
             result = folded[ObjectIdentifier(query)]!
         }

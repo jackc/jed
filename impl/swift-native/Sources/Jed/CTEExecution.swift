@@ -16,11 +16,13 @@ internal final class CTEExecution {
     }
     func bodyContext() -> ExpressionContext {
         var current = context; current.ctes = self; current.subqueries = SubqueryExecution()
+        // Any WITH but the statement's own leading one is a nested WITH node.
+        if context.nestedBlock || context.nestedWith { current.nestedWith = true; current.eagerSubqueries = false }
         return current
     }
     func bindingContext(_ binding: CTEBinding, meter: CostMeter? = nil) -> ExpressionContext {
         var current = bodyContext(); current.patterns = PatternExecution()
-        current.eagerSubqueries = true
+        current.enterBlock()
         if let meter {
             current.meter = meter; current.scalar.meter = meter
             current.sequences?.install(into: &current)
