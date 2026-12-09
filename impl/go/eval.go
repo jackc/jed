@@ -5858,7 +5858,7 @@ func (e *rExpr) evalHostFunc(row storedRow, env *evalEnv, m *costMeter) (Value, 
 		}
 		sc := env.callScratch()
 		sc.ctx.bindFunc(hf, env.exec, env.rng, m, e.hostColl, false)
-		out, err = hf.callOneIn(&sc.ctx, sc, args)
+		out, err = hf.callOneIn(&sc.ctx, sc, args, e.hostArgs)
 	}
 	if err != nil {
 		return Value{}, err
@@ -5870,6 +5870,11 @@ func (e *rExpr) evalHostFunc(row storedRow, env *evalEnv, m *costMeter) (Value, 
 	// host owns its consequences, but a wrong-typed value must never reach jed's codecs /
 	// comparators): the returned value must be NULL or match the declared result type, and a host
 	// value is bound to the declared type's entry.
+	if e.hostRes != nil {
+		// A generic function's result is checked against the type its call's binding decided
+		// (extensibility.md §4.2.6), its integer widths included.
+		return checkGenericResult(hf, out, *e.hostRes)
+	}
 	if out, err = hf.checkResult(out); err != nil {
 		return Value{}, err
 	}

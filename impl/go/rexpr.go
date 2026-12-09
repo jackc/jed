@@ -1513,9 +1513,14 @@ type rExpr struct {
 	// reHostFunc with hostOp: the registered operator, whose declared commutator, negator and
 	// selectivity class the planner and estimator read (builtin-registration.md §3.3 items 5, 6).
 	hostOperator *hostOperatorEntry
-	// reHostFunc: the function's declared argument types (shared with the registry entry), so a
-	// GiST match can check an operator's operand types without the registry.
+	// reHostFunc: the call's argument types — the function's declared ones (shared with the registry
+	// entry), or for a generic function the per-call types its binding decided (noSig where a value is
+	// not converted) — to which the arguments are converted before the kernel runs; a GiST match reads
+	// an operator's operand types here without the registry.
 	hostArgs []hostSigType
+	// reHostFunc of a generic function (extensibility.md §4.2.6): the result type the call's binding
+	// decided, against which the kernel's result is checked; nil for a concrete function.
+	hostRes *resolvedType
 	// reHostFunc: the call is a registered cast's, which is strict whatever its function declares
 	// (a NULL casts to NULL without a call).
 	hostCast bool

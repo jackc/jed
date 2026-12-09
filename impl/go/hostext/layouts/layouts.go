@@ -774,8 +774,9 @@ func componentOf(name string, args []string) string {
 // i64/ord64, i64/step64 and boolean/flag casts, the implicit label → text cast, the boolean →
 // decimal and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`,
 // `ord64 ^ ord64`, `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six
-// lane-kernel functions, the six aggregates, the seven context functions, and the twelve
-// engine-kernel functions with their four operators to b.
+// lane-kernel functions, the six aggregates, the seven context functions, the twelve
+// engine-kernel functions with their four operators, and the thirteen generic-signature functions
+// (signatureFunctions) to b.
 func Register(b *jed.EnvironmentBuilder) error {
 	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled} {
 		if err := b.RegisterType(t); err != nil {
@@ -896,5 +897,120 @@ func Register(b *jed.EnvironmentBuilder) error {
 			return err
 		}
 	}
+	for _, f := range signatureFunctions() {
+		hf := jed.NewHostFunction(f.name, f.args, f.result, f.kernel).
+			WithVolatility(jed.VolatilityImmutable).
+			WithComponentID(componentOf(f.name, f.args))
+		if err := b.RegisterFunction(hf); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// signatureFunctions are the generic host functions (builtin-registration.md §3.1 items 1–2,
+// extensibility.md §4.2.6), registered last in this order: a family slot beside an exact overload
+// (fam_double), a promoted family result (fam_max), the polymorphic same, first_elem, pick,
+// append_to, range_lo, enum_text and enum_first, and the container fixed slots arr_total, span_len and
+// words.
+func signatureFunctions() []function {
+	var fs []function
+	add := func(name string, args []string, result string, k jed.HostKernel) {
+		fs = append(fs, function{name, args, result, k})
+	}
+	// Any integer width, the result of the argument's own width: 2n, out of the width's range 22003.
+	add("fam_double", []string{"family:integer"}, "same_as_input", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+		n := intArg(args[0])
+		if n > math.MaxInt64/2 || n < math.MinInt64/2 {
+			return jed.Value{}, &jed.EngineError{State: jed.NumericValueOutOfRange, Message: "bigint out of range"}
+		}
+		return jed.IntValue(2 * n), nil
+	})
+	// The exact i32 overload, which an i32 argument selects over the family slot.
+	add("fam_double", []string{"i32"}, "text", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+		return jed.TextValue("exact " + strconv.FormatInt(intArg(args[0]), 10)), nil
+	})
+	// The larger of two integers of any widths, as their promoted type.
+	add("fam_max", []string{"family:integer", "family:integer"}, "promoted", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+		return jed.IntValue(max(intArg(args[0]), intArg(args[1]))), nil
+	})
+	// The argument itself, of its own type.
+	add("same", []string{"anyelement"}, "anyelement", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+		return args[0], nil
+	})
+	// An array's first element (NULL for an empty array).
+	add("first_elem", []string{"anyarray"}, "anyelement", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+		var a jed.ArrayVal
+		if err := args[0].Scan(&a); err != nil || len(a.Elements) == 0 {
+			return jed.NullValue(), err
+		}
+		return a.Elements[0], nil
+	})
+	// The first argument, converted to the two arguments' common type.
+	add("pick", []string{"anycompatible", "anycompatible"}, "anycompatible", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+		return args[0], nil
+	})
+	// An array with one more element, all of their common type.
+	add("append_to", []string{"anycompatiblearray", "anycompatible"}, "anycompatiblearray", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+		var a jed.ArrayVal
+		if err := args[0].Scan(&a); err != nil {
+			return jed.Value{}, err
+		}
+		return jed.ArrayValue(append(append([]jed.Value(nil), a.Elements...), args[1])), nil
+	})
+	// A range's lower bound, of its subtype (NULL when unbounded below or empty).
+	add("range_lo", []string{"anyrange"}, "anyelement", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+		var r jed.RangeVal
+		if err := args[0].Scan(&r); err != nil || r.Lower == nil {
+			return jed.NullValue(), err
+		}
+		return *r.Lower, nil
+	})
+	// An enum value's label.
+	add("enum_text", []string{"anyenum"}, "text", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+		var s string
+		if err := args[0].Scan(&s); err != nil {
+			return jed.Value{}, err
+		}
+		return jed.TextValue(s), nil
+	})
+	// The first of two values of one enum type.
+	add("enum_first", []string{"anyenum", "anyenum"}, "anyenum", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+		return args[0], nil
+	})
+	// The sum of an i64 array's non-NULL elements (an i16[] or i32[] argument widens to it).
+	add("arr_total", []string{"i64[]"}, "i64", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+		var a jed.ArrayVal
+		if err := args[0].Scan(&a); err != nil {
+			return jed.Value{}, err
+		}
+		var total int64
+		for _, e := range a.Elements {
+			if !e.IsNull() {
+				total += intArg(e)
+			}
+		}
+		return jed.IntValue(total), nil
+	})
+	// An int8range's width (NULL when unbounded or empty).
+	add("span_len", []string{"int8range"}, "i64", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+		var r jed.RangeVal
+		if err := args[0].Scan(&r); err != nil || r.Lower == nil || r.Upper == nil {
+			return jed.NullValue(), err
+		}
+		return jed.IntValue(intArg(*r.Upper) - intArg(*r.Lower)), nil
+	})
+	// A text's space-separated words, a fixed text[] result.
+	add("words", []string{"text"}, "text[]", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+		var s string
+		if err := args[0].Scan(&s); err != nil {
+			return jed.Value{}, err
+		}
+		out := []jed.Value{}
+		for _, w := range strings.Fields(s) {
+			out = append(out, jed.TextValue(w))
+		}
+		return jed.ArrayValue(out), nil
+	})
+	return fs
 }

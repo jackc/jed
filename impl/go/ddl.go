@@ -150,6 +150,12 @@ func collectHostDeps(node *rExpr, reg *hostRegistry, requireImmutable bool, site
 			return newError(InvalidObjectDefinition,
 				"host function "+hostCallText(n, hf)+" used in "+site+" must declare a component identity")
 		}
+		if hf.generic() {
+			// A dependency records the function's exact signature by type codes (format.md v31), which
+			// a family, polymorphic or container slot has none of (extensibility.md §4.2.6).
+			return newError(FeatureNotSupported,
+				"host function "+hostCallText(n, hf)+" has a family, polymorphic or container signature and cannot be used in "+site)
+		}
 		for _, d := range *out {
 			if d.Name == hf.name && sameSig(d.ArgTypes, hf.argTypes) {
 				return nil // already recorded this signature

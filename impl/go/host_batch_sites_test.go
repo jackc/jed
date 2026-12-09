@@ -343,11 +343,11 @@ func TestHostCallPathAllocatesNothingPerCall(t *testing.T) {
 	} {
 		var sc hostCallScratch
 		args := []Value{IntValue(1), IntValue(2)}
-		if _, err := hf.callOneIn(&sc.ctx, &sc, args); err != nil { // the storage grows once
+		if _, err := hf.callOneIn(&sc.ctx, &sc, args, hf.argTypes); err != nil { // the storage grows once
 			t.Fatal(err)
 		}
 		allocs := testing.AllocsPerRun(100, func() {
-			out, err := hf.callOneIn(&sc.ctx, &sc, args)
+			out, err := hf.callOneIn(&sc.ctx, &sc, args, hf.argTypes)
 			if err != nil {
 				t.Fatal(err)
 			}

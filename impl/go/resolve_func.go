@@ -279,7 +279,8 @@ func pickUnknownCandidate(candidates [][]string, unknown []bool) int {
 }
 
 // pickHostUnknownCandidate is PostgreSQL's func_select_candidate unknown-position rule over host
-// candidates' declared types (host-types.md §6.2), with extra the slots of built-in candidates that
+// candidates' slots as (category, preferred) pairs (host-types.md §6.2; sigPairs for a concrete
+// candidate, slotPairs for a generic one), with extra the slots of built-in candidates that
 // take part too (a host operator's symbol's built-in rows, when every operand is unknown): at each
 // unknown position the category is S when any candidate's slot there is a string type, else the
 // one category every slot there shares (a conflict is ambiguous); candidates whose slot there is of
@@ -287,20 +288,11 @@ func pickUnknownCandidate(candidates [][]string, unknown []bool) int {
 // slot is not. It returns the index of the one host candidate left, or -1 when the call is
 // ambiguous (42725) — a built-in candidate left included, which jed's built-in resolution has
 // already declined.
-func pickHostUnknownCandidate(candidates [][]hostSigType, unknown []bool, extra [][]catPair) int {
+func pickHostUnknownCandidate(candidates [][]catPair, unknown []bool, extra [][]catPair) int {
 	if len(candidates) == 1 && len(extra) == 0 {
 		return 0
 	}
-	pairs := make([][]catPair, 0, len(candidates)+len(extra))
-	for _, c := range candidates {
-		row := make([]catPair, len(c))
-		for i, t := range c {
-			row[i].cat, row[i].pref = sigCategory(t)
-		}
-		pairs = append(pairs, row)
-	}
-	pairs = append(pairs, extra...)
-	k := pickCategoryCandidate(pairs, unknown)
+	k := pickCategoryCandidate(append(append([][]catPair(nil), candidates...), extra...), unknown)
 	if k >= len(candidates) {
 		return -1
 	}
@@ -4628,11 +4620,15 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 // function's unknown arguments then adopt their slots' types. ok=false when no host function matches.
 func resolveHostLiteralCall(s *scope, fc *funcCallExpr, cands []int, rargs []*rExpr, tys []resolvedType, literals []bool, op bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
 	reg := hostRegistryOf(s)
-	id, ok, err := matchHostLiteral(s, fc, cands, func(id int) []hostSigType { return reg.function(id).argTypes }, rargs, tys, literals, op, ag, params)
+	id, gen, ok, err := matchHostLiteral(s, fc, cands, func(id int) []hostSigType { return reg.function(id).argTypes }, reg.genericFunction, rargs, tys, literals, op, ag, params)
 	if err != nil || !ok {
 		return nil, resolvedType{}, false, err
 	}
 	noteHostCall(params, reg, id)
+	if gen != nil {
+		r, t := genericHostCallNode(reg, id, fc.Name, rargs, gen.sigs, gen.result)
+		return r, t, true, nil
+	}
 	r, t := hostCallNode(reg, id, fc.Name, rargs, op)
 	return r, t, true, nil
 }
@@ -4641,19 +4637,73 @@ func resolveHostLiteralCall(s *scope, fc *funcCallExpr, cands []int, rargs []*rE
 // aggregate's (extensibility.md §4.2.3), so one matcher serves both.
 type hostSigsOf func(id int) []hostSigType
 
+// hostGenericOf reads host candidate id's generic function (extensibility.md §4.2.6), or nil for a
+// concrete one; a nil hostGenericOf (the host aggregates) has none.
+type hostGenericOf func(id int) *hostFuncEntry
+
+// genericFunction is hostGenericOf over the registry's functions.
+func (r *hostRegistry) genericFunction(id int) *hostFuncEntry {
+	if f := r.function(id); f.generic() {
+		return f
+	}
+	return nil
+}
+
+// genericCall is a chosen generic candidate's per-call types: the types its arguments convert to and
+// its result type (adoptGeneric).
+type genericCall struct {
+	sigs   []hostSigType
+	result resolvedType
+}
+
+// callArgs is the call's arguments as a generic binding reads them.
+func callArgs(fc *funcCallExpr, srcs []argSource, tys []resolvedType) []callArg {
+	literals := bareStringLiterals(fc.Args)
+	out := make([]callArg, len(tys))
+	for i := range tys {
+		out[i] = callArg{src: srcs[i], ty: tys[i], literal: literals != nil && literals[i]}
+	}
+	return out
+}
+
 // matchHostLiteral is resolveHostLiteralCall's matching over candidates whose argument types sigOf
-// reads: the chosen candidate, its unknown arguments adopted into rargs. ok=false when none matches.
-func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf, rargs []*rExpr, tys []resolvedType, literals []bool, op bool, ag *aggCtx, params *paramTypes) (int, bool, error) {
+// reads (and generic functions genOf reads): the chosen candidate, its unknown arguments adopted into
+// rargs, and for a generic one its per-call types. ok=false when none matches.
+func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf, genOf hostGenericOf, rargs []*rExpr, tys []resolvedType, literals []bool, op bool, ag *aggCtx, params *paramTypes) (int, *genericCall, bool, error) {
 	name := fc.Name
+	reg := hostRegistryOf(s)
 	unknown := make([]bool, len(fc.Args))
 	for i := range fc.Args {
 		unknown[i] = literals[i] || tys[i].kind == rtNull
 	}
+	var cargs []callArg
 	var ids []int
-	var slots [][]hostSigType
+	var pairs [][]catPair
+	var exact []int
+	var gens []genericBinding
+	var genIDs []int
 	for _, id := range cands {
+		if fn := genericOf(genOf, id); fn != nil {
+			if cargs == nil {
+				srcs := make([]argSource, len(fc.Args))
+				for i, a := range fc.Args {
+					srcs[i] = argSourceOf(a, tys[i])
+				}
+				cargs = callArgs(fc, srcs, tys)
+			}
+			b, ok := bindGeneric(reg, fn, cargs, true)
+			if !ok {
+				continue
+			}
+			gens, genIDs = append(gens, b), append(genIDs, id)
+			ids = append(ids, id)
+			pairs = append(pairs, slotPairs(fn.slots))
+			exact = append(exact, b.exact)
+			continue
+		}
 		argTypes := sigOf(id)
 		match := true
+		n := 0
 		for i, slot := range argTypes {
 			switch {
 			case literals[i]:
@@ -4663,6 +4713,7 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 			default:
 				sig, ok := sigOfResolved(tys[i])
 				match = ok && sig.equal(slot)
+				n++
 			}
 			if !match {
 				break
@@ -4670,11 +4721,15 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 		}
 		if match {
 			ids = append(ids, id)
-			slots = append(slots, argTypes)
+			pairs = append(pairs, sigPairs(argTypes))
+			exact = append(exact, n)
 		}
 	}
 	if len(ids) == 0 {
-		return 0, false, nil
+		return 0, nil, false, nil
+	}
+	if len(gens) > 0 {
+		ids, pairs = mostExact(ids, pairs, exact)
 	}
 	// A host operator with every operand unknown-typed weighs the symbol's built-in operators too,
 	// as PostgreSQL's candidate set holds them.
@@ -4682,21 +4737,65 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 	if op && !slices.Contains(unknown, false) {
 		extra = builtinOperatorSlots(name)
 	}
-	k := pickHostUnknownCandidate(slots, unknown, extra)
+	k := pickHostUnknownCandidate(pairs, unknown, extra)
 	if k < 0 {
-		return 0, false, ambiguousFuncOverload(name)
+		return 0, nil, false, ambiguousFuncOverload(name)
 	}
 	id := ids[k]
+	if g := slices.Index(genIDs, id); g >= 0 {
+		_, sigs, result, err := adoptGeneric(s, fc, genOf(id), gens[g], cargs, rargs, tys, ag, params)
+		if err != nil {
+			return 0, nil, false, err
+		}
+		return id, &genericCall{sigs: sigs, result: result}, true, nil
+	}
 	for i, slot := range sigOf(id) {
 		if !unknown[i] {
 			continue
 		}
 		// The literal becomes the input of its slot's type (22P02 on malformed input).
 		if _, err := adoptHostSlot(s, *fc.Args[i], literals[i], slot, &rargs[i], ag, params); err != nil {
-			return 0, false, err
+			return 0, nil, false, err
 		}
 	}
-	return id, true, nil
+	return id, nil, true, nil
+}
+
+// genericOf is genOf(id), nil when genOf is nil.
+func genericOf(genOf hostGenericOf, id int) *hostFuncEntry {
+	if genOf == nil {
+		return nil
+	}
+	return genOf(id)
+}
+
+// sigPairs is a concrete host candidate's (category, preferred) pair per slot.
+func sigPairs(sigs []hostSigType) []catPair {
+	out := make([]catPair, len(sigs))
+	for i, t := range sigs {
+		out[i].cat, out[i].pref = sigCategory(t)
+	}
+	return out
+}
+
+// mostExact keeps the candidates with the most positions an argument fills with its own type
+// (PostgreSQL's func_select_candidate first step), a polymorphic slot never counting: among tied host
+// candidates of which one is generic (extensibility.md §4.2.6), a concrete f(i32, i32) is preferred
+// over f(anyelement, anyelement) for an i32 pair.
+func mostExact(ids []int, pairs [][]catPair, exact []int) ([]int, [][]catPair) {
+	best := -1
+	for _, n := range exact {
+		best = max(best, n)
+	}
+	var keptIDs []int
+	var keptPairs [][]catPair
+	for k, n := range exact {
+		if n == best {
+			keptIDs = append(keptIDs, ids[k])
+			keptPairs = append(keptPairs, pairs[k])
+		}
+	}
+	return keptIDs, keptPairs
 }
 
 // argSourceKind is where one argument of a call comes from, for the argument-coercion pass
@@ -4823,6 +4922,10 @@ type coercedCandidate struct {
 	// casts holds, per position, the registered implicit host cast that converts it (host-types.md
 	// §6.2), or nil.
 	casts []*hostCastEntry
+	// gen is a generic host function's binding (extensibility.md §4.2.6), nil otherwise; call is its
+	// per-call types once adopted.
+	gen  *genericBinding
+	call *genericCall
 }
 
 // scoreBuiltin scores a built-in row against the call (arg-coercion.md §4): a family slot costs 0
@@ -4940,7 +5043,7 @@ func resolveCoercedHostCall(s *scope, fc *funcCallExpr, ids []int, rargs []*rExp
 
 func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
 	reg := hostRegistryOf(s)
-	chosen, ctys, ok, err := matchCoerced(s, fc, hostIDs, func(id int) []hostSigType { return reg.function(id).argTypes }, builtins, op, rargs, tys, ag, params)
+	chosen, ctys, ok, err := matchCoerced(s, fc, hostIDs, func(id int) []hostSigType { return reg.function(id).argTypes }, reg.genericFunction, builtins, op, rargs, tys, ag, params)
 	if err != nil || !ok {
 		return nil, resolvedType{}, false, err
 	}
@@ -4949,15 +5052,20 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins,
 		return r, t, true, err
 	}
 	noteHostCall(params, reg, chosen.host)
+	if chosen.call != nil {
+		r, t := genericHostCallNode(reg, chosen.host, fc.Name, rargs, chosen.call.sigs, chosen.call.result)
+		return r, t, true, nil
+	}
 	r, t := hostCallNode(reg, chosen.host, fc.Name, rargs, op)
 	return r, t, true, nil
 }
 
 // matchCoerced is the coercion pass of resolveCoercedCallWith over the built-in rows (when builtins)
-// and the host candidates hostIDs, whose argument types sigOf reads: the chosen candidate and the
-// argument types after its coercions, rargs rewritten for them (a re-resolved literal, a cast node, an
-// unknown argument adopting its host slot). ok=false when no candidate admits the call.
-func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, builtins, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (coercedCandidate, []resolvedType, bool, error) {
+// and the host candidates hostIDs, whose argument types sigOf reads (and generic functions genOf
+// reads, bound by bindGeneric): the chosen candidate and the argument types after its coercions, rargs
+// rewritten for them (a re-resolved literal, a cast node, an unknown argument adopting its host slot).
+// ok=false when no candidate admits the call.
+func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, genOf hostGenericOf, builtins, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (coercedCandidate, []resolvedType, bool, error) {
 	name := fc.Name
 	srcs := make([]argSource, len(fc.Args))
 	for i, a := range fc.Args {
@@ -4977,7 +5085,17 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, b
 		}
 	}
 	reg := hostRegistryOf(s)
+	var cargs []callArg
 	for _, id := range hostIDs {
+		if fn := genericOf(genOf, id); fn != nil {
+			if cargs == nil {
+				cargs = callArgs(fc, srcs, tys)
+			}
+			if b, ok := bindGeneric(reg, fn, cargs, false); ok {
+				cands = append(cands, coercedCandidate{host: id, score: b.score, gen: &b})
+			}
+			continue
+		}
 		if c, ok := scoreHost(reg, id, sigOf(id), srcs); ok {
 			cands = append(cands, c)
 		}
@@ -5032,19 +5150,36 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, b
 			}
 		}
 	default:
-		slots := make([][]hostSigType, len(kept))
+		if hostTieHasGeneric(kept) {
+			kept = mostExactCoerced(kept, sigOf, srcs, unknown)
+		}
+		pairs := make([][]catPair, len(kept))
 		for k, c := range kept {
-			slots[k] = sigOf(c.host)
+			if c.gen != nil {
+				pairs[k] = slotPairs(genOf(c.host).slots)
+			} else {
+				pairs[k] = sigPairs(sigOf(c.host))
+			}
 		}
 		var extra [][]catPair
 		if op && !slices.Contains(unknown, false) {
 			extra = builtinOperatorSlots(name)
 		}
-		k := pickHostUnknownCandidate(slots, unknown, extra)
+		k := pickHostUnknownCandidate(pairs, unknown, extra)
 		if k < 0 {
 			return coercedCandidate{}, nil, false, ambiguousFuncOverload(name)
 		}
 		chosen = kept[k]
+	}
+	if chosen.gen != nil {
+		// A generic function's binding converts its arguments and decides its result
+		// (extensibility.md §4.2.6).
+		ctys, sigs, result, err := adoptGeneric(s, fc, genOf(chosen.host), *chosen.gen, cargs, rargs, tys, ag, params)
+		if err != nil {
+			return coercedCandidate{}, nil, false, err
+		}
+		chosen.call = &genericCall{sigs: sigs, result: result}
+		return chosen, ctys, true, nil
 	}
 	// Adopt the coerced types. A bare numeric constant is resolved again in its slot's type (an f64
 	// or f32 float slot, a narrower host integer), as literal adaptation; an integer bound for a
@@ -5095,6 +5230,42 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, b
 		ctys[i] = t
 	}
 	return chosen, ctys, true, nil
+}
+
+// hostTieHasGeneric reports a generic host function among tied candidates.
+func hostTieHasGeneric(kept []coercedCandidate) bool {
+	for _, c := range kept {
+		if c.gen != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// mostExactCoerced is mostExact over the coercion pass's tied host candidates: a concrete candidate
+// counts the typed arguments of its slots' own types, a generic one its binding's count.
+func mostExactCoerced(kept []coercedCandidate, sigOf hostSigsOf, srcs []argSource, unknown []bool) []coercedCandidate {
+	counts := make([]int, len(kept))
+	best := -1
+	for k, c := range kept {
+		if c.gen != nil {
+			counts[k] = c.gen.exact
+		} else {
+			for i, slot := range sigOf(c.host) {
+				if own, ok := srcs[i].sig(); ok && !unknown[i] && own.equal(slot) {
+					counts[k]++
+				}
+			}
+		}
+		best = max(best, counts[k])
+	}
+	var out []coercedCandidate
+	for k, c := range kept {
+		if counts[k] == best {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // bareStringLiterals marks the arguments that are bare string literals ('…', not a typed literal or

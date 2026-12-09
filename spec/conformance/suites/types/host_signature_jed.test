@@ -1,0 +1,284 @@
+# Host functions with family, polymorphic and container signatures (spec/design/builtin-registration.md
+# §3.1 items 1–2; extensibility.md §4.2.6), through the `layouts` test extension's generic functions
+# (host-types.md §11.1): fam_double(family:integer) → same_as_input beside the exact
+# fam_double(i32) → text, fam_max(family:integer, family:integer) → promoted, same(anyelement),
+# first_elem(anyarray) → anyelement, pick(anycompatible, anycompatible), append_to(anycompatiblearray,
+# anycompatible), range_lo(anyrange) → anyelement, enum_text(anyenum) → text, enum_first(anyenum,
+# anyenum), and the container fixed slots arr_total(i64[]) → i64, span_len(int8range) → i64 and
+# words(text) → text[]. A family slot admits every member at no cost, as a built-in row's does; a
+# polymorphic slot binds by PostgreSQL's rule (anyelement exactly, anycompatible to a common type), a
+# conflict leaving no candidate (42883) and an all-unknown anyelement 42804; the result is the type the
+# rule decides, checked against the kernel's value. The built-in polymorphic functions behave the same
+# (host_signature_builtin.test, oracle-checked). jed-only (the extension has no PostgreSQL
+# counterpart); cross-core-checked.
+# requires: host.types, host.generic_signatures, ddl.create_table, ddl.check, ddl.secondary_index, ddl.index_expr, types.enum, dml.insert, query.select, query.select_no_from, query.order_by, types.i16, types.i32, types.i64, types.text, types.decimal, types.array, types.range
+# load-extension: layouts
+
+statement ok
+CREATE TABLE n (id i32 PRIMARY KEY, a i16, b i32, c i64, d decimal)
+
+statement ok
+INSERT INTO n VALUES (1, 3, 4, 5, 2.5), (2, 20000, -7, 4611686018427387904, NULL)
+
+# ---- a family slot: every integer width at no cost, the result its own width -----------------------
+
+# i16 and i64 fill the family slot; an i32 selects the exact overload, as a built-in exact row wins.
+# types: i16, text, i64
+query ITI nosort
+SELECT fam_double(a), fam_double(b), fam_double(c) FROM n WHERE id = 1
+----
+6
+exact 4
+10
+
+# An integer constant is an i64 (types.md §6), which the family slot takes at no cost, where the i32
+# overload costs a literal adaptation (arg-coercion.md §3) — as a built-in family row takes it.
+# types: i64
+query I nosort
+SELECT fam_double(21)
+----
+42
+
+# types: i16
+query I nosort
+SELECT fam_double(CAST(7 AS i16))
+----
+14
+
+# The result keeps the argument's width: 2 × 20000 is out of i16's range.
+statement error 22003
+SELECT fam_double(a) FROM n WHERE id = 2
+
+statement error 22003
+SELECT fam_double(c) FROM n WHERE id = 2
+
+# A decimal is no integer, and no integer conversion takes it.
+statement error 42883
+SELECT fam_double(d) FROM n WHERE id = 1
+
+# A bare string literal is read by no numeric slot, a family's as an exact one's (functions.md §9.1).
+statement error 42883
+SELECT fam_double('8')
+
+# types: i64
+query I nosort
+SELECT fam_double(NULL::i64)
+----
+NULL
+
+# A promoted result: the common type of the family arguments.
+# types: i32, i64, i16
+query III nosort
+SELECT fam_max(a, b), fam_max(a, c), fam_max(a, CAST(1 AS i16)) FROM n WHERE id = 1
+----
+4
+5
+3
+
+# ---- anyelement: one type, bound exactly ------------------------------------------------------------
+
+# types: i32, text, decimal, i16, boolean
+query ITDIB nosort
+SELECT same(b), same('x'::text), same(d), same(a), same(true) FROM n WHERE id = 1
+----
+4
+x
+2.5
+3
+true
+
+# types: i64[]
+query T nosort
+SELECT same(ARRAY[1, 2])
+----
+{1,2}
+
+# Every argument unknown: the type cannot be determined.
+statement error 42804
+SELECT same('x')
+
+statement error 42804
+SELECT same(NULL)
+
+# ---- anyarray → anyelement ---------------------------------------------------------------------------
+
+# types: i64, text, decimal
+query ITD nosort
+SELECT first_elem(ARRAY[7, 8]), first_elem(ARRAY['p', 'q']), first_elem(ARRAY[1.5, 2])
+----
+7
+p
+1.5
+
+# An empty array's first element is NULL, of the element type.
+# types: i64
+query I nosort
+SELECT first_elem('{}'::i64[])
+----
+NULL
+
+# A non-array argument fills no anyarray slot.
+statement error 42883
+SELECT first_elem(1)
+
+# An untyped literal in an anyarray slot leaves the element type undetermined.
+statement error 42804
+SELECT first_elem('{1,2}')
+
+# ---- anycompatible: the arguments' common type --------------------------------------------------------
+
+# An i32 and a numeric give numeric: the kernel receives the i32 converted.
+# types: decimal, decimal, i64, text
+query DDIT nosort
+SELECT pick(b, d), pick(d, b), pick(b, c), pick('a'::text, 'b') FROM n WHERE id = 1
+----
+4
+2.5
+4
+a
+
+# A numeric constant adapts to the other argument's type; two untyped string literals are text.
+# types: decimal, i64, text
+query DIT nosort
+SELECT pick(1, 2.5), pick(c, 1), pick('x', 'y') FROM n WHERE id = 1
+----
+1
+5
+x
+
+# An unknown argument takes the type the others bind; all unknown, the anycompatible family is text.
+# types: i64, text, text
+query ITT nosort
+SELECT pick(NULL, c), pick(NULL, 'y'), pick(NULL, NULL) FROM n WHERE id = 1
+----
+NULL
+NULL
+NULL
+
+# A host type with an implicit cast to text unifies with text through it (host-types.md §5.3).
+# types: text, label
+query TT nosort
+SELECT pick('L1'::label, 'x'::text), pick('L1'::label, 'L2')
+----
+L1
+L1
+
+# No common type: no candidate.
+statement error 42883
+SELECT pick(1, 'x'::text)
+
+# anycompatiblearray with anycompatible: the element widens to the common type.
+# types: decimal[], i64[]
+query TT nosort
+SELECT append_to(ARRAY[1, 2], 2.5), append_to(ARRAY[CAST(1 AS i16)], c) FROM n WHERE id = 1
+----
+{1,2,2.5}
+{1,5}
+
+# ---- anyrange → anyelement ----------------------------------------------------------------------------
+
+# types: i32, i64, decimal
+query IID nosort
+SELECT range_lo(int4range(3, 9)), range_lo(int8range(10, 20)), range_lo(numrange(1.5, 2))
+----
+3
+10
+1.5
+
+# types: i32
+query I nosort
+SELECT range_lo(int4range(NULL, 9))
+----
+NULL
+
+statement error 42883
+SELECT range_lo(ARRAY[1])
+
+statement error 42804
+SELECT range_lo('[1,2)')
+
+# ---- anyenum ----------------------------------------------------------------------------------------
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+statement ok
+CREATE TYPE size AS ENUM ('small', 'large')
+
+statement ok
+CREATE TABLE e (id i32 PRIMARY KEY, m mood, s size)
+
+statement ok
+INSERT INTO e VALUES (1, 'happy', 'small'), (2, NULL, 'large')
+
+# types: text, text, mood
+query TTT nosort
+SELECT enum_text(m), enum_text(s), enum_first(m, 'ok') FROM e ORDER BY id
+----
+happy
+small
+happy
+NULL
+large
+NULL
+
+# anyelement takes an enum too.
+# types: mood
+query T nosort
+SELECT same(m) FROM e WHERE id = 1
+----
+happy
+
+# Two different enum types bind no one anyenum.
+statement error 42883
+SELECT enum_first(m, s) FROM e
+
+# A non-enum fills no anyenum slot.
+statement error 42883
+SELECT enum_text('x'::text)
+
+statement error 42804
+SELECT enum_text('happy')
+
+# ---- container fixed slots ----------------------------------------------------------------------------
+
+# An i64[] slot takes an i64[], and an i16[] or i32[] whose elements widen.
+# types: i64, i64, i64
+query III nosort
+SELECT arr_total(ARRAY[1, 2]), arr_total(ARRAY[b, b, 1]), arr_total(ARRAY[a, NULL]) FROM n WHERE id = 1
+----
+3
+9
+3
+
+# A text[] fills no i64[] slot.
+statement error 42883
+SELECT arr_total(ARRAY['1'])
+
+# types: i64, i64
+query II nosort
+SELECT span_len(int8range(3, 10)), span_len(int8range(3, NULL))
+----
+7
+NULL
+
+# An int4range is not an int8range.
+statement error 42883
+SELECT span_len(int4range(3, 10))
+
+# A fixed text[] result.
+# types: text[]
+query T nosort
+SELECT words('a bc  d')
+----
+{a,bc,d}
+
+# ---- generic functions are not persisted --------------------------------------------------------------
+
+# An index or CHECK records a host dependency by exact type codes, which a generic signature has none
+# of.
+statement error 0A000
+CREATE INDEX n_fam ON n (fam_double(a))
+
+statement error 0A000
+CREATE TABLE chk (x i64 CHECK (fam_double(x) > 0))

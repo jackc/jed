@@ -1270,6 +1270,26 @@ Then four operators over them, in this order: `+ (ord64, ord64)` → `ord_plus` 
 `- (ord64, ord64)` → `ord_minus`, `/ (ord64, ord64)` → `ord_quot`, and `+ (ord16, ord16)` →
 `ord16_plus` (its own commutator).
 
+Last, thirteen **generic-signature functions** ([extensibility.md §4.2.6](extensibility.md); corpus
+`types/host_signature_jed.test`), row kernels registered in this order, each immutable with the
+extension's component id:
+
+| Function | Kernel |
+|---|---|
+| `fam_double(family:integer)` → `same_as_input` | `2n`; past `i64` `22003` *bigint out of range* (a narrower width's overflow is the result check's) |
+| `fam_double(i32)` → `text` | `exact n` |
+| `fam_max(family:integer, family:integer)` → `promoted` | the larger |
+| `same(anyelement)` → `anyelement` | the argument |
+| `first_elem(anyarray)` → `anyelement` | the first element in storage order; NULL for an empty array |
+| `pick(anycompatible, anycompatible)` → `anycompatible` | the first argument |
+| `append_to(anycompatiblearray, anycompatible)` → `anycompatiblearray` | a one-dimensional array of the elements then the second argument |
+| `range_lo(anyrange)` → `anyelement` | the lower bound; NULL when unbounded below or empty |
+| `enum_text(anyenum)` → `text` | the label |
+| `enum_first(anyenum, anyenum)` → `anyenum` | the first argument |
+| `arr_total(i64[])` → `i64` | the sum of the non-NULL elements (wrapping, never reached by the corpus) |
+| `span_len(int8range)` → `i64` | upper minus lower; NULL when either is unbounded or the range empty |
+| `words(text)` → `text[]` | the text split on runs of white space (Go `strings.Fields`: ASCII space, tab, newline, CR, VT, FF and the Unicode spaces), as a one-dimensional array; `{}` for none |
+
 ## 12. Follow-ons
 
 [layout-classes.md](layout-classes.md) (decided 2026-12-06) absorbs several of these. Its step 2

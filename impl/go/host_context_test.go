@@ -55,7 +55,7 @@ func TestHostContextAllocatesNothingPerCall(t *testing.T) {
 	args := []Value{IntValue(7)}
 	call := func() {
 		sc.ctx.bindFunc(hf, nil, nil, m, nil, false)
-		if _, err := hf.callOneIn(&sc.ctx, &sc, args); err != nil {
+		if _, err := hf.callOneIn(&sc.ctx, &sc, args, hf.argTypes); err != nil {
 			t.Fatal(err)
 		}
 	}

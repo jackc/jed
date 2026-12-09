@@ -1,0 +1,72 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	jed "github.com/jackc/jed/impl/go"
+)
+
+func main() {
+	builder := jed.NewEnvironmentBuilder()
+
+	// last_item(anyarray) -> anyelement: the last element of an array of any type, returned as that
+	// element type (i64 for an i64[], text for a text[]). An empty array gives NULL.
+	lastItem := jed.NewHostFunction("last_item", []string{"anyarray"}, "anyelement",
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			var a jed.ArrayVal
+			if err := args[0].Scan(&a); err != nil || len(a.Elements) == 0 {
+				return jed.NullValue(), err
+			}
+			return a.Elements[len(a.Elements)-1], nil
+		}).WithVolatility(jed.VolatilityImmutable)
+
+	// halve(family:integer) -> same_as_input: any integer width at no conversion cost, the result of
+	// the argument's own width (an i16 column gives an i16).
+	halve := jed.NewHostFunction("halve", []string{"family:integer"}, "same_as_input",
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			var n int64
+			if err := args[0].Scan(&n); err != nil {
+				return jed.Value{}, err
+			}
+			return jed.IntValue(n / 2), nil
+		}).WithVolatility(jed.VolatilityImmutable)
+
+	// either(anycompatible, anycompatible) -> anycompatible: the arguments' common type, as COALESCE
+	// unifies them. The kernel receives both converted to it (an i32 and a numeric arrive as numeric).
+	either := jed.NewHostFunction("either", []string{"anycompatible", "anycompatible"}, "anycompatible",
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			if !args[0].IsNull() {
+				return args[0], nil
+			}
+			return args[1], nil
+		}).WithVolatility(jed.VolatilityImmutable).WithStrict(false)
+
+	for _, f := range []*jed.HostFunction{lastItem, halve, either} {
+		if err := builder.RegisterFunction(f); err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	db, err := jed.CreateMemory(jed.MemoryOptions{Environment: builder.Build()})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	rows, err := db.Query(ctx,
+		"SELECT last_item(ARRAY['a', 'b']), halve(CAST(9 AS i16)), either(NULL, 2.5), either(CAST(1 AS i32), 2.5)")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		r := rows.Row()
+		fmt.Println(r[0], r[1], r[2], r[3]) // b 4 2.5 1
+	}
+	if err := rows.Err(); err != nil {
+		log.Fatal(err)
+	}
+}

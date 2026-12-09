@@ -409,6 +409,13 @@ type hostFuncEntry struct {
 	// fixed at registration (extensibility.md §4.2.1 "Lane kernels"); nil/zero otherwise.
 	laneArgs   []laneForm
 	laneResult laneForm
+	// slots and rule are a generic function's signature (host_signature.go, extensibility.md §4.2.6):
+	// a family, polymorphic or container slot, or a result rule. nil for a function of concrete
+	// scalar types, whose argTypes and result then say everything; for a generic one argTypes and
+	// result hold the concrete scalar slots and noSig elsewhere, and a call's node carries the
+	// types its binding decided.
+	slots []hostSlot
+	rule  hostResultRule
 }
 
 // batchable reports whether the executor may prefetch this function's results in a batch ahead of the
@@ -448,9 +455,9 @@ func (env *evalEnv) callScratch() *hostCallScratch {
 // stack) never reaches the kernel. A batch kernel is handed a one-row batch and a lane kernel
 // one-row lanes, held to the same shape rules as callBatch. A context method's failure the kernel
 // did not return fails the call.
-func (f *hostFuncEntry) callOneIn(ctx *HostContext, sc *hostCallScratch, vals []Value) (Value, error) {
+func (f *hostFuncEntry) callOneIn(ctx *HostContext, sc *hostCallScratch, vals []Value, argTypes []hostSigType) (Value, error) {
 	sc.args = append(sc.args[:0], vals...)
-	args := f.coerceRow(sc.args)
+	args := coerceSigRow(argTypes, sc.args)
 	if f.kernel != nil {
 		v, err := f.kernel(ctx, args)
 		if err == nil {
@@ -468,7 +475,7 @@ func (f *hostFuncEntry) callOneIn(ctx *HostContext, sc *hostCallScratch, vals []
 	if sc.out == nil {
 		sc.out = make([]Value, 0, 1)
 	}
-	results, err := f.callBatch(ctx, cols, 1, sc.out[:0], &sc.lanes)
+	results, err := f.callBatch(ctx, cols, 1, sc.out[:0], &sc.lanes, argTypes)
 	if err != nil {
 		return Value{}, err
 	}
@@ -518,8 +525,8 @@ func (f *hostFuncEntry) resultTypeError() error {
 // the caller's reusable lane storage (callLanes). The kernel runs under ctx, bound by the caller: a
 // speculative prefetch's when n > 1 (whose abandonment the caller checks), a one-row call's
 // otherwise, where a context method's failure the kernel did not return fails the row.
-func (f *hostFuncEntry) callBatch(ctx *HostContext, args [][]Value, n int, out []Value, ls *hostLaneScratch) ([]Value, error) {
-	args = f.coerceBatch(args)
+func (f *hostFuncEntry) callBatch(ctx *HostContext, args [][]Value, n int, out []Value, ls *hostLaneScratch, argTypes []hostSigType) ([]Value, error) {
+	args = coerceSigBatch(argTypes, args)
 	var err error
 	switch {
 	case f.laneKernel != nil:
@@ -554,16 +561,13 @@ func (f *hostFuncEntry) callBatch(ctx *HostContext, args [][]Value, n int, out [
 	return out, err
 }
 
-// coerceArg converts an argument the coercion pass admitted to this function's declared type at
-// position i (spec/design/arg-coercion.md §4): an integer for a decimal parameter at scale 0, an f32
-// for an f64 one. Integer widths share one value form, so integer widening needs nothing. The kernel
-// only ever sees values of its declared types. needed is false when v is already of that type.
-func (f *hostFuncEntry) coerceArg(i int, v Value) (out Value, needed bool) {
-	return coerceSigArg(f.argTypes[i], v)
-}
-
-// coerceSigArg converts v to declared type slot as coerceArg does — shared by host functions and
-// host aggregates (extensibility.md §4.2.3).
+// coerceSigArg converts an argument the coercion pass admitted to its call's type at its position,
+// slot (spec/design/arg-coercion.md §4): an integer for a decimal parameter at scale 0, an f32 for an
+// f64 one, a host value retagged to the declared host type. Integer widths share one value form, so
+// integer widening needs nothing. The kernel only ever sees values of its call's types: a function's
+// declared types, or for a generic function the types its call's binding decided (noSig converts
+// nothing). needed is false when v is already of that type. Shared by host functions and host
+// aggregates (extensibility.md §4.2.3).
 func coerceSigArg(slot hostSigType, v Value) (out Value, needed bool) {
 	switch {
 	case slot.host != nil:
@@ -577,12 +581,6 @@ func coerceSigArg(slot hostSigType, v Value) (out Value, needed bool) {
 		return Float64Value(float64(v.f32())), true
 	}
 	return v, false
-}
-
-// coerceRow applies coerceArg to one row's arguments, copying the row only when a value converts
-// (the caller's slice is never mutated).
-func (f *hostFuncEntry) coerceRow(args []Value) []Value {
-	return coerceSigRow(f.argTypes, args)
 }
 
 // coerceSigRow applies coerceSigArg to one row's arguments against slots, copying the row only when a
@@ -605,12 +603,12 @@ func coerceSigRow(slots []hostSigType, args []Value) []Value {
 	return out
 }
 
-// coerceBatch applies coerceArg to a column-major batch, copying only the columns that hold a value
-// that converts.
-func (f *hostFuncEntry) coerceBatch(args [][]Value) [][]Value {
+// coerceSigBatch applies coerceSigArg to a column-major batch against slots, copying only the columns
+// that hold a value that converts.
+func coerceSigBatch(slots []hostSigType, args [][]Value) [][]Value {
 	var out [][]Value
 	for i, col := range args {
-		coerced := f.coerceColumn(i, col)
+		coerced := coerceSigColumn(slots[i], col)
 		if coerced == nil {
 			continue
 		}
@@ -625,11 +623,11 @@ func (f *hostFuncEntry) coerceBatch(args [][]Value) [][]Value {
 	return out
 }
 
-// coerceColumn converts column i of a batch, or returns nil when no value in it converts.
-func (f *hostFuncEntry) coerceColumn(i int, col []Value) []Value {
+// coerceSigColumn converts one column of a batch to slot, or returns nil when no value in it converts.
+func coerceSigColumn(slot hostSigType, col []Value) []Value {
 	var out []Value
 	for j, v := range col {
-		c, needed := f.coerceArg(i, v)
+		c, needed := coerceSigArg(slot, v)
 		if !needed {
 			continue
 		}
@@ -1058,6 +1056,13 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 			f.argTypes[j] = sig(f.argTypes[j])
 		}
 		f.result = sig(f.result)
+		if f.slots != nil {
+			f.slots = append([]hostSlot(nil), f.slots...)
+			for j := range f.slots {
+				f.slots[j] = remapSlot(f.slots[j], sig)
+			}
+			f.rule.fixed = remapSlot(f.rule.fixed, sig)
+		}
 		r.functions[i] = f
 	}
 	for _, c := range b.casts {
@@ -1107,21 +1112,17 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 	if err := checkComponentID("host function", f.name, f.componentID); err != nil {
 		return hostFuncEntry{}, err
 	}
-	argTypes := make([]hostSigType, len(f.argTypeNames))
-	for i, n := range f.argTypeNames {
-		st, err := b.sigType(n)
-		if err != nil {
-			return hostFuncEntry{}, newError(UndefinedObject, "host function "+f.name+": unknown argument type "+n)
-		}
-		argTypes[i] = st
+	// The signature: concrete scalar types, or a generic one (host_signature.go) with family,
+	// polymorphic or container slots or a result rule.
+	var sigEntry hostFuncEntry
+	if err := b.resolveGenericSignature(f, &sigEntry); err != nil {
+		return hostFuncEntry{}, err
 	}
-	result, err := b.sigType(f.resultName)
-	if err != nil {
-		return hostFuncEntry{}, newError(UndefinedObject, "host function "+f.name+": unknown result type "+f.resultName)
-	}
+	argTypes, result := sigEntry.argTypes, sigEntry.result
 	var laneArgs []laneForm
 	var laneResult laneForm
 	if f.laneKernel != nil {
+		var err error
 		if laneArgs, laneResult, err = resolveLaneForms(f.name, argTypes, result); err != nil {
 			return hostFuncEntry{}, err
 		}
@@ -1130,6 +1131,8 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 		name:              f.name,
 		argTypes:          argTypes,
 		result:            result,
+		slots:             sigEntry.slots,
+		rule:              sigEntry.rule,
 		volatility:        f.volatility,
 		cost:              f.cost,
 		traps:             f.traps,
@@ -1204,9 +1207,29 @@ func (r *hostRegistry) functionResultCollatable(name string, arity int) bool {
 		return false
 	}
 	for i := range r.functions {
-		if f := &r.functions[i]; f.name == name && len(f.argTypes) == arity && f.result.collatable() {
+		if f := &r.functions[i]; f.name == name && len(f.argTypes) == arity && f.resultMayCollate() {
 			return true
 		}
+	}
+	return false
+}
+
+// resultMayCollate reports whether the function's result may be of a collatable type: a declared
+// text result, or a generic one that may be text (a family, same-as or polymorphic element rule over
+// a slot that admits text). Collation is derived over the parse tree, before resolution decides a
+// generic call's result (collation.md §1).
+func (f *hostFuncEntry) resultMayCollate() bool {
+	if !f.generic() {
+		return f.result.collatable()
+	}
+	switch f.rule.kind {
+	case resultFixed:
+		return f.rule.fixed.concreteScalar() && f.rule.fixed.sig.collatable()
+	case resultSameAs:
+		sl := f.slots[f.rule.arg]
+		return sl.kind == slotAnyElement || sl.kind == slotAnyCompatible || (sl.concreteScalar() && sl.sig.collatable())
+	case resultPoly:
+		return f.rule.poly == slotAnyElement || f.rule.poly == slotAnyCompatible
 	}
 	return false
 }

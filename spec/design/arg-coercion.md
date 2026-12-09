@@ -245,9 +245,24 @@ column was `42883`; the pass gives them the same implicit conversions built-ins 
 - **Exact matches keep their precedence.** Step 2 (host exact) still runs before the pass. A host
   that registers an exact signature for a call gets it, even where a built-in would match through
   a conversion: a host `sqrt(i64)` serves `sqrt(i64_col)` before `sqrt(decimal)` is considered.
-- **Exact types, not families.** A host slot names one scalar type, so within-tower widening has a
-  cost (§3's first band). Without it, a host that registers `f(i32)` and `f(i64)` would see
-  `f(i16_col)` tie; with it, the nearer `f(i32)` wins.
+- **Exact types, unless declared a family.** A host slot naming one scalar type makes within-tower
+  widening cost (§3's first band). Without it, a host that registers `f(i32)` and `f(i64)` would see
+  `f(i16_col)` tie; with it, the nearer `f(i32)` wins. A slot declared `family:integer`
+  ([extensibility.md §4.2.6](extensibility.md)) admits every member at 0, as a built-in row's
+  family slot does: an integer constant (an `i64`) fills it at 0 where an `f(i32)` costs 1.
+- **Generic slots** ([extensibility.md §4.2.6](extensibility.md)). A generic host function — a
+  family, polymorphic or array/range slot, or a result rule — is a candidate of the pass only (never
+  of step 2). A polymorphic position costs what its argument's conversion to the bound type costs:
+  0 for the anyelement family, which binds exactly, and the conversion to the common type for the
+  anycompatible family (an `i32` into a `decimal` common type costs 3). An array slot costs its
+  element widening. A binding that fails leaves no candidate. Among tied host candidates of which one
+  is generic, the one more of whose positions an argument fills with its own type is kept first
+  (PostgreSQL's `func_select_candidate` first step, a polymorphic position never counting), then
+  the category rule below, a polymorphic slot in category `P`. Adoption converts each argument to
+  its bound type: a numeric constant re-resolved, a value inside the call (the kernel's arguments
+  are converted to the call's bound types), an array's elements by an uncharged element-wise
+  conversion, a host value through its registered implicit cast; the result type is the rule's over
+  the converted types.
 - **Built-in wins a tie.** When a built-in and a host candidate share the minimum score, the
   built-in is selected. This extends the existing rule that a built-in wins an identical-signature
   collision. A host that wants a call that would otherwise tie registers the exact signature.

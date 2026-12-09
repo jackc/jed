@@ -1,11 +1,12 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a and 2b and §3.4 item 8 built (2026-12-09), the
-> rest not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b and 3a and §3.4 item 8 built (2026-12-09;
+> step 3a in the Go core, Rust and TypeScript following), the rest not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
-> registration, size-scaled cost), step 2b (the engine-kernel catalog) and step 4's item 8 (generic operator lexing,
+> registration, size-scaled cost), step 2b (the engine-kernel catalog), step 3a (family,
+> polymorphic and container slots, result rules) and step 4's item 8 (generic operator lexing,
 > D11) are built; nothing else is. The contract docs describe what the
 > cores do today; §7's steps change them, each in the same change as its code.
 >
@@ -155,13 +156,45 @@ so.
 
 1. **Family slots.** A slot that admits every member of a scalars.toml family at no conversion
    cost (`integer`, `text`, `float`), as a catalog row's does. Today a host slot is one exact
-   type and widening has a cost (arg-coercion.md §4.2). M.
+   type and widening has a cost (arg-coercion.md §4.2). M. *Built (step 3a, Go;
+   [extensibility.md §4.2.6](extensibility.md)):* a slot spelled `family:integer` admits every
+   member at 0 and is scored with the built-in rows as a row's family slot is; the kernel receives
+   the argument as its own type; a one-member family is that type's exact slot; an unknown family is
+   `42704`.
 2. **Polymorphic slots and result rules.** `anyelement`, `anyarray`, `anycompatible`,
    `anycompatiblearray`, `anyrange`, `anyenum`, with PostgreSQL's binding rule, and result rules:
    a fixed type, *same as argument n*, *array of*, *element of*, *promoted over the arguments*
    (`gcd`, the arithmetic). Container argument types (arrays, ranges, composites, enums, domains)
    as fixed slots too (extensibility.md §16 defers them). Gates about 60% of the dedicated
-   resolvers. L.
+   resolvers. L. *Built (step 3a, Go; [extensibility.md §4.2.6](extensibility.md)), except the
+   composite, enum and domain fixed slots (§8 item 6):* the six pseudo-types with PostgreSQL's
+   binding (the anyelement family exactly — an inconsistent binding leaves no candidate, `42883`;
+   the anycompatible family to a common type), an unknown argument adopting the bound type (all
+   unknown: `42804`, or `text` for anycompatible), and a tie among host candidates going to the one
+   with more exactly-typed arguments. Result rules in catalog.toml's vocabulary: a fixed type
+   (arrays and ranges included), `promoted`, `same_as_input[:N]` and the polymorphic results
+   (*array of* is `anyarray`, *element of* `anyelement` over an `anyarray` argument); a rule the
+   slots cannot decide is `42P13` at registration, as PostgreSQL's `CREATE FUNCTION` rejects it.
+   Fixed array (`T[]`) and range slots; an array whose elements widen implicitly fills an array slot.
+   The kernel's result is checked against the type the rule decided for the call. A generic
+   function cannot yet back an index or `CHECK` (`0A000`, §3.7). `anyenumarray` and
+   `array_of_input` are not spelled (`anyarray` over an `anyenum` argument is the former).
+
+   **What the vocabulary now states** among the dedicated resolvers of §1: as signatures *and*
+   callback kernels — the array functions (`array_append`, `array_prepend`, `array_cat`,
+   `array_remove`, `array_replace`, `array_position`, `array_positions`, `array_length`,
+   `array_lower`, `array_upper`, `array_ndims`, `array_dims`, `cardinality`, `array_to_string`,
+   `string_to_array`), the range functions (`lower`, `upper`, `isempty`, `lower_inc`, `upper_inc`,
+   `lower_inf`, `upper_inf`, `range_merge` and the range operators' functions), the range
+   constructors (a fixed range result over concrete or family bound slots), `gcd`, `lcm`, `mod`,
+   `div` and both `width_bucket` forms; as signatures whose kernel needs the argument's static type
+   (step 3c's typed kernels) — `enum_first`, `enum_last`, `enum_range` (a NULL argument carries only
+   its enum type), `to_json`, `to_jsonb`, `array_to_json`, `row_to_json` (a composite's field
+   names). Still beyond it: `VARIADIC` (`concat`, `format`, `json_build_*`), named parameters and
+   defaults (`make_interval`, `make_timestamp`, `jsonb_set`, `jsonb_insert`, the jsonpath
+   functions), prepare hooks (the `regexp_*` family, jsonpath compilation) — step 3b and 3c — and
+   the grammar forms and other kinds (`grouping`, `merge_action`, set-returning functions). None
+   migrates in step 3a; step 6 moves them.
 3. **NULL handling.** A non-strict flag (the catalog's `null = none`, `detects`, `kleene`,
    `null_safe`): the kernel then sees NULL arguments. S. *Built (step 2a):*
    `HostFunction.WithStrict(false)`; a row or batch kernel receives the NULL value, a lane kernel
@@ -415,6 +448,10 @@ so.
    strategy byte. M, a format change.
 3. **Built-in functions stay unrecorded** (§4 D5, decided): no dependency is recorded under the
    reserved component. No format change.
+4. **Generic host functions in an index or `CHECK`.** A recorded dependency names the function's
+   exact signature by type codes (format v31), which a family, polymorphic or container slot has
+   none of, so step 3a makes such a call `0A000` there. Recording the slot spellings lifts it. S–M,
+   a format change.
 
 ### 3.8 Consistency fixes, independent of everything else
 
@@ -700,8 +737,14 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    `host.kernel_context`); **2b** (§3.2 item 5, D3: the engine-kernel catalog) is *built
    2026-12-09* (corpus `types/host_engine_kernels_jed.test`, capability
    `host.engine_kernels`).
-3. **Signature language** (§3.1 items 1–5; §3.2 items 3–4): family, polymorphic and container
-   slots, result rules, named parameters, defaults, `VARIADIC`, prepare hooks.
+3. **Signature language** (§3.1 items 1–5; §3.2 items 3–4), in three parts:
+   - **3a** (§3.1 items 1–2): family, polymorphic and container slots and result rules. *Built
+     2026-12-09* in the Go core (corpus `types/host_signature_jed.test` and the oracle-checked
+     `types/host_signature_builtin.test`, capability `host.generic_signatures`); the composite,
+     enum and domain fixed slots wait on §8 item 6. No built-in resolver migrates.
+   - **3b** (§3.1 items 4–5): named parameters, defaults, `VARIADIC`, and adapting a bare literal
+     into a non-scalar slot.
+   - **3c** (§3.2 items 3–4): typed kernels and prepare hooks.
 4. **Kinds** (§3.4 items 1–5 and 8), each its own sub-step. Item 8, generic operator lexing (D11),
    depends on no other step and landed first (**built**, all three cores): it changes which SQL
    lexes, with its corpus entries oracle-checked (`expr/operator_lexing.test`) and a host operator
@@ -737,3 +780,12 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    literal, a parameter, an outer or a sibling column, so `inet_col = $1::cidr` (the key compared
    to `inet($1)`), `dec_col = $1::i32` and `k = abs($1)` scan in full. Taking it moves built-in plans
    and costs too, so it is decided on its own, not as step 0's host-symmetry fix (§3.3 item 2).
+6. How a host function names a **composite, enum or domain** type as a fixed slot (§3.1 item 2).
+   Those types are database catalog objects, created by SQL, while a host function is registered
+   on an environment before any database opens, so the name cannot be checked at registration
+   (`42704`) the way a host or built-in type's is. The options are a slot bound by name when a
+   call is resolved (an unknown name then fails at the call, and the same function means different
+   types in different databases), a host-registered composite or enum type (a new kind of
+   registration), or polymorphic slots only (`anyelement`, `anyenum`, as built in step 3a). A
+   domain argument is its base type to every resolver today, so a domain slot also needs domain
+   types to survive resolution. Not decided; step 3a builds none of them.

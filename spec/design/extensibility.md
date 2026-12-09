@@ -322,7 +322,9 @@ must carry:
   matches no signature exactly — built-in or host — goes to the argument-coercion pass
   ([arg-coercion.md](arg-coercion.md) §4.2): host candidates are scored with the built-ins by
   per-type coercion costs, a built-in wins a tie, and the kernel receives values converted to its
-  declared types (an integer for a `decimal` parameter, an `f32` for an `f64` one).
+  declared types (an integer for a `decimal` parameter, an `f32` for an `f64` one). A slot may also
+  be a family, a polymorphic pseudo-type or an array or range type, and the result a rule over the
+  arguments (§4.2.6).
 - **Unknown-typed arguments** — a bare `NULL`, an untyped `$N`, and a bare string literal no
   overload takes as text — resolve against host signatures by the generic rule of
   [functions.md](functions.md) §9.1, each declared type standing for a family of one type: an unknown
@@ -1037,6 +1039,85 @@ expression calling one is `0A000`, as for any host function.
 **Enumeration.** `jed.EngineKernels() []EngineKernelInfo` lists every kernel in catalog order — its
 name, argument and result slots (`EngineKernelSlot{Classes, Types}`), volatility, strictness, traps
 and the SQLSTATEs it may raise, preserves-equality, and its cost and result byte cost in units.
+
+### 4.2.6 Generic signatures — family, polymorphic and container slots ([builtin-registration.md](builtin-registration.md) §3.1 items 1–2; step 3a, built in the Go core 2026-12-09, Rust and TypeScript following)
+
+A host function's argument and result types are the same strings a concrete signature uses, and a
+few more spell what a built-in catalog row can (catalog.toml's vocabulary,
+[functions.md](functions.md) §2):
+
+| Spelling | Kind | Admits / yields |
+|---|---|---|
+| a type name (`i64`, `text`, `inet`) | exact slot | that type (the concrete signature of §4.2) |
+| `T[]` (`i64[]`, `text[]`, `inet[]`; `T[][]` is the same type) | container slot | an array of `T`, `T` a built-in or host scalar |
+| a range name (`i32range`, `int8range`, `numrange`, …) | container slot | that built-in range type |
+| `family:F` (`family:integer`, `family:float`) | family slot | every member of scalars.toml family `F` at no cost; a one-member family (`family:text`) is that type's exact slot. An unknown family is `42704` |
+| `anyelement`, `anyarray`, `anycompatible`, `anycompatiblearray`, `anyrange`, `anyenum` | polymorphic slot | PostgreSQL's pseudo-types, bound per call as below |
+| result `promoted` | result rule | the common type of the call's family-slot arguments (`gcd`, the arithmetic) |
+| result `same_as_input` / `same_as_input:N` | result rule | the type of argument 1 / N (1-based) after conversion |
+| result `anyelement`, `anyarray`, … | result rule | read back from the binding: the element type, the array of it (*array of*), the bound range, the anycompatible type or its array; `anyelement` over an `anyarray` argument is *element of* |
+
+The `family:` prefix keeps a family apart from the type it shares a name with (`integer` is `i32`,
+`float` is `f64`). A signature using none of these behaves exactly as before. Composite, enum and
+domain types are database objects, not environment ones, so a fixed slot cannot name one yet (an
+open question, builtin-registration.md §8); `anyelement` and `anyenum` take their values.
+
+**Registration** (`RegisterFunction`) rejects what PostgreSQL's `CREATE FUNCTION` rejects, as
+**`42P13` `invalid_function_definition`** (*cannot determine result data type*): a polymorphic
+result with no argument of its family (an `anyrange` result needs an `anyrange` argument, an
+`anyelement`/`anyarray`/`anyenum` result one of `anyelement`, `anyarray`, `anyenum`, `anyrange`, an
+`anycompatible`/`anycompatiblearray` result one of those two), `promoted` with no family slot or
+with family slots of two families, `same_as_input:N` naming no argument, and a family as a result.
+An unknown type or family name is `42704`. One signature per name: two registrations whose slots
+spell the same types after canonicalization (`family:text` is `text`, `T[][]` is `T[]`) are
+`42723`. A lane kernel and an engine kernel take concrete scalar types only (`22023`), since their
+lanes and contracts are per type. The six pseudo-type names are reserved: `RegisterType` under one
+is `42710`. A registered cast or a host operator binds a concrete function only (`42883` when only
+a generic one has the name).
+
+**Binding** extends the coercion pass of [arg-coercion.md](arg-coercion.md) §4: a generic function is
+a candidate beside the built-in rows and the concrete host functions, never matched in the exact
+step.
+
+- An exact or family slot is scored as §4.2's concrete slot and a built-in row's family slot are: a
+  member type at 0, a widening by its `[[arg_coercion]]` cost, a registered implicit host cast at
+  10. An array slot takes its own type at 0 and an array whose elements widen implicitly at the
+  element widening's cost; a range slot only its own type.
+- The **anyelement family** (`anyelement`, `anyarray`, `anyrange`, `anyenum`) binds one type
+  exactly, PostgreSQL's `check_generic_type_consistency`: an `anyarray` argument binds its element
+  type, an `anyrange` its subtype, and every typed argument must agree. A disagreement, a non-array
+  in `anyarray`, a non-range in `anyrange` or a non-enum in `anyenum` leaves **no candidate**
+  (`42883` when nothing else matches). A bare numeric constant adapts to the type the others bound
+  (at its literal cost) or binds its own (`i64`, `decimal`).
+- The **anycompatible family** binds the arguments' common type (an `anycompatiblearray` argument
+  by its element type): jed's common-type rule (grammar.md §25), PostgreSQL's `select_common_type`
+  over implicit casts when a host type is among them ([host-types.md §5.3](host-types.md)). No common
+  type leaves no candidate (`42883`). Each argument costs its conversion to the common type.
+- An **unknown argument** (a bare `NULL`, an untyped `$N`, a bare string literal) in a polymorphic
+  slot takes the bound type, as in PostgreSQL. With every anyelement-family argument unknown the call
+  is **`42804`** (*could not determine polymorphic type because input has type unknown*), an unknown
+  `anyrange` likewise; with every anycompatible-family argument unknown the type is `text`.
+- **Ties.** Among host candidates of equal cost of which one is generic, the one more of whose
+  slots an argument fills with its own type wins (PostgreSQL's `func_select_candidate` first step;
+  a polymorphic slot never counts): `f(i64, i64)` beats `f(anyelement, anyelement)` for
+  `f(i64_col, NULL)`. Then the unknown-position category rule of host-types.md §6.2, a polymorphic
+  slot in PostgreSQL's pseudo-type category `P`; a built-in still wins any tie.
+
+**The kernel** receives each argument converted to the type the call bound: an integer for a
+`decimal` slot or common type as `decimal`, an `f32` as `f64`, a family member as itself (an `i16`
+stays an `i16` — one integer carrier — and an `f32` an `f32`), an array whose elements widened
+converted. **The result is checked** against the type the rule decided for the call, as §4.2's
+*checked result* is: recursively through an array's elements and a range's bounds, an enum label
+against the bound enum type's labels, an integer against the decided width (`fam_double(i16_col)`
+returning 40000 is `22003`).
+
+**Not yet:** a generic function cannot back an index or `CHECK` (`0A000`): a persisted dependency
+records the function's exact signature by type codes (format v31), which a generic slot has none of.
+A `DEFAULT` or view, resolved again by name, may call one. Named parameters, defaults, `VARIADIC`,
+adapting a bare literal into a container slot (`'{a,b}'` as `text[]`), typed kernels and prepare
+hooks are steps 3b and 3c. Exercised by the `layouts` extension's generic functions
+(`types/host_signature_jed.test`; the built-ins they mirror, oracle-checked, in
+`types/host_signature_builtin.test`).
 
 ### 4.3 Host-defined core (scalar) types — reasonable; climb the §3 ladder, the host picks how high
 
@@ -1769,7 +1850,7 @@ When a section here is ratified, update **in the same change** (mirrors [determi
 | §2 | Determinism-ownership is the line that moves | **proposed** (the governing principle) |
 | §3 | The `TypeExpr` model + the capability ladder + the closed container axis | **proposed** (composite arm is **landed**) |
 | §4.1 | Composite types (derived codec, G2 free, self-describing) | **landed as a type**; composite-**as-key** **landed** (§14 step 2, `composite-field-slots` [encoding.md §2.15](encoding.md); array-of-composite element the lone remaining `0A000`) |
-| §4.2 | Host scalar functions (registry, signature overloads, vectorized, cost, volatility) | **landed** (all 3 cores): registry + resolve + eval seam, exact-signature overloading, cost charged/gated, strict, wrong-type-caught, 42723 (§14 step 3); **plus** `component_id`/`semantic_version` + index-backing (§14 step 4); **plus** the batched column-in/column-out kernel ABI (§4.2.1), batched at the buffered projection, the streaming primary-key scan (projection + `WHERE`), and the streaming sort/spool emission. Non-strict, container args, cross-core *taint enforcement*, and batching at the remaining sites still deferred |
+| §4.2 | Host scalar functions (registry, signature overloads, vectorized, cost, volatility) | **landed** (all 3 cores): registry + resolve + eval seam, exact-signature overloading, cost charged/gated, strict, wrong-type-caught, 42723 (§14 step 3); **plus** `component_id`/`semantic_version` + index-backing (§14 step 4); **plus** the batched column-in/column-out kernel ABI (§4.2.1), batched at the buffered projection, the streaming primary-key scan (projection + `WHERE`), and the streaming sort/spool emission; **plus** non-strict calls (§4.2.4) and family, polymorphic and array/range slots with result rules (§4.2.6, Go; Rust and TypeScript following). Composite, enum and domain fixed slots, cross-core *taint enforcement*, and batching at the remaining sites still deferred |
 | §4.2.2 | Host operators — overloads of existing binary symbols and new (generic) symbols, bound to host functions | **landed** (all 3 cores, §14 step 4c; [host-types.md §6](host-types.md)) |
 | §4.3 | Host scalar types (Storable→Indexed ladder, `type_code 25`, opaque) | **landed** in the byte-order form of [host-types.md](host-types.md) (all 3 cores, `format_version` 67; a type directory entry from v74); a host comparator is a follow-on |
 | §5 | Dispatch — registry the many, inline the few (§5.1 splits the **seam** from the **dogfood**; function seam first) | **built** for built-in scalar functions + aggregates *and* the **host function injection seam** (§14 step 3, all 3 cores): a host kernel is reached by id through the frozen registry alongside the inlined built-in arms. Type-vtable depth (Fork A) + the type-method seam (step 5) **proposed** |

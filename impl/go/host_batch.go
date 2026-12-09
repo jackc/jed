@@ -276,7 +276,7 @@ rows:
 			slot.out = make([]Value, 0, n)
 		}
 		slot.ctx.bindFunc(hf, env.exec, env.rng, meter, call.hostColl, true)
-		slot.results, slot.err = hf.callBatch(&slot.ctx, cols, batchRows, slot.out[:0], &slot.lanes)
+		slot.results, slot.err = hf.callBatch(&slot.ctx, cols, batchRows, slot.out[:0], &slot.lanes, call.hostArgs)
 		if slot.ctx.abandoned {
 			// The kernel charged, reserved or failed through its context: those must happen at
 			// replay's point, so the chunk is dropped and the site calls the kernel row by row.
@@ -482,7 +482,7 @@ func (r *hostValueRun) callOne(k int, at func(int) Value, meter *costMeter) (Val
 	var one [1]Value
 	one[0] = at(k)
 	r.ctx.bindFunc(r.hf, r.db, r.db.session.statementRng(), meter, nil, false)
-	out, err := r.hf.callOneIn(&r.ctx, &r.sc, one[:])
+	out, err := r.hf.callOneIn(&r.ctx, &r.sc, one[:], r.hf.argTypes)
 	if err != nil {
 		return Value{}, err
 	}
@@ -553,7 +553,7 @@ func (r *hostValueRun) prefetch(start, n int, at func(int) Value, meter *costMet
 		r.out = make([]Value, 0, size)
 	}
 	r.ctx.bindFunc(r.hf, r.db, r.db.session.statementRng(), meter, nil, true)
-	r.results, r.err = r.hf.callBatch(&r.ctx, r.col, len(col), r.out[:0], &r.sc.lanes)
+	r.results, r.err = r.hf.callBatch(&r.ctx, r.col, len(col), r.out[:0], &r.sc.lanes, r.hf.argTypes)
 	if r.ctx.abandoned {
 		r.noBatch = true
 		r.results, r.err, r.valid = nil, nil, 0

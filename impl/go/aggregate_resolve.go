@@ -295,7 +295,7 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 	sigOf := func(id int) []hostSigType { return reg.aggregate(id).argTypes }
 	id, ok := hostExactSigMatch(sigOf, ids, tys)
 	if !ok {
-		chosen, _, matched, err := matchCoerced(s, fc, ids, sigOf, false, false, rargs, tys, sub, params)
+		chosen, _, matched, err := matchCoerced(s, fc, ids, sigOf, nil, false, false, rargs, tys, sub, params)
 		if err != nil {
 			return nil, nil, resolvedType{}, nil, err
 		}
@@ -304,7 +304,7 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 	if !ok {
 		if literals := bareStringLiterals(fc.Args); literals != nil {
 			var err error
-			if id, ok, err = matchHostLiteral(s, fc, ids, sigOf, rargs, tys, literals, false, sub, params); err != nil {
+			if id, _, ok, err = matchHostLiteral(s, fc, ids, sigOf, nil, rargs, tys, literals, false, sub, params); err != nil {
 				return nil, nil, resolvedType{}, nil, err
 			}
 		}

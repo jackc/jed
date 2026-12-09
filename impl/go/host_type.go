@@ -1917,7 +1917,7 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 	if !isHostTypeName(t.name) {
 		return newError(InvalidName, fmt.Sprintf("invalid host type name %q", t.name))
 	}
-	if builtinTypeName(t.name) || b.hostType(t.name) != nil {
+	if builtinTypeName(t.name) || isPolymorphicTypeName(t.name) || b.hostType(t.name) != nil {
 		return newError(DuplicateObject, fmt.Sprintf("type %q already exists", t.name))
 	}
 	if t.componentID == "" {
@@ -2100,7 +2100,7 @@ func (b *EnvironmentBuilder) RegisterCast(source, target, function string, conte
 	fn := -1
 	for i := range b.functions {
 		f := &b.functions[i]
-		if f.name == function && sameSig(f.argTypes, []hostSigType{src}) && f.result.equal(dst) {
+		if f.name == function && !f.generic() && sameSig(f.argTypes, []hostSigType{src}) && f.result.equal(dst) {
 			fn = i
 			break
 		}
@@ -2228,7 +2228,7 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 	fn := -1
 	for i := range b.functions {
 		f := &b.functions[i]
-		if f.name == o.function && sameSig(f.argTypes, []hostSigType{l, r}) {
+		if f.name == o.function && !f.generic() && sameSig(f.argTypes, []hostSigType{l, r}) {
 			fn = i
 			break
 		}

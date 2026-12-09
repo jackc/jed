@@ -35,6 +35,17 @@ func hostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bo
 		// A function naming an engine kernel is the built-in node that runs the kernel.
 		return engineKernelCallNode(reg, id, label, rargs, op)
 	}
+	if fn.generic() {
+		// A generic function matched exactly has only concrete scalar argument slots, so its rule
+		// is a fixed (container) type or the type of one of them (extensibility.md §4.2.6).
+		var result resolvedType
+		if fn.rule.kind == resultSameAs {
+			result = fn.argTypes[fn.rule.arg].resolved()
+		} else {
+			result, _ = genericResult(fn, genericBinding{}, nil)
+		}
+		return genericHostCallNode(reg, id, label, rargs, fn.argTypes, result)
+	}
 	node := &rExpr{
 		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: fn.result.scalar, hostOp: op, hostArgs: fn.argTypes,
 		hostVolatile: fn.volatility == VolatilityVolatile, trap: hostTrapClass(fn), hostCost: fn.cost,
@@ -43,6 +54,23 @@ func hostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bo
 		node.hostOperator = reg.operatorOf(label, id)
 	}
 	return node, fn.result.resolved()
+}
+
+// genericHostCallNode builds the call node of generic host function id (extensibility.md §4.2.6) for
+// one call: argSigs are the per-call types its arguments convert to and result the type its rule
+// decided, which the kernel's result is checked against.
+func genericHostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, argSigs []hostSigType, result resolvedType) (*rExpr, resolvedType) {
+	fn := reg.function(id)
+	scalar := scalarNone
+	if sig, ok := sigOfResolved(result); ok && sig.host == nil {
+		scalar = sig.scalar
+	}
+	res := result
+	node := &rExpr{
+		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: scalar, hostArgs: argSigs, hostRes: &res,
+		hostVolatile: fn.volatility == VolatilityVolatile, trap: hostTrapClass(fn), hostCost: fn.cost,
+	}
+	return node, result
 }
 
 // noteHostCall records, on the statement being resolved, what a call of host function id implies

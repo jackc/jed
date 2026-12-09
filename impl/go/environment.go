@@ -157,7 +157,7 @@ func (b *EnvironmentBuilder) RegisterFunction(f *HostFunction) error {
 		return err
 	}
 	for i := range b.functions {
-		if b.functions[i].name == entry.name && sameSig(b.functions[i].argTypes, entry.argTypes) {
+		if b.functions[i].name == entry.name && sameSlots(b.functions[i].signatureSlots(), entry.signatureSlots()) {
 			return newError(DuplicateFunction, "host function "+f.name+" already registered with this signature")
 		}
 	}

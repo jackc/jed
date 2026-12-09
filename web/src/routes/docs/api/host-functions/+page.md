@@ -88,8 +88,8 @@ application thread.
 
 ## A function's shape
 
-Each registered function carries a name, an **exact scalar argument signature**, a scalar result
-type, a kernel, and four declarations:
+Each registered function carries a name, an **exact scalar argument signature** (or a
+[generic one](#generic-signatures)), a scalar result type, a kernel, and four declarations:
 
 - **`cost`** — a non-negative static weight, charged once per call. This is the load-bearing one: it
   is **guarded against a session's `max_cost`**, so a heavy host function aborts `54P01` *before its
@@ -321,6 +321,42 @@ kernel charges the built-in's. Both fail with `22023`. Bind an operator to the f
 host function.
 
 <CodeTabs topic="host-engine-kernels" />
+
+<span id="generic-signatures"></span>
+
+## Generic signatures
+
+A function can take more than one exact type per argument, with the same signature language jed's
+own functions use:
+
+- **A family**: `family:integer` takes every integer width at no conversion cost, as a built-in such
+  as `abs` does, and the kernel receives the argument as its own type. `family:float` takes `f32`
+  and `f64`.
+- **A polymorphic type**, PostgreSQL's: `anyelement` (any one type), `anyarray` (an array, binding
+  its element type), `anyrange` (a range, binding its subtype), `anyenum` (an enum value),
+  `anycompatible` and `anycompatiblearray`. Every `anyelement`, `anyarray`, `anyrange` and
+  `anyenum` argument of a call must bind the same type; the `anycompatible` arguments are converted
+  to their common type, as `COALESCE` does. An untyped `NULL` or string literal takes the bound
+  type.
+- **An array or range type**: `text[]`, `i64[]`, `int8range`. An `i32[]` argument fills an `i64[]`
+  parameter, its elements widened.
+
+The result is a fixed type (arrays and ranges too), `promoted` (the common type of the family
+arguments), `same_as_input` (the first argument's type, or `same_as_input:2` the second's), or a
+polymorphic type read back from the call: `anyelement` from an `anyarray` argument is its element
+type, `anyarray` from an `anyelement` argument the array of it. As with any host function, the
+result your kernel returns is checked against the type the call decided.
+
+A call whose arguments bind inconsistently (`f(1, 'x'::text)` for `f(anyelement, anyelement)`)
+finds no function, `42883`; a call whose polymorphic arguments are all untyped is `42804`
+(*could not determine polymorphic type*). A result the arguments cannot decide, such as an
+`anyelement` result with no polymorphic argument, is `42P13` at registration. When an exact and a
+generic overload both fit a call equally well, the one whose parameters more of the arguments match
+exactly wins. A generic function cannot yet back an index or `CHECK` (`0A000`), bind an operator or
+cast, or be a lane kernel or an engine kernel. The Rust and TypeScript cores do not have
+generic signatures yet.
+
+<CodeTabs topic="host-generic-functions" />
 
 ## Resolution: built-ins win
 
