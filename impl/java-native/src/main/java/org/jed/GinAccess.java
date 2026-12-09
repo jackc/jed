@@ -10,9 +10,10 @@ import org.jed.storage.PersistentTree;
 
 /** Constant GIN bounds, canonical posting gathers, and leaf-group skip-scan costs. */
 final class GinAccess {
-    record Bound(Engine.Index index,List<byte[]>terms,boolean any,List<Bound> arms,boolean fullScan,SqlParser.Expr predicate) {
-        Bound(Engine.Index index,List<byte[]>terms,boolean any,List<Bound>arms,boolean fullScan) { this(index,terms,any,arms,fullScan,null); }
-        Bound withPredicate(SqlParser.Expr expression) { return new Bound(index,terms,any,arms,fullScan,expression); }
+    /** terms are posting prefixes; emptyItem marks a gather whose last term is the empty item (no term estimate). */
+    record Bound(Engine.Index index,List<byte[]>terms,boolean any,List<Bound> arms,boolean fullScan,SqlParser.Expr predicate,boolean emptyItem) {
+        Bound(Engine.Index index,List<byte[]>terms,boolean any,List<Bound>arms,boolean fullScan) { this(index,terms,any,arms,fullScan,null,false); }
+        Bound withPredicate(SqlParser.Expr expression) { return new Bound(index,terms,any,arms,fullScan,expression,emptyItem); }
         Bound(Engine.Index index,List<byte[]>terms,boolean any,List<Bound>arms) { this(index,terms,any,arms,false); }
         Bound(Engine.Index index,List<byte[]>terms,boolean any) { this(index,terms,any,List.of()); }
     }
@@ -35,17 +36,18 @@ final class GinAccess {
                     String strategy=null;SqlParser.Expr operand=null;
                     if(conjunct instanceof SqlParser.Quantified quantified && quantified.operator().equals("=") && quantified.quantifier().equals("any") && quantified.query()==null && column(quantified.array(),name,alias) && key.type().kind()==SqlType.Kind.ARRAY){strategy="member";operand=quantified.subject();}
                     if(conjunct instanceof SqlParser.Binary binary) {
-                        if(column(binary.left(),name,alias) && List.of("@>","&&","=","?","?|","?&","@?","@@").contains(binary.op())){strategy=binary.op();operand=binary.right();}
-                        else if(column(binary.right(),name,alias) && (List.of("&&","=").contains(binary.op()) || binary.op().equals("<@") && key.type().kind()==SqlType.Kind.JSONB)){strategy=binary.op().equals("<@")?"@>":binary.op();operand=binary.left();}
+                        boolean array=key.type().kind()==SqlType.Kind.ARRAY;
+                        if(column(binary.left(),name,alias) && (List.of("@>","&&","=","?","?|","?&","@?","@@").contains(binary.op()) || array && binary.op().equals("<@"))){strategy=binary.op();operand=binary.right();}
+                        else if(column(binary.right(),name,alias) && (List.of("&&","=","<@").contains(binary.op()) || array && binary.op().equals("@>"))){strategy=binary.op().equals("<@")?"@>":binary.op().equals("@>")?"<@":binary.op();operand=binary.left();}
                     }
                     if(strategy==null)continue;
                     boolean json=key.type().kind()==SqlType.Kind.JSONB;
-                    if(json && List.of("=","&&","member").contains(strategy) || !json && List.of("?","?|","?&","@?","@@").contains(strategy))continue;
+                    if(json && List.of("=","&&","member","<@").contains(strategy) ||!json && List.of("?","?|","?&","@?","@@").contains(strategy))continue;
                     SqlType expected=List.of("@?","@@").contains(strategy)?SqlType.JSONPATH:strategy.equals("member")?key.type().element():strategy.equals("?")?SqlType.TEXT:List.of("?|","?&").contains(strategy)?SqlType.array(SqlType.TEXT):key.type();
                     ScalarPlan.Expression expression;
                     try {expression=constants.resolve(operand,expected);}catch(SqlException failure){if(List.of("42703","42P01").contains(failure.sqlState()))continue;throw failure;}
                     if(!expression.constant() && !(operand instanceof SqlParser.Name))continue;
-                    SqlValue value=meter.unmetered(()->expression.run(meter));boolean any=List.of("&&","?|").contains(strategy);
+                    SqlValue value=meter.unmetered(()->expression.run(meter));boolean any=List.of("&&","?|","<@").contains(strategy);
                     if(List.of("@?","@@").contains(strategy) && !value.isNull()) {
                         GinJsonPath.Node extracted=GinJsonPath.extract(value.asJsonPath(),strategy.equals("@?"));
                         if(extracted==null)return new Bound(index,List.of(),false,List.of(),true).withPredicate(conjunct);return GinJsonPath.bound(index,k,extracted).withPredicate(conjunct);
@@ -66,9 +68,17 @@ final class GinAccess {
                             if(converted==null){if(!any)impossible=true;continue;}set.add(GinIndex.elementTerm(converted));
                         }
                         terms=impossible?List.of():List.copyOf(set);
+                        // <@ and = '{}' also gather the empty item (gin.md §2, format v64).
+                        boolean empty=!value.isNull() && (strategy.equals("<@") || strategy.equals("=") && elements.isEmpty());
+                        if(empty) {
+                            boolean tagged=index.keys().size()>1;List<byte[]>prefixes=new ArrayList<>();
+                            for(byte[]term:terms)prefixes.add(GinIndex.prefix(tagged,k,true,term));prefixes.add(GinIndex.emptyItem(tagged,k));
+                            return new Bound(index,prefixes,any,List.of(),false,null,true).withPredicate(conjunct);
+                        }
                         if(!impossible && terms.isEmpty() && !any && !strategy.equals("member"))return new Bound(index,List.of(),false,List.of(),true).withPredicate(conjunct);
                     }
-                    if(index.keys().size()>1){List<byte[]>tagged=new ArrayList<>();for(byte[]term:terms){byte[]bytes=new byte[term.length+1];bytes[0]=(byte)k;System.arraycopy(term,0,bytes,1,term.length);tagged.add(bytes);}terms=tagged;}
+                    boolean tagged=index.keys().size()>1;
+                    if(tagged || !json){List<byte[]>prefixes=new ArrayList<>();for(byte[]term:terms)prefixes.add(GinIndex.prefix(tagged,k,!json,term));terms=prefixes;}
                     return new Bound(index,terms,any).withPredicate(conjunct);
                 }
             }
@@ -122,8 +132,8 @@ final class GinAccess {
                 return result;
             }
             if(bound.terms().isEmpty())return result;
-            // v64: an array_ops term is stored behind its category byte.
-            List<byte[]>prefixes=bound.terms().stream().map(term->GinIndex.postingPrefix(bound.index(),term)).toList();
+            // Bound terms are already posting prefixes (column tag, array_ops category byte — format v64).
+            List<byte[]>prefixes=bound.terms();
             if(bound.any() || prefixes.size()==1) {
                 for(byte[]term:prefixes){charge(meter,tree.rangePageCount(term,true,Indexes.after(term),false),Costs.PAGE_READ);read(tree,term,result,meter);}return result;
             }

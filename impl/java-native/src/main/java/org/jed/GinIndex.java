@@ -54,31 +54,26 @@ final class GinIndex {
         else for(SqlValue element:value.asArray().elements())if(!element.isNull())terms.add(elementTerm(element));
         return List.copyOf(terms);
     }
-    /** v64 array_ops category bytes (PostgreSQL's GinNullCategory): an element term, and the empty item. */
-    static final byte CATEGORY_ELEMENT = 0, EMPTY_ITEM = 2;
-    /**
-     * The posting prefixes a row derives from one indexed value (gin.md §4, format v64): an array's element
-     * terms each behind category 0x00, plus the empty item 0x02 alone for an array with no element; a jsonb
-     * term is its flagged term. {@link #terms} stays the bare opclass term that ANALYZE counts.
-     */
-    static List<byte[]> postings(SqlValue value) {
-        if (value.isNull() || value.type().kind() == SqlType.Kind.JSONB) return terms(value);
-        List<byte[]> out = new ArrayList<>();
-        for (byte[] term : terms(value)) out.add(element(term));
-        if (value.asArray().elements().isEmpty()) out.add(new byte[] {EMPTY_ITEM});
-        return out;
+    /** The array_ops category bytes (gin.md §4, format v64): GIN_CAT_NORM_KEY and GIN_CAT_EMPTY_ITEM. */
+    static final byte CATEGORY_NORM_KEY=0x00,CATEGORY_EMPTY_ITEM=0x02;
+    /** A row's posting prefixes in index order: [tag] ‖ (0x00 ‖ element | 0x02 empty item | jsonb term) — gin.md §4/§4.4. */
+    static List<byte[]> postings(Engine.Index index,List<SqlValue>row) {
+        List<byte[]>result=new ArrayList<>();boolean tagged=index.keys().size()>1;
+        for(int i=0;i<index.keys().size();i++) {
+            SqlValue value=row.get(index.keys().get(i).column());boolean array=index.keys().get(i).type().kind()!=SqlType.Kind.JSONB;
+            if(array && !value.isNull() && value.asArray().elements().isEmpty()){result.add(emptyItem(tagged,i));continue;}
+            for(byte[]term:terms(value))result.add(prefix(tagged,i,array,term));
+        }
+        return result;
     }
-    private static byte[] element(byte[] term) {
-        byte[] out = new byte[term.length + 1]; out[0] = CATEGORY_ELEMENT; System.arraycopy(term, 0, out, 1, term.length); return out;
+    /** An opclass term's posting prefix: the column tag when tagged, then array_ops' category byte, then the term. */
+    static byte[] prefix(boolean tagged,int tag,boolean array,byte[]term) {
+        int head=(tagged?1:0)+(array?1:0);byte[]bytes=new byte[head+term.length];
+        if(tagged)bytes[0]=(byte)tag;
+        if(array)bytes[head-1]=CATEGORY_NORM_KEY;
+        System.arraycopy(term,0,bytes,head,term.length);return bytes;
     }
-    /** A query's bound term (column tag ‖ bare term) as the posting prefix stored in the index tree. */
-    static byte[] postingPrefix(Engine.Index index, byte[] term) {
-        boolean tagged = index.keys().size() > 1;
-        SqlType type = index.keys().get(tagged ? term[0] & 255 : 0).type();
-        if (type.kind() != SqlType.Kind.ARRAY) return term;
-        if (!tagged) return element(term);
-        byte[] out = new byte[term.length + 1]; out[0] = term[0]; out[1] = CATEGORY_ELEMENT; System.arraycopy(term, 1, out, 2, term.length - 1); return out;
-    }
+    static byte[] emptyItem(boolean tagged,int tag){return tagged?new byte[]{(byte)tag,CATEGORY_EMPTY_ITEM}:new byte[]{CATEGORY_EMPTY_ITEM};}
     static byte[] elementTerm(SqlValue value) {
         return switch(value.type().kind()) {
             case TEXT -> escaped(cut(SqlText.encode(value.asText())));
@@ -117,11 +112,7 @@ final class GinIndex {
             base.frame.values=row;
             return meter.unmetered(()->{
                 if(base.predicate!=null){SqlValue accepted=base.predicate.run(meter);if(accepted.isNull()||!accepted.asBoolean())return List.of();}
-                List<byte[]>result=new ArrayList<>();
-                for(int i=0;i<index.keys().size();i++)for(byte[]term:GinIndex.postings(row.get(index.keys().get(i).column()))) {
-                    if(index.keys().size()==1)result.add(term);else{byte[]tagged=new byte[term.length+1];tagged[0]=(byte)i;System.arraycopy(term,0,tagged,1,term.length);result.add(tagged);}
-                }
-                return result;
+                return postings(index,row);
             });
         }
     }

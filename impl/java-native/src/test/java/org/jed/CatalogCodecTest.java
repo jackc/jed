@@ -106,10 +106,7 @@ public final class CatalogCodecTest {
             PersistentTree.Entry entry;
             while ((entry = cursor.next()) != null) {
                 var row = Encoding.row(entry, table.types());
-                for (int i = 0; i < index.keys().size(); i++) for (byte[] term : GinIndex.postings(row.get(index.keys().get(i).column()))) {
-                    if (index.keys().size() > 1) { byte[] tagged = new byte[term.length + 1]; tagged[0] = (byte)i; System.arraycopy(term, 0, tagged, 1, term.length); term = tagged; }
-                    postings.computeIfAbsent(term, ignored -> new java.util.ArrayList<>()).add(entry.key());
-                }
+                for (byte[] term : GinIndex.postings(index, row)) postings.computeIfAbsent(term, ignored -> new java.util.ArrayList<>()).add(entry.key());
             }
         }
         long expectedCount = 0;
