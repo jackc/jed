@@ -80,7 +80,7 @@ module JedNative
                  ordered: ordered, target: target, rows: output_rows, join_rows: estimate_join_rows(visited, on, scope, sources), output_count: output_work, scans: [scans[outer_index], scans[inner_index]],
                  on: on, filter: filter, sources: [outer, inner] }
         candidates << base.merge(algorithm: :nested, cost: nested)
-        if (keys = hash_join_keys(gate, scopes[outer_index].length))
+        if (keys = hash_join_keys(gate, scopes[outer_index].length, costed: true))
           bytes = keys.sum { |_, _, type| FileFormat::STORAGE_WIDTH.fetch(type, 1) }
           matches = estimate_join_rows(visited, on, scope, sources)
           cost = common + (inner_rows + starts) * bytes + matches * (bytes + 4 * keys.length + expression_work(on))

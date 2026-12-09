@@ -469,7 +469,8 @@ module JedNative
       output = spill_owner(owners, RowSpool)
       predicate = compile_filter(join[:on], left_columns + right_columns)
       gate = join[:relation]&.dig(:native_original_on)
-      keys = hash_join_keys(gate ? compile_filter(gate, left_columns + right_columns) : predicate, left_columns.length)
+      keys = hash_join_keys(gate ? compile_filter(gate, left_columns + right_columns) : predicate, left_columns.length,
+                            costed: join[:relation]&.dig(:native_join_algorithm) == :hash)
       forced = join[:relation]&.dig(:native_join_algorithm) == :hash || join[:relation]&.dig(:native_fixed_hash)
       keys = nil if join[:relation]&.dig(:native_join_algorithm) == :nested
       if keys && !forced

@@ -1140,7 +1140,7 @@ module JedNative
       memory_owner = query_memory_owner if @query_memory
       memory_mask = query_memory_mask(columns) if @query_memory
       hash_gate = source[:native_original_on] ? compile_filter(source[:native_original_on], columns) : predicate
-      hash_table = hash_join_table(left, right, predicate, kind, gate: hash_gate, force: source[:native_join_algorithm] == :hash || source[:native_fixed_hash]) unless lateral || index_plan || source[:native_wide_outer] || source[:native_join_algorithm] == :nested
+      hash_table = hash_join_table(left, right, predicate, kind, gate: hash_gate, force: source[:native_join_algorithm] == :hash || source[:native_fixed_hash], costed: source[:native_join_algorithm] == :hash) unless lateral || index_plan || source[:native_wide_outer] || source[:native_join_algorithm] == :nested
       window = source[:native_join_window]
       compile_predicates = !@native_compilation_disabled && !@native_join_compilation_disabled
       if compile_predicates && !@native_compilation_immediate && !lateral && left.rows.instance_of?(Array)

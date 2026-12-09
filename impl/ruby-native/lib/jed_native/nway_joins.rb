@@ -156,7 +156,7 @@ module JedNative
       expressions = ready.map { |entry| compile_filter(entry[:ast], scope) }
       gates = ready.map { |entry| entry[:gate] }
       gate = join_conjunctions(gates)
-      keys = gate && hash_join_keys(compile_filter(gate, scope), left_scope.length)
+      keys = gate && hash_join_keys(compile_filter(gate, scope), left_scope.length, costed: !fixed)
       kind = fixed ? ready.first&.dig(:kind) || :cross : ready.empty? ? :cross : :inner
       source = context[:sources][ordinal].merge(native_original_on: gate, native_join_where: context[:where])
       indexes = join_index_plan(Relation.new(columns: left_scope, rows: []), source, kind, join_conjunctions(ready.map { |entry| entry[:ast] }), nil, choose: false, all: !fixed)

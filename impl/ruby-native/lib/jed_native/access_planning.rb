@@ -211,6 +211,10 @@ module JedNative
         return rows - (rows + 199) / 200 if %w[<> !=].include?(operator)
         denominator = %w[= like ilike ~ ~* !~ !~*].include?(operator) ? 200 : %w[< <= > >=].include?(operator) ? 3 : nil
         return (rows + denominator - 1) / denominator if denominator
+      elsif expression.kind == :regex_operator
+        # estimator.md §7: the match fact (DEFAULT_MATCH_SEL); a negated match is its complement.
+        matched = (rows + 199) / 200
+        return expression.value.start_with?('!') ? rows - matched : matched
       elsif expression.kind == :unary
         return rows - estimate_predicate(rows, expression.args.first) if expression.value == 'not'
         return (rows + 199) / 200 if expression.value == 'is null'

@@ -4,15 +4,23 @@ module JedNative
   # The hash table is lookup-only: build entries retain input order and probe
   # rows determine output order. Canonical key bytes also define work charges.
   module HashJoins
-    def hash_join_keys(predicate, left_width)
+    # costed selects the residual gate (cost.md §3 "hash JOIN"): a candidate the
+    # cost search weighs against the nested loop (two-relation and N-way search,
+    # MERGE) admits any conjunct the safe-conjunct gate (planner.md §3.5) admits;
+    # the staged fixed choice keeps the leaf =/<> gate.
+    def hash_join_keys(predicate, left_width, costed: false)
       return unless predicate
       terms = conjunctions(predicate)
       return unless terms.all? do |term|
-        term.kind == :binary && %w[= != <>].include?(term.value) &&
-          term.args.all? { |arg| %i[column literal].include?(arg.kind) }
+        if costed
+          pushdown_safe?(term)
+        else
+          term.kind == :binary && %w[= != <>].include?(term.value) &&
+            term.args.all? { |arg| %i[column literal].include?(arg.kind) }
+        end
       end
       keys = terms.filter_map do |term|
-        next unless term.value == '=' && term.args.all? { |arg| arg.kind == :column }
+        next unless term.kind == :binary && term.value == '=' && term.args.all? { |arg| arg.kind == :column }
         left, right = term.args
         left, right = right, left if left.value >= left_width
         next unless left.value < left_width && right.value >= left_width
@@ -32,9 +40,9 @@ module JedNative
       !element || hash_join_keyable?(element)
     end
 
-    def hash_join_table(left, right, predicate, kind, gate: predicate, force: false)
+    def hash_join_table(left, right, predicate, kind, gate: predicate, force: false, costed: false)
       return unless %i[inner left left_outer].include?(kind)
-      keys = hash_join_keys(gate, left.columns.length)
+      keys = hash_join_keys(gate, left.columns.length, costed: costed)
       return unless keys
       unless force || %i[left left_outer].include?(kind)
         # Ordinary scans are common to these two candidates. Compare their

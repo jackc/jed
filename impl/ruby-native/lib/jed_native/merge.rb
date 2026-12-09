@@ -445,7 +445,7 @@ module JedNative
                    on: on, probe: probe, clauses: clauses, filter: filter, touched: touched, access: access,
                    return_scope: return_scope, return_exprs: return_exprs, return_columns: return_columns,
                    by_source: clauses.any? { |clause| clause[:match] == :by_source } }
-      keys = access[:kind] == :full && hash_join_keys(on, width)
+      keys = access[:kind] == :full && hash_join_keys(on, width, costed: true)
       prepared[:hash] = keys if keys && merge_hash_estimate(prepared, keys, statement)
       prepared
     end
@@ -456,7 +456,7 @@ module JedNative
       rows = source.rows
       saturate = ->(value) { [value, QueryPlans::MAX_ESTIMATE].min }
       nested = saturate.call(source.cost + rows * access[:pipeline_cost])
-      keys = prepared[:hash] || (access[:kind] == :full && hash_join_keys(prepared[:on], prepared[:width]))
+      keys = prepared[:hash] || (access[:kind] == :full && hash_join_keys(prepared[:on], prepared[:width], costed: true))
       return [nested, nil] unless keys
       full = estimate_scan_candidate(t, nil, { kind: :full, terms: [] }, statement)
       bytes = keys.sum { |_, _, type| FileFormat::STORAGE_WIDTH.fetch(type, 1) }

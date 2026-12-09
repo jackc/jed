@@ -471,7 +471,7 @@ module JedNative
       when :column then "##{expression.value}"
       when :param then "$#{expression.value + 1}"
       when :outer then "outer(#{Array(expression.value).join(',')})"
-      when :binary, :json_operator
+      when :binary, :json_operator, :regex_operator
         # Array containment renders as its catalog function (contains / contained_by / overlaps).
         if expression.kind == :binary && (name = PLAN_ARRAY_OPERATORS[expression.value]) && args.any? { |argument| argument.type.to_s.end_with?('[]') }
           return "#{name}(#{plan_expression(args[0])}, #{plan_expression(args[1])})"

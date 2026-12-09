@@ -188,6 +188,8 @@ module JedNative
           pattern = plan_constant(args.last)
           return false unless pattern.nil? || pattern.is_a?(String)
           return false if pattern && (pattern[/\\+\z/] || '').length.odd?
+        elsif %w[/ %].include?(expression.value)
+          return false unless pushdown_integer_divisor?(expression)
         elsif !%w[and or = != <> < <= > >= is\ distinct\ from is\ not\ distinct\ from].include?(expression.value)
           return false
         end
@@ -196,8 +198,38 @@ module JedNative
           return false if label && label.name != 'C'
         end
         args.all? { |arg| pushdown_safe?(arg) }
+      when :regex_operator
+        args.all? { |arg| pushdown_safe?(arg) } && pushdown_regex_pattern?(expression)
       else false
       end
+    end
+
+    PUSHDOWN_INTEGER_TYPES = %w[i16 i32 i64].freeze
+
+    # planner.md §3.5: integer / and % trap only on a zero divisor (22012) and
+    # on MIN / -1 (22003); a plan-time divisor that is NULL or an integer
+    # outside {0, -1} proves neither can happen.
+    def pushdown_integer_divisor?(expression)
+      return false unless PUSHDOWN_INTEGER_TYPES.include?(expression.type) &&
+        expression.args.all? { |arg| PUSHDOWN_INTEGER_TYPES.include?(arg.type) }
+      divisor = plan_constant(expression.args[1])
+      divisor.nil? || (divisor.is_a?(Integer) && divisor != 0 && divisor != -1)
+    end
+
+    # planner.md §3.5: a regex match traps only when its pattern fails to
+    # compile. A constant pattern compiled at resolve; a case-sensitive
+    # plan-time pattern compiles now (unmetered); a NULL one never runs. A
+    # case-insensitive parameter pattern is never proven (its fold reads the
+    # Environment's casing table).
+    def pushdown_regex_pattern?(expression)
+      return true if expression.extra[:program]
+      pattern = plan_constant(expression.args[1])
+      return true if pattern.nil?
+      return false unless pattern.is_a?(String) && expression.extra[:flags] != 'i'
+      expression.extra[:similar] ? Similar.compile(pattern) : RegexProgram.new(pattern)
+      true
+    rescue Error
+      false
     end
 
     def pushdown_strict_bound?(node)
