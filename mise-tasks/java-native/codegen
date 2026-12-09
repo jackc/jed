@@ -204,7 +204,7 @@ outputs["FormattingCatalog.java"] = header + "final class FormattingCatalog {\n 
 outputs.each do |name, content|
   path = File.join(JavaNativeTasks::PACKAGE, "src/main/java/org/jed", name)
   if ENV["usage_check"] == "true"
-    abort "Stale generated catalog #{path}" unless File.file?(path) && File.binread(path) == content
+    abort "Stale generated catalog #{path}" unless File.file?(path) && File.binread(path) == content.b
   else
     FileUtils.mkdir_p(File.dirname(path))
     File.write(path, content)
@@ -245,7 +245,7 @@ end
 path = File.join(JavaNativeTasks::PACKAGE, "src/test/resources/encoding.tsv")
 content = key_rows.join("\n") + "\n"
 if ENV["usage_check"] == "true"
-  abort "Stale generated fixture #{path}" unless File.file?(path) && File.binread(path) == content
+  abort "Stale generated fixture #{path}" unless File.file?(path) && File.binread(path) == content.b
 else
   FileUtils.mkdir_p(File.dirname(path))
   File.write(path, content)
@@ -264,7 +264,7 @@ end
 path = File.join(JavaNativeTasks::PACKAGE, "src/test/resources/temporal.tsv")
 content = temporal_rows.join("\n") + "\n"
 if ENV["usage_check"] == "true"
-  abort "Stale generated fixture #{path}" unless File.file?(path) && File.binread(path) == content
+  abort "Stale generated fixture #{path}" unless File.file?(path) && File.binread(path) == content.b
 else
   FileUtils.mkdir_p(File.dirname(path))
   File.write(path, content)
@@ -281,7 +281,7 @@ end
 path = File.join(JavaNativeTasks::PACKAGE, "src/test/resources/interval.tsv")
 content = interval_rows.join("\n") + "\n"
 if ENV["usage_check"] == "true"
-  abort "Stale generated fixture #{path}" unless File.file?(path) && File.binread(path) == content
+  abort "Stale generated fixture #{path}" unless File.file?(path) && File.binread(path) == content.b
 else
   FileUtils.mkdir_p(File.dirname(path))
   File.write(path, content)
@@ -297,7 +297,7 @@ end
 {"prng.tsv" => prng_rows.join("\n") + "\n", "timezones.tsv" => timezone_rows.join("\n") + "\n", "tzdata.jtz" => File.binread(File.join(spec, "tz/fixtures/tzdata.jtz"))}.each do |name, content|
   path = File.join(JavaNativeTasks::PACKAGE, "src/test/resources", name)
   if ENV["usage_check"] == "true"
-    abort "Stale generated fixture #{path}" unless File.file?(path) && File.binread(path) == content
+    abort "Stale generated fixture #{path}" unless File.file?(path) && File.binread(path) == content.b
   else
     File.binwrite(path, content)
   end
@@ -313,7 +313,7 @@ end
 path = File.join(JavaNativeTasks::PACKAGE, "src/test/resources/regex.tsv")
 content = regex_rows.join("\n") + "\n"
 if ENV["usage_check"] == "true"
-  abort "Stale generated fixture #{path}" unless File.file?(path) && File.binread(path) == content
+  abort "Stale generated fixture #{path}" unless File.file?(path) && File.binread(path) == content.b
 else
   File.binwrite(path, content)
 end
@@ -324,7 +324,7 @@ end
 path = File.join(JavaNativeTasks::PACKAGE, "src/test/resources/similar.tsv")
 content = similar_rows.join("\n") + "\n"
 if ENV["usage_check"] == "true"
-  abort "Stale generated fixture #{path}" unless File.file?(path) && File.binread(path) == content
+  abort "Stale generated fixture #{path}" unless File.file?(path) && File.binread(path) == content.b
 else
   File.binwrite(path, content)
 end
@@ -342,7 +342,7 @@ end
 {"collation.tsv" => collation_rows.join("\n") + "\n", "unicode.jucd" => File.binread(File.join(spec, "collation/fixtures/unicode.jucd"))}.each do |name, content|
   path = File.join(JavaNativeTasks::PACKAGE, "src/test/resources", name)
   if ENV["usage_check"] == "true"
-    abort "Stale generated fixture #{path}" unless File.file?(path) && File.binread(path) == content
+    abort "Stale generated fixture #{path}" unless File.file?(path) && File.binread(path) == content.b
   else
     FileUtils.mkdir_p(File.dirname(path)); File.binwrite(path, content)
   end
