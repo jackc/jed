@@ -311,7 +311,9 @@ module JedNative
     attr_accessor :element_type, :dimensions, :lower_bounds
     def initialize(values = [], element_type: nil, lower_bound: 1, dimensions: nil, lower_bounds: nil)
       if dimensions.nil? && values.any? { |v| v.is_a?(ArrayValue) }
-        raise Error.new('42804', 'cannot mix array and scalar elements') unless values.all? { |v| v.is_a?(ArrayValue) }
+        raise Error.new('42804', 'cannot mix array and scalar elements') unless values.all? { |v| v.nil? || v.is_a?(ArrayValue) }
+        # A NULL sub-array leaves the result non-rectangular (array.md §11).
+        raise Error.new('2202E', 'multidimensional arrays must have matching dimensions') if values.any?(&:nil?)
         shape = values.first.dimensions
         raise Error.new('2202E', 'multidimensional arrays must have matching dimensions') unless values.all? { |v| v.dimensions == shape && v.lower_bounds == values.first.lower_bounds }
         dimensions = [values.length] + shape

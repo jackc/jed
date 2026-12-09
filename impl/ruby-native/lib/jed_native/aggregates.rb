@@ -412,6 +412,8 @@ module JedNative
             arg.value = cast_value(arg.value, key.type, source_type: 'text')
             arg.type = key.type
           end
+          # Each pair is also a common-type site: a bare literal reads as the key's type.
+          adapt_site_literals([arg, key])
           common_type(arg.type, key.type)
         end
         type = %w[rank dense_rank].include?(name) ? 'i64' : 'f64'

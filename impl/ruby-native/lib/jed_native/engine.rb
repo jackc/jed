@@ -1442,10 +1442,16 @@ module JedNative
     # string literal takes no part in choosing the type; when the other inputs
     # choose a string-native type, an array or a range, it is read as that type
     # (types.md §5). Otherwise the site unifies every input as before.
-    SITE_LITERAL_SCALARS = %w[bytea uuid date timestamp timestamptz interval json jsonb jsonpath].freeze
+    SITE_LITERAL_SCALARS = %w[bytea uuid date time timestamp timestamptz interval json jsonb jsonpath].freeze
 
     def site_common_type(expressions)
       adapt_site_literals(expressions)
+      # Categories are checked before any conversion: an array beside a
+      # non-array is 42804 at the scalar, before two arrays' 42846 (types.md §4).
+      typed = expressions.map { |e| Types.normalize(e.type) }.reject { |t| %w[unknown null].include?(t) }
+      if typed.any? { |t| t.end_with?('[]') } && (scalar = typed.find { |t| !t.end_with?('[]') })
+        raise Error.new('42804', "array and #{scalar} cannot be matched")
+      end
       expressions.map(&:type).reduce('unknown') { |a, b| common_type(a, b) }
     end
 

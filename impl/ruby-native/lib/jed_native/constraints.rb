@@ -189,6 +189,12 @@ module JedNative
                        (target == 'text' && type_contains_timestamptz?(source.type))
         runtime_date = source.type == 'text' && %w[date timestamp timestamptz].include?(target) && source.kind != :literal
         reject_index_dependency if crosses_zone || runtime_date
+        # An enum's text casts (and their element-wise array forms) read the
+        # catalog: they are stable (enum.md §2).
+        enum_side = ->(type) { respond_to?(:enum_type, true) && enum_type(type.to_s.sub(/(?:\[\])+\z/, '')) }
+        if source.type != target && source.kind != :literal && (enum_side.call(source.type) || enum_side.call(target))
+          reject_index_dependency
+        end
       end
     end
 

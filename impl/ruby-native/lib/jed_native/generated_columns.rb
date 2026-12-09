@@ -19,7 +19,8 @@ module JedNative
         columns = stmt[:columns].map { |column| column.merge(type: Types.normalize(column[:type])) }
         # §2.4: every column's type check, then the generation expressions in
         # column order, then the constraint rules.
-        columns.each { |column| check_virtual_column_type(column[:name], column[:type]) if column[:virtual] }
+        # A domain column arrives erased to its base, its domain kept beside it.
+        columns.each { |column| check_virtual_column_type(column[:name], column[:domain] || column[:type]) if column[:virtual] }
         definition = { name: stmt[:name], columns: columns, constraints: [] }
         columns.each { |column| validate_generation(definition, column) if column[:generated] }
         inline = columns.filter_map { |column| column[:references]&.merge(columns: [column[:name]]) }
@@ -62,8 +63,8 @@ module JedNative
 
     # The kind of a user-defined type: :domain, :enum or :composite, else nil.
     def user_type_kind(type)
-      return :domain if respond_to?(:domain_type?, true) && domain_type?(type)
-      return :enum if respond_to?(:enum_type?, true) && enum_type?(type)
+      return :domain if respond_to?(:domain_type, true) && domain_type(type)
+      return :enum if respond_to?(:enum_type, true) && enum_type(type)
       return :composite if @types.key?(type)
       nil
     end
@@ -281,7 +282,8 @@ module JedNative
           if item.kind == :host_call
             raise Error.new('0A000', 'generation expression uses user-defined function')
           end
-          if %i[column cast literal].include?(item.kind) && user_defined_type?(item.type)
+          # A cast to a domain compiles to its base under a domain check.
+          if %i[column cast literal].include?(item.kind) && user_defined_type?(item.type) || item.kind == :domain_check
             raise Error.new('0A000', 'generation expression uses user-defined type')
           end
           pending << item.args if item.args

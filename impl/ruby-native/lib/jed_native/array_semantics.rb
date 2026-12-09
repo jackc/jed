@@ -25,6 +25,13 @@ module JedNative
           right.type = left.type + '[]'
           right.value = cast_value(right.value, right.type)
         end
+        # A bare ARRAY[...] of string literals reads them as x's type
+        # (array-functions.md §11.5 item 15, a ledgered divergence).
+        if right.kind == :array && !right.args.empty? && right.args.all? { |arg| site_bare_literal?(arg) } &&
+            !left.type.end_with?('[]') && site_literal_target?(left.type)
+          right.args.each { |arg| adapt_site_literal(arg, left.type) }
+          right.type = "#{Types.normalize(left.type)}[]"
+        end
         raise Error.new('42P18', 'array type is indeterminate') if right.type == 'unknown'
         raise Error.new('42809', 'ANY/ALL requires an array operand') unless right.type.end_with?('[]')
         element = Expression.new(kind: :element, type: right.type.delete_suffix('[]'))

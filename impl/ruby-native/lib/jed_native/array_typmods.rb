@@ -22,7 +22,8 @@ module JedNative
       return super unless mod && type.is_a?(String) && type.end_with?('[]')
 
       result = super(value, column.merge(type_mod: nil, typmod: nil), source)
-      element = column.merge(type: type[0...-2], type_mod: mod, typmod: nil, nullable: true)
+      # The array's domain checks the rounded elements once, after this (domains.md §3).
+      element = column.merge(type: type[0...-2], type_mod: mod, typmod: nil, nullable: true, domain: nil)
       ArrayTypmods.map_elements(result) { |item| assign(item, element) }
     end
 
