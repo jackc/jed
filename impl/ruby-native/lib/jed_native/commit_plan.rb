@@ -71,8 +71,7 @@ module JedNative
         end
         data_roots << data_root
         index_roots << roots
-        encoded = @codec.table_entry_bytes(table, data_root, roots, table[:row_count] || table[:rows].length)
-        metadata, = @codec.decode_table_entry(encoded, 0)
+        metadata, = @codec.table_entry_round_trip(table, data_root, roots, table[:row_count] || table[:rows].length)
         metadata[:columns] = @codec.leaf_table_cols(metadata)
         fixed_key = @codec.tree_fixed_key?(metadata)
         metadata[:columns].each { |c| c[:tree_fixed_key] = fixed_key }

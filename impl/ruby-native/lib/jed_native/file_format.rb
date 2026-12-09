@@ -8,6 +8,7 @@ require_relative "persistent_tree"
 require_relative "paged_rows"
 require_relative "stored_value"
 require_relative "crypto"
+require_relative "type_directory"
 
 module JedNative
   # Experimental v56 codec. Adapted from the independently handwritten Ruby
@@ -16,7 +17,7 @@ module JedNative
   class FileFormat
     include PersistentTrees
     MAGIC = "JEDB".b
-    VERSION = 56
+    VERSION = 75
     PAGE_HEADER = 16 # v7: the 12-byte v6 header (page_type/item_count/next_page) + a 4-byte per-page crc32 at offset 12
     ROOT_PAGE = 2  # the catalog root of a *fresh empty* db; relocatable thereafter (meta.root_page)
     TXID = 1
@@ -44,10 +45,90 @@ module JedNative
 
     WIDTH = { "i16" => 2, "i32" => 4, "i64" => 8, "timestamp" => 8, "timestamptz" => 8,
               "date" => 4 }.freeze
-    TYPECODE = { "i16" => 1, "i32" => 2, "i64" => 3, "text" => 4, "boolean" => 5, "decimal" => 6,
-                 "bytea" => 7, "uuid" => 8, "timestamp" => 9, "timestamptz" => 10, "interval" => 11,
-                 "f64" => 12, "f32" => 13, "date" => 16, "json" => 18, "jsonb" => 19 }.freeze
-    CODETYPE = TYPECODE.invert.freeze
+    TYPE_REF_SCALAR = TypeDirectory::TYPE_REF_SCALAR
+
+    # --- the type directory (v74) --------------------------------------------------------------
+    #
+    # While a catalog is encoded, @tdir collects (first pass) then indexes (second pass) the scalar
+    # types its references name; while one is decoded, @read_dir holds its group-10 entries in index
+    # order. A reference to a preloaded type is scalar_ref; `m` carries the member's typmod fields.
+    def scalar_ref(type, m = {})
+      id = TypeDirectory::PRELOADED.fetch(type) { raise "no preloaded type #{type}" }
+      tdir.ref(id, TypeDirectory.pack_typmod(type, m))
+    end
+
+    def tdir
+      @tdir or raise "no type directory is being written"
+    end
+
+    def with_type_directory(writer)
+      saved, @tdir = @tdir, writer
+      yield
+    ensure
+      @tdir = saved
+    end
+
+    def with_read_directory(slots)
+      saved, @read_dir = @read_dir, slots
+      yield
+    ensure
+      @read_dir = saved
+    end
+
+    # Encode with a fresh directory: once collecting, once writing. Returns [result, directory entries].
+    def two_pass_directory
+      writer = TypeDirectory::Writer.new
+      with_type_directory(writer) { yield }
+      entries = writer.build!
+      [with_type_directory(writer) { yield }, entries]
+    end
+
+    # Read a reference after its code byte 26 → [type string, typmod fields, slot, pos].
+    def read_type_ref(buf, pos)
+      raw, pos = take(buf, pos, 6)
+      idx, typmod = raw.unpack("nl>")
+      slots = @read_dir or raise "no type directory to resolve a type reference"
+      slot = slots[idx] or raise "type reference #{idx} past the directory's #{slots.size} entries"
+      raise "type reference typmod #{typmod}" if typmod < -1
+
+      slot[:used] = true
+      slot[:typmods] << typmod if typmod >= 0
+      if slot[:preloaded]
+        return [slot[:name], TypeDirectory.unpack_typmod(slot[:name], typmod), slot, pos]
+      end
+
+      [slot[:name], TypeDirectory::NO_TYPMOD, slot, pos]
+    end
+
+    # A code-26 reference (its code byte included) that carries no typmod: a range element or a
+    # function signature's type.
+    def read_plain_type_ref(buf, pos, what)
+      cb, pos = take(buf, pos, 1)
+      raise "#{what}: type code #{cb.getbyte(0)} is not a type reference" unless cb.getbyte(0) == TYPE_REF_SCALAR
+      raise "#{what}: a type modifier" unless buf.byteslice(pos + 2, 4)&.unpack1("l>") == -1
+
+      type, _tm, slot, pos = read_type_ref(buf, pos)
+      [type, slot, pos]
+    end
+
+    # A range's element reference (code 17 already consumed) → [range name, pos].
+    def read_range_elem(buf, pos)
+      type, slot, pos = read_plain_type_ref(buf, pos, "range element")
+      raise "type #{type} is not a range element subtype" unless slot[:preloaded]
+
+      [RANGE_ELEM.key(type) || raise("type #{type} is not a range element subtype"), pos]
+    end
+
+    # After a whole catalog is read: every entry is used, and every pair's typmod is one a reference uses.
+    def check_type_directory!(slots)
+      slots.each do |s|
+        raise "type directory entry #{s[:name]} is used by no reference" unless s[:used]
+
+        s[:pairs].each_key do |tm|
+          raise "type #{s[:name]}: a pair for typmod #{tm}, which no reference uses" unless s[:typmods].include?(tm)
+        end
+      end
+    end
 
     # An array (T[]) column type is the element type's string with a trailing "[]" (spec/design/array.md
     # §2 — structural, no catalog object). `array_elem("i32[]")` => "i32"; nil for a non-array type.
@@ -666,11 +747,11 @@ module JedNative
 
     # An array column's ELEMENT-TYPE descriptor (spec/design/array.md §3): the element's type code,
     # then (for a composite element) its name. v1 elements are scalars. Mutates `out`.
-    def push_array_element_type(out, elem_type)
+    def push_array_element_type(out, elem_type, m = {})
       if composite_fields(elem_type)
         out << [14].pack("C") << length16(elem_type) << elem_type.b
       else
-        out << [TYPECODE.fetch(elem_type)].pack("C")
+        out << scalar_ref(elem_type, m)
       end
     end
 
@@ -681,9 +762,12 @@ module JedNative
       code = cb.getbyte(0)
       if code == 14
         name, pos = take_str(buf, pos)
-        [name, pos]
+        [name, TypeDirectory::NO_TYPMOD, pos]
+      elsif code == TYPE_REF_SCALAR
+        type, tm, _slot, pos = read_type_ref(buf, pos)
+        [type, tm, pos]
       else
-        [CODETYPE.fetch(code), pos]
+        raise "array element type code #{code} is retired or unknown"
       end
     end
 
@@ -806,7 +890,7 @@ module JedNative
           gtext = generated_text(c)
           aflags |= 0b1000_1000 if gtext
           out << [aflags].pack("C")
-          push_array_element_type(out, elem)
+          push_array_element_type(out, elem, c)
           out << length16(gtext) << gtext.b if gtext
           out << length16(c[:collation]) << c[:collation].b if c[:collation]
           next
@@ -818,11 +902,12 @@ module JedNative
           gtext = generated_text(c)
           # bit7 is_generated + bit3 (v55): the generation text follows the element descriptor.
           out << [(c[:not_null] ? 0b10 : 0) | (gtext ? 0b1000_1000 : 0)].pack("C")
-          out << [TYPECODE.fetch(relem)].pack("C")
+          out << scalar_ref(relem)
           out << length16(gtext) << gtext.b if gtext
           next
         end
-        out << [TYPECODE.fetch(c[:type])].pack("C")
+        ref = scalar_ref(c[:type], c)
+        out << ref.byteslice(0, 1)
         gtext = generated_text(c)
         has_default = c[:default] != :none
         has_default_expr = !c[:default_expr].nil? || !gtext.nil?
@@ -845,14 +930,8 @@ module JedNative
         # bit7 is_generated (v55) — a stored generated column, always with bit3 (generated-columns.md §6).
         flags |= 0b1000_0000 if gtext
         out << [flags].pack("C")
-        # A decimal column appends its typmod (precision, scale) — only for type_code 6, so
-        # non-decimal entries are byte-unchanged. precision 0 = unconstrained numeric.
-        out << u16(c[:precision] || 0) << u16(c[:scale] || 0) if c[:type] == "decimal"
-        # A text column appends its varchar(n) max length (u32) — only for type_code 4 (v22). 0 =
-        # unbounded (spec/design/types.md §15).
-        out << u32(c[:varchar_len] || 0) if c[:type] == "text"
-        # A timestamp/timestamptz/interval column appends its precision / qualifier typmod (v43).
-        out << temporal_typmod_bytes(c[:type], c[:temporal])
+        # The rest of the column's type reference (v74): u16 directory index ‖ i32 typmod.
+        out << ref.byteslice(1..)
         # A column with a constant DEFAULT (flags bit2) appends its pre-evaluated default value via
         # the same value codec rows use — AFTER the typmod, presence-gated. A DEFAULT NULL is one
         # 0x01. An EXPRESSION default (flags bit3, v8) instead appends its expr-text (u16 length +
@@ -986,6 +1065,9 @@ module JedNative
     CAT_STATE = 5
     CAT_STATS = 6
     CAT_VIEW = 7
+    CAT_ENUM = 8
+    CAT_DOMAIN = 9
+    CAT_TYPEDIR = 10
     CATALOG_COLS = [{ name: "body", type: "bytea", tree_fixed_key: false }.freeze].freeze
     CATALOG_TABLE = { name: "\x00catalog", catalog: true, columns: CATALOG_COLS, pk_order: [] }.freeze
     DATABASE_KEY = "\x00".b.freeze
@@ -1028,7 +1110,25 @@ module JedNative
 
     # Every entry of a catalog as [key, body], in ascending key order. `tables` carry their roots in
     # parallel arrays (`root_data[i]`, `index_roots[i]`).
+    # The type directory (v74, group 10) is the set of scalar types the entries reference, so the entries
+    # are encoded twice: once collecting the directory, once writing each reference's index into it.
     def catalog_records(types, sequences, collations, tables, root_data, index_roots, views)
+      recs, dir = two_pass_directory { catalog_entry_records(types, sequences, collations, tables, root_data, index_roots, views) }
+      recs += dir.map { |name, body| [cat_key(CAT_TYPEDIR, name), body] }
+      recs.sort_by!(&:first)
+      recs.each_cons(2) { |a, b| raise "duplicate catalog key #{a[0].unpack1('H*')}" if a[0] == b[0] }
+      recs
+    end
+
+    # A table definition encoded and decoded again under a directory of its own types (the commit
+    # path's metadata round trip).
+    def table_entry_round_trip(table, root_data_page, index_roots, row_count)
+      bytes, dir = two_pass_directory { table_entry_bytes(table, root_data_page, index_roots, row_count) }
+      slots = dir.map { |name, body| TypeDirectory.decode_entry(name, body) }
+      with_read_directory(slots) { decode_table_entry(bytes, 0) }
+    end
+
+    def catalog_entry_records(types, sequences, collations, tables, root_data, index_roots, views)
       recs = [[DATABASE_KEY, "".b]]
       types.each { |ct| recs << [cat_key(CAT_TYPE, ct[:name]), strip_entry_name(composite_type_entry_bytes(ct))] }
       sequences.each { |sq| recs << [cat_key(CAT_SEQUENCE, sq[:name]), strip_entry_name(sequence_entry_bytes(sq))] }
@@ -1043,8 +1143,6 @@ module JedNative
         statistics_entries(t).each { |e| recs << statistics_record(e) }
       end
       views.each { |v| recs << [cat_key(CAT_VIEW, v[:name]), strip_entry_name(view_entry_bytes(v))] }
-      recs.sort_by!(&:first)
-      recs.each_cons(2) { |a, b| raise "duplicate catalog key #{a[0].unpack1('H*')}" if a[0] == b[0] }
       recs
     end
 
@@ -1183,22 +1281,17 @@ module JedNative
           # An array-typed field (spec/design/array.md §12): type_code 15 + the inline element-type
           # descriptor (§3), before the flags byte — mirroring where a nested-composite name sits.
           out << [15].pack("C")
-          push_array_element_type(out, elem)
+          push_array_element_type(out, elem, f)
         elsif (relem = range_elem(f[:type]))
-          # A range-typed field (v41, composite.md §3): type_code 17 + the one-byte range element
-          # descriptor (ranges.md §3), before the flags byte. A range takes no typmod.
-          out << [17].pack("C") << [TYPECODE.fetch(relem)].pack("C")
-        elsif TYPECODE.key?(f[:type])
-          out << [TYPECODE.fetch(f[:type])].pack("C")
+          # A range-typed field (v41, composite.md §3): code 17 + the element's reference, before the
+          # flags byte. A range takes no typmod.
+          out << [17].pack("C") << scalar_ref(relem)
+        elsif TypeDirectory.preloaded?(f[:type])
+          out << scalar_ref(f[:type], f) # the field's reference carries its typmod (v74)
         else
           out << [14].pack("C") << length16(f[:type]) << f[:type].b # nested composite, by name
         end
         out << [f[:not_null] ? 1 : 0].pack("C")
-        out << u16(f[:precision] || 0) << u16(f[:scale] || 0) if f[:type] == "decimal"
-        # A text field appends its varchar(n) max length (u32, v22); 0 = unbounded (types.md §15).
-        out << u32(f[:varchar_len] || 0) if f[:type] == "text"
-        # A timestamp/timestamptz/interval field appends its typmod (v43).
-        out << temporal_typmod_bytes(f[:type], f[:temporal])
       end
       out
     end
@@ -1946,6 +2039,7 @@ module JedNative
     REGION_OFFSETS_EXC = 6 # base plus offsets with up to 16 values stored whole (format v54)
     REGION_DICT = 2
     REGION_PACKED = 4
+    REGION_BITS = 7 # a bool-class column, one bit per value (format v72)
 
     # A table's columns as its leaves see them: copies, with `key_at` (the column's byte offset in the
     # key) on every ELIDED column — the leading run of key-derivable members of the primary key, in key
@@ -1983,6 +2077,9 @@ module JedNative
     def string_col?(c) = STRING_TYPES.include?(c[:type])
     def offset_col?(c) = !c[:key_at] && (OFFSET_TYPES.include?(c[:type]) || !fixed_decimal_width(c).nil?)
     def packed_width(c) = c[:type].is_a?(String) ? PACKED_ARRAY_WIDTH[c[:type]] : nil
+    # A stored column of class bool (boolean, a bool-class host type, a domain over either): its region
+    # is kind 7 from two records on (format.md "Leaf node", v72).
+    def bits_col?(c) = !c[:key_at] && c[:type] == "boolean"
 
     def be_uint(bytes) = bytes.each_byte.inject(0) { |a, b| (a << 8) | b }
     def be_bytes(v, w) = (0...w).map { |i| (v >> (8 * (w - 1 - i))) & 0xFF }.pack("C*")
@@ -2135,6 +2232,13 @@ module JedNative
         vals.each_with_index { |v, i| bitmap[i / 8] |= (0x80 >> (i % 8)) if v.nil? }
         bitmap = bitmap.pack("C*")
         plain = [REGION_PLAIN].pack("C") + bitmap + vals.map { |v| v || ("\x00".b * w) }.join.b
+        # Kind 7: the null bitmap, then a value bitmap (MSB-first, set = true; a NULL's bit and the
+        # padding zero). saving = N − ceil(N/8), so every bool region of two or more records takes it.
+        if bits_col?(c) && (saving = n - (n + 7) / 8).positive?
+          bits = Array.new((n + 7) / 8, 0)
+          vals.each_with_index { |v, i| bits[i / 8] |= (0x80 >> (i % 8)) if v && v.getbyte(0) != 0 }
+          return [[REGION_BITS].pack("C") + bitmap + bits.pack("C*"), saving]
+        end
         saving, base, bw, exc = offset_col?(c) ? offsets_plan(n, w, vals) : [0]
         return [plain, 0] unless saving.positive?
 
@@ -2235,7 +2339,9 @@ module JedNative
       cols.each_with_index do |c, ci|
         next if c[:key_at]
         v = vals[ci]
-        saving += if (w = fixed_width(c)) && offset_col?(c)
+        saving += if bits_col?(c)
+          [n - (n + 7) / 8, 0].max
+        elsif (w = fixed_width(c)) && offset_col?(c)
           offsets_plan(n, w, v)[0]
         elsif string_col?(c)
           dict_plan(n, v.map { |x| x || ''.b })[0]
@@ -2911,8 +3017,8 @@ module JedNative
       deps.each do |dep|
         out << length16(dep[:name]) << dep[:name].b
         out << u16(dep[:arg_types].size)
-        dep[:arg_types].each { |tc| out << [tc].pack("C") }
-        out << [dep[:result]].pack("C")
+        dep[:arg_types].each { |t| out << scalar_ref(t) }
+        out << scalar_ref(dep[:result])
         out << length16(dep[:component_id]) << dep[:component_id].b
         out << u32(dep[:semantic_version])
       end
@@ -2922,21 +3028,27 @@ module JedNative
       deps = []
       dc, pos = take(buf, pos, 2)
       raise "a host-function dependency flag with an empty dependency list" if dc.unpack1("n").zero?
+      prev = nil
       dc.unpack1("n").times do
         dnl, pos = take(buf, pos, 2)
         dname, pos = take(buf, pos, dnl.unpack1("n"))
         ac, pos = take(buf, pos, 2)
         arg_types = []
         ac.unpack1("n").times do
-          tcb, pos = take(buf, pos, 1)
-          arg_types << tcb.getbyte(0)
+          t, _slot, pos = read_plain_type_ref(buf, pos, "a host-function dependency")
+          arg_types << t
         end
-        rtcb, pos = take(buf, pos, 1)
+        # The list sorts by name, then the argument types' names one by one, a prefix first (v74).
+        order = [dname.b, arg_types.map(&:b)]
+        raise "host-function dependencies are not in (name, argument types) order" if prev && (prev <=> order) == 1
+
+        prev = order
+        result, _slot, pos = read_plain_type_ref(buf, pos, "a host-function dependency")
         cidl, pos = take(buf, pos, 2)
         cid, pos = take(buf, pos, cidl.unpack1("n"))
         svb, pos = take(buf, pos, 4)
         deps << { name: dname.force_encoding("UTF-8"), arg_types: arg_types,
-                  result: rtcb.getbyte(0), component_id: cid.force_encoding("UTF-8"),
+                  result: result, component_id: cid.force_encoding("UTF-8"),
                   semantic_version: svb.unpack1("N") }
       end
       [deps, pos]
@@ -3166,39 +3278,31 @@ module JedNative
         code = tcb.getbyte(0)
         precision = nil
         scale = nil
+        elem_tm = nil
         if code == 14
           tname, pos = take_str(buf, pos)
           type = tname
+        elsif code == TYPE_REF_SCALAR
+          # A preloaded field (v74): its reference carries its typmod.
+          type, elem_tm, _slot, pos = read_type_ref(buf, pos)
         elsif code == 15
           # An array-typed field (spec/design/array.md §12): the element-type descriptor (inverse of
           # the code-15 branch above), then (below) the flags byte. The type string carries the "[]".
-          elem, pos = read_array_element_type(buf, pos)
+          elem, elem_tm, pos = read_array_element_type(buf, pos)
           type = "#{elem}[]"
         elsif code == 17
-          # A range-typed field (v41): the one-byte range element descriptor (inverse of the code-17
-          # branch above), then (below) the flags byte. The type string is the range's canonical name.
-          ecb, pos = take(buf, pos, 1)
-          type = RANGE_ELEM.key(CODETYPE.fetch(ecb.getbyte(0))) or raise "type code is not a valid range element subtype"
+          # A range-typed field (v41): the element's reference, then (below) the flags byte.
+          type, pos = read_range_elem(buf, pos)
         else
-          type = CODETYPE.fetch(code)
+          raise "composite field type code #{code} is retired or unknown"
         end
         fl, pos = take(buf, pos, 1)
         raise "reserved composite field flag set" if (fl.getbyte(0) & ~0b1) != 0
 
         not_null = (fl.getbyte(0) & 1) != 0
-        if type == "decimal"
-          pb, pos = take(buf, pos, 2)
-          sb, pos = take(buf, pos, 2)
-          p = pb.unpack1("n")
-          precision = p.zero? ? nil : p
-          scale = p.zero? ? nil : sb.unpack1("n")
-        end
-        if type == "text"
-          vb, pos = take(buf, pos, 4)
-          n = vb.unpack1("N")
-          varchar_len = n.zero? ? nil : n
-        end
-        tm, pos = decode_temporal_typmod(type, buf, pos)
+        # A field's typmod is its reference's, an array field's its element's (v59, v74).
+        varchar_len = tm = nil
+        precision, scale, varchar_len, tm = elem_tm.values_at(:precision, :scale, :varchar_len, :temporal) if elem_tm
         fields << { name: fname, type: type, not_null: not_null, precision: precision, scale: scale,
                     varchar_len: varchar_len, temporal: tm }
       end
@@ -3252,7 +3356,7 @@ module JedNative
           check_container_generated_flags(af)
           raise "default_is_expr set on an array column" if (af & 0b1000) != 0 && (af & 0b1000_0000).zero?
 
-          elem_type, pos = read_array_element_type(buf, pos)
+          elem_type, etm, pos = read_array_element_type(buf, pos)
           agenerated = nil
           agenerated, pos = take_str(buf, pos) if (af & 0b1000_0000) != 0
           # bit6 has_collation (v36): a text[] column's collation name follows the element descriptor.
@@ -3265,8 +3369,8 @@ module JedNative
             collation = cb.force_encoding("UTF-8")
           end
           columns << { name: cname, type: "#{elem_type}[]", pk: false, not_null: (af & 0b10) != 0,
-                       precision: nil, scale: nil, varchar_len: nil, default: :none,
-                       default_expr: agenerated, identity: nil, collation: collation, temporal: nil,
+                       precision: etm[:precision], scale: etm[:scale], varchar_len: etm[:varchar_len], default: :none,
+                       default_expr: agenerated, identity: nil, collation: collation, temporal: etm[:temporal],
                        generated: !agenerated.nil? }
           next
         end
@@ -3281,9 +3385,7 @@ module JedNative
           raise "invalid range column flags" if (rf & 0b100_0000) != 0 ||
                                                 ((rf & 0b1000) != 0 && (rf & 0b1000_0000).zero?)
 
-          ecb, pos = take(buf, pos, 1)
-          elem_type = CODETYPE.fetch(ecb.getbyte(0))
-          rname = RANGE_ELEM.key(elem_type) or raise "type code is not a valid range element subtype"
+          rname, pos = read_range_elem(buf, pos)
           rgenerated = nil
           rgenerated, pos = take_str(buf, pos) if (rf & 0b1000_0000) != 0
           columns << { name: cname, type: rname, pk: false, not_null: (rf & 0b10) != 0,
@@ -3292,6 +3394,8 @@ module JedNative
                        generated: !rgenerated.nil? }
           next
         end
+        raise "column type code #{tc.getbyte(0)} is retired or unknown" unless tc.getbyte(0) == TYPE_REF_SCALAR
+
         flags, pos = take(buf, pos, 1)
         f = flags.getbyte(0)
         raise "reserved flag bit0 set (retired primary_key bit — v5)" if (f & 0b01) != 0
@@ -3305,25 +3409,9 @@ module JedNative
                      (f & 0b10_0000) != 0 ? :always : :by_default
                    end
 
-        type = CODETYPE.fetch(tc.getbyte(0))
-        precision = nil
-        scale = nil
-        varchar_len = nil
-        if type == "decimal"
-          pb, pos = take(buf, pos, 2)
-          sb, pos = take(buf, pos, 2)
-          p = pb.unpack1("n")
-          precision = p.zero? ? nil : p
-          scale = p.zero? ? nil : sb.unpack1("n")
-        end
-        # A text column carries its varchar(n) max length (u32, v22); 0 = unbounded (types.md §15).
-        if type == "text"
-          vb, pos = take(buf, pos, 4)
-          n = vb.unpack1("N")
-          varchar_len = n.zero? ? nil : n
-        end
-        # A timestamp/timestamptz/interval column carries its precision / qualifier typmod (v43).
-        tm, pos = decode_temporal_typmod(type, buf, pos)
+        # The rest of the column's type reference (v74): u16 directory index ‖ i32 typmod.
+        type, ctm, _slot, pos = read_type_ref(buf, pos)
+        precision, scale, varchar_len, tm = ctm.values_at(:precision, :scale, :varchar_len, :temporal)
         # The default follows the typmod: a CONSTANT default (bit2) is a value via the value codec; an
         # EXPRESSION default (bit3, v8) is the expr-text (u16 length + UTF-8). Mutually exclusive.
         raise "column has both a constant and an expression default" if (f & 0b1100) == 0b1100
@@ -3920,6 +4008,19 @@ module JedNative
             raise "fixed region extent mismatch" unless rest.bytesize == n * w
 
             { width: w, bitmap: bitmap, body: rest }
+          when REGION_BITS
+            raise "bit region on a column it does not apply to" unless bits_col?(c)
+            raise "bit region extent mismatch" unless rest.bytesize == bm
+
+            body = (0...n).map do |i|
+              bit = (rest.getbyte(i / 8) >> (7 - i % 8)) & 1
+              raise "bit region sets a NULL's value bit" if bit == 1 && null.call(i)
+
+              bit == 1 ? "\x01".b : "\x00".b
+            end.join.b
+            raise "bit region sets a padding bit" if (n % 8).positive? && (rest.getbyte(bm - 1) & (0xFF >> (n % 8))) != 0
+
+            { width: w, bitmap: bitmap, body: body }
           when REGION_OFFSETS
             raise "base-plus-offsets region on a column it does not apply to" unless offset_col?(c)
             raise "base-plus-offsets region extent mismatch" if rest.bytesize < w + 1
@@ -4413,7 +4514,7 @@ module JedNative
     # undoing the text-terminated-escape encoding; a malformed key is corruption.
     def split_catalog_key(key)
       group = key.getbyte(0) or raise "empty catalog key"
-      raise "unknown catalog group #{group}" if group > CAT_VIEW
+      raise "unknown catalog group #{group}" if group > CAT_TYPEDIR
 
       if group == CAT_DATABASE
         raise "the database entry's key is longer than its group byte" unless key.bytesize == 1
@@ -4451,6 +4552,16 @@ module JedNative
     # it whole. A table's definition is joined with its state entry: root_data_page, row_count, and
     # each index's root_page. Statistics resolve after the tables. Sets @ctypes from the types.
     def decode_catalog(entries)
+      @ctypes ||= {}
+      # The type directory (v74, group 10) sorts last but every reference reads through it: read it first.
+      slots = entries.filter_map do |key, body|
+        group, name, = split_catalog_key(key)
+        TypeDirectory.decode_entry(name, body) if group == CAT_TYPEDIR
+      end
+      with_read_directory(slots) { decode_catalog_entries(entries, slots) }
+    end
+
+    def decode_catalog_entries(entries, slots)
       types = []
       sequences = []
       collations = []
@@ -4464,7 +4575,6 @@ module JedNative
       whole = lambda do |what, buf, pos|
         raise "trailing bytes in a #{what} entry" unless pos == buf.bytesize
       end
-      @ctypes ||= {}
       entries.each do |key, body|
         group, name, suffix = split_catalog_key(key)
         named = name && (u16(name.bytesize) + name)
@@ -4505,9 +4615,15 @@ module JedNative
           v, pos = decode_view_entry(buf, 0)
           whole.call("view", buf, pos)
           views << v
+        when CAT_TYPEDIR
+          nil # read first
+        else
+          raise "catalog group #{group} is not supported by this reader"
         end
       end
       raise "the catalog has no database entry" unless database
+
+      check_type_directory!(slots)
       # Every table definition has exactly one state entry, and the reverse.
       unless tables.map { |t| t[:name].b }.sort == states.keys.sort
         raise "table definitions and table state entries do not pair"
@@ -4548,7 +4664,7 @@ module JedNative
       fields = types.flat_map { |type| type[:fields] } + tables.flat_map { |table| table[:columns] }
       fields.each do |field|
         type = array_elem(field[:type]) || field[:type]
-        raise "missing composite type #{type}" unless TYPECODE.key?(type) || range_elem(type) || @ctypes.key?(type)
+        raise "missing composite type #{type}" unless TypeDirectory.preloaded?(type) || range_elem(type) || @ctypes.key?(type)
       end
       tables.each do |table|
         width = table[:columns].length

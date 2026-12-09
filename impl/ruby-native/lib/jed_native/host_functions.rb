@@ -12,7 +12,7 @@ module JedNative
       @name = String(name).dup.freeze
       @args = args.map { |type| Types.normalize(type).freeze }.freeze
       @result = Types.normalize(returns).freeze
-      unless (@args + [@result]).all? { |type| FileFormat::TYPECODE.key?(type) }
+      unless (@args + [@result]).all? { |type| TypeDirectory.preloaded?(type) }
         raise Error.new('42704', 'host functions require existing scalar types')
       end
       raise Error.new('22023', 'host function cost must be nonnegative') unless cost.is_a?(Integer) && cost >= 0
@@ -27,8 +27,8 @@ module JedNative
       freeze
     end
     def dependency
-      { name: @name, arg_types: @args.map { |type| FileFormat::TYPECODE.fetch(type) },
-        result: FileFormat::TYPECODE.fetch(@result), component_id: @component_id,
+      { name: @name, arg_types: @args,
+        result: @result, component_id: @component_id,
         semantic_version: @semantic_version }
     end
     def call(arguments)
@@ -251,7 +251,7 @@ module JedNative
         when Hash then item.each_value { |child| stack << child }
         end
       end
-      result.uniq.sort_by { |dependency| [dependency[:name].b, dependency[:arg_types]] }
+      result.uniq.sort_by { |dependency| [dependency[:name].b, dependency[:arg_types].map(&:b)] }
     end
     def index_host_dependencies(index, scope)
       roots = (index[:elements] || []).map { |element| element[:expr] } + [index[:where]].compact
@@ -259,11 +259,11 @@ module JedNative
         expression = compile(node, scope)
         validate_index_dependencies(expression)
         host_dependencies(expression)
-      end.uniq.sort_by { |dependency| [dependency[:name].b, dependency[:arg_types]] }
+      end.uniq.sort_by { |dependency| [dependency[:name].b, dependency[:arg_types].map(&:b)] }
     end
     def verify_host_dependencies(dependencies, object)
       (dependencies || []).each do |dependency|
-        types = dependency[:arg_types].map { |code| FileFormat::CODETYPE.fetch(code) }
+        types = dependency[:arg_types]
         function = resolve_host_function(dependency[:name], types)
         unless function.dependency == dependency
           raise Error.new('XX002', "#{object} host function #{dependency[:name]} component/version changed; rebuild required")
