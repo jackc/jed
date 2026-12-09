@@ -1556,9 +1556,31 @@ module JedNative
         return super unless comparison || overloadable
         left, right = binding_operand(node[:left], scope), binding_operand(node[:right], scope)
         host = @engine.host_involved?(left.type) || @engine.host_involved?(right.type)
-        return host ? 'boolean' : super if comparison
+        if host && comparison
+          # A parameter compared with a host operand takes the operand's type.
+          constrain(node[:left], right.type) if host_param?(node[:left]) && @engine.host_involved?(right.type)
+          constrain(node[:right], left.type) if host_param?(node[:right]) && @engine.host_involved?(left.type)
+          return 'boolean'
+        end
+        return super if comparison
         operators = @engine.host_registry.operators_for(op)
         return super if operators.empty?
+        if host
+          # A parameter beside a host operand takes the one slot type the operator's forms agree on.
+          if host_param?(node[:right]) && @engine.host_involved?(left.type)
+            slots = operators.select { |candidate| candidate.left == left.type }.map(&:right).uniq
+            if slots.length == 1
+              constrain(node[:right], slots.first)
+              right = Expression.new(kind: :source, type: slots.first)
+            end
+          elsif host_param?(node[:left]) && @engine.host_involved?(right.type)
+            slots = operators.select { |candidate| candidate.right == right.type }.map(&:left).uniq
+            if slots.length == 1
+              constrain(node[:left], slots.first)
+              left = Expression.new(kind: :source, type: slots.first)
+            end
+          end
+        end
         unless host
           begin
             return super
@@ -1596,6 +1618,21 @@ module JedNative
         function ? function.result : super
       else super
       end
+    end
+
+    def host_param?(node) = node.is_a?(Hash) && node[:kind] == :param
+
+    # A host-typed parameter takes a host value of its type, or text through the type's input.
+    def coerce(value, type, *rest, **options)
+      host = !value.nil? && type.is_a?(String) && @engine.host_type(type)
+      return super unless host
+      if value.is_a?(HostValue)
+        raise Error.new('42804', "parameter value is incompatible with #{host.name}") unless value.type_name == host.name
+        host.check_lane(value.lane)
+        return host.value(value.lane)
+      end
+      raise Error.new('42804', "parameter value is incompatible with #{host.name}") unless value.is_a?(String) && !value.is_a?(Bytea)
+      @engine.cast_value(value, type, source_type: 'text')
     end
 
     def binding_operand(node, scope)
