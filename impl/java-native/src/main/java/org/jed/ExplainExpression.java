@@ -61,6 +61,13 @@ final class ExplainExpression {
                 return value.type().isFloat() || value.type().isInteger() || value.type().kind() == SqlType.Kind.DECIMAL || value.type() == SqlType.BOOLEAN ? text : quote(text);
             }
             SqlType source = resolver.resolve(cast.value(), null).type();
+            // A registered cast is a call of its function; a modified target adds the typmod step (host-types.md §5.2).
+            if (resolver.resolve(cast, null).eval() instanceof HostCasts.CastEval registered) {
+                String call = registered.cast().function().name() + "(" + print(cast.value()) + ")";
+                SqlType base = HostCasts.base(type);
+                return base.equals(type) ? call : "cast(" + call + " as " + (type.kind() == SqlType.Kind.HOST ? type : base) + ")";
+            }
+            if (ScalarPlan.hostTypmodCast(source, type)) return source.equals(type) ? print(cast.value()) : "cast(" + print(cast.value()) + " as " + type + ")";
             if (type.kind() == SqlType.Kind.ARRAY && source.kind() == SqlType.Kind.ARRAY)
                 return type.equals(source) ? print(cast.value()) : "array_cast(" + print(cast.value()) + ")";
             return "cast(" + print(cast.value()) + " as " + type + ")";

@@ -2458,6 +2458,13 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         if (plan == null) return base;
         return new ScalarPlan.Expression(target, meter -> { SqlValue value = base.run(meter); plan.apply(value, meter); return value; }, false, base.collation());
     }
+    /** A registered assignment cast between two built-in types (layout-classes.md §13.9), element-wise over arrays. */
+    private static boolean registeredAssignment(ScalarPlan.Resolver resolver, SqlType source, SqlType target) {
+        HostRegistry registry = HostCasts.registry(resolver);
+        if (registry == null || registry.casts.isEmpty()) return false;
+        if (source.kind() == SqlType.Kind.ARRAY && target.kind() == SqlType.Kind.ARRAY) { source = source.element(); target = target.element(); }
+        return !HostCasts.base(source).equals(HostCasts.base(target)) && HostCasts.find(registry, source, target, HostRegistry.CastContext.ASSIGNMENT) != null;
+    }
     private static ScalarPlan.Expression baseAssignment(ScalarPlan.Resolver resolver, SqlParser.Expr syntax, SqlType target) {
         SqlParser.Expr unwrapped = DefaultExpression.unwrap(syntax);
         SqlType context = target.isComposite() && !(unwrapped instanceof SqlParser.RowConstructor || unwrapped instanceof SqlParser.Literal || unwrapped instanceof SqlParser.Parameter) ? null : target;
@@ -2477,7 +2484,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             // host-types.md §5.2: a host assignment needs a registered assignment (or implicit) cast, or a string source's I/O.
             boolean registered = HostCasts.find(HostCasts.registry(resolver), source.type(), target, HostRegistry.CastContext.ASSIGNMENT) != null;
             if (!registered && !(target.kind() == SqlType.Kind.HOST && source.type().isString())) throw SqlException.typeMismatch("cannot assign " + source.type() + " to " + target);
-        } else if (source.type() != SqlType.UNKNOWN && !source.type().equals(target) && !(source.type().isInteger() && target.isInteger())
+        } else if (source.type() != SqlType.UNKNOWN && !source.type().equals(target) && !registeredAssignment(resolver, source.type(), target) && !(source.type().isInteger() && target.isInteger())
                 && !(source.type().isInteger() && target.kind() == SqlType.Kind.DECIMAL)
                 && !(source.type() == SqlType.F32 && target == SqlType.F64)
                 && !(source.type() == SqlType.JSONB && target == SqlType.JSON)

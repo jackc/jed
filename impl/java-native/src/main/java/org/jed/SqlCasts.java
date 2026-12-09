@@ -171,12 +171,23 @@ public final class SqlCasts {
     /** An assignment cast: a char(n) target (also as a composite field or array element) pads or traps 22001 (bpchar.md §3). */
     static SqlValue assign(SqlValue source, SqlType target, CostMeter meter) {
         if (source.isNull()) return cast(source, target, meter);
-        if ((target.kind() == SqlType.Kind.HOST || source.type().kind() == SqlType.Kind.HOST) && !HostCasts.base(source.type()).equals(HostCasts.base(target))
-            && meter != null && meter.environment() != null) {
+        if (!HostCasts.base(source.type()).equals(HostCasts.base(target)) && meter != null && meter.environment() != null && !meter.environment().hosts().casts.isEmpty()) {
             HostRegistry.Cast registered = HostCasts.find(meter.environment().hosts(), source.type(), target, HostRegistry.CastContext.ASSIGNMENT);
             if (registered != null) return HostCasts.apply(registered, source, target, false, meter);
+            // Element-wise over arrays (host-types.md §5.2).
+            if (source.type().kind() == SqlType.Kind.ARRAY && target.kind() == SqlType.Kind.ARRAY && source.type().element().kind() != SqlType.Kind.ARRAY
+                && !HostCasts.base(source.type().element()).equals(HostCasts.base(target.element()))
+                && (registered = HostCasts.find(meter.environment().hosts(), source.type().element(), target.element(), HostRegistry.CastContext.ASSIGNMENT)) != null) {
+                SqlArray array = source.asArray(); var elements = new java.util.ArrayList<SqlValue>();
+                for (SqlValue element : array.elements()) elements.add(HostCasts.apply(registered, element, target.element(), false, meter));
+                return SqlValue.ofArray(target, new SqlArray(array.dims(), array.lowerBounds(), elements));
+            }
         }
-        if (target.kind() == SqlType.Kind.HOST && (source.type().kind() == SqlType.Kind.HOST || source.type().isString())) return hostCast(source, target, false);
+        if (target.kind() == SqlType.Kind.HOST && (source.type().kind() == SqlType.Kind.HOST || source.type().isString())) {
+            // A store's typmod_apply call charges one operator_eval (host-types.md §2.5).
+            if (target.hostTypmod() >= 0 && meter != null) { meter.charge(Costs.OPERATOR_EVAL); meter.guard(); }
+            return hostCast(source, target, false);
+        }
         if (target.kind() == SqlType.Kind.ARRAY && source.type().kind() == SqlType.Kind.ARRAY && target.element().kind() == SqlType.Kind.HOST && target.element().hostTypmod() >= 0) {
             SqlArray array = source.asArray();
             var elements = new java.util.ArrayList<SqlValue>();

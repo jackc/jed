@@ -681,6 +681,8 @@ final class ScalarPlan implements QueryPlan {
             Expression operand = resolve(cast.value(), inputContext);
             Expression registered = HostCasts.explicit(operand, target, this);
             if (registered != null) return registered;
+            // A cast naming the typmod a host value already has is not applied again (host-types.md §2.5).
+            if (hostTypmodCast(operand.type, target) && operand.type.equals(target)) return operand;
             if (unknown(cast.value())) {
                 SqlValue value = SqlValue.nullValue(target);
                 if (target.kind() == SqlType.Kind.ARRAY || target.kind() == SqlType.Kind.RANGE || target.isComposite() || target.kind() == SqlType.Kind.TEXT || target == SqlType.JSONPATH) return constant(value);
@@ -696,6 +698,12 @@ final class ScalarPlan implements QueryPlan {
                 if (target.isComposite()) return new Expression(target, meter -> { meter.operation(); return parsed; }, true);
                 return constant(parsed);
             }
+            // An array cast to a host typmod charges one typmod_apply call per non-NULL element (host-types.md §2.5).
+            if (hostTypmodCast(operand.type, target) && target.kind() == SqlType.Kind.ARRAY) return new Expression(target, meter -> {
+                SqlValue source = operand.run(meter);
+                if (!source.isNull()) for (SqlValue element : source.asArray().elements()) if (!element.isNull()) { meter.charge(Costs.OPERATOR_EVAL); meter.guard(); }
+                return SqlCasts.cast(source, target, meter);
+            });
             return new Expression(target, meter -> {
                 meter.operation(); SqlValue source = operand.run(meter);
                 SqlValue result = SqlCasts.cast(source, target, meter);
@@ -1296,6 +1304,11 @@ final class ScalarPlan implements QueryPlan {
         else if (op.equals("%")) groups = a.groupsAtScale(scale) * b.groupsAtScale(scale);
         else groups = Math.max(a.groupsAtScale(scale), b.groupsAtScale(scale));
         meter.charge(Math.max(0, groups - 1) * Costs.DECIMAL_WORK); meter.guard();
+    }
+    static boolean hostTypmodCast(SqlType source, SqlType target) {
+        SqlType s = source.kind() == SqlType.Kind.ARRAY && target.kind() == SqlType.Kind.ARRAY ? source.element() : source;
+        SqlType t = source.kind() == SqlType.Kind.ARRAY && target.kind() == SqlType.Kind.ARRAY ? target.element() : target;
+        return s.kind() == SqlType.Kind.HOST && t.kind() == SqlType.Kind.HOST && s.hostType().equals(t.hostType()) && t.hostTypmod() >= 0;
     }
     static void requireComparable(SqlType type) {
         if (type == SqlType.JSON || type == SqlType.JSONPATH) throw new SqlException("42883", "type has no comparison operator");

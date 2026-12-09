@@ -109,6 +109,8 @@ final class HostCasts {
     /** A cast result coerced to a target written with a modifier. */
     static SqlValue typmod(SqlValue result, SqlType target, boolean explicit, CostMeter meter) {
         if (result.isNull()) return SqlValue.nullValue(target);
+        // The typmod step on a modified target charges one operator_eval (host-types.md §2.5, §5.2).
+        if (meter != null && !base(target).equals(target) && (target.kind() != SqlType.Kind.HOST || target.hostTypmod() >= 0)) { meter.charge(Costs.OPERATOR_EVAL); meter.guard(); }
         if (target.kind() == SqlType.Kind.HOST) return HostTypes.coerce(result, target, explicit);
         if (result.type().equals(target)) return result;
         return explicit ? SqlCasts.cast(result, target, meter) : SqlCasts.assign(result, target, meter);
@@ -127,7 +129,8 @@ final class HostCasts {
         return new ScalarPlan.Expression(target, new CastEval(cast, operand, target, explicit));
     }
     static ScalarPlan.Expression arrayCast(ScalarPlan.Expression operand, HostRegistry.Cast cast, SqlType target) {
-        return new ScalarPlan.Expression(target, meter -> convertArray(operand.run(meter), cast, target, true, meter));
+        // An array cast node charges one operator_eval, then a call per non-NULL element.
+        return new ScalarPlan.Expression(target, meter -> { meter.operation(); return convertArray(operand.run(meter), cast, target, true, meter); });
     }
     static SqlValue convertArray(SqlValue value, HostRegistry.Cast cast, SqlType target, boolean explicit, CostMeter meter) {
         if (value.isNull()) return SqlValue.nullValue(target);
