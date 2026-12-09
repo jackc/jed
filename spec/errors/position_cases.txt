@@ -1569,6 +1569,17 @@ run: SELECT ARRAY[1, 2, 'a'::text]
 code: 42804
 position: 20
 
+case: ARRAY element after an integer and a decimal
+run: SELECT ARRAY[1, 1.5, 'a'::text]
+code: 42804
+position: 22
+
+# jed: PostgreSQL widens the integer to float8 (the float island, float.md §6).
+case: ARRAY integer element after a float
+run: SELECT ARRAY[1.5::f64, 2]
+code: 42804
+position: 24
+
 case: VALUES column
 run: VALUES (1), ('a'::text)
 code: 42804

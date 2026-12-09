@@ -427,6 +427,37 @@ file = "types/array_unify.test"
 sql = "SELECT d FROM t INTERSECT SELECT g FROM t"
 reason = "jed: decimal[] and f64[] have no common element type — float never meets decimal implicitly (the float island, float.md §6; grammar.md §25) — so the f64[] column cannot be converted: 42846, as for any two array types whose elements do not unify (types.md §4). PostgreSQL's implicit numeric → float8 cast makes float8[] the common type and returns the matching rows. The same strictness jed applies to `decimal UNION f64` (42804)."
 
+# The flat ARRAY[…] constructor's elements unify by the same built-in rule (array.md §1), COALESCE's.
+[[override]]
+file = "types/array_unify.test"
+sql = "SELECT ARRAY[1.5::f64, 2]"
+reason = "jed: an f64 beside an integer has no common type — float never meets an integer implicitly (the float island, float.md §6; types.md §4), so the ARRAY[…] elements do not unify: 42804, as for COALESCE(1.5::f64, 2). PostgreSQL's implicit integer → float8 cast makes float8[] the common type and returns {1.5,2}."
+
+[[override]]
+file = "types/array_unify.test"
+sql = "SELECT ARRAY[1.5::decimal, 2.5::f64]"
+reason = "jed: a decimal beside an f64 has no common type — float never meets decimal implicitly (the float island, float.md §6; types.md §4): 42804. PostgreSQL's implicit numeric → float8 cast makes float8[] the common type and returns {1.5,2.5}."
+
+[[override]]
+file = "types/array_unify.test"
+sql = "SELECT ARRAY[a, g] FROM e"
+reason = "jed: an i32 column beside an f64 column has no common type — an integer value never becomes a float (the float island, float.md §6; types.md §4): 42804. PostgreSQL's implicit integer → float8 cast makes float8[] the common type and returns the rows."
+
+[[override]]
+file = "types/array_unify.test"
+sql = "SELECT ARRAY['[1,2)'::int4range, '[1,2)'::int8range]"
+reason = "jed reports an unconvertible pair at a type-unification position as 42804 datatype_mismatch (grammar.md §25 — jed's standing convention for an unconvertible pair, types.md §9); PostgreSQL rejects the same pair as 42846 cannot_coerce (\"could not convert type\"). Both reject; only the SQLSTATE differs."
+
+[[override]]
+file = "types/array_unify.test"
+sql = "SELECT ARRAY['ok'::mood, 'ok'::tone]"
+reason = "jed reports an unconvertible pair at a type-unification position as 42804 datatype_mismatch (grammar.md §25 — jed's standing convention for an unconvertible pair, types.md §9); PostgreSQL rejects the same pair as 42846 cannot_coerce (\"could not convert type\"). Both reject; only the SQLSTATE differs."
+
+[[override]]
+file = "types/array_unify.test"
+sql = "SELECT ARRAY[ROW(1), ROW('a'::text)]"
+reason = "jed: two anonymous records unify only when their fields differ at most in integer width (composite.md §13), so ROW(i64) and ROW(text) have no common type and the ARRAY[…] elements do not unify: 42804, as at a VALUES, set-operation or CASE column. PostgreSQL's record is dynamic, so it accepts any mix and returns {\"(1)\",\"(a)\"}."
+
 # --- anonymous record columns (composite.md §1): jed's record type is static — a derived relation's
 # record column carries its field list — so field access always resolves. PostgreSQL's `record` is
 # dynamic: it keeps the field list only where the planner still sees the ROW(…) expression (a plain

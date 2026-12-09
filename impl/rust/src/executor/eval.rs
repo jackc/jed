@@ -82,11 +82,16 @@ impl RExpr {
             // An ARRAY[…] constructor — one operator_eval, then evaluate each element (already
             // coerced to the element type at resolve). A `nested` constructor stacks its sub-arrays
             // into one higher dimension (spec/design/array.md §4); otherwise it is a flat 1-D array.
-            RExpr::Array { elems, nested } => outline(|| {
+            RExpr::Array {
+                elems,
+                nested,
+                coerce_decimal,
+            } => outline(|| {
                 m.charge(COSTS.operator_eval);
                 let mut vals = Vec::with_capacity(elems.len());
                 for e in elems {
-                    vals.push(e.eval(row, env, m)?);
+                    // A decimal[] constructor widens its integer elements (scale 0), as COALESCE.
+                    vals.push(coerce_case(e.eval(row, env, m)?, *coerce_decimal));
                 }
                 let out = if *nested {
                     build_nested_array(vals)?

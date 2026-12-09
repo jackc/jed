@@ -2813,49 +2813,33 @@ pub(crate) fn require_text_or_null(ty: &ResolvedType) -> Result<()> {
     }
 }
 
-/// Unify a CASE's result-arm types (the THEN results + the ELSE, or `Null` for an implicit
-/// ELSE) into one common type (spec/design/grammar.md §23): NULL-typed arms are dropped (they
-/// adapt); an all-NULL CASE is `text` (PostgreSQL). The non-NULL arms must share a family — all
-/// numeric unify to `decimal` if any is decimal, else the widest integer (the promotion tower);
-/// otherwise they must all be the same non-numeric family (text/boolean/bytea). A cross-family
-/// mix (e.g. integer and text) is 42804.
 /// Unify the element types of an `ARRAY[…]` constructor into one element type (spec/design/array.md
-/// §1). All-NULL → text (the PG unknown rule). All integer → the widest via the promotion tower (no
-/// runtime coercion — every integer is an i64 value). All arrays (the nested form) → the two-array
-/// rule (`common_array_type`, types.md §4; the caller converts the sub-arrays). Otherwise every
-/// element must be the SAME family — a cross-family mix (including int + decimal) is a documented `42804` narrowing this
-/// slice (the representation-changing coercion is deferred with `numeric(p,s)[]`).
+/// §1) by the rule every common-type site folds (`common_type`, types.md §4), COALESCE's included:
+/// all-NULL → text (the PG unknown rule); integers promote to the widest; an integer beside a
+/// decimal is decimal and an f32 beside an f64 is f64 (the caller converts those elements —
+/// `array_ctor_node`); bpchar and text unify as the first (the caller converts the others —
+/// `adapt_bpchar_arms`); all arrays (the nested form) → the two-array rule (`common_array_type`, the
+/// caller converting the sub-arrays). Any other pair — a float beside an integer or a decimal
+/// (float's strict island, float.md §6), two different enum, range or composite types, an array
+/// beside a non-array — is 42804.
 pub(crate) fn unify_array_element_types(types: &[ResolvedType]) -> Result<ResolvedType> {
-    let non_null: Vec<&ResolvedType> = types.iter().filter(|t| **t != ResolvedType::Null).collect();
-    let Some(&first) = non_null.first() else {
-        return Ok(ResolvedType::Text);
-    };
-    if non_null.iter().all(|t| matches!(t, ResolvedType::Int(_))) {
-        let mut acc = first.clone();
-        for t in &non_null[1..] {
-            acc = ResolvedType::Int(promote(&acc, t));
-        }
-        return Ok(acc);
+    let mut acc: Option<ResolvedType> = None;
+    for t in types.iter().filter(|t| **t != ResolvedType::Null) {
+        acc = Some(match acc {
+            None => t.clone(),
+            Some(u) => {
+                let unified = match (&u, t) {
+                    (ResolvedType::Array(_), ResolvedType::Array(_)) => common_array_type(&u, t),
+                    (ResolvedType::Array(_), _) | (_, ResolvedType::Array(_)) => None,
+                    _ => common_type(&u, t),
+                };
+                unified.ok_or_else(|| {
+                    type_error("array elements must all be of the same type".to_string())
+                })?
+            }
+        });
     }
-    let mut first = first.clone();
-    for t in &non_null[1..] {
-        if let (ResolvedType::Array(_), ResolvedType::Array(_)) = (&first, *t) {
-            first = common_array_type(&first, t).ok_or_else(|| {
-                type_error("array elements must all be of the same type".to_string())
-            })?;
-            continue;
-        }
-        // Two preloaded types (uuid, bytea) share the host variant, so a host element must be
-        // the same host type.
-        if std::mem::discriminant(*t) != std::mem::discriminant(&first)
-            || (matches!(first, ResolvedType::Host(_)) && **t != first)
-        {
-            return Err(type_error(
-                "array elements must all be of the same type".to_string(),
-            ));
-        }
-    }
-    Ok(first)
+    Ok(acc.unwrap_or(ResolvedType::Text))
 }
 
 /// A `2202E` array-subscript error (spec/design/array.md §11).

@@ -45542,7 +45542,8 @@ export type RExpr =
   | { kind: "row"; fields: RExpr[] }
   // An ARRAY[...] constructor (spec/design/array.md §1): evaluate each element and assemble an array
   // value. `nested` stacks sub-arrays into one higher dimension (§4). One operator_eval per node.
-  | { kind: "array"; elements: RExpr[]; nested: boolean }
+  // `coerceDecimal` widens integer elements of a flat decimal[] constructor (scale 0), as COALESCE's.
+  | { kind: "array"; elements: RExpr[]; nested: boolean; coerceDecimal: boolean }
   // A folded array constant (the valueToRExpr form), preserving its shape; evaluates to it directly.
   | { kind: "constArray"; value: Value }
   // A folded range constant ('[1,5)'::i32range, already canonicalized); evaluates to it directly.

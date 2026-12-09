@@ -5956,8 +5956,13 @@ pub(crate) fn host_array_ctor(
 /// result is the SAME array type (dimension-agnostic, spec/design/array.md §2/§4), otherwise it is a
 /// flat 1-D array of the unified element.
 ///
-/// A host-registered element type among others unifies by select_common_type, each other element
-/// converted to it (host-types.md §5.3); `elem_types` is updated to the converted types.
+/// The elements unify as COALESCE's arguments do (types.md §4): a bpchar / text mix converts to the
+/// first's type, an f32 element of an f64 array is wrapped in the ordinary f32 → f64 cast (charged,
+/// as a COALESCE argument's — cost.md "Mixed-width floats"), and an integer element of a decimal
+/// array converts scale-0 for nothing — a constant at resolve, any other element at eval
+/// (`coerce_decimal`). A host-registered element type among others unifies by select_common_type,
+/// each other element converted to it (host-types.md §5.3). `elem_types` is updated for each element
+/// whose node now has the common type, so a two-pass re-resolve does not convert it twice.
 fn array_ctor_node(
     scope: &Scope,
     items: &[Expr],
@@ -5981,23 +5986,59 @@ fn array_ctor_node(
     )?;
     let common = match host_unified {
         Some(u) => u,
-        None => unify_array_element_types(elem_types).map_err(|e| {
-            let pos = mismatch_location(elem_types, &exprs, |ts| {
-                unify_array_element_types(ts).is_ok()
-            });
-            e.with_position(pos.0)
-        })?,
+        None => {
+            let order: Vec<usize> = (0..items.len()).collect();
+            adapt_bpchar_arms(
+                &exprs,
+                &mut nodes.iter_mut().collect::<Vec<_>>(),
+                elem_types,
+                &order,
+            )?;
+            unify_array_element_types(elem_types).map_err(|e| {
+                let pos = mismatch_location(elem_types, &exprs, |ts| {
+                    unify_array_element_types(ts).is_ok()
+                });
+                e.with_position(pos.0)
+            })?
+        }
     };
-    let (nested, result_ty) = match common {
-        t @ ResolvedType::Array(_) => (true, t),
-        other => (false, ResolvedType::Array(Box::new(other))),
-    };
+    if let ResolvedType::Array(_) = common {
+        return Ok((
+            RExpr::Array {
+                elems: nodes,
+                nested: true,
+                coerce_decimal: false,
+            },
+            common,
+        ));
+    }
+    let mut widen_ints = false;
+    for (node, t) in nodes.iter_mut().zip(elem_types.iter_mut()) {
+        match (&common, &*t, &*node) {
+            (
+                ResolvedType::Float(ScalarType::Float64),
+                ResolvedType::Float(ScalarType::Float32),
+                _,
+            ) => {
+                let n = std::mem::replace(node, RExpr::ConstNull);
+                *node = widen_float_to_f64(n, t);
+                *t = common.clone();
+            }
+            (ResolvedType::Decimal, ResolvedType::Int(_), RExpr::ConstInt(n)) => {
+                *node = RExpr::ConstDecimal(Decimal::from_i64(*n));
+                *t = common.clone();
+            }
+            (ResolvedType::Decimal, ResolvedType::Int(_), _) => widen_ints = true,
+            _ => {}
+        }
+    }
     Ok((
         RExpr::Array {
             elems: nodes,
-            nested,
+            nested: false,
+            coerce_decimal: widen_ints,
         },
-        result_ty,
+        ResolvedType::Array(Box::new(common)),
     ))
 }
 

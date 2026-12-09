@@ -662,7 +662,10 @@ Concatenation and the array builders and search functions (`||`, `array_append`,
 `array_cat`, `array_remove`, `array_replace`, `array_position`, `array_positions`) widen on their
 own, as in PostgreSQL: the result's element type is the common type of the arguments. So
 `ARRAY[1::i32] || 9000000000::i64` is an `i64[]` and `ARRAY[1, 2] || 2.5` a `numeric[]`. A float
-never meets an integer or `numeric` implicitly, so mixing those is still an error (`42883`).
+never meets an integer or `numeric` implicitly, so mixing those is still an error (`42883`). The
+`ARRAY[…]` constructor's elements unify the same way, as `COALESCE`'s arguments do: `ARRAY[1, 2.5]` is
+a `numeric[]` (`{1,2.5}`) and `ARRAY[1::f32, 2::f64]` an `f64[]`, while `ARRAY[1.5::f64, 2]` is an
+error (`42804`).
 
 An array type may carry its element's modifier — `numeric(6,2)[]`, `varchar(4)[]`, `timestamp(3)[]`,
 `interval day to second(2)[]` — and every element follows it, as in PostgreSQL: numbers are rounded to

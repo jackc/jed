@@ -17,52 +17,41 @@ import (
 // value-in → value-out half.
 
 // unifyArrayElementTypes unifies the element types of an ARRAY[...] constructor into one element
-// type (spec/design/array.md §1). All-NULL → text (the PG unknown rule). All integer → the widest
-// via the promotion tower (no runtime coercion — every integer is an i64 value). All arrays (the
-// nested form) → the two-array rule (commonArrayType, types.md §4; the caller converts the
-// sub-arrays). Otherwise every element must be the SAME family — a cross-family mix (including
-// int + decimal) is a documented 42804 narrowing this slice (the representation-changing coercion
-// is deferred with numeric(p,s)[]).
+// type (spec/design/array.md §1) by the rule every common-type site folds (commonType, types.md §4),
+// COALESCE's included: all-NULL → text (the PG unknown rule); integers promote to the widest; an
+// integer beside a decimal is decimal and an f32 beside an f64 is f64 (the caller converts those
+// elements — arrayCtorNode); bpchar and text unify as the first (the caller converts the others —
+// adaptBpcharArms); all arrays (the nested form) → the two-array rule (commonArrayType, the caller
+// converting the sub-arrays). Any other pair — a float beside an integer or a decimal (float's strict
+// island, float.md §6), two different enum, range or composite types, an array beside a non-array —
+// is 42804.
 func unifyArrayElementTypes(types []resolvedType) (resolvedType, error) {
-	nonNull := make([]resolvedType, 0, len(types))
+	var acc resolvedType
+	have := false
 	for _, t := range types {
-		if t.kind != rtNull {
-			nonNull = append(nonNull, t)
-		}
-	}
-	if len(nonNull) == 0 {
-		return resolvedType{kind: rtText}, nil
-	}
-	allInt := true
-	for _, t := range nonNull {
-		if t.kind != rtInt {
-			allInt = false
-			break
-		}
-	}
-	if allInt {
-		acc := nonNull[0]
-		for _, t := range nonNull[1:] {
-			acc = resolvedType{kind: rtInt, intTy: promote(acc, t)}
-		}
-		return acc, nil
-	}
-	first := nonNull[0]
-	for _, t := range nonNull[1:] {
-		if first.kind == rtArray && t.kind == rtArray {
-			u, ok := commonArrayType(first, t)
-			if !ok {
-				return resolvedType{}, typeError("array elements must all be of the same type")
-			}
-			first = u
+		if t.kind == rtNull {
 			continue
 		}
-		// Two preloaded types (uuid, bytea) share the host kind: the type is the host entry.
-		if t.kind != first.kind || t.host != first.host {
+		if !have {
+			acc, have = t, true
+			continue
+		}
+		var u resolvedType
+		var ok bool
+		if acc.kind == rtArray && t.kind == rtArray {
+			u, ok = commonArrayType(acc, t)
+		} else if acc.kind != rtArray && t.kind != rtArray {
+			u, ok = commonType(acc, t)
+		}
+		if !ok {
 			return resolvedType{}, typeError("array elements must all be of the same type")
 		}
+		acc = u
 	}
-	return first, nil
+	if !have {
+		return resolvedType{kind: rtText}, nil
+	}
+	return acc, nil
 }
 
 // arraySubscriptErr is a 2202E array-subscript error (spec/design/array.md §11).
@@ -1523,6 +1512,12 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 				return Value{}, err
 			}
 		} else {
+			if e.caseDecimal {
+				// A decimal[] constructor widens its integer elements (scale 0), as COALESCE does.
+				for i, v := range elems {
+					elems[i] = coerceCase(v, true)
+				}
+			}
 			out = ArrayValue(elems)
 		}
 		// A growth kernel (cost.md §8.1), free when every element is constant.

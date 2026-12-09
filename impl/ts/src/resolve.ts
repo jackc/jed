@@ -1150,6 +1150,11 @@ function reResolveNode(
 // whose result is the SAME array type (dimension-agnostic, §2/§4), otherwise it is a flat 1-D array of
 // the unified element.
 //
+// The elements unify as COALESCE's arguments do (types.md §4): a bpchar / text mix converts to the
+// first's type, an f32 element of an f64 array is wrapped in the ordinary f32 → f64 cast (charged,
+// as a COALESCE arm's — cost.md "Mixed-width floats"), and an integer element of a decimal array
+// converts scale-0 for nothing — a constant at resolve, any other element at eval (coerceDecimal).
+// elemTypes is updated for each element whose node now has the common type.
 // A host-registered element type among others unifies by select_common_type, each other element
 // converted to it in place in nodes and elemTypes (host-types.md §5.3).
 function arrayCtorNode(
@@ -1172,6 +1177,12 @@ function arrayCtorNode(
     params,
   );
   if (common === null) {
+    adaptBpcharArms(
+      items,
+      nodes,
+      elemTypes,
+      items.map((_, i) => i),
+    );
     try {
       common = unifyArrayElementTypes(elemTypes);
     } catch (err) {
@@ -1180,12 +1191,26 @@ function arrayCtorNode(
   }
   if (common.kind === "array") {
     return {
-      node: { kind: "array", elements: nodes, nested: true },
+      node: { kind: "array", elements: nodes, nested: true, coerceDecimal: false },
       type: common,
     };
   }
+  let widenInts = false;
+  for (let i = 0; i < elemTypes.length; i++) {
+    const t = elemTypes[i]!;
+    const node = nodes[i]!;
+    if (common.kind === "float" && common.ty === "f64" && t.kind === "float" && t.ty === "f32") {
+      nodes[i] = widenFloatTo(node, t.ty, common.ty);
+      elemTypes[i] = common;
+    } else if (common.kind === "decimal" && t.kind === "int" && node.kind === "constInt") {
+      nodes[i] = { kind: "constDecimal", value: Decimal.fromBigInt(node.value) };
+      elemTypes[i] = common;
+    } else if (common.kind === "decimal" && t.kind === "int") {
+      widenInts = true;
+    }
+  }
   return {
-    node: { kind: "array", elements: nodes, nested: false },
+    node: { kind: "array", elements: nodes, nested: false, coerceDecimal: widenInts },
     type: { kind: "array", elem: common },
   };
 }

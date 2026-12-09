@@ -423,7 +423,7 @@ fn constant_operand(e: &RExpr, env: &EvalEnv) -> Option<(Value, i64)> {
         )
     }
     let ok = match e {
-        RExpr::Array { elems, nested } => !*nested && elems.iter().all(literal),
+        RExpr::Array { elems, nested, .. } => !*nested && elems.iter().all(literal),
         e => literal(e),
     };
     if !ok {

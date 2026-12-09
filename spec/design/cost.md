@@ -133,8 +133,9 @@ hard-fenced inputs retain their staged policies ([estimator.md §9–§10](estim
   **`cast` node** wherever the resolver builds an expression node over an `f32` operand that must
   be `f64`: a comparison operator (`=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, and the
   `IN`-list / `BETWEEN` / simple-`CASE` comparisons that desugar to them), an arithmetic operator,
-  a float function whose result is `f64` (every one but `abs`, which keeps its operand's width), and
-  a `CASE` / `COALESCE` / `GREATEST` / `LEAST` arm (§ "Set operations" below). The cast charges one
+  a float function whose result is `f64` (every one but `abs`, which keeps its operand's width),
+  a `CASE` / `COALESCE` / `GREATEST` / `LEAST` arm (§ "Set operations" below), and an element of a
+  flat `ARRAY[…]` constructor whose element type is `f64` ([array.md](array.md) §1). The cast charges one
   `operator_eval` each time it is evaluated; two `f32` operands need none. A comparison made
   **inside one node** against values the resolver did not take as operands — `NULLIF`, a row or
   record comparison, `= ANY` / `ALL` over an array or a subquery, `IN (subquery)` — widens those
@@ -142,7 +143,8 @@ hard-fenced inputs retain their staged policies ([estimator.md §9–§10](estim
   A cast operand is not a key source, so a mixed-width pair never bounds a scan, an index, or an
   index-nested-loop inner: `f32col = f64value` scans with the comparison as its residual filter.
   The integer tower and the integer → `decimal` promotion are value conversions inside the
-  comparison or arithmetic node (no cast, nothing charged); a promoted *column* source of a key bound
+  comparison, arithmetic, `CASE` / `COALESCE` / `GREATEST` / `LEAST` or `ARRAY[…]` node (no cast,
+  nothing charged); a promoted *column* source of a key bound
   is converted to the key's type as § "Bounded scan / index-nested-loop" states.
 - **Eager operands, except the sanctioned short-circuits.** Both operands of every other binary
   node (`compare`, `arith`, `distinct`, …) are **always** evaluated, and so is every argument of a
@@ -1843,8 +1845,9 @@ is unmetered (§ "What is NOT metered"). The integer→`decimal` and
 `f32`→`f64` value conversions that type unification may apply before keying (grammar.md §25) are
 structural, like a JOIN's NULL-extension, and charge nothing — as do the same conversions on a
 `VALUES`-body column, and an array's element-wise conversion to the common array type at any
-common-type site ([types.md](types.md) §4). (A `CASE`/`COALESCE`/`GREATEST`/`LEAST` mixed-width float arm is instead
-wrapped in an ordinary `f32 → f64` cast, whose `operator_eval` is charged when that arm evaluates.)
+common-type site ([types.md](types.md) §4). (A `CASE`/`COALESCE`/`GREATEST`/`LEAST` mixed-width float arm, and an `f32` element of a flat
+`ARRAY[…]` of `f64`, is instead wrapped in an ordinary `f32 → f64` cast, whose `operator_eval` is
+charged when that arm or element evaluates.)
 
 This **follows the `INSERT … SELECT` precedent** (§24, where the wrapping statement adds nothing
 to the embedded `SELECT`'s cost), not the single-`SELECT` shape. A deliberate consequence: the

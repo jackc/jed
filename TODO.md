@@ -623,9 +623,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       the first sub-array's type (`ARRAY[ARRAY[1::i32], ARRAY['a'::text]]` was `{{1},{a}}`, and an
       `i32[]` could hold `3000000000`), and the other common-type sites gave `42804`
       (`types/array_unify.test`, `types/array_multidim.test`, oracle-checked).
-    - [ ] _follow-on (every core):_ the flat `ARRAY[1, 1.5]` / `ARRAY[3.5, 4]` is `42804` under the
-      flat-element narrowing, where PostgreSQL gives `numeric[]` (`COALESCE(1, 1.5)` already
-      unifies).
+    - [x] _follow-on (every core):_ the flat `ARRAY[…]` constructor's elements unify by the rule
+      `COALESCE` uses (array.md §1): `ARRAY[1, 1.5]` is a `decimal[]` (was `42804`), an `f32`
+      beside an `f64` widens to `f64[]` (Rust/TS kept `f32[]` unwidened; Go raised `42804`), and
+      two different range or enum types, or records of different field types, are `42804` (were
+      accepted, comparing only the kind) (`types/array_unify.test`, oracle-checked).
   - [x] Step 5b — typmods (§13.5; format v70: descriptor flags bit 5 + an i32; all three cores;
     the simulation's `host_layouts` knob). _(size: L)_ Follow-ons: a store re-applies a typmod the
     value already has (a pin, one `operator_eval`); a third modifier is `42601` where PG passes it

@@ -33,7 +33,7 @@ import {
 import type { BinaryOp, Expr, SrcLoc, TypeMod } from "./ast.ts";
 import type { AggCtx, RExpr, ResolvedType } from "./executor.ts";
 import { EngineError, atPosition, engineError, positionedAt } from "./errors.ts";
-import { assignableTo, commonArrayType, exprLocation } from "./eval_ops.ts";
+import { assignableTo, commonArrayType, commonType, exprLocation } from "./eval_ops.ts";
 import { foldConstants } from "./fold.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
 import { emptyRangeValue, parseRecordTokens } from "./value.ts";
@@ -1660,34 +1660,29 @@ export function requireTextOrNull(t: ResolvedType): void {
 }
 
 // unifyArrayElementTypes unifies the element types of an ARRAY[...] constructor into one element
-// type (spec/design/array.md §1). All-NULL → text (the PG unknown rule). All integer → the widest
-// via the promotion tower (no runtime coercion — every integer is a bigint). All arrays (the nested
-// form) → the two-array rule (commonArrayType, types.md §4; the caller converts the sub-arrays).
-// Otherwise every element must be the SAME family — a cross-family mix (including int + decimal) is a
-// documented 42804 narrowing this slice (the representation-changing coercion is deferred with
-// numeric(p,s)[]).
+// type (spec/design/array.md §1) by the rule every common-type site folds (commonType, types.md §4),
+// COALESCE's included: all-NULL → text (the PG unknown rule); integers promote to the widest; an
+// integer beside a decimal is decimal and an f32 beside an f64 is f64 (the caller converts those
+// elements — arrayCtorNode); bpchar and text unify as the first (the caller converts the others —
+// adaptBpcharArms); all arrays (the nested form) → the two-array rule (commonArrayType, the caller
+// converting the sub-arrays). Any other pair — a float beside an integer or a decimal (float's strict
+// island, float.md §6), two different enum, range or composite types, an array beside a non-array —
+// is 42804.
 export function unifyArrayElementTypes(types: ResolvedType[]): ResolvedType {
-  const nonNull = types.filter((t) => t.kind !== "null");
-  if (nonNull.length === 0) return { kind: "text" };
-  if (nonNull.every((t) => t.kind === "int")) {
-    let acc = nonNull[0]!;
-    for (const t of nonNull.slice(1)) acc = { kind: "int", ty: promote(acc, t) };
-    return acc;
-  }
-  let first: ResolvedType = nonNull[0]!;
-  for (const t of nonNull.slice(1)) {
-    if (first.kind === "array" && t.kind === "array") {
-      const u = commonArrayType(first, t);
-      if (u === null) throw typeError("array elements must all be of the same type");
-      first = u;
+  let acc: ResolvedType | null = null;
+  for (const t of types) {
+    if (t.kind === "null") continue;
+    if (acc === null) {
+      acc = t;
       continue;
     }
-    // Two host types (bytea and uuid, the preloaded ones, among them) are one family only when
-    // they are one type.
-    if (t.kind !== first.kind || (t.kind === "host" && first.kind === "host" && t.t !== first.t))
-      throw typeError("array elements must all be of the same type");
+    let u: ResolvedType | null = null;
+    if (acc.kind === "array" && t.kind === "array") u = commonArrayType(acc, t);
+    else if (acc.kind !== "array" && t.kind !== "array") u = commonType(acc, t);
+    if (u === null) throw typeError("array elements must all be of the same type");
+    acc = u;
   }
-  return first;
+  return acc ?? { kind: "text" };
 }
 
 // arraySubscriptErr is a 2202E array-subscript error (spec/design/array.md §11).

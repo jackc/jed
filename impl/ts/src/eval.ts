@@ -832,7 +832,9 @@ function evalArrayNode(e: Of<"array">, row: Row, env: EvalEnv, m: Meter): EvalRe
 }
 
 function applyArray(e: Of<"array">, vals: Value[], _env: EvalEnv, m: Meter): Value {
-  const out = e.nested ? buildNestedArray(vals) : arrayValue(vals);
+  // A decimal[] constructor widens its integer elements (scale 0), as COALESCE does.
+  const elems = e.coerceDecimal ? vals.map((v) => coerceCaseValue(v, true)) : vals;
+  const out = e.nested ? buildNestedArray(elems) : arrayValue(elems);
   // A growth kernel (cost.md §8.1), free when every element is constant.
   if (!e.elements.every(rexprIsConstant)) chargeOutput(m, out);
   return out;

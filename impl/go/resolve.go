@@ -2500,6 +2500,11 @@ func reResolveNode(s *scope, e exprNode, ctx *scalarType, first firstPass, ag *a
 // whose result is the SAME array type (dimension-agnostic, §2/§4), otherwise a flat 1-D array of the
 // unified element.
 //
+// The elements unify as COALESCE's arguments do (types.md §4): a bpchar / text mix converts to the
+// first's type, an f32 element of an f64 array is wrapped in the ordinary f32 → f64 cast (charged,
+// as a COALESCE arm's — cost.md "Mixed-width floats"), and an integer element of a decimal array
+// converts scale-0 for nothing — a constant at resolve, any other element at eval (caseDecimal).
+// elemTypes is updated for each element whose node now has the common type.
 // A host-registered element type among others unifies by select_common_type, each other element
 // converted to it (host-types.md §5.3).
 func arrayCtorNode(s *scope, items []exprNode, nodes []*rExpr, elemTypes []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
@@ -2508,6 +2513,7 @@ func arrayCtorNode(s *scope, items []exprNode, nodes []*rExpr, elemTypes []resol
 		return nil, resolvedType{}, err
 	}
 	if !hostUnified {
+		adaptBpcharArms(items, argNodePtrs(nodes), elemTypes, identityOrder(len(nodes)))
 		common, err = unifyArrayElementTypes(elemTypes)
 		if err != nil {
 			return nil, resolvedType{}, positionError(err, mismatchLocation(elemTypes, items, arrayElementTypesUnify))
@@ -2516,7 +2522,18 @@ func arrayCtorNode(s *scope, items []exprNode, nodes []*rExpr, elemTypes []resol
 	if common.kind == rtArray {
 		return &rExpr{kind: reArray, sargs: nodes, nested: true}, common, nil
 	}
-	return &rExpr{kind: reArray, sargs: nodes}, resolvedType{kind: rtArray, elem: &common}, nil
+	widenInts := false
+	for i, t := range elemTypes {
+		switch {
+		case common.kind == rtFloat64 && t.kind == rtFloat32:
+			nodes[i], elemTypes[i] = widenFloatToF64(nodes[i], t), common
+		case common.kind == rtDecimal && t.kind == rtInt && nodes[i].kind == reConstInt:
+			nodes[i], elemTypes[i] = &rExpr{kind: reConstDecimal, cDec: decimalFromInt64(nodes[i].cInt)}, common
+		case common.kind == rtDecimal && t.kind == rtInt:
+			widenInts = true
+		}
+	}
+	return &rExpr{kind: reArray, sargs: nodes, caseDecimal: widenInts}, resolvedType{kind: rtArray, elem: &common}, nil
 }
 
 // collateNode is `expr COLLATE "name"` over its resolved operand (spec/design/collation.md §1): the

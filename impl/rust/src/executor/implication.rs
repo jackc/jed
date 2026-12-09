@@ -685,6 +685,7 @@ impl Prover {
             RExpr::Array {
                 elems,
                 nested: false,
+                ..
             } => {
                 if elems.len() > IMPLICATION_MAX_ARRAY {
                     return None;

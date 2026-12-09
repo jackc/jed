@@ -2102,8 +2102,8 @@ left spine.
 **Column types — unified per position, the ONE common-type rule.** Each output column's type is the
 fold of the operands' types at that position under a single pairwise **common-type** rule. The same
 rule — the same per-core function — also unifies a `VALUES`-body column across rows (§42), a `CASE`'s
-result arms (§23), and a `COALESCE`/`GREATEST`/`LEAST` argument list (§51/§52), so the constructs
-cannot drift apart. The pair `(X, Y)` unifies to:
+result arms (§23), a `COALESCE`/`GREATEST`/`LEAST` argument list (§51/§52), and the elements of a
+flat `ARRAY[…]` constructor ([array.md](array.md) §1), so the constructs cannot drift apart. The pair `(X, Y)` unifies to:
 
 - **`Y` when `X` is `NULL`-typed** (and vice versa): a `NULL` alongside a concrete type takes the
   concrete type;

@@ -1341,7 +1341,8 @@ type rExpr struct {
 
 	// reCase: (condition, result) arms, the ELSE result (constNull for an implicit ELSE), and
 	// whether the unified result type is decimal (so integer results widen to decimal at eval).
-	// reCoalesce and reGreatestLeast reuse caseDecimal (their arguments live in `sargs`).
+	// reCoalesce and reGreatestLeast reuse caseDecimal (their arguments live in `sargs`), as does a
+	// flat reArray whose element type is decimal (its integer elements widen at eval).
 	caseArms    []rCaseArm
 	caseEls     *rExpr
 	caseDecimal bool

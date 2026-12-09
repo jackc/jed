@@ -66,7 +66,11 @@ SELECT * FROM t WHERE xs = ARRAY[40, 50]
   type always **renders** and reports (`# types:`) as `T[]` regardless of any value's
   dimensionality — one canonical name per type (determinism, [types.md §2](types.md)).
 - **Two constructors, both PG.** `ARRAY[e1, e2, …]` (the expression constructor — elements are
-  arbitrary expressions, unified to one element type; in the nested form `ARRAY[ARRAY[…], …]` the
+  arbitrary expressions, unified to one element type by the rule every common-type site uses,
+  `COALESCE`'s included ([types.md §4](types.md)): integers promote to the widest, an integer beside a
+  `decimal` gives `decimal` (`ARRAY[1, 1.5]` is a `decimal[]`, each integer converted scale-0), `f32`
+  beside `f64` gives `f64`, and a pair that rule rejects — a float beside an integer or a `decimal`
+  (float's strict island, [float.md §6](float.md)), `i32` beside `text` — is `42804`; in the nested form `ARRAY[ARRAY[…], …]` the
   sub-arrays unify as two array types do at any common-type site, [types.md §4](types.md), so
   `ARRAY[ARRAY[1::i32], ARRAY[2::i64]]` is an `i64[]` and `ARRAY[ARRAY[1], ARRAY['a'::text]]` is
   `42846` *ARRAY could not convert type text[] to i64[]*) and the `'{…}'` text literal coerced by a

@@ -655,6 +655,7 @@ fn statistics_gin_operand_value(operand: &RExpr) -> Option<Value> {
         RExpr::Array {
             elems,
             nested: false,
+            ..
         } => elems
             .iter()
             .map(|elem| estimator_value(elem).and_then(|c| rexpr_const_to_value(&c).ok()))

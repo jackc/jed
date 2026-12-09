@@ -958,10 +958,12 @@ pub(crate) enum RExpr {
     /// (coercing to the unified element type) and assemble a `Value::Array`. When `nested` is true
     /// the elements are themselves arrays and are **stacked** into a value of one higher dimension
     /// (all sub-arrays must share dims/lbounds — else `2202E`); otherwise it is a flat 1-D array
-    /// (lower bound 1). One `operator_eval` per node.
+    /// (lower bound 1). One `operator_eval` per node. `coerce_decimal` (a flat constructor whose
+    /// element type is decimal, as `Coalesce`'s) widens its integer elements to decimal at eval.
     Array {
         elems: Vec<RExpr>,
         nested: bool,
+        coerce_decimal: bool,
     },
     /// A constant array value (the folded form of an array constant — `value_to_rexpr` — preserving
     /// its shape). Boxed so the (rarely-used) shaped payload does not widen every `RExpr` frame.

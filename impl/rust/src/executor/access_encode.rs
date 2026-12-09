@@ -1823,6 +1823,7 @@ pub(crate) fn estimator_array_elements(array: &RExpr) -> Vec<EstimatorValue<'_>>
     if let RExpr::Array {
         elems,
         nested: false,
+        ..
     } = array
     {
         return elems.iter().map(EstimatorValue::Literal).collect();
@@ -1906,6 +1907,7 @@ fn estimator_known_array_len(array: &RExpr) -> Option<i64> {
     if let RExpr::Array {
         elems,
         nested: false,
+        ..
     } = array
     {
         return Some(elems.len() as i64);
@@ -1928,6 +1930,7 @@ fn estimator_array_operand(array: &RExpr) -> bool {
         RExpr::Array {
             elems,
             nested: false,
+            ..
         } => elems
             .iter()
             .all(|elem| estimator_literal(elem) || matches!(elem, RExpr::OuterColumn { .. })),
@@ -4025,6 +4028,7 @@ fn array_point_source(
         RExpr::Array {
             elems,
             nested: false,
+            ..
         } if exact => elems
             .iter()
             .map(|elem| const_source(elem, key_type, siblings))
