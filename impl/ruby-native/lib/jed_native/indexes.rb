@@ -364,7 +364,9 @@ module JedNative
       if method == 'gin'
         return if type == 'jsonb'
         raise Error.new('42704', "#{type} has no GIN operator class") unless type.end_with?('[]')
-        raise Error.new('0A000', "#{type} has no supported GIN element class") unless GIN_ELEMENT_TYPES.include?(type[0...-2])
+        element = type[0...-2]
+        raise Error.new('42883', "could not identify a comparison function for type #{element}") if element == 'json'
+        raise Error.new('0A000', "#{type} has no supported GIN element class") unless statistics_codec.gin_element_admitted?(element)
       elsif !Types::RANGES.key?(type) && !GIST_SCALAR_TYPES.include?(type)
         deferred = %w[text bytea decimal].include?(type)
         raise Error.new(deferred ? '0A000' : '42704', "#{type} has no supported GiST operator class")

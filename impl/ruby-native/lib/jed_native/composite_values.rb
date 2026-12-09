@@ -18,7 +18,13 @@ module JedNative
           children = child[:args] || child[:values] || child[:elements]
           raise Error.new('42846', 'record field count differs') unless fields.length == children.length
           args = fields.each_with_index.map do |field, index|
-            compile({ kind: :cast, expr: children[index], type: field[:type], type_mod: field[:type_mod] }, columns)
+            cast = compile({ kind: :cast, expr: children[index], type: field[:type], type_mod: field[:type_mod] }, columns)
+            # A text, array, or range field value already of the field's type takes no cast
+            # (composite.md §4: the resolver elides it, so it charges nothing).
+            inner = cast.kind == :cast ? cast.args&.first : nil
+            elide = inner && !field[:type_mod] && inner.type == cast.type &&
+                    (cast.type == 'text' || cast.type.end_with?('[]') || Types::RANGES.key?(cast.type))
+            elide ? inner : cast
           end
           return Expression.new(kind: :composite_construct, type: target, args: args)
         end

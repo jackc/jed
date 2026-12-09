@@ -291,12 +291,15 @@ module JedNative
           terms = values.map { |key| prefix + codec.gin_jsonb_framed(1, key.b) }.uniq.sort
         end
       else
+        element = type.delete_suffix('[]')
+        # An anonymous record whose fields are not of the composite's field types keys unlike the
+        # stored elements it may equal: gather by the full scan, the residual decides (gin.md §4.6).
+        return nil if operator == 'any' && @types[element] && !gin_value_fits?(element, value)
         value = ArrayValue.new([value], element_type: type[0...-2]) if operator == 'any'
         return [[], :all] if operator == '@>' && value.any?(&:nil?)
         # `col = '{}'` gathers the empty item alone (gin.md §2).
         return [[gin_empty_item_term(metadata, position)], :all] if operator == '=' && value.to_a.empty?
         mode = :any if operator == '<@'
-        element = type.delete_suffix('[]')
         # A boolean FALSE element is a term like any other (filter_map would drop it).
         converted = []
         value.each do |item|
@@ -317,6 +320,33 @@ module JedNative
     def gin_empty_item_term(metadata, position)
       prefix = metadata[:columns].length > 1 ? [position].pack('C') : ''.b
       (prefix + SecondaryIndexes::GIN_EMPTY_ITEM).b
+    end
+
+    # Whether `value` is exactly of `type` — the kind the column stores, an integer within its width —
+    # so its key is that of an equal stored value. NULL fits anywhere.
+    def gin_value_fits?(type, value)
+      return true if value.nil?
+
+      if (fields = @types[type])
+        return false unless value.is_a?(Array) && value.length == fields.length
+
+        return fields.each_with_index.all? { |field, index| gin_value_fits?(field[:type], value[index]) }
+      end
+      if type.end_with?('[]')
+        return value.is_a?(Array) && value.all? { |item| gin_value_fits?(type[0...-2], item) }
+      end
+      if (bits = Types::INTEGER_BITS[type])
+        return value.is_a?(Integer) && value.between?(-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
+      end
+
+      case type
+      when 'text' then value.is_a?(String) && !value.is_a?(Bytea) && !value.is_a?(EnumValue) && !value.is_a?(UUID)
+      when 'decimal' then value.is_a?(Decimal)
+      when 'boolean' then value == true || value == false
+      when 'f32', 'f64' then value.is_a?(Float)
+      when 'bytea' then value.is_a?(Bytea)
+      else true
+      end
     end
 
     def exact_gin_element(value, type)

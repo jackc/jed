@@ -1234,7 +1234,7 @@ module JedNative
     # The GIN-admitted array element types (gin.md §3); with jsonb, the term-eligible column types.
     GIN_ELEMENT_TYPES = %w[i16 i32 i64 boolean uuid date timestamp timestamptz f32 f64 interval text bytea
                            decimal].freeze
-    def term_eligible?(type) = type == "jsonb" || GIN_ELEMENT_TYPES.include?(array_elem(type))
+    def term_eligible?(type) = type == "jsonb" || gin_element_admitted?(array_elem(type))
 
     # One value's GIN term set (gin.md §4): distinct terms in ascending byte order; NULL has none.
     def gin_value_terms(type, value)
@@ -1686,7 +1686,8 @@ module JedNative
       case elem_type
       when "text", "bytea" then enc_terminated(e.b.byteslice(0, GIN_JSONB_MAX_TERM_BYTES))
       when "decimal" then key_body(elem_type, e).byteslice(0, GIN_JSONB_MAX_TERM_BYTES)
-      else key_body(elem_type, e)
+      else
+        enum_labels(elem_type) || composite_fields(elem_type) || elem_type == "jsonb" ? gin_user_element_term(elem_type, e) : key_body(elem_type, e)
       end
     end
 

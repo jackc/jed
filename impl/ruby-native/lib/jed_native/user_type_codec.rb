@@ -55,6 +55,64 @@ module JedNative
 
     def enum_labels(type) = (@etypes || {})[type.to_s]
 
+    # A GIN array_ops element type (gin.md §3, §4.6): every scalar key type, an enum, a keyable
+    # composite (no jsonb, json, or array-of-composite field, recursively), and jsonb.
+    def gin_element_admitted?(elem)
+      return false unless elem
+
+      FileFormat::GIN_ELEMENT_TYPES.include?(elem) || !enum_labels(elem).nil? || elem == "jsonb" ||
+        gin_keyable_composite?(elem, 0)
+    end
+
+    def gin_keyable_composite?(type, depth)
+      fields = composite_fields(type) or return false
+      return false if depth > 64
+
+      fields.all? do |field|
+        ftype = field[:type].to_s
+        elem = array_elem(ftype)
+        next false if %w[json jsonb jsonpath].include?(ftype)
+        next !composite_fields(elem) && !%w[json jsonb jsonpath].include?(elem) if elem
+        composite_fields(ftype) ? gin_keyable_composite?(ftype, depth + 1) : true
+      end
+    end
+
+    # The element term of an enum, composite, or jsonb element: its own key, cut at 128 bytes (§4.6).
+    def gin_user_element_term(elem_type, e)
+      key = elem_type == "jsonb" ? jsonb_order_key(e) : key_body(elem_type, e)
+      key.byteslice(0, FileFormat::GIN_JSONB_MAX_TERM_BYTES)
+    end
+
+    # jsonb-order-preserving (encoding.md §2.13) over a tagged node: the root empty array is 0x01,
+    # every other root its node encoding.
+    def jsonb_order_key(node)
+      return "\x01".b if node[0] == :arr && node[1].empty?
+
+      out = +"".b
+      jsonb_order_node(node, out)
+      out
+    end
+
+    def jsonb_order_node(node, out)
+      case node[0]
+      when :null then out << "\x02".b
+      when :str then out << "\x03".b << enc_terminated(node[1].b)
+      when :num then out << "\x04".b << encode_decimal_key(node[1])
+      when :bool then out << (node[1] ? "\x06".b : "\x05".b)
+      when :arr
+        out << "\x07".b << [node[1].size].pack("N")
+        node[1].each { |child| jsonb_order_node(child, out) }
+      when :obj
+        out << "\x08".b << [node[1].size].pack("N")
+        # Canonical member order: shorter key first, then bytewise (json.md §2.3).
+        node[1].sort_by { |key, _| [key.bytesize, key.b] }.each do |key, child|
+          out << enc_terminated(key.b)
+          jsonb_order_node(child, out)
+        end
+      else raise "bad jsonb node #{node.inspect}"
+      end
+    end
+
     def enum_sort_key(type, label)
       label = label.label if label.respond_to?(:label)
       pair = enum_labels(type).find { |l, _| l == label } or raise "#{label.inspect} is no label of enum #{type}"
