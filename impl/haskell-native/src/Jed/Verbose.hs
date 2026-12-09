@@ -47,7 +47,9 @@ spell e = case exFolded e of
       NCall n [x, y] | n `elem` binaryCalls -> spellBinary n x y
       NCall n xs -> spellCall (callName n) xs
       NOuter x -> maybe "outer" id (exSpell x)
-      NIn x _ -> spell x ++ " in (…)"
+      -- an IN list spells as the left-deep OR chain of its comparisons (cost.md §7f)
+      NIn x [] -> spell x ++ " in (…)"
+      NIn _ cs -> foldl1 (\acc c -> "(" ++ acc ++ " or " ++ c ++ ")") (map spell cs)
       _ -> "<unprintable>"
   where
     isColumnNode n = case n of

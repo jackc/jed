@@ -359,7 +359,32 @@ resolveInner r syntax context = case syntax of
           _ -> do
             e <- resolve r c Nothing
             pure (if tKind (exType e) == KText then Cast c (TypeName "bpchar" (-1) (-1) 0 0) else c)
-    comps <- mapM (\c -> binary r "=" s c False) vs
+    comps0 <- mapM (\c -> binary r "=" s c False) vs
+    -- the list folds as its left-deep OR chain bottom-up (cost.md §7f, planner.md §3.7): while the
+    -- folded prefix is one operand, `prefix OR o` folds as an OR does; once it is a chain, only a
+    -- constant FALSE operand drops
+    let boolConst x = case exFolded x of
+          Just v | isNull v || tKind (vType v) == KBool -> Just v
+          _ -> Nothing
+        isTrue v = not (isNull v) && boolOf v
+        isFalse v = not (isNull v) && not (boolOf v)
+        orPair a b = case (boolConst a, boolConst b) of
+          (Just va, Just vb)
+            | isTrue va || isTrue vb -> [constExpr (vBool True)]
+            | isNull va || isNull vb -> [constExpr (nullOf tBool)]
+            | otherwise -> [constExpr (vBool False)]
+          (Just va, _) | isTrue va -> [constExpr (vBool True)]
+          (Just va, _) | isFalse va -> [b]
+          (_, Just vb) | isFalse vb -> [a]
+          _ -> [a, b]
+        step acc c = case acc of
+          [one] -> orPair one c
+          _ -> case boolConst c of
+            Just v | isFalse v -> acc
+            _ -> acc ++ [c]
+        comps = case comps0 of
+          (c0 : rest) -> foldl step [c0] rest
+          [] -> []
     let e =
           mkExpr tBool $ \m -> do
             mapM_ (\_ -> operation m) (drop 1 comps)
@@ -371,7 +396,9 @@ resolveInner r syntax context = case syntax of
     let subj = case comps of
           (c : _) | NCompare _ x _ <- exNode c -> x
           _ -> constExpr (nullOf tUnknown)
-        e' = e {exNode = NIn subj comps}
+        e' = case comps of
+          [one] | length comps0 > 1 -> one
+          _ -> e {exNode = NIn subj comps}
     if neg then negateBool r e' else pure e'
   In s _ (Just q) neg -> hkMembership (rHooks r) r s q neg
   Call f
