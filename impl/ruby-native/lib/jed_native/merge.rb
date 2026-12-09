@@ -367,7 +367,7 @@ module JedNative
 
     def merge_insert_defaults(t, provided)
       t[:columns].each_with_index.map do |column, ordinal|
-        provided[ordinal] || !column[:default] ? nil : compile(column[:default], [])
+        provided[ordinal] || !(node = column_default_node(column)) ? nil : compile(node, [])
       end
     end
 

@@ -100,7 +100,8 @@ module JedNative
               generation = compile(column[:generated], table_columns(t))
               t[:rows].each { |row| row << assign(evaluate(generation, row), column, generation) }
             else
-              expression = column[:default] && compile(column[:default], [])
+              default_node = column_default_node(column)
+              expression = default_node && compile(default_node, [])
               t[:rows].each { |row| row << assign(expression && evaluate(expression, []), column, expression) }
             end
             t[:columns] << column
@@ -208,7 +209,7 @@ module JedNative
             case action[:kind]
             when :set_default
               expression = compile(action[:expr], [])
-              assign(expression.value, column.merge(nullable: true), expression) if expression.kind == :literal
+              assign(expression.value, column.merge(nullable: true, domain: nil), expression) if expression.kind == :literal
               column[:default] = action[:expr]
             when :drop_default then column.delete(:default)
             when :set_not_null
@@ -230,6 +231,9 @@ module JedNative
               old_type = column[:type]
               column[:type] = Types.normalize(action[:type])
               column[:type_mod] = action[:type_mod]
+              if action.key?(:domain)
+                action[:domain] ? column[:domain] = action[:domain] : column.delete(:domain)
+              end
               validate_type(column[:type], column[:type_mod])
               if %w[json jsonpath].include?(column[:type]) && t[:constraints].any? { |constraint| %i[primary_key unique].include?(constraint[:kind]) && constraint[:columns].include?(column[:name]) }
                 raise Error.new('0A000', 'type is not keyable')

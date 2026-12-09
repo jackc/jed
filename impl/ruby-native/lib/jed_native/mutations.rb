@@ -24,7 +24,7 @@ module JedNative
         position = indices.index(ordinal)
         needed = stmt[:default_values] || position.nil? || column[:identity] && stmt[:overriding] == 'user' ||
                  (stmt[:rows] || []).any? { |row| row[position]&.dig(:kind) == :default }
-        column[:default] && needed ? fold_constants(compile(column[:default], [])) : nil
+        (node = column_default_node(column)) && needed ? fold_constants(compile(node, [])) : nil
       end
       source = stmt[:query] && select(stmt[:query])
       inputs = source ? source.rows : stmt[:rows]
@@ -260,7 +260,7 @@ module JedNative
         end
         if node[:kind] == :default
           raise Error.new('42601', 'DEFAULT requires one target column') unless targets.length == 1
-          node = t[:columns][targets[0]][:default] || { kind: :literal, type: 'unknown', value: nil }
+          node = column_default_node(t[:columns][targets[0]]) || { kind: :literal, type: 'unknown', value: nil }
           expr = fold_constants(compile(node, []))
         else
           expr = fold_constants(compile(node, scope))

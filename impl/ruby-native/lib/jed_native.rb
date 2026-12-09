@@ -371,3 +371,5 @@ require_relative 'jed_native/change_notifications'
 require_relative 'jed_native/user_type_syntax'
 require_relative 'jed_native/enum_types'
 JedNative::Engine.prepend(JedNative::EnumTypes)
+require_relative 'jed_native/domain_types'
+JedNative::Engine.prepend(JedNative::DomainTypes)

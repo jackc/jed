@@ -186,7 +186,7 @@ module JedNative
           omitted = !supplied.include?(column[:name])
           explicit = ordinal && (statement[:rows] || []).any? { |row| row[ordinal]&.dig(:kind) == :default }
           if omitted || explicit || statement[:default_values]
-            expression = source && (view&.dig(:defaults, source) || defaults[source]) || column[:default]
+            expression = source && (view&.dig(:defaults, source) || defaults[source]) || column_default_node(column)
             authorize_node(expression, ctes, false, seen_views)
           end
         end

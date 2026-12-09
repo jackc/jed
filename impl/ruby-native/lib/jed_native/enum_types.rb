@@ -381,6 +381,7 @@ module JedNative
       source_enum = @enums.key?(source) || @enums.key?(element.(source).to_s)
       return unless target_enum || source_enum
 
+      return if target == 'text' || (source == 'text' && target_enum)
       if element.(target) || element.(source)
         return if element.(target) && element.(source) &&
                   [[element.(source), element.(target)]].all? { |s, t| (@enums.key?(t) && s == 'text') || (@enums.key?(s) && t == 'text') }

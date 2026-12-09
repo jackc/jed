@@ -459,7 +459,7 @@ module JedNative
         @external_columns << matches.first if matches.first&.dig(:binding_external)
         matches.first&.dig(:type) || UNKNOWN
       when :cast
-        type = Types.normalize(node[:type])
+        type = @engine.domain_param_type(Types.normalize(node[:type]))
         constrain(node[:expr], type, node[:type_mod])
         expression(node[:expr], scope, type)
         type
