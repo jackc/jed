@@ -73,7 +73,7 @@ import Jed.Payload (payload)
 import Jed.Temporal (isClockDate)
 import Jed.Types
 import Jed.Value
-import Jed.Verbose (spell, spellBinary)
+import Jed.Verbose (spell, spellBinary, spellCall)
 import Jed.Collation
 import Jed.Env
 import Jed.Host
@@ -1146,7 +1146,9 @@ hostOperator r op a b = do
     [c] -> do
       x <- maybe (resolve r a (Just (hoLeft c))) (\e -> coerceArg r e (hoLeft c)) ta
       y <- maybe (resolve r b (Just (hoRight c))) (\e -> coerceArg r e (hoRight c)) tb
-      Just <$> hostCall r (hoFunc c) [x, y]
+      e <- hostCall r (hoFunc c) [x, y]
+      -- a host operator prints as its symbol over its operands (explain.md VERBOSE)
+      pure (Just (if isJust (exFolded e) then e else e {exSpell = Just (spellCall op [x, y])}))
     _ -> ambiguous
   where
     narrowOps ps cs = let fs = narrowByCategory ps [(hoFunc c) {hfArgs = [hoLeft c, hoRight c]} | c <- cs] in [c | c <- cs, any (\f -> hfArgs f == [hoLeft c, hoRight c]) fs]
