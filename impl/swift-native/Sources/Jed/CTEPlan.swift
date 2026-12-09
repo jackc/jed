@@ -168,8 +168,18 @@ internal final class WithQueryPlan {
                     }
                     termSyntax.body = .select(select)
                 }
-                let term = try SelectPlan.resolve(termSyntax, snapshot: snapshot, settings: settings, scalar: scalar,
+                var term = try SelectPlan.resolve(termSyntax, snapshot: snapshot, settings: settings, scalar: scalar,
                     using: child, finalizeParameters: false)
+                // A bare literal of the recursive term reads as the anchor's type
+                // (recursive-cte.md §2); a bare anchor literal facing a typed term
+                // is still read as that type first, then widens (42804).
+                for index in anchor.columns.indices where index < term.columns.count {
+                    try child.adoptLiteral(&term, syntax: termSyntax, index: index, other: anchor.projections[index])
+                    if let anchorSyntax = shape.anchor as SQLQuery?, CompoundQueryPlan.bareString(anchorSyntax, index) {
+                        var probe = anchor
+                        try child.adoptLiteral(&probe, syntax: anchorSyntax, index: index, other: term.projections[index])
+                    }
+                }
                 try RecursiveCTEPlan.checkColumns(anchor: anchor, term: term, all: shape.all, carried: augmentation?.names.count ?? 0)
                 binding.recursive = RecursiveCTEPlan(term: term, all: shape.all, augmentation: augmentation)
             }

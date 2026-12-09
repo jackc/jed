@@ -5,17 +5,27 @@
 internal final class StatementServices {
     let settings: SessionSettings
     let meter: CostMeter
-    private var clock: Int64?
-    private var uuidCounter: UInt64 = 0
 
     init(settings: SessionSettings, meter: CostMeter) {
         self.settings = settings; self.meter = meter
     }
 
+    /// The transaction clock (now() and its family).
     func now() throws -> Int64 {
-        if let clock { return clock }
+        let clocks = settings.clocks
+        if let value = clocks.transaction { return value }
         let value = try settings.environment.clockSource.microseconds()
-        clock = value
+        clocks.transaction = value
+        if clocks.statement == nil { clocks.statement = value }
+        return value
+    }
+    /// The statement clock (uuidv7).
+    func statementNow() throws -> Int64 {
+        let clocks = settings.clocks
+        if let value = clocks.statement { return value }
+        let value = try settings.environment.clockSource.microseconds()
+        clocks.statement = value
+        if clocks.transaction == nil { clocks.transaction = value }
         return value
     }
 
@@ -59,7 +69,9 @@ internal final class StatementServices {
         switch name {
         case "clock_timestamp":
             guard values.isEmpty else { throw invalidArguments() }
-            return .timestamptz(try settings.environment.clockSource.microseconds())
+            let value = try settings.environment.clockSource.microseconds()
+            if settings.clocks.transaction == nil { settings.clocks.transaction = value }
+            return .timestamptz(value)
         case "uuidv4", "gen_random_uuid":
             guard values.isEmpty else { throw invalidArguments() }
             var bytes = try randomBytes(16)
@@ -68,7 +80,7 @@ internal final class StatementServices {
             return .uuid(try SQLUUID(bytes: bytes))
         case "uuidv7":
             guard values.count <= 1 else { throw invalidArguments() }
-            var instant = try now()
+            var instant = try statementNow()
             if let value = values.first {
                 guard case .interval(let shift) = value else { throw invalidArguments() }
                 instant = try TemporalFunctions.shift(instant, by: shift, timezone: settings.timeZone, meter: meter)
@@ -77,8 +89,8 @@ internal final class StatementServices {
             guard milliseconds >= 0, milliseconds < 281_474_976_710_656 else { throw JedError("22008", "UUID timestamp is out of range") }
             var bytes: [UInt8] = []
             for shift in stride(from: 40, through: 0, by: -8) { bytes.append(UInt8(truncatingIfNeeded: milliseconds >> shift)) }
-            let counter = uuidCounter & 0x0fff
-            uuidCounter &+= 1
+            let counter = settings.clocks.uuidCounter & 0x0fff
+            settings.clocks.uuidCounter &+= 1
             bytes.append(0x70 | UInt8(counter >> 8)); bytes.append(UInt8(truncatingIfNeeded: counter))
             bytes.append(contentsOf: try randomBytes(8))
             bytes[8] = bytes[8] & 0x3f | 0x80

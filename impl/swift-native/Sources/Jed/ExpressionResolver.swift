@@ -558,14 +558,45 @@ internal final class ExpressionResolver {
     /// In a unified list, a bare string literal reads as the enum any member
     /// has (enum.md §6).
     func adaptEnumLiterals(_ sources: [SQLExpression], _ outputs: [ResolvedExpression]) throws -> [ResolvedExpression] {
-        // A bare string literal beside an enum or a bpchar input reads as it
-        // (enum.md §6, bpchar.md §5).
-        guard var target = outputs.first(where: { if case .enumType = $0.type?.type { true } else { false } })?.type
-                ?? outputs.first(where: { $0.type?.type == .scalar(.bpchar) })?.type else { return outputs }
-        target.textLimit = nil
+        // A bare string literal takes no part in choosing the common type; when
+        // the other inputs' type is string-native, an enum, an array, a range or
+        // bpchar, the literal reads through its input (types.md §5, enum.md §6,
+        // bpchar.md §5).
+        var chosen: TypeDescriptor?
+        for (source, output) in zip(sources, outputs) where stringLiteral(source) == nil {
+            guard let type = output.type else { continue }
+            if let current = chosen {
+                guard let common = try? ResolutionDiagnostics.common(current.type, output), common == current.type || common == type.type else { return outputs }
+                if common == type.type { chosen = type }
+            } else { chosen = type }
+        }
+        guard let target = literalTarget(chosen) else { return outputs }
         return try zip(sources, outputs).map { source, output in
             stringLiteral(source) != nil ? try resolve(source, expected: target) : output
         }
+    }
+    /// The type a bare string literal reads as beside a non-literal input of
+    /// `type`, or nil when the literal stays text (types.md §5).
+    func literalTarget(_ type: TypeDescriptor?) -> TypeDescriptor? {
+        guard var target = type else { return nil }
+        switch target.type {
+        case .enumType, .array, .range: break
+        case .scalar(let scalar):
+            guard [.bytea, .uuid, .json, .jsonb, .jsonpath, .date, .time, .timestamp, .timestamptz, .interval, .bpchar].contains(scalar) else { return nil }
+        default: return nil
+        }
+        target.textLimit = nil; target.decimal = nil; target.temporal = nil; target.domain = nil
+        return target
+    }
+    /// A set-operation or recursive arm's bare string literal column, read as
+    /// the other arm's type at resolution.
+    func adoptLiteral(_ plan: inout SelectPlan, syntax: SQLQuery, index: Int, other: ResolvedExpression) throws {
+        guard CompoundQueryPlan.bareString(syntax, index),
+              case .select(let select) = syntax.body, let expression = select.items[index].expression,
+              let target = literalTarget(other.type) else { return }
+        let resolved = try resolve(expression, expected: target)
+        plan.projections[index] = resolved
+        plan.columns[index] = ResultColumn(name: plan.columns[index].name, type: resolved.type)
     }
     private func stringLiteral(_ expression: SQLExpression) -> SQLText? {
         switch expression.kind { case .string(let text): text; case .parenthesized(let child): stringLiteral(child); default: nil }

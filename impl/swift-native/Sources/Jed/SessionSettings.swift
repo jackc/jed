@@ -70,6 +70,21 @@ internal struct SessionPrivileges {
 
 /// Session settings are separate from transactional snapshots. Copies retain
 /// the environment and lifetime counter but copy variables and capabilities.
+/// The cached clocks (entropy.md §1): the transaction clock, resolved by the
+/// transaction's first clock read, and the statement clock uuidv7 reads. Shared
+/// by every copy of a session's settings.
+internal final class ClockState {
+    var transaction: Int64?
+    var statement: Int64?
+    var uuidCounter: UInt64 = 0
+    /// A statement starts: a fresh statement clock, and in autocommit a fresh
+    /// transaction clock too.
+    func beginStatement(inTransaction: Bool) {
+        statement = nil; uuidCounter = 0
+        if !inTransaction { transaction = nil }
+    }
+}
+
 internal struct SessionSettings {
     /// Stored fields live in one copy-on-write box, so passing this value
     /// around costs one retain instead of a field-by-field copy.
@@ -86,6 +101,7 @@ internal struct SessionSettings {
         var variables: [SQLText: SQLText]
         var timeZone: SQLTimeZone
         var timeZoneName: SQLText
+        var clocks = ClockState()
         init(environment: Environment, domains: QueryDomains?, scratchFileHost: (any ScratchFileHost)?, planningParameters: [SQLValue]?, planningProbe: PlanningProbe?, targetDomain: SQLText, options: SessionOptions, lifetime: LifetimeCost, privileges: SessionPrivileges, variables: [SQLText: SQLText], timeZone: SQLTimeZone, timeZoneName: SQLText) {
             self.environment = environment
             self.domains = domains
@@ -101,7 +117,9 @@ internal struct SessionSettings {
             self.timeZoneName = timeZoneName
         }
         func copy() -> Storage {
-            Storage(environment: environment, domains: domains, scratchFileHost: scratchFileHost, planningParameters: planningParameters, planningProbe: planningProbe, targetDomain: targetDomain, options: options, lifetime: lifetime, privileges: privileges, variables: variables, timeZone: timeZone, timeZoneName: timeZoneName)
+            let copy = Storage(environment: environment, domains: domains, scratchFileHost: scratchFileHost, planningParameters: planningParameters, planningProbe: planningProbe, targetDomain: targetDomain, options: options, lifetime: lifetime, privileges: privileges, variables: variables, timeZone: timeZone, timeZoneName: timeZoneName)
+            copy.clocks = clocks
+            return copy
         }
     }
     private var storage: Storage
@@ -109,6 +127,7 @@ internal struct SessionSettings {
         if !isKnownUniquelyReferenced(&storage) { storage = storage.copy() }
     }
     var environment: Environment { storage.environment }
+    var clocks: ClockState { storage.clocks }
     var domains: QueryDomains? {
         get { storage.domains }
         _modify { unique(); yield &storage.domains }

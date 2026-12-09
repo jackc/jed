@@ -35,9 +35,15 @@ internal final class CompoundQueryPlan {
         let body: Body, columns: [ResultColumn], projections: [ResolvedExpression]
         switch query.body {
         case .set(let operation, let all, let lhs, let rhs):
-            let left = try SelectPlan.resolve(lhs, snapshot: snapshot, settings: settings, scalar: scalar, using: resolver, finalizeParameters: false)
-            let right = try SelectPlan.resolve(rhs, snapshot: snapshot, settings: settings, scalar: scalar, using: resolver, finalizeParameters: false)
+            var left = try SelectPlan.resolve(lhs, snapshot: snapshot, settings: settings, scalar: scalar, using: resolver, finalizeParameters: false)
+            var right = try SelectPlan.resolve(rhs, snapshot: snapshot, settings: settings, scalar: scalar, using: resolver, finalizeParameters: false)
             guard left.columns.count == right.columns.count else { throw JedError("42601", "set-operation operands have different column counts") }
+            // A bare string literal column reads as the other arm's type (types.md §5).
+            for index in left.columns.indices {
+                let leftLiteral = bareString(lhs, index), rightLiteral = bareString(rhs, index)
+                if rightLiteral && !leftLiteral { try resolver.adoptLiteral(&right, syntax: rhs, index: index, other: left.projections[index]) }
+                if leftLiteral && !rightLiteral { try resolver.adoptLiteral(&left, syntax: lhs, index: index, other: right.projections[index]) }
+            }
             let matching = operation != "union" || !all
             projections = try left.columns.indices.map { index in
                 let a = left.projections[index], b = right.projections[index]

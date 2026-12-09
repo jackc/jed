@@ -12,6 +12,7 @@ extension ExpressionResolver {
             if case .null = fields[index].kind { return try child(index) }
             return try child(index, expected: hint)
         }
+        if operands == nil { children = try adaptEnumLiterals(fields, children) }
         var inferred: SQLType?
         for child in children { inferred = try ResolutionDiagnostics.common(inferred, child) }
         let common = inferred ?? hint?.type ?? .scalar(.text)

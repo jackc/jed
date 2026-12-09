@@ -310,6 +310,7 @@ public final class Session {
         }
         transaction = try writeFrame(shared: writable, cancellation: cancellation)
         transaction?.savedSequences = sequenceHistory
+        settings.clocks.transaction = nil
     }
     internal func admitScript(cancellation: CancellationToken?) throws -> Bool {
         try checkOpen(); try checkStatementRole()
@@ -386,6 +387,7 @@ public final class Session {
             }
             let meter = try settings.newMeter(pendingBytes: transaction?.working.pendingBytes ?? 0, cancellation: cancellation)
             defer { meter.resources.releaseStatementRows() }
+            settings.clocks.beginStatement(inTransaction: transaction != nil)
             switch statement {
             case .begin(let writable):
                 try begin(writable: writable ?? (readPin == nil && !database.isReadOnly), cancellation: cancellation)

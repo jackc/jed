@@ -62,7 +62,7 @@ final class StatementServicesTests: XCTestCase {
         }
     }
 
-    func testLazyClockSharingVolatileReadsAndQueryBlockReset() throws {
+    func testLazyClockSharingVolatileReadsAndStatementReset() throws {
         let clock = ServiceClockProbe(10_000), random = ServiceRandomProbe()
         let settings = settings(clock: clock, random: random)
         let services = StatementServices(settings: settings, meter: CostMeter())
@@ -76,8 +76,12 @@ final class StatementServicesTests: XCTestCase {
         XCTAssertEqual(fresh, 11_000)
         XCTAssertEqual(try context.now(), 10_000)
         XCTAssertEqual(clock.reads, 2)
+        // Another query block of the same statement shares the clock; the
+        // next autocommit statement reads a fresh one (entropy.md §1).
         let nextBlock = StatementServices(settings: settings, meter: CostMeter())
+        XCTAssertEqual(try nextBlock.now(), 10_000)
         XCTAssertEqual(clock.reads, 2)
+        settings.clocks.beginStatement(inTransaction: false)
         XCTAssertEqual(try nextBlock.now(), 12_000)
         XCTAssertEqual(clock.reads, 3); XCTAssertTrue(random.counts.isEmpty)
     }
@@ -113,7 +117,7 @@ final class StatementServicesTests: XCTestCase {
         XCTAssertEqual(clock.reads, 0); XCTAssertTrue(random.counts.isEmpty)
     }
 
-    func testUUIDDrawLengthsCounterWrapAndBlockReset() throws {
+    func testUUIDDrawLengthsCounterWrapAndStatementReset() throws {
         let clock = ServiceClockProbe(1_000_000), random = ServiceRandomProbe()
         let settings = settings(clock: clock, random: random)
         let services = StatementServices(settings: settings, meter: CostMeter())
@@ -128,6 +132,7 @@ final class StatementServicesTests: XCTestCase {
         XCTAssertEqual(clock.reads, 1)
         XCTAssertEqual(random.counts.count, 4098)
         XCTAssertTrue(random.counts.dropFirst().allSatisfy { $0 == 8 })
+        settings.clocks.beginStatement(inTransaction: true)
         let second = StatementServices(settings: settings, meter: CostMeter())
         let reset = try uuid(second.call("uuidv7", []))
         XCTAssertEqual(Array(reset[6..<8]), [0x70, 0]); XCTAssertEqual(clock.reads, 2)

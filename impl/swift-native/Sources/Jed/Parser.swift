@@ -164,6 +164,14 @@ internal final class SQLParser {
         guard case .string = peek(index + 1).kind else { return nil }
         return index + 2
     }
+    /// PostgreSQL's reserved keywords: never the head of a typed literal (grammar.md §36).
+    static let reservedKeywords: Set<String> = {
+        guard case .array(let rows) = GeneratedSpec.keywords["keywords"] else { return [] }
+        return Set(rows.compactMap { row in
+            guard case .table(let fields) = row, fields["category"] == .text("reserved"), case .text(let word) = fields["word"] else { return nil }
+            return word
+        })
+    }()
     static func isInteger(_ raw: String) -> Bool {
         let s = raw.lowercased()
         return s.hasPrefix("0x") || s.hasPrefix("0o") || s.hasPrefix("0b") || (!s.contains(".") && !s.contains("e"))

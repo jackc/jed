@@ -217,7 +217,7 @@ extension SQLParser {
         }
         let twoWordType = (keyword == "double" && word(1) == "precision") || (keyword == "character" && word(1) == "varying")
         let timestampType = (keyword == "timestamp" || keyword == "time") && ["with", "without"].contains(word(1)) && word(2) == "time" && word(3) == "zone"
-        if isIdentifier() && !["true", "false", "null"].contains(keyword),
+        if isIdentifier() && !["true", "false", "null"].contains(keyword) && !SQLParser.reservedKeywords.contains(keyword),
            case .string(let body) = peek(timestampType ? 4 : twoWordType ? 2 : 1).kind {
             var name = try identifier()
             if twoWordType { name = SQLText(validatedUTF8: name.utf8 + [32] + (try identifier()).utf8) }
@@ -233,7 +233,7 @@ extension SQLParser {
         }
         // `type(p[, s]) '…'` is CAST('…' AS type(p[, s])) (grammar.md §36),
         // recognized by the lookahead name ( integer [, integer] ) string.
-        if isIdentifier() && !["true", "false", "null"].contains(keyword), let count = typmodLiteralLookahead() {
+        if isIdentifier() && !["true", "false", "null"].contains(keyword) && !SQLParser.reservedKeywords.contains(keyword), let count = typmodLiteralLookahead() {
             let isChar = charKeywordCount() == 1
             var name = try identifier()
             if isChar { name = SQLText(validatedUTF8: Array("bpchar".utf8)) }
