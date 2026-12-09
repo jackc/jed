@@ -53,6 +53,8 @@ static Engine.Snapshot dropColumn(Engine.Snapshot snapshot, String relation, int
         }
         if (node instanceof SqlParser.Table table) {
             if (!table.name().parts().getLast().equals(relation) || table.name().parts().size() == 1 && ctes.contains(relation)) return;
+            // A dropped column edits only a column alias list that covers it; other text is kept as written (views.md §7).
+            if (removed >= 0 && removed >= table.columns().size()) return;
             String label = table.alias() == null ? relation : table.alias();
             String text = (table.name().parts().size() == 2 ? quote(table.name().parts().getFirst()) + " . " : "") + quote(replacement) + " as " + quote(label);
             List<String> aliases = new ArrayList<>(table.columns());
