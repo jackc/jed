@@ -723,12 +723,22 @@ weakens the first and third.
    under the reserved component. Kernels are code, so they stay on the environment and are never
    written to the file.
 2. **SQL defines functions, operators, aggregates and casts, with PostgreSQL's DDL.**
-   `CREATE FUNCTION status_label(order_status) RETURNS text LANGUAGE host AS 'myapp.status_label'
-   IMMUTABLE STRICT` binds a host kernel; `LANGUAGE internal AS 'int64_add'` binds an engine kernel.
+   `CREATE FUNCTION status_label(order_status) RETURNS text LANGUAGE internal AS
+   'myapp.status_label' IMMUTABLE STRICT` binds a host kernel, and `AS 'int64_add'` binds one of
+   jed's. **There is one language.** Every difference between a host kernel and one of jed's
+   (who vouches for its facts, whether jed's untrusted-query guarantees hold, whether every
+   environment has it, whether it binds inline or as a callback) is a property of the kernel, and
+   the kernel's name already says which by its component. PostgreSQL needs `LANGUAGE c` beside
+   `internal` only because `c` loads a library file (`AS 'lib', 'symbol'`), and jed loads nothing.
+   `internal` keeps PostgreSQL's meaning, compiled into the running process, which a host kernel is
+   too. Kernel names are jed's own (`int64_add`, not PostgreSQL's `int8pl`): this is jed surface,
+   not a match for PostgreSQL's C routines, so definition DDL is covered by jed-only corpus files.
    `CREATE OPERATOR` (`FUNCTION`, `LEFTARG`, `RIGHTARG`, `COMMUTATOR`, `NEGATOR`, `RESTRICT`),
    `CREATE AGGREGATE` (`SFUNC`, `STYPE`, `FINALFUNC`, `INITCOND`) and `CREATE CAST … WITH FUNCTION`
    follow PostgreSQL. Named parameters, `DEFAULT` and `VARIADIC` are `CREATE FUNCTION`'s own
-   syntax. The definition is checked when it is created, which is the check PostgreSQL does not do
+   syntax. A `DEFAULT` is any expression, as in PostgreSQL: it is evaluated per call, where the
+   argument is omitted (so `DEFAULT now()` reads the transaction clock), and stored with its
+   dependencies as a column default is. The definition is checked when it is created, which is the check PostgreSQL does not do
    (it lets `enum_out` be bound to any enum):
    - every named type exists (`42704`);
    - the signature meets the kernel's contract, including a database type against the declared
@@ -746,8 +756,7 @@ weakens the first and third.
      at the call, so the CLI or another host can open the file and use everything else. A
      persisted use of such a function keeps host-types.md §9's reopen verdict.
 4. **Two tiers of definitions, PostgreSQL's `pg_catalog` and the user's schemas.**
-   - The environment still **preloads** definitions. `registerBuiltins` preloads jed's as
-     `LANGUAGE internal` definitions, and a host may preload an extension's (`inet`) so that it is
+   - The environment still **preloads** definitions. `registerBuiltins` preloads jed's, and a host may preload an extension's (`inet`) so that it is
      present in every database without a migration. Preloaded definitions are never written to the
      file (D5).
    - SQL-created definitions live in the database's schemas.
@@ -759,16 +768,16 @@ weakens the first and third.
      3a's registry is the preloaded tier.
 5. **Untrusted SQL (CLAUDE.md §13).**
    - `CREATE FUNCTION` and its kin are DDL and need `allow_ddl` (session.md).
-   - `LANGUAGE host` additionally needs a new envelope capability, off by default, optionally
-     narrowed to an allow-list of kernel names, because it lets SQL decide where host code is
-     called.
-   - `LANGUAGE internal` binds only jed's own kernels, which keep jed's guarantees (pure, metered,
-     identical across cores), so it needs `allow_ddl` alone.
+   - A definition naming a kernel outside the reserved component additionally needs a new envelope
+     capability, off by default, optionally narrowed to an allow-list of kernel names, because it
+     lets SQL decide where host code is called. One naming one of jed's own kernels needs
+     `allow_ddl` alone: those keep jed's guarantees (pure, metered, identical across cores). The
+     gate reads the kernel's component, not a language.
    - Calling a function needs `EXECUTE`, as it does today.
    - The contract check makes every binding type-safe, and a definition cannot make the planner
      trust a fact the kernel's registrant did not declare.
-   - functions.md §13's tripwire narrows: `LANGUAGE sql`, `c` and `plpgsql`, `DO`, `LOAD` and
-     `CREATE EXTENSION` stay `42601`.
+   - functions.md §13's tripwire narrows: every language but `internal` (`sql`, `c`, `plpgsql`),
+     `DO`, `LOAD` and `CREATE EXTENSION` stay `42601`.
 6. **What becomes of the work already done.**
    - Steps 0, 1, 2 and 3a stand.
    - 1a and 1b's facts become definition clauses (`IMMUTABLE`, `STRICT`, `COST`, `COMMUTATOR`,
@@ -779,17 +788,18 @@ weakens the first and third.
      preloaded tier's API and in kernel contracts, where one kernel over `integer` can be defined
      once per exact SQL signature.
    - 3b's resolution core (call forms, named and defaulted calls, `VARIADIC` spreading, literal
-     adaptation) serves SQL definitions unchanged. Its builder API serves the preloaded tier.
+     adaptation) serves SQL definitions, with expression defaults evaluated where 3b inserts a
+     constant. Its builder API, constant defaults included, serves the preloaded tier.
    - §8 item 6 is answered: a SQL definition names the database type, and the kernel's declared
      shape is checked at `CREATE` and on every `ALTER` of that type.
 7. **Delivery, if accepted.**
    - **3c, typed kernels and prepare hooks**, first: a kernel bound to several SQL signatures needs
      to know its bound types.
-   - **D12a**: the kernel registry; `CREATE`, `DROP` and `ALTER FUNCTION` in `LANGUAGE internal`
-     and `host`; definitions and their dependencies in the file (a format change); the envelope
+   - **D12a**: the kernel registry; `CREATE`, `DROP` and `ALTER FUNCTION … LANGUAGE internal`;
+     definitions and their dependencies in the file (a format change); the envelope
      capability.
    - **D12b**: `CREATE OPERATOR`, `CREATE AGGREGATE` and `CREATE CAST`.
-   - Step 6 then registers the built-ins as preloaded `LANGUAGE internal` definitions, as planned.
+   - Step 6 then registers the built-ins as preloaded definitions, as planned.
      Step 7's dependency items are largely subsumed by definitions carrying their own.
    - `LANGUAGE sql` stays deferred (functions.md §13), but becomes a small step on top.
 
@@ -797,8 +807,8 @@ weakens the first and third.
 - A new persisted catalog object and its format bump, and the DDL around it: `OR REPLACE`
   against existing dependents, `RENAME`, `DROP … CASCADE`.
 - A second tier in resolution, and dependency checks on `DROP TYPE` and `ALTER TYPE`.
-- A new envelope capability, and corpus coverage. `LANGUAGE internal` is oracle-checkable only if
-  the kernels can be named as PostgreSQL names them (sub-question d).
+- A new envelope capability, and jed-only corpus coverage of the definition DDL (the calls a
+  definition serves stay oracle-checkable where a built-in does the same).
 - A host that only wants Model B's shape keeps it unchanged through the preloaded tier.
 
 **Sub-questions to settle with D12.**
@@ -809,9 +819,11 @@ weakens the first and third.
 - (c) How jed's own facts are spelled in SQL. `traps = false` is close to PostgreSQL's `LEAKPROOF`:
   a function that raises for some inputs is not leakproof, and PostgreSQL marks `int8pl` and
   `int8abs` not leakproof. `preserves_equality` needs a jed clause.
-- (d) Whether engine kernels also answer to PostgreSQL's `prosrc` names (`int8pl` for
-  `int64_add`), so that `LANGUAGE internal` definitions can be oracle-checked.
-- (e) Whether a SQL `DEFAULT` may be any expression, as in PostgreSQL, or only an immutable one.
+- (d) *Settled 2026-12-09:* kernels keep jed's names; they do not also answer to PostgreSQL's
+  `prosrc` names. Definition DDL is jed surface.
+- (e) *Settled 2026-12-09:* a SQL `DEFAULT` is any expression, as in PostgreSQL.
+- (f) *Settled 2026-12-09:* one language, `internal`, for jed's kernels and a host's alike (item 2).
+  Open only if a jed-specific name (`LANGUAGE kernel`) is preferred to PostgreSQL's.
 
 **Alternatives.**
 - **Model B unchanged, with name-plus-shape slots** (§8 item 6): one tier and no new DDL. But a

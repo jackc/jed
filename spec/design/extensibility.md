@@ -1278,7 +1278,7 @@ host-types.md §8) — a `varbytes` host type is a `bytea`.
 >
 > **Under review (2026-12-09):** [builtin-registration.md](builtin-registration.md) D12 *proposes*
 > reopening this: kernels stay on the environment, and functions, operators, aggregates and casts are
-> defined in SQL (`CREATE FUNCTION … LANGUAGE host | internal`), with the environment's
+> defined in SQL (`CREATE FUNCTION … LANGUAGE internal AS '<kernel>'`, one language for host and jed kernels), with the environment's
 > registrations kept as a preloaded tier. Not decided; Model B stands until it is.
 
 The two moving parts, and how they stay separate:
