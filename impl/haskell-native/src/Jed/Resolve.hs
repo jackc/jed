@@ -1294,9 +1294,14 @@ common a b
   | a == b = Right a
   | tKind a == KRange || tKind b == KRange = Left (typeMismatch "different range types")
   | isComposite a || isComposite b = compositeCommon a b
-  | tKind a == KArray && tKind b == KArray = do
-      compatible a b
-      tArray <$> common (elemOf a) (elemOf b)
+  -- two built-in arrays unify by their element types (types.md §4); element types that do not
+  -- unify are 42846 at the input that cannot be converted
+  | tKind a == KArray && tKind b == KArray = case common (elemOf a) (elemOf b) of
+      Right t -> Right (tArray t)
+      Left e
+        | errCode e == "42804" && not (isComposite (elemOf a) || isComposite (elemOf b)) ->
+            Left (sqlError "42846" ("could not convert type " ++ typeName b ++ " to " ++ typeName a))
+        | otherwise -> Left e
   | tKind a == tKind b = Right $ case tKind a of
       KText -> tText
       KDecimal -> tDecimal

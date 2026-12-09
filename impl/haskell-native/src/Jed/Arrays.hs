@@ -65,7 +65,18 @@ arrayCtor r elems ctx = do
       pure (stackArrays t subs)
     else do
       when (null elems && maybe True (const False) elemHint) $ throwIO (sqlError "42P18" "cannot determine type of empty array")
-      parts <- forM elems $ \e -> resolve r e (if isNullLiteral e then Nothing else elemHint)
+      parts0 <- forM elems $ \e -> resolve r e (if isNullLiteral e then Nothing else elemHint)
+      let isStrLit e = case e of
+            Lit LString _ -> True
+            _ -> False
+          arrayTyped = [exType p | (e, p) <- zip elems parts0, not (isStrLit e), tKind (exType p) == KArray]
+          scalarTyped = [() | (e, p) <- zip elems parts0, not (isStrLit e), not (isNullLiteral e), tKind (exType p) `notElem` [KArray, KUnknown]]
+      -- array-valued elements beside non-array ones do not unify (array.md §11: 42804)
+      when (not (null arrayTyped) && not (null scalarTyped)) $ throwIO (typeMismatch "ARRAY types cannot be matched")
+      -- a string literal beside array-valued elements is an array literal of their type
+      parts <- case arrayTyped of
+        (at : _) | elemHint == Nothing -> forM (zip elems parts0) $ \(e, p) -> if isStrLit e then resolve r e (Just at) else pure p
+        _ -> pure parts0
       let typed = [exType p | (e, p) <- zip elems parts, not (isNullLiteral e), tKind (exType p) /= KUnknown]
       -- explicitly typed elements keep their type; the hint applies when none is typed
       et <- case (elemHint, typed) of
@@ -98,7 +109,7 @@ stackArrays t subs =
             unless (length nonEmpty == length vs && all ((== d0) . arrDims) nonEmpty) $
               throwIO (sqlError "2202E" "multidimensional arrays must have array expressions with matching dimensions")
             elemsCast <- mapM (\x -> castValue Nothing x (fromMaybe tUnknown (tElement t))) (concatMap arrElems nonEmpty)
-            pure (vArray t (SqlArr (length vs : d0) (1 : map (const 1) d0) elemsCast))
+            pure (vArray t (SqlArr (length vs : d0) (1 : arrLower (head nonEmpty)) elemsCast))
 
 -- | An element written with an explicit type (a cast), which a context hint does not override.
 isExplicit :: Expr -> Bool
