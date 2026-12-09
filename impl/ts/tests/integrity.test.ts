@@ -44,7 +44,7 @@ const GOLDEN_ENV = registerInet(Environment.builder())
     name: "geo_hash",
     argTypes: ["i64"],
     result: "i64",
-    kernel: (args) => {
+    kernel: (_ctx, args) => {
       const a = args[0]!;
       if (a.kind !== "int") throw new Error("strict + resolved i64 arg");
       return intValue(a.int * 10n);
@@ -243,7 +243,7 @@ test("indexes whose definition or environment cannot be evaluated are skipped", 
         name: "geo_hash",
         argTypes: ["i64"],
         result: "i64",
-        kernel: (args) => args[0]!,
+        kernel: (_ctx, args) => args[0]!,
         volatility: "immutable",
         componentId: "com.example/geo_hash",
         semanticVersion,

@@ -102,16 +102,21 @@ fn host_json_result_is_read_through_json_in() {
         "row_doc",
         vec![ScalarType::Text],
         ScalarType::Json,
-        Box::new(|args: &[Value]| -> jed::Result<Value> {
-            Ok(Value::Json(doc(&text_of(&args[0]))))
-        }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                Ok(Value::Json(doc(&text_of(&args[0]))))
+            },
+        ),
     );
     let batch = HostFunction::batched(
         "batch_doc",
         vec![ScalarType::Text],
         ScalarType::Json,
         Box::new(
-            |args: &[Vec<Value>], out: &mut Vec<Value>| -> jed::Result<()> {
+            |_ctx: &mut jed::HostContext<'_>,
+             args: &[Vec<Value>],
+             out: &mut Vec<Value>|
+             -> jed::Result<()> {
                 for v in &args[0] {
                     out.push(Value::Json(doc(&text_of(v))));
                 }
@@ -123,12 +128,14 @@ fn host_json_result_is_read_through_json_in() {
         "lane_doc",
         vec![ScalarType::Text],
         ScalarType::Json,
-        Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
-            for (o, v) in out.as_var().iter_mut().zip(lane_strings(&args[0])) {
-                o.extend_from_slice(doc(&v).as_bytes());
-            }
-            Ok(())
-        }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                for (o, v) in out.as_var().iter_mut().zip(lane_strings(&args[0])) {
+                    o.extend_from_slice(doc(&v).as_bytes());
+                }
+                Ok(())
+            },
+        ),
     );
     let mut b = Environment::builder();
     for f in [row, batch, lane] {
@@ -175,18 +182,24 @@ fn host_jsonpath_result_is_canonical() {
         "row_path",
         vec![ScalarType::Text],
         ScalarType::JsonPath,
-        Box::new(|args: &[Value]| -> jed::Result<Value> { Ok(Value::JsonPath(text_of(&args[0]))) }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                Ok(Value::JsonPath(text_of(&args[0])))
+            },
+        ),
     );
     let lane = HostFunction::lanes(
         "lane_path",
         vec![ScalarType::Text],
         ScalarType::JsonPath,
-        Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
-            for (o, v) in out.as_var().iter_mut().zip(lane_strings(&args[0])) {
-                o.extend_from_slice(v.as_bytes());
-            }
-            Ok(())
-        }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                for (o, v) in out.as_var().iter_mut().zip(lane_strings(&args[0])) {
+                    o.extend_from_slice(v.as_bytes());
+                }
+                Ok(())
+            },
+        ),
     );
     let mut b = Environment::builder();
     for f in [row, lane] {

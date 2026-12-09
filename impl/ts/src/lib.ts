@@ -1129,6 +1129,9 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "host.json_args",
   // A host registration behaves as jed's own (builtin-registration.md §7 step 0).
   "host.registration_consistency",
+  // The host kernel context, non-strict registration and size-scaled cost (builtin-registration.md
+  // §3.2 items 1–2, §3.1 item 3).
+  "host.kernel_context",
   // The `# attach: <name>` directive attaches a fresh empty read-write in-memory database to the
   // running handle before the records run, so the corpus can populate + join across attachments
   // (spec/design/attached-databases.md §6). In-memory attachments cannot survive the disk reopen, so
@@ -1251,6 +1254,8 @@ export type {
 // by an EnvironmentBuilder and handed to createDatabase/createMemoryDatabase/openDatabase via their options.
 export { Environment, EnvironmentBuilder } from "./environment.ts";
 export type { HostBatchKernel, HostFunctionSpec, HostKernel, Volatility } from "./extension.ts";
+// The host kernel call context (extensibility.md §4.2.4): every kernel's first parameter.
+export type { HostContext } from "./host_context.ts";
 // Lane kernels (extensibility.md §4.2.1 "Lane kernels"): a host function over typed columns.
 export { HostLaneError } from "./host_lane.ts";
 export type { FixedLane, HostLaneKernel, Lane, LaneOut, VarLane } from "./host_lane.ts";

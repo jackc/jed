@@ -810,7 +810,7 @@ pub(crate) fn apply_window_stage(
                                 let v = opval(k, meter)?;
                                 acc.fold_charged(v, meter, &mut acc_charge)?;
                             }
-                            let out = acc.clone().finalize()?;
+                            let out = acc.clone().finalize(Some(&mut *meter))?;
                             for &ri in &ordered[start..end] {
                                 meter.checkpoint()?;
                                 meter.charge(COSTS.window_result);
@@ -889,7 +889,7 @@ pub(crate) fn apply_window_stage(
                                 }
                                 meter.checkpoint()?;
                                 meter.charge(COSTS.window_result);
-                                results[ordered[pos]] = acc.finalize()?;
+                                results[ordered[pos]] = acc.finalize(Some(&mut *meter))?;
                                 meter.release_query(acc_charge);
                             }
                         } else {
@@ -949,7 +949,7 @@ pub(crate) fn apply_window_stage(
                                 cur_hi = hi;
                                 meter.checkpoint()?;
                                 meter.charge(COSTS.window_result);
-                                results[ordered[pos]] = acc.clone().finalize()?;
+                                results[ordered[pos]] = acc.clone().finalize(Some(&mut *meter))?;
                             }
                             meter.release_query(acc_charge);
                         }

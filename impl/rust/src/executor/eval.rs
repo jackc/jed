@@ -2198,9 +2198,13 @@ impl RExpr {
                 }
                 Ok(coerce_case(a, *coerce_decimal))
             }),
-            RExpr::HostFunc { id, args, .. } => {
-                outline(|| eval_host_func(self, *id, args, row, env, m))
-            }
+            RExpr::HostFunc {
+                id,
+                args,
+                strict,
+                coll,
+                ..
+            } => outline(|| eval_host_func(self, *id, args, *strict, coll.as_deref(), row, env, m)),
             RExpr::ScalarFunc {
                 func, args, result, ..
             } => outline(|| {
@@ -3707,11 +3711,7 @@ impl RExpr {
                             .collect();
                         // The summed conversion cost is charged once every value converted; a
                         // conversion error is raised without it (host-types.md §5.2).
-                        match convert_membership_values(
-                            env.exec.session.env.functions(),
-                            *host_elem_cast,
-                            &mut list,
-                        ) {
+                        match convert_membership_values(env.exec, *host_elem_cast, &mut list) {
                             Ok(c) => m.charge(c),
                             Err(e) => {
                                 m.release_query(held);
@@ -3734,11 +3734,7 @@ impl RExpr {
                             .collect();
                         // The summed conversion cost is charged once every value converted; a
                         // conversion error is raised without it (host-types.md §5.2).
-                        match convert_membership_values(
-                            env.exec.session.env.functions(),
-                            *host_elem_cast,
-                            &mut elements,
-                        ) {
+                        match convert_membership_values(env.exec, *host_elem_cast, &mut elements) {
                             Ok(c) => m.charge(c),
                             Err(e) => {
                                 m.release_query(held);
@@ -4058,11 +4054,15 @@ const HOST_INLINE_ARGS: usize = 4;
 
 /// Evaluate host function call `node` (function `id` over `args`; spec/design/extensibility.md
 /// §4.2 / §5.1): the injection seam. The kernel is reached BY ID through the frozen registry — the
-/// path a compiled `match` on the closed `ScalarFunc` enum cannot offer a host.
+/// path a compiled `match` on the closed `ScalarFunc` enum cannot offer a host. `strict` is the
+/// node's NULL handling and `coll` its input collation (§4.2.4).
+#[allow(clippy::too_many_arguments)]
 fn eval_host_func(
     node: &RExpr,
     id: usize,
     args: &[RExpr],
+    strict: bool,
+    coll: Option<&HostInputColl>,
     row: &[Value],
     env: &EvalEnv,
     m: &mut Meter,
@@ -4076,15 +4076,26 @@ fn eval_host_func(
     m.checkpoint()?;
     // The kernel's outcome for this row: prefetched by the site's batch (§4.2.1 — speculative batch,
     // scalar replay), or a batch-of-one call when it has none. A prefetched outcome proves every
-    // argument is trivially evaluable (free, cannot raise) and non-NULL on this row, so evaluating
-    // them again here would charge nothing, raise nothing, and not short-circuit — the replay skips
-    // it.
+    // argument is trivially evaluable (free, cannot raise), and non-NULL on this row for a strict
+    // call, so evaluating them again here would charge nothing, raise nothing, and not short-circuit
+    // — the replay skips it.
     let out = match env.host_batch.and_then(|b| b.take(node)) {
-        Some(outcome) => outcome?,
-        // STRICT: every argument is evaluated, then a NULL one yields NULL before the kernel runs
-        // (§4.2), so the kernel never sees a NULL — exactly like the built-in scalar-function arm.
-        // The arguments go to this call's own storage (on the stack up to HOST_INLINE_ARGS): a host
-        // call nested in an argument runs to completion while this call is still gathering.
+        Some((outcome, size)) => {
+            // A size-scaled cost (extensibility.md §9 design (b)) is charged over the prefetched
+            // row's arguments, measured by the prefetch, before the row's outcome is used — where
+            // the batch-of-one call charges it, before its kernel.
+            if hf.per_byte > 0 {
+                m.charge(size);
+                m.guard()?;
+            }
+            outcome?
+        }
+        // STRICT (the default, and every registered cast): every argument is evaluated, then a NULL
+        // one yields NULL before the kernel runs (§4.2), exactly like the built-in scalar-function
+        // arm. A function declared non-strict receives its NULL arguments (builtin-registration.md
+        // §3.1 item 3). The arguments go to this call's own storage (on the stack up to
+        // HOST_INLINE_ARGS): a host call nested in an argument runs to completion while this call
+        // is still gathering.
         None if args.len() <= HOST_INLINE_ARGS => {
             let mut inline = [Value::Null, Value::Null, Value::Null, Value::Null];
             let vals = &mut inline[..args.len()];
@@ -4093,20 +4104,20 @@ fn eval_host_func(
                 *slot = a.eval(row, env, m)?;
                 any_null |= matches!(slot, Value::Null);
             }
-            if any_null {
+            if any_null && strict {
                 return Ok(Value::Null); // NULL propagates
             }
-            hf.call_one(vals)?
+            call_host_one(hf, coll, vals, env, m)?
         }
         None => {
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
                 vals.push(a.eval(row, env, m)?);
             }
-            if vals.iter().any(|v| matches!(v, Value::Null)) {
+            if strict && vals.iter().any(|v| matches!(v, Value::Null)) {
                 return Ok(Value::Null); // NULL propagates
             }
-            hf.call_one(&mut vals)?
+            call_host_one(hf, coll, &mut vals, env, m)?
         }
     };
     m.poll()?;
@@ -4125,6 +4136,22 @@ fn eval_host_func(
         return Err(overflow(*result));
     }
     Ok(out)
+}
+
+/// Call host function `hf` for one row over its evaluated arguments `vals`: charge its size-scaled
+/// cost and guard (extensibility.md §9 design (b)), then call the kernel under a context on `m`
+/// (§4.2.4). Its own never-inlined frame, so the context stays off the recursive evaluation path.
+#[inline(never)]
+fn call_host_one(
+    hf: &crate::extension::HostFunction,
+    coll: Option<&HostInputColl>,
+    vals: &mut [Value],
+    env: &EvalEnv,
+    m: &mut Meter,
+) -> Result<Value> {
+    hf.charge_size(m, vals)?;
+    let mut ctx = HostContext::for_func(hf, Some(env.exec), Some(env.rng), Some(m), coll);
+    hf.call_one(&mut ctx, vals)
 }
 
 /// Whether every present element of `a` already holds the scalar target element type of an array
@@ -4159,7 +4186,7 @@ fn eval_host_array_cast(
 ) -> Result<Value> {
     use crate::executor::rexpr::HostElemCast;
     if let HostElemCast::Call(id) = mode {
-        return host_call_elements(env.exec.session.env.functions(), *id, a, m);
+        return host_call_elements(env.exec, *id, a, m);
     }
     let src = a.elements;
     let mut elements = Vec::with_capacity(src.len());

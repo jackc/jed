@@ -42,14 +42,21 @@ function codeOf(fn: () => unknown): string {
   return "";
 }
 
-const kernel = (args: Value[]): Value => args[0]!;
+const kernel = (_ctx: unknown, args: Value[]): Value => args[0]!;
 
 function fn(name: string, extra: Partial<HostFunctionSpec> = {}): HostFunctionSpec {
   return { name, argTypes: ["i64"], result: "i64", kernel, ...extra };
 }
 
 function agg(name: string, extra: Partial<HostAggregateSpec> = {}): HostAggregateSpec {
-  return { name, args: ["i64"], state: "i64", result: "i64", step: (state) => state, ...extra };
+  return {
+    name,
+    args: ["i64"],
+    state: "i64",
+    result: "i64",
+    step: (_ctx, state) => state,
+    ...extra,
+  };
 }
 
 // A host scalar function may take a built-in scalar function's name (an overload), never an

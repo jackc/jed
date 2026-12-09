@@ -26,7 +26,7 @@ fn entry<'a>(
 #[test]
 fn host_operator_facts_registration() {
     let mut reg = ExtensionRegistry::default();
-    let k = || Box::new(|_: &[Value]| Ok(Value::Bool(true)));
+    let k = || Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Bool(true)));
     for f in [
         HostFunction::new("f_ti", vec!["text", "i64"], "bool", k()),
         HostFunction::new("f_it", vec!["i64", "text"], "bool", k()),
@@ -124,7 +124,7 @@ fn host_operator_facts_registration() {
 /// The facts survive the public builder and `build`, and are what the planner reads.
 #[test]
 fn host_operator_facts_survive_build() {
-    let k = || Box::new(|_: &[Value]| Ok(Value::Bool(true)));
+    let k = || Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Bool(true)));
     let env = Environment::builder()
         .register_function(HostFunction::new("f_ti", vec!["text", "i64"], "bool", k()))
         .unwrap()

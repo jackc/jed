@@ -197,7 +197,7 @@ fn host_type_registration_errors() {
             "blob_text",
             vec!["blob"],
             "text",
-            Box::new(|a: &[Value]| {
+            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 Ok(Value::Text(
                     String::from_utf8_lossy(a[0].host_body().unwrap_or_default()).into_owned(),
                 ))
@@ -207,43 +207,45 @@ fn host_type_registration_errors() {
             "blob_id",
             vec!["blob"],
             "blob",
-            Box::new(|a: &[Value]| Ok(a[0].clone())),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone())),
         ),
         HostFunction::new(
             "blob_has",
             vec!["blob", "blob"],
             "bool",
-            Box::new(|_: &[Value]| Ok(Value::Bool(true))),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Bool(true))),
         ),
         HostFunction::new(
             "blob_bad",
             vec!["blob"],
             "blob",
-            Box::new(|_: &[Value]| Ok(Value::Text("x".to_string()))),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
+                Ok(Value::Text("x".to_string()))
+            }),
         ),
         HostFunction::new(
             "bytea_cat",
             vec!["bytea", "bytea"],
             "bytea",
-            Box::new(|a: &[Value]| Ok(a[0].clone())),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone())),
         ),
         HostFunction::new(
             "bytea_has",
             vec!["bytea", "bytea"],
             "bool",
-            Box::new(|_: &[Value]| Ok(Value::Bool(true))),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Bool(true))),
         ),
         HostFunction::new(
             "i32_add",
             vec!["i32", "i32"],
             "i32",
-            Box::new(|a: &[Value]| Ok(a[0].clone())),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone())),
         ),
         HostFunction::new(
             "text_cat",
             vec!["text", "text"],
             "text",
-            Box::new(|a: &[Value]| Ok(a[0].clone())),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone())),
         ),
     ];
     for f in functions {
@@ -1083,7 +1085,7 @@ fn host_type_category() {
             name,
             vec![arg],
             result,
-            Box::new(|a: &[Value]| {
+            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 let s = String::from_utf8_lossy(a[0].host_body().unwrap_or_default()).into_owned();
                 s.parse::<i64>().map(Value::Int).map_err(|_| {
                     EngineError::new(SqlState::InvalidTextRepresentation, "not an integer")
@@ -1327,13 +1329,13 @@ fn bytea_is_a_preloaded_type() {
             "bytea_echo",
             vec!["bytea"],
             "bytea",
-            Box::new(|a: &[Value]| Ok(a[0].clone())),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone())),
         ),
         HostFunction::new(
             "bytea_uuid",
             vec!["bytea"],
             "uuid",
-            Box::new(|_: &[Value]| Ok(Value::Uuid([0; 16]))),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Uuid([0; 16]))),
         ),
     ] {
         b = b.register_function(f).unwrap();
@@ -1344,7 +1346,7 @@ fn bytea_is_a_preloaded_type() {
             &format!("{ty}_op"),
             vec![ty, ty],
             "bool",
-            Box::new(|_: &[Value]| Ok(Value::Bool(true))),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Bool(true))),
         );
         b = b.register_function(f).unwrap();
         b = b
@@ -1444,7 +1446,7 @@ fn integers_are_preloaded_types() {
             "i64_twice",
             vec!["bigint"],
             "i64",
-            Box::new(|a: &[Value]| match a[0] {
+            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| match a[0] {
                 Value::Int(n) => Ok(Value::Int(2 * n)),
                 ref v => panic!("i64_twice({v:?})"),
             }),
@@ -1453,7 +1455,7 @@ fn integers_are_preloaded_types() {
             "i32_to_i64",
             vec!["i32"],
             "i64",
-            Box::new(|a: &[Value]| Ok(a[0].clone())),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone())),
         ),
     ] {
         b = b.register_function(f).unwrap();
@@ -1576,7 +1578,7 @@ fn temporal_types_are_preloaded_types() {
             "tz_next",
             vec!["timestamp with time zone"],
             "timestamptz",
-            Box::new(move |a: &[Value]| {
+            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 *tz_seen.lock().unwrap() = Some(a[0].clone());
                 match a[0] {
                     Value::Timestamptz(n) => Ok(Value::Timestamptz(n + 1_000_000)),
@@ -1588,7 +1590,7 @@ fn temporal_types_are_preloaded_types() {
             "date_next",
             vec!["date"],
             "date",
-            Box::new(move |a: &[Value]| {
+            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 *date_seen.lock().unwrap() = Some(a[0].clone());
                 match a[0] {
                     Value::Date(d) => Ok(Value::Date(d + 1)),
@@ -1600,7 +1602,7 @@ fn temporal_types_are_preloaded_types() {
             "date_ts",
             vec!["date"],
             "timestamp",
-            Box::new(|a: &[Value]| match a[0] {
+            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| match a[0] {
                 Value::Date(d) => Ok(Value::Timestamp(i64::from(d) * 86_400_000_000)),
                 ref v => panic!("date_ts({v:?})"),
             }),
@@ -1957,7 +1959,7 @@ fn floats_are_preloaded_types() {
             "f64_twice",
             vec!["double precision"],
             "f64",
-            Box::new(move |a: &[Value]| {
+            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 seen64.lock().unwrap().push(a[0].clone());
                 match a[0] {
                     Value::Float64(f) => Ok(Value::Float64(2.0 * f)),
@@ -1969,7 +1971,7 @@ fn floats_are_preloaded_types() {
             "f32_half",
             vec!["real"],
             "f32",
-            Box::new(move |a: &[Value]| {
+            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 seen32.lock().unwrap().push(a[0].clone());
                 match a[0] {
                     Value::Float32(f) => Ok(Value::Float32(f / 2.0)),
@@ -1981,7 +1983,7 @@ fn floats_are_preloaded_types() {
             "f32_to_f64",
             vec!["f32"],
             "f64",
-            Box::new(|a: &[Value]| match a[0] {
+            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| match a[0] {
                 Value::Float32(f) => Ok(Value::Float64(f64::from(f))),
                 ref v => panic!("f32_to_f64({v:?})"),
             }),
@@ -2175,7 +2177,7 @@ fn string_types_are_preloaded_types() {
             "shout",
             vec!["text"],
             "text",
-            Box::new(move |a: &[Value]| {
+            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 seen.lock().unwrap().push(a[0].clone());
                 match &a[0] {
                     Value::Text(s) => Ok(Value::Text(s.to_uppercase() + "!")),
@@ -2187,7 +2189,7 @@ fn string_types_are_preloaded_types() {
             "text_to_bpchar",
             vec!["text"],
             "bpchar",
-            Box::new(|a: &[Value]| match &a[0] {
+            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| match &a[0] {
                 Value::Text(s) => Ok(Value::Bpchar(s.clone())),
                 v => panic!("text_to_bpchar({v:?})"),
             }),
@@ -2391,7 +2393,7 @@ fn decimal_interval_are_preloaded_types() {
             "dec_twice",
             vec!["numeric"],
             "decimal",
-            Box::new(move |a: &[Value]| {
+            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 seen_dec.lock().unwrap().push(a[0].clone());
                 match &a[0] {
                     Value::Decimal(d) => Ok(Value::Decimal(d.add(d)?)),
@@ -2403,7 +2405,7 @@ fn decimal_interval_are_preloaded_types() {
             "iv_days",
             vec!["interval"],
             "i64",
-            Box::new(move |a: &[Value]| {
+            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 seen_iv.lock().unwrap().push(a[0].clone());
                 match &a[0] {
                     Value::Interval(iv) => Ok(Value::Int(i64::from(iv.days))),
@@ -2415,7 +2417,7 @@ fn decimal_interval_are_preloaded_types() {
             "dec_to_iv",
             vec!["decimal"],
             "interval",
-            Box::new(|_: &[Value]| {
+            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
                 Ok(Value::Interval(Interval {
                     months: 0,
                     days: 0,
@@ -2666,7 +2668,7 @@ fn json_types_are_preloaded_types() {
             "json_kind",
             vec!["json"],
             "text",
-            Box::new(move |a: &[Value]| {
+            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 seen_json.lock().unwrap().push(a[0].clone());
                 Ok(Value::Text(a[0].render()))
             }),
@@ -2675,7 +2677,7 @@ fn json_types_are_preloaded_types() {
             "jsonb_kind",
             vec!["jsonb"],
             "text",
-            Box::new(move |a: &[Value]| {
+            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 seen_jsonb.lock().unwrap().push(a[0].clone());
                 Ok(Value::Text(a[0].render()))
             }),
@@ -2684,7 +2686,7 @@ fn json_types_are_preloaded_types() {
             "jsonpath_kind",
             vec!["jsonpath"],
             "text",
-            Box::new(move |a: &[Value]| {
+            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 seen_path.lock().unwrap().push(a[0].clone());
                 Ok(Value::Text(a[0].render()))
             }),
@@ -2693,7 +2695,7 @@ fn json_types_are_preloaded_types() {
             "to_doc",
             vec!["text"],
             "json",
-            Box::new(|a: &[Value]| Ok(Value::Json(a[0].render()))),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(Value::Json(a[0].render()))),
         ),
     ] {
         b = b.register_function(f).unwrap();
@@ -2948,7 +2950,7 @@ fn boolean_is_a_preloaded_type() {
             "negate",
             vec!["boolean"],
             "bool",
-            Box::new(move |a: &[Value]| {
+            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 *seen.lock().unwrap() = Some(a[0].clone());
                 match a[0] {
                     Value::Bool(v) => Ok(Value::Bool(!v)),
@@ -2960,7 +2962,9 @@ fn boolean_is_a_preloaded_type() {
             "yn",
             vec!["bool"],
             "yn",
-            Box::new(|a: &[Value]| Ok(Value::host_bool("yn", matches!(a[0], Value::Bool(true))))),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+                Ok(Value::host_bool("yn", matches!(a[0], Value::Bool(true))))
+            }),
         ),
     ] {
         b = b.register_function(f).unwrap();

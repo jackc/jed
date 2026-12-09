@@ -12,7 +12,7 @@ export function configure(builder: EnvironmentBuilder): void {
     state: 'i64',
     result: 'i64',
     initial: intValue(0n),
-    step: (state, args) => {
+    step: (_ctx, state, args) => {
       const acc = (state as { kind: 'int'; int: bigint }).int;
       const x = (args[0] as { kind: 'int'; int: bigint }).int;
       return intValue(acc + x * x);
@@ -28,12 +28,12 @@ export function configure(builder: EnvironmentBuilder): void {
     state: 'text',
     result: 'text',
     initial: textValue(''),
-    step: (state, args) => {
+    step: (_ctx, state, args) => {
       const acc = (state as { kind: 'text'; text: string }).text;
       const x = (args[0] as { kind: 'text'; text: string }).text;
       return textValue(acc === '' ? x : `${acc}, ${x}`);
     },
-    final: (state) => textValue(`[${(state as { kind: 'text'; text: string }).text}]`),
+    final: (_ctx, state) => textValue(`[${(state as { kind: 'text'; text: string }).text}]`),
     orderDependent: true
   });
 }

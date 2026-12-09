@@ -1027,7 +1027,7 @@ function convertArrayCast(e: Of<"arrayCast">, v: Value, env: EvalEnv, m: Meter):
   // only the typmod applies (in applyArrayCast).
   if (e.typmod !== null && arrayHasScalarElems(v.elements, e.toElem)) return v;
   if (e.hostElem !== undefined) {
-    return evalHostArrayCast(e, v, env.exec.session.environment.hostFunctions(), m);
+    return evalHostArrayCast(e, v, env.exec, m);
   }
   // element-wise text[] → enum[]: each present element through enum_in (spec/design/enum.md §2).
   if (e.toElem.kind === "enum") {
@@ -2278,17 +2278,19 @@ function evalHostFuncNode(e: Of<"hostFunc">, row: Row, env: EvalEnv, m: Meter): 
   m.charge(hf.cost);
   m.guard();
   // The kernel's outcome for this row: prefetched by the site's batch (§4.2.1 — speculative
-  // batch, scalar replay; a prefetched error is thrown by take), or a batch-of-one call when it has
-  // none. A prefetched outcome proves every argument is trivially evaluable (free, cannot raise) and
-  // non-NULL on this row, so evaluating them again here would charge nothing, raise nothing, and not
-  // short-circuit — the replay skips it.
+  // batch, scalar replay; a prefetched error is thrown by take, after the row's size-scaled cost,
+  // measured by the prefetch, is charged and guarded where the batch-of-one call charges it), or a
+  // batch-of-one call when it has none. A prefetched outcome proves every argument is trivially
+  // evaluable (free, cannot raise), and non-NULL on this row for a strict call, so evaluating them
+  // again here would charge nothing, raise nothing, and not short-circuit — the replay skips it.
   const batch = env.hostBatch;
   if (batch !== undefined) {
-    const taken = batch.take(e);
+    const taken = batch.take(e, m);
     if (taken !== undefined) return hostCallResult(hf, taken);
   }
-  // STRICT: every argument is evaluated, then a NULL one yields NULL before the kernel runs
-  // (§4.2), so the kernel never sees a NULL — exactly like the built-in scalar-function arm.
+  // STRICT (the default, and every registered cast): every argument is evaluated, then a NULL one
+  // yields NULL before the kernel runs (§4.2), exactly like the built-in scalar-function arm. A
+  // function declared non-strict receives its NULL arguments (builtin-registration.md §3.1 item 3).
   const frame = hf.takeFrame();
   const args = frame.args;
   for (let i = 0; i < args.length; i++) {
@@ -2296,7 +2298,7 @@ function evalHostFuncNode(e: Of<"hostFunc">, row: Row, env: EvalEnv, m: Meter): 
     if (isPendingEval(v)) return resumeHostArgs(e, hf, frame, i, v, row, env, m);
     args[i] = v;
   }
-  return finishHostCall(hf, frame);
+  return finishHostCall(e, hf, frame, env, m);
 }
 
 // resumeHostArgs continues a host call whose argument i suspended: the frame stays out of the free
@@ -2314,17 +2316,29 @@ function* resumeHostArgs(
   const args = frame.args;
   args[i] = yield* pending;
   for (let k = i + 1; k < args.length; k++) args[k] = yield* evalExprSteps(e.args[k]!, row, env, m);
-  return finishHostCall(hf, frame);
+  return finishHostCall(e, hf, frame, env, m);
 }
 
-// finishHostCall calls the kernel over the frame's evaluated arguments — NULL when one is NULL.
-function finishHostCall(hf: HostFuncEntry, frame: HostCallFrame): Value {
-  for (const v of frame.args) {
-    if (v.kind === "null") {
-      hf.releaseFrame(frame);
-      return nullValue(); // NULL propagates
+// finishHostCall calls the kernel over the frame's evaluated arguments — NULL when one is NULL and
+// the call is strict — after charging the function's size-scaled cost over them (extensibility.md
+// §9 design (b)), guarded before the kernel.
+function finishHostCall(
+  e: Of<"hostFunc">,
+  hf: HostFuncEntry,
+  frame: HostCallFrame,
+  env: EvalEnv,
+  m: Meter,
+): Value {
+  if (e.strict) {
+    for (const v of frame.args) {
+      if (v.kind === "null") {
+        hf.releaseFrame(frame);
+        return nullValue(); // NULL propagates
+      }
     }
   }
+  hf.chargeSize(m, frame.args);
+  frame.ctx.bindFunc(hf, env.exec, env.rng, m, e.coll, false);
   return hostCallResult(hf, hf.callFrame(frame));
 }
 
@@ -3679,9 +3693,7 @@ function* evalSubqueryNodeSteps(e: Of<"subquery">, row: Row, env: EvalEnv, m: Me
     const lv = yield* evalExprSteps(e.lhs!, row, env, m);
     const elements = r.rows.map((rr) => subqueryRowValue(rr, e.rowValued));
     // A host implicit cast reconciling the body's column converts each value (host-types.md §5.2).
-    m.charge(
-      convertMembershipValues(env.exec.session.environment.hostFunctions(), e.hostFn, elements),
-    );
+    m.charge(convertMembershipValues(env.exec, e.hostFn, elements));
     out = quantifiedMembership(
       e.op!,
       e.all!,
@@ -3695,7 +3707,7 @@ function* evalSubqueryNodeSteps(e: Of<"subquery">, row: Row, env: EvalEnv, m: Me
     // in
     const lv = yield* evalExprSteps(e.lhs!, row, env, m);
     const list = r.rows.map((rr) => subqueryRowValue(rr, e.rowValued));
-    m.charge(convertMembershipValues(env.exec.session.environment.hostFunctions(), e.hostFn, list));
+    m.charge(convertMembershipValues(env.exec, e.hostFn, list));
     out = inMembership(lv, list, e.negated, m);
   }
   m.releaseQuery(held);

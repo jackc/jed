@@ -1292,7 +1292,7 @@ impl Engine {
                     Ok(Value::Jsonb(out))
                 }
             }
-            other => other.finalize(),
+            other => other.finalize(Some(&mut *meter)),
         }
     }
 }
@@ -1549,7 +1549,7 @@ impl Engine {
                 let Value::Composite(packed) = packed else {
                     unreachable!("a group state holds packed accumulators")
                 };
-                out.push(unpack_acc(spec, &packed, zone).finalize()?);
+                out.push(unpack_acc(spec, &packed, zone).finalize(None)?); // no host aggregate takes the columnar lane
             }
             output.push(out)?;
         }

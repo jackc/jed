@@ -26,7 +26,7 @@ export function configure(builder: EnvironmentBuilder): void {
     argTypes: ['slug'],
     result: 'text',
     volatility: 'immutable',
-    kernel: (args) => {
+    kernel: (_ctx, args) => {
       const v = args[0] as { kind: 'host'; body: Uint8Array };
       return textValue(text.decode(v.body));
     }

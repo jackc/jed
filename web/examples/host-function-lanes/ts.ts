@@ -21,7 +21,7 @@ export function configure(builder: EnvironmentBuilder): void {
     argTypes: ['i64', 'i32'],
     result: 'i64',
     volatility: 'immutable', // not volatile, so jed calls it once per chunk
-    laneKernel: (args, out) => {
+    laneKernel: (_ctx, args, out) => {
       const prices = args[0] as BigInt64Array;
       const qtys = args[1] as Int32Array;
       const totals = out as BigInt64Array;
@@ -48,7 +48,7 @@ export function configure(builder: EnvironmentBuilder): void {
     argTypes: ['text'],
     result: 'text',
     volatility: 'immutable',
-    laneKernel: (args, out) => {
+    laneKernel: (_ctx, args, out) => {
       const { blob, ends } = args[0] as VarLane;
       const results = out as Uint8Array[];
       let start = 0;

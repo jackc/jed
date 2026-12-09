@@ -8,32 +8,41 @@ use std::sync::Arc;
 
 use crate::cost::Meter;
 use crate::error::{EngineError, Result, SqlState};
-use crate::executor::FuncKind;
+use crate::executor::{FuncKind, HostContext};
 use crate::extension::{Lane, LaneError, LaneForm};
 use crate::host_type::{DeclaredType, HostEntry, SigType};
 use crate::types::ScalarType;
 use crate::value::Value;
 
 /// A host aggregate's **row step** (extensibility.md §4.2.3): folds one row into the state and
-/// returns the new state. `state` is never NULL; `args` holds one value per declared argument,
+/// returns the new state. The first parameter is the call's context ([`HostContext`]); an aggregate
+/// declares no volatility, so it may charge, reserve and check cancellation but reads no session
+/// input. `state` is never NULL; `args` holds one value per declared argument,
 /// already converted to the declared types and never NULL (a row with a NULL argument is skipped
 /// without a call, as PostgreSQL skips it for a strict transition function). Returning NULL makes
 /// the state NULL for the rest of the group: no later row is stepped. An error fails the statement.
-/// Both slices are the engine's storage, valid only during the call.
-pub type HostAggregateStep = Box<dyn Fn(&Value, &[Value]) -> Result<Value> + Send + Sync>;
+/// The context and both slices are the engine's, valid only during the call.
+pub type HostAggregateStep =
+    Box<dyn Fn(&mut HostContext<'_>, &Value, &[Value]) -> Result<Value> + Send + Sync>;
 
 /// A host aggregate's **lane step**: folds a run of rows into the state, in row order, and returns
-/// the state after the last. `args` holds one [`Lane`] per declared argument, each with the same
+/// the state after the last. The first parameter is the call's context, as for
+/// [`HostAggregateStep`]. `args` holds one [`Lane`] per declared argument, each with the same
 /// row count `n ≥ 1` and no NULL. Folding a run in one call or in several must give the same state;
 /// the engine currently passes runs of one row. Returning NULL ends the fold, as a row step's NULL
 /// does. To fail at row `i`, return `Err(LaneError::new(i, error))`: the statement fails at that
 /// row (an [`EngineError`] converted with `?` fails at the run's first row).
-pub type HostAggregateLaneStep =
-    Box<dyn Fn(&Value, &[Lane<'_>]) -> std::result::Result<Value, LaneError> + Send + Sync>;
+pub type HostAggregateLaneStep = Box<
+    dyn Fn(&mut HostContext<'_>, &Value, &[Lane<'_>]) -> std::result::Result<Value, LaneError>
+        + Send
+        + Sync,
+>;
 
 /// A host aggregate's **final** function: the result from the final state, which is never NULL (a
-/// NULL state gives a NULL result without a call). An error fails the statement.
-pub type HostAggregateFinal = Box<dyn Fn(&Value) -> Result<Value> + Send + Sync>;
+/// NULL state gives a NULL result without a call). The first parameter is the call's context, as for
+/// [`HostAggregateStep`]. An error fails the statement.
+pub type HostAggregateFinal =
+    Box<dyn Fn(&mut HostContext<'_>, &Value) -> Result<Value> + Send + Sync>;
 
 /// The step a host registered.
 enum Step {
@@ -395,8 +404,8 @@ impl HostAggCall {
     /// Fold one row's arguments (`v`: the argument, or a Row of them for several) into the running
     /// state `(cur, started)` (extensibility.md §4.2.3 "Folding"): a row with a NULL argument is
     /// skipped; without a state yet, the first argument becomes it, uncharged; a NULL state stays
-    /// NULL; otherwise the declared cost is charged and guarded, the step is called, and its result
-    /// is checked against the state type.
+    /// NULL; otherwise the declared cost is charged and guarded, the step is called under a context
+    /// on `m`, and its result is checked against the state type.
     pub(crate) fn fold(
         &self,
         cur: &mut Value,
@@ -437,7 +446,14 @@ impl HostAggCall {
         }
         m.charge(a.cost);
         m.checkpoint()?;
-        let next = self.call_step(cur, args)?;
+        let next = {
+            let mut ctx = HostContext::for_aggregate(&a.name, Some(&mut *m));
+            let next = self.call_step(&mut ctx, cur, args)?;
+            if let Some(e) = ctx.unreported() {
+                return Err(e);
+            }
+            next
+        };
         m.poll()?;
         *cur = check_sig_value(next, &a.state, self.state_entry.as_ref(), || {
             EngineError::new(
@@ -454,12 +470,12 @@ impl HostAggCall {
 
     /// Run the step over one row: the row step, or the lane step over one-row lanes. A lane step's
     /// [`LaneError`] at row 0 raises its error; any other row breaks the run's shape (`22000`).
-    fn call_step(&self, state: &Value, args: &[Value]) -> Result<Value> {
+    fn call_step(&self, ctx: &mut HostContext<'_>, state: &Value, args: &[Value]) -> Result<Value> {
         let a = &*self.agg;
         match &a.step {
-            Step::Row(step) => step(state, args),
+            Step::Row(step) => step(ctx, state, args),
             Step::Lane(step) => crate::extension::with_one_row_lanes(&a.lane_args, args, |lanes| {
-                step(state, lanes)
+                step(ctx, state, lanes)
             })
             .map_err(|LaneError { row, error }| {
                 if row == 0 {
@@ -478,8 +494,9 @@ impl HostAggCall {
     }
 
     /// The aggregate's result from its final state: NULL for a NULL state (no call), else
-    /// final(state) checked against the result type, or the state.
-    pub(crate) fn finalize(&self, state: Value) -> Result<Value> {
+    /// final(state), called under a context on `m` (`None`: unmetered), checked against the result
+    /// type, or the state.
+    pub(crate) fn finalize(&self, state: Value, m: Option<&mut Meter>) -> Result<Value> {
         let a = &*self.agg;
         let Some(f) = &a.final_fn else {
             return Ok(state);
@@ -487,7 +504,11 @@ impl HostAggCall {
         if matches!(state, Value::Null) {
             return Ok(state);
         }
-        let out = f(&state)?;
+        let mut ctx = HostContext::for_aggregate(&a.name, m);
+        let out = f(&mut ctx, &state)?;
+        if let Some(e) = ctx.unreported() {
+            return Err(e);
+        }
         check_sig_value(out, &a.result, self.result_entry.as_ref(), || {
             EngineError::new(
                 SqlState::DataException,

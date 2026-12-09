@@ -663,7 +663,7 @@ export function* foldAggWholeSteps(
         foldAcc(accs[si]!, v, meter);
       }
     }
-    return accs.map((a) => finalizeAcc(a));
+    return accs.map((a) => finalizeAcc(a, meter));
   } finally {
     charge.releaseAll();
   }
@@ -758,7 +758,7 @@ export function* groupByIntKeySteps(
     for (const g of groups) {
       if (shouldCooperate()) yield COOPERATE;
       const srow: Value[] = [g.key];
-      for (const a of g.accs) srow.push(finalizeAcc(a));
+      for (const a of g.accs) srow.push(finalizeAcc(a, meter));
       out.push(srow);
     }
     return out;

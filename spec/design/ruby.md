@@ -413,7 +413,10 @@ the GVL on.
 **Untrusted queries.** A host function is host code, outside the untrusted-query guarantee
 (CLAUDE.md §13): it may do I/O, loop forever, or allocate without bound. The engine still charges its
 declared `cost` per call and bounds how far a batch is speculated by the cost headroom (§4.2.1). A
-wrong-typed result cannot reach the engine's codecs.
+wrong-typed result cannot reach the engine's codecs. The Ruby block does not receive the kernel call context
+([extensibility.md §4.2.4](extensibility.md)): the native layer takes it and does not pass it up, so
+a Ruby kernel cannot `charge`, reserve scalar bytes, or read the session inputs, and the `strict` and
+size-cost registration options are not exposed. Both are a later widening of the C ABI.
 
 ## 5c. Random and clock sources
 

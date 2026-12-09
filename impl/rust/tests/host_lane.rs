@@ -40,17 +40,19 @@ fn twice_lane(calls: Calls, fail_at: Option<i64>) -> HostFunction {
         "host_twice",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(move |args: &[Lane<'_>], out: &mut LaneOut<'_>| {
-            let (a, out) = (args[0].as_i64(), out.as_i64());
-            calls.lock().unwrap().push(a.len());
-            for (i, &v) in a.iter().enumerate() {
-                if Some(v) == fail_at {
-                    return Err(LaneError::new(i, refuses(v)));
+        Box::new(
+            move |_ctx: &mut jed::HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                let (a, out) = (args[0].as_i64(), out.as_i64());
+                calls.lock().unwrap().push(a.len());
+                for (i, &v) in a.iter().enumerate() {
+                    if Some(v) == fail_at {
+                        return Err(LaneError::new(i, refuses(v)));
+                    }
+                    out[i] = v * 2;
                 }
-                out[i] = v * 2;
-            }
-            Ok(())
-        }),
+                Ok(())
+            },
+        ),
     )
     .volatility(Volatility::Immutable)
     .cost(5)
@@ -62,15 +64,17 @@ fn twice_row(fail_at: Option<i64>) -> HostFunction {
         "host_twice",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(move |args: &[Value]| -> jed::Result<Value> {
-            let Value::Int(x) = &args[0] else {
-                unreachable!("strict + resolved i64 arg")
-            };
-            if Some(*x) == fail_at {
-                return Err(refuses(*x));
-            }
-            Ok(Value::Int(x * 2))
-        }),
+        Box::new(
+            move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                let Value::Int(x) = &args[0] else {
+                    unreachable!("strict + resolved i64 arg")
+                };
+                if Some(*x) == fail_at {
+                    return Err(refuses(*x));
+                }
+                Ok(Value::Int(x * 2))
+            },
+        ),
     )
     .volatility(Volatility::Immutable)
     .cost(5)
@@ -164,7 +168,7 @@ fn head(s: &str) -> &str {
 /// Statements with `host_twice` at the in-hand sites (the buffered projection, aggregate operands,
 /// the WHERE over rows in hand, the mutation sites) and the pulled ones (the streaming key scan's
 /// projection and WHERE, the streaming sort), each with a follow-up reading the table.
-const LANE_SITE_QUERIES: &[(&str, &str, &str)] = &[
+pub(crate) const LANE_SITE_QUERIES: &[(&str, &str, &str)] = &[
     (
         "buffered projection",
         "SELECT id, host_twice(a), host_twice(id) FROM t WHERE id > 7",
@@ -336,19 +340,21 @@ fn host_lane_row_zero_error_raises_at_the_batchs_first_row() {
             "host_twice",
             vec![ScalarType::Int64],
             ScalarType::Int64,
-            Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
-                let out = out.as_i64();
-                for (i, &v) in args[0].as_i64().iter().enumerate() {
-                    if v == 57 {
-                        Err(EngineError::new(
-                            SqlState::InvalidParameterValue,
-                            "plain refusal",
-                        ))?;
+            Box::new(
+                |_ctx: &mut jed::HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                    let out = out.as_i64();
+                    for (i, &v) in args[0].as_i64().iter().enumerate() {
+                        if v == 57 {
+                            Err(EngineError::new(
+                                SqlState::InvalidParameterValue,
+                                "plain refusal",
+                            ))?;
+                        }
+                        out[i] = v * 2;
                     }
-                    out[i] = v * 2;
-                }
-                Ok(())
-            }),
+                    Ok(())
+                },
+            ),
         )
         .volatility(Volatility::Immutable)
     };
@@ -383,12 +389,14 @@ fn host_lane_out_of_range_row_is_22000() {
         "host_bad",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(|args: &[Lane<'_>], _out: &mut LaneOut<'_>| {
-            Err(LaneError::new(
-                args[0].len(),
-                EngineError::new(SqlState::InvalidParameterValue, "never raised"),
-            ))
-        }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, args: &[Lane<'_>], _out: &mut LaneOut<'_>| {
+                Err(LaneError::new(
+                    args[0].len(),
+                    EngineError::new(SqlState::InvalidParameterValue, "never raised"),
+                ))
+            },
+        ),
     )
     .volatility(Volatility::Immutable);
     let mut db = batch_db(bad, 20);
@@ -413,7 +421,9 @@ fn host_lane_out_of_range_row_is_22000() {
 
 #[test]
 fn host_lane_registration_refuses_types_without_a_lane() {
-    let noop = || -> HostLaneKernel { Box::new(|_: &[Lane<'_>], _: &mut LaneOut<'_>| Ok(())) };
+    let noop = || -> HostLaneKernel {
+        Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Lane<'_>], _: &mut LaneOut<'_>| Ok(()))
+    };
     for (args, result, bad) in [
         (vec!["interval"], "i64", "interval"),
         (vec!["i64", "numeric"], "i64", "decimal"),
@@ -487,43 +497,45 @@ fn lane_types() -> Vec<HostType> {
 
 /// Copies its one argument lane to the output (a varbytes row's bytes copied into the output).
 fn copy_lane(calls: Calls) -> HostLaneKernel {
-    Box::new(move |args: &[Lane<'_>], out: &mut LaneOut<'_>| {
-        let n = args[0].len();
-        match (args[0], out) {
-            (Lane::Bool(a), LaneOut::Bool(o)) => o.copy_from_slice(a),
-            (Lane::I16(a), LaneOut::I16(o)) => o.copy_from_slice(a),
-            (Lane::I32(a), LaneOut::I32(o)) => o.copy_from_slice(a),
-            (Lane::I64(a), LaneOut::I64(o)) => o.copy_from_slice(a),
-            (Lane::F32(a), LaneOut::F32(o)) => o.copy_from_slice(a),
-            (Lane::F64(a), LaneOut::F64(o)) => o.copy_from_slice(a),
-            (
-                Lane::Fixed { bytes, stride },
-                LaneOut::Fixed {
-                    bytes: o,
-                    stride: s,
-                },
-            ) => {
-                if stride != *s {
-                    return Err(EngineError::new(
-                        SqlState::DataException,
-                        format!("stride {stride} in, {s} out"),
-                    )
-                    .into());
+    Box::new(
+        move |_ctx: &mut jed::HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+            let n = args[0].len();
+            match (args[0], out) {
+                (Lane::Bool(a), LaneOut::Bool(o)) => o.copy_from_slice(a),
+                (Lane::I16(a), LaneOut::I16(o)) => o.copy_from_slice(a),
+                (Lane::I32(a), LaneOut::I32(o)) => o.copy_from_slice(a),
+                (Lane::I64(a), LaneOut::I64(o)) => o.copy_from_slice(a),
+                (Lane::F32(a), LaneOut::F32(o)) => o.copy_from_slice(a),
+                (Lane::F64(a), LaneOut::F64(o)) => o.copy_from_slice(a),
+                (
+                    Lane::Fixed { bytes, stride },
+                    LaneOut::Fixed {
+                        bytes: o,
+                        stride: s,
+                    },
+                ) => {
+                    if stride != *s {
+                        return Err(EngineError::new(
+                            SqlState::DataException,
+                            format!("stride {stride} in, {s} out"),
+                        )
+                        .into());
+                    }
+                    o.copy_from_slice(bytes);
                 }
-                o.copy_from_slice(bytes);
-            }
-            (lane @ Lane::Var { .. }, LaneOut::Var(o)) => {
-                for (i, row) in o.iter_mut().enumerate() {
-                    row.extend_from_slice(lane.row(i));
+                (lane @ Lane::Var { .. }, LaneOut::Var(o)) => {
+                    for (i, row) in o.iter_mut().enumerate() {
+                        row.extend_from_slice(lane.row(i));
+                    }
+                }
+                _ => {
+                    return Err(EngineError::new(SqlState::DataException, "lane mismatch").into());
                 }
             }
-            _ => {
-                return Err(EngineError::new(SqlState::DataException, "lane mismatch").into());
-            }
-        }
-        calls.lock().unwrap().push(n);
-        Ok(())
-    })
+            calls.lock().unwrap().push(n);
+            Ok(())
+        },
+    )
 }
 
 /// The kind of a value (its variant), for comparing a round trip.
@@ -674,20 +686,24 @@ fn host_lane_carries_the_class_value() {
     // 1970-01-01, a timestamp and a time their microseconds, an integer host type its value, a uuid
     // its 16 bytes, text its UTF-8, a host type its body.
     fn to_i64(read: fn(&Lane<'_>, usize) -> i64) -> HostLaneKernel {
-        Box::new(move |args: &[Lane<'_>], out: &mut LaneOut<'_>| {
-            for (i, o) in out.as_i64().iter_mut().enumerate() {
-                *o = read(&args[0], i);
-            }
-            Ok(())
-        })
+        Box::new(
+            move |_ctx: &mut jed::HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                for (i, o) in out.as_i64().iter_mut().enumerate() {
+                    *o = read(&args[0], i);
+                }
+                Ok(())
+            },
+        )
     }
     fn to_bytea() -> HostLaneKernel {
-        Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
-            for (i, o) in out.as_var().iter_mut().enumerate() {
-                o.extend_from_slice(args[0].row(i));
-            }
-            Ok(())
-        })
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                for (i, o) in out.as_var().iter_mut().enumerate() {
+                    o.extend_from_slice(args[0].row(i));
+                }
+                Ok(())
+            },
+        )
     }
     let i32_of: fn(&Lane<'_>, usize) -> i64 = |l, i| i64::from(l.as_i32()[i]);
     let i64_of: fn(&Lane<'_>, usize) -> i64 = |l, i| l.as_i64()[i];
@@ -748,16 +764,18 @@ fn host_lane_text_result_must_be_utf8() {
             name,
             vec![ScalarType::Int64],
             result,
-            Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
-                for (o, &v) in out.as_var().iter_mut().zip(args[0].as_i64()) {
-                    match v {
-                        5 => o.extend_from_slice(&[b'"', 0xc3, 0x28, b'"']),
-                        7 => o.extend_from_slice(b"\"a\0b\""),
-                        _ => o.extend_from_slice(format!("\"{v}\"").as_bytes()),
+            Box::new(
+                |_ctx: &mut jed::HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                    for (o, &v) in out.as_var().iter_mut().zip(args[0].as_i64()) {
+                        match v {
+                            5 => o.extend_from_slice(&[b'"', 0xc3, 0x28, b'"']),
+                            7 => o.extend_from_slice(b"\"a\0b\""),
+                            _ => o.extend_from_slice(format!("\"{v}\"").as_bytes()),
+                        }
                     }
-                }
-                Ok(())
-            }),
+                    Ok(())
+                },
+            ),
         )
         .volatility(Volatility::Immutable)
     };

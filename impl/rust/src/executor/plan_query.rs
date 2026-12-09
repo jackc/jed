@@ -1891,15 +1891,16 @@ fn apply_setop_converts(
             }
             SetopConvert::Cast(id) => {
                 let hf = registry.function(*id);
-                let mut run = HostValueRun::new(registry, *id);
+                let mut run = HostValueRun::new(env.exec, *id);
                 for k in 0..rows.len() {
                     if matches!(rows[k][pos], Value::Null) {
                         continue;
                     }
                     m.charge(hf.cost);
                     m.checkpoint()?;
+                    hf.charge_size(m, &rows[k][pos..pos + 1])?;
                     let v = std::mem::replace(&mut rows[k][pos], Value::Null);
-                    let out = run.call(k, rows.len(), v, |j| rows[j][pos].clone(), Some(m))?;
+                    let out = run.call(k, rows.len(), v, |j| rows[j][pos].clone(), m, true)?;
                     rows[k][pos] = out;
                 }
             }
@@ -1911,7 +1912,7 @@ fn apply_setop_converts(
                     let Value::Array(a) = std::mem::replace(&mut row[pos], Value::Null) else {
                         continue;
                     };
-                    row[pos] = host_call_elements(registry, *id, a, m)?;
+                    row[pos] = host_call_elements(env.exec, *id, a, m)?;
                 }
             }
             SetopConvert::Input(e) => {

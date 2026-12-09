@@ -47,7 +47,10 @@ fn twice_batched(calls: Calls, vol: Volatility, fail_at: Option<i64>) -> HostFun
         vec![ScalarType::Int64],
         ScalarType::Int64,
         Box::new(
-            move |args: &[Vec<Value>], out: &mut Vec<Value>| -> jed::Result<()> {
+            move |_ctx: &mut jed::HostContext<'_>,
+                  args: &[Vec<Value>],
+                  out: &mut Vec<Value>|
+                  -> jed::Result<()> {
                 calls.lock().unwrap().push(args[0].len());
                 for v in &args[0] {
                     let Value::Int(x) = v else {
@@ -72,16 +75,18 @@ fn twice_row(calls: Calls, fail_at: Option<i64>) -> HostFunction {
         "host_twice",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(move |args: &[Value]| -> jed::Result<Value> {
-            calls.lock().unwrap().push(1);
-            let Value::Int(x) = &args[0] else {
-                unreachable!("strict + resolved i64 arg")
-            };
-            if Some(*x) == fail_at {
-                return Err(refuses(*x));
-            }
-            Ok(Value::Int(x * 2))
-        }),
+        Box::new(
+            move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                calls.lock().unwrap().push(1);
+                let Value::Int(x) = &args[0] else {
+                    unreachable!("strict + resolved i64 arg")
+                };
+                if Some(*x) == fail_at {
+                    return Err(refuses(*x));
+                }
+                Ok(Value::Int(x * 2))
+            },
+        ),
     )
     .volatility(Volatility::Immutable)
     .cost(5)
@@ -439,7 +444,10 @@ fn cast_env(calls: Calls, batched: bool, fail_at: &'static str) -> Environment {
             vec!["up"],
             "lo",
             Box::new(
-                move |args: &[Vec<Value>], out: &mut Vec<Value>| -> jed::Result<()> {
+                move |_ctx: &mut jed::HostContext<'_>,
+                      args: &[Vec<Value>],
+                      out: &mut Vec<Value>|
+                      -> jed::Result<()> {
                     calls.lock().unwrap().push(args[0].len());
                     for v in &args[0] {
                         out.push(conv(v)?);
@@ -453,10 +461,12 @@ fn cast_env(calls: Calls, batched: bool, fail_at: &'static str) -> Environment {
             "to_lo",
             vec!["up"],
             "lo",
-            Box::new(move |args: &[Value]| -> jed::Result<Value> {
-                calls.lock().unwrap().push(1);
-                conv(&args[0])
-            }),
+            Box::new(
+                move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                    calls.lock().unwrap().push(1);
+                    conv(&args[0])
+                },
+            ),
         )
     };
     b = b
@@ -630,7 +640,11 @@ fn host_call_path_reuses_its_storage() {
                 "f",
                 vec![ScalarType::Int64, ScalarType::Int64],
                 "word",
-                Box::new(move |_: &[Value]| -> jed::Result<Value> { Ok(hr.value(b"w".to_vec())) }),
+                Box::new(
+                    move |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
+                        Ok(hr.value(b"w".to_vec()))
+                    },
+                ),
             )),
             false,
         ),
@@ -641,7 +655,10 @@ fn host_call_path_reuses_its_storage() {
                 vec![ScalarType::Int64, ScalarType::Int64],
                 "word",
                 Box::new(
-                    move |_: &[Vec<Value>], out: &mut Vec<Value>| -> jed::Result<()> {
+                    move |_ctx: &mut jed::HostContext<'_>,
+                          _: &[Vec<Value>],
+                          out: &mut Vec<Value>|
+                          -> jed::Result<()> {
                         out.push(hb.value(b"w".to_vec()));
                         Ok(())
                     },
@@ -654,8 +671,9 @@ fn host_call_path_reuses_its_storage() {
         let f = functions.function(0);
         let call = || {
             let mut args = [Value::Int(1), Value::Int(2)];
+            let mut ctx = jed::HostContext::for_func(f, None, None, None, None);
             let out = f
-                .call_one(&mut args)
+                .call_one(&mut ctx, &mut args)
                 .and_then(|out| functions.checked_result(0, out))
                 .unwrap_or_else(|e| panic!("{name}: {}", e.message));
             assert_eq!(out.host_type_name(), Some("word"), "{name}");
@@ -685,9 +703,11 @@ fn host_call_nested_in_arguments_shares_storage_safely() {
         "hadd",
         vec![ScalarType::Int64, ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(move |a: &[Value]| -> jed::Result<Value> {
-            Ok(Value::Int(int(&a[0]) + int(&a[1])))
-        }),
+        Box::new(
+            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+                Ok(Value::Int(int(&a[0]) + int(&a[1])))
+            },
+        ),
     )
     .volatility(Volatility::Stable);
     let wide = HostFunction::batched(
@@ -695,7 +715,10 @@ fn host_call_nested_in_arguments_shares_storage_safely() {
         vec![ScalarType::Int64; 6],
         ScalarType::Int64,
         Box::new(
-            move |a: &[Vec<Value>], out: &mut Vec<Value>| -> jed::Result<()> {
+            move |_ctx: &mut jed::HostContext<'_>,
+                  a: &[Vec<Value>],
+                  out: &mut Vec<Value>|
+                  -> jed::Result<()> {
                 for i in 0..a[0].len() {
                     out.push(Value::Int(a.iter().map(|col| int(&col[i])).sum()));
                 }
@@ -749,12 +772,14 @@ fn host_type_handle_builds_the_bound_value() {
                     "mk",
                     vec![ScalarType::Text],
                     "tag",
-                    Box::new(move |a: &[Value]| -> jed::Result<Value> {
-                        let Value::Text(s) = &a[0] else {
-                            unreachable!("strict text arg")
-                        };
-                        Ok(mk.value(s.as_bytes().to_vec()))
-                    }),
+                    Box::new(
+                        move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+                            let Value::Text(s) = &a[0] else {
+                                unreachable!("strict text arg")
+                            };
+                            Ok(mk.value(s.as_bytes().to_vec()))
+                        },
+                    ),
                 )
                 .volatility(Volatility::Immutable),
             )
@@ -816,17 +841,23 @@ fn money2_env() -> Environment {
             "m2_num",
             vec!["money2"],
             ScalarType::Decimal,
-            Box::new(|a: &[Value]| -> jed::Result<Value> {
-                let body = String::from_utf8_lossy(a[0].host_body().expect("a money2 value"));
-                parse_decimal(&body).map(Value::Decimal)
-            }),
+            Box::new(
+                |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+                    let body = String::from_utf8_lossy(a[0].host_body().expect("a money2 value"));
+                    parse_decimal(&body).map(Value::Decimal)
+                },
+            ),
         )
         .volatility(Volatility::Immutable),
         HostFunction::new(
             "m2_ts",
             vec!["money2"],
             ScalarType::Timestamp,
-            Box::new(|_: &[Value]| -> jed::Result<Value> { Ok(Value::Timestamp(1_500_000)) }),
+            Box::new(
+                |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
+                    Ok(Value::Timestamp(1_500_000))
+                },
+            ),
         )
         .volatility(Volatility::Immutable),
     ] {

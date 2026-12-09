@@ -131,6 +131,7 @@ import {
   resolveBinaryWithHosts,
   resolveGenericOperator,
   hostTypeNamed,
+  noteHostInputCollation,
   resolveHostArrayCast,
   resolveHostCast,
   starColumnAvailable,
@@ -1901,7 +1902,10 @@ function resolveFuncCallExpr(
   if (isWindowOnlyName(e.name)) {
     throw engineError("wrong_object_type", `window function ${e.name} requires an OVER clause`);
   }
-  return resolveFuncCall(scope, e, ag, params);
+  const r = resolveFuncCall(scope, e, ag, params);
+  // A host call's input collation (HostContext.collation), from its arguments as written.
+  noteHostInputCollation(scope, r.node, e.args);
+  return r;
 }
 
 function resolveTypedLiteralExpr(

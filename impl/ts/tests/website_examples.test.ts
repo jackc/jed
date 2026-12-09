@@ -216,6 +216,7 @@ const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts",
 try {
   assert.deepEqual(await db.get("SELECT discount(1250, 15) AS sale, with_tax(1250) AS taxed, discount(NULL::i64, 15) AS missing"),
     { sale: 1063n, taxed: 1350n, missing: null });
+  assert.deepEqual(await db.get("SELECT shout('mug') AS item"), { item: "MUG" });
   console.log("host functions verified");
 } finally {
   await db.close();

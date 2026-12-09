@@ -72,7 +72,8 @@ pub(crate) fn fold_agg_whole(
             accs[si].fold(v, meter)?;
         }
     }
-    let out = accs.into_iter().map(Acc::finalize).collect();
+    // No host aggregate takes the columnar lane.
+    let out = accs.into_iter().map(|a| a.finalize(None)).collect();
     charge.release_all();
     out
 }
@@ -184,7 +185,7 @@ pub(crate) fn group_by_int_key(
             let mut srow: Vec<Value> = Vec::with_capacity(1 + accs.len());
             srow.push(key);
             for a in accs {
-                srow.push(a.finalize()?);
+                srow.push(a.finalize(None)?); // no host aggregate takes the columnar lane
             }
             Ok(srow)
         })

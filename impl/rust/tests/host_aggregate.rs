@@ -31,13 +31,15 @@ fn sum_sq_row(name: &str) -> HostAggregate {
         vec!["i64"],
         "i64",
         "i64",
-        Box::new(|state: &Value, args: &[Value]| {
-            let x = int(&args[0]);
-            if x == 9999 {
-                return Err(refuses());
-            }
-            Ok(Value::Int(int(state) + x * x))
-        }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, state: &Value, args: &[Value]| {
+                let x = int(&args[0]);
+                if x == 9999 {
+                    return Err(refuses());
+                }
+                Ok(Value::Int(int(state) + x * x))
+            },
+        ),
     )
     .initial(Value::Int(0))
 }
@@ -49,20 +51,25 @@ fn sum_sq_lane(name: &str) -> HostAggregate {
         vec!["i64"],
         "i64",
         "i64",
-        Box::new(|state: &Value, args: &[Lane<'_>]| {
-            let a = args[0].as_i64();
-            if a.len() != 1 {
-                return Err(LaneError::new(
-                    0,
-                    EngineError::new(SqlState::DataException, format!("lane of {} rows", a.len())),
-                ));
-            }
-            let x = a[0];
-            if x == 9999 {
-                return Err(LaneError::new(0, refuses()));
-            }
-            Ok(Value::Int(int(state) + x * x))
-        }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, state: &Value, args: &[Lane<'_>]| {
+                let a = args[0].as_i64();
+                if a.len() != 1 {
+                    return Err(LaneError::new(
+                        0,
+                        EngineError::new(
+                            SqlState::DataException,
+                            format!("lane of {} rows", a.len()),
+                        ),
+                    ));
+                }
+                let x = a[0];
+                if x == 9999 {
+                    return Err(LaneError::new(0, refuses()));
+                }
+                Ok(Value::Int(int(state) + x * x))
+            },
+        ),
     )
     .initial(Value::Int(0))
 }
@@ -79,7 +86,7 @@ fn agg_env(aggs: Vec<HostAggregate>) -> Environment {
 
 /// A step that keeps the state.
 fn keep() -> jed::HostAggregateStep {
-    Box::new(|state: &Value, _: &[Value]| Ok(state.clone()))
+    Box::new(|_ctx: &mut jed::HostContext<'_>, state: &Value, _: &[Value]| Ok(state.clone()))
 }
 
 fn code_of(r: Result<jed::EnvironmentBuilder, EngineError>) -> String {
@@ -92,9 +99,11 @@ fn code_of(r: Result<jed::EnvironmentBuilder, EngineError>) -> String {
 #[test]
 fn host_aggregate_registration_errors() {
     let lane_keep = || -> jed::HostAggregateLaneStep {
-        Box::new(|state: &Value, _: &[Lane<'_>]| Ok(state.clone()))
+        Box::new(|_ctx: &mut jed::HostContext<'_>, state: &Value, _: &[Lane<'_>]| Ok(state.clone()))
     };
-    let fin = || -> jed::HostAggregateFinal { Box::new(|state: &Value| Ok(state.clone())) };
+    let fin = || -> jed::HostAggregateFinal {
+        Box::new(|_ctx: &mut jed::HostContext<'_>, state: &Value| Ok(state.clone()))
+    };
     let none: Vec<&str> = Vec::new();
     let cases: Vec<(&str, HostAggregate, &str)> = vec![
         (
@@ -223,7 +232,7 @@ fn host_aggregate_registration_errors() {
             "both",
             vec![ScalarType::Int64],
             ScalarType::Int64,
-            Box::new(|args: &[Value]| Ok(args[0].clone())),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| Ok(args[0].clone())),
         )
     };
     let b = Environment::builder().register_function(both()).unwrap();
@@ -355,31 +364,37 @@ fn host_aggregate_spill_matches_resident() {
         vec!["i64"],
         "text",
         "text",
-        Box::new(move |state: &Value, args: &[Value]| {
-            let x = int(&args[0]);
-            if x < 0 {
-                return Ok(Value::Null);
-            }
-            Ok(Value::Text(format!("{},{x}", text(state))))
-        }),
+        Box::new(
+            move |_ctx: &mut jed::HostContext<'_>, state: &Value, args: &[Value]| {
+                let x = int(&args[0]);
+                if x < 0 {
+                    return Ok(Value::Null);
+                }
+                Ok(Value::Text(format!("{},{x}", text(state))))
+            },
+        ),
     )
     .initial(Value::Text(String::new()))
-    .final_fn(Box::new(move |state: &Value| {
-        Ok(Value::Text(format!("[{}]", text(state))))
-    }))
+    .final_fn(Box::new(
+        move |_ctx: &mut jed::HostContext<'_>, state: &Value| {
+            Ok(Value::Text(format!("[{}]", text(state))))
+        },
+    ))
     .order_dependent();
     let first_sum = HostAggregate::new(
         "first_sum",
         vec!["i64"],
         "i64",
         "i64",
-        Box::new(|state: &Value, args: &[Value]| {
-            let x = int(&args[0]);
-            if x < 0 {
-                return Ok(Value::Null);
-            }
-            Ok(Value::Int(int(state) + x))
-        }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, state: &Value, args: &[Value]| {
+                let x = int(&args[0]);
+                if x < 0 {
+                    return Ok(Value::Null);
+                }
+                Ok(Value::Int(int(state) + x))
+            },
+        ),
     );
     let dir = tmp("host_agg_spill");
     let _ = std::fs::remove_dir_all(&dir);

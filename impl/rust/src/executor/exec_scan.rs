@@ -3693,7 +3693,7 @@ impl Engine {
                     let mut srow = Vec::with_capacity(1 + accs.len());
                     srow.push(key);
                     for a in accs {
-                        srow.push(a.finalize()?);
+                        srow.push(a.finalize(None)?); // no host aggregate takes the columnar lane
                     }
                     Ok(srow)
                 })
@@ -3702,7 +3702,7 @@ impl Engine {
             vec![
                 whole
                     .into_iter()
-                    .map(Acc::finalize)
+                    .map(|a| a.finalize(None)) // no host aggregate takes the columnar lane
                     .collect::<Result<Vec<_>>>()?,
             ]
         };

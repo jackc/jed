@@ -48,14 +48,16 @@ fn operator_slot_env() -> Environment {
             func,
             vec![src],
             dst,
-            Box::new(move |a: &[Value]| -> jed::Result<Value> {
-                let n = a[0].as_host_int().expect("an integer-class host value");
-                Ok(if to_text {
-                    Value::Text(n.to_string())
-                } else {
-                    Value::Int(n)
-                })
-            }),
+            Box::new(
+                move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+                    let n = a[0].as_host_int().expect("an integer-class host value");
+                    Ok(if to_text {
+                        Value::Text(n.to_string())
+                    } else {
+                        Value::Int(n)
+                    })
+                },
+            ),
         )
         .volatility(Volatility::Immutable)
         .component_id(format!("test/{func}"));

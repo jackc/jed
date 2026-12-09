@@ -8,8 +8,11 @@
 //   - Functions only (no host types, no format bump).
 //   - Ephemeral — reachable from ad-hoc queries while registered; NOT persisted (no DDL, no stored
 //     index expression). The catalog-bound, versioned form is step 4.
-//   - Strict — a NULL argument yields NULL without running the kernel (every argument is still
-//     evaluated first); the kernel never sees a NULL.
+//   - Strict by default — a NULL argument yields NULL without running the kernel (every argument is
+//     still evaluated first). A function declared `strict: false` (PostgreSQL's CALLED ON NULL INPUT)
+//     receives NULL arguments (builtin-registration.md §3.1 item 3).
+//   - A call context — every kernel takes a HostContext first (host_context.ts,
+//     builtin-registration.md §3.2 item 1, D4).
 //   - Scalar signatures — (name, ScalarType[]) → ScalarType, matched exactly first, then through
 //     the implicit argument-coercion pass (spec/design/arg-coercion.md §4.2). A built-in overload
 //     always wins over a host one (§4.2).
@@ -23,10 +26,13 @@
 // `volatility` is read by the planner (folding, index admission, plan-time constants, batch
 // prefetch); `traps` and `preservesEquality` by the safe-conjunct gate and body pushdown
 // (planner.md §3.2, §3.5; builtin-registration.md §3.3 item 1). `cost` IS enforced: the declared static weight (cost.md §6 design (a)) is charged per
-// call. extensibility.md §10's cross-core declaration and its taint are design only, not built, so
+// call, plus a declared per-byte charge over the arguments' sizes (design (b), `sizeCost`), and a
+// kernel may charge as it works through its context (design (c)). extensibility.md §10's cross-core declaration and its taint are design only, not built, so
 // the API has no such declaration.
 
 import { type EngineError, engineError } from "./errors.ts";
+import { HostContext, sizeCharge } from "./host_context.ts";
+import type { Meter } from "./cost.ts";
 import { checkComponentId, checkNameKind, type HostAggEntry } from "./host_aggregate.ts";
 import { type CastEntry, CastIndex, lookupPreloadedCast } from "./cast_registry.ts";
 import { isTextLike, type ScalarType, type Type } from "./types.ts";
@@ -66,30 +72,34 @@ import {
 export type Volatility = "immutable" | "stable" | "volatile";
 
 // A host scalar-function kernel: maps evaluated argument values to a result value, or throws an
-// EngineError. STRICT — never invoked with a NULL argument (the engine short-circuits NULL→NULL).
-// `args` is valid only during the call: the engine reuses its storage, so the kernel must not keep
-// the array. A host-typed result is built with hostValue (by name); the engine binds it to the
-// declared result type in place (host-types.md §3).
-export type HostKernel = (args: Value[]) => Value;
+// EngineError. `ctx` is the call's context (HostContext). A function is strict by default: it is never
+// invoked with a NULL argument (the engine short-circuits NULL→NULL); a function declared
+// `strict: false` receives NULL arguments as NULL values. `ctx` and `args` are valid only during the
+// call: the engine reuses their storage, so the kernel must not keep them. A host-typed result is
+// built with hostValue (by name); the engine binds it to the declared result type in place
+// (host-types.md §3).
+export type HostKernel = (ctx: HostContext, args: Value[]) => Value;
 
 // A host BATCH kernel (extensibility.md §4.2.1) — the column-in → column-out ABI every host function
-// is evaluated through. `args` is column-major: args[j][i] is argument j of row i; every column has
-// the same length n ≥ 1 and holds no NULL (strict — a row with a NULL argument is never sent). The
+// is evaluated through. `ctx` is the call's context, one for the whole batch (HostContext). `args` is
+// column-major: args[j][i] is argument j of row i; every column has the same length n ≥ 1. A strict
+// function's columns hold no NULL (a row with a NULL argument is never sent); a function declared
+// `strict: false` receives its NULL arguments as NULL values in the columns. The
 // kernel pushes one result per row, in row order, to `out` (handed in empty). On a throw, out.length
 // is the index of the failing row — the rows before it succeeded — so a batch raises for the same row
 // a single-row call would. Must be the row-wise map of a scalar function: result i depends only on
-// row i's arguments. A zero-argument kernel (no columns) is always handed exactly one row. `args`, its
-// columns and `out` are valid only during the call: the engine reuses their storage, so the kernel
-// must not keep them.
-export type HostBatchKernel = (args: Value[][], out: Value[]) => void;
+// row i's arguments. A zero-argument kernel (no columns) is always handed exactly one row. `ctx`,
+// `args`, its columns and `out` are valid only during the call: the engine reuses their storage, so
+// the kernel must not keep them.
+export type HostBatchKernel = (ctx: HostContext, args: Value[][], out: Value[]) => void;
 
 // The error a batch call (HostFuncEntry.callBatch) ended with, for the row after the ones it answered.
 // Boxed so a thrown undefined is still an error.
 export type HostBatchFailure = { error: unknown };
 
 // HostCallFrame is the reusable storage of one batch-of-one host call (extensibility.md §4.2.1 "The
-// call path's floor"): the arguments, a batch kernel's one-row columns, its result buffer, and a lane
-// kernel's lanes. A call takes a frame from its function's free list (HostFuncEntry.takeFrame), fills
+// call path's floor"): the arguments, a batch kernel's one-row columns, its result buffer, a lane
+// kernel's lanes, and the call's context (host_context.ts), rebound per call. A call takes a frame from its function's free list (HostFuncEntry.takeFrame), fills
 // args, and the kernel call returns it — so a call allocates nothing once its function has a free
 // frame. A call nested in another's arguments, or one held across an asynchronous argument, simply
 // holds a different frame; a frame dropped by a throw is garbage, never reused. Frames hang off the function entry, never a
@@ -100,6 +110,7 @@ export class HostCallFrame {
   readonly cols: Value[][];
   readonly out: Value[] = [];
   readonly lanes = new HostLaneScratch();
+  readonly ctx = new HostContext();
 
   constructor(arity: number) {
     this.args = new Array<Value>(arity);
@@ -163,6 +174,19 @@ export interface HostFunctionSpec {
   // persists the version it was built against; a mismatch on reopen forces a rebuild (the index is
   // unusable meanwhile), never a silent stale-key read. Default 0.
   semanticVersion?: number;
+  // Whether the function is strict (default true): PostgreSQL's RETURNS NULL ON NULL INPUT, which
+  // returns NULL for a NULL argument without calling the kernel. `strict: false` is CALLED ON NULL
+  // INPUT: the kernel receives NULL arguments (a lane kernel the class's zero and a NULL mask, see
+  // HostLaneKernel) and decides the result. A registered cast never calls its function for a NULL
+  // value, whatever it declares: a NULL casts to NULL.
+  strict?: boolean;
+  // A cost that scales with the size of the arguments (default 0n, none): each call also charges
+  // sizeCost units for every byte of its arguments' values — a text's UTF-8 bytes, a bytea's or a host
+  // type's body bytes, nothing for a fixed-width value or a NULL — as jed's own kernels charge their
+  // input. The charge is made once the arguments are evaluated and is checked against the cost
+  // ceiling before the kernel runs. A negative value fails at registration with 22023. A kernel can
+  // also charge as it works, through HostContext.charge.
+  sizeCost?: bigint;
 }
 
 // A registered host function (the internal, defaults-resolved form).
@@ -176,6 +200,9 @@ export class HostFuncEntry {
   // builtin-registration.md D2), read through hostTrapClass.
   readonly traps: boolean;
   readonly preservesEquality: boolean;
+  // HostFunctionSpec.strict and sizeCost, resolved (default true and 0n).
+  readonly strict: boolean;
+  readonly perByte: bigint;
   // The host's stable component identity at registration, or null for an ad-hoc-query-only function
   // (extensibility.md §7, step 4). Required to back a persisted index (§8.1).
   readonly componentId: string | null;
@@ -230,6 +257,8 @@ export class HostFuncEntry {
     this.volatility = spec.volatility ?? "volatile";
     this.traps = spec.traps ?? true;
     this.preservesEquality = spec.preservesEquality ?? false;
+    this.strict = spec.strict ?? true;
+    this.perByte = spec.sizeCost ?? 0n;
     this.cost = cost;
     this.componentId = spec.componentId ?? null;
     this.semanticVersion = spec.semanticVersion ?? 0;
@@ -270,22 +299,25 @@ export class HostFuncEntry {
   }
 
   // callFrame calls the kernel for ONE row — the batch-of-one path of every site that does not
-  // prefetch — whose arguments (non-NULL, one per parameter) fill frame.args, and returns the frame
-  // to the free list. A single-row kernel's throw propagates unchanged (the frame is then dropped); a
-  // batch kernel is handed a one-row batch built in the frame, and a lane kernel one-row lanes, held to
-  // the same shape rules as callBatch.
+  // prefetch — whose arguments (one per parameter, non-NULL unless the function is non-strict) fill
+  // frame.args, under frame.ctx, bound by the caller, and returns the frame to the free list. A
+  // single-row kernel's throw propagates unchanged (the frame is then dropped); a batch kernel is
+  // handed a one-row batch built in the frame, and a lane kernel one-row lanes, held to the same shape
+  // rules as callBatch. A context method's failure the kernel did not let propagate fails the call.
   callFrame(frame: HostCallFrame): Value {
     const args = frame.args;
     if (this.coerces) for (let i = 0; i < args.length; i++) args[i] = this.coerceArg(i, args[i]!);
     let out: Value;
+    const ctx = frame.ctx;
     if (this.kernel !== null) {
-      out = this.kernel(args);
+      out = this.kernel(ctx, args);
+      ctx.throwUnreported();
     } else {
       const cols = frame.cols;
       for (let i = 0; i < args.length; i++) cols[i]![0] = args[i]!;
       const results = frame.out;
       results.length = 0;
-      const failure = this.runBatch(cols, 1, results, frame.lanes);
+      const failure = this.runBatch(ctx, cols, 1, results, frame.lanes);
       if (failure !== null) throw failure.error;
       out = results[0]!;
       results.length = 0;
@@ -294,15 +326,24 @@ export class HostFuncEntry {
     return out;
   }
 
-  // callOne calls the kernel for ONE row of one argument (non-NULL) through a reusable frame — a
-  // per-value cast loop's batch-of-one call.
-  callOne(v: Value): Value {
-    const frame = this.takeFrame();
-    frame.args[0] = v;
-    return this.callFrame(frame);
+  // sizeCharge is this function's size-scaled argument charge for one call over args (0n when it
+  // declares none).
+  sizeCharge(args: readonly Value[]): bigint {
+    return this.perByte === 0n ? 0n : sizeCharge(this.perByte, args);
   }
 
-  // Run the kernel over `args` (column-major, n ≥ 1 rows, no NULLs), pushing to `out` (the caller's
+  // chargeSize charges this function's size-scaled argument charge for one call and guards (nothing
+  // for a function without one).
+  chargeSize(m: Meter, args: readonly Value[]): void {
+    if (this.perByte === 0n) return;
+    m.charge(sizeCharge(this.perByte, args));
+    m.guard();
+  }
+
+  // Run the kernel over `args` (column-major, n ≥ 1 rows, no NULLs unless the function is non-strict)
+  // under ctx, bound by the caller — a speculative prefetch's when n > 1 (whose abandonment the caller
+  // checks), a one-row call's otherwise, where a context method's failure the kernel did not let
+  // propagate fails the row — pushing to `out` (the caller's
   // reusable result storage, handed in empty) the results of the leading rows the kernel answered,
   // and return null when it answered all n, else the error of row out.length (every later row was
   // never computed). Enforces the ABI shape (§4.2.1, all 22000): a normal return with too few results
@@ -311,6 +352,7 @@ export class HostFuncEntry {
   // row, so a type error surfaces at its own row. A lane kernel runs through `lanes`, the caller's
   // reusable lane storage (runLanes).
   callBatch(
+    ctx: HostContext,
     args: Value[][],
     n: number,
     out: Value[],
@@ -319,29 +361,44 @@ export class HostFuncEntry {
     if (this.coerces && this.needsCoercion(args)) {
       args = args.map((col, i) => col.map((v) => this.coerceArg(i, v)));
     }
-    return this.runBatch(args, n, out, lanes);
+    return this.runBatch(ctx, args, n, out, lanes);
   }
 
   // runBatch is callBatch over arguments already of the declared types.
   private runBatch(
+    ctx: HostContext,
     args: Value[][],
     n: number,
     out: Value[],
     lanes: HostLaneScratch,
   ): HostBatchFailure | null {
-    if (this.laneKernel !== null) return this.runLanes(args, n, out, lanes);
+    if (this.laneKernel !== null) return this.runLanes(ctx, args, n, out, lanes);
     let failed = false;
     let err: unknown;
     try {
       if (this.batchKernel !== null) {
-        this.batchKernel(args, out);
+        this.batchKernel(ctx, args, out);
       } else {
         const k = this.kernel!;
-        for (let i = 0; i < n; i++) out.push(k(args.map((col) => col[i]!)));
+        for (let i = 0; i < n; i++)
+          out.push(
+            k(
+              ctx,
+              args.map((col) => col[i]!),
+            ),
+          );
       }
     } catch (e) {
       failed = true;
       err = e;
+    }
+    if (!failed) {
+      const unreported = ctx.unreported();
+      if (unreported !== null) {
+        out.length = 0;
+        failed = true;
+        err = unreported.error;
+      }
     }
     const got = out.length;
     if (got > n || (got === n && failed)) {
@@ -352,12 +409,14 @@ export class HostFuncEntry {
     return null;
   }
 
-  // runLanes runs the lane kernel over args (column-major, n ≥ 1 rows, no NULLs, already coerced)
+  // runLanes runs the lane kernel over args (column-major, n ≥ 1 rows, already coerced; a NULL row
+  // of a non-strict function's argument is its lane's zero, marked in the lane's NULL mask) under ctx
   // through ls's reusable lanes, and pushes the results to out with runBatch's prefix meaning: every
   // row on success; the rows before a HostLaneError's row, failing with its cause; none on any other
   // throw, which fails at the batch's first row. A row outside [0, n), or an output lane the kernel
   // shortened, breaks the shape: 22000 at the first row, as runBatch's shape error.
   private runLanes(
+    ctx: HostContext,
     args: Value[][],
     n: number,
     out: Value[],
@@ -369,7 +428,9 @@ export class HostFuncEntry {
     let answered = n;
     let failure: HostBatchFailure | null = null;
     try {
-      this.laneKernel!(lanes, lo);
+      this.laneKernel!(ctx, lanes, lo, ls.nulls);
+      failure = ctx.unreported();
+      if (failure !== null) answered = 0;
     } catch (e) {
       answered = 0;
       failure = { error: e };
@@ -479,6 +540,11 @@ export function newHostFunction(
       "invalid_parameter_value",
       `host function ${name}: cost must be non-negative`,
     );
+  if ((spec.sizeCost ?? 0n) < 0n)
+    throw engineError(
+      "invalid_parameter_value",
+      `host function ${name}: size cost must be non-negative`,
+    );
   checkComponentId("host function", name, spec.componentId);
   const kernel = spec.kernel ?? null;
   const batchKernel = spec.batchKernel ?? null;
@@ -539,7 +605,7 @@ export function newHostFunction(
 
 // sigCollatable reports a signature type that carries a collation (text or bpchar, collation.md §1);
 // a host type carries none.
-function sigCollatable(t: HostSig): boolean {
+export function sigCollatable(t: HostSig): boolean {
   return typeof t === "string" && isTextLike(t);
 }
 

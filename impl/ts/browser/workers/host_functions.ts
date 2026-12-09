@@ -9,7 +9,7 @@ export async function configure(builder: EnvironmentBuilder): Promise<void> {
     name: "app_add",
     argTypes: ["i64"],
     result: "i64",
-    kernel: ([value]) => {
+    kernel: (_ctx, [value]) => {
       if (value.kind !== "int") throw new Error("expected an integer argument");
       return intValue(value.int + 41n);
     },

@@ -1407,6 +1407,14 @@ pub(crate) enum RExpr {
         /// `preserves_equality`), recorded at resolve. Read only by the planner's safe-conjunct
         /// gate and body pushdown (planner.md §3.2, §3.5).
         trap: TrapClass,
+        /// The call returns NULL for a NULL argument without calling its kernel: a strict
+        /// function's call, or a registered cast's, which is strict whatever its function declares
+        /// (extensibility.md §4.2 "NULL handling").
+        strict: bool,
+        /// The call's input collation (`HostContext::collation`), derived at resolve from its
+        /// collatable arguments; `None` when none is collatable or the call was not spelled as a
+        /// call.
+        coll: Option<Box<HostInputColl>>,
     },
     /// A polymorphic array-function call (spec/design/array-functions.md §3). Resolved over the
     /// `anyarray`/`anyelement` pseudo-families (§2); the resolved element/array type lives in the

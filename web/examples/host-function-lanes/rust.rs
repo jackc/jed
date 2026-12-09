@@ -15,7 +15,7 @@ fn main() -> jed::Result<()> {
                 "line_total",
                 vec![ScalarType::Int64, ScalarType::Int32],
                 ScalarType::Int64,
-                Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                Box::new(|_ctx, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
                     let (prices, qtys, out) = (args[0].as_i64(), args[1].as_i32(), out.as_i64());
                     for (i, (&price, &qty)) in prices.iter().zip(qtys).enumerate() {
                         let Some(total) = price.checked_mul(i64::from(qty)) else {
@@ -44,7 +44,7 @@ fn main() -> jed::Result<()> {
                 "shout",
                 vec![ScalarType::Text],
                 ScalarType::Text,
-                Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                Box::new(|_ctx, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
                     for (i, row) in out.as_var().iter_mut().enumerate() {
                         row.extend(args[0].row(i).iter().map(u8::to_ascii_uppercase));
                     }

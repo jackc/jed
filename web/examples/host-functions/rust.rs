@@ -1,4 +1,6 @@
-use jed::{Database, Environment, HostFunction, MemoryOptions, ScalarType, Value, Volatility};
+use jed::{
+    Database, Environment, HostContext, HostFunction, MemoryOptions, ScalarType, Value, Volatility,
+};
 
 fn main() -> jed::Result<()> {
     // A host registers its own SCALAR FUNCTIONS over the built-in types on an environment builder,
@@ -16,7 +18,7 @@ fn main() -> jed::Result<()> {
             "discount",
             vec![ScalarType::Int64, ScalarType::Int64],
             ScalarType::Int64,
-            Box::new(|args: &[Value]| -> jed::Result<Value> {
+            Box::new(|_ctx, args: &[Value]| -> jed::Result<Value> {
                 let (Value::Int(cents), Value::Int(pct)) = (&args[0], &args[1]) else {
                     unreachable!("strict + resolved (i64, i64) args")
                 };
@@ -40,12 +42,30 @@ fn main() -> jed::Result<()> {
             "with_tax",
             vec![ScalarType::Int64],
             ScalarType::Int64,
-            Box::new(|args: &[Vec<Value>], out: &mut Vec<Value>| -> jed::Result<()> {
+            Box::new(|_ctx, args: &[Vec<Value>], out: &mut Vec<Value>| -> jed::Result<()> {
                 for v in &args[0] {
                     let Value::Int(cents) = v else { unreachable!("strict + resolved i64 arg") };
                     out.push(Value::Int(cents + cents * 8 / 100));
                 }
                 Ok(())
+            }),
+        )
+        .volatility(Volatility::Immutable),
+    )?
+
+    // shout(text) -> the text upper-cased, metering its own work through the call context every
+    // kernel receives first: one unit per 64 bytes against the statement's cost ceiling (54P01 past
+    // it), and the result's size reserved against max_scalar_bytes (54P04) before it is built.
+        .register_function(
+        HostFunction::new(
+            "shout",
+            vec![ScalarType::Text],
+            ScalarType::Text,
+            Box::new(|ctx: &mut HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                let Value::Text(s) = &args[0] else { unreachable!("strict + resolved text arg") };
+                ctx.charge(s.len() as i64 / 64 + 1)?;
+                ctx.reserve_scalar(s.len() as i64)?;
+                Ok(Value::Text(s.to_uppercase()))
             }),
         )
         .volatility(Volatility::Immutable),
@@ -63,11 +83,11 @@ fn main() -> jed::Result<()> {
     db.execute("CREATE INDEX ON product (discount(price_cents, 10))", &[])?;
 
     // Call it by name from SQL, exactly like a built-in.
-    let sql = "SELECT name, discount(price_cents, 15) AS sale, with_tax(price_cents) AS total \
+    let sql = "SELECT shout(name), discount(price_cents, 15) AS sale, with_tax(price_cents) AS total \
                FROM product ORDER BY id";
     for row in db.query(sql, &[])? {
         let row = row?; // a read can fail part-way; each row is a Result
-        // Mug -> 1063 / 1350, Notebook -> 340 / 432
+        // MUG -> 1063 / 1350, NOTEBOOK -> 340 / 432
         println!("{} -> {} / {}", row[0].render(), row[1].render(), row[2].render());
     }
 

@@ -705,6 +705,7 @@ import {
   REGEX_SELECTIVITY,
 } from "./operator_facts.ts";
 import { type StmtRng, newTxClock } from "./seam.ts";
+import type { HostInputColl } from "./host_context.ts";
 import { ginJsonbIndexTerms, ginJsonbKeyTerm } from "./gin_jsonb.ts";
 import {
   ginDecodeRun,
@@ -16205,7 +16206,7 @@ export class Engine {
       // RETURNING projection; storing the rows themselves stays unmetered. One meter keeps
       // one ceiling over the whole statement.
       meter.charge(q.cost);
-      applyHostStoreCasts(this.session.environment.hostFunctions(), storeCasts, q.rows, meter);
+      applyHostStoreCasts(this, storeCasts, q.rows, meter);
       const { affected, returned } = yield* this.runInsertRowsSteps(
         table,
         store,
@@ -33344,7 +33345,7 @@ export class Engine {
                 meter.guard();
                 g.charge += foldAccCharged(inner, v, meter);
               }
-              srow.push(finalizeAcc(inner));
+              srow.push(finalizeAcc(inner, meter));
               continue;
             }
             srow.push(finalizeAccMetered(a, meter));
@@ -33508,7 +33509,7 @@ export class Engine {
       const out = r.rows.map((row) => subqueryRowValue(row, slot.rowValued));
       // A host implicit cast reconciling the body's column with the left operand converts each
       // value (host-types.md §5.2).
-      cost += convertMembershipValues(this.session.environment.hostFunctions(), slot.hostFn, out);
+      cost += convertMembershipValues(this, slot.hostFn, out);
       return out;
     };
     let result: InitResult;
@@ -45930,6 +45931,10 @@ export type RExpr =
   // per-call cost, which the estimator counts in place of one operator_eval (estimator.md §8.2);
   // `operator` (an operator call) is the registered operator, whose declared commutator, negator and
   // selectivity class the planner and estimator read (builtin-registration.md §3.3 items 5, 6).
+  // `strict` is whether a NULL argument gives NULL without a call: a strict function's, and every
+  // registered cast's call, whatever its function declares (builtin-registration.md §3.1 item 3).
+  // `coll` is the call's input collation (HostContext.collation), derived at resolve from its
+  // collatable arguments; null when none is collatable or the call was not spelled as a call.
   | {
       kind: "hostFunc";
       id: number;
@@ -45942,6 +45947,8 @@ export type RExpr =
       trap: TrapClass;
       cost: bigint;
       operator: HostOperatorEntry | null;
+      strict: boolean;
+      coll: HostInputColl | null;
     }
   // A polymorphic array-function call (spec/design/array-functions.md §3), evaluated per row.
   // Distinct from "scalarFunc": it resolves over anyarray/anyelement (§2) and its builders return an
@@ -49610,16 +49617,18 @@ export function finalizeAccMetered(a: Acc, meter: Meter): Value {
     case "orderedSetContInterval":
       return finalizeOrderedSet(a, meter);
     default:
-      return finalizeAcc(a);
+      return finalizeAcc(a, meter);
   }
 }
 
-export function finalizeAcc(a: Acc): Value {
+// finalizeAcc's meter is the statement's, which a host aggregate's final charges through its
+// context; null where none is in reach (the columnar lanes, which no host aggregate takes).
+export function finalizeAcc(a: Acc, meter: Meter | null = null): Value {
   switch (a.plan) {
     case "hostAgg":
       // NULL for a NULL state (no row passed and no initial state, or a step returned NULL);
       // otherwise final(state), or the state (extensibility.md §4.2.3).
-      return a.host!.finalize(a.cur);
+      return a.host!.finalize(a.cur, meter);
     case "covarPop":
     case "regrR2":
     case "regrIntercept":
@@ -56302,7 +56311,7 @@ function* finalizeBlockingCollectionSteps(
     a.plan !== "percentileCont" &&
     a.plan !== "orderedSetContInterval"
   )
-    return finalizeAcc(a);
+    return finalizeAcc(a, meter);
   if (spec.osaFrac != null)
     a.osaFrac = yield* evalUnmeteredSteps(spec.osaFrac, synthetic, env, meter);
   // The WITHIN GROUP sort; a collated key carries its sort-key bytes appended.

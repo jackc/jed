@@ -76,7 +76,7 @@ startDatabaseWorker({
       name: "add_one",
       argTypes: ["i64"],
       result: "i64",
-      kernel: ([value]) => {
+      kernel: (_ctx, [value]) => {
         if (value.kind !== "int") throw new Error("expected i64");
         return intValue(value.int + 1n);
       },

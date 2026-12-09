@@ -78,8 +78,9 @@
 
 use jed::{
     AdvancingClock, ClockSource, CreateOptions, Database, EngineError, Environment,
-    EnvironmentBuilder, HostFunction, ManualClock, MemoryOptions, OpenOptions, RandomSource, Rows,
-    ScalarType, SeededRandom, Session, SessionOptions, SqlState, Value, Volatility,
+    EnvironmentBuilder, HostContext, HostFunction, ManualClock, MemoryOptions, OpenOptions,
+    RandomSource, Rows, ScalarType, SeededRandom, Session, SessionOptions, SqlState, Value,
+    Volatility,
 };
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -633,9 +634,11 @@ impl HostSpec {
                 self.name.clone(),
                 self.arg_types.clone(),
                 self.result,
-                Box::new(move |args: &[Vec<Value>], out: &mut Vec<Value>| {
-                    up.call(args[0].len(), |j, i| &args[j][i], out)
-                }),
+                Box::new(
+                    move |_ctx: &mut HostContext, args: &[Vec<Value>], out: &mut Vec<Value>| {
+                        up.call(args[0].len(), |j, i| &args[j][i], out)
+                    },
+                ),
             )
         } else {
             // One upcall per row: the engine loops a single-row kernel over a batch.
@@ -643,7 +646,7 @@ impl HostSpec {
                 self.name.clone(),
                 self.arg_types.clone(),
                 self.result,
-                Box::new(move |args: &[Value]| {
+                Box::new(move |_ctx: &mut HostContext, args: &[Value]| {
                     let mut out = Vec::with_capacity(1);
                     up.call(1, |j, _| &args[j], &mut out)?;
                     match (out.pop(), out.is_empty()) {

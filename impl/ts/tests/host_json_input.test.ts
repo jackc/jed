@@ -94,13 +94,13 @@ test("a host json result is read through json_in", () => {
       name: "row_doc",
       argTypes: ["text"],
       result: "json",
-      kernel: (args) => jsonValue(doc(str(args[0]!))),
+      kernel: (_ctx, args) => jsonValue(doc(str(args[0]!))),
     },
     {
       name: "batch_doc",
       argTypes: ["text"],
       result: "json",
-      batchKernel: (args, out) => {
+      batchKernel: (_ctx, args, out) => {
         for (const v of args[0]!) out.push(jsonValue(doc(str(v))));
       },
     },
@@ -108,7 +108,7 @@ test("a host json result is read through json_in", () => {
       name: "lane_doc",
       argTypes: ["text"],
       result: "json",
-      laneKernel: (args, out) => {
+      laneKernel: (_ctx, args, out) => {
         const o = out as Uint8Array[];
         laneStrings(args[0] as VarLane).forEach((v, i) => {
           o[i] = UTF8.encode(doc(v));
@@ -150,13 +150,13 @@ test("a host jsonpath result is canonical", () => {
       name: "row_path",
       argTypes: ["text"],
       result: "jsonpath",
-      kernel: (args) => jsonPathValue(args[0]!.kind === "text" ? args[0]!.text : ""),
+      kernel: (_ctx, args) => jsonPathValue(args[0]!.kind === "text" ? args[0]!.text : ""),
     },
     {
       name: "lane_path",
       argTypes: ["text"],
       result: "jsonpath",
-      laneKernel: (args, out) => {
+      laneKernel: (_ctx, args, out) => {
         const o = out as Uint8Array[];
         laneStrings(args[0] as VarLane).forEach((v, i) => {
           o[i] = UTF8.encode(v);

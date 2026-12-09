@@ -66,7 +66,7 @@ test("the cast registry matches the engine", () => {
   };
   // An environment with a registry (one host function, no casts): its entries are the preloaded ones.
   const reg = Environment.builder()
-    .registerFunction({ name: "f", argTypes: ["i32"], result: "i32", kernel: (a) => a[0]! })
+    .registerFunction({ name: "f", argTypes: ["i32"], result: "i32", kernel: (_ctx, a) => a[0]! })
     .build()
     .hostFunctions();
   assert.notEqual(reg, null);
@@ -137,7 +137,7 @@ test("the cast registry holds registered casts", () => {
   assert.equal(reg.castsBuiltinInto("decimal"), true);
   assert.equal(reg.castsBuiltinInto("boolean"), false);
   const plain = Environment.builder()
-    .registerFunction({ name: "f", argTypes: ["i32"], result: "i32", kernel: (a) => a[0]! })
+    .registerFunction({ name: "f", argTypes: ["i32"], result: "i32", kernel: (_ctx, a) => a[0]! })
     .build()
     .hostFunctions()!;
   assert.equal(plain.castsBetweenBuiltins(), false);

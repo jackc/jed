@@ -1,0 +1,289 @@
+// The host kernel call context (spec/design/builtin-registration.md §3.2 item 1, D4;
+// extensibility.md §4.2.4): one HostContext is passed as the first parameter of every host kernel —
+// a host function's row, batch and lane kernels (and so a host operator's and a registered cast's),
+// and a host aggregate's row step, lane step and final. It reaches the inputs jed's own kernels
+// read: the statement's deterministic meter and scalar-byte allowance, the cancellation check, and,
+// gated by the registration's declared volatility, the session time zone, the call's input
+// collation, the transaction clock and the environment's random source. It offers no catalog access.
+//
+// A context lives in storage the evaluation already reuses — a batch-of-one call frame, a prefetch
+// slot, a value run, a host aggregate's entry — and is rebound before each kernel call, so a call
+// allocates nothing for it. Mirrors impl/go/host_context.go.
+
+import { cancellationCheckpoint } from "./cancel.ts";
+import type { Meter } from "./cost.ts";
+import { COSTS } from "./costs.ts";
+import { engineError } from "./errors.ts";
+import { INDETERMINATE_COLLATION } from "./error_hint.ts";
+import type { Engine } from "./executor.ts";
+import type { HostFuncEntry, Volatility } from "./extension.ts";
+import type { HostAggEntry } from "./host_aggregate.ts";
+import type { StmtRng } from "./seam.ts";
+import { floorDivBig, offsetAtRef } from "./timezone.ts";
+import type { Value } from "./value.ts";
+import { payloadBytes } from "./memsize.ts";
+
+// HostInputColl is a host call's input collation (PostgreSQL's fncollation, collation.md §1),
+// derived at resolve from the call's collatable arguments: a collation name, or indeterminate (two
+// implicit collations met), which is 42P22 when the kernel reads it.
+export type HostInputColl = { name: string; indeterminate: boolean };
+
+// The session-input levels a registration may read (HostContext.level).
+const READS_NONE = 0;
+const READS_STABLE = 1;
+const READS_VOLATILE = 2;
+
+// readsFor is the session-input level a host function of volatility v may read.
+function readsFor(v: Volatility): number {
+  if (v === "stable") return READS_STABLE;
+  if (v === "volatile") return READS_VOLATILE;
+  return READS_NONE;
+}
+
+// HOST_SPECULATION is what a speculative call's metering method throws: the engine discards the
+// prefetch, whatever the kernel does with it. One shared instance, so abandoning allocates nothing.
+const HOST_SPECULATION = new Error(
+  "jed: a speculative host call used its context; it is replayed row by row",
+);
+
+const I64_MAX = 9223372036854775807n;
+
+// HostContext is the call context a host kernel receives as its first parameter. It meters the
+// kernel's own work against the statement's deterministic cost meter and scalar-byte allowance,
+// checks cancellation, and reads the session inputs the registration's volatility permits. A
+// HostContext is valid only during the call: the engine reuses it, so a kernel must not keep it.
+//
+// Every method that fails throws an error the kernel should let propagate (a lane kernel as a
+// HostLaneError's cause at the row), so the statement fails with it. A kernel that catches such an
+// error and returns a result is still failed: the engine checks the context after the call.
+export class HostContext {
+  private meter: Meter | null = null;
+  private exec: Engine | null = null;
+  private rng: StmtRng | null = null;
+  // The called host function, or the host aggregate (one is set): they name the registration in
+  // messages and give the session inputs it may read.
+  private fn: HostFuncEntry | null = null;
+  private agg: HostAggEntry | null = null;
+  // The call's input collation, recorded on the call node at resolve; null for none.
+  private coll: HostInputColl | null = null;
+  // speculative marks a call the batch prefetch makes ahead of replay (extensibility.md §4.2.1): a
+  // charge, a reservation, a time-zone read (which charges), a first transaction-clock read or a
+  // random draw would happen at a different point than in the one-row evaluation, so it abandons
+  // the prefetch instead, and the engine calls the kernel row by row at replay.
+  private speculative = false;
+  // abandoned: a speculative call used its context (see speculative), or failed through it.
+  abandoned = false;
+  // The first error a method threw, which fails the call even when the kernel returns a result.
+  private failed: unknown = null;
+  private hasFailed = false;
+
+  // bindFunc readies the context for one call of host function fn under meter m (engine-internal).
+  bindFunc(
+    fn: HostFuncEntry,
+    exec: Engine | null,
+    rng: StmtRng | null,
+    m: Meter | null,
+    coll: HostInputColl | null,
+    speculative: boolean,
+  ): void {
+    this.meter = m;
+    this.exec = exec;
+    this.rng = rng;
+    this.fn = fn;
+    this.agg = null;
+    this.coll = coll;
+    this.speculative = speculative;
+    this.abandoned = false;
+    this.failed = null;
+    this.hasFailed = false;
+  }
+
+  // bindAgg readies the context for one step or final call of host aggregate agg under meter m
+  // (engine-internal). An aggregate declares no volatility, so it reads no session input.
+  bindAgg(agg: HostAggEntry, m: Meter | null): void {
+    this.meter = m;
+    this.exec = null;
+    this.rng = null;
+    this.fn = null;
+    this.agg = agg;
+    this.coll = null;
+    this.speculative = false;
+    this.abandoned = false;
+    this.failed = null;
+    this.hasFailed = false;
+  }
+
+  // throwUnreported raises the failure a one-row call raises although its kernel returned: a
+  // context method failed and the kernel did not let the error propagate. Nothing for a speculative
+  // call, whose abandonment its caller handles (engine-internal).
+  throwUnreported(): void {
+    if (this.hasFailed && !this.speculative) throw this.failed;
+  }
+
+  // unreported is throwUnreported's error, or undefined (engine-internal).
+  unreported(): { error: unknown } | null {
+    return this.hasFailed && !this.speculative ? { error: this.failed } : null;
+  }
+
+  // The session inputs the registration may read: none (an immutable function, and every aggregate,
+  // which declares no volatility), stable (the time zone, the input collation and the transaction
+  // clock) or volatile (the random source too).
+  private level(): number {
+    return this.fn === null ? READS_NONE : readsFor(this.fn.volatility);
+  }
+
+  // who names the registration in messages ("host function f").
+  private who(): string {
+    if (this.fn !== null) return `host function ${this.fn.name}`;
+    if (this.agg !== null) return `host aggregate ${this.agg.name}`;
+    return "host kernel";
+  }
+
+  // fail records err as the call's failure and throws it. A failure in a speculative call abandons
+  // it too: replay then calls the kernel row by row, and the error surfaces at its own row.
+  private fail(err: unknown): never {
+    if (this.speculative) this.abandoned = true;
+    if (!this.hasFailed) {
+      this.failed = err;
+      this.hasFailed = true;
+    }
+    throw err;
+  }
+
+  // abandon marks a speculative call abandoned (see speculative).
+  private abandon(): never {
+    this.abandoned = true;
+    throw HOST_SPECULATION;
+  }
+
+  // charge adds units to the statement's deterministic cost meter and then checks the statement's
+  // cost ceiling and the session's lifetime budget, as jed's own kernels charge their work: past a
+  // ceiling it throws the meter's error (SQLSTATE 54P01 or 54P02). Charge as the work proceeds, so a
+  // long call stops part-way. The units must be a deterministic function of the arguments, never of
+  // time or memory addresses, so every core charges the same. A negative count throws SQLSTATE
+  // 22023.
+  charge(units: bigint): void {
+    if (units < 0n) {
+      this.fail(
+        engineError("invalid_parameter_value", `${this.who()}: a charge must be non-negative`),
+      );
+    }
+    if (this.speculative) this.abandon();
+    const m = this.meter;
+    if (m === null) return;
+    m.charge(units);
+    try {
+      m.guard();
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  // reserveScalar reserves bytes against the statement's scalar allocation allowance (the session's
+  // max_scalar_bytes), as jed's amplifying kernels reserve the size of a result before building it:
+  // past the allowance it throws SQLSTATE 54P04. Reserve before allocating. A negative count throws
+  // SQLSTATE 22023.
+  reserveScalar(bytes: bigint): void {
+    if (bytes < 0n) {
+      this.fail(
+        engineError("invalid_parameter_value", `${this.who()}: a reservation must be non-negative`),
+      );
+    }
+    if (this.speculative) this.abandon();
+    const m = this.meter;
+    if (m === null) return;
+    try {
+      m.reserveScalar(bytes);
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  // checkCancel throws the statement's cancellation error (SQLSTATE 57014) once it has been
+  // canceled. Call it in long loops, as jed's own kernels do.
+  checkCancel(): void {
+    if (this.meter === null) return;
+    try {
+      cancellationCheckpoint();
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  // needs refuses a session input the registration's volatility does not permit (SQLSTATE 38004).
+  private needs(level: number, input: string): void {
+    if (this.level() >= level) return;
+    const decl = level === READS_VOLATILE ? "VOLATILE" : "STABLE or VOLATILE";
+    this.fail(
+      engineError(
+        "reading_sql_data_not_permitted",
+        `${this.who()} reads ${input}, which only a ${decl} registration may read`,
+      ),
+    );
+  }
+
+  // timeZoneOffset is the session time zone's offset from UTC, in seconds east, at the instant
+  // micros (microseconds since 1970-01-01 00:00:00 UTC, a timestamptz's value), as jed reads it to
+  // render a timestamptz. It charges one timezone unit, as a built-in's session-zone lookup does.
+  // Only a stable or volatile function may read it: from any other registration it throws SQLSTATE
+  // 38004.
+  timeZoneOffset(micros: bigint): number {
+    this.needs(READS_STABLE, "the session time zone");
+    this.charge(COSTS.timezone);
+    return offsetAtRef(this.exec!.session.timeZone, floorDivBig(micros, 1_000_000n)).utoff;
+  }
+
+  // collation is the name of the call's input collation: the collation its collatable (text)
+  // arguments derive, "C" when they derive none, and "" when no argument is collatable. Arguments of
+  // two different implicit collations throw SQLSTATE 42P22, as a comparison of them does. Only a
+  // stable or volatile function may read it: from any other registration it throws SQLSTATE 38004.
+  collation(): string {
+    this.needs(READS_STABLE, "the input collation");
+    const c = this.coll;
+    if (c === null) return "";
+    if (c.indeterminate) {
+      this.fail(
+        engineError(
+          "indeterminate_collation",
+          "could not determine which collation to use for string comparison",
+        ).hinted(INDETERMINATE_COLLATION),
+      );
+    }
+    return c.name;
+  }
+
+  // transactionTime is the transaction clock, in microseconds since 1970-01-01 00:00:00 UTC: the
+  // instant now() returns, read from the environment's clock source once per transaction. Only a
+  // stable or volatile function may read it: from any other registration it throws SQLSTATE 38004.
+  transactionTime(): bigint {
+    this.needs(READS_STABLE, "the transaction clock");
+    const exec = this.exec!;
+    const rng = this.rng ?? exec.session.statementRng();
+    if (this.speculative && !rng.tx.resolved) this.abandon();
+    return rng.transactionClockMicros(exec.session.environment);
+  }
+
+  // randomFill fills buf from the environment's random source, the source uuidv4 draws from, so a
+  // seeded source makes the call reproducible. Only a volatile function may read it: from any other
+  // registration it throws SQLSTATE 38004.
+  randomFill(buf: Uint8Array): void {
+    this.needs(READS_VOLATILE, "the random source");
+    if (this.speculative) this.abandon();
+    try {
+      this.exec!.session.environment.randomSource().fill(buf);
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+}
+
+// sizeCharge is a size-scaled function's argument charge (extensibility.md §9 design (b)): its
+// declared units per byte times the arguments' payload bytes (memory.md §3's payload, the measure
+// scalar_byte charges), saturating at the i64 maximum. A NULL argument has no payload.
+export function sizeCharge(perByte: bigint, args: readonly Value[]): bigint {
+  let bytes = 0;
+  for (let i = 0; i < args.length; i++) bytes += payloadBytes(args[i]!);
+  if (perByte === 0n || bytes === 0) return 0n;
+  const n = perByte * BigInt(bytes);
+  return n > I64_MAX ? I64_MAX : n;
+}

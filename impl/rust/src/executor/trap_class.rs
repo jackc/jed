@@ -322,7 +322,7 @@ mod host_planner_facts_tests {
                     "f",
                     i64(),
                     ScalarType::Int64,
-                    Box::new(|a: &[Value]| -> crate::Result<Value> { Ok(a[0].clone()) }),
+                    Box::new(|_ctx, a: &[Value]| -> crate::Result<Value> { Ok(a[0].clone()) }),
                 ),
             ),
             (
@@ -332,7 +332,10 @@ mod host_planner_facts_tests {
                     i64(),
                     ScalarType::Int64,
                     Box::new(
-                        |a: &[Vec<Value>], out: &mut Vec<Value>| -> crate::Result<()> {
+                        |_ctx: &mut crate::HostContext<'_>,
+                         a: &[Vec<Value>],
+                         out: &mut Vec<Value>|
+                         -> crate::Result<()> {
                             out.extend(a[0].iter().cloned());
                             Ok(())
                         },
@@ -345,7 +348,11 @@ mod host_planner_facts_tests {
                     "f",
                     i64(),
                     ScalarType::Int64,
-                    Box::new(|_: &[crate::extension::Lane<'_>], _: &mut _| Ok(())),
+                    Box::new(
+                        |_: &mut crate::HostContext<'_>,
+                         _: &[crate::extension::Lane<'_>],
+                         _: &mut _| Ok(()),
+                    ),
                 ),
             ),
         ]

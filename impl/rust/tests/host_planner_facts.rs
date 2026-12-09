@@ -42,7 +42,11 @@ fn declared_traps_moves_a_conjunct() {
             name,
             vec![ScalarType::Int64],
             ScalarType::Int64,
-            Box::new(|a: &[Value]| -> jed::Result<Value> { Ok(a[0].clone()) }),
+            Box::new(
+                |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+                    Ok(a[0].clone())
+                },
+            ),
         )
         .volatility(v)
     };

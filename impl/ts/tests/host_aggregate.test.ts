@@ -15,6 +15,7 @@ import {
   type Environment,
   EnvironmentBuilder,
   type HostAggregateSpec,
+  type HostContext,
   HostLaneError,
 } from "../src/lib.ts";
 import type { Session } from "../src/shared.ts";
@@ -58,7 +59,7 @@ function sumSqRow(name: string): HostAggregateSpec {
     state: "i64",
     result: "i64",
     initial: intValue(0n),
-    step: (state, args) => {
+    step: (_ctx, state, args) => {
       const x = intOf(args[0]!);
       if (x === 9999n) throw new EngineError("invalid_parameter_value", "step refuses 9999");
       return intValue(intOf(state) + x * x);
@@ -74,7 +75,7 @@ function sumSqLane(name: string): HostAggregateSpec {
     state: "i64",
     result: "i64",
     initial: intValue(0n),
-    laneStep: (state, args) => {
+    laneStep: (_ctx, state, args) => {
       const lane = args[0] as BigInt64Array;
       if (lane.length !== 1) throw new Error(`lane of ${lane.length} rows`);
       const x = lane[0]!;
@@ -93,9 +94,9 @@ function aggEnv(...aggs: HostAggregateSpec[]): Environment {
 }
 
 test("host aggregate registration errors", () => {
-  const step = (state: Value): Value => state;
-  const laneStep = (state: Value): Value => state;
-  const final = (state: Value): Value => state;
+  const step = (_ctx: HostContext, state: Value): Value => state;
+  const laneStep = (_ctx: HostContext, state: Value): Value => state;
+  const final = (_ctx: HostContext, state: Value): Value => state;
   const base = { args: ["i64"], state: "i64", result: "i64", step };
   const cases: [string, HostAggregateSpec, string][] = [
     ["unknown arg type", { ...base, name: "a", args: ["nope"] }, "42704"],
@@ -148,7 +149,12 @@ test("host aggregate registration errors", () => {
   b.registerAggregate({ name: "agg", args: ["text"], state: "text", result: "text", step });
 
   // 42723 both ways between host functions and host aggregates.
-  const fn = { name: "both", argTypes: ["i64"], result: "i64", kernel: (a: Value[]) => a[0]! };
+  const fn = {
+    name: "both",
+    argTypes: ["i64"],
+    result: "i64",
+    kernel: (_ctx: HostContext, a: Value[]) => a[0]!,
+  };
   const textAgg = { name: "both", args: ["text"], state: "text", result: "text", step };
   const b1 = new EnvironmentBuilder().registerFunction(fn);
   assert.equal(
@@ -163,7 +169,7 @@ test("host aggregate registration errors", () => {
 });
 
 test("host aggregate flags are recorded", () => {
-  const step = (state: Value): Value => state;
+  const step = (_ctx: HostContext, state: Value): Value => state;
   const env = aggEnv(
     { name: "plain_agg", args: ["i64"], state: "i64", result: "i64", step },
     {
@@ -231,12 +237,12 @@ test("a spilled host aggregate matches the resident one", () => {
     state: "text",
     result: "text",
     initial: textValue(""),
-    step: (state, args) => {
+    step: (_ctx, state, args) => {
       const x = intOf(args[0]!);
       if (x < 0n) return nullValue();
       return textValue(`${(state as { text: string }).text},${x}`);
     },
-    final: (state) => textValue(`[${(state as { text: string }).text}]`),
+    final: (_ctx, state) => textValue(`[${(state as { text: string }).text}]`),
     orderDependent: true,
   };
   const firstAgg: HostAggregateSpec = {
@@ -244,7 +250,7 @@ test("a spilled host aggregate matches the resident one", () => {
     args: ["i64"],
     state: "i64",
     result: "i64",
-    step: (state, args) => {
+    step: (_ctx, state, args) => {
       const x = intOf(args[0]!);
       if (x < 0n) return nullValue();
       return intValue(intOf(state) + x);

@@ -415,7 +415,7 @@ pub(crate) fn geo_hash_golden_function() -> jed::HostFunction {
         "geo_hash",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(|args: &[Value]| {
+        Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| {
             let Value::Int(a) = &args[0] else {
                 unreachable!("strict + resolved i64 arg")
             };

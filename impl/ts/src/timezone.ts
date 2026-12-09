@@ -32,7 +32,7 @@ function corruptErr(msg: string): Error {
   return engineError("data_corrupted", msg);
 }
 
-function floorDivBig(a: bigint, b: bigint): bigint {
+export function floorDivBig(a: bigint, b: bigint): bigint {
   let q = a / b;
   if (a % b !== 0n && a < 0n !== b < 0n) q -= 1n;
   return q;

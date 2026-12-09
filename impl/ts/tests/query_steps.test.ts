@@ -304,7 +304,7 @@ test("message cancellation reaches resident operators before their first output 
     argTypes: ["i64"],
     result: "i64",
     volatility: "volatile",
-    kernel(args) {
+    kernel(_ctx, args) {
       visits++;
       return args[0]!;
     },
@@ -468,7 +468,7 @@ test("async page suspension invokes each projected host function exactly once", 
     argTypes: ["i64"],
     result: "i64",
     volatility: "volatile",
-    kernel(args) {
+    kernel(_ctx, args) {
       const arg = args[0]!;
       assert.equal(arg.kind, "int");
       if (arg.kind !== "int") throw new Error("integer argument required");

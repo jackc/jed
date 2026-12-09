@@ -26,7 +26,11 @@ fn answer(n: i64) -> HostFunction {
         "answer",
         Vec::<ScalarType>::new(),
         ScalarType::Int64,
-        Box::new(move |_: &[Value]| -> jed::Result<Value> { Ok(Value::Int(n)) }),
+        Box::new(
+            move |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
+                Ok(Value::Int(n))
+            },
+        ),
     )
 }
 
@@ -174,7 +178,11 @@ fn to_builder_shares_contents_and_changes_only_what_it_is_told() {
             "answer2",
             Vec::<ScalarType>::new(),
             ScalarType::Int64,
-            Box::new(|_: &[Value]| -> jed::Result<Value> { Ok(Value::Int(2)) }),
+            Box::new(
+                |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
+                    Ok(Value::Int(2))
+                },
+            ),
         ))
         .unwrap()
         .build();

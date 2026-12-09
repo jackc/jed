@@ -196,7 +196,7 @@ fn cancel_during_next_with_executor_barrier() {
             "cancel_gate",
             vec![ScalarType::Int32],
             ScalarType::Int32,
-            Box::new(move |args| {
+            Box::new(move |_ctx, args| {
                 if first.swap(false, Ordering::Relaxed) {
                     g.wait();
                     g.wait();

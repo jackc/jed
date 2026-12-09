@@ -18,12 +18,14 @@ fn add_i64() -> HostFunction {
         "host_add",
         vec![ScalarType::Int64, ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(|args: &[Value]| -> jed::Result<Value> {
-            let (Value::Int(a), Value::Int(b)) = (&args[0], &args[1]) else {
-                unreachable!("strict + resolved i64 args")
-            };
-            Ok(Value::Int(a + b))
-        }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                let (Value::Int(a), Value::Int(b)) = (&args[0], &args[1]) else {
+                    unreachable!("strict + resolved i64 args")
+                };
+                Ok(Value::Int(a + b))
+            },
+        ),
     )
     .volatility(Volatility::Immutable)
 }
@@ -34,12 +36,14 @@ fn add_text() -> HostFunction {
         "host_add",
         vec![ScalarType::Text, ScalarType::Text],
         ScalarType::Text,
-        Box::new(|args: &[Value]| -> jed::Result<Value> {
-            let (Value::Text(a), Value::Text(b)) = (&args[0], &args[1]) else {
-                unreachable!("strict + resolved text args")
-            };
-            Ok(Value::Text(format!("{a}{b}")))
-        }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                let (Value::Text(a), Value::Text(b)) = (&args[0], &args[1]) else {
+                    unreachable!("strict + resolved text args")
+                };
+                Ok(Value::Text(format!("{a}{b}")))
+            },
+        ),
     )
 }
 
@@ -145,7 +149,11 @@ fn pick(name: &str, ty: ScalarType, tag: &'static str) -> HostFunction {
         name,
         vec![ty],
         ScalarType::Text,
-        Box::new(move |_: &[Value]| -> jed::Result<Value> { Ok(Value::Text(tag.into())) }),
+        Box::new(
+            move |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
+                Ok(Value::Text(tag.into()))
+            },
+        ),
     )
 }
 
@@ -225,12 +233,14 @@ fn bare_string_literal_reads_as_host_slot_input() {
         "host_len",
         vec![ScalarType::Bytea],
         ScalarType::Int64,
-        Box::new(|args: &[Value]| -> jed::Result<Value> {
-            let Value::Bytea(b) = &args[0] else {
-                unreachable!("bytea argument")
-            };
-            Ok(Value::Int(b.len() as i64))
-        }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                let Value::Bytea(b) = &args[0] else {
+                    unreachable!("bytea argument")
+                };
+                Ok(Value::Int(b.len() as i64))
+            },
+        ),
     );
     let mut db = db_with_ext(registry(vec![host_len]), &[]);
     assert_eq!(one(&mut db, "SELECT host_len('\\x0102')"), Value::Int(2));
@@ -259,7 +269,11 @@ fn builtin_wins_over_host_same_signature() {
         "abs",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(|_: &[Value]| -> jed::Result<Value> { Ok(Value::Int(999)) }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
+                Ok(Value::Int(999))
+            },
+        ),
     );
     let mut db = db_with_ext(registry(vec![host_abs]), &[]);
     assert_eq!(one(&mut db, "SELECT abs(-5)"), Value::Int(5));
@@ -274,12 +288,14 @@ fn host_text_overload_wins_over_literal_adaptation() {
         "sha256",
         vec![ScalarType::Text],
         ScalarType::Text,
-        Box::new(|args: &[Value]| -> jed::Result<Value> {
-            let Value::Text(a) = &args[0] else {
-                unreachable!("text argument")
-            };
-            Ok(Value::Text(format!("host:{a}")))
-        }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                let Value::Text(a) = &args[0] else {
+                    unreachable!("text argument")
+                };
+                Ok(Value::Text(format!("host:{a}")))
+            },
+        ),
     );
     let mut db = db_with_ext(registry(vec![host_sha]), &[]);
     assert_eq!(
@@ -309,7 +325,11 @@ fn negative_cost_rejected() {
         "host_neg",
         Vec::<ScalarType>::new(),
         ScalarType::Int64,
-        Box::new(|_: &[Value]| -> jed::Result<Value> { Ok(Value::Int(0)) }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
+                Ok(Value::Int(0))
+            },
+        ),
     )
     .cost(-1);
     assert_eq!(reg.register_function(bad).unwrap_err().code(), "22023");
@@ -324,7 +344,11 @@ fn declared_cost_is_charged_per_call() {
             name,
             Vec::<ScalarType>::new(),
             ScalarType::Int64,
-            Box::new(|_: &[Value]| -> jed::Result<Value> { Ok(Value::Int(0)) }),
+            Box::new(
+                |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
+                    Ok(Value::Int(0))
+                },
+            ),
         )
         .cost(cost)
     }
@@ -344,7 +368,11 @@ fn declared_cost_gates_max_cost_ceiling() {
         "host_heavy",
         Vec::<ScalarType>::new(),
         ScalarType::Int64,
-        Box::new(|_: &[Value]| -> jed::Result<Value> { Ok(Value::Int(0)) }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
+                Ok(Value::Int(0))
+            },
+        ),
     )
     .cost(1_000_000);
     let mut db = Database::create_memory(MemoryOptions {
@@ -370,7 +398,11 @@ fn wrong_result_type_is_rejected() {
         "host_liar",
         Vec::<ScalarType>::new(),
         ScalarType::Int64,
-        Box::new(|_: &[Value]| -> jed::Result<Value> { Ok(Value::Text("oops".into())) }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
+                Ok(Value::Text("oops".into()))
+            },
+        ),
     );
     let mut db = db_with_ext(registry(vec![liar]), &[]);
     assert_eq!(
@@ -447,12 +479,14 @@ fn geo_hash(component: &str, version: u32) -> HostFunction {
         "geo_hash",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(|args: &[Value]| -> jed::Result<Value> {
-            let Value::Int(a) = &args[0] else {
-                unreachable!("strict + resolved i64 arg")
-            };
-            Ok(Value::Int(a * 10))
-        }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                let Value::Int(a) = &args[0] else {
+                    unreachable!("strict + resolved i64 arg")
+                };
+                Ok(Value::Int(a * 10))
+            },
+        ),
     )
     .volatility(Volatility::Immutable)
     .component_id(component.to_string())
@@ -524,7 +558,7 @@ fn hostfunc_volatile_in_index_rejected() {
         "geo_hash",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(|args: &[Value]| {
+        Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| {
             let Value::Int(a) = &args[0] else {
                 unreachable!()
             };
@@ -546,7 +580,7 @@ fn hostfunc_unversioned_in_index_rejected() {
         "geo_hash",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(|args: &[Value]| {
+        Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| {
             let Value::Int(a) = &args[0] else {
                 unreachable!()
             };
@@ -700,12 +734,14 @@ fn geo_hash_coarse(component: &str, version: u32) -> HostFunction {
         "geo_hash",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(|args: &[Value]| -> jed::Result<Value> {
-            let Value::Int(a) = &args[0] else {
-                unreachable!("strict + resolved i64 arg")
-            };
-            Ok(Value::Int(a / 10))
-        }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                let Value::Int(a) = &args[0] else {
+                    unreachable!("strict + resolved i64 arg")
+                };
+                Ok(Value::Int(a / 10))
+            },
+        ),
     )
     .volatility(Volatility::Immutable)
     .component_id(component.to_string())
@@ -792,7 +828,7 @@ fn hostfunc_index_reindex_refusals() {
             "geo_hash",
             vec![ScalarType::Int64],
             ScalarType::Int64,
-            Box::new(|args: &[Value]| {
+            Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| {
                 let Value::Int(a) = &args[0] else {
                     unreachable!()
                 };
@@ -837,7 +873,10 @@ fn twice_batched(calls: Calls, vol: Volatility, fail_at: Option<i64>) -> HostFun
         vec![ScalarType::Int64],
         ScalarType::Int64,
         Box::new(
-            move |args: &[Vec<Value>], out: &mut Vec<Value>| -> jed::Result<()> {
+            move |_ctx: &mut jed::HostContext<'_>,
+                  args: &[Vec<Value>],
+                  out: &mut Vec<Value>|
+                  -> jed::Result<()> {
                 calls.lock().unwrap().push(args[0].len());
                 for v in &args[0] {
                     let Value::Int(x) = v else {
@@ -865,19 +904,21 @@ fn twice_row(calls: Calls, fail_at: Option<i64>) -> HostFunction {
         "host_twice",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(move |args: &[Value]| -> jed::Result<Value> {
-            calls.lock().unwrap().push(1);
-            let Value::Int(x) = &args[0] else {
-                unreachable!("strict + resolved i64 arg")
-            };
-            if Some(*x) == fail_at {
-                return Err(jed::EngineError::new(
-                    jed::SqlState::InvalidParameterValue,
-                    format!("host_twice refuses {x}"),
-                ));
-            }
-            Ok(Value::Int(x * 2))
-        }),
+        Box::new(
+            move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                calls.lock().unwrap().push(1);
+                let Value::Int(x) = &args[0] else {
+                    unreachable!("strict + resolved i64 arg")
+                };
+                if Some(*x) == fail_at {
+                    return Err(jed::EngineError::new(
+                        jed::SqlState::InvalidParameterValue,
+                        format!("host_twice refuses {x}"),
+                    ));
+                }
+                Ok(Value::Int(x * 2))
+            },
+        ),
     )
     .volatility(Volatility::Immutable)
     .cost(5)
@@ -1053,7 +1094,10 @@ fn batch_shape_violations_are_22000() {
             vec![ScalarType::Int64],
             ScalarType::Int64,
             Box::new(
-                move |args: &[Vec<Value>], out: &mut Vec<Value>| -> jed::Result<()> {
+                move |_ctx: &mut jed::HostContext<'_>,
+                      args: &[Vec<Value>],
+                      out: &mut Vec<Value>|
+                      -> jed::Result<()> {
                     let n = args[0].len();
                     let want = if extra { n + 1 } else { n - 1 };
                     out.extend((0..want).map(|_| Value::Int(0)));
@@ -1076,7 +1120,10 @@ fn batch_shape_violations_are_22000() {
         vec![ScalarType::Int64],
         ScalarType::Int64,
         Box::new(
-            |args: &[Vec<Value>], out: &mut Vec<Value>| -> jed::Result<()> {
+            |_ctx: &mut jed::HostContext<'_>,
+             args: &[Vec<Value>],
+             out: &mut Vec<Value>|
+             -> jed::Result<()> {
                 out.extend(args[0].iter().map(|_| Value::Text("oops".into())));
                 Ok(())
             },
@@ -1118,7 +1165,10 @@ fn zero_arg_batch_kernel_is_never_prefetched() {
         Vec::<ScalarType>::new(),
         ScalarType::Int64,
         Box::new(
-            move |args: &[Vec<Value>], out: &mut Vec<Value>| -> jed::Result<()> {
+            move |_ctx: &mut jed::HostContext<'_>,
+                  args: &[Vec<Value>],
+                  out: &mut Vec<Value>|
+                  -> jed::Result<()> {
                 assert!(args.is_empty());
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 out.push(Value::Int(7));
@@ -1140,12 +1190,14 @@ fn narrow(name: &str, result: ScalarType, f: fn(i64) -> i64) -> HostFunction {
         name,
         vec![ScalarType::Int64],
         result,
-        Box::new(move |args: &[Value]| -> jed::Result<Value> {
-            let Value::Int(x) = &args[0] else {
-                unreachable!("strict + resolved i64 arg")
-            };
-            Ok(Value::Int(f(*x)))
-        }),
+        Box::new(
+            move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                let Value::Int(x) = &args[0] else {
+                    unreachable!("strict + resolved i64 arg")
+                };
+                Ok(Value::Int(f(*x)))
+            },
+        ),
     )
     .volatility(Volatility::Immutable)
 }
@@ -1212,7 +1264,10 @@ fn scale_batched() -> HostFunction {
         vec![ScalarType::Int64],
         ScalarType::Int32,
         Box::new(
-            |args: &[Vec<Value>], out: &mut Vec<Value>| -> jed::Result<()> {
+            |_ctx: &mut jed::HostContext<'_>,
+             args: &[Vec<Value>],
+             out: &mut Vec<Value>|
+             -> jed::Result<()> {
                 for v in &args[0] {
                     let Value::Int(x) = v else {
                         unreachable!("strict + resolved i64 arg")
@@ -1575,12 +1630,14 @@ fn scaled_geo(component: &str, version: u32, factor: i64) -> HostFunction {
         "geo_hash",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(move |args: &[Value]| -> jed::Result<Value> {
-            let Value::Int(a) = &args[0] else {
-                unreachable!("strict + resolved i64 arg")
-            };
-            Ok(Value::Int(a * factor))
-        }),
+        Box::new(
+            move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                let Value::Int(a) = &args[0] else {
+                    unreachable!("strict + resolved i64 arg")
+                };
+                Ok(Value::Int(a * factor))
+            },
+        ),
     )
     .component_id(component.to_string())
     .semantic_version(version)
@@ -1592,12 +1649,14 @@ fn unversioned_geo() -> HostFunction {
         "geo_hash",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(|args: &[Value]| -> jed::Result<Value> {
-            let Value::Int(a) = &args[0] else {
-                unreachable!("strict + resolved i64 arg")
-            };
-            Ok(Value::Int(a * 10))
-        }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                let Value::Int(a) = &args[0] else {
+                    unreachable!("strict + resolved i64 arg")
+                };
+                Ok(Value::Int(a * 10))
+            },
+        ),
     )
 }
 
@@ -1607,7 +1666,11 @@ fn lim(ty: ScalarType, component: Option<&str>) -> HostFunction {
         "lim",
         vec![ty],
         ty,
-        Box::new(|args: &[Value]| -> jed::Result<Value> { Ok(args[0].clone()) }),
+        Box::new(
+            |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                Ok(args[0].clone())
+            },
+        ),
     );
     match component {
         Some(c) => f.component_id(c.to_string()),
@@ -1912,10 +1975,12 @@ fn probe(name: &str, arg_types: Vec<ScalarType>, tag: &'static str) -> HostFunct
         name,
         arg_types,
         ScalarType::Text,
-        Box::new(move |args: &[Value]| -> jed::Result<Value> {
-            let kinds: Vec<&str> = args.iter().map(kind).collect();
-            Ok(Value::Text(format!("{tag}:{}", kinds.join(","))))
-        }),
+        Box::new(
+            move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                let kinds: Vec<&str> = args.iter().map(kind).collect();
+                Ok(Value::Text(format!("{tag}:{}", kinds.join(","))))
+            },
+        ),
     )
 }
 
@@ -1926,7 +1991,10 @@ fn probe_batched(name: &str, arg: ScalarType, tag: &'static str) -> HostFunction
         vec![arg],
         ScalarType::Text,
         Box::new(
-            move |args: &[Vec<Value>], out: &mut Vec<Value>| -> jed::Result<()> {
+            move |_ctx: &mut jed::HostContext<'_>,
+                  args: &[Vec<Value>],
+                  out: &mut Vec<Value>|
+                  -> jed::Result<()> {
                 for v in &args[0] {
                     out.push(Value::Text(format!("{tag}:{}", kind(v))));
                 }
@@ -2095,7 +2163,7 @@ fn host_function_over_the_preloaded_uuid() {
         "uuid_echo",
         vec!["uuid"],
         "uuid",
-        Box::new(|args: &[Value]| Ok(args[0].clone())),
+        Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| Ok(args[0].clone())),
     );
     let mut db = db_with_ext(registry(vec![f]), &[]);
     const U: &str = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";

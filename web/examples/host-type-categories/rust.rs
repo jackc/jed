@@ -26,7 +26,7 @@ fn main() -> jed::Result<()> {
         "slug_text",
         vec!["slug"],
         "text",
-        Box::new(|args: &[Value]| {
+        Box::new(|_ctx, args: &[Value]| {
             let body = args[0].host_body().unwrap_or_default();
             Ok(Value::Text(String::from_utf8_lossy(body).into_owned()))
         }),

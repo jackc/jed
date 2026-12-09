@@ -1,6 +1,6 @@
 // discount.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
-import { intValue, type EnvironmentBuilder } from 'jed-ts/browser/worker';
+import { intValue, textValue, type EnvironmentBuilder } from 'jed-ts/browser/worker';
 
 export function configure(builder: EnvironmentBuilder): void {
   // discount(cents, pct) -> the price after a whole-percent discount. STRICT — a NULL argument
@@ -18,7 +18,7 @@ export function configure(builder: EnvironmentBuilder): void {
     preservesEquality: true, // equal inputs ⇒ equal outputs
     componentId: 'com.example/discount', // a stable identity for index-backing
     semanticVersion: 1, // bump when a formula change would invalidate stored index keys
-    kernel: (args) => {
+    kernel: (_ctx, args) => {
       // strict + resolved (i64, i64), so both args are non-null ints
       const cents = args[0] as { kind: 'int'; int: bigint };
       const pct = args[1] as { kind: 'int'; int: bigint };
@@ -35,11 +35,29 @@ export function configure(builder: EnvironmentBuilder): void {
     argTypes: ['i64'],
     result: 'i64',
     volatility: 'immutable',
-    batchKernel: (args, out) => {
+    batchKernel: (_ctx, args, out) => {
       for (const v of args[0]) {
         const cents = (v as { kind: 'int'; int: bigint }).int;
         out.push(intValue(cents + (cents * 8n) / 100n));
       }
+    }
+  });
+
+  // shout(text) -> the text upper-cased, metering its own work through the call context every kernel
+  // receives first: one unit per 64 bytes against the statement's cost ceiling (54P01 past it), and
+  // the result's size reserved against maxScalarBytes (54P04) before it is built. Each throws an
+  // EngineError, which the kernel lets propagate.
+  builder.registerFunction({
+    name: 'shout',
+    argTypes: ['text'],
+    result: 'text',
+    volatility: 'immutable',
+    kernel: (ctx, args) => {
+      const s = (args[0] as { kind: 'text'; text: string }).text;
+      const bytes = BigInt(new TextEncoder().encode(s).length);
+      ctx.charge(bytes / 64n + 1n);
+      ctx.reserveScalar(bytes);
+      return textValue(s.toUpperCase());
     }
   });
 }

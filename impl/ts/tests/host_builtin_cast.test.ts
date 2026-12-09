@@ -50,7 +50,7 @@ function boolToDecimal(componentId: string, semanticVersion: number): HostFuncti
     name: "bool_to_decimal",
     argTypes: ["bool"],
     result: "decimal",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       const v = a[0]!;
       return decimalValue(Decimal.fromBigInt(v.kind === "bool" && v.value ? 1n : 0n));
     },
@@ -66,7 +66,7 @@ function i16ToBool(): HostFunctionSpec {
     name: "i16_to_bool",
     argTypes: ["i16"],
     result: "bool",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       const v = a[0]!;
       return boolValue(v.kind === "int" && v.int !== 0n);
     },
@@ -111,7 +111,7 @@ function stateOf(fn: () => unknown): string {
 
 test("registering a cast between built-in types: errors and their order", () => {
   const b = Environment.builder();
-  const ident = (a: Value[]): Value => a[0]!;
+  const ident = (_ctx: unknown, a: Value[]): Value => a[0]!;
   for (const [name, arg, result] of [
     ["i16_i32", "i16", "i32"],
     ["bool_dec", "bool", "decimal"],
@@ -281,7 +281,7 @@ test("a bare literal in a store is typed as the store types it", () => {
       name: "i64_to_bool",
       argTypes: ["i64"],
       result: "bool",
-      kernel: (a) => {
+      kernel: (_ctx, a) => {
         const v = a[0]!;
         return boolValue(v.kind === "int" && v.int !== 0n);
       },
@@ -560,7 +560,7 @@ test("a host function, operator or aggregate over the json types", () => {
       name: "jb_plus",
       argTypes: ["jsonb", "i64"],
       result: "i64",
-      kernel: (a) => {
+      kernel: (_ctx, a) => {
         const j = a[0]!;
         const n = a[1]!;
         const len = j.kind === "jsonb" && j.node.kind === "array" ? j.node.elements.length : 0;
@@ -575,7 +575,7 @@ test("a host function, operator or aggregate over the json types", () => {
     args: ["jsonb"],
     state: "i64",
     result: "i64",
-    step: (st) => intValue((st.kind === "int" ? st.int : 0n) + 1n),
+    step: (_ctx, st) => intValue((st.kind === "int" ? st.int : 0n) + 1n),
     initial: intValue(0n),
   });
   const s = createMemoryDatabase({ environment: b.build() }).session();

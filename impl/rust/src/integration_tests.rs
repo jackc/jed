@@ -139,6 +139,8 @@ mod host_aggregate;
 mod host_batch_sites;
 #[path = "../tests/host_builtin_cast.rs"]
 mod host_builtin_cast;
+#[path = "../tests/host_context.rs"]
+mod host_context;
 #[path = "../tests/host_functions.rs"]
 mod host_functions;
 #[path = "../tests/host_json_input.rs"]

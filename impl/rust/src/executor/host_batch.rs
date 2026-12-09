@@ -33,6 +33,9 @@ struct Slot {
     /// prefetch can evaluate them without reaching back into the plan.
     id: usize,
     args: Vec<RExpr>,
+    /// The call node's NULL handling and input collation (extensibility.md §4.2.4).
+    strict: bool,
+    coll: Option<HostInputColl>,
     /// The site row index of `outcomes[0]`.
     base: Cell<usize>,
     /// How many chunk rows the prefetch settled: the whole chunk, or through the row the kernel
@@ -49,6 +52,13 @@ struct Slot {
     out: RefCell<Vec<Value>>,
     /// A lane kernel's argument and output lanes, reused from chunk to chunk as `cols` is.
     lanes: RefCell<crate::extension::LaneScratch>,
+    /// Per chunk row: its size-scaled argument charge (`HostFunction::size_charge`), measured when
+    /// the function declares one, so replay charges it without re-evaluating the arguments.
+    sizes: RefCell<Vec<i64>>,
+    /// Set once a prefetch's kernel used its context in a way that must happen at replay's point (a
+    /// charge, a reservation, a failure — extensibility.md §4.2.4 "Speculation"): the chunk is
+    /// discarded and every later row of the site calls the kernel batch-of-one.
+    disabled: Cell<bool>,
 }
 
 /// The prefetched host-function outcomes of one evaluation site (extensibility.md §4.2.1).
@@ -137,7 +147,13 @@ fn unfetched(a: &RExpr, row: &[Value], env: &EvalEnv) -> bool {
 /// arithmetic, comparison).
 fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<Slot>) {
     match e {
-        RExpr::HostFunc { id, args, .. } => {
+        RExpr::HostFunc {
+            id,
+            args,
+            strict,
+            coll,
+            ..
+        } => {
             // A zero-argument call is never prefetched: its kernel receives no columns, so it could
             // not learn the batch's row count.
             if ext.function(*id).batchable()
@@ -148,6 +164,8 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
                     node: e as *const RExpr as usize,
                     id: *id,
                     args: args.iter().map(clone_trivial).collect(),
+                    strict: *strict,
+                    coll: coll.as_deref().cloned(),
                     base: Cell::new(0),
                     valid: Cell::new(0),
                     values: RefCell::new(Vec::new()),
@@ -155,6 +173,8 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
                     cols: RefCell::new(args.iter().map(|_| Vec::new()).collect()),
                     out: RefCell::new(Vec::new()),
                     lanes: RefCell::new(crate::extension::LaneScratch::new()),
+                    sizes: RefCell::new(Vec::new()),
+                    disabled: Cell::new(false),
                 });
             }
         }
@@ -214,9 +234,12 @@ impl HostBatch {
     ) {
         self.row.set(i);
         for slot in &self.slots {
+            if slot.disabled.get() {
+                continue;
+            }
             let base = slot.base.get();
             if i < base || i >= base + slot.valid.get() {
-                prefetch(slot, i, row_at, end, env, meter.headroom());
+                prefetch(slot, i, row_at, end, env, meter);
             }
         }
     }
@@ -238,32 +261,40 @@ impl HostBatch {
         }
     }
 
-    /// The prefetched outcome of call node `node` for the current row, or `None` when the batch
-    /// cannot answer it (the caller then calls the kernel for this row alone).
-    pub(crate) fn take(&self, node: &RExpr) -> Option<Result<Value>> {
+    /// The prefetched outcome of call node `node` for the current row, with the row's size-scaled
+    /// argument charge, or `None` when the batch cannot answer it (the caller then calls the kernel
+    /// for this row alone).
+    pub(crate) fn take(&self, node: &RExpr) -> Option<(Result<Value>, i64)> {
         let addr = node as *const RExpr as usize;
         let slot = self.slots.iter().find(|s| s.node == addr)?;
+        if slot.disabled.get() {
+            return None;
+        }
         let i = self.row.get().checked_sub(slot.base.get())?;
+        let size = || slot.sizes.borrow().get(i).copied().unwrap_or(0);
         if let Some(v) = slot.values.borrow_mut().get_mut(i)?.take() {
-            return Some(Ok(v));
+            return Some((Ok(v), size()));
         }
         let mut error = slot.error.borrow_mut();
         match &*error {
-            Some((row, _)) if *row == i => error.take().map(|(_, e)| Err(e)),
+            Some((row, _)) if *row == i => error.take().map(|(_, e)| (Err(e), size())),
             _ => None,
         }
     }
 }
 
-/// Prefetch one slot's chunk starting at site row `start` (`row_at(k)` is site row `k`).
+/// Prefetch one slot's chunk starting at site row `start` (`row_at(k)` is site row `k`). The kernel
+/// runs under a speculative context whose cancellation check reads `meter`; a call that uses the
+/// context otherwise disables the slot (`Slot::disabled`).
 fn prefetch<'r>(
     slot: &Slot,
     start: usize,
     row_at: &dyn Fn(usize) -> &'r [Value],
     end: usize,
     env: &EvalEnv,
-    headroom: Option<i64>,
+    meter: &Meter,
 ) {
+    let headroom = meter.headroom();
     let hf = env.exec.session.env.functions().function(slot.id);
     let mut n = (end - start).min(HOST_BATCH_ROWS);
     // Every replayed row charges at least the declared cost, so the kernel never runs on more rows
@@ -279,11 +310,16 @@ fn prefetch<'r>(
     let mut values = slot.values.borrow_mut();
     values.clear();
     values.resize_with(n, || None);
-    // Gather the argument columns over the chunk rows whose arguments are all non-NULL and fetched,
-    // evaluating straight into the columns (a rejected row's partial values are truncated away);
-    // `members` maps each batch row back to its chunk row.
+    // Gather the argument columns over the chunk rows whose arguments are all fetched, and non-NULL
+    // for a strict call, evaluating straight into the columns (a rejected row's partial values are
+    // truncated away); `members` maps each batch row back to its chunk row.
     let mut cols = slot.cols.borrow_mut();
     let mut members = Vec::with_capacity(n);
+    let mut sizes = slot.sizes.borrow_mut();
+    sizes.clear();
+    if hf.per_byte > 0 {
+        sizes.resize(n, 0);
+    }
     let mut scratch = Meter::with_limit(0);
     'rows: for k in 0..n {
         let row = row_at(start + k);
@@ -293,7 +329,8 @@ fn prefetch<'r>(
                 None
             } else {
                 match a.eval(row, env, &mut scratch) {
-                    Ok(Value::Null) | Err(_) => None,
+                    Ok(Value::Null) if slot.strict => None,
+                    Err(_) => None,
                     Ok(v) => Some(v),
                 }
             };
@@ -307,15 +344,39 @@ fn prefetch<'r>(
                 }
             }
         }
+        if hf.per_byte > 0 {
+            let bytes = cols.iter().fold(0i64, |acc, col| {
+                acc.saturating_add(crate::memsize::payload_bytes(&col[len]))
+            });
+            sizes[k] = hf.per_byte.saturating_mul(bytes);
+        }
         members.push(k);
     }
+    drop(sizes);
     if members.is_empty() {
         return;
     }
     let mut out = slot.out.borrow_mut();
-    let error = hf.call_batch_into(&cols, members.len(), &mut out, &mut slot.lanes.borrow_mut());
+    let mut ctx =
+        HostContext::speculative(hf, env.exec, Some(env.rng), Some(meter), slot.coll.as_ref());
+    let error = hf.call_batch_into(
+        &mut ctx,
+        &cols,
+        members.len(),
+        &mut out,
+        &mut slot.lanes.borrow_mut(),
+    );
     for col in cols.iter_mut() {
         col.clear();
+    }
+    if ctx.abandoned() {
+        // The kernel charged, reserved or failed through its context: those must happen at
+        // replay's point, so the chunk is dropped and the site calls the kernel row by row.
+        out.clear();
+        slot.disabled.set(true);
+        values.clear();
+        slot.valid.set(0);
+        return;
     }
     let answered = out.len();
     for (k, v) in members.iter().zip(out.drain(..)) {
@@ -373,9 +434,11 @@ impl RowWindow {
 /// The prefetch of one registered cast's function over a run of values in hand — a per-value cast
 /// loop (extensibility.md §4.2.1): the loop replays its per-value charge, guard and result check
 /// unchanged and takes each value's kernel outcome from the run's current chunk. A single-row kernel
-/// or a volatile function is never prefetched: each value is then a batch-of-one call. Owned by one
-/// loop; never shared.
+/// or a volatile function is never prefetched: each value is then a batch-of-one call, as is every
+/// value after a prefetch whose kernel used its context (extensibility.md §4.2.4 "Speculation").
+/// Owned by one loop; never shared.
 pub(crate) struct HostValueRun<'r> {
+    exec: &'r Engine,
     registry: &'r crate::extension::ExtensionRegistry,
     id: usize,
     batchable: bool,
@@ -395,9 +458,12 @@ pub(crate) struct HostValueRun<'r> {
 }
 
 impl<'r> HostValueRun<'r> {
-    /// A run of host function `id` (a registered cast's).
-    pub(crate) fn new(registry: &'r crate::extension::ExtensionRegistry, id: usize) -> Self {
+    /// A run of host function `id` (a registered cast's), whose kernels' contexts read the session
+    /// of `exec`.
+    pub(crate) fn new(exec: &'r Engine, id: usize) -> Self {
+        let registry = exec.session.env.functions();
         HostValueRun {
+            exec,
             registry,
             id,
             batchable: registry.function(id).batchable(),
@@ -411,28 +477,41 @@ impl<'r> HostValueRun<'r> {
         }
     }
 
+    /// A batch-of-one call of the function for value `v` under a context on `meter`, its result
+    /// checked.
+    fn call_one(&self, v: Value, meter: &mut Meter) -> Result<Value> {
+        let hf = self.registry.function(self.id);
+        let mut one = [v];
+        let mut ctx = HostContext::for_func(hf, Some(self.exec), None, Some(meter), None);
+        let out = hf.call_one(&mut ctx, &mut one)?;
+        self.registry.checked_result(self.id, out)
+    }
+
     /// The function's checked result for value `k` (`v`, non-NULL, moved out of the run by the
-    /// loop) of a run of `n` values, where `at(j)` reads value `j` (`j > k`; a NULL is skipped). A
-    /// metered loop passes its meter, which caps a chunk at the values its headroom could pay the
-    /// declared cost for, plus the one that trips it; an unmetered loop passes `None`.
+    /// loop) of a run of `n` values, where `at(j)` reads value `j` (`j > k`; a NULL is skipped). The
+    /// loop passes its meter, whose headroom caps a chunk at the values it could pay the declared
+    /// cost for, plus the one that trips it, when `capped` is set; the kernel's context charges it
+    /// either way.
     pub(crate) fn call(
         &mut self,
         k: usize,
         n: usize,
         v: Value,
         at: impl Fn(usize) -> Value,
-        meter: Option<&Meter>,
+        meter: &mut Meter,
+        capped: bool,
     ) -> Result<Value> {
-        let hf = self.registry.function(self.id);
         if !self.batchable {
-            let mut one = [v];
-            let out = hf.call_one(&mut one)?;
-            return self.registry.checked_result(self.id, out);
+            return self.call_one(v, meter);
         }
         let mut v = Some(v);
         if k < self.base || k >= self.base + self.valid {
             let first = v.take().expect("not yet moved");
-            self.prefetch(k, n, first, &at, meter);
+            if let Some(first) = self.prefetch(k, n, first, &at, meter, capped) {
+                // The prefetch was abandoned: this value and every later one is a batch-of-one
+                // call.
+                return self.call_one(first, meter);
+            }
         }
         match self.member[k - self.base] {
             Some(m) if m < self.out.len() => {
@@ -444,26 +523,26 @@ impl<'r> HostValueRun<'r> {
             }
             // Unreachable for a non-NULL value inside the settled chunk (a chunk prefetched at `k`
             // always answers it); answer it alone to be safe.
-            _ => {
-                let mut one = [v.unwrap_or_else(|| at(k))];
-                let out = hf.call_one(&mut one)?;
-                self.registry.checked_result(self.id, out)
-            }
+            _ => self.call_one(v.unwrap_or_else(|| at(k)), meter),
         }
     }
 
-    /// Call the kernel once over the non-NULL values of the chunk starting at value `start` (`v`).
+    /// Call the kernel once over the non-NULL values of the chunk starting at value `start` (`v`),
+    /// under a speculative context. A call that uses the context abandons the prefetch instead: the
+    /// run is then no longer batchable, and `v` is handed back for its own call.
     fn prefetch(
         &mut self,
         start: usize,
         n: usize,
         v: Value,
         at: &impl Fn(usize) -> Value,
-        meter: Option<&Meter>,
-    ) {
+        meter: &Meter,
+        capped: bool,
+    ) -> Option<Value> {
         let hf = self.registry.function(self.id);
         let mut size = (n - start).min(HOST_BATCH_ROWS);
-        if let Some(h) = meter.and_then(Meter::headroom)
+        if capped
+            && let Some(h) = meter.headroom()
             && hf.cost > 0
         {
             size = size.min((h.max(0) / hf.cost) as usize + 1);
@@ -487,7 +566,15 @@ impl<'r> HostValueRun<'r> {
             col.push(x);
         }
         let rows = col.len();
-        self.error = hf.call_batch_into(&self.col, rows, &mut self.out, &mut self.lanes);
+        let mut ctx = HostContext::speculative(hf, self.exec, None, Some(meter), None);
+        self.error = hf.call_batch_into(&mut ctx, &self.col, rows, &mut self.out, &mut self.lanes);
+        if ctx.abandoned() {
+            self.batchable = false;
+            self.error = None;
+            self.out.clear();
+            self.valid = 0;
+            return Some(std::mem::take(&mut self.col[0]).swap_remove(0));
+        }
         self.col[0].clear();
         if self.error.is_some() {
             let failed = self.out.len();
@@ -495,6 +582,7 @@ impl<'r> HostValueRun<'r> {
                 self.valid = k + 1;
             }
         }
+        None
     }
 }
 

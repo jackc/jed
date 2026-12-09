@@ -186,7 +186,7 @@ test("direct row iteration and close do not evaluate or charge another row", () 
     argTypes: ["i64"],
     result: "i64",
     volatility: "volatile",
-    kernel(args) {
+    kernel(_ctx, args) {
       const arg = args[0]!;
       if (arg.kind !== "int") throw new Error("integer argument required");
       calls.push(arg.int);

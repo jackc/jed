@@ -42,6 +42,8 @@ const host: RExpr = {
   trap: "may",
   cost: 1n,
   operator: null,
+  strict: true,
+  coll: null,
 };
 
 function fixture() {

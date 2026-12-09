@@ -131,6 +131,9 @@ pub use executor::{
     CollationInfo, DEFAULT_MAX_SQL_LENGTH, DEFAULT_MAX_TEMP_STORAGE_BYTES, DEFAULT_PAGE_SIZE,
     DEFAULT_TEMP_BUFFERS, ScriptSummary, SessionOptions, TxStatus,
 };
+// The host kernel call context (spec/design/extensibility.md §4.2.4): every host kernel's first
+// parameter.
+pub use executor::HostContext;
 // The environment (spec/design/environment.md) — every input from outside the engine except storage:
 // loaded Unicode and time-zone data, host functions, and the random and clock sources. A host builds
 // one and hands it to `create_memory`/`create`/`open` via `MemoryOptions`/`OpenOptions`.
@@ -1084,6 +1087,9 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "host.json_args",
     // A host registration behaves as jed's own (builtin-registration.md §7 step 0).
     "host.registration_consistency",
+    // The host kernel context, non-strict registration and size-scaled cost
+    // (builtin-registration.md §3.2 items 1–2, §3.1 item 3).
+    "host.kernel_context",
     "func.local_clock",
     "grammar.datetime_typmod_zone_literal",
     // interval ± interval → interval and unary minus (interval.md §5).

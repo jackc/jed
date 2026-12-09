@@ -32,7 +32,7 @@ function operatorSlotEnv(): Environment {
       name: fn,
       argTypes: [src],
       result: dst,
-      kernel: (a) => {
+      kernel: (_ctx, a) => {
         const v = a[0]!;
         const n = v.kind === "host" && v.int !== undefined ? v.int : 0n;
         return dst === "text" ? textValue(n.toString()) : intValue(n);

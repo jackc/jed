@@ -148,7 +148,7 @@ fn bench_environment() -> BoxResult<Environment> {
                 "bench_mix_row",
                 vec![ScalarType::Int32],
                 ScalarType::Int64,
-                Box::new(|args: &[Value]| Ok(mix(&args[0]))),
+                Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| Ok(mix(&args[0]))),
             )
             .volatility(Volatility::Immutable),
         )
@@ -158,10 +158,12 @@ fn bench_environment() -> BoxResult<Environment> {
                 "bench_mix_batch",
                 vec![ScalarType::Int32],
                 ScalarType::Int64,
-                Box::new(|args: &[Vec<Value>], out: &mut Vec<Value>| {
-                    out.extend(args[0].iter().map(mix));
-                    Ok(())
-                }),
+                Box::new(
+                    |_ctx: &mut jed::HostContext<'_>, args: &[Vec<Value>], out: &mut Vec<Value>| {
+                        out.extend(args[0].iter().map(mix));
+                        Ok(())
+                    },
+                ),
             )
             .volatility(Volatility::Immutable),
         )
@@ -171,12 +173,14 @@ fn bench_environment() -> BoxResult<Environment> {
                 "bench_mix_lane",
                 vec![ScalarType::Int32],
                 ScalarType::Int64,
-                Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
-                    for (o, &x) in out.as_i64().iter_mut().zip(args[0].as_i32()) {
-                        *o = i64::from(x) * 2654435761 % 1000003;
-                    }
-                    Ok(())
-                }),
+                Box::new(
+                    |_ctx: &mut jed::HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                        for (o, &x) in out.as_i64().iter_mut().zip(args[0].as_i32()) {
+                            *o = i64::from(x) * 2654435761 % 1000003;
+                        }
+                        Ok(())
+                    },
+                ),
             )
             .volatility(Volatility::Immutable),
         )
@@ -186,7 +190,9 @@ fn bench_environment() -> BoxResult<Environment> {
                 "bench_value_row",
                 vec![ScalarType::Int32],
                 "bench_value",
-                Box::new(move |args: &[Value]| Ok(bench_value(&value_row, &args[0]))),
+                Box::new(move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| {
+                    Ok(bench_value(&value_row, &args[0]))
+                }),
             )
             .volatility(Volatility::Immutable),
         )
@@ -196,10 +202,14 @@ fn bench_environment() -> BoxResult<Environment> {
                 "bench_value_batch",
                 vec![ScalarType::Int32],
                 "bench_value",
-                Box::new(move |args: &[Vec<Value>], out: &mut Vec<Value>| {
-                    out.extend(args[0].iter().map(|v| bench_value(&value_batch, v)));
-                    Ok(())
-                }),
+                Box::new(
+                    move |_ctx: &mut jed::HostContext<'_>,
+                          args: &[Vec<Value>],
+                          out: &mut Vec<Value>| {
+                        out.extend(args[0].iter().map(|v| bench_value(&value_batch, v)));
+                        Ok(())
+                    },
+                ),
             )
             .volatility(Volatility::Immutable),
         )

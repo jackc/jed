@@ -1,7 +1,7 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: decided (2026-12-09); steps 0, 1a, 1b and 2a and §3.4 item 8 built (2026-12-09; steps
-> 1b and 2a in the Go core, Rust and TypeScript following), the rest not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> **Status: decided (2026-12-09); steps 0, 1a, 1b and 2a and §3.4 item 8 built (2026-12-09), the
+> rest not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -163,7 +163,7 @@ so.
    as fixed slots too (extensibility.md §16 defers them). Gates about 60% of the dedicated
    resolvers. L.
 3. **NULL handling.** A non-strict flag (the catalog's `null = none`, `detects`, `kleene`,
-   `null_safe`): the kernel then sees NULL arguments. S. *Built (step 2a, Go):*
+   `null_safe`): the kernel then sees NULL arguments. S. *Built (step 2a):*
    `HostFunction.WithStrict(false)`; a row or batch kernel receives the NULL value, a lane kernel
    its class's zero and the lane's NULL mask; a registered cast and a host aggregate's step stay
    strict (extensibility.md §4.2, §4.2.4).
@@ -204,7 +204,7 @@ so.
    statement-level side effects and resolve-time dependency notes as engine kernels, which a host
    may name (D3). Built-in kernels already read all of these. The
    context is one pointer per call (once per batch for batch and lane kernels), reused per
-   statement, so no core allocates per call. M–L. *Built (step 2a, Go;
+   statement, so no core allocates per call. M–L. *Built (step 2a;
    [extensibility.md §4.2.4](extensibility.md)):* `*HostContext` first in every host kernel —
    `Charge`, `ReserveScalar`, `CheckCancel`, `TimeZoneOffset`, `Collation`, `TransactionTime`,
    `RandomFill`; an undeclared read is `38004 reading_sql_data_not_permitted`, gated by volatility
@@ -213,7 +213,7 @@ so.
    output is accounted by the operator holding it), and a host aggregate, which declares no
    volatility, reads no session input.
 2. **A size-scaled cost declaration** for kernels that do not call `charge`: a cost as a function
-   of argument byte sizes (extensibility.md §9's design (b)). S–M. *Built (step 2a, Go):*
+   of argument byte sizes (extensibility.md §9's design (b)). S–M. *Built (step 2a):*
    `HostFunction.WithSizeCost(perByte)`, `perByte × Σ` argument payload bytes, charged after the
    arguments and guarded before the kernel; the estimator counts the static cost only, as it
    counts a built-in's size extras without value-size facts.
@@ -683,12 +683,12 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    one step here that changes corpus costs. Split in two: **1a** (§3.3 items 1 and 3, §3.5 item 1:
    declared `traps` and `preserves_equality`, D7's fold rule) is *built 2026-12-09*; **1b** (§3.3
    items 4–6: discard safety and the lanes, estimator facts, commutator and negator) is *built
-   2026-12-09* in the Go core, with the set-returning function's cardinality deferred to step 4.
+   2026-12-09*, with the set-returning function's cardinality deferred to step 4.
 2. **Kernel context, NULL handling and the engine-kernel catalog** (§3.2 items 1–2 and 5; §3.1
    item 3), with D3 and D4. The first named kernels are the ones a host type of an existing layout
    class can reuse (the integer arithmetic, the text functions). Split in two: **2a** (§3.2 items
    1–2, §3.1 item 3, D4: the kernel context, non-strict registration, size-scaled cost) is *built
-   2026-12-09* in the Go core (corpus `types/host_context_jed.test`, capability
+   2026-12-09* (corpus `types/host_context_jed.test`, capability
    `host.kernel_context`); **2b** (§3.2 item 5, D3: the engine-kernel catalog) is not built.
 3. **Signature language** (§3.1 items 1–5; §3.2 items 3–4): family, polymorphic and container
    slots, result rules, named parameters, defaults, `VARIADIC`, prepare hooks.

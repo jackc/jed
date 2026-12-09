@@ -8,6 +8,7 @@ import { cancellationCheckpoint } from "./cancel.ts";
 import type { Meter } from "./cost.ts";
 import { type EngineError, engineError } from "./errors.ts";
 import { coerceSigArg, valueMatchesResult } from "./extension.ts";
+import { HostContext } from "./host_context.ts";
 import { readHostJsonValue } from "./store.ts";
 import {
   HostLaneError,
@@ -41,25 +42,27 @@ import { isHandResolvedName } from "./host_resolve.ts";
 import { canonicalName, inRange } from "./types.ts";
 import { byteaValue, type Value } from "./value.ts";
 
-// HostAggregateStep folds one row into a host aggregate's state and returns the new state. `state` is
-// never NULL; `args` holds one value per declared argument, already converted to the declared types
+// HostAggregateStep folds one row into a host aggregate's state and returns the new state. `ctx` is the
+// call's context (HostContext); an aggregate declares no volatility, so it may charge, reserve and
+// check cancellation but reads no session input. `state` is never NULL; `args` holds one value per declared argument, already converted to the declared types
 // and never NULL (a row with a NULL argument is skipped without a call, as PostgreSQL skips it for a
 // strict transition function). Returning NULL makes the state NULL for the rest of the group: no later
-// row is stepped. A throw fails the statement. `args` is valid only during the call: the engine reuses
-// its storage, so the step must not keep the array.
-export type HostAggregateStep = (state: Value, args: Value[]) => Value;
+// row is stepped. A throw fails the statement. `ctx` and `args` are valid only during the call: the
+// engine reuses their storage, so the step must not keep them.
+export type HostAggregateStep = (ctx: HostContext, state: Value, args: Value[]) => Value;
 
 // HostAggregateLaneStep folds a run of rows into a host aggregate's state, in row order, and returns
-// the state after the last. `args` holds one Lane per declared argument, each with the same row count
+// the state after the last. `ctx` is the call's context, as for HostAggregateStep. `args` holds one Lane per declared argument, each with the same row count
 // n ≥ 1 and no NULL. Folding a run in one call or in several must give the same state; the engine
 // currently passes runs of one row. Returning NULL ends the fold, as a HostAggregateStep returning
 // NULL does. To fail at row i, throw `new HostLaneError(i, cause)`: the statement fails at that row.
 // Any other throw fails at the run's first row. `args` are valid only during the call.
-export type HostAggregateLaneStep = (state: Value, args: Lane[]) => Value;
+export type HostAggregateLaneStep = (ctx: HostContext, state: Value, args: Lane[]) => Value;
 
 // HostAggregateFinal computes a host aggregate's result from its final state, which is never NULL (a
-// NULL state gives a NULL result without a call). A throw fails the statement.
-export type HostAggregateFinal = (state: Value) => Value;
+// NULL state gives a NULL result without a call). `ctx` is the call's context, as for
+// HostAggregateStep. A throw fails the statement.
+export type HostAggregateFinal = (ctx: HostContext, state: Value) => Value;
 
 // The spec a host passes to EnvironmentBuilder.registerAggregate (extensibility.md §4.2.3), as
 // PostgreSQL's CREATE AGGREGATE with a strict transition function declares one. `args`, `state` and
@@ -118,6 +121,9 @@ export class HostAggEntry {
   // A lane step's reusable one-row columns and lanes.
   private readonly cols: Value[][];
   private readonly lanes = new HostLaneScratch();
+  // The call context every step and final is bound on (host_context.ts): a step runs to completion
+  // before the next, so one context per entry serves every call.
+  private readonly ctx = new HostContext();
 
   constructor(
     name: string,
@@ -205,7 +211,10 @@ export class HostAggEntry {
     if (st.cur === null) return;
     m.charge(this.cost);
     m.guard();
-    const next = this.callStep(coerceSigArg(this.state, st.cur), args);
+    const ctx = this.ctx;
+    ctx.bindAgg(this, m);
+    const next = this.callStep(ctx, coerceSigArg(this.state, st.cur), args);
+    ctx.throwUnreported();
     cancellationCheckpoint();
     const checked = checkSigValue(next, this.state, () =>
       engineError(
@@ -219,13 +228,13 @@ export class HostAggEntry {
   // callStep runs the step over one row: the row step, or the lane step over one-row lanes. A lane
   // step's HostLaneError at row 0 raises its cause; any other row, or one with no cause, breaks the
   // run's shape (22000).
-  private callStep(state: Value, args: Value[]): Value {
-    if (this.step !== null) return this.step(state, args);
+  private callStep(ctx: HostContext, state: Value, args: Value[]): Value {
+    if (this.step !== null) return this.step(ctx, state, args);
     const cols = this.cols;
     for (let j = 0; j < args.length; j++) cols[j]![0] = args[j]!;
     const lanes = this.lanes.lanes(this.laneArgs!, cols);
     try {
-      return this.laneStep!(state, lanes);
+      return this.laneStep!(ctx, state, lanes);
     } catch (e) {
       if (e instanceof HostLaneError) {
         if (e.row !== 0 || e.cause === undefined) {
@@ -241,11 +250,15 @@ export class HostAggEntry {
   }
 
   // finalize is the aggregate's result from its final state: NULL for a NULL state (no call), else
-  // final(state) checked against the result type, or the state.
-  finalize(state: Value | null): Value {
+  // final(state), called under a context on meter m (null where no meter is in reach), checked
+  // against the result type, or the state.
+  finalize(state: Value | null, m: Meter | null = null): Value {
     if (state === null) return { kind: "null" };
     if (this.final === null) return state;
-    const out = this.final(coerceSigArg(this.state, state));
+    const ctx = this.ctx;
+    ctx.bindAgg(this, m);
+    const out = this.final(ctx, coerceSigArg(this.state, state));
+    ctx.throwUnreported();
     return checkSigValue(out, this.result, () =>
       engineError(
         "data_exception",

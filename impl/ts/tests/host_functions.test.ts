@@ -38,7 +38,7 @@ const hostAdd: HostFunctionSpec = {
   name: "host_add",
   argTypes: ["i64", "i64"],
   result: "i64",
-  kernel: (args) => intValue(asInt(args[0]!) + asInt(args[1]!)),
+  kernel: (_ctx, args) => intValue(asInt(args[0]!) + asInt(args[1]!)),
   volatility: "immutable",
 };
 
@@ -47,7 +47,7 @@ const hostAddText: HostFunctionSpec = {
   name: "host_add",
   argTypes: ["text", "text"],
   result: "text",
-  kernel: (args) => textValue(asText(args[0]!) + asText(args[1]!)),
+  kernel: (_ctx, args) => textValue(asText(args[0]!) + asText(args[1]!)),
 };
 
 function regWith(...specs: HostFunctionSpec[]): Environment {
@@ -180,7 +180,7 @@ test("bare string literal reads as host slot input", () => {
       name: "host_len",
       argTypes: ["bytea"],
       result: "i64",
-      kernel: (args) => {
+      kernel: (_ctx, args) => {
         const a = args[0]!;
         if (a.kind !== "bytea") throw new Error("expected bytea arg");
         return intValue(BigInt(a.bytes.length));
@@ -224,7 +224,7 @@ test("a host text overload wins over literal adaptation", () => {
       name: "sha256",
       argTypes: ["text"],
       result: "text",
-      kernel: (args) => textValue(`host:${asText(args[0]!)}`),
+      kernel: (_ctx, args) => textValue(`host:${asText(args[0]!)}`),
     }),
   );
   assert.equal(asText(oneVal(s, "SELECT sha256('abc')")), "host:abc");
@@ -381,7 +381,7 @@ function geoHash(component: string, version: number): HostFunctionSpec {
     name: "geo_hash",
     argTypes: ["i64"],
     result: "i64",
-    kernel: (args) => intValue(asInt(args[0]!) * 10n),
+    kernel: (_ctx, args) => intValue(asInt(args[0]!) * 10n),
     volatility: "immutable",
     componentId: component,
     semanticVersion: version,
@@ -420,7 +420,7 @@ test("volatile host function in an index is rejected", () => {
     name: "geo_hash",
     argTypes: ["i64"],
     result: "i64",
-    kernel: (args) => intValue(asInt(args[0]!) * 10n),
+    kernel: (_ctx, args) => intValue(asInt(args[0]!) * 10n),
     componentId: "com.example/geo_hash", // volatile by default
   };
   const s = dbExt(regWith(volatileGeo), ["CREATE TABLE t (a i64)"]);
@@ -436,7 +436,7 @@ test("unversioned host function in an index is rejected", () => {
     name: "geo_hash",
     argTypes: ["i64"],
     result: "i64",
-    kernel: (args) => intValue(asInt(args[0]!) * 10n),
+    kernel: (_ctx, args) => intValue(asInt(args[0]!) * 10n),
     volatility: "immutable",
   };
   const s = dbExt(regWith(unversioned), ["CREATE TABLE t (a i64)"]);
@@ -539,7 +539,7 @@ function geoHashCoarse(component: string, version: number): HostFunctionSpec {
     name: "geo_hash",
     argTypes: ["i64"],
     result: "i64",
-    kernel: (args) => intValue(asInt(args[0]!) / 10n),
+    kernel: (_ctx, args) => intValue(asInt(args[0]!) / 10n),
     volatility: "immutable",
     componentId: component,
     semanticVersion: version,
@@ -616,7 +616,7 @@ test("host-dep index REINDEX refusals", () => {
       name: "geo_hash",
       argTypes: ["i64"],
       result: "i64",
-      kernel: (args) => intValue(asInt(args[0]!) * 10n),
+      kernel: (_ctx, args) => intValue(asInt(args[0]!) * 10n),
       componentId: "com.example/geo_hash",
       semanticVersion: 2,
     };
@@ -661,7 +661,7 @@ function twiceBatched(
     name: "host_twice",
     argTypes: ["i64"],
     result: "i64",
-    batchKernel: (args, out) => {
+    batchKernel: (_ctx, args, out) => {
       calls.push(args[0]!.length);
       for (const v of args[0]!) {
         const x = asInt(v);
@@ -681,7 +681,7 @@ function twiceRow(calls: number[], failAt: bigint | null): HostFunctionSpec {
     name: "host_twice",
     argTypes: ["i64"],
     result: "i64",
-    kernel: (args) => {
+    kernel: (_ctx, args) => {
       calls.push(1);
       const x = asInt(args[0]!);
       if (x === failAt) throw new EngineError("invalid_parameter_value", `host_twice refuses ${x}`);
@@ -835,7 +835,7 @@ test("batch shape violations are 22000", () => {
     name: "host_shape",
     argTypes: ["i64"],
     result: "i64",
-    batchKernel: (args, out) => {
+    batchKernel: (_ctx, args, out) => {
       const n = args[0]!.length;
       const want = extra ? n + 1 : n - 1;
       for (let i = 0; i < want; i++) out.push(intValue(0n));
@@ -856,7 +856,7 @@ test("batch shape violations are 22000", () => {
       name: "host_liar",
       argTypes: ["i64"],
       result: "i64",
-      batchKernel: (args, out) => {
+      batchKernel: (_ctx, args, out) => {
         for (const _ of args[0]!) out.push(textValue("oops"));
       },
       volatility: "immutable",
@@ -894,7 +894,7 @@ test("zero-argument batch kernel is never prefetched", () => {
     name: "host_seven",
     argTypes: [],
     result: "i64",
-    batchKernel: (args, out) => {
+    batchKernel: (_ctx, args, out) => {
       assert.equal(args.length, 0);
       calls++;
       out.push(intValue(7n));
@@ -921,7 +921,7 @@ test("exactly one of kernel and batchKernel is required", () => {
       r.registerFunction({
         ...base,
         kernel: () => intValue(0n),
-        batchKernel: (_args, out) => {
+        batchKernel: (_ctx, _args, out) => {
           out.push(intValue(0n));
         },
       }),
@@ -940,7 +940,7 @@ function hostNarrow(
     name,
     argTypes: ["i64"],
     result,
-    kernel: (args) => intValue(f(asInt(args[0]!))),
+    kernel: (_ctx, args) => intValue(f(asInt(args[0]!))),
     volatility: "immutable",
   };
 }
@@ -1005,7 +1005,7 @@ const scaleBatched: HostFunctionSpec = {
   name: "host_scale",
   argTypes: ["i64"],
   result: "i32",
-  batchKernel: (args, out) => {
+  batchKernel: (_ctx, args, out) => {
     for (const v of args[0]!) out.push(intValue(asInt(v) * 100_000_000n));
   },
   volatility: "immutable",
@@ -1295,7 +1295,7 @@ function scaledGeo(component: string, version: number, factor: bigint): HostFunc
     name: "geo_hash",
     argTypes: ["i64"],
     result: "i64",
-    kernel: (args) => intValue(asInt(args[0]!) * factor),
+    kernel: (_ctx, args) => intValue(asInt(args[0]!) * factor),
     componentId: component,
     semanticVersion: version,
   };
@@ -1307,7 +1307,7 @@ function unversionedGeo(): HostFunctionSpec {
     name: "geo_hash",
     argTypes: ["i64"],
     result: "i64",
-    kernel: (args) => intValue(asInt(args[0]!) * 10n),
+    kernel: (_ctx, args) => intValue(asInt(args[0]!) * 10n),
   };
 }
 
@@ -1461,14 +1461,14 @@ test("host function check alter type recollects", () => {
     name: "lim",
     argTypes: ["i32"],
     result: "i32",
-    kernel: (args) => intValue(asInt(args[0]!)),
+    kernel: (_ctx, args) => intValue(asInt(args[0]!)),
     componentId: "a/lim",
   };
   const lim64 = (): HostFunctionSpec => ({
     name: "lim",
     argTypes: ["i64"],
     result: "i64",
-    kernel: (args) => intValue(asInt(args[0]!)),
+    kernel: (_ctx, args) => intValue(asInt(args[0]!)),
     componentId: "b/lim",
   });
   const path = tmpFile("hostfunc_check_retype.jed");
@@ -1536,7 +1536,7 @@ test("host function check error precedes default", () => {
     name: "lim",
     argTypes: ["i64"],
     result: "i64",
-    kernel: (args) => intValue(asInt(args[0]!)),
+    kernel: (_ctx, args) => intValue(asInt(args[0]!)),
   };
   createFile(path, regWith(scaledGeo("com.example/geo_hash", 1, 10n), lim), [
     "CREATE TABLE t (id i64 PRIMARY KEY, a i64, b i64 DEFAULT lim(1), CHECK (geo_hash(a) < 100))",
@@ -1575,7 +1575,7 @@ function probe(name: string, argTypes: ScalarType[], tag: string): HostFunctionS
     name,
     argTypes,
     result: "text",
-    kernel: (args) => textValue(`${tag}:${args.map(kindOf).join(",")}`),
+    kernel: (_ctx, args) => textValue(`${tag}:${args.map(kindOf).join(",")}`),
   };
 }
 
@@ -1585,7 +1585,7 @@ function probeBatched(name: string, arg: ScalarType, tag: string): HostFunctionS
     name,
     argTypes: [arg],
     result: "text",
-    batchKernel: (args, out) => {
+    batchKernel: (_ctx, args, out) => {
       for (const v of args[0]!) out.push(textValue(`${tag}:${kindOf(v)}`));
     },
     volatility: "immutable",

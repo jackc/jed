@@ -18,13 +18,14 @@ import { Meter } from "./cost.ts";
 import { evalExpr } from "./eval.ts";
 import { EngineError } from "./errors.ts";
 import { runSync, type Steps } from "./execution.ts";
-import type { EvalEnv, RExpr } from "./executor.ts";
+import type { Engine, EvalEnv, RExpr } from "./executor.ts";
 import {
   checkHostResult,
   type HostBatchFailure,
   type HostFuncEntry,
   type HostFunctions,
 } from "./extension.ts";
+import { HostContext } from "./host_context.ts";
 import { HostLaneScratch } from "./host_lane.ts";
 import type { Row } from "./storage.ts";
 import type { Value } from "./value.ts";
@@ -63,6 +64,15 @@ type Slot = {
   rowVals: Value[];
   // A lane kernel's argument and output lanes, reused from chunk to chunk as cols is.
   lanes: HostLaneScratch;
+  // Each batch row's size-scaled argument charge (HostFuncEntry.sizeCharge), measured when the
+  // function declares one, so replay charges it without re-evaluating the arguments.
+  sizes: bigint[];
+  // The speculative call context the prefetch binds (host_context.ts).
+  ctx: HostContext;
+  // Set once a prefetch's kernel used its context in a way that must happen at replay's point (a
+  // charge, a reservation, a failure): the chunk is discarded and every later row of the site calls
+  // the kernel batch-of-one.
+  disabled: boolean;
 };
 
 // Whether `e` is free and cannot raise, so a prefetch may evaluate it without a meter: a column or
@@ -128,6 +138,9 @@ function collect(e: RExpr, registry: HostFunctions, out: Slot[]): void {
           cols: e.args.map((): Value[] => []),
           rowVals: new Array<Value>(e.args.length),
           lanes: new HostLaneScratch(),
+          sizes: [],
+          ctx: new HostContext(),
+          disabled: false,
         });
       }
       return;
@@ -175,8 +188,9 @@ export class HostBatch {
     this.row = i;
     const headroom = meter.headroom();
     for (const slot of this.slots) {
+      if (slot.disabled) continue;
       if (i < slot.base || i >= slot.base + slot.valid)
-        this.prefetch(slot, i, rows, end, env, headroom);
+        this.prefetch(slot, i, rows, end, env, meter, headroom);
     }
   }
 
@@ -192,34 +206,45 @@ export class HostBatch {
   }
 
   // The prefetched result of call node `node` for the current row, or undefined when the batch cannot
-  // answer it (the caller then calls the kernel for this row alone). The row the kernel reported
-  // failing throws its error here. An outcome is taken once.
-  take(node: RExpr): Value | undefined {
+  // answer it (the caller then calls the kernel for this row alone). A hit first charges the row's
+  // size-scaled argument cost, measured by the prefetch, on m and guards — where the batch-of-one
+  // call charges it, before its kernel. The row the kernel reported failing then throws its error
+  // here. An outcome is taken once.
+  take(node: RExpr, m: Meter): Value | undefined {
     for (const slot of this.slots) {
       if (slot.node !== node) continue;
+      if (slot.disabled) return undefined;
       const i = this.row - slot.base;
       if (i < 0 || i >= slot.valid) return undefined;
       const b = slot.member[i]!;
       if (b < 0) return undefined;
       slot.member[i] = -1;
-      if (b < slot.results.length) return slot.results[b];
-      if (b === slot.results.length && slot.failure !== null) throw slot.failure.error;
-      return undefined;
+      const settled = b < slot.results.length;
+      if (!settled && !(b === slot.results.length && slot.failure !== null)) return undefined;
+      if (b < slot.sizes.length) {
+        m.charge(slot.sizes[b]!);
+        m.guard();
+      }
+      if (settled) return slot.results[b];
+      throw slot.failure!.error;
     }
     return undefined;
   }
 
-  // Prefetch one slot's chunk starting at site row `start`.
+  // Prefetch one slot's chunk starting at site row `start`. The kernel runs under a speculative
+  // context on meter; a call that uses the context otherwise disables the slot (Slot.disabled).
   private prefetch(
     slot: Slot,
     start: number,
     rows: Row[],
     end: number,
     env: EvalEnv,
+    meter: Meter,
     headroom: bigint | undefined,
   ): void {
     const call = slot.node;
     const hf = this.registry.functionAt(call.id);
+    const strict = call.strict;
     let n = Math.min(end - start, HOST_BATCH_ROWS);
     // Every replayed row charges at least the declared cost, so the kernel never runs on more rows
     // than the remaining budget could pay for, plus the one that trips it (§4.2.1).
@@ -233,11 +258,13 @@ export class HostBatch {
     slot.results.length = 0;
     const member = slot.member;
     member.length = n;
-    // Gather the argument columns over the chunk rows whose arguments are all non-NULL and fetched;
-    // `member` maps each chunk row to its batch row.
+    // Gather the argument columns over the chunk rows whose arguments are all fetched, and non-NULL
+    // for a strict call; `member` maps each chunk row to its batch row.
     const cols = slot.cols;
     for (const col of cols) col.length = 0;
     const vals = slot.rowVals;
+    const sizes = slot.sizes;
+    sizes.length = 0;
     const scratch = new Meter();
     let batchRows = 0;
     for (let k = 0; k < n; k++) {
@@ -257,7 +284,7 @@ export class HostBatch {
           ok = false;
           break;
         }
-        if (v.kind === "null") {
+        if (strict && v.kind === "null") {
           ok = false;
           break;
         }
@@ -265,10 +292,21 @@ export class HostBatch {
       }
       if (!ok) continue;
       for (let j = 0; j < vals.length; j++) cols[j]!.push(vals[j]!);
+      if (hf.perByte > 0n) sizes.push(hf.sizeCharge(vals));
       member[k] = batchRows++;
     }
     if (batchRows === 0) return;
-    slot.failure = hf.callBatch(cols, batchRows, slot.results, slot.lanes);
+    slot.ctx.bindFunc(hf, env.exec, env.rng, meter, call.coll, true);
+    slot.failure = hf.callBatch(slot.ctx, cols, batchRows, slot.results, slot.lanes);
+    if (slot.ctx.abandoned) {
+      // The kernel charged, reserved or failed through its context: those must happen at replay's
+      // point, so the chunk is dropped and the site calls the kernel row by row.
+      slot.disabled = true;
+      slot.failure = null;
+      slot.results.length = 0;
+      slot.valid = 0;
+      return;
+    }
     if (slot.failure !== null) {
       // The chunk settles through the failing row: a later row starts a new chunk.
       const failing = slot.results.length;
@@ -440,6 +478,13 @@ export class HostRowWindow {
 // call. Owned by one loop; never shared.
 export class HostValueRun {
   private readonly hf: HostFuncEntry;
+  // The executing engine the kernels' contexts read the session from.
+  private readonly exec: Engine;
+  // The speculative context a prefetch binds (host_context.ts).
+  private readonly ctx = new HostContext();
+  // Set once a prefetch's kernel used its context in a way that must happen at the value's own call
+  // (Slot.disabled): every later value is a batch-of-one call.
+  private noBatch = false;
   // The chunk's first value and how many values it settled (all of them, or through the value the
   // kernel reported failing).
   private base = 0;
@@ -451,30 +496,50 @@ export class HostValueRun {
   private failure: HostBatchFailure | null = null;
   private readonly lanes = new HostLaneScratch();
 
-  constructor(hf: HostFuncEntry) {
+  constructor(hf: HostFuncEntry, exec: Engine) {
     this.hf = hf;
+    this.exec = exec;
+  }
+
+  // callOne answers value v with a batch-of-one call under a context on meter.
+  private callOne(v: Value, meter: Meter): Value {
+    const hf = this.hf;
+    const frame = hf.takeFrame();
+    frame.args[0] = v;
+    frame.ctx.bindFunc(hf, this.exec, this.exec.session.statementRng(), meter, null, false);
+    return checkHostResult(hf.result, hf.callFrame(frame));
   }
 
   // call returns the cast function's checked result for value k (non-NULL) of a run of n values,
-  // where at(j) reads value j. A metered loop passes its meter, which caps a chunk at the values its
-  // headroom could pay the declared cost for, plus the one that trips it; an unmetered loop passes
-  // null.
-  call(k: number, n: number, at: (j: number) => Value, meter: Meter | null): Value {
+  // where at(j) reads value j. The loop passes its meter, whose headroom caps a chunk at the values it
+  // could pay the declared cost for, plus the one that trips it, when capped is set; the kernel's
+  // context charges it either way.
+  call(k: number, n: number, at: (j: number) => Value, meter: Meter, capped: boolean): Value {
     const hf = this.hf;
-    if (!hf.batchable()) return checkHostResult(hf.result, hf.callOne(at(k)));
-    if (k < this.base || k >= this.base + this.valid) this.prefetch(k, n, at, meter);
+    if (!hf.batchable() || this.noBatch) return this.callOne(at(k), meter);
+    if (k < this.base || k >= this.base + this.valid) {
+      this.prefetch(k, n, at, meter, capped);
+      if (this.noBatch) return this.callOne(at(k), meter);
+    }
     const b = this.member[k - this.base]!;
     if (b >= 0 && b < this.results.length) return checkHostResult(hf.result, this.results[b]!);
     if (b === this.results.length && this.failure !== null) throw this.failure.error;
     // Unreachable for a non-NULL value inside the settled chunk; answer it alone to be safe.
-    return checkHostResult(hf.result, hf.callOne(at(k)));
+    return this.callOne(at(k), meter);
   }
 
-  // Call the kernel once over the non-NULL values of the chunk starting at value start.
-  private prefetch(start: number, n: number, at: (j: number) => Value, meter: Meter | null): void {
+  // Call the kernel once over the non-NULL values of the chunk starting at value start, under a
+  // speculative context; a call that uses the context sets noBatch instead.
+  private prefetch(
+    start: number,
+    n: number,
+    at: (j: number) => Value,
+    meter: Meter,
+    capped: boolean,
+  ): void {
     const hf = this.hf;
     let size = Math.min(n - start, HOST_BATCH_ROWS);
-    if (meter !== null && hf.cost > 0n) {
+    if (capped && hf.cost > 0n) {
       const headroom = meter.headroom();
       if (headroom !== undefined) {
         const payable = (headroom > 0n ? headroom : 0n) / hf.cost;
@@ -499,7 +564,16 @@ export class HostValueRun {
       col.push(v);
     }
     if (col.length === 0) return;
-    this.failure = hf.callBatch(this.col, col.length, this.results, this.lanes);
+    const ctx = this.ctx;
+    ctx.bindFunc(hf, this.exec, this.exec.session.statementRng(), meter, null, true);
+    this.failure = hf.callBatch(ctx, this.col, col.length, this.results, this.lanes);
+    if (ctx.abandoned) {
+      this.noBatch = true;
+      this.failure = null;
+      this.results.length = 0;
+      this.valid = 0;
+      return;
+    }
     if (this.failure !== null) {
       const failing = this.results.length;
       for (let k = 0; k < size; k++) {

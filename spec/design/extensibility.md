@@ -870,7 +870,7 @@ functions; polymorphic argument types; multi-row runs at the aggregate-operand s
 aggregates in the columnar aggregate lane; ordered-set and hypothetical-set host aggregates; a
 volatility declaration, so a step or final reads no session input through its context (§4.2.4).
 
-### 4.2.4 The kernel context, non-strict calls and size-scaled cost ([builtin-registration.md](builtin-registration.md) §3.2 items 1–2, §3.1 item 3, D4; step 2a, built in the Go core 2026-12-09, Rust and TypeScript following)
+### 4.2.4 The kernel context, non-strict calls and size-scaled cost ([builtin-registration.md](builtin-registration.md) §3.2 items 1–2, §3.1 item 3, D4; step 2a, built 2026-12-09)
 
 Every host kernel — a function's row, batch and lane kernels (and so a host operator's and a
 registered cast's), a host aggregate's row step, lane step and final — takes a **context** as its
@@ -952,8 +952,9 @@ batchable.
 | lane | the lane's value for the row is its class's zero (`0`, `false`, `0.0`, `n` zero bytes, empty), and the lane's NULL mask marks it: Go `Lane.Nulls` (`nil` when no row is NULL, else one `bool` per row) |
 
 A lane kernel's output has no NULL: a non-strict function that must return NULL registers a row or
-batch kernel. Rust and TypeScript carry the NULL mask in their own idiom (their lanes are an enum and
-typed arrays); the meaning — the zero value plus a per-row mask, absent when no row is NULL — is
+batch kernel. Rust and TypeScript carry the NULL mask in their own idiom — Rust
+`ctx.lane_nulls(j) -> Option<&[bool]>`, TypeScript a fourth kernel parameter `nulls`, one
+`Uint8Array | null` per argument (1 at a NULL row); the meaning — the zero value plus a per-row mask, absent when no row is NULL — is
 fixed. Every other rule (cost, checks, errors, the prefetch) is unchanged; a non-strict call is
 prefetched with its NULL rows.
 

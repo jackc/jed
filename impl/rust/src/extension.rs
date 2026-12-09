@@ -13,8 +13,11 @@
 //     function makes the dependent index unusable (skipped for reads, refused for writes), never a
 //     silent stale-key read. A function that is only ever used in ad-hoc queries needs neither
 //     `component_id` nor a bumped version.
-//   * STRICT — a NULL argument yields NULL without running the kernel, after every argument is
-//     evaluated (§4.2); the kernel never sees a NULL. Non-strict host functions are a follow-on.
+//   * STRICT by default — a NULL argument yields NULL without running the kernel, after every
+//     argument is evaluated (§4.2). A function declared `strict(false)` (PostgreSQL's CALLED ON NULL
+//     INPUT) receives NULL arguments (builtin-registration.md §3.1 item 3).
+//   * A CALL CONTEXT — every kernel takes a `&mut HostContext` first (executor/host_context.rs,
+//     builtin-registration.md §3.2 item 1, D4).
 //   * EXACT scalar signatures — `(name, [ScalarType]) → ScalarType`. Overload resolution matches the
 //     resolved argument scalar types exactly; no implicit promotion (a promotion/family-pattern
 //     signature is a follow-on). A built-in overload always wins over a host one (§4.2).
@@ -28,10 +31,13 @@
 // `volatility` is read by the planner (folding, index admission, plan-time constants, batch
 // prefetch); `traps` and `preserves_equality` by the safe-conjunct gate and body pushdown
 // (planner.md §3.2, §3.5; builtin-registration.md §3.3 item 1). `cost` IS enforced: a host function's declared static weight is charged per call
-// (cost.md §6 design (a)). extensibility.md §10's cross-core declaration and its taint are design
-// only, not built, so the API has no such declaration.
+// (cost.md §6 design (a)), plus a declared per-byte charge over the arguments' sizes (design (b),
+// `size_cost`), and a kernel may charge as it works through its context (design (c)).
+// extensibility.md §10's cross-core declaration and its taint are design only, not built, so the API
+// has no such declaration.
 
 use crate::error::{EngineError, Result, SqlState};
+use crate::executor::HostContext;
 use crate::host_type::{DeclaredType, HostTypeRegistry, SigType};
 use crate::types::ScalarType;
 use crate::value::Value;
@@ -51,23 +57,29 @@ pub enum Volatility {
 }
 
 /// A host scalar-function kernel: maps the evaluated argument values to a result value (or a raised
-/// [`EngineError`]). **Strict** — never invoked with a NULL argument (the engine short-circuits
-/// NULL→NULL, §4.2). `Send + Sync` so the environment rides the `Send + Sync` [`Database`](crate::Database)
-/// handle across threads exactly like the rest of the shared core. The argument slice is the
-/// engine's reusable storage, valid only during the call. A kernel returning a host type builds its
-/// result from a [`HostTypeHandle`](crate::HostTypeHandle), which resolves nothing per value.
-pub type HostKernel = Box<dyn Fn(&[Value]) -> Result<Value> + Send + Sync>;
+/// [`EngineError`]). The first parameter is the call's context ([`HostContext`]). A function is
+/// **strict** by default — never invoked with a NULL argument (the engine short-circuits NULL→NULL,
+/// §4.2); one declared [`strict(false)`](HostFunction::strict) receives NULL arguments as
+/// [`Value::Null`]. `Send + Sync` so the environment rides the `Send + Sync`
+/// [`Database`](crate::Database) handle across threads exactly like the rest of the shared core. The
+/// context and the argument slice are the engine's, valid only during the call. A kernel returning a
+/// host type builds its result from a [`HostTypeHandle`](crate::HostTypeHandle), which resolves
+/// nothing per value.
+pub type HostKernel = Box<dyn Fn(&mut HostContext<'_>, &[Value]) -> Result<Value> + Send + Sync>;
 
 /// A host **batch** kernel (extensibility.md §4.2.1) — the column-in → column-out ABI every host
-/// function is evaluated through. `args` is column-major: `args[j][i]` is argument `j` of row `i`; every
-/// column has the same length `n ≥ 1` and holds no NULL (strict — a row with a NULL argument is never
-/// sent). The kernel appends one result per row, in row order, to `out` (handed in empty). On `Err`,
+/// function is evaluated through. The first parameter is the call's context, one for the whole batch
+/// ([`HostContext`]). `args` is column-major: `args[j][i]` is argument `j` of row `i`; every column has
+/// the same length `n ≥ 1`. A strict function's columns hold no NULL (a row with a NULL argument is
+/// never sent); one declared [`strict(false)`](HostFunction::strict) receives its NULL arguments as
+/// [`Value::Null`] in the columns. The kernel appends one result per row, in row order, to `out` (handed in empty). On `Err`,
 /// the number of results it appended is the index of the failing row — the rows before it succeeded —
 /// so a batch raises for the same row a single-row call would. Must be the row-wise map of a scalar
 /// function: result `i` depends only on row `i`'s arguments. A zero-argument kernel (no columns) is
 /// always handed exactly one row. The columns and `out` are the engine's reusable storage, valid
 /// only during the call.
-pub type HostBatchKernel = Box<dyn Fn(&[Vec<Value>], &mut Vec<Value>) -> Result<()> + Send + Sync>;
+pub type HostBatchKernel =
+    Box<dyn Fn(&mut HostContext<'_>, &[Vec<Value>], &mut Vec<Value>) -> Result<()> + Send + Sync>;
 
 /// One argument of a [`HostLaneKernel`] (extensibility.md §4.2.1 "Lane kernels"): the argument's
 /// values for every row of the call, as a typed column with no per-value boxing. The variant follows
@@ -85,8 +97,11 @@ pub type HostBatchKernel = Box<dyn Fn(&[Vec<Value>], &mut Vec<Value>) -> Result<
 ///   `blob[ends[i-1] .. ends[i]]` with `ends[-1]` read as 0 — `text` and `bpchar` as UTF-8, a
 ///   `bytea`'s bytes, `json` and `jsonpath` as text, a varbytes host type's body.
 ///
-/// The `interval`, `decimal` and `jsonb` classes have no lane form. A lane borrows the engine's
-/// reusable storage, valid only during the call. The `as_*` accessors read a lane of a known class
+/// The `interval`, `decimal` and `jsonb` classes have no lane form. A strict function's lanes hold
+/// no NULL. For a function declared [`strict(false)`](HostFunction::strict), a NULL row holds its
+/// class's zero and is marked in the lane's NULL mask, which the kernel reads from its context
+/// ([`HostContext::lane_nulls`]). A lane borrows the engine's reusable storage, valid only during the
+/// call. The `as_*` accessors read a lane of a known class
 /// (an empty slice for a lane of another class), and [`row`](Lane::row) reads one row of a
 /// `bytes(n)` or `varbytes` lane.
 #[derive(Clone, Copy, Debug)]
@@ -323,15 +338,25 @@ impl std::error::Error for LaneError {}
 
 /// A host **lane** kernel (extensibility.md §4.2.1 "Lane kernels"): computes a host function's
 /// results for a batch of rows in one call, as [`HostBatchKernel`] does, over typed columns instead
-/// of [`Value`]s, so it can be written as a loop a compiler can optimize. `args` holds one [`Lane`]
-/// per declared argument, each with the same row count `n ≥ 1` and no NULL: a row with a NULL
-/// argument gets a NULL result without being sent. A zero-argument function is always given exactly
+/// of [`Value`]s, so it can be written as a loop a compiler can optimize. The first parameter is the
+/// call's context, one for the whole batch ([`HostContext`]). `args` holds one [`Lane`] per declared
+/// argument, each with the same row count `n ≥ 1`. A strict function's lanes hold no NULL: a row
+/// with a NULL argument gets a NULL result without being sent. A function declared
+/// [`strict(false)`](HostFunction::strict) receives its NULL rows as the class's zero, marked in the
+/// NULL mask [`HostContext::lane_nulls`] reads; its output has no NULL. A zero-argument function is always given exactly
 /// one row. The kernel writes row `i`'s result into element `i` of `out` and returns `Ok(())`, or
 /// fails at row `i` with `Err(LaneError { row: i, error })`: the rows before `i` stand and the
 /// statement fails at the same row a one-row-at-a-time call would. Result `i` must depend only on
 /// row `i`'s arguments.
-pub type HostLaneKernel =
-    Box<dyn Fn(&[Lane<'_>], &mut LaneOut<'_>) -> std::result::Result<(), LaneError> + Send + Sync>;
+pub type HostLaneKernel = Box<
+    dyn Fn(
+            &mut HostContext<'_>,
+            &[Lane<'_>],
+            &mut LaneOut<'_>,
+        ) -> std::result::Result<(), LaneError>
+        + Send
+        + Sync,
+>;
 
 /// One registered host scalar function (extensibility.md §4.2). Built with [`HostFunction::new`]
 /// (safe defaults: `Volatile`, unit cost) and refined with the builder setters.
@@ -356,6 +381,13 @@ pub struct HostFunction {
     /// [`preserves_equality`](Self::preserves_equality).
     pub(crate) traps: bool,
     pub(crate) preserves_equality: bool,
+    /// `strict` (default `true`) is PostgreSQL's RETURNS NULL ON NULL INPUT: a NULL argument gives
+    /// NULL without a call. `strict(false)` is CALLED ON NULL INPUT (builtin-registration.md §3.1
+    /// item 3).
+    pub(crate) strict: bool,
+    /// The declared size-scaled cost (extensibility.md §9 design (b)): units charged per payload byte
+    /// of the arguments, besides the static cost. `0` declares none.
+    pub(crate) per_byte: i64,
     /// The **component identity** (extensibility.md §7, step 4) — a stable string the host chooses
     /// (e.g. `"com.example.geo/geo_hash"`) that identifies this function's *implementation*
     /// independently of its SQL name. `None` (the default) is fine for an ad-hoc-query-only function;
@@ -422,8 +454,8 @@ pub(crate) fn call_scratch_addresses() -> (Vec<usize>, usize) {
 }
 
 impl HostFunction {
-    /// A host scalar function with a **single-row** kernel and safe defaults — `Volatile`, unit
-    /// cost, possibly trapping, not preserving equality. Refine with [`volatility`](Self::volatility) / [`cost`](Self::cost). A batch evaluation calls it once per
+    /// A host scalar function with a **single-row** kernel and safe defaults — `Volatile`, strict,
+    /// unit cost and no size-scaled cost, possibly trapping, not preserving equality. Refine with [`volatility`](Self::volatility) / [`cost`](Self::cost). A batch evaluation calls it once per
     /// row (§4.2.1); use [`batched`](Self::batched) to take a whole column per call instead.
     ///
     /// An argument or result type is a [`ScalarType`] or a type name ([`DeclaredType`]) — a host
@@ -483,6 +515,8 @@ impl HostFunction {
             cost: 1,
             traps: true,
             preserves_equality: false,
+            strict: true,
+            per_byte: 0,
             component_id: None,
             semantic_version: 0,
             kernel,
@@ -527,6 +561,28 @@ impl HostFunction {
         self
     }
 
+    /// Declare a cost that scales with the size of the arguments (default `0`, none): each call also
+    /// charges `per_byte` units for every byte of its arguments' values — a text's UTF-8 bytes, a
+    /// bytea's or a host type's body bytes, nothing for a fixed-width value or a NULL — as jed's own
+    /// kernels charge their input. The charge is made once the arguments are evaluated and is checked
+    /// against the cost ceiling before the kernel runs, so a call over a large value stops without
+    /// running it. Must be non-negative (`22023` at registration). A kernel can also charge as it
+    /// works, through [`HostContext::charge`].
+    pub fn size_cost(mut self, per_byte: i64) -> Self {
+        self.per_byte = per_byte;
+        self
+    }
+
+    /// Declare whether the function is strict (default `true`). A strict function, PostgreSQL's
+    /// RETURNS NULL ON NULL INPUT, returns NULL for a NULL argument without calling its kernel.
+    /// `strict(false)` is PostgreSQL's CALLED ON NULL INPUT: the kernel receives NULL arguments and
+    /// decides the result. A registered cast never calls its function for a NULL value, whatever it
+    /// declares: a NULL casts to NULL.
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+
     /// Declare the **component identity** (extensibility.md §7, step 4) — a stable string that names
     /// this function's implementation independently of its SQL name. Required to use the function in a
     /// persisted index expression (§8.1). Default `None`. The empty identity is reserved for jed's
@@ -553,19 +609,26 @@ impl HostFunction {
             && self.volatility != Volatility::Volatile
     }
 
-    /// Call the kernel for ONE row (`args` non-NULL, one per parameter) — the batch-of-one path of
-    /// every site that does not prefetch. The arguments are converted in place and, for a batch or
-    /// lane kernel, moved into a one-row batch built in this thread's reusable call storage
-    /// ([`CallScratch`]), so a call allocates nothing for its arguments, columns or result
-    /// (extensibility.md §4.2.1 "The call path's floor"). A batch or lane kernel is held to the same
-    /// shape rules as [`call_batch_into`](Self::call_batch_into). `args` is left holding NULLs or
-    /// the converted values.
-    pub(crate) fn call_one(&self, args: &mut [Value]) -> Result<Value> {
+    /// Call the kernel for ONE row (`args` one per parameter, non-NULL unless the function is
+    /// non-strict) under `ctx`, built by the caller — the batch-of-one path of every site that does
+    /// not prefetch. The arguments are converted in place and, for a batch or lane kernel, moved into
+    /// a one-row batch built in this thread's reusable call storage ([`CallScratch`]), so a call
+    /// allocates nothing for its arguments, columns or result (extensibility.md §4.2.1 "The call
+    /// path's floor"). A batch or lane kernel is held to the same shape rules as
+    /// [`call_batch_into`](Self::call_batch_into). A context method's failure the kernel did not
+    /// return fails the call. `args` is left holding NULLs or the converted values.
+    pub(crate) fn call_one(&self, ctx: &mut HostContext<'_>, args: &mut [Value]) -> Result<Value> {
         for (i, v) in args.iter_mut().enumerate() {
             *v = self.coerce_arg(i, std::mem::replace(v, Value::Null));
         }
         match &self.kernel {
-            Kernel::Row(k) => k(args),
+            Kernel::Row(k) => {
+                let v = k(ctx, args)?;
+                match ctx.unreported() {
+                    Some(e) => Err(e),
+                    None => Ok(v),
+                }
+            }
             Kernel::Batch(_) | Kernel::Lane(_) => {
                 // Taken (not borrowed) for the call: a kernel that re-enters the engine on this
                 // thread finds the slot empty and uses fresh storage, so no two live calls ever
@@ -577,8 +640,13 @@ impl HostFunction {
                 for (col, v) in sc.cols.iter_mut().zip(args.iter_mut()) {
                     col.push(std::mem::replace(v, Value::Null));
                 }
-                let error =
-                    self.call_batch_into(&sc.cols[..args.len()], 1, &mut sc.out, &mut sc.lanes);
+                let error = self.call_batch_into(
+                    ctx,
+                    &sc.cols[..args.len()],
+                    1,
+                    &mut sc.out,
+                    &mut sc.lanes,
+                );
                 let out = match error {
                     Some(e) => Err(e),
                     None => Ok(sc.out.pop().expect("a one-row batch yields one result")),
@@ -602,9 +670,12 @@ impl HostFunction {
     /// answering every row, fails at the first row (`out` is then emptied). Results are NOT
     /// type-checked here — the replay does that per row, so a type error surfaces at its own row. A
     /// lane kernel runs through `lanes`, the caller's reusable lane storage
-    /// ([`call_lanes`](Self::call_lanes)).
+    /// ([`call_lanes`](Self::call_lanes)). The kernel runs under `ctx`, built by the caller: a
+    /// speculative prefetch's when `n > 1` (whose abandonment the caller checks), a one-row call's
+    /// otherwise, where a context method's failure the kernel did not return fails the row.
     pub(crate) fn call_batch_into(
         &self,
+        ctx: &mut HostContext<'_>,
         args: &[Vec<Value>],
         n: usize,
         out: &mut Vec<Value>,
@@ -628,19 +699,25 @@ impl HostFunction {
         } else {
             args
         };
-        let res = match &self.kernel {
-            Kernel::Batch(k) => k(args, out),
-            Kernel::Lane(k) => self.call_lanes(k, args, n, out, lanes),
+        let mut res = match &self.kernel {
+            Kernel::Batch(k) => k(ctx, args, out),
+            Kernel::Lane(k) => self.call_lanes(ctx, k, args, n, out, lanes),
             Kernel::Row(k) => (|| {
                 let mut row = Vec::with_capacity(args.len());
                 for i in 0..n {
                     row.clear();
                     row.extend(args.iter().map(|col| col[i].clone()));
-                    out.push(k(&row)?);
+                    out.push(k(ctx, &row)?);
                 }
                 Ok(())
             })(),
         };
+        if res.is_ok()
+            && let Some(failed) = ctx.unreported()
+        {
+            out.clear();
+            res = Err(failed);
+        }
         let got = out.len();
         if got > n || (got == n && res.is_err()) {
             out.clear();
@@ -665,13 +742,15 @@ impl HostFunction {
         )
     }
 
-    /// Run lane kernel `k` over `args` (column-major, `n ≥ 1` rows, no NULLs, already coerced)
-    /// through `ls`'s reusable lanes, appending the results to `out` with
-    /// [`call_batch_into`](Self::call_batch_into)'s prefix meaning: every row on success; the rows
-    /// before a [`LaneError`]'s `row`, then its error. A `row` outside `[0, n)` breaks the shape:
-    /// `22000` at the first row, as a batch kernel's shape error.
+    /// Run lane kernel `k` under `ctx` over `args` (column-major, `n ≥ 1` rows, already coerced;
+    /// NULLs only for a non-strict function, marked in the lanes' NULL masks) through `ls`'s reusable
+    /// lanes, appending the results to `out` with [`call_batch_into`](Self::call_batch_into)'s prefix
+    /// meaning: every row on success; the rows before a [`LaneError`]'s `row`, then its error. A
+    /// `row` outside `[0, n)` breaks the shape: `22000` at the first row, as a batch kernel's shape
+    /// error. A context method's failure the kernel did not return fails at the first row.
     fn call_lanes(
         &self,
+        ctx: &mut HostContext<'_>,
         k: &HostLaneKernel,
         args: &[Vec<Value>],
         n: usize,
@@ -696,18 +775,27 @@ impl HostFunction {
         } = ls;
         let res = {
             let mut lane_out = out_cols.output(sig.result, n, var);
-            if args.len() <= LANE_INLINE_ARGS {
+            let mut lane_ctx = ctx.with_lanes(&arg_cols[..args.len()]);
+            let mut res = if args.len() <= LANE_INLINE_ARGS {
                 let mut inline = [Lane::Bool(&[]); LANE_INLINE_ARGS];
                 for (j, form) in sig.args.iter().enumerate() {
                     inline[j] = arg_cols[j].lane(*form);
                 }
-                k(&inline[..args.len()], &mut lane_out)
+                k(&mut lane_ctx, &inline[..args.len()], &mut lane_out)
             } else {
                 let lanes: Vec<Lane<'_>> = std::iter::zip(arg_cols.iter(), &sig.args)
                     .map(|(c, form)| c.lane(*form))
                     .collect();
-                k(&lanes, &mut lane_out)
+                k(&mut lane_ctx, &lanes, &mut lane_out)
+            };
+            if res.is_ok()
+                && let Some(failed) = lane_ctx.unreported()
+            {
+                res = Err(LaneError::new(0, failed));
             }
+            let outcome = lane_ctx.outcome();
+            ctx.absorb(outcome);
+            res
         };
         let (answered, error) = match res {
             Ok(()) => (n, None),
@@ -848,6 +936,26 @@ impl HostFunction {
             })
     }
 
+    /// This function's size-scaled argument charge for one call (extensibility.md §9 design (b)):
+    /// its declared units per byte times the arguments' payload bytes (memory.md §3's payload, the
+    /// measure `scalar_byte` charges), saturating. A NULL argument has no payload.
+    pub(crate) fn size_charge(&self, args: &[Value]) -> i64 {
+        let bytes = args.iter().fold(0i64, |acc, a| {
+            acc.saturating_add(crate::memsize::payload_bytes(a))
+        });
+        self.per_byte.saturating_mul(bytes)
+    }
+
+    /// Charge this function's size-scaled argument charge for one call and guard (a no-op for a
+    /// function without one).
+    pub(crate) fn charge_size(&self, m: &mut crate::cost::Meter, args: &[Value]) -> Result<()> {
+        if self.per_byte == 0 {
+            return Ok(());
+        }
+        m.charge(self.size_charge(args));
+        m.guard()
+    }
+
     /// Whether this function's signature matches `arg_tys` exactly (arity + per-position type).
     pub(crate) fn signature_matches(&self, arg_tys: &[SigType]) -> bool {
         self.arg_types.len() == arg_tys.len()
@@ -899,9 +1007,10 @@ pub(crate) fn lane_form_of(t: &SigType, hosts: &HostTypeRegistry) -> Option<Lane
 }
 
 /// Typed columns of one lane — an argument's, or the output's — reused from call to call; only the
-/// column of the lane's class is in use.
+/// column of the lane's class is in use. An argument lane of a non-strict call also carries its NULL
+/// mask.
 #[derive(Default)]
-struct LaneCols {
+pub(crate) struct LaneCols {
     bools: Vec<bool>,
     i16s: Vec<i16>,
     i32s: Vec<i32>,
@@ -910,6 +1019,9 @@ struct LaneCols {
     f64s: Vec<f64>,
     bytes: Vec<u8>,
     ends: Vec<u32>,
+    /// One element per row, `true` for a NULL row, in use only when `has_nulls`.
+    null_mask: Vec<bool>,
+    has_nulls: bool,
 }
 
 impl LaneCols {
@@ -923,16 +1035,30 @@ impl LaneCols {
             f64s: Vec::new(),
             bytes: Vec::new(),
             ends: Vec::new(),
+            null_mask: Vec::new(),
+            has_nulls: false,
         }
     }
 
-    /// Fill this lane with column `col` (`n ≥ 1` non-NULL values of a type of `form`), each value as
-    /// its class carries it: a bool-class value its boolean (a `boolean`, a bool host value), an
-    /// integer-class value its integer (a date its day count, a timestamp or time its microseconds,
-    /// an integer host value its value), a float its value, a `bytes(n)` or `varbytes` value its
-    /// body.
+    /// The lane's NULL mask: `None` when no row is NULL.
+    pub(crate) fn nulls(&self) -> Option<&[bool]> {
+        self.has_nulls.then_some(&self.null_mask[..])
+    }
+
+    /// Fill this lane with column `col` (`n ≥ 1` values of a type of `form`), each value as its class
+    /// carries it: a bool-class value its boolean (a `boolean`, a bool host value), an integer-class
+    /// value its integer (a date its day count, a timestamp or time its microseconds, an integer host
+    /// value its value), a float its value, a `bytes(n)` or `varbytes` value its body. A NULL (a
+    /// non-strict function's argument) is marked in the NULL mask and takes its class's zero: `0`,
+    /// `false`, `0.0`, `n` zero bytes, or an empty string.
     fn fill(&mut self, form: LaneForm, col: &[Value]) {
         use crate::layout_gen::LayoutClass as C;
+        self.has_nulls = col.iter().any(|v| matches!(v, Value::Null));
+        if self.has_nulls {
+            self.null_mask.clear();
+            self.null_mask
+                .extend(col.iter().map(|v| matches!(v, Value::Null)));
+        }
         match form.class {
             C::Bool => {
                 self.bools.clear();
@@ -972,7 +1098,10 @@ impl LaneCols {
             C::Bytes => {
                 self.bytes.clear();
                 for v in col {
-                    self.bytes.extend_from_slice(lane_body(v));
+                    match v {
+                        Value::Null => self.bytes.resize(self.bytes.len() + form.stride, 0),
+                        v => self.bytes.extend_from_slice(lane_body(v)),
+                    }
                 }
             }
             _ => {
@@ -1152,8 +1281,8 @@ pub(crate) struct ExtensionRegistry {
 }
 
 impl ExtensionRegistry {
-    /// Register a host scalar function. Errors on a **negative cost** or an empty component identity
-    /// (`22023`), an unknown type name (`42704`), a lane kernel over a type with no lane form
+    /// Register a host scalar function. Errors on a **negative cost** or size cost, or an empty
+    /// component identity (`22023`), an unknown type name (`42704`), a lane kernel over a type with no lane form
     /// (`22023`), a name a built-in or host function of another kind has (an aggregate, window or
     /// set-returning function, `42723`), or a second function with an **identical
     /// `(name, arg_types)` signature** (`42723` — signature-level, not name-level: a host may
@@ -1164,6 +1293,12 @@ impl ExtensionRegistry {
             return Err(EngineError::new(
                 SqlState::InvalidParameterValue,
                 format!("host function {}: cost must be non-negative", f.name),
+            ));
+        }
+        if f.per_byte < 0 {
+            return Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                format!("host function {}: size cost must be non-negative", f.name),
             ));
         }
         crate::host_aggregate::check_component_id(

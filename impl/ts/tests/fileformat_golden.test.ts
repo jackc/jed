@@ -39,7 +39,7 @@ const GEO_HASH_ENV = GOLDEN_ENV.toBuilder()
     name: "geo_hash",
     argTypes: ["i64"],
     result: "i64",
-    kernel: (args: Value[]) => {
+    kernel: (_ctx, args: Value[]) => {
       const a = args[0]!;
       if (a.kind !== "int") throw new Error("strict + resolved i64 arg");
       return intValue(a.int * 10n);

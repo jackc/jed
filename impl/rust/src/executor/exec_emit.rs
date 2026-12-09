@@ -1431,7 +1431,7 @@ impl Engine {
                                     meter.checkpoint()?;
                                     inner.fold_charged(v, meter, &mut charge)?;
                                 }
-                                inner.finalize()?
+                                inner.finalize(Some(&mut *meter))?
                             } else {
                                 acc.finalize_metered(meter)?
                             };
@@ -1600,11 +1600,7 @@ impl Engine {
         // A host implicit cast reconciling the body's column with the left operand converts each
         // value (host-types.md §5.2).
         let mut converted = |mut vals: Vec<Value>| -> Result<Vec<Value>> {
-            cost += convert_membership_values(
-                self.session.env.functions(),
-                slot.host_elem_cast,
-                &mut vals,
-            )?;
+            cost += convert_membership_values(self, slot.host_elem_cast, &mut vals)?;
             Ok(vals)
         };
         let result = match slot.kind {

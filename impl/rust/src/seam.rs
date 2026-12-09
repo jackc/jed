@@ -254,6 +254,11 @@ impl StmtRng {
         }
     }
 
+    /// Whether the transaction clock is already resolved, so reading it reads no source.
+    pub(crate) fn tx_resolved(&self) -> bool {
+        self.tx.micros.get().is_some()
+    }
+
     /// The transaction clock cell this statement reads.
     pub fn tx_clock(&self) -> Rc<TxClock> {
         self.tx.clone()

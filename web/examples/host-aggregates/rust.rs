@@ -11,7 +11,7 @@ fn main() -> jed::Result<()> {
                 vec!["i64"],
                 "i64",
                 "i64",
-                Box::new(|state: &Value, args: &[Value]| -> jed::Result<Value> {
+                Box::new(|_ctx, state: &Value, args: &[Value]| -> jed::Result<Value> {
                     let (Value::Int(acc), Value::Int(x)) = (state, &args[0]) else {
                         unreachable!("an i64 state and a non-NULL i64 argument")
                     };
@@ -29,7 +29,7 @@ fn main() -> jed::Result<()> {
                 vec!["text"],
                 "text",
                 "text",
-                Box::new(|state: &Value, args: &[Value]| -> jed::Result<Value> {
+                Box::new(|_ctx, state: &Value, args: &[Value]| -> jed::Result<Value> {
                     let (Value::Text(acc), Value::Text(x)) = (state, &args[0]) else {
                         unreachable!("a text state and a non-NULL text argument")
                     };
@@ -38,7 +38,7 @@ fn main() -> jed::Result<()> {
                 }),
             )
             .initial(Value::Text(String::new()))
-            .final_fn(Box::new(|state: &Value| -> jed::Result<Value> {
+            .final_fn(Box::new(|_ctx, state: &Value| -> jed::Result<Value> {
                 let Value::Text(s) = state else { unreachable!("a non-NULL text state") };
                 Ok(Value::Text(format!("[{s}]")))
             }))

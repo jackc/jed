@@ -11,8 +11,10 @@
 // §4.2.1 "Lane kernels"), one or more per lane form — six aggregates (extensibility.md §4.2.3)
 // covering the folding rules — and lower(icase), mod(ord64, ord64) and twice(text): overloads of
 // names dedicated resolvers own and a collatable host result (builtin-registration.md §3.8, §3.3
-// item 8) — and declared planner facts on ord_value and flag_value (builtin-registration.md §3.3
-// item 1). It has no PostgreSQL counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
+// item 8) — declared planner facts on ord_value and flag_value (builtin-registration.md §3.3
+// item 1) — and seven functions over the kernel context, non-strict registration and size-scaled
+// cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3; extensibility.md §4.2.4). It has no
+// PostgreSQL counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
 // errors.
 //
 //   const b = new EnvironmentBuilder();
@@ -21,7 +23,8 @@
 
 import type { EnvironmentBuilder } from "../environment.ts";
 import { EngineError } from "../errors.ts";
-import type { HostKernel } from "../extension.ts";
+import type { HostBatchKernel, HostKernel, Volatility } from "../extension.ts";
+import type { HostContext } from "../host_context.ts";
 import type { HostAggregateSpec } from "../host_aggregate.ts";
 import { type FixedLane, type HostLaneKernel, HostLaneError, type VarLane } from "../host_lane.ts";
 import { hostBoolValue, hostIntValue, hostValue } from "../host_type.ts";
@@ -278,10 +281,10 @@ function functions(): Fn[] {
     fs.push({ name, args, result, kernel });
   };
   for (const name of ["ord16", "ord32", "ord64"]) {
-    add(name, ["i64"], name, (args) => hostIntValue(name, intArg(args[0]!)));
-    add("ord_value", [name], "i64", (args) => intValue(hostIntArg(args[0]!)));
+    add(name, ["i64"], name, (_ctx, args) => hostIntValue(name, intArg(args[0]!)));
+    add("ord_value", [name], "i64", (_ctx, args) => intValue(hostIntArg(args[0]!)));
   }
-  add("ord_add", ["ord64", "i64"], "ord64", (args) => {
+  add("ord_add", ["ord64", "i64"], "ord64", (_ctx, args) => {
     const s = hostIntArg(args[0]!) + intArg(args[1]!);
     if (s < I64_MIN || s > I64_MAX) {
       throw new EngineError("numeric_value_out_of_range", "ord64 out of range");
@@ -290,7 +293,7 @@ function functions(): Fn[] {
   });
   // ord_distance(ord64, ord64) → i64: |a − b|, the kernel of the generic operator `<->`; 22003 when
   // the difference or its magnitude leaves i64.
-  add("ord_distance", ["ord64", "ord64"], "i64", (args) => {
+  add("ord_distance", ["ord64", "ord64"], "i64", (_ctx, args) => {
     const d = hostIntArg(args[0]!) - hostIntArg(args[1]!);
     const m = d < 0n ? -d : d;
     if (m > I64_MAX) {
@@ -301,55 +304,57 @@ function functions(): Fn[] {
   // ord_near(a, b): whether two ords are at most 1 apart. Bound to the operator `##`, which declares
   // itself its commutator and PostgreSQL's match selectivity (builtin-registration.md §3.3 items 5,
   // 6).
-  add("ord_near", ["ord64", "ord64"], "bool", (args) => {
+  add("ord_near", ["ord64", "ord64"], "bool", (_ctx, args) => {
     const d = hostIntArg(args[0]!) - hostIntArg(args[1]!);
     return boolValue(d >= -1n && d <= 1n);
   });
   // ord_heavy(a): ord_value with a declared cost of 25 per call, which the estimator and the conjunct
   // order count (builtin-registration.md §3.3 item 5).
-  add("ord_heavy", ["ord64"], "i64", (args) => intValue(hostIntArg(args[0]!)));
+  add("ord_heavy", ["ord64"], "i64", (_ctx, args) => intValue(hostIntArg(args[0]!)));
   for (const name of ["hex3", "hex8", "hex16"]) {
-    add(name, ["bytea"], name, (args) => {
+    add(name, ["bytea"], name, (_ctx, args) => {
       const v = args[0]!;
       return hostValue(name, v.kind === "bytea" ? v.bytes.slice() : new Uint8Array(0));
     });
-    add("hex_bytes", [name], "bytea", (args) => {
+    add("hex_bytes", [name], "bytea", (_ctx, args) => {
       const v = args[0]!;
       return byteaValue(
         v.kind === "host" && v.body !== undefined ? v.body.slice() : new Uint8Array(0),
       );
     });
   }
-  add("label_text", ["label"], "text", (args) => {
+  add("label_text", ["label"], "text", (_ctx, args) => {
     const v = args[0]!;
     return textValue(
       textOutput(v.kind === "host" && v.body !== undefined ? v.body : new Uint8Array(0)),
     );
   });
-  add("step64", ["i64"], "step64", (args) => hostIntValue("step64", intArg(args[0]!)));
-  add("step_value", ["step64"], "i64", (args) => intValue(hostIntArg(args[0]!)));
-  add("flag", ["bool"], "flag", (args) => hostBoolValue("flag", boolArg(args[0]!)));
-  add("flag_value", ["flag"], "bool", (args) => boolValue(hostBoolArg(args[0]!)));
+  add("step64", ["i64"], "step64", (_ctx, args) => hostIntValue("step64", intArg(args[0]!)));
+  add("step_value", ["step64"], "i64", (_ctx, args) => intValue(hostIntArg(args[0]!)));
+  add("flag", ["bool"], "flag", (_ctx, args) => hostBoolValue("flag", boolArg(args[0]!)));
+  add("flag_value", ["flag"], "bool", (_ctx, args) => boolValue(hostBoolArg(args[0]!)));
   // flag_from_int and ord_from_bool build their result in another class's form, so the engine's
   // 22000 applies (host-types.md §2.1).
-  add("flag_from_int", ["i64"], "flag", (args) => hostIntValue("flag", intArg(args[0]!)));
-  add("ord_from_bool", ["bool"], "ord64", (args) => hostBoolValue("ord64", boolArg(args[0]!)));
+  add("flag_from_int", ["i64"], "flag", (_ctx, args) => hostIntValue("flag", intArg(args[0]!)));
+  add("ord_from_bool", ["bool"], "ord64", (_ctx, args) =>
+    hostBoolValue("ord64", boolArg(args[0]!)),
+  );
   // bool_to_decimal and i16_to_bool back the casts between two built-in types (host-types.md §11.1,
   // layout-classes.md §13.9): boolean → decimal explicit and i16 → boolean assignment, pairs with no
   // cast in jed or PostgreSQL.
-  add("bool_to_decimal", ["bool"], "decimal", (args) =>
+  add("bool_to_decimal", ["bool"], "decimal", (_ctx, args) =>
     decimalValue(Decimal.fromBigInt(boolArg(args[0]!) ? 1n : 0n)),
   );
-  add("i16_to_bool", ["i16"], "bool", (args) => boolValue(intArg(args[0]!) !== 0n));
+  add("i16_to_bool", ["i16"], "bool", (_ctx, args) => boolValue(intArg(args[0]!) !== 0n));
   // json_size, jsonb_count and path_size take the json types (host-types.md §2.2, §11.1): any
   // preloaded type may be a host function's parameter.
-  add("json_size", ["json"], "i64", (args) => {
+  add("json_size", ["json"], "i64", (_ctx, args) => {
     const v = args[0]!;
     if (v.kind !== "json") throw new Error("json_size: not a json value");
     // A json value's text, as stored, in UTF-8 bytes.
     return intValue(BigInt(UTF8_ENCODER.encode(v.text).length));
   });
-  add("jsonb_count", ["jsonb"], "i64", (args) => {
+  add("jsonb_count", ["jsonb"], "i64", (_ctx, args) => {
     const v = args[0]!;
     if (v.kind !== "jsonb") throw new Error("jsonb_count: not a jsonb value");
     switch (v.node.kind) {
@@ -361,7 +366,7 @@ function functions(): Fn[] {
         return intValue(0n);
     }
   });
-  add("path_size", ["jsonpath"], "i64", (args) => {
+  add("path_size", ["jsonpath"], "i64", (_ctx, args) => {
     const v = args[0]!;
     if (v.kind !== "jsonpath") throw new Error("path_size: not a jsonpath value");
     // A jsonpath value's canonical text, in UTF-8 bytes.
@@ -370,8 +375,10 @@ function functions(): Fn[] {
   // lower(icase) → icase and mod(ord64, ord64) → ord64 overload names a dedicated resolver owns
   // (lower/upper's, and mod's among hand_resolved_functions): each is called once the resolver
   // declines the call (extensibility.md §4.2 "A name a dedicated resolver owns").
-  add("lower", ["icase"], "icase", (args) => hostValue("icase", icaseKey(hostBody(args[0]!))));
-  add("mod", ["ord64", "ord64"], "ord64", (args) => {
+  add("lower", ["icase"], "icase", (_ctx, args) =>
+    hostValue("icase", icaseKey(hostBody(args[0]!))),
+  );
+  add("mod", ["ord64", "ord64"], "ord64", (_ctx, args) => {
     const a = hostIntArg(args[0]!);
     const b = hostIntArg(args[1]!);
     if (b === 0n) throw new EngineError("division_by_zero", "division by zero");
@@ -380,7 +387,7 @@ function functions(): Fn[] {
   });
   // twice(text) → text: the text written twice, a host function with a collatable result, so the
   // call carries its argument's collation (collation.md §1 "Function results").
-  add("twice", ["text"], "text", (args) => {
+  add("twice", ["text"], "text", (_ctx, args) => {
     const v = args[0]!;
     const t = v.kind === "text" ? v.text : "";
     return textValue(t + t);
@@ -408,7 +415,7 @@ function laneFunctions(): LaneFn[] {
       name: "lane_scale",
       args: ["i64", "i32"],
       result: "i64",
-      kernel: (args, out) => {
+      kernel: (_ctx, args, out) => {
         const a = args[0] as BigInt64Array;
         const b = args[1] as Int32Array;
         const o = out as BigInt64Array;
@@ -425,7 +432,7 @@ function laneFunctions(): LaneFn[] {
       name: "lane_ord",
       args: ["ord16"],
       result: "i16",
-      kernel: (args, out) => {
+      kernel: (_ctx, args, out) => {
         const a = args[0] as Int16Array;
         const o = out as Int16Array;
         for (let i = 0; i < a.length; i++) {
@@ -440,7 +447,7 @@ function laneFunctions(): LaneFn[] {
       name: "lane_flip",
       args: ["hex8"],
       result: "hex8",
-      kernel: (args, out) => {
+      kernel: (_ctx, args, out) => {
         const { bytes: inp, stride: s } = args[0] as FixedLane;
         const o = (out as FixedLane).bytes;
         for (let i = 0; i < inp.length; i += s) {
@@ -453,7 +460,7 @@ function laneFunctions(): LaneFn[] {
       name: "lane_tag",
       args: ["label", "bool"],
       result: "label",
-      kernel: (args, out) => {
+      kernel: (_ctx, args, out) => {
         const { blob, ends } = args[0] as VarLane;
         const flags = args[1] as Uint8Array;
         const o = out as Uint8Array[];
@@ -478,7 +485,7 @@ function laneFunctions(): LaneFn[] {
       name: "lane_flag_not",
       args: ["flag"],
       result: "flag",
-      kernel: (args, out) => {
+      kernel: (_ctx, args, out) => {
         const a = args[0] as Uint8Array;
         const o = out as Uint8Array;
         for (let i = 0; i < a.length; i++) o[i] = a[i] === 0 ? 1 : 0;
@@ -489,7 +496,7 @@ function laneFunctions(): LaneFn[] {
       name: "lane_ratio",
       args: ["f32", "f64"],
       result: "f64",
-      kernel: (args, out) => {
+      kernel: (_ctx, args, out) => {
         const a = args[0] as Float32Array;
         const b = args[1] as Float64Array;
         const o = out as Float64Array;
@@ -519,7 +526,7 @@ function hostBody(v: Value): Uint8Array {
 // aggregates are the extension's six aggregates (host-types.md §11.1), each with the default cost and
 // a component identity in the functions' style.
 function aggregates(): HostAggregateSpec[] {
-  const ordStep = (state: Value, args: Value[]): Value =>
+  const ordStep = (_ctx: HostContext, state: Value, args: Value[]): Value =>
     hostIntValue("ord64", ordSum(hostIntArg(state), hostIntArg(args[0]!)));
   const specs: HostAggregateSpec[] = [
     // ord_sum(ord64) → ord64: no initial state, so the first value is the state.
@@ -539,7 +546,7 @@ function aggregates(): HostAggregateSpec[] {
       args: ["i64"],
       state: "i64",
       result: "i64",
-      laneStep: (state, args) => {
+      laneStep: (_ctx, state, args) => {
         let acc = intArg(state);
         const a = args[0] as BigInt64Array;
         for (let i = 0; i < a.length; i++) {
@@ -562,7 +569,7 @@ function aggregates(): HostAggregateSpec[] {
       args: ["hex8"],
       state: "hex8",
       result: "hex8",
-      laneStep: (state, args) => {
+      laneStep: (_ctx, state, args) => {
         const acc = hostBody(state);
         const { bytes: inp, stride: n } = args[0] as FixedLane;
         for (let i = 0; i < inp.length; i += n) {
@@ -577,7 +584,7 @@ function aggregates(): HostAggregateSpec[] {
       args: ["label"],
       state: "label",
       result: "text",
-      step: (state, args) => {
+      step: (_ctx, state, args) => {
         const acc = hostBody(state);
         const add = hostBody(args[0]!);
         const sep = acc.length > 0 ? 1 : 0;
@@ -588,7 +595,7 @@ function aggregates(): HostAggregateSpec[] {
         return hostValue("label", out);
       },
       initial: hostValue("label", new Uint8Array(0)),
-      final: (state) => textValue(`[${textOutput(hostBody(state))}]`),
+      final: (_ctx, state) => textValue(`[${textOutput(hostBody(state))}]`),
       orderDependent: true,
     },
     // sum_until_neg(i64) → i64: the sum, until a negative value makes the state NULL for good.
@@ -597,7 +604,7 @@ function aggregates(): HostAggregateSpec[] {
       args: ["i64"],
       state: "i64",
       result: "i64",
-      step: (state, args) => {
+      step: (_ctx, state, args) => {
         const v = intArg(args[0]!);
         if (v < 0n) return nullValue();
         const s = intArg(state) + v;
@@ -612,6 +619,135 @@ function aggregates(): HostAggregateSpec[] {
   return specs.map((a) => ({ ...a, componentId: componentOf(a.name, a.args) }));
 }
 
+// ContextFn is one of the functions registered last, each with its own volatility, strictness and
+// size-scaled cost (contextFunctions), and one kernel form: row, batch or lane.
+type ContextFn = {
+  name: string;
+  args: string[];
+  result: string;
+  volatility: Volatility;
+  strict: boolean;
+  sizeCost: bigint;
+  kernel?: HostKernel;
+  batchKernel?: HostBatchKernel;
+  laneKernel?: HostLaneKernel;
+};
+
+// zoneOffsets is zone_offset's kernel: the session zone's offset at each timestamptz argument.
+const zoneOffsets: HostBatchKernel = (ctx, args, out) => {
+  for (const v of args[0]!) {
+    const micros = v.kind === "timestamptz" ? v.micros : 0n;
+    out.push(intValue(BigInt(ctx.timeZoneOffset(micros))));
+  }
+};
+
+// contextFunctions exercise the kernel context, a non-strict registration and a size-scaled cost
+// (host-types.md §11.1), registered in this order after the aggregates. ord_or_zero is a lane kernel
+// and ctx_burn, zone_offset, zone_offset_immutable and sized_len are batch kernels, so the prefetch
+// sites (extensibility.md §4.2.1) see a NULL lane row, a speculative charge, a speculative zone read,
+// a speculative gating failure and a prefetched size charge.
+function contextFunctions(): ContextFn[] {
+  return [
+    // ord_or_zero(ord64) → ord64: its argument, or #0 for NULL — CALLED ON NULL INPUT, a lane kernel
+    // reading the lane's NULL mask.
+    {
+      name: "ord_or_zero",
+      args: ["ord64"],
+      result: "ord64",
+      volatility: "immutable",
+      strict: false,
+      sizeCost: 0n,
+      laneKernel: (_ctx, args, out, nulls) => {
+        const a = args[0] as BigInt64Array;
+        const mask = nulls[0];
+        const o = out as BigInt64Array;
+        for (let i = 0; i < a.length; i++) o[i] = mask != null && mask[i] !== 0 ? 0n : a[i]!;
+      },
+    },
+    // ctx_burn(i64) → i64: charges one unit per step for n steps, each charge guarded, and returns n.
+    {
+      name: "ctx_burn",
+      args: ["i64"],
+      result: "i64",
+      volatility: "immutable",
+      strict: true,
+      sizeCost: 0n,
+      batchKernel: (ctx, args, out) => {
+        for (const v of args[0]!) {
+          const n = intArg(v);
+          for (let k = 0n; k < n; k++) ctx.charge(1n);
+          out.push(intValue(n));
+        }
+      },
+    },
+    // ctx_reserve(i64) → i64: reserves n scalar bytes and returns n.
+    {
+      name: "ctx_reserve",
+      args: ["i64"],
+      result: "i64",
+      volatility: "immutable",
+      strict: true,
+      sizeCost: 0n,
+      kernel: (ctx, args) => {
+        const n = intArg(args[0]!);
+        ctx.reserveScalar(n);
+        return intValue(n);
+      },
+    },
+    // zone_offset(timestamptz) → i64: the session time zone's UTC offset, in seconds, at the instant —
+    // STABLE, so it may read the zone.
+    {
+      name: "zone_offset",
+      args: ["timestamptz"],
+      result: "i64",
+      volatility: "stable",
+      strict: true,
+      sizeCost: 0n,
+      batchKernel: zoneOffsets,
+    },
+    // random_i64() → i64: eight bytes of the random source, big-endian — VOLATILE.
+    {
+      name: "random_i64",
+      args: [],
+      result: "i64",
+      volatility: "volatile",
+      strict: true,
+      sizeCost: 0n,
+      kernel: (ctx) => {
+        const b = new Uint8Array(8);
+        ctx.randomFill(b);
+        return intValue(new DataView(b.buffer).getBigInt64(0, false));
+      },
+    },
+    // zone_offset_immutable(timestamptz) → i64: zone_offset misdeclared IMMUTABLE, so its read of the
+    // zone fails with 38004.
+    {
+      name: "zone_offset_immutable",
+      args: ["timestamptz"],
+      result: "i64",
+      volatility: "immutable",
+      strict: true,
+      sizeCost: 0n,
+      batchKernel: zoneOffsets,
+    },
+    // sized_len(text) → i64: the text's length in bytes, declaring a size-scaled cost of one unit per
+    // argument byte.
+    {
+      name: "sized_len",
+      args: ["text"],
+      result: "i64",
+      volatility: "immutable",
+      strict: true,
+      sizeCost: 1n,
+      batchKernel: (_ctx, args, out) => {
+        for (const v of args[0]!) {
+          out.push(intValue(BigInt(v.kind === "text" ? UTF8_ENCODER.encode(v.text).length : 0)));
+        }
+      },
+    },
+  ];
+}
+
 // componentOf is a function's component identity: the extension's, its name and its argument types.
 function componentOf(name: string, args: string[]): string {
   return `${LAYOUTS_COMPONENT_ID}/${name}(${args.join(",")})`;
@@ -621,8 +757,8 @@ function componentOf(name: string, args: string[]): string {
 // lower(icase), mod(ord64, ord64) and twice(text), the
 // i64/ord64, i64/step64 and boolean/flag casts, the implicit label → text cast, the boolean → decimal
 // and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`,
-// `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six lane-kernel functions and the
-// six aggregates to b.
+// `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six lane-kernel functions, the six
+// aggregates and the seven context functions to b.
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [
@@ -780,5 +916,19 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
     });
   }
   for (const a of aggregates()) b.registerAggregate(a);
+  for (const f of contextFunctions()) {
+    b.registerFunction({
+      name: f.name,
+      argTypes: f.args,
+      result: f.result,
+      ...(f.kernel !== undefined ? { kernel: f.kernel } : {}),
+      ...(f.batchKernel !== undefined ? { batchKernel: f.batchKernel } : {}),
+      ...(f.laneKernel !== undefined ? { laneKernel: f.laneKernel } : {}),
+      volatility: f.volatility,
+      strict: f.strict,
+      sizeCost: f.sizeCost,
+      componentId: componentOf(f.name, f.args),
+    });
+  }
   return b;
 }

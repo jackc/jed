@@ -134,7 +134,9 @@ Two behaviors are guaranteed and free:
 
 ## The call context
 
-Every kernel receives a **call context** as its first parameter (Go `ctx *jed.HostContext`). It is
+Every kernel receives a **call context** as its first parameter (Go `ctx *jed.HostContext`, Rust
+`ctx: &mut HostContext`, TypeScript `ctx: HostContext`; the methods below are `charge`,
+`reserve_scalar`/`reserveScalar` and so on there, and TypeScript's throw instead of returning). It is
 how your code reaches what jed's own functions use, and nothing else — no catalog, no tables:
 
 | Go | What it does | Who may call it |
@@ -172,8 +174,9 @@ contributes nothing.
 
 **NULL arguments.** A non-strict function's row kernel receives the NULL value (`args[i].IsNull()`
 in Go), and a batch kernel finds it in the column; every row is sent. A lane kernel receives the
-type's zero in the lane and a NULL mask beside it (Go `Lane.Nulls`: `nil` when no row is NULL, else
-`true` at each NULL row). A lane kernel cannot return NULL: register a row or batch kernel for a
+type's zero in the lane and a NULL mask beside it (Go `Lane.Nulls`, Rust `ctx.lane_nulls(j)`,
+TypeScript the kernel's fourth parameter `nulls[j]`: absent when no row is NULL, else set at each
+NULL row). A lane kernel cannot return NULL: register a row or batch kernel for a
 function that must. A registered cast stays strict whatever its function declares, and an
 aggregate's step is always strict. jed never treats a non-strict call as NULL for a NULL argument,
 so `WHERE f(x) = 0` keeps the rows of an outer join's missing side when `f(NULL)` is `0`.
@@ -407,5 +410,4 @@ extension seam and a legible line where your code takes over.
 
 The surface is still deliberately narrow — functions and aggregates over **scalar signatures** only. [Host types](../host-types/) are registered beside functions; batching at the remaining sites (a
 join's `ON` condition, streaming joins, scans driven by a secondary index, index builds — today
-they call a batch kernel with one row) comes later. The call context is in the Go core today; Rust
-and TypeScript take the same context as their kernels' first parameter next.
+they call a batch kernel with one row) comes later.

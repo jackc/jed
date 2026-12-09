@@ -36,10 +36,12 @@ fn step_env(funcs: Vec<HostFunction>) -> Environment {
             "m2_num",
             vec!["money2"],
             ScalarType::Decimal,
-            Box::new(|a: &[Value]| -> jed::Result<Value> {
-                let body = String::from_utf8_lossy(a[0].host_body().expect("a money2 value"));
-                parse_decimal(&body).map(Value::Decimal)
-            }),
+            Box::new(
+                |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+                    let body = String::from_utf8_lossy(a[0].host_body().expect("a money2 value"));
+                    parse_decimal(&body).map(Value::Decimal)
+                },
+            ),
         )
         .volatility(Volatility::Immutable),
         // 1.5 seconds after the timestamp epoch, whatever the body.
@@ -47,17 +49,23 @@ fn step_env(funcs: Vec<HostFunction>) -> Environment {
             "m2_ts",
             vec!["money2"],
             ScalarType::Timestamp,
-            Box::new(|_: &[Value]| -> jed::Result<Value> { Ok(Value::Timestamp(1_500_000)) }),
+            Box::new(
+                |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
+                    Ok(Value::Timestamp(1_500_000))
+                },
+            ),
         )
         .volatility(Volatility::Immutable),
         HostFunction::new(
             "to_lo",
             vec!["up"],
             "lo",
-            Box::new(|a: &[Value]| -> jed::Result<Value> {
-                let body = String::from_utf8_lossy(a[0].host_body().expect("an up value"));
-                Ok(Value::host("lo", body.to_lowercase().into_bytes()))
-            }),
+            Box::new(
+                |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+                    let body = String::from_utf8_lossy(a[0].host_body().expect("an up value"));
+                    Ok(Value::host("lo", body.to_lowercase().into_bytes()))
+                },
+            ),
         )
         .volatility(Volatility::Immutable),
     ];
@@ -197,13 +205,15 @@ fn counting_fn(name: &str, v: Volatility, calls: Arc<AtomicUsize>) -> HostFuncti
         name,
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(move |a: &[Value]| -> jed::Result<Value> {
-            calls.fetch_add(1, Ordering::Relaxed);
-            let Value::Int(x) = &a[0] else {
-                unreachable!("strict + resolved i64 arg")
-            };
-            Ok(Value::Int(x + 1))
-        }),
+        Box::new(
+            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+                calls.fetch_add(1, Ordering::Relaxed);
+                let Value::Int(x) = &a[0] else {
+                    unreachable!("strict + resolved i64 arg")
+                };
+                Ok(Value::Int(x + 1))
+            },
+        ),
     )
     .volatility(v)
 }
@@ -276,12 +286,14 @@ fn imm_geo(version: u32, factor: i64) -> HostFunction {
         "geo_hash",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(move |args: &[Value]| -> jed::Result<Value> {
-            let Value::Int(a) = &args[0] else {
-                unreachable!("strict + resolved i64 arg")
-            };
-            Ok(Value::Int(a * factor))
-        }),
+        Box::new(
+            move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                let Value::Int(a) = &args[0] else {
+                    unreachable!("strict + resolved i64 arg")
+                };
+                Ok(Value::Int(a * factor))
+            },
+        ),
     )
     .component_id("com.example/geo_hash".to_string())
     .semantic_version(version)

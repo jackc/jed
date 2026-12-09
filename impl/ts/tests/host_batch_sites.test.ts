@@ -103,7 +103,7 @@ function twiceBatched(
     name: "host_twice",
     argTypes: ["i64"],
     result: "i64",
-    batchKernel: (args, out) => {
+    batchKernel: (_ctx, args, out) => {
       calls.push(args[0]!.length);
       for (const v of args[0]!) {
         const x = asInt(v);
@@ -123,7 +123,7 @@ function twiceRow(calls: number[], failAt: bigint | null): HostFunctionSpec {
     name: "host_twice",
     argTypes: ["i64"],
     result: "i64",
-    kernel: (args) => {
+    kernel: (_ctx, args) => {
       calls.push(1);
       const x = asInt(args[0]!);
       if (x === failAt) throw new EngineError("invalid_parameter_value", `host_twice refuses ${x}`);
@@ -361,7 +361,7 @@ function castEnv(calls: number[], batched: boolean, failAt: string): Environment
         name: "to_lo",
         argTypes: ["up"],
         result: "lo",
-        batchKernel: (args, res) => {
+        batchKernel: (_ctx, args, res) => {
           calls.push(args[0]!.length);
           for (const v of args[0]!) res.push(conv(v));
         },
@@ -372,7 +372,7 @@ function castEnv(calls: number[], batched: boolean, failAt: string): Environment
         name: "to_lo",
         argTypes: ["up"],
         result: "lo",
-        kernel: (args) => {
+        kernel: (_ctx, args) => {
           calls.push(1);
           return conv(args[0]!);
         },
@@ -484,14 +484,14 @@ test("host call nested in arguments shares storage safely", () => {
     name: "hadd",
     argTypes: ["i64", "i64"],
     result: "i64",
-    kernel: (a) => intValue(asInt(a[0]!) + asInt(a[1]!)),
+    kernel: (_ctx, a) => intValue(asInt(a[0]!) + asInt(a[1]!)),
     volatility: "stable",
   };
   const wide: HostFunctionSpec = {
     name: "hsum6",
     argTypes: ["i64", "i64", "i64", "i64", "i64", "i64"],
     result: "i64",
-    batchKernel: (a, out) => {
+    batchKernel: (_ctx, a, out) => {
       for (let i = 0; i < a[0]!.length; i++) {
         let s = 0n;
         for (const col of a) s += asInt(col[i]!);
@@ -528,7 +528,7 @@ test("host call path reuses its argument and result storage", () => {
     name: "rtwice",
     argTypes: ["i64"],
     result: "i64",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       rowArgs.add(a);
       return intValue(asInt(a[0]!) * 2n);
     },
@@ -538,7 +538,7 @@ test("host call path reuses its argument and result storage", () => {
     name: "btwice",
     argTypes: ["i64"],
     result: "i64",
-    batchKernel: (a, out) => {
+    batchKernel: (_ctx, a, out) => {
       batchArgs.add(a);
       batchCols.add(a[0]!);
       batchOut.add(out);
@@ -577,7 +577,7 @@ test("host-typed result is bound in place", () => {
     name: "mk",
     argTypes: ["text"],
     result: "tag",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       const v = hostValue("tag", UTF8.encode(a[0]!.kind === "text" ? a[0]!.text : ""));
       built.push(v);
       return v;
@@ -616,7 +616,7 @@ function stepEnv(): Environment {
     name: "m2_num",
     argTypes: ["money2"],
     result: "numeric",
-    kernel: (a) => decimalValue(parseDecimalLiteral(bodyText(a[0]!))),
+    kernel: (_ctx, a) => decimalValue(parseDecimalLiteral(bodyText(a[0]!))),
     volatility: "immutable",
   });
   // 1.5 seconds after the timestamp epoch, whatever the body.

@@ -26,14 +26,14 @@ function rowsOf(s: Session, sql: string): Value[][] {
 
 test("host planner facts: defaults and declarations", () => {
   const shapes: Record<string, Omit<HostFunctionSpec, "name" | "argTypes" | "result">> = {
-    row: { kernel: (args) => args[0]! },
+    row: { kernel: (_ctx, args) => args[0]! },
     batch: {
-      batchKernel: (args, out) => {
+      batchKernel: (_ctx, args, out) => {
         out.push(...args[0]!);
       },
     },
     lane: {
-      laneKernel: (args, out) => {
+      laneKernel: (_ctx, args, out) => {
         (out as BigInt64Array).set(args[0] as BigInt64Array);
       },
     },
@@ -96,7 +96,7 @@ test("host planner facts: a declared traps = false moves a conjunct", () => {
     name,
     argTypes: ["i64"],
     result: "i64",
-    kernel: (args) => args[0]!,
+    kernel: (_ctx, args) => args[0]!,
     volatility,
     ...(traps === undefined ? {} : { traps }),
   });

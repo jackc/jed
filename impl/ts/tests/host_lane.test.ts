@@ -85,7 +85,7 @@ function twiceLane(calls: number[], failAt: bigint | null): HostFunctionSpec {
     name: "host_twice",
     argTypes: ["i64"],
     result: "i64",
-    laneKernel: (args, out) => {
+    laneKernel: (_ctx, args, out) => {
       const a = args[0] as BigInt64Array;
       const o = out as BigInt64Array;
       calls.push(a.length);
@@ -110,7 +110,7 @@ function twiceRow(failAt: bigint | null): HostFunctionSpec {
     name: "host_twice",
     argTypes: ["i64"],
     result: "i64",
-    kernel: (args) => {
+    kernel: (_ctx, args) => {
       const x = (args[0] as { kind: "int"; int: bigint }).int;
       if (x === failAt) throw new EngineError("invalid_parameter_value", `host_twice refuses ${x}`);
       return intValue(x * 2n);
@@ -238,7 +238,7 @@ test("a plain throw from a lane kernel raises at the batch's first row", () => {
     name: "host_twice",
     argTypes: ["i64"],
     result: "i64",
-    laneKernel: (args, out) => {
+    laneKernel: (_ctx, args, out) => {
       const a = args[0] as BigInt64Array;
       for (let i = 0; i < a.length; i++) {
         if (a[i] === 57n) throw new EngineError("invalid_parameter_value", "plain refusal");
@@ -266,7 +266,7 @@ test("a lane kernel's out-of-range row is 22000", () => {
       name: "host_bad",
       argTypes: ["i64"],
       result: "i64",
-      laneKernel: (args) => {
+      laneKernel: (_ctx, args) => {
         const n = (args[0] as BigInt64Array).length;
         throw new HostLaneError(row(n), new EngineError("invalid_parameter_value", "never raised"));
       },
@@ -304,7 +304,7 @@ test("a lane kernel's out-of-range row is 22000", () => {
     name: "host_short",
     argTypes: ["i64"],
     result: "text",
-    laneKernel: (_args, out) => {
+    laneKernel: (_ctx, _args, out) => {
       (out as Uint8Array[]).length = 0;
     },
     volatility: "immutable",
@@ -422,7 +422,7 @@ function withLaneTypes(): EnvironmentBuilder {
 // copyLane copies its one argument lane to the output, sharing varbytes storage with the argument
 // (the engine copies a varbytes result after the call).
 function copyLane(calls: number[]): HostLaneKernel {
-  return (args, out) => {
+  return (_ctx, args, out) => {
     const inp = args[0]!;
     if (Array.isArray(out)) {
       const { blob, ends } = inp as VarLane;
@@ -557,11 +557,11 @@ test("a lane carries the class value", () => {
   // 16 bytes, text its UTF-8, a host type its body.
   const toI64 =
     (read: (l: unknown, i: number) => bigint): HostLaneKernel =>
-    (args, out) => {
+    (_ctx, args, out) => {
       const o = out as BigInt64Array;
       for (let i = 0; i < o.length; i++) o[i] = read(args[0], i);
     };
-  const toBytea: HostLaneKernel = (args, out) => {
+  const toBytea: HostLaneKernel = (_ctx, args, out) => {
     const inp = args[0]!;
     const o = out as Uint8Array[];
     for (let i = 0; i < o.length; i++) {
@@ -620,13 +620,13 @@ test("a host function over the preloaded uuid resolves", () => {
     name: "uuid_echo",
     argTypes: ["uuid"],
     result: "uuid",
-    kernel: (args) => args[0]!,
+    kernel: (_ctx, args) => args[0]!,
   });
   b.registerFunction({
     name: "uuid_echo_lane",
     argTypes: ["uuid"],
     result: "uuid",
-    laneKernel: (args, out) => (out as FixedLane).bytes.set((args[0] as FixedLane).bytes),
+    laneKernel: (_ctx, args, out) => (out as FixedLane).bytes.set((args[0] as FixedLane).bytes),
   });
   const s = dbExt(b.build());
   const u = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
@@ -638,7 +638,7 @@ test("a host function over the preloaded uuid resolves", () => {
 test("a text-family lane result is UTF-8 checked", () => {
   // A text-family result lane is checked as convert_from checks its input (extensibility.md §4.2.1
   // "The output"), failing at the invalid row with 22021; a bytea result is not checked.
-  const bad: HostLaneKernel = (args, out) => {
+  const bad: HostLaneKernel = (_ctx, args, out) => {
     const a = args[0] as BigInt64Array;
     const o = out as Uint8Array[];
     for (let i = 0; i < a.length; i++) {
@@ -687,7 +687,7 @@ test("a lane text result keeps a leading byte-order mark", () => {
     name: "bom",
     argTypes: ["i64"],
     result: "text",
-    laneKernel: (_args, out) => {
+    laneKernel: (_ctx, _args, out) => {
       (out as Uint8Array[])[0] = new Uint8Array([0xef, 0xbb, 0xbf, 0x61]);
     },
   });

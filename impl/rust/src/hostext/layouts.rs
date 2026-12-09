@@ -11,9 +11,10 @@
 //! §2.2) — six functions with lane kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane
 //! form — six aggregates (extensibility.md §4.2.3) covering the folding rules — and `lower(icase)`,
 //! `mod(ord64, ord64)` and `twice(text)`: overloads of names dedicated resolvers own and a
-//! collatable host result (builtin-registration.md §3.8, §3.3 item 8) — and declared planner facts
-//! on `ord_value` and `flag_value` (builtin-registration.md §3.3 item 1). It has no PostgreSQL
-//! counterpart.
+//! collatable host result (builtin-registration.md §3.8, §3.3 item 8) — declared planner facts on
+//! `ord_value` and `flag_value` (builtin-registration.md §3.3 item 1) — and seven functions over the
+//! kernel context, non-strict registration and size-scaled cost (builtin-registration.md §3.2 items
+//! 1–2, §3.1 item 3; extensibility.md §4.2.4). It has no PostgreSQL counterpart.
 //!
 //! ```
 //! let env = jed::hostext::layouts::register(jed::Environment::builder())?.build();
@@ -21,9 +22,9 @@
 //! ```
 
 use crate::{
-    CastContext, EngineError, EnvironmentBuilder, HostAggregate, HostClass, HostFunction,
-    HostIntClass, HostKernel, HostLaneKernel, HostOperator, HostType, HostTypeHandle, Lane,
-    LaneError, LaneOut, Result, Selectivity, SqlState, Value, Volatility,
+    CastContext, EngineError, EnvironmentBuilder, HostAggregate, HostBatchKernel, HostClass,
+    HostContext, HostFunction, HostIntClass, HostKernel, HostLaneKernel, HostOperator, HostType,
+    HostTypeHandle, Lane, LaneError, LaneOut, Result, Selectivity, SqlState, Value, Volatility,
 };
 
 /// The component identity recorded for every type and function.
@@ -280,62 +281,68 @@ fn lane_functions() -> Vec<LaneFunction> {
             name: "lane_scale",
             args: vec!["i64", "i32"],
             result: "i64",
-            kernel: Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
-                let (a, b, out) = (args[0].as_i64(), args[1].as_i32(), out.as_i64());
-                for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
-                    match a.checked_mul(i64::from(b)) {
-                        Some(p) => out[i] = p,
-                        None => {
-                            return Err(lane_fail(
-                                i,
-                                SqlState::NumericValueOutOfRange,
-                                "lane_scale out of range",
-                            ));
+            kernel: Box::new(
+                |_ctx: &mut HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                    let (a, b, out) = (args[0].as_i64(), args[1].as_i32(), out.as_i64());
+                    for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
+                        match a.checked_mul(i64::from(b)) {
+                            Some(p) => out[i] = p,
+                            None => {
+                                return Err(lane_fail(
+                                    i,
+                                    SqlState::NumericValueOutOfRange,
+                                    "lane_scale out of range",
+                                ));
+                            }
                         }
                     }
-                }
-                Ok(())
-            }),
+                    Ok(())
+                },
+            ),
         },
         // lane_ord(ord16) → i16: the value negated; -32768 has no negation in an i16.
         LaneFunction {
             name: "lane_ord",
             args: vec!["ord16"],
             result: "i16",
-            kernel: Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
-                let out = out.as_i16();
-                for (i, &v) in args[0].as_i16().iter().enumerate() {
-                    match v.checked_neg() {
-                        Some(n) => out[i] = n,
-                        None => {
-                            return Err(lane_fail(
-                                i,
-                                SqlState::NumericValueOutOfRange,
-                                "lane_ord out of range",
-                            ));
+            kernel: Box::new(
+                |_ctx: &mut HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                    let out = out.as_i16();
+                    for (i, &v) in args[0].as_i16().iter().enumerate() {
+                        match v.checked_neg() {
+                            Some(n) => out[i] = n,
+                            None => {
+                                return Err(lane_fail(
+                                    i,
+                                    SqlState::NumericValueOutOfRange,
+                                    "lane_ord out of range",
+                                ));
+                            }
                         }
                     }
-                }
-                Ok(())
-            }),
+                    Ok(())
+                },
+            ),
         },
         // lane_flip(hex8) → hex8: the eight bytes in reverse order.
         LaneFunction {
             name: "lane_flip",
             args: vec!["hex8"],
             result: "hex8",
-            kernel: Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
-                let Lane::Fixed { bytes, stride } = args[0] else {
-                    return Ok(());
-                };
-                let out = out.as_fixed();
-                for (src, dst) in bytes.chunks(stride).zip(out.chunks_mut(stride)) {
-                    for (d, s) in dst.iter_mut().zip(src.iter().rev()) {
-                        *d = *s;
+            kernel: Box::new(
+                |_ctx: &mut HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                    let Lane::Fixed { bytes, stride } = args[0] else {
+                        return Ok(());
+                    };
+                    let out = out.as_fixed();
+                    for (src, dst) in bytes.chunks(stride).zip(out.chunks_mut(stride)) {
+                        for (d, s) in dst.iter_mut().zip(src.iter().rev()) {
+                            *d = *s;
+                        }
                     }
-                }
-                Ok(())
-            }),
+                    Ok(())
+                },
+            ),
         },
         // lane_tag(label, bool) → label: ASCII letters raised when the flag is true, lowered when
         // false.
@@ -343,49 +350,55 @@ fn lane_functions() -> Vec<LaneFunction> {
             name: "lane_tag",
             args: vec!["label", "bool"],
             result: "label",
-            kernel: Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
-                let flags = args[1].as_bool();
-                for (i, row) in out.as_var().iter_mut().enumerate() {
-                    let upper = flags[i];
-                    row.extend(args[0].row(i).iter().map(|&c| {
-                        if upper {
-                            c.to_ascii_uppercase()
-                        } else {
-                            c.to_ascii_lowercase()
-                        }
-                    }));
-                }
-                Ok(())
-            }),
+            kernel: Box::new(
+                |_ctx: &mut HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                    let flags = args[1].as_bool();
+                    for (i, row) in out.as_var().iter_mut().enumerate() {
+                        let upper = flags[i];
+                        row.extend(args[0].row(i).iter().map(|&c| {
+                            if upper {
+                                c.to_ascii_uppercase()
+                            } else {
+                                c.to_ascii_lowercase()
+                            }
+                        }));
+                    }
+                    Ok(())
+                },
+            ),
         },
         // lane_flag_not(flag) → flag: the flag negated, over a bool lane.
         LaneFunction {
             name: "lane_flag_not",
             args: vec!["flag"],
             result: "flag",
-            kernel: Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
-                let out = out.as_bool();
-                for (i, &v) in args[0].as_bool().iter().enumerate() {
-                    out[i] = !v;
-                }
-                Ok(())
-            }),
+            kernel: Box::new(
+                |_ctx: &mut HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                    let out = out.as_bool();
+                    for (i, &v) in args[0].as_bool().iter().enumerate() {
+                        out[i] = !v;
+                    }
+                    Ok(())
+                },
+            ),
         },
         // lane_ratio(f32, f64) → f64: the first divided by the second, in f64; a zero divisor fails.
         LaneFunction {
             name: "lane_ratio",
             args: vec!["f32", "f64"],
             result: "f64",
-            kernel: Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
-                let (a, b, out) = (args[0].as_f32(), args[1].as_f64(), out.as_f64());
-                for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
-                    if b == 0.0 {
-                        return Err(lane_fail(i, SqlState::DivisionByZero, "division by zero"));
+            kernel: Box::new(
+                |_ctx: &mut HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                    let (a, b, out) = (args[0].as_f32(), args[1].as_f64(), out.as_f64());
+                    for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
+                        if b == 0.0 {
+                            return Err(lane_fail(i, SqlState::DivisionByZero, "division by zero"));
+                        }
+                        out[i] = f64::from(a) / b;
                     }
-                    out[i] = f64::from(a) / b;
-                }
-                Ok(())
-            }),
+                    Ok(())
+                },
+            ),
         },
     ]
 }
@@ -404,11 +417,13 @@ fn aggregates(
     label: HostTypeHandle,
 ) -> Vec<HostAggregate> {
     let ord_step = |ord64: HostTypeHandle| -> crate::HostAggregateStep {
-        Box::new(move |state: &Value, args: &[Value]| {
-            let a = state.as_host_int().unwrap_or_default();
-            let b = args[0].as_host_int().unwrap_or_default();
-            Ok(ord64.int_value(ord_sum(a, b)?))
-        })
+        Box::new(
+            move |_ctx: &mut HostContext<'_>, state: &Value, args: &[Value]| {
+                let a = state.as_host_int().unwrap_or_default();
+                let b = args[0].as_host_int().unwrap_or_default();
+                Ok(ord64.int_value(ord_sum(a, b)?))
+            },
+        )
     };
     let label_out = label.clone();
     vec![
@@ -437,21 +452,23 @@ fn aggregates(
             vec!["i64"],
             "i64",
             "i64",
-            Box::new(|state: &Value, args: &[Lane<'_>]| {
-                let mut acc = int_arg(state);
-                for (i, &v) in args[0].as_i64().iter().enumerate() {
-                    let fail = || {
-                        lane_fail(
-                            i,
-                            SqlState::NumericValueOutOfRange,
-                            "lane_sumsq out of range",
-                        )
-                    };
-                    let sq = v.checked_mul(v).ok_or_else(fail)?;
-                    acc = acc.checked_add(sq).ok_or_else(fail)?;
-                }
-                Ok(Value::Int(acc))
-            }),
+            Box::new(
+                |_ctx: &mut HostContext<'_>, state: &Value, args: &[Lane<'_>]| {
+                    let mut acc = int_arg(state);
+                    for (i, &v) in args[0].as_i64().iter().enumerate() {
+                        let fail = || {
+                            lane_fail(
+                                i,
+                                SqlState::NumericValueOutOfRange,
+                                "lane_sumsq out of range",
+                            )
+                        };
+                        let sq = v.checked_mul(v).ok_or_else(fail)?;
+                        acc = acc.checked_add(sq).ok_or_else(fail)?;
+                    }
+                    Ok(Value::Int(acc))
+                },
+            ),
         )
         .initial(Value::Int(0))
         .component_id(component_of("lane_sumsq", &["i64"])),
@@ -461,17 +478,19 @@ fn aggregates(
             vec!["hex8"],
             "hex8",
             "hex8",
-            Box::new(move |state: &Value, args: &[Lane<'_>]| {
-                let mut acc = state.host_body().unwrap_or_default().to_vec();
-                if let Lane::Fixed { bytes, stride } = args[0] {
-                    for row in bytes.chunks(stride) {
-                        for (a, b) in acc.iter_mut().zip(row) {
-                            *a ^= *b;
+            Box::new(
+                move |_ctx: &mut HostContext<'_>, state: &Value, args: &[Lane<'_>]| {
+                    let mut acc = state.host_body().unwrap_or_default().to_vec();
+                    if let Lane::Fixed { bytes, stride } = args[0] {
+                        for row in bytes.chunks(stride) {
+                            for (a, b) in acc.iter_mut().zip(row) {
+                                *a ^= *b;
+                            }
                         }
                     }
-                }
-                Ok(hex8.value(acc))
-            }),
+                    Ok(hex8.value(acc))
+                },
+            ),
         )
         .component_id(component_of("hex_xor", &["hex8"])),
         // label_join(label) → text: the labels joined with ',' in fold order, bracketed by the final.
@@ -480,17 +499,19 @@ fn aggregates(
             vec!["label"],
             "label",
             "text",
-            Box::new(move |state: &Value, args: &[Value]| {
-                let mut acc = state.host_body().unwrap_or_default().to_vec();
-                if !acc.is_empty() {
-                    acc.push(b',');
-                }
-                acc.extend_from_slice(args[0].host_body().unwrap_or_default());
-                Ok(label.value(acc))
-            }),
+            Box::new(
+                move |_ctx: &mut HostContext<'_>, state: &Value, args: &[Value]| {
+                    let mut acc = state.host_body().unwrap_or_default().to_vec();
+                    if !acc.is_empty() {
+                        acc.push(b',');
+                    }
+                    acc.extend_from_slice(args[0].host_body().unwrap_or_default());
+                    Ok(label.value(acc))
+                },
+            ),
         )
         .initial(label_out.value(Vec::new()))
-        .final_fn(Box::new(|state: &Value| {
+        .final_fn(Box::new(|_ctx: &mut HostContext<'_>, state: &Value| {
             let body = String::from_utf8_lossy(state.host_body().unwrap_or_default());
             Ok(Value::Text(format!("[{body}]")))
         }))
@@ -502,21 +523,23 @@ fn aggregates(
             vec!["i64"],
             "i64",
             "i64",
-            Box::new(|state: &Value, args: &[Value]| {
-                let v = int_arg(&args[0]);
-                if v < 0 {
-                    return Ok(Value::Null);
-                }
-                int_arg(state)
-                    .checked_add(v)
-                    .map(Value::Int)
-                    .ok_or_else(|| {
-                        EngineError::new(
-                            SqlState::NumericValueOutOfRange,
-                            "sum_until_neg out of range",
-                        )
-                    })
-            }),
+            Box::new(
+                |_ctx: &mut HostContext<'_>, state: &Value, args: &[Value]| {
+                    let v = int_arg(&args[0]);
+                    if v < 0 {
+                        return Ok(Value::Null);
+                    }
+                    int_arg(state)
+                        .checked_add(v)
+                        .map(Value::Int)
+                        .ok_or_else(|| {
+                            EngineError::new(
+                                SqlState::NumericValueOutOfRange,
+                                "sum_until_neg out of range",
+                            )
+                        })
+                },
+            ),
         )
         .initial(Value::Int(0))
         .component_id(component_of("sum_until_neg", &["i64"])),
@@ -524,6 +547,166 @@ fn aggregates(
 }
 
 /// A function's component identity: the extension's, its name and its argument types.
+/// One of the functions registered last, with its own volatility, strictness and size-scaled cost
+/// ([`context_functions`]), and one kernel form.
+struct ContextFunction {
+    name: &'static str,
+    args: Vec<&'static str>,
+    result: &'static str,
+    volatility: Volatility,
+    strict: bool,
+    per_byte: i64,
+    kernel: ContextKernel,
+}
+
+/// A context function's kernel form.
+enum ContextKernel {
+    Row(HostKernel),
+    Batch(HostBatchKernel),
+    Lane(HostLaneKernel),
+}
+
+/// The functions that exercise the kernel context, a non-strict registration and a size-scaled cost
+/// (host-types.md §11.1), registered in this order after the aggregates. `ord_or_zero` is a lane
+/// kernel and `ctx_burn`, `zone_offset`, `zone_offset_immutable` and `sized_len` are batch kernels,
+/// so the prefetch sites (extensibility.md §4.2.1) see a NULL lane row, a speculative charge, a
+/// speculative zone read, a speculative gating failure and a prefetched size charge.
+fn context_functions() -> Vec<ContextFunction> {
+    vec![
+        // ord_or_zero(ord64) → ord64: its argument, or #0 for NULL — CALLED ON NULL INPUT, a lane
+        // kernel reading the lane's NULL mask.
+        ContextFunction {
+            name: "ord_or_zero",
+            args: vec!["ord64"],
+            result: "ord64",
+            volatility: Volatility::Immutable,
+            strict: false,
+            per_byte: 0,
+            kernel: ContextKernel::Lane(Box::new(
+                |ctx: &mut HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                    let nulls = ctx.lane_nulls(0);
+                    let out = out.as_i64();
+                    for (i, &v) in args[0].as_i64().iter().enumerate() {
+                        out[i] = if nulls.is_some_and(|n| n[i]) { 0 } else { v };
+                    }
+                    Ok(())
+                },
+            )),
+        },
+        // ctx_burn(i64) → i64: charges one unit per step for n steps, each charge guarded, and
+        // returns n.
+        ContextFunction {
+            name: "ctx_burn",
+            args: vec!["i64"],
+            result: "i64",
+            volatility: Volatility::Immutable,
+            strict: true,
+            per_byte: 0,
+            kernel: ContextKernel::Batch(Box::new(
+                |ctx: &mut HostContext<'_>, args: &[Vec<Value>], out: &mut Vec<Value>| {
+                    for v in &args[0] {
+                        let n = int_arg(v);
+                        for _ in 0..n {
+                            ctx.charge(1)?;
+                        }
+                        out.push(Value::Int(n));
+                    }
+                    Ok(())
+                },
+            )),
+        },
+        // ctx_reserve(i64) → i64: reserves n scalar bytes and returns n.
+        ContextFunction {
+            name: "ctx_reserve",
+            args: vec!["i64"],
+            result: "i64",
+            volatility: Volatility::Immutable,
+            strict: true,
+            per_byte: 0,
+            kernel: ContextKernel::Row(Box::new(|ctx, args| {
+                let n = int_arg(&args[0]);
+                ctx.reserve_scalar(n)?;
+                Ok(Value::Int(n))
+            })),
+        },
+        // zone_offset(timestamptz) → i64: the session time zone's UTC offset, in seconds, at the
+        // instant — STABLE, so it may read the zone.
+        ContextFunction {
+            name: "zone_offset",
+            args: vec!["timestamptz"],
+            result: "i64",
+            volatility: Volatility::Stable,
+            strict: true,
+            per_byte: 0,
+            kernel: ContextKernel::Batch(Box::new(zone_offsets)),
+        },
+        // random_i64() → i64: eight bytes of the random source, big-endian — VOLATILE.
+        ContextFunction {
+            name: "random_i64",
+            args: vec![],
+            result: "i64",
+            volatility: Volatility::Volatile,
+            strict: true,
+            per_byte: 0,
+            kernel: ContextKernel::Row(Box::new(|ctx, _args| {
+                let mut b = [0u8; 8];
+                ctx.random_fill(&mut b)?;
+                Ok(Value::Int(i64::from_be_bytes(b)))
+            })),
+        },
+        // zone_offset_immutable(timestamptz) → i64: zone_offset misdeclared IMMUTABLE, so its read
+        // of the zone fails with 38004.
+        ContextFunction {
+            name: "zone_offset_immutable",
+            args: vec!["timestamptz"],
+            result: "i64",
+            volatility: Volatility::Immutable,
+            strict: true,
+            per_byte: 0,
+            kernel: ContextKernel::Batch(Box::new(zone_offsets)),
+        },
+        // sized_len(text) → i64: the text's length in bytes, declaring a size-scaled cost of one
+        // unit per argument byte.
+        ContextFunction {
+            name: "sized_len",
+            args: vec!["text"],
+            result: "i64",
+            volatility: Volatility::Immutable,
+            strict: true,
+            per_byte: 1,
+            kernel: ContextKernel::Batch(Box::new(
+                |_ctx: &mut HostContext<'_>, args: &[Vec<Value>], out: &mut Vec<Value>| {
+                    for v in &args[0] {
+                        let n = match v {
+                            Value::Text(t) => t.len(),
+                            _ => 0,
+                        };
+                        out.push(Value::Int(i64::try_from(n).unwrap_or(i64::MAX)));
+                    }
+                    Ok(())
+                },
+            )),
+        },
+    ]
+}
+
+/// zone_offset's kernel: the session zone's offset at each timestamptz argument.
+fn zone_offsets(
+    ctx: &mut HostContext<'_>,
+    args: &[Vec<Value>],
+    out: &mut Vec<Value>,
+) -> Result<()> {
+    for v in &args[0] {
+        let micros = match v {
+            Value::Timestamptz(us) => *us,
+            _ => 0,
+        };
+        let off = ctx.time_zone_offset(micros)?;
+        out.push(Value::Int(i64::from(off)));
+    }
+    Ok(())
+}
+
 fn component_of(name: &str, args: &[&str]) -> String {
     format!("{COMPONENT_ID}/{name}({})", args.join(","))
 }
@@ -532,7 +715,8 @@ fn component_of(name: &str, args: &[&str]) -> String {
 /// `lower(icase)`, `mod(ord64, ord64)` and `twice(text)`, the
 /// `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag` casts, the implicit `label → text` cast, the `boolean → decimal` and `i16 → boolean` casts between
 /// built-in types, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`, `ord64 ## ord64` (ord_near),
-/// ord_heavy (declared cost 25), the six lane-kernel functions and the six aggregates to `b`.
+/// ord_heavy (declared cost 25), the six lane-kernel functions, the six aggregates and the seven
+/// context functions to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
         ("ord16", HostIntClass::Int16),
@@ -556,13 +740,15 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             name,
             args: vec!["i64"],
             result: name,
-            kernel: Box::new(move |args| Ok(h.int_value(int_arg(&args[0])))),
+            kernel: Box::new(move |_ctx, args| Ok(h.int_value(int_arg(&args[0])))),
         });
         fs.push(Function {
             name: "ord_value",
             args: vec![name],
             result: "i64",
-            kernel: Box::new(|args| Ok(Value::Int(args[0].as_host_int().unwrap_or_default()))),
+            kernel: Box::new(|_ctx, args| {
+                Ok(Value::Int(args[0].as_host_int().unwrap_or_default()))
+            }),
         });
     }
     let ord64 = types[2].handle();
@@ -572,7 +758,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         name: "ord_add",
         args: vec!["ord64", "i64"],
         result: "ord64",
-        kernel: Box::new(move |args| {
+        kernel: Box::new(move |_ctx, args| {
             let a = args[0].as_host_int().unwrap_or_default();
             match a.checked_add(int_arg(&args[1])) {
                 Some(s) => Ok(ord64.int_value(s)),
@@ -587,7 +773,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         name: "ord_distance",
         args: vec!["ord64", "ord64"],
         result: "i64",
-        kernel: Box::new(|args| {
+        kernel: Box::new(|_ctx, args| {
             let a = args[0].as_host_int().unwrap_or_default();
             let b = args[1].as_host_int().unwrap_or_default();
             match a.checked_sub(b).and_then(i64::checked_abs) {
@@ -606,7 +792,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         name: "ord_near",
         args: vec!["ord64", "ord64"],
         result: "bool",
-        kernel: Box::new(|args| {
+        kernel: Box::new(|_ctx, args| {
             let a = args[0].as_host_int().unwrap_or_default();
             let b = args[1].as_host_int().unwrap_or_default();
             let (lo, hi) = if a > b { (b, a) } else { (a, b) };
@@ -619,7 +805,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         name: "ord_heavy",
         args: vec!["ord64"],
         result: "i64",
-        kernel: Box::new(|args| Ok(Value::Int(args[0].as_host_int().unwrap_or_default()))),
+        kernel: Box::new(|_ctx, args| Ok(Value::Int(args[0].as_host_int().unwrap_or_default()))),
     });
     for (name, n) in bytes {
         let t = HostType::new_bytes(
@@ -635,7 +821,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             name,
             args: vec!["bytea"],
             result: name,
-            kernel: Box::new(move |args| {
+            kernel: Box::new(move |_ctx, args| {
                 Ok(h.value(match &args[0] {
                     Value::Bytea(b) => b.clone(),
                     _ => Vec::new(),
@@ -646,7 +832,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             name: "hex_bytes",
             args: vec![name],
             result: "bytea",
-            kernel: Box::new(|args| {
+            kernel: Box::new(|_ctx, args| {
                 Ok(Value::Bytea(
                     args[0].host_body().unwrap_or_default().to_vec(),
                 ))
@@ -666,7 +852,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         name: "label_text",
         args: vec!["label"],
         result: "text",
-        kernel: Box::new(|args| {
+        kernel: Box::new(|_ctx, args| {
             Ok(Value::Text(
                 String::from_utf8_lossy(args[0].host_body().unwrap_or_default()).into_owned(),
             ))
@@ -697,13 +883,13 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         name: "step64",
         args: vec!["i64"],
         result: "step64",
-        kernel: Box::new(move |args| Ok(step64_handle.int_value(int_arg(&args[0])))),
+        kernel: Box::new(move |_ctx, args| Ok(step64_handle.int_value(int_arg(&args[0])))),
     });
     fs.push(Function {
         name: "step_value",
         args: vec!["step64"],
         result: "i64",
-        kernel: Box::new(|args| Ok(Value::Int(args[0].as_host_int().unwrap_or_default()))),
+        kernel: Box::new(|_ctx, args| Ok(Value::Int(args[0].as_host_int().unwrap_or_default()))),
     });
     // flag is a host type of the bool class (layout-classes.md §13.7 7d): `yes` or `no`, stored,
     // keyed and indexed as a boolean is, but not boolean.
@@ -714,7 +900,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         name: "flag",
         args: vec!["bool"],
         result: "flag",
-        kernel: Box::new(move |args| Ok(flag_handle.bool_value(bool_arg(&args[0])))),
+        kernel: Box::new(move |_ctx, args| Ok(flag_handle.bool_value(bool_arg(&args[0])))),
     });
     // tag and scaled are types whose class follows their typmod (layout-classes.md §13.7 7i): tag is
     // char(n) as a varbytes type whose use tag(n) stores in bytes(n), scaled an int64 whose use
@@ -739,7 +925,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         name: "flag_value",
         args: vec!["flag"],
         result: "bool",
-        kernel: Box::new(|args| Ok(Value::Bool(args[0].as_host_bool().unwrap_or_default()))),
+        kernel: Box::new(|_ctx, args| Ok(Value::Bool(args[0].as_host_bool().unwrap_or_default()))),
     });
     // flag_from_int and ord_from_bool build their result in another class's form, so the engine's
     // 22000 applies (host-types.md §2.1).
@@ -747,13 +933,13 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         name: "flag_from_int",
         args: vec!["i64"],
         result: "flag",
-        kernel: Box::new(|args| Ok(Value::host_int("flag", int_arg(&args[0])))),
+        kernel: Box::new(|_ctx, args| Ok(Value::host_int("flag", int_arg(&args[0])))),
     });
     fs.push(Function {
         name: "ord_from_bool",
         args: vec!["bool"],
         result: "ord64",
-        kernel: Box::new(|args| Ok(Value::host_bool("ord64", bool_arg(&args[0])))),
+        kernel: Box::new(|_ctx, args| Ok(Value::host_bool("ord64", bool_arg(&args[0])))),
     });
     // bool_to_decimal and i16_to_bool back the casts between two built-in types (host-types.md
     // §11.1, layout-classes.md §13.9): boolean → decimal explicit and i16 → boolean assignment, pairs
@@ -762,7 +948,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         name: "bool_to_decimal",
         args: vec!["bool"],
         result: "decimal",
-        kernel: Box::new(|args| {
+        kernel: Box::new(|_ctx, args| {
             Ok(Value::Decimal(crate::Decimal::from_i64(i64::from(
                 bool_arg(&args[0]),
             ))))
@@ -772,7 +958,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         name: "i16_to_bool",
         args: vec!["i16"],
         result: "bool",
-        kernel: Box::new(|args| Ok(Value::Bool(int_arg(&args[0]) != 0))),
+        kernel: Box::new(|_ctx, args| Ok(Value::Bool(int_arg(&args[0]) != 0))),
     });
     // json_size, jsonb_count and path_size take the json types (host-types.md §2.2, §11.1): any
     // preloaded type may be a host function's parameter.
@@ -781,13 +967,13 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         args: vec!["json"],
         result: "i64",
         // A json value's text, as stored.
-        kernel: Box::new(|args| Ok(Value::Int(text_len(&args[0])))),
+        kernel: Box::new(|_ctx, args| Ok(Value::Int(text_len(&args[0])))),
     });
     fs.push(Function {
         name: "jsonb_count",
         args: vec!["jsonb"],
         result: "i64",
-        kernel: Box::new(|args| {
+        kernel: Box::new(|_ctx, args| {
             let n = match &args[0] {
                 Value::Jsonb(crate::json::JsonNode::Object(members)) => members.len(),
                 Value::Jsonb(crate::json::JsonNode::Array(elems)) => elems.len(),
@@ -801,7 +987,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         args: vec!["jsonpath"],
         result: "i64",
         // A jsonpath value's canonical text.
-        kernel: Box::new(|args| Ok(Value::Int(text_len(&args[0])))),
+        kernel: Box::new(|_ctx, args| Ok(Value::Int(text_len(&args[0])))),
     });
     // lower(icase) → icase and mod(ord64, ord64) → ord64 overload names a dedicated resolver owns
     // (lower/upper's, and mod's among hand_resolved_functions): each is called once the resolver
@@ -810,7 +996,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         name: "lower",
         args: vec!["icase"],
         result: "icase",
-        kernel: Box::new(move |args| {
+        kernel: Box::new(move |_ctx, args| {
             Ok(icase_handle.value(icase_key(args[0].host_body().unwrap_or_default())))
         }),
     });
@@ -818,7 +1004,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         name: "mod",
         args: vec!["ord64", "ord64"],
         result: "ord64",
-        kernel: Box::new(move |args| {
+        kernel: Box::new(move |_ctx, args| {
             let a = args[0].as_host_int().unwrap_or_default();
             let b = args[1].as_host_int().unwrap_or_default();
             match b {
@@ -837,7 +1023,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         name: "twice",
         args: vec!["text"],
         result: "text",
-        kernel: Box::new(|args| {
+        kernel: Box::new(|_ctx, args| {
             let t = match &args[0] {
                 Value::Text(t) => t.as_str(),
                 _ => "",
@@ -900,6 +1086,20 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     }
     for a in aggregates(agg_ord64, agg_hex8, agg_label) {
         b = b.register_aggregate(a)?;
+    }
+    for f in context_functions() {
+        let id = component_of(f.name, &f.args);
+        let hf = match f.kernel {
+            ContextKernel::Row(k) => HostFunction::new(f.name, f.args, f.result, k),
+            ContextKernel::Batch(k) => HostFunction::batched(f.name, f.args, f.result, k),
+            ContextKernel::Lane(k) => HostFunction::lanes(f.name, f.args, f.result, k),
+        };
+        b = b.register_function(
+            hf.volatility(f.volatility)
+                .strict(f.strict)
+                .size_cost(f.per_byte)
+                .component_id(id),
+        )?;
     }
     Ok(b)
 }

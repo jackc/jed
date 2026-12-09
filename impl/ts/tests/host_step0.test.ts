@@ -49,7 +49,7 @@ function stepEnv(...funcs: HostFunctionSpec[]): Environment {
       name: "m2_num",
       argTypes: ["money2"],
       result: "numeric",
-      kernel: (a) => decimalValue(parseDecimalLiteral(bodyText(a[0]!))),
+      kernel: (_ctx, a) => decimalValue(parseDecimalLiteral(bodyText(a[0]!))),
       volatility: "immutable",
     },
     // 1.5 seconds after the timestamp epoch, whatever the body.
@@ -64,7 +64,7 @@ function stepEnv(...funcs: HostFunctionSpec[]): Environment {
       name: "to_lo",
       argTypes: ["up"],
       result: "lo",
-      kernel: (a) => hostValue("lo", UTF8.encode(bodyText(a[0]!).toLowerCase())),
+      kernel: (_ctx, a) => hostValue("lo", UTF8.encode(bodyText(a[0]!).toLowerCase())),
       volatility: "immutable",
     },
     ...funcs,
@@ -157,7 +157,7 @@ function countingFn(
     name,
     argTypes: ["i64"],
     result: "i64",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       calls.n++;
       const v = a[0]!;
       if (v.kind !== "int") throw new Error("an int argument");
@@ -210,7 +210,7 @@ function immGeo(version: number): HostFunctionSpec {
     name: "geo_hash",
     argTypes: ["i64"],
     result: "i64",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       const v = a[0]!;
       if (v.kind !== "int") throw new Error("an int argument");
       return intValue(v.int * 10n);

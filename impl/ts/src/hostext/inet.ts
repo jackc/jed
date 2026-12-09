@@ -243,7 +243,7 @@ function hostOf(typ: string, a: Addr): Value {
 
 // boolOp wraps a family-checked binary predicate: different families are never related.
 function boolOp(f: (a: Addr, b: Addr) => boolean): HostKernel {
-  return (args) => {
+  return (_ctx, args) => {
     const a = arg(args[0]!);
     const b = arg(args[1]!);
     if (a.family !== b.family) return boolValue(false);
@@ -312,18 +312,18 @@ function functions(): Fn[] {
   };
   for (const t of ["inet", "cidr"]) {
     const cidr = t === "cidr";
-    add("abbrev", [t], "text", (args) => {
+    add("abbrev", [t], "text", (_ctx, args) => {
       const a = arg(args[0]!);
       return textValue(
         cidr ? cidrNtop(a.family, a.bytes(), a.bits) : netNtop(a.family, a.bytes(), a.bits),
       );
     });
     // text: network_show — the whole address, always with /bits.
-    add("text", [t], "text", (args) => {
+    add("text", [t], "text", (_ctx, args) => {
       const a = arg(args[0]!);
       return textValue(`${netNtop(a.family, a.bytes(), a.maxbits())}/${a.bits}`);
     });
-    add("set_masklen", [t, "i32"], t, (args) => {
+    add("set_masklen", [t, "i32"], t, (_ctx, args) => {
       const a = arg(args[0]!);
       let bits = Number(intArg(args[1]!));
       if (bits === -1) bits = a.maxbits();
@@ -335,7 +335,7 @@ function functions(): Fn[] {
       return hostOf("inet", a);
     });
   }
-  add("broadcast", ["inet"], "inet", (args) => {
+  add("broadcast", ["inet"], "inet", (_ctx, args) => {
     const a = arg(args[0]!);
     let bits = a.bits;
     for (let k = 0; k < a.size(); k++) {
@@ -353,13 +353,15 @@ function functions(): Fn[] {
     }
     return hostOf("inet", a);
   });
-  add("family", ["inet"], "i32", (args) => intValue(arg(args[0]!).family === FAMILY_V4 ? 4n : 6n));
+  add("family", ["inet"], "i32", (_ctx, args) =>
+    intValue(arg(args[0]!).family === FAMILY_V4 ? 4n : 6n),
+  );
   // host: the whole address, never a mask.
-  add("host", ["inet"], "text", (args) => {
+  add("host", ["inet"], "text", (_ctx, args) => {
     const a = arg(args[0]!);
     return textValue(netNtop(a.family, a.bytes(), a.maxbits()));
   });
-  add("hostmask", ["inet"], "inet", (args) => {
+  add("hostmask", ["inet"], "inet", (_ctx, args) => {
     const a = arg(args[0]!);
     const d = new Addr();
     d.family = a.family;
@@ -376,7 +378,7 @@ function functions(): Fn[] {
     d.bits = a.maxbits();
     return hostOf("inet", d);
   });
-  add("netmask", ["inet"], "inet", (args) => {
+  add("netmask", ["inet"], "inet", (_ctx, args) => {
     const a = arg(args[0]!);
     const d = new Addr();
     d.family = a.family;
@@ -393,12 +395,12 @@ function functions(): Fn[] {
     d.bits = a.maxbits();
     return hostOf("inet", d);
   });
-  add("masklen", ["inet"], "i32", (args) => intValue(BigInt(arg(args[0]!).bits)));
-  add("network", ["inet"], "cidr", (args) => {
+  add("masklen", ["inet"], "i32", (_ctx, args) => intValue(BigInt(arg(args[0]!).bits)));
+  add("network", ["inet"], "cidr", (_ctx, args) => {
     const a = arg(args[0]!);
     return hostOf("cidr", setMasklen(a, a.bits));
   });
-  add("inet_merge", ["inet", "inet"], "cidr", (args) => {
+  add("inet_merge", ["inet", "inet"], "cidr", (_ctx, args) => {
     const a = arg(args[0]!);
     const b = arg(args[1]!);
     if (a.family !== b.family) {
@@ -410,16 +412,16 @@ function functions(): Fn[] {
     const n = Math.min(a.bits, b.bits);
     return hostOf("cidr", setMasklen(a, bitncommon(a.bytes(), b.bytes(), n)));
   });
-  add("inet_same_family", ["inet", "inet"], "bool", (args) =>
+  add("inet_same_family", ["inet", "inet"], "bool", (_ctx, args) =>
     boolValue(arg(args[0]!).family === arg(args[1]!).family),
   );
   // The cast functions: cidr(inet) is inet_to_cidr; inet(cidr) relabels (PostgreSQL's binary
   // coercion), since a cidr's body is already a valid inet body.
-  add("cidr", ["inet"], "cidr", (args) => {
+  add("cidr", ["inet"], "cidr", (_ctx, args) => {
     const a = arg(args[0]!);
     return hostOf("cidr", setMasklen(a, a.bits));
   });
-  add("inet", ["cidr"], "inet", (args) => {
+  add("inet", ["cidr"], "inet", (_ctx, args) => {
     const v = args[0]!;
     return hostValue("inet", (v.kind === "host" ? v.body : undefined) ?? new Uint8Array(0));
   });
@@ -459,12 +461,14 @@ function functions(): Fn[] {
       );
     }
   }
-  add("inetpl", ["inet", "i64"], "inet", (args) => inetpl(arg(args[0]!), intArg(args[1]!)));
-  add("int8pl_inet", ["i64", "inet"], "inet", (args) => inetpl(arg(args[1]!), intArg(args[0]!)));
+  add("inetpl", ["inet", "i64"], "inet", (_ctx, args) => inetpl(arg(args[0]!), intArg(args[1]!)));
+  add("int8pl_inet", ["i64", "inet"], "inet", (_ctx, args) =>
+    inetpl(arg(args[1]!), intArg(args[0]!)),
+  );
   // PostgreSQL negates in two's complement: -minimum is minimum.
-  add("inetmi_int8", ["inet", "i64"], "inet", (args) =>
+  add("inetmi_int8", ["inet", "i64"], "inet", (_ctx, args) =>
     inetpl(arg(args[0]!), BigInt.asIntN(64, -intArg(args[1]!))),
   );
-  add("inetmi", ["inet", "inet"], "i64", (args) => inetmi(arg(args[0]!), arg(args[1]!)));
+  add("inetmi", ["inet", "inet"], "i64", (_ctx, args) => inetmi(arg(args[0]!), arg(args[1]!)));
   return fs;
 }

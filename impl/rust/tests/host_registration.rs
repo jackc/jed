@@ -18,7 +18,7 @@ fn echo(name: &str, arg: &str) -> HostFunction {
         name,
         vec![arg],
         arg,
-        Box::new(|args: &[Value]| Ok(args[0].clone())),
+        Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| Ok(args[0].clone())),
     )
 }
 
@@ -28,7 +28,7 @@ fn keep(name: &str) -> HostAggregate {
         vec!["i64"],
         "i64",
         "i64",
-        Box::new(|state: &Value, _: &[Value]| Ok(state.clone())),
+        Box::new(|_ctx: &mut jed::HostContext<'_>, state: &Value, _: &[Value]| Ok(state.clone())),
     )
 }
 

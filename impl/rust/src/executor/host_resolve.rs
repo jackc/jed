@@ -68,6 +68,8 @@ pub(crate) fn host_call_node(
             volatile: f.volatility == crate::extension::Volatility::Volatile,
             cost: f.cost,
             trap: host_trap_class(f),
+            strict: f.strict,
+            coll: None,
         },
         sig_resolved(registry, &f.result),
     )
@@ -107,10 +109,15 @@ pub(crate) fn note_host_call(params: &mut ParamTypes, registry: &ExtensionRegist
     }
 }
 
-/// `arg` wrapped in the registered cast's function call.
+/// `arg` wrapped in the registered cast's function call, which is strict whatever the function
+/// declares (`HostFunction::strict`).
 pub(crate) fn host_cast_node(registry: &ExtensionRegistry, c: &HostCastEntry, arg: RExpr) -> RExpr {
     let name = registry.function(c.func).name.clone();
-    host_call_node(registry, c.func, &name, vec![arg], false).0
+    let mut node = host_call_node(registry, c.func, &name, vec![arg], false).0;
+    if let RExpr::HostFunc { strict, .. } = &mut node {
+        *strict = true;
+    }
+    node
 }
 
 /// The first host candidate whose declared types equal the argument types exactly.
@@ -170,11 +177,67 @@ pub(crate) fn adopt_host_slot(
     adopt_unknown_arg(scope, arg, sig_col_type(registry, slot), r, params)
 }
 
+/// Record host call node `r`'s input collation (`HostContext::collation`, extensibility.md §4.2.4):
+/// the derivation its collatable arguments (`args`, as written) combine to, as a built-in call's
+/// (collation.md §1). An explicit conflict is the derivation's own error; two implicit collations
+/// are recorded indeterminate, an error only when the kernel reads it (PostgreSQL's rule for a
+/// function's input collation). Its own never-inlined frame: it is on the recursive resolve path.
+#[inline(never)]
+pub(crate) fn note_host_input_collation<'e>(
+    scope: &Scope,
+    r: &mut RExpr,
+    args: impl ExactSizeIterator<Item = &'e Expr>,
+) -> Result<()> {
+    let RExpr::HostFunc { id, coll, .. } = r else {
+        return Ok(());
+    };
+    let f = host_registry(scope).function(*id);
+    if args.len() != f.arg_types.len() {
+        return Ok(());
+    }
+    let mut collatable = false;
+    let mut d = Deriv::None;
+    for (a, t) in args.zip(&f.arg_types) {
+        if !t.collatable() {
+            continue;
+        }
+        collatable = true;
+        d = combine_deriv(d, derive_collation(scope, a)?)?;
+    }
+    if !collatable {
+        return Ok(());
+    }
+    *coll = Some(Box::new(match d {
+        Deriv::Indeterminate(_) | Deriv::Conflicted => HostInputColl::Indeterminate,
+        Deriv::Implicit(name, _) | Deriv::Explicit(name, _) => HostInputColl::Named(name),
+        Deriv::None => HostInputColl::Named("C".to_string()),
+    }));
+    Ok(())
+}
+
 /// Resolve `lhs SYMBOL rhs` against the host operators registered for the symbol, as host functions
-/// are matched (extensibility.md §4.2.2 step 2). `Ok(None)` when none matches. Its own never-inlined
-/// frame: `resolve_binary` is on the recursive path of an operator chain (spec/design/cost.md §7.1).
+/// are matched (extensibility.md §4.2.2 step 2), recording the call's input collation. `Ok(None)`
+/// when none matches. Its own never-inlined frame: `resolve_binary` is on the recursive path of an
+/// operator chain (spec/design/cost.md §7.1).
 #[inline(never)]
 fn resolve_host_operator(
+    scope: &Scope,
+    sym: &str,
+    lhs: &Expr,
+    rhs: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Option<(RExpr, ResolvedType)>> {
+    let Some((mut r, t)) = resolve_host_operator_call(scope, sym, lhs, rhs, agg, params)? else {
+        return Ok(None);
+    };
+    note_host_input_collation(scope, &mut r, [lhs, rhs].into_iter())?;
+    Ok(Some((r, t)))
+}
+
+/// [`resolve_host_operator`] before the call's input collation is recorded.
+#[inline(never)]
+fn resolve_host_operator_call(
     scope: &Scope,
     sym: &str,
     lhs: &Expr,
@@ -1289,31 +1352,33 @@ pub(crate) fn reconcile_host_membership(
 /// Convert the values a membership subquery's body produced to the left operand's type by the
 /// implicit cast reconciling them ([`reconcile_host_membership`]: `elem_cast`), in place, prefetching
 /// the run in chunks (extensibility.md §4.2.1), returning the cost to charge: the cast function's
-/// declared cost per non-NULL value, charged by the caller once every value converted. A conversion
-/// that raises returns the error, charging nothing (host-types.md §5.2). No conversion costs nothing.
+/// declared cost and size-scaled cost per non-NULL value, and what its kernel charges through its
+/// context, charged by the caller once every value converted. A conversion that raises returns the
+/// error, charging nothing (host-types.md §5.2). No conversion costs nothing.
 pub(crate) fn convert_membership_values(
-    registry: &ExtensionRegistry,
+    exec: &Engine,
     elem_cast: Option<usize>,
     vals: &mut [Value],
 ) -> Result<i64> {
     let Some(id) = elem_cast else {
         return Ok(0);
     };
-    let hf = registry.function(id);
-    let mut run = HostValueRun::new(registry, id);
-    let mut cost = 0;
+    let hf = exec.session.env.functions().function(id);
+    let mut run = HostValueRun::new(exec, id);
+    // The summed cost is charged by the caller, so nothing here can abort mid-run: the run's meter
+    // has no ceiling, and a kernel's own charges accrue into it.
+    let mut m = exec.session.scratch_meter();
     for k in 0..vals.len() {
         if matches!(vals[k], Value::Null) {
             continue;
         }
-        cost += hf.cost;
+        m.charge(hf.cost);
+        m.charge(hf.size_charge(&vals[k..k + 1]));
         let v = std::mem::replace(&mut vals[k], Value::Null);
-        // The summed cost is charged by the caller, so nothing here can abort mid-run: the run is
-        // unmetered.
-        let out = run.call(k, vals.len(), v, |j| vals[j].clone(), None)?;
+        let out = run.call(k, vals.len(), v, |j| vals[j].clone(), &mut m, false)?;
         vals[k] = out;
     }
-    Ok(cost)
+    Ok(m.accrued)
 }
 
 /// The registered assignment-or-implicit cast storing a value of type `from` into a slot of type
@@ -1345,23 +1410,24 @@ pub(crate) fn host_store_cast(
 /// declared cost per non-NULL value, as a call would. The rows are in hand, so each column's run
 /// prefetches in chunks (extensibility.md §4.2.1 "per-value cast loops").
 pub(crate) fn apply_host_store_casts(
-    registry: &ExtensionRegistry,
+    exec: &Engine,
     casts: &[(usize, HostCastEntry)],
     rows: &mut [Vec<Value>],
     m: &mut Meter,
 ) -> Result<()> {
     for (pos, c) in casts {
         let pos = *pos;
-        let hf = registry.function(c.func);
-        let mut run = HostValueRun::new(registry, c.func);
+        let hf = exec.session.env.functions().function(c.func);
+        let mut run = HostValueRun::new(exec, c.func);
         for k in 0..rows.len() {
             if matches!(rows[k][pos], Value::Null) {
                 continue;
             }
             m.charge(hf.cost);
             m.checkpoint()?;
+            hf.charge_size(m, &rows[k][pos..pos + 1])?;
             let v = std::mem::replace(&mut rows[k][pos], Value::Null);
-            let out = run.call(k, rows.len(), v, |j| rows[j][pos].clone(), Some(m))?;
+            let out = run.call(k, rows.len(), v, |j| rows[j][pos].clone(), m, true)?;
             rows[k][pos] = out;
         }
     }
@@ -1537,13 +1603,13 @@ pub(crate) fn alter_host_gate(
 /// dimensions and bounds are kept. The elements are in hand, so the run prefetches them in chunks
 /// (extensibility.md §4.2.1 "per-value cast loops").
 pub(crate) fn host_call_elements(
-    reg: &ExtensionRegistry,
+    exec: &Engine,
     id: usize,
     a: ArrayVal,
     m: &mut Meter,
 ) -> Result<Value> {
-    let hf = reg.function(id);
-    let mut run = HostValueRun::new(reg, id);
+    let hf = exec.session.env.functions().function(id);
+    let mut run = HostValueRun::new(exec, id);
     // Each element is moved out as it is converted; the run reads only the elements after it.
     let mut src = a.elements;
     let n = src.len();
@@ -1556,7 +1622,8 @@ pub(crate) fn host_call_elements(
         }
         m.charge(hf.cost);
         m.checkpoint()?;
-        elements.push(run.call(k, n, el, |j| src[j].clone(), Some(m))?);
+        hf.charge_size(m, std::slice::from_ref(&el))?;
+        elements.push(run.call(k, n, el, |j| src[j].clone(), m, true)?);
     }
     Ok(Value::Array(ArrayVal {
         dims: a.dims,
@@ -1632,7 +1699,7 @@ mod registration_tests {
                 "hf",
                 vec![ScalarType::Int64],
                 ScalarType::Int64,
-                Box::new(|args: &[Value]| Ok(args[0].clone())),
+                Box::new(|_ctx, args: &[Value]| Ok(args[0].clone())),
             )
             .volatility(v);
             let env = crate::Environment::builder()

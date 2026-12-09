@@ -6759,7 +6759,7 @@ fn resolve_node(
                 ));
             }
             let names = arg_names.as_deref().map(Vec::as_slice);
-            resolve_func_call(
+            let (mut r, t) = resolve_func_call(
                 scope,
                 name,
                 args,
@@ -6771,7 +6771,11 @@ fn resolve_node(
                 *variadic,
                 agg,
                 params,
-            )
+            )?;
+            // A host call's input collation (HostContext::collation), from its arguments as
+            // written.
+            note_host_input_collation(scope, &mut r, args.iter())?;
+            Ok((r, t))
         }),
         Expr::Literal(Literal::Null, _) => Ok((RExpr::ConstNull, ResolvedType::Null)),
         Expr::Literal(Literal::Bool(b), _) => Ok((RExpr::ConstBool(*b), ResolvedType::Bool)),

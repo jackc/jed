@@ -36,7 +36,7 @@ pub(super) fn functions(types: &Types) -> Vec<Function> {
             "abbrev",
             vec![t],
             "text",
-            Box::new(move |args| {
+            Box::new(move |_ctx, args| {
                 let a = arg(&args[0]);
                 Ok(Value::Text(if cidr {
                     cidr_ntop(a.family, a.bytes(), a.bits)
@@ -50,7 +50,7 @@ pub(super) fn functions(types: &Types) -> Vec<Function> {
             "text",
             vec![t],
             "text",
-            Box::new(|args| {
+            Box::new(|_ctx, args| {
                 let a = arg(&args[0]);
                 let s = net_ntop(a.family, a.bytes(), a.maxbits());
                 Ok(Value::Text(format!("{s}/{}", a.bits)))
@@ -61,7 +61,7 @@ pub(super) fn functions(types: &Types) -> Vec<Function> {
             "set_masklen",
             vec![t, "i32"],
             t,
-            Box::new(move |args| {
+            Box::new(move |_ctx, args| {
                 let mut a = arg(&args[0]);
                 let mut bits = int_arg(&args[1]);
                 if bits == -1 {
@@ -87,7 +87,7 @@ pub(super) fn functions(types: &Types) -> Vec<Function> {
         "broadcast",
         vec!["inet"],
         "inet",
-        Box::new(move |args| {
+        Box::new(move |_ctx, args| {
             let mut a = arg(&args[0]);
             let mut bits = a.bits;
             for k in 0..a.size() {
@@ -110,7 +110,7 @@ pub(super) fn functions(types: &Types) -> Vec<Function> {
         "family",
         vec!["inet"],
         "i32",
-        Box::new(|args| {
+        Box::new(|_ctx, args| {
             Ok(Value::Int(if arg(&args[0]).family == FAMILY_V4 {
                 4
             } else {
@@ -123,7 +123,7 @@ pub(super) fn functions(types: &Types) -> Vec<Function> {
         "host",
         vec!["inet"],
         "text",
-        Box::new(|args| {
+        Box::new(|_ctx, args| {
             let a = arg(&args[0]);
             Ok(Value::Text(net_ntop(a.family, a.bytes(), a.maxbits())))
         }),
@@ -133,7 +133,7 @@ pub(super) fn functions(types: &Types) -> Vec<Function> {
         "hostmask",
         vec!["inet"],
         "inet",
-        Box::new(move |args| {
+        Box::new(move |_ctx, args| {
             let a = arg(&args[0]);
             let mut d = Addr {
                 family: a.family,
@@ -160,7 +160,7 @@ pub(super) fn functions(types: &Types) -> Vec<Function> {
         "netmask",
         vec!["inet"],
         "inet",
-        Box::new(move |args| {
+        Box::new(move |_ctx, args| {
             let a = arg(&args[0]);
             let mut d = Addr {
                 family: a.family,
@@ -186,14 +186,14 @@ pub(super) fn functions(types: &Types) -> Vec<Function> {
         "masklen",
         vec!["inet"],
         "i32",
-        Box::new(|args| Ok(Value::Int(arg(&args[0]).bits as i64))),
+        Box::new(|_ctx, args| Ok(Value::Int(arg(&args[0]).bits as i64))),
     );
     let ty = types.clone();
     add(
         "network",
         vec!["inet"],
         "cidr",
-        Box::new(move |args| {
+        Box::new(move |_ctx, args| {
             let a = arg(&args[0]);
             Ok(host_value(&ty.cidr, &set_masklen(&a, a.bits)))
         }),
@@ -203,7 +203,7 @@ pub(super) fn functions(types: &Types) -> Vec<Function> {
         "inet_merge",
         vec!["inet", "inet"],
         "cidr",
-        Box::new(move |args| {
+        Box::new(move |_ctx, args| {
             let (a, b) = (arg(&args[0]), arg(&args[1]));
             if a.family != b.family {
                 return Err(EngineError::new(
@@ -222,7 +222,7 @@ pub(super) fn functions(types: &Types) -> Vec<Function> {
         "inet_same_family",
         vec!["inet", "inet"],
         "bool",
-        Box::new(|args| Ok(Value::Bool(arg(&args[0]).family == arg(&args[1]).family))),
+        Box::new(|_ctx, args| Ok(Value::Bool(arg(&args[0]).family == arg(&args[1]).family))),
     );
     // The cast functions: cidr(inet) is inet_to_cidr; inet(cidr) relabels (PostgreSQL's binary
     // coercion), since a cidr's body is already a valid inet body.
@@ -231,7 +231,7 @@ pub(super) fn functions(types: &Types) -> Vec<Function> {
         "cidr",
         vec!["inet"],
         "cidr",
-        Box::new(move |args| {
+        Box::new(move |_ctx, args| {
             let a = arg(&args[0]);
             Ok(host_value(&ty.cidr, &set_masklen(&a, a.bits)))
         }),
@@ -241,7 +241,7 @@ pub(super) fn functions(types: &Types) -> Vec<Function> {
         "inet",
         vec!["cidr"],
         "inet",
-        Box::new(move |args| Ok(ty.inet.value(args[0].host_body().unwrap_or_default()))),
+        Box::new(move |_ctx, args| Ok(ty.inet.value(args[0].host_body().unwrap_or_default()))),
     );
     // The operator functions, over every inet/cidr operand pair so a cidr column is indexable
     // without a cast.
@@ -284,14 +284,14 @@ pub(super) fn functions(types: &Types) -> Vec<Function> {
         "inetpl",
         vec!["inet", "i64"],
         "inet",
-        Box::new(move |args| inetpl(&ty.inet, &arg(&args[0]), int_arg(&args[1]))),
+        Box::new(move |_ctx, args| inetpl(&ty.inet, &arg(&args[0]), int_arg(&args[1]))),
     );
     let ty = types.clone();
     add(
         "int8pl_inet",
         vec!["i64", "inet"],
         "inet",
-        Box::new(move |args| inetpl(&ty.inet, &arg(&args[1]), int_arg(&args[0]))),
+        Box::new(move |_ctx, args| inetpl(&ty.inet, &arg(&args[1]), int_arg(&args[0]))),
     );
     let ty = types.clone();
     add(
@@ -299,13 +299,15 @@ pub(super) fn functions(types: &Types) -> Vec<Function> {
         vec!["inet", "i64"],
         "inet",
         // PostgreSQL negates in two's complement: -minimum is minimum.
-        Box::new(move |args| inetpl(&ty.inet, &arg(&args[0]), int_arg(&args[1]).wrapping_neg())),
+        Box::new(move |_ctx, args| {
+            inetpl(&ty.inet, &arg(&args[0]), int_arg(&args[1]).wrapping_neg())
+        }),
     );
     add(
         "inetmi",
         vec!["inet", "inet"],
         "i64",
-        Box::new(|args| inetmi(&arg(&args[0]), &arg(&args[1]))),
+        Box::new(|_ctx, args| inetmi(&arg(&args[0]), &arg(&args[1]))),
     );
     fs
 }
@@ -331,7 +333,7 @@ fn host_value(t: &HostTypeHandle, a: &Addr) -> Value {
 
 /// Wrap a family-checked binary predicate: different families are never related.
 fn bool_op(f: fn(&Addr, &Addr) -> bool) -> HostKernel {
-    Box::new(move |args| {
+    Box::new(move |_ctx, args| {
         let (a, b) = (arg(&args[0]), arg(&args[1]));
         if a.family != b.family {
             return Ok(Value::Bool(false));

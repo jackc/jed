@@ -575,13 +575,15 @@ impl Acc {
                 floats,
                 Some(meter),
             ),
-            other => other.finalize(),
+            other => other.finalize(Some(meter)),
         }
     }
 
-    pub(crate) fn finalize(self) -> Result<Value> {
+    /// A host aggregate's final runs under a context on `meter` (`None`: unmetered — a columnar
+    /// lane, which no host aggregate takes).
+    pub(crate) fn finalize(self, meter: Option<&mut Meter>) -> Result<Value> {
         Ok(match self {
-            Acc::Host { call, cur, .. } => call.finalize(cur)?,
+            Acc::Host { call, cur, .. } => call.finalize(cur, meter)?,
             Acc::CountStar(n) | Acc::Count(n) | Acc::RegrCount(n) => Value::Int(n),
             Acc::SumInt { sum, seen } => {
                 if seen {

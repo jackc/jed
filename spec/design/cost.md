@@ -2464,8 +2464,8 @@ Other items recorded against the seam:
   wall-clock**, no allocation/iteration-order basis (§10, [storage.md](storage.md)). A host
   function supplying none of these is admissible only on a handle with `max_cost = 0`
   (unlimited), never the untrusted-query surface. Host scalar functions implement (a), a declared
-  per-call `cost` ([extensibility.md](extensibility.md) §4.2, §9), and, in the Go core (step 2a of
-  [builtin-registration.md](builtin-registration.md), Rust and TypeScript following), (b) as a
+  per-call `cost` ([extensibility.md](extensibility.md) §4.2, §9), and (step 2a of
+  [builtin-registration.md](builtin-registration.md)) (b) as a
   declared cost per argument payload byte and (c) as the kernel context's `Charge`, guarded at each
   charge, with `ReserveScalar` against the §8.1 allowance ([extensibility.md](extensibility.md)
   §4.2.4). A charge a speculative batch prefetch would make abandons the prefetch, so every charge

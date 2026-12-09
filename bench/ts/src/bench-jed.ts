@@ -185,14 +185,14 @@ function benchEnvironment(): Environment {
       argTypes: ["i32"],
       result: "i64",
       volatility: "immutable",
-      kernel: (args) => benchMix(args[0]),
+      kernel: (_ctx, args) => benchMix(args[0]),
     })
     .registerFunction({
       name: "bench_mix_batch",
       argTypes: ["i32"],
       result: "i64",
       volatility: "immutable",
-      batchKernel: (args, out) => {
+      batchKernel: (_ctx, args, out) => {
         for (const v of args[0]) out.push(benchMix(v));
       },
     })
@@ -201,7 +201,7 @@ function benchEnvironment(): Environment {
       argTypes: ["i32"],
       result: "i64",
       volatility: "immutable",
-      laneKernel: (args, out) => {
+      laneKernel: (_ctx, args, out) => {
         const xs = args[0] as Int32Array;
         const o = out as BigInt64Array;
         for (let i = 0; i < xs.length; i++) o[i] = (BigInt(xs[i]!) * 2654435761n) % 1000003n;
@@ -212,14 +212,14 @@ function benchEnvironment(): Environment {
       argTypes: ["i32"],
       result: "bench_value",
       volatility: "immutable",
-      kernel: (args) => benchValue(args[0]),
+      kernel: (_ctx, args) => benchValue(args[0]),
     })
     .registerFunction({
       name: "bench_value_batch",
       argTypes: ["i32"],
       result: "bench_value",
       volatility: "immutable",
-      batchKernel: (args, out) => {
+      batchKernel: (_ctx, args, out) => {
         for (const v of args[0]) out.push(benchValue(v));
       },
     })

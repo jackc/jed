@@ -968,18 +968,19 @@ export function applySetopConverts(
       for (const row of rows) {
         const v = row[pos]!;
         if (v.kind === "null") continue;
-        row[pos] = hostCallElements(hf, v as Value & { kind: "array" }, m);
+        row[pos] = hostCallElements(env.exec, hf, v as Value & { kind: "array" }, m);
       }
     } else if (c.kind === "cast") {
       const hf = reg!.functionAt(c.fn);
-      const run = new HostValueRun(hf);
+      const run = new HostValueRun(hf, env.exec);
       const at = (k: number): Value => rows[k]![pos]!;
       for (let k = 0; k < rows.length; k++) {
         const row = rows[k]!;
         if (row[pos]!.kind === "null") continue;
         m.charge(hf.cost);
         m.guard();
-        row[pos] = run.call(k, rows.length, at, m);
+        if (hf.perByte > 0n) hf.chargeSize(m, row.slice(pos, pos + 1));
+        row[pos] = run.call(k, rows.length, at, m, true);
       }
     } else {
       for (const row of rows) {

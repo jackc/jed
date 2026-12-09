@@ -25,6 +25,7 @@ import {
   seededRandomSource,
   wallClock,
 } from "../src/lib.ts";
+import type { HostContext } from "../src/host_context.ts";
 import { intValue, type Value } from "../src/value.ts";
 import { specPath } from "./tomlmini.ts";
 import { errCode, query } from "./util.ts";
@@ -40,7 +41,7 @@ const doubled = {
   name: "doubled",
   argTypes: ["i64" as const],
   result: "i64" as const,
-  kernel: (args: Value[]) => {
+  kernel: (_ctx: HostContext, args: Value[]) => {
     const a = args[0]!;
     if (a.kind !== "int") throw new Error("strict i64 arg");
     return intValue(a.int * 2n);

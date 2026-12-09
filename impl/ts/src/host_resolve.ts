@@ -29,7 +29,7 @@ import {
   resolvedToScalar,
   rexprIsConstant,
 } from "./executor.ts";
-import type { HostFuncEntry, HostFunctions } from "./extension.ts";
+import { type HostFuncEntry, type HostFunctions, sigCollatable } from "./extension.ts";
 import { HostValueRun } from "./host_batch.ts";
 import { castAppliesIn, isBuiltinCastSig } from "./cast_registry.ts";
 import {
@@ -68,6 +68,9 @@ import {
   binaryOpSymbol,
   castToBpchar,
   castToText,
+  combineDeriv,
+  type Deriv,
+  deriveCollation,
   deriveTypmod,
   enumCastError,
   markProbe,
@@ -160,6 +163,8 @@ export function hostCallNode(
       trap: hostTrapClass(fn),
       cost: fn.cost,
       operator: op ? reg.operatorOf(label, id) : null,
+      strict: fn.strict,
+      coll: null,
     },
     type: sigResolved(fn.result),
   };
@@ -173,9 +178,40 @@ export function noteHostCall(params: ParamTypes | null, reg: HostFunctions, id: 
   if (params !== null && reg.functionAt(id).volatility === "volatile") params.attemptUnsafe = true;
 }
 
-// hostCastNode wraps arg in the registered cast's function call.
+// hostCastNode wraps arg in the registered cast's function call, which is strict whatever the
+// function declares (HostFunctionSpec.strict).
 export function hostCastNode(reg: HostFunctions, c: HostCastEntry, arg: RExpr): RExpr {
-  return hostCallNode(reg, c.fn, reg.functionAt(c.fn).name, [arg], false).node;
+  const node = hostCallNode(reg, c.fn, reg.functionAt(c.fn).name, [arg], false).node;
+  (node as RExpr & { kind: "hostFunc" }).strict = true;
+  return node;
+}
+
+// noteHostInputCollation records host call node r's input collation (HostContext.collation): the
+// derivation its collatable arguments combine to, as a built-in call's (collation.md §1). An explicit
+// conflict is the derivation's own error; two implicit collations are recorded indeterminate, an
+// error only when the kernel reads it (PostgreSQL's rule for a function's input collation).
+export function noteHostInputCollation(scope: Scope, r: RExpr, args: readonly Expr[]): void {
+  if (r.kind !== "hostFunc" || args.length !== r.argTypes.length) return;
+  let collatable = false;
+  let d: Deriv = { kind: "none" };
+  for (let i = 0; i < args.length; i++) {
+    if (!sigCollatable(r.argTypes[i]!)) continue;
+    collatable = true;
+    d = combineDeriv(d, deriveCollation(scope, args[i]!));
+  }
+  if (!collatable) return;
+  switch (d.kind) {
+    case "indeterminate":
+    case "conflicted":
+      r.coll = { name: "", indeterminate: true };
+      return;
+    case "implicit":
+    case "explicit":
+      r.coll = { name: d.name, indeterminate: false };
+      return;
+    default:
+      r.coll = { name: "C", indeterminate: false };
+  }
 }
 
 // hostExactMatch is the first host candidate whose declared types equal the argument types exactly.
@@ -236,8 +272,23 @@ export function adoptHostSlot(
 // ---- operators -------------------------------------------------------------------------------
 
 // resolveHostOperator resolves `lhs SYMBOL rhs` against the host operators registered for the
-// symbol, as host functions are matched (extensibility.md §4.2.2 step 2). null when none matches.
+// symbol, as host functions are matched (extensibility.md §4.2.2 step 2), and records the call's
+// input collation. null when none matches.
 function resolveHostOperator(
+  scope: Scope,
+  sym: string,
+  lhs: Expr,
+  rhs: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } | null {
+  const r = resolveHostOperatorCall(scope, sym, lhs, rhs, ag, params);
+  if (r !== null) noteHostInputCollation(scope, r.node, [lhs, rhs]);
+  return r;
+}
+
+// resolveHostOperatorCall is resolveHostOperator before the call's input collation is recorded.
+function resolveHostOperatorCall(
   scope: Scope,
   sym: string,
   lhs: Expr,
@@ -1215,26 +1266,29 @@ export function reconcileHostMembership(
 // convertMembershipValues converts the values a membership subquery's body produced to the left
 // operand's type by the implicit cast reconciling them (reconcileHostMembership: hostFn), in place,
 // prefetching the run in chunks (extensibility.md §4.2.1 "per-value cast loops"). Each non-NULL value
-// costs the cast function's declared cost; the total is returned for the caller to charge. A node with
-// no conversion (hostFn undefined) returns 0.
+// costs the cast function's declared cost and size-scaled cost, and what its kernel charges through
+// its context; the total is returned for the caller to charge. A node with no conversion (hostFn
+// undefined) returns 0.
 export function convertMembershipValues(
-  reg: HostFunctions | null,
+  exec: Engine,
   hostFn: number | undefined,
   vals: Value[],
 ): bigint {
+  const reg = exec.session.environment.hostFunctions();
   if (hostFn === undefined || reg === null) return 0n;
   const hf = reg.functionAt(hostFn);
-  const run = new HostValueRun(hf);
+  const run = new HostValueRun(hf, exec);
   const at = (k: number): Value => vals[k]!;
-  let cost = 0n;
+  // The summed cost is charged by the caller, so nothing here can abort mid-run: the run's meter has
+  // no ceiling, and a kernel's own charges accrue into it.
+  const m = exec.session.scratchMeter();
   for (let i = 0; i < vals.length; i++) {
     if (vals[i]!.kind === "null") continue;
-    cost += hf.cost;
-    // The summed cost is charged by the caller, so nothing here can abort mid-run: the run is
-    // unmetered.
-    vals[i] = run.call(i, vals.length, at, null);
+    m.charge(hf.cost);
+    if (hf.perByte > 0n) m.charge(hf.sizeCharge(vals.slice(i, i + 1)));
+    vals[i] = run.call(i, vals.length, at, m, false);
   }
-  return cost;
+  return m.accrued;
 }
 
 // HostStoreCastAt is a registered assignment cast applied to one source column of INSERT … SELECT.
@@ -1266,15 +1320,16 @@ export function hostStoreCast(
 // the function's declared cost per non-NULL value, as a call would. The rows are in hand, so each
 // column's run prefetches in chunks (extensibility.md §4.2.1 "per-value cast loops").
 export function applyHostStoreCasts(
-  reg: HostFunctions | null,
+  exec: Engine,
   casts: HostStoreCastAt[],
   rows: Value[][],
   m: Meter,
 ): void {
+  const reg = exec.session.environment.hostFunctions();
   if (reg === null) return;
   for (const c of casts) {
     const hf = reg.functionAt(c.cast.fn);
-    const run = new HostValueRun(hf);
+    const run = new HostValueRun(hf, exec);
     const pos = c.pos;
     const at = (k: number): Value => rows[k]![pos]!;
     for (let k = 0; k < rows.length; k++) {
@@ -1282,7 +1337,8 @@ export function applyHostStoreCasts(
       if (row[pos]!.kind === "null") continue;
       m.charge(hf.cost);
       m.guard();
-      row[pos] = run.call(k, rows.length, at, m);
+      if (hf.perByte > 0n) hf.chargeSize(m, row.slice(pos, pos + 1));
+      row[pos] = run.call(k, rows.length, at, m, true);
     }
   }
 }
@@ -1345,8 +1401,13 @@ export function resolveHostArrayCast(
 // hf, each charged hf's declared cost before its call (host-types.md §5.2); a NULL element stays
 // NULL and the dimensions and bounds are kept. The elements are in hand, so the run prefetches them
 // in chunks (extensibility.md §4.2.1).
-export function hostCallElements(hf: HostFuncEntry, v: Value & { kind: "array" }, m: Meter): Value {
-  const run = new HostValueRun(hf);
+export function hostCallElements(
+  exec: Engine,
+  hf: HostFuncEntry,
+  v: Value & { kind: "array" },
+  m: Meter,
+): Value {
+  const run = new HostValueRun(hf, exec);
   const elements = v.elements;
   const at = (k: number): Value => elements[k]!;
   const out: Value[] = [];
@@ -1358,7 +1419,8 @@ export function hostCallElements(hf: HostFuncEntry, v: Value & { kind: "array" }
     }
     m.charge(hf.cost);
     m.guard();
-    out.push(run.call(i, elements.length, at, m));
+    if (hf.perByte > 0n) hf.chargeSize(m, elements.slice(i, i + 1));
+    out.push(run.call(i, elements.length, at, m, true));
   }
   return { kind: "array", dims: v.dims.slice(), lbounds: v.lbounds.slice(), elements: out };
 }
@@ -1367,10 +1429,13 @@ export function hostCallElements(hf: HostFuncEntry, v: Value & { kind: "array" }
 export function evalHostArrayCast(
   e: RExpr & { kind: "arrayCast" },
   v: Value & { kind: "array" },
-  reg: HostFunctions | null,
+  exec: Engine,
   m: Meter,
 ): Value {
-  if (e.hostElem === "call") return hostCallElements(reg!.functionAt(e.hostFn!), v, m);
+  if (e.hostElem === "call") {
+    const reg = exec.session.environment.hostFunctions();
+    return hostCallElements(exec, reg!.functionAt(e.hostFn!), v, m);
+  }
   const out: Value[] = [];
   for (const el of v.elements) {
     if (el.kind === "null") {

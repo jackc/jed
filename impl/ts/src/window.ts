@@ -750,7 +750,7 @@ export function* applyWindowStageSteps(
                 accCharge += foldAccCharged(acc, v, meter);
               }
               // Snapshot the running accumulator for this peer group's frame [0, end).
-              const out = finalizeAcc(cloneAcc(acc));
+              const out = finalizeAcc(cloneAcc(acc), meter);
               for (let k = start; k < end; k++) {
                 const ri = ordered[k]!;
                 meter.guard();
@@ -806,7 +806,7 @@ export function* applyWindowStageSteps(
                 }
                 meter.guard();
                 meter.charge(COSTS.windowResult);
-                results[ordered[pos]!] = finalizeAcc(acc);
+                results[ordered[pos]!] = finalizeAcc(acc, meter);
                 meter.releaseQuery(accCharge);
               }
             } else {
@@ -849,7 +849,7 @@ export function* applyWindowStageSteps(
                 curHi = hi;
                 meter.guard();
                 meter.charge(COSTS.windowResult);
-                results[ordered[pos]!] = finalizeAcc(cloneAcc(acc));
+                results[ordered[pos]!] = finalizeAcc(cloneAcc(acc), meter);
               }
               meter.releaseQuery(accCharge);
             }

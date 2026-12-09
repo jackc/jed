@@ -247,7 +247,7 @@ test("host type registration errors", () => {
   );
 
   const fn = (name: string, argTypes: string[], result: string, kernel: (a: Value[]) => Value) =>
-    b.registerFunction({ name, argTypes, result, kernel });
+    b.registerFunction({ name, argTypes, result, kernel: (_ctx, a) => kernel(a) });
   fn("blob_text", ["blob"], "text", (a) => {
     const v = a[0]!;
     if (v.kind !== "host") throw new Error("a blob argument");
@@ -401,7 +401,7 @@ test("bytea is a preloaded type", () => {
     name: "bytea_echo",
     argTypes: ["bytea"],
     result: "bytea",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       // The kernel sees the API's bytea form.
       if (a[0]!.kind !== "bytea") throw new Error("a bytea argument");
       return a[0]!;
@@ -579,7 +579,7 @@ test("the integers are preloaded types", () => {
     name: "i64_twice",
     argTypes: ["bigint"],
     result: "i64",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       // The kernel sees the inline integer.
       const v = a[0]!;
       if (v.kind !== "int") throw new Error("an inline integer argument");
@@ -590,7 +590,7 @@ test("the integers are preloaded types", () => {
     name: "i32_to_i64",
     argTypes: ["i32"],
     result: "i64",
-    kernel: (a) => a[0]!,
+    kernel: (_ctx, a) => a[0]!,
   });
   // A cast between two integers is between two built-in types, and the pair has one already
   // (layout-classes.md §13.9 item 4).
@@ -793,7 +793,7 @@ test("the temporal types are preloaded types", () => {
     name: "tz_next",
     argTypes: ["timestamp with time zone"],
     result: "timestamptz",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       const v = a[0]!;
       sawTz = v.kind;
       if (v.kind !== "timestamptz") throw new Error("an inline timestamptz argument");
@@ -804,7 +804,7 @@ test("the temporal types are preloaded types", () => {
     name: "date_next",
     argTypes: ["date"],
     result: "date",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       const v = a[0]!;
       sawDate = v.kind;
       if (v.kind !== "date") throw new Error("an inline date argument");
@@ -815,7 +815,7 @@ test("the temporal types are preloaded types", () => {
     name: "date_ts",
     argTypes: ["date"],
     result: "timestamp",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       const v = a[0]!;
       if (v.kind !== "date") throw new Error("an inline date argument");
       return timestampValue(v.days * 86_400_000_000n);
@@ -1795,7 +1795,7 @@ test("host type category and a built-in function's slot", () => {
   for (const name of ["one", "two", "other"]) {
     b.registerType({ name, componentId: `test/${name}`, input, output });
   }
-  const toInt = (args: Value[]): Value => {
+  const toInt = (_ctx: unknown, args: Value[]): Value => {
     const v = args[0]!;
     if (v.kind !== "host" || v.body === undefined) throw new Error("a host argument");
     return intValue(BigInt(UTF8_DECODE.decode(v.body)));
@@ -2044,7 +2044,7 @@ test("boolean is a preloaded type", () => {
     name: "negate",
     argTypes: ["boolean"],
     result: "bool",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       const v = a[0]!;
       saw = v.kind;
       if (v.kind !== "bool") throw new Error("an inline boolean argument");
@@ -2055,7 +2055,7 @@ test("boolean is a preloaded type", () => {
     name: "yn",
     argTypes: ["bool"],
     result: "yn",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       const v = a[0]!;
       return hostBoolValue("yn", v.kind === "bool" && v.value);
     },
@@ -2234,7 +2234,7 @@ test("the floats are preloaded types", () => {
     name: "f64_twice",
     argTypes: ["double precision"],
     result: "f64",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       const v = a[0]!;
       saw64 = v.kind;
       if (v.kind !== "f64") throw new Error("an inline f64 argument");
@@ -2245,7 +2245,7 @@ test("the floats are preloaded types", () => {
     name: "f32_half",
     argTypes: ["real"],
     result: "f32",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       const v = a[0]!;
       saw32 = v.kind;
       if (v.kind !== "f32") throw new Error("an inline f32 argument");
@@ -2256,7 +2256,7 @@ test("the floats are preloaded types", () => {
     name: "f32_to_f64",
     argTypes: ["f32"],
     result: "f64",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       const v = a[0]!;
       if (v.kind !== "f32") throw new Error("an inline f32 argument");
       return float64Value(v.value);
@@ -2448,7 +2448,7 @@ test("the string types are preloaded types", () => {
     name: "shout",
     argTypes: ["text"],
     result: "text",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       const v = a[0]!;
       sawText = v.kind;
       if (v.kind !== "text") throw new Error("an inline text argument");
@@ -2459,7 +2459,7 @@ test("the string types are preloaded types", () => {
     name: "text_to_bpchar",
     argTypes: ["text"],
     result: "bpchar",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       const v = a[0]!;
       if (v.kind !== "text") throw new Error("an inline text argument");
       return bpcharValue(v.text);
@@ -2772,7 +2772,7 @@ test("decimal and interval are preloaded types", () => {
     name: "dec_twice",
     argTypes: ["numeric"],
     result: "decimal",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       const v = a[0]!;
       sawDec = v.kind;
       if (v.kind !== "decimal") throw new Error("an inline decimal argument");
@@ -2783,7 +2783,7 @@ test("decimal and interval are preloaded types", () => {
     name: "iv_days",
     argTypes: ["interval"],
     result: "i64",
-    kernel: (a) => {
+    kernel: (_ctx, a) => {
       const v = a[0]!;
       sawIv = v.kind;
       if (v.kind !== "interval") throw new Error("an inline interval argument");
@@ -3124,7 +3124,7 @@ test("json, jsonb and jsonpath are preloaded types", () => {
       name,
       argTypes: [arg],
       result: "text",
-      kernel: (a) => {
+      kernel: (_ctx, a) => {
         saw[name] = a[0]!.kind;
         return textValue(render(a[0]!));
       },
@@ -3134,7 +3134,7 @@ test("json, jsonb and jsonpath are preloaded types", () => {
     name: "to_doc",
     argTypes: ["text"],
     result: "json",
-    kernel: (a) => jsonValue(render(a[0]!)),
+    kernel: (_ctx, a) => jsonValue(render(a[0]!)),
   });
   // A cast between two json types is between two built-in types: text -> json has one already, and
   // the others name no function of their signature (layout-classes.md §13.9 item 4).

@@ -887,12 +887,7 @@ impl Engine {
                 // plus the RETURNING projection; storing the rows themselves stays unmetered.
                 // One meter keeps one ceiling over the whole statement.
                 meter.charge(q.cost);
-                apply_host_store_casts(
-                    self.session.env.functions(),
-                    &store_casts,
-                    &mut q.rows,
-                    &mut meter,
-                )?;
+                apply_host_store_casts(self, &store_casts, &mut q.rows, &mut meter)?;
                 let (affected, returned) = self.run_insert_rows(
                     &table,
                     db.as_deref(),

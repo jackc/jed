@@ -166,7 +166,9 @@ fn cast_registry_holds_registered_casts() {
             "b2d",
             vec!["bool"],
             "decimal",
-            Box::new(|_: &[Value]| Ok(Value::Decimal(Decimal::from_i64(0)))),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
+                Ok(Value::Decimal(Decimal::from_i64(0)))
+            }),
         ))
         .unwrap()
         .register_cast("boolean", "numeric", "b2d", CastContext::Explicit)
@@ -207,7 +209,7 @@ fn bool_to_decimal(component: &str, version: u32) -> HostFunction {
         "bool_to_decimal",
         vec!["bool"],
         "decimal",
-        Box::new(|a: &[Value]| {
+        Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
             Ok(Value::Decimal(Decimal::from_i64(i64::from(matches!(
                 a[0],
                 Value::Bool(true)
@@ -225,7 +227,9 @@ fn i16_to_bool() -> HostFunction {
         "i16_to_bool",
         vec!["i16"],
         "bool",
-        Box::new(|a: &[Value]| Ok(Value::Bool(!matches!(a[0], Value::Int(0))))),
+        Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            Ok(Value::Bool(!matches!(a[0], Value::Int(0))))
+        }),
     )
     .volatility(Volatility::Immutable)
     .component_id("test/i16_to_bool")
@@ -256,7 +260,7 @@ fn builtin_cast_env(with_bool_cast: bool, version: u32) -> Environment {
 
 #[test]
 fn register_builtin_cast_errors() {
-    let ident = || Box::new(|a: &[Value]| Ok(a[0].clone()));
+    let ident = || Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone()));
     let mut b = Environment::builder();
     for (name, arg, result) in [
         ("i16_i32", "i16", "i32"),
@@ -509,7 +513,9 @@ fn builtin_cast_literal_stores() {
                 "i64_to_bool",
                 vec!["i64"],
                 "bool",
-                Box::new(|a: &[Value]| Ok(Value::Bool(!matches!(a[0], Value::Int(0))))),
+                Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+                    Ok(Value::Bool(!matches!(a[0], Value::Int(0))))
+                }),
             )
             .volatility(Volatility::Immutable)
             .component_id("test/i64_to_bool"),
@@ -658,7 +664,7 @@ fn builtin_cast_array_element_admission() {
             .build()
     };
     let kernel = || {
-        Box::new(|a: &[Value]| {
+        Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
             Ok(Value::Decimal(Decimal::from_i64(i64::from(matches!(
                 a[0],
                 Value::Bool(true)
@@ -719,7 +725,9 @@ fn builtin_cast_array_element_attempt() {
             "bool_to_decimal",
             vec!["bool"],
             "decimal",
-            Box::new(|_: &[Value]| Ok(Value::Decimal(Decimal::from_i64(0)))),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
+                Ok(Value::Decimal(Decimal::from_i64(0)))
+            }),
         ))
         .unwrap()
         .register_cast(
@@ -787,7 +795,7 @@ fn host_json_family_signatures() {
             "mk_jsonb",
             vec!["i64"],
             "jsonb",
-            Box::new(|_: &[Value]| {
+            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
                 Ok(Value::Jsonb(crate::json::jsonb_in(
                     r#"{"a": 1, "b": [1, 2]}"#,
                 )?))
@@ -797,19 +805,23 @@ fn host_json_family_signatures() {
             "mk_json",
             vec!["i64"],
             "json",
-            Box::new(|_: &[Value]| Ok(Value::Json(r#"{"a":  1}"#.into()))),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
+                Ok(Value::Json(r#"{"a":  1}"#.into()))
+            }),
         ),
         HostFunction::new(
             "mk_path",
             vec!["i64"],
             "jsonpath",
-            Box::new(|_: &[Value]| Ok(Value::JsonPath(r#"$."a""#.into()))),
+            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
+                Ok(Value::JsonPath(r#"$."a""#.into()))
+            }),
         ),
         HostFunction::new(
             "jb_plus",
             vec!["jsonb", "i64"],
             "i64",
-            Box::new(|a: &[Value]| {
+            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 let n = match &a[0] {
                     Value::Jsonb(crate::json::JsonNode::Array(elems)) => elems.len(),
                     _ => 0,
@@ -834,7 +846,7 @@ fn host_json_family_signatures() {
                 vec!["jsonb"],
                 "i64",
                 "i64",
-                Box::new(|st: &Value, _: &[Value]| {
+                Box::new(|_ctx: &mut jed::HostContext<'_>, st: &Value, _: &[Value]| {
                     let Value::Int(n) = st else {
                         unreachable!("an i64 state")
                     };

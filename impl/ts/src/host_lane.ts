@@ -7,6 +7,7 @@
 // reads back. Mirrors the lane half of impl/go/extension.go.
 
 import { engineError, type EngineError } from "./errors.ts";
+import type { HostContext } from "./host_context.ts";
 import {
   type HostSig,
   type HostTypeEntry,
@@ -59,7 +60,8 @@ export type VarLane = { blob: Uint8Array; ends: Uint32Array };
 //   - varbytes: a VarLane.
 //
 // The interval, decimal and jsonb classes have no lane form. A lane is valid only during the call:
-// the engine reuses its storage, so the kernel must neither keep nor modify it.
+// the engine reuses its storage, so the kernel must neither keep nor modify it. A non-strict
+// function's NULL rows are marked in the NULL masks handed beside the lanes (HostLaneKernel).
 export type Lane =
   | Uint8Array
   | Int16Array
@@ -87,17 +89,29 @@ export type LaneOut =
   | Uint8Array[];
 
 // HostLaneKernel computes a host function's results for a batch of rows in one call, as a batch kernel
-// does, over typed columns instead of Values. `args` holds one Lane per declared argument, each with
-// the same row count n ≥ 1 and no NULL: a row with a NULL argument gets a NULL result without being
+// does, over typed columns instead of Values. `ctx` is the call's context, one for the whole batch
+// (HostContext). `args` holds one Lane per declared argument, each with the same row count n ≥ 1. A
+// strict function's lanes hold no NULL: a row with a NULL argument gets a NULL result without being
 // sent. A function with no arguments is always given exactly one row.
+//
+// `nulls` holds one NULL mask per argument: null when no row of that lane is NULL, which is always so
+// for a strict function. For a function declared `strict: false` with a NULL argument in the batch,
+// the mask is a Uint8Array of one element per row, 1 for a NULL row, and the row's lane value is its
+// class's zero: 0, false, 0.0, n zero bytes for bytes(n), and an empty string for varbytes. A lane
+// kernel cannot return NULL.
 //
 // The kernel writes row i's result into element i of `out` and returns. To fail at row i it throws
 // `new HostLaneError(i, cause)`: the results of the rows before i stand and the statement fails with
 // `cause` at the same row a one-row-at-a-time call would. Any other throw, or a HostLaneError whose
 // row is outside [0, n), fails at the first row of the batch (the latter with SQLSTATE 22000). Result
-// i must depend only on row i's arguments. `args` and `out` are valid only during the call: the engine
-// reuses their storage, so the kernel must not keep them.
-export type HostLaneKernel = (args: Lane[], out: LaneOut) => void;
+// i must depend only on row i's arguments. `ctx`, `args`, `out` and `nulls` are valid only during the
+// call: the engine reuses their storage, so the kernel must not keep them.
+export type HostLaneKernel = (
+  ctx: HostContext,
+  args: Lane[],
+  out: LaneOut,
+  nulls: readonly (Uint8Array | null)[],
+) => void;
 
 // HostLaneError is how a HostLaneKernel fails at a row: the rows before `row` stand, and the statement
 // fails at row `row` with `cause` (an EngineError is raised as is), exactly as if a one-row call had
@@ -208,6 +222,8 @@ class LaneBuffer {
   readonly fixed: FixedLane = { bytes: EMPTY_U8, stride: 0 };
   readonly var: VarLane = { blob: EMPTY_U8, ends: EMPTY_U32 };
   readonly vars: Uint8Array[] = [];
+  // A non-strict function's NULL mask storage for this lane (HostLaneKernel's nulls).
+  mask: Uint8Array = EMPTY_U8;
 
   // u8Of is a Uint8Array view of n bytes over the buffer, grown (doubling) when it is too small.
   u8Of(n: number): Uint8Array {
@@ -298,6 +314,11 @@ function laneBool(v: Value): boolean {
   }
 }
 
+// The number a float-class value carries; 0 for a NULL.
+function laneFloat(v: Value): number {
+  return v.kind === "f32" || v.kind === "f64" ? v.value : 0;
+}
+
 // The bytes a bytes(n) or varbytes value carries that are not a string: a bytea's, a uuid's, a host
 // value's body. null for a string value (text, bpchar, json, jsonpath).
 function laneBytes(v: Value): Uint8Array | null {
@@ -358,8 +379,9 @@ function writeUtf8(s: string, buf: Uint8Array, pos: number): number {
   return pos;
 }
 
-// fillLane sets buffer b's lane of form `form` to column col (n ≥ 1 non-NULL values of a type of that
-// form, each as its class carries it) and returns it.
+// fillLane sets buffer b's lane of form `form` to column col (n ≥ 1 values of a type of that form,
+// each as its class carries it) and returns it. A NULL (a non-strict function's argument) takes its
+// class's zero.
 function fillLane(b: LaneBuffer, form: LaneForm, col: Value[]): Lane {
   const n = col.length;
   switch (form.cls) {
@@ -385,20 +407,21 @@ function fillLane(b: LaneBuffer, form: LaneForm, col: Value[]): Lane {
     }
     case "float32": {
       const l = b.f32Of(n);
-      for (let i = 0; i < n; i++) l[i] = (col[i] as { value: number }).value;
+      for (let i = 0; i < n; i++) l[i] = laneFloat(col[i]!);
       return l;
     }
     case "float64": {
       const l = b.f64Of(n);
-      for (let i = 0; i < n; i++) l[i] = (col[i] as { value: number }).value;
+      for (let i = 0; i < n; i++) l[i] = laneFloat(col[i]!);
       return l;
     }
     case "bytes": {
       const s = form.stride;
       const bytes = b.u8Of(n * s);
       for (let i = 0; i < n; i++) {
-        const body = laneBytes(col[i]!) ?? EMPTY_U8;
-        bytes.set(body.subarray(0, s), i * s);
+        const v = col[i]!;
+        if (v.kind === "null") bytes.fill(0, i * s, (i + 1) * s);
+        else bytes.set((laneBytes(v) ?? EMPTY_U8).subarray(0, s), i * s);
       }
       b.fixed.bytes = bytes;
       b.fixed.stride = s;
@@ -466,18 +489,26 @@ export class HostLaneScratch {
   private readonly argBufs: LaneBuffer[] = [];
   private readonly args: Lane[] = [];
   private outBuf: LaneBuffer | null = null;
+  // Each argument lane's NULL mask, as the last lanes() call filled them: null for a lane with no
+  // NULL row (HostLaneKernel's nulls).
+  readonly nulls: (Uint8Array | null)[] = [];
 
-  // lanes fills the argument lanes from args (column-major, n ≥ 1 rows, no NULLs, already coerced).
+  // lanes fills the argument lanes from args (column-major, n ≥ 1 rows, already coerced), and nulls
+  // with their NULL masks.
   lanes(forms: readonly LaneForm[], args: Value[][]): Lane[] {
     const lanes = this.args;
     lanes.length = args.length;
+    const nulls = this.nulls;
+    nulls.length = args.length;
     for (let j = 0; j < args.length; j++) {
       let b = this.argBufs[j];
       if (b === undefined) {
         b = new LaneBuffer();
         this.argBufs[j] = b;
       }
-      lanes[j] = fillLane(b, forms[j]!, args[j]!);
+      const col = args[j]!;
+      lanes[j] = fillLane(b, forms[j]!, col);
+      nulls[j] = nullMask(b, col);
     }
     return lanes;
   }
@@ -487,6 +518,23 @@ export class HostLaneScratch {
     if (this.outBuf === null) this.outBuf = new LaneBuffer();
     return prepareOut(this.outBuf, form, n);
   }
+}
+
+// nullMask is column col's NULL mask in buffer b's mask storage — 1 at each NULL row — or null when no
+// row is NULL.
+function nullMask(b: LaneBuffer, col: Value[]): Uint8Array | null {
+  let mask: Uint8Array | null = null;
+  const n = col.length;
+  for (let i = 0; i < n; i++) {
+    if (col[i]!.kind !== "null") continue;
+    if (mask === null) {
+      const v = sized(b.mask, n, (k) => new Uint8Array(k));
+      if (v.length > b.mask.length) b.mask = v;
+      mask = v.fill(0);
+    }
+    mask[i] = 1;
+  }
+  return mask;
 }
 
 // laneOutHolds reports whether a varbytes output still holds `rows` rows — false only when a kernel
