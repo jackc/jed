@@ -2286,7 +2286,7 @@ newUpsert ctx sc t st cf fns check = do
   exFrame <- case tsView sc of
     Nothing -> pure Nothing
     Just _ -> Just <$> newFrame
-  let excluded = [(binding ["excluded"] (colName c) (colType c)) {bQualifiedOnly = True} | c <- cols]
+  let excluded = [b {bQualifiedOnly = True, bStats = Nothing, bColl = collNone} | b <- tableBindings t (Just "excluded")]
   (bs0, virt0) <- tsOpen sc frame (insAlias st)
   (exBs, exVirt) <- case exFrame of
     Nothing -> pure (excluded, IM.empty)

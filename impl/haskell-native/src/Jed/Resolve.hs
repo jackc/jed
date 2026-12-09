@@ -502,8 +502,13 @@ lookup' r parts wholeRow
                     when (nullable && isNothing sentinel) $ throwIO (featureNotSupported "a nullable whole-row reference requires a NOT NULL column")
                     mapM_ (markTouched r . fst) cands
                     let ty = tRecord [TField (bWholeName b) (bType b) False | (_, b) <- cands]
-                        positions = map fst cands
                         guardSlot = if nullable then sentinel else Nothing
+                    -- a virtual field reads its expansion (generated-columns.md §5.1)
+                    readers <- forM cands $ \(i, b) -> case bGen b of
+                      Just gi | virtualLaidOut r i gi -> do
+                        x <- expandVirtual r i b {bWholeNullable = False} gi
+                        pure (\m -> exRun x m)
+                      _ -> pure (\_ -> readSlot (rFrame r) i)
                     pure . Just . mkExpr ty $ \m -> do
                       skip <- case guardSlot of
                         Just g -> do
@@ -516,7 +521,7 @@ lookup' r parts wholeRow
                         then pure (nullOf ty)
                         else do
                           operation m
-                          vs <- mapM (readSlot (rFrame r)) positions
+                          vs <- mapM ($ m) readers
                           pure (vRow ty vs)
           else pure Nothing
       case whole of
@@ -906,7 +911,7 @@ binary r op a0 b0 filterCtx
       -- the chain is cost-ordered (planner.md §3.0)
       keys <- forM (zip3 [0 :: Int ..] terms exprs) $ \(i, t, e) -> do
         corr <- exprCorrelated r t
-        pure ((if corr then 1 else 0 :: Int, exprNodesE e t), i)
+        pure ((if corr then 1 else 0 :: Int, exprNodesE e (virtualSyntax r t)), i)
       let order = map snd (sortBy (comparing fst) keys)
           changed = order /= [0 .. length terms - 1]
       let tagged = [x {exSyntax = Just t} | (t, x) <- zip terms exprs]
@@ -1666,6 +1671,23 @@ foldExpression env e = do
       _ -> x
 
 -- Planner inspection ----------------------------------------------------------------------------
+
+-- | A conjunct's syntax with each virtual generated column reference replaced by its generation
+-- expression, so its node count is the expansion's (generated-columns.md §5.1).
+virtualSyntax :: Resolver -> Expr -> Expr
+virtualSyntax r e
+  | null table = e
+  | otherwise = substitute table e
+  where
+    table =
+      concat
+        [ [(ColName [bName b], body) | not (bQualifiedOnly b)] ++ [(ColName (bQualifier b ++ [bName b]), body)] ++ [(ColName [last (bQualifier b), bName b], body) | not (null (bQualifier b))]
+        | b <- rBindings r
+        , Just gi <- [bGen b]
+        , let body = case giExpr gi of
+                Stored _ x -> x
+                x -> x
+        ]
 
 -- | Node count used for conjunct ordering (planner.md §3.0), on the folded tree.
 exprNodesE :: Expression -> Expr -> Int64
