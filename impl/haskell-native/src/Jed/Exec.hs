@@ -3065,6 +3065,8 @@ gistOpclass :: SqlType -> IO ()
 gistOpclass t
   | tKind t == KRange = pure ()
   | Just _ <- hostInfo t >>= hiGist = pure ()
+  -- a fixed-width host class takes the scalar `=` opclass (host-types.md §4)
+  | Just h <- hostInfo t, hiClass h /= HcVarbytes = pure ()
   | tKind t `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KF32, KF64, KInterval] = pure ()
   | tKind t `elem` [KText, KBytea, KDecimal] = throwIO (featureNotSupported ("a gist index on type " ++ typeName t ++ " is not supported yet"))
   | otherwise = throwIO (sqlError "42704" ("data type " ++ typeName t ++ " has no default operator class for access method \"gist\""))

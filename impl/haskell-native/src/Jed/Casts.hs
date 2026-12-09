@@ -138,7 +138,8 @@ castAllowed :: SqlType -> SqlType -> Bool
 castAllowed from to
   | tKind from == KUnknown = True
   -- a host type casts to itself, to and from text by I/O, and along registered casts (host-types.md §5)
-  | isHost from || isHost to = from == to || tKind from `elem` [KText, KBpchar] || tKind to `elem` [KText, KBpchar] || (isHost from && isHost to)
+  -- (a registered cast to or from a built-in type is checked where the registry is at hand)
+  | isHost from || isHost to = True
   -- an enum casts to and from text (varchar) and to itself only (enum.md §2)
   | tKind from == KEnum || tKind to == KEnum = from == to || (tKind from == KText && tKind to == KEnum) || (tKind from == KEnum && tKind to == KText)
   | tKind to == KJsonpath = tKind from == KText || tKind from == KJsonpath
@@ -204,7 +205,7 @@ hostCastValue meter source target
   | isNull source = pure (nullOf target)
   | from == target = pure source
   -- text takes the output function: concatenation and containers render by it (host-types.md §5.1)
-  | Just m <- meter, Just c <- hostCastBetween (envHost (mEnv m)) from target, isHost target = do
+  | Just m <- meter, Just c <- hostCastBetween (envHost (mEnv m)) from target, tKind target `notElem` [KText, KBpchar] = do
       -- the cast function's declared cost, per converted non-NULL value (host-types.md §5.3)
       chargeN m (fromIntegral (hfCost (hcFunc c)))
       either (\(cd, msg) -> throwIO (sqlError cd msg)) pure (hfKernel (hcFunc c) [source] >>= hostCheck)

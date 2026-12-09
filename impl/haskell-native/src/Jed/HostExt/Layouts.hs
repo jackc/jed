@@ -1,0 +1,176 @@
+-- | The `layouts` test extension (spec/design/host-types.md §11.1): one host type of each layout
+-- class, so the corpus exercises every class's bytes, keys and plans. Written only against the host
+-- registry, as a host would write it. Component `jed.example/layouts`.
+module Jed.HostExt.Layouts
+  ( layoutsRegistry
+  ) where
+
+import qualified Data.ByteString as B
+import Data.Char (isDigit, isHexDigit, digitToInt, intToDigit, toLower)
+import Jed.Decimal (decFromInteger)
+import Jed.Host
+import Jed.Types
+import Jed.Value
+
+component :: String
+component = "jed.example/layouts"
+
+info :: HostClass -> (String -> Either (String, String) HostLane) -> (HostLane -> String) -> HostInfo
+info cls input output = HostInfo cls 'U' False 0 component 0 input output Nothing [] Nothing
+
+-- Text forms ---------------------------------------------------------------------------------------
+
+bad :: String -> String -> Either (String, String) a
+bad name text = Left ("22P02", "invalid input syntax for type " ++ name ++ ": \"" ++ text ++ "\"")
+
+-- | `#` then an optional `-` and one or more ASCII digits, read as an i64.
+ordIn :: String -> String -> Either (String, String) HostLane
+ordIn name text = case text of
+  ('#' : rest) ->
+    let (neg, ds) = case rest of
+          ('-' : xs) -> (True, xs)
+          xs -> (False, xs)
+     in if null ds || not (all isDigit ds)
+          then bad name text
+          else
+            let n = (if neg then negate else id) (foldl (\a c -> a * 10 + toInteger (digitToInt c)) 0 ds)
+             in if n < -9223372036854775808 || n > 9223372036854775807 then bad name text else Right (LInt n)
+  _ -> bad name text
+
+ordOut :: HostLane -> String
+ordOut l = case l of
+  LInt n -> '#' : show n
+  _ -> ""
+
+-- | Exactly 2n hex digits, either case.
+hexIn :: String -> Int -> String -> Either (String, String) HostLane
+hexIn name n text
+  | length text /= 2 * n || not (all isHexDigit text) = bad name text
+  | otherwise = Right (LBytes (B.pack (pairs text)))
+  where
+    pairs (a : b : r) = fromIntegral (digitToInt a * 16 + digitToInt b) : pairs r
+    pairs _ = []
+
+hexOut :: HostLane -> String
+hexOut l = case l of
+  LBytes b -> concat [[intToDigit (fromIntegral w `div` 16), intToDigit (fromIntegral w `mod` 16)] | w <- B.unpack b]
+  _ -> ""
+
+flagIn :: String -> Either (String, String) HostLane
+flagIn text = case text of
+  "yes" -> Right (LBool True)
+  "no" -> Right (LBool False)
+  _ -> bad "flag" text
+
+flagOut :: HostLane -> String
+flagOut l = case l of
+  LBool True -> "yes"
+  LBool False -> "no"
+  _ -> ""
+
+-- Types --------------------------------------------------------------------------------------------
+
+tOrd16, tOrd32, tOrd64, tHex3, tHex8, tHex16, tFlag :: SqlType
+tOrd16 = tHostType "ord16" (info HcInt16 (ordIn "ord16") ordOut)
+tOrd32 = tHostType "ord32" (info HcInt32 (ordIn "ord32") ordOut)
+tOrd64 = tHostType "ord64" (info HcInt64 (ordIn "ord64") ordOut)
+tHex3 = tHostType "hex3" (info (HcBytes 3) (hexIn "hex3" 3) hexOut)
+tHex8 = tHostType "hex8" (info (HcBytes 8) (hexIn "hex8" 8) hexOut)
+tHex16 = tHostType "hex16" (info (HcBytes 16) (hexIn "hex16" 16) hexOut)
+tFlag = tHostType "flag" (info HcBool flagIn flagOut)
+
+-- Functions ----------------------------------------------------------------------------------------
+
+fn :: String -> [SqlType] -> SqlType -> ([Value] -> Either (String, String) Value) -> HostFunc
+fn n as r k = HostFunc n as r 1 True k
+
+intOfV :: Value -> Integer
+intOfV v = case vDatum v of
+  DInt n -> toInteger n
+  _ -> 0
+
+bytesOfV :: Value -> B.ByteString
+bytesOfV v = case vDatum v of
+  DBytes b -> b
+  _ -> B.empty
+
+boolOfV :: Value -> Bool
+boolOfV v = case vDatum v of
+  DBool b -> b
+  _ -> False
+
+-- | A kernel result built unchecked: the engine applies the class checks (host-types.md §2.1).
+asInt :: SqlType -> Integer -> Value
+asInt t n = Value t (DInt (fromInteger n))
+
+one :: (Value -> Either (String, String) Value) -> [Value] -> Either (String, String) Value
+one f [a] = f a
+one _ _ = Left ("XX000", "arity")
+
+two :: (Value -> Value -> Either (String, String) Value) -> [Value] -> Either (String, String) Value
+two f [a, b] = f a b
+two _ _ = Left ("XX000", "arity")
+
+-- | An integer the kernel builds for a narrow class: out of the class range, the engine's 22003.
+-- An i64 beyond the Int64 range cannot be a DInt, so it is checked here with the same answer.
+intResult :: SqlType -> String -> Integer -> Either (String, String) Value
+intResult t name n
+  | n < -9223372036854775808 || n > 9223372036854775807 = Left ("22003", name ++ " out of range")
+  | otherwise = Right (asInt t n)
+
+functions :: [HostFunc]
+functions =
+  [ fn "ord16" [tI64] tOrd16 (one (\v -> narrow tOrd16 (intOfV v)))
+  , fn "ord32" [tI64] tOrd32 (one (\v -> narrow tOrd32 (intOfV v)))
+  , fn "ord64" [tI64] tOrd64 (one (\v -> Right (asInt tOrd64 (intOfV v))))
+  , fn "ord_value" [tOrd16] tI64 (one (\v -> Right (Value tI64 (DInt (fromInteger (intOfV v))))))
+  , fn "ord_value" [tOrd32] tI64 (one (\v -> Right (Value tI64 (DInt (fromInteger (intOfV v))))))
+  , fn "ord_value" [tOrd64] tI64 (one (\v -> Right (Value tI64 (DInt (fromInteger (intOfV v))))))
+  , fn "ord_add" [tOrd64, tI64] tOrd64 (two (\a b -> intResult tOrd64 "ord64" (intOfV a + intOfV b)))
+  , fn "hex3" [tBytea] tHex3 (one (\v -> Right (Value tHex3 (DBytes (bytesOfV v)))))
+  , fn "hex8" [tBytea] tHex8 (one (\v -> Right (Value tHex8 (DBytes (bytesOfV v)))))
+  , fn "hex16" [tBytea] tHex16 (one (\v -> Right (Value tHex16 (DBytes (bytesOfV v)))))
+  , fn "hex_bytes" [tHex3] tBytea (one (\v -> Right (Value tBytea (DBytes (bytesOfV v)))))
+  , fn "hex_bytes" [tHex8] tBytea (one (\v -> Right (Value tBytea (DBytes (bytesOfV v)))))
+  , fn "hex_bytes" [tHex16] tBytea (one (\v -> Right (Value tBytea (DBytes (bytesOfV v)))))
+  , fn "flag" [tBool] tFlag (one (\v -> Right (Value tFlag (DBool (boolOfV v)))))
+  , fn "flag_value" [tFlag] tBool (one (\v -> Right (Value tBool (DBool (boolOfV v)))))
+  , -- an integer-class value of flag: the engine's 22000 (host-types.md §2.1)
+    fn "flag_from_int" [tI64] tFlag (one (\v -> Right (Value tFlag (DInt (fromInteger (intOfV v))))))
+  , fn "ord_from_bool" [tBool] tOrd64 (one (\v -> Right (Value tOrd64 (DBool (boolOfV v)))))
+  , fn "bool_to_decimal" [tBool] tDecimal (one (\v -> Right (vDec (decimalOfInt (if boolOfV v then 1 else 0)))))
+  , fn "i16_to_bool" [tI16] tBool (one (\v -> Right (Value tBool (DBool (intOfV v /= 0)))))
+  ]
+  where
+    -- an i64 the kernel passes through unchecked; a value wider than Int64 cannot arise from an i64
+    narrow t n = Right (Value t (DInt (fromInteger n)))
+    decimalOfInt = decFromInteger
+
+casts :: [HostCast]
+casts =
+  [ HostCast tI64 tOrd64 (pick "ord64" [tI64]) CcAssignment
+  , HostCast tOrd64 tI64 (pick "ord_value" [tOrd64]) CcExplicit
+  , HostCast tBool tFlag (pick "flag" [tBool]) CcAssignment
+  , HostCast tFlag tBool (pick "flag_value" [tFlag]) CcExplicit
+  , HostCast tBool tDecimal (pick "bool_to_decimal" [tBool]) CcExplicit
+  , HostCast tI16 tBool (pick "i16_to_bool" [tI16]) CcAssignment
+  ]
+
+operators :: [HostOp]
+operators = [HostOp "+" tOrd64 tI64 (pick "ord_add" [tOrd64, tI64])]
+
+pick :: String -> [SqlType] -> HostFunc
+pick n as = head [f | f <- functions, hfName f == n, hfArgs f == as]
+
+layoutsRegistry :: HostRegistry
+layoutsRegistry =
+  HostRegistry
+    { hrTypes = [tOrd16, tOrd32, tOrd64, tHex3, tHex8, tHex16, tFlag]
+    , hrFuncs = functions
+    , hrCasts = casts
+    , hrOps = operators
+    , hrGist = []
+    }
+
+_unused :: (Char -> Char)
+_unused = toLower

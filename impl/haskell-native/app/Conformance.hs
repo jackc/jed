@@ -14,6 +14,7 @@ import Jed.Engine
 import Jed.Env
 import Jed.Host (emptyRegistry)
 import Jed.HostExt.Inet (inetRegistry)
+import Jed.HostExt.Layouts (layoutsRegistry)
 import Jed.Error
 import Jed.Render
 import Jed.Session
@@ -154,7 +155,10 @@ buildEnvironment file fds = do
     pure (trim name, ucaCollation (trim name) table)
   -- `# load-extension: inet` registers the example host extension (conformance.md §1)
   let exts = [trim v | (k, v) <- fds, k == "load-extension"]
-      host = if "inet" `elem` exts then inetRegistry else emptyRegistry
+      host
+        | "inet" `elem` exts = inetRegistry
+        | "layouts" `elem` exts = layoutsRegistry
+        | otherwise = emptyRegistry
   pure emptyEnvironment {envTimeZones = tzs, envCollations = colls, envHost = host}
   where
     splitComma t = case break (== ',') t of
