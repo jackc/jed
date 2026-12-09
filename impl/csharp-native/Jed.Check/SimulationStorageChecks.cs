@@ -8,9 +8,13 @@ internal static class SimulationStorageChecks
 
     internal static async Task<Result> Image(byte[] image, ulong version, StorageCredential? credential = null)
     {
+        // The image check registers the same inet and layouts extensions as every simulated opening.
+        var builder = DatabaseEnvironment.Builder();
+        Jed.HostExtensions.Inet.Register(builder); Jed.HostExtensions.Layouts.Register(builder);
+        var environment = builder.Build();
         await using var database = credential is null
-            ? await Database.OpenStoreAsync(new MemoryBlockStore(image))
-            : await Database.OpenEncryptedStoreAsync(new MemoryBlockStore(image), credential, count => new byte[count]);
+            ? await Database.OpenStoreAsync(new MemoryBlockStore(image), environment: environment)
+            : await Database.OpenEncryptedStoreAsync(new MemoryBlockStore(image), credential, count => new byte[count], environment: environment);
         Require(database.Version == version, "image recovered an unexpected generation");
         await Live(database);
         var storage = database.CommittedStorageForTesting();

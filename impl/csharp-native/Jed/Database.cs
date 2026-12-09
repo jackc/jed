@@ -94,16 +94,16 @@ public sealed partial class Database : IAsyncDisposable
         catch { await store.DisposeAsync().ConfigureAwait(false); throw; }
     }
     internal static async Task<Database> OpenEncryptedStoreAsync(IBlockStore store, StorageCredential? credential,
-        Func<int, byte[]> entropy, CancellationToken cancellationToken = default)
+        Func<int, byte[]> entropy, CancellationToken cancellationToken = default, DatabaseEnvironment? environment = null)
     {
         StorageEncryptedRecovery? recovery = null;
         try
         {
             recovery = await StorageCryptoRecovery.OpenAsync(store, credential, entropy, cancellationToken).ConfigureAwait(false);
             var pager = new StoragePager(store, recovery.Meta.Header.PageSize, codec: recovery.Codec);
-            var catalog = await Catalog.ReadAsync(pager, recovery.Meta, cancellationToken).ConfigureAwait(false);
+            var catalog = await Catalog.ReadAsync(pager, recovery.Meta, cancellationToken, environment?.Hosts).ConfigureAwait(false);
             catalog = await StorageTree.ValidateCatalogSpinesAsync(pager, catalog, recovery.Meta.Header, cancellationToken).ConfigureAwait(false);
-            return new(pager, recovery.Recovered, catalog) { keyBlock = recovery.KeyBlock };
+            return new(pager, recovery.Recovered, catalog, environment) { keyBlock = recovery.KeyBlock };
         }
         catch { recovery?.Dispose(); await store.DisposeAsync().ConfigureAwait(false); throw; }
     }

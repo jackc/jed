@@ -160,7 +160,7 @@ internal static partial class StatementExecution
                 var useDefault = supplied < 0 || supplied >= expressions.Length || expressions[supplied].Op == "default" || column.Identity && insert.Overriding == "user";
                 if (!useDefault && column.IdentityAlways && insert.Overriding != "system") throw new SqlException(SqlStates.GeneratedAlways, "explicit identity value");
                 values[i] = column.Generated is not null ? SqlValue.Null(column.Type.Type) :
-                    useDefault ? InsertDefault(insert, i, column, meter, pending.Catalog) : await InsertValueAsync(expressions[supplied], column.Type, meter, pending.Catalog).ConfigureAwait(false);
+                    useDefault ? InsertDefault(insert, i, column, meter, pending.Catalog) : await InsertValueAsync(expressions[supplied], column.Type, meter, pending.Catalog, fromQuery: insert.Source is not null).ConfigureAwait(false);
             }
             Generate(table, values, meter, pending.Catalog);
             Validate(table, values, meter, pending.Catalog);

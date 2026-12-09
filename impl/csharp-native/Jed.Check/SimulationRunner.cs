@@ -233,7 +233,6 @@ internal sealed partial class SimulationRunner
                 case "on":
                     if (!sessions.TryGetValue(args[0], out var querying)) { json.Flag("skip", true); break; }
                     var rows = await SimulationRows.Query(querying.Session, step.Sql!);
-                    if (System.Environment.GetEnvironmentVariable("JED_SIM_ROWS") is { Length: > 0 }) foreach (var r in rows.Rendered) Console.Error.WriteLine("ROW " + r);
                     json.Number("rows", rows.Rendered.Length).Number("affected", rows.Affected).Text("hash", rows.Hash).Number("cost", rows.Cost); break;
                 case "commit":
                     if (!sessions.Remove(args[0], out var committing)) { json.Flag("skip", true); break; }

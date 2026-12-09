@@ -12,7 +12,7 @@ Target: `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, **format v75**. The pinned c
 | SQL | Enums, domains, array typmods, `bpchar`, signed-scale and wide decimals, virtual generated columns, materialized views, `time`, GIN/GiST follow-ons, layout classes and host types (inet/cidr and the layouts test extension, typmods, class rules, custom keys, host functions, operators, aggregates, casts), host/built-in array unification, unknown polymorphic arguments, common-type literals | Same |
 | Planner and cost | First-use subqueries, transaction-stable `now()`, body folds, PK `index_fetch` descents (a range term is half-open, so `BETWEEN x AND x` is a range), the LIMIT order statistic, the partial-index prover, the backward index walk, DISTINCT ON, the IN-list expansion bound, the wider safe-conjunct gate, owner-relation join-filter statistics | Same |
 | Large values | Chains kept by `ON CONFLICT DO UPDATE`, by an `ALTER TABLE` rewrite, and by a committed root leaf re-read as written (large-values.md §15.2) | `backup.process.toml` image counts; host suite |
-| Host API | Change notifications: `data_version`, the commit hook and `CommitEvent` (change-notifications.md), page-service protocol v2 (`commit_end` table sets, `watch_commits`, `commit_notice`, check C, the 256-notice fold), a `hello` answered only after a client commit's finish (README §3.1) | Per-core `change-notifications` checks mirroring Rust's; process corpus (`change_notifications.process.toml`); every saved simulation regression but one |
+| Host API | Change notifications: `data_version`, the commit hook and `CommitEvent` (change-notifications.md), page-service protocol v2 (`commit_end` table sets, `watch_commits`, `commit_notice`, check C, the 256-notice fold), a `hello` answered only after a client commit's finish (README §3.1) | Per-core `change-notifications` checks mirroring Rust's; process corpus (`change_notifications.process.toml`); every saved simulation regression |
 | Simulator | `revoke [commit]`, `verify_live` (accepted; C# has no live-page walk), the commit-event oracle, the stale-key host reopen, inet/layouts in every opening, the reconnect-past-maintenance commit oracle, notices written by the publishing thread in connection-id order | Saved regressions exact against pinned Go |
 
 Not ported, with the reason each is still open:
@@ -21,9 +21,8 @@ Not ported, with the reason each is still open:
   the handle has not registered, or has registered differently, still fails to open, `XX001`.
   The spec opens it and defers the failure to each use: a placeholder type, `XX002` on any
   reference to or write of such a column, GiST interiors written with empty bounds, and ANALYZE
-  facts read without keys. That is a feature of its own, which no pinned corpus file covers.
-  Because of it, the saved regression `analyze-custom-key-unavailable.sim` fails: its check step
-  reopens the image without the layouts extension.
+  facts read without keys. That is a feature of its own, which no pinned corpus file or saved
+  simulation regression exercises.
 - **`verify_live`.** The C# core has no reachability walk inside a commit, so the header is
   accepted and ignored. `service-revoked-commit-read.sim` still matches Go exactly.
 

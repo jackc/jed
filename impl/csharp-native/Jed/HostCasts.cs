@@ -20,6 +20,15 @@ internal static class HostCasts
         : new Resolved("promote", target, default, [value]);
     /// <summary>The charge for converting <paramref name="value"/> to <paramref name="target"/> through
     /// registered casts (host-types.md §5.3): the cast's cost per non-NULL value or element.</summary>
+    /// <summary>The charge for storing an assigned scalar expression of type <paramref name="from"/> whose
+    /// value is NULL: the store's cast is a STRICT call, charged its declared cost before the NULL check
+    /// skips the kernel (host-types.md §5.2). A NULL array is free (§5.3).</summary>
+    internal static long NullStoreCost(SqlType from, SqlType target, HostRegistry? environment = null)
+    {
+        if (from == target || from == SqlType.Unknown || from.Kind == SqlKind.Array || target.Kind == SqlKind.Array) return 0;
+        var cast = from.IsHost || target.IsHost || environment is null ? HostRegistry.Find(from, target, HostCastContext.Explicit) : environment.Cast(from, target);
+        return cast?.Function.Cost ?? 0;
+    }
     internal static long ConversionCost(SqlValue value, SqlType target, HostRegistry? environment = null)
     {
         if (value.IsNull || value.Type == target) return 0;

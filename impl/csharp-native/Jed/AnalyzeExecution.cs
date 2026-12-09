@@ -14,6 +14,8 @@ internal static partial class StatementExecution
         }
         var columns = statement.Columns is null ? Enumerable.Range(0, table.Columns.Length).ToArray() : statement.Columns.Select(name => ColumnIndex(table, name)).ToArray();
         if (columns.Distinct().Count() != columns.Length) throw new SqlException(SqlStates.DuplicateColumn, "ANALYZE column specified more than once");
+        // generated-columns.md: ANALYZE collects no statistics for a virtual column, and scans none.
+        columns = columns.Where(column => !table.Columns[column].Virtual).ToArray();
         WritableCollations(table, pending.Catalog);
         var tree = database.Tree(table, pending, pending.Before); var facts = new List<CatalogStatistic>();
         foreach (var column in columns)

@@ -212,7 +212,7 @@ internal static partial class StatementExecution
                         var useDefault = supplied < 0 || supplied >= expressions.Length || expressions[supplied].Op == "default" || declaration.Identity && insert.Overriding == "user";
                         if (!useDefault && declaration.IdentityAlways && insert.Overriding != "system") throw new SqlException(SqlStates.GeneratedAlways, "explicit value for GENERATED ALWAYS identity");
                         values[column] = declaration.Generated is not null ? SqlValue.Null(declaration.Type.Type) :
-                            useDefault ? InsertDefault(insert, column, declaration, meter, pending.Catalog) : await InsertValueAsync(expressions[supplied], declaration.Type, meter, pending.Catalog).ConfigureAwait(false);
+                            useDefault ? InsertDefault(insert, column, declaration, meter, pending.Catalog) : await InsertValueAsync(expressions[supplied], declaration.Type, meter, pending.Catalog, fromQuery: insert.Source is not null).ConfigureAwait(false);
                     }
                     Generate(table, values, meter, pending.Catalog);
                     Validate(table, values, meter, pending.Catalog); inserted.Add(values);
@@ -455,7 +455,7 @@ internal static partial class StatementExecution
         else return expression;
         return new("bound", "", [], Binding: new("constant", value.Type, value, []));
     }
-    private static async ValueTask<SqlValue> InsertValueAsync(Expression expression, TypeSpec type, Meter meter, Catalog catalog)
+    private static async ValueTask<SqlValue> InsertValueAsync(Expression expression, TypeSpec type, Meter meter, Catalog catalog, bool fromQuery = false)
     {
         static bool LiteralFields(Expression value) => value.Op switch
         {
@@ -465,16 +465,20 @@ internal static partial class StatementExecution
             _ => false
         };
         using Meter.CostScope? free = expression.Op is "row" or "array" && LiteralFields(expression) ? meter.SuppressCost() : null;
-        return await AssignAsync(expression, type, [], [], meter, catalog).ConfigureAwait(false);
+        return await AssignAsync(expression, type, [], [], meter, catalog, chargeNull: !fromQuery).ConfigureAwait(false);
     }
-    private static async ValueTask<SqlValue> AssignAsync(Expression expression, TypeSpec type, BoundColumn[] columns, SqlValue[] row, Meter meter, Catalog catalog)
+    private static async ValueTask<SqlValue> AssignAsync(Expression expression, TypeSpec type, BoundColumn[] columns, SqlValue[] row, Meter meter, Catalog catalog, bool chargeNull = true)
     {
         expression = AssignmentLiteral(expression, type);
         var resolved = ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(expression, catalog, meter.Temporal), columns), type.Type))!;
         Assignable(resolved.Type, type.Type);
         var source = await Evaluate.ExprAsync(resolved, meter, row: row).ConfigureAwait(false);
-        // host-types.md §5.2: a store through a registered cast charges the cast's call.
-        if (HostCasts.ConversionCost(source, type.Type, meter.Temporal.Environment?.Hosts) is > 0 and var castCost) { meter.Charge(castCost); meter.Guard(); }
+        // host-types.md §5.2: a store through a registered cast charges the cast's call. An assigned
+        // expression's cast is a STRICT call, charged on NULL too; INSERT … SELECT's per-row store
+        // casts charge only non-NULL values.
+        var castCost = source.IsNull ? !chargeNull ? 0 : HostCasts.NullStoreCost(resolved.Type, type.Type, meter.Temporal.Environment?.Hosts)
+            : HostCasts.ConversionCost(source, type.Type, meter.Temporal.Environment?.Hosts);
+        if (castCost > 0) { meter.Charge(castCost); meter.Guard(); }
         var value = Resolve.Cast(source, type.Type);
         Resolve.CheckVarchar(value, type);
         if (HostTypmods.Calls(value, type) is > 0 and var calls) { meter.Charge(calls * Costs.OperatorEval); meter.Guard(); }
@@ -487,8 +491,12 @@ internal static partial class StatementExecution
         var resolved = ConstantFold.Fold(Resolve.Expr(Resolve.Bind(expression, columns), type.Type))!;
         Assignable(resolved.Type, type.Type);
         var source = Evaluate.Expr(resolved, meter, row: row);
-        // host-types.md §5.2: a store through a registered cast charges the cast's call.
-        if (HostCasts.ConversionCost(source, type.Type, meter.Temporal.Environment?.Hosts) is > 0 and var castCost) { meter.Charge(castCost); meter.Guard(); }
+        // host-types.md §5.2: a store through a registered cast charges the cast's call. An assigned
+        // expression's cast is a STRICT call, charged on NULL too; INSERT … SELECT's per-row store
+        // casts charge only non-NULL values.
+        var castCost = source.IsNull ? HostCasts.NullStoreCost(resolved.Type, type.Type, meter.Temporal.Environment?.Hosts)
+            : HostCasts.ConversionCost(source, type.Type, meter.Temporal.Environment?.Hosts);
+        if (castCost > 0) { meter.Charge(castCost); meter.Guard(); }
         var value = Resolve.Cast(source, type.Type);
         Resolve.CheckVarchar(value, type);
         if (HostTypmods.Calls(value, type) is > 0 and var calls) { meter.Charge(calls * Costs.OperatorEval); meter.Guard(); }

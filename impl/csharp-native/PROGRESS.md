@@ -35,6 +35,8 @@ Fixed along the way:
 - A table may have zero columns after `DROP COLUMN … CASCADE`.
 - Statistics validation runs after enum labels are bound.
 - An attachment's owner reports its commits under the attachment's name.
+- An assigned NULL stored through a host cast is charged the cast's call, as Go charges it.
+- ANALYZE skips virtual columns.
 
 Still open: opening a file whose host type is unavailable (host-types.md §9), and the
 `verify_live` walk. Both are listed with reasons in

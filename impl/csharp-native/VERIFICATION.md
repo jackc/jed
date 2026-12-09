@@ -3,7 +3,7 @@
 ## Sync to master — 2026-12-08
 
 Semantic baseline: `c7d5df45b37f4fb14339ef8118e4d889cc2513f1`, format **v75**. Source SHA-256
-(`csharp-native:build` digest): `68ab38e85428e4488337baf03ae7d83b08f0ec4fa06ea584f7d9544bdb84bea4`.
+(`csharp-native:build` digest): `8afc66456d0569cb73d5aeffcf26a5441fa698bb49453a897331a8ea26a4422f`.
 Default Release JIT only; every corpus gate below ran `conformance --all` against a captured copy
 of that build. Linux x86-64, .NET SDK 11.0.100.
 
@@ -21,13 +21,15 @@ of that build. Linux x86-64, .NET SDK 11.0.100.
 - `codegen --check`: every catalog matches.
 - `csharp-native:process`: all **34** scenarios pass with C# actors, including
   `change_notifications.process.toml` and `backup.process.toml`'s re-pinned image counts.
-- `simulation-sweep --regress`: **25 of 26** saved traces match pinned Go exactly. The exception is
-  `analyze-custom-key-unavailable.sim`: its check step reopens the image without the layouts
-  extension, and the C# core does not open a file whose host type is unavailable (host-types.md §9,
-  unported; see [csharp-native-scope.md](../../spec/design/csharp-native-scope.md)).
-- **An unexplained abort.** One of three memory-mode runs of this source was killed by SIGABRT after
+- `simulation-sweep --regress`: all **26** saved traces match pinned Go exactly.
+- `simulation-sweep --profile all --seeds 1`: all **22** generated traces pass (19 exact against
+  pinned Go, 3 intrinsic). This sweep found three bugs that the corpus did not, all fixed: the image
+  checker opened files without the inet and layouts extensions; a store through a host cast skipped
+  the cast's charge for a NULL `UPDATE SET` or `INSERT VALUES` value, though Go's STRICT call node
+  charges it (an `INSERT … SELECT` store still skips NULLs); and ANALYZE scanned virtual columns.
+- **An unexplained abort.** One memory-mode run of an earlier source in this sync was killed by SIGABRT after
   175 files, with no runtime message and nothing on stderr. Two reruns, one with .NET crash reports
-  and minidumps enabled, completed with the counts above and left no dump. The cause is not known.
+  and minidumps enabled, completed with the same counts and left no dump; the final source's memory run also completed. The cause is not known.
   It is recorded here rather than counted as a flake fixed.
 
 NativeAOT and Runtime Async variants, Rust/Node process pairings, and the benchmarks were not rerun
