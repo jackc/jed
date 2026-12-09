@@ -161,7 +161,14 @@ final class TableFunctionPlan implements RelationPlan {
             if (jsonSource != null && (type == SqlType.TEXT || keys || each)) JsonInput.decodedValidation(jsonSource);
         } else elements = values.getFirst().asArray().elements();
     }
+    private final PlanMetrics metrics = new PlanMetrics();
+    @Override public void requireAnalyze() {}
+    @Override public PlanNode actualPlan(boolean verbose) { return metrics.render(explain(verbose)); }
     @Override public Row next(CostMeter meter) {
+        long before = meter.cost();
+        try { return nextMeasured(meter); } finally { metrics.total(before, meter); }
+    }
+    private Row nextMeasured(CostMeter meter) {
         if (!initialized) initialize(meter);
         if (finished) return null;
         if (json) return nextJson(meter);
