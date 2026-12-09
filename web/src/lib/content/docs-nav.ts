@@ -40,6 +40,7 @@ export const DOCS_NAV: readonly DocSection[] = [
       { title: 'Indexes', href: '/docs/sql/indexes/' },
       { title: 'Views', href: '/docs/sql/views/' },
       { title: 'Materialized views', href: '/docs/sql/materialized-views/' },
+      { title: 'Functions', href: '/docs/sql/functions/' },
       { title: 'Querying', href: '/docs/sql/select/' },
       { title: 'EXPLAIN', href: '/docs/sql/explain/' },
       { title: 'Statistics & ANALYZE', href: '/docs/sql/statistics/' },

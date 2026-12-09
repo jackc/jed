@@ -17,12 +17,24 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 75)
+## Version scope (`format_version` 76)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **76** — **function definitions** ([../design/builtin-registration.md](../design/builtin-registration.md)
+D12, step D12a). A `CREATE FUNCTION … LANGUAGE internal` definition is a catalog object: catalog group
+**11** holds one *Function entry* per definition, keyed by the name and its argument types' stored
+spellings (`my_add(i64,i64)`), its body the parameters (flags, name, type, `DEFAULT` text), the result
+type, the bound kernel's name and the kernel's version. A definition names its types by their stored
+spellings, so a function entry adds no *Type directory entry*. No other byte changes: a file with no
+definition is byte-identical to v75 apart from the version byte and the meta CRC, and the new
+`function_table` golden pins three definitions (unnamed parameters; named parameters with a domain type
+and a constant `DEFAULT`; an expression `DEFAULT`). A file opens whether or not its environment
+registers the definitions' kernels: a definition whose kernel is absent, or registered at another
+version, loads, and a call of it is `XX002`. Readers accept only the exact current version.
 
 `format_version` **75** — **storable `jsonpath`** ([../design/jsonpath.md](../design/jsonpath.md) §1;
 [../design/layout-classes.md](../design/layout-classes.md) §13.7 7j item 2). A table column may be of
@@ -1298,6 +1310,7 @@ body's bytes, whatever form the leaf stores them in (inline, compressed, or on a
 | `8` | enum type | the type's name | none | *Enum-type entry* (v57) |
 | `9` | domain | the domain's name | none | *Domain entry* (v58) |
 | `10` | type directory | the type's name | none | *Type directory entry* (v74) |
+| `11` | function definition | `name(type,…)` | none | *Function entry* (v76) |
 
 `name_key` is the `text-terminated-escape` key encoding of the name's exact bytes
 ([../design/encoding.md §2.4](../design/encoding.md)): each `00` byte is written `00 FF`, and the
@@ -1307,7 +1320,7 @@ big-endian. A reader recovers an entry's name from its key, and **no body repeat
 carries**: a body is the v55 entry without its `entry_kind` and name (and, for statistics, without
 the suffix fields). The name keeps its original case, as it did in the entry.
 
-A key whose group is above `10`, whose `name_key` is malformed or unterminated, that has bytes after
+A key whose group is above `11`, whose `name_key` is malformed or unterminated, that has bytes after
 the terminator in a group with no suffix, whose group-`6` suffix is not exactly 5 bytes, or whose
 name is not valid UTF-8, is `XX001`. Two records cannot share a key, so a name is unique within its
 group. A name is an identifier of at most 63 bytes ([../design/api.md](../design/api.md),
@@ -1904,6 +1917,49 @@ type: no host type can stand in for it. A range element (`i32`, `i64`, `decimal`
 `timestamptz`, `date`) whose entry is unavailable also makes the open `XX002`. Availability is decided
 once per entry, per file: a type means the same in every file of a handle, and each attached file
 resolves its own directory (§13.8 item 8).
+
+### Function entry (group `11`, v76)
+
+One entry per function definition (`CREATE FUNCTION … LANGUAGE internal`,
+[../design/builtin-registration.md](../design/builtin-registration.md) D12). The key's name is the
+function's name, `(`, its parameters' type spellings joined by `,` (no spaces), and `)`: `my_add(i64,i64)`,
+`shout(text)`, `none()`. Two definitions of one name differ in their key, and the entries of one name
+sort together. The body:
+
+| field | encoding |
+|---|---|
+| `name` | `u16` byte length ‖ UTF-8: the function's name (the key's, repeated so the key can be checked) |
+| `param_count` | `u16` |
+| per parameter: `flags` | `u8`: bit 0 `VARIADIC`, bit 1 named, bit 2 has a `DEFAULT`; other bits `XX001` |
+| &nbsp;&nbsp;`param_name` | `u16` length ‖ UTF-8, non-empty — **only when bit 1 is set** |
+| &nbsp;&nbsp;`type` | `u16` length ‖ UTF-8: the parameter's type spelling |
+| &nbsp;&nbsp;`default` | `u16` length ‖ UTF-8: the `DEFAULT` expression's text, rendered as a `CHECK` expression's is (*Check-expression text*) — **only when bit 2 is set** |
+| `result` | `u16` length ‖ UTF-8: the result type's spelling |
+| `kernel` | `u16` length ‖ UTF-8: the bound kernel's name (`int64_add`, `myapp.status_label`) |
+| `kernel_version` | `u32`: the kernel's version when the definition was created (jed's engine kernels are 0) |
+
+A **type spelling** is a preloaded or host type's canonical name (`i64`, `text`, `decimal`, `inet`, never
+a typmod: `varchar(5)` is `varchar`), a database's enum, composite or domain name as written, or a
+pseudo-type (`anyelement`, `anyarray`, …, `any`), with `[]` after an array's element spelling. A reader
+recomputes the key from the body and rejects a mismatch (`XX001`), as it does a spelling that names no
+type of the file or the environment, trailing bytes, or a body that ends early. A definition's kernel
+is **not** checked at load: an entry whose kernel the opening environment lacks, or registers at a
+different version, loads, and only a call of the function fails (`XX002`). The function's facts
+(volatility, strictness, leakproofness, cost) are the kernel's and are not stored.
+
+**Worked example.** `CREATE FUNCTION my_add(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'` is
+the key `0B 6D 79 5F 61 64 64 28 69 36 34 2C 69 36 34 29 00 01` (group 11, `my_add(i64,i64)`) and the
+body
+
+```
+00 06 6D 79 5F 61 64 64        name "my_add"
+00 02                          param_count 2
+00 00 03 69 36 34              flags 0, type "i64"
+00 00 03 69 36 34              flags 0, type "i64"
+00 03 69 36 34                 result "i64"
+00 09 69 6E 74 36 34 5F 61 64 64   kernel "int64_add"
+00 00 00 00                    kernel_version 0
+```
 
 ### Type reference (v74)
 

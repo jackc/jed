@@ -919,7 +919,71 @@ func Register(b *jed.EnvironmentBuilder) error {
 			return err
 		}
 	}
+	for _, k := range kernels() {
+		if err := b.RegisterKernel(k); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// KernelPrefix qualifies the extension's kernel names: "jed.example/layouts.describe".
+const KernelPrefix = ComponentID + "."
+
+// kernels are the named kernels SQL binds with CREATE FUNCTION … LANGUAGE internal AS
+// 'jed.example/layouts.<name>' (builtin-registration.md D12 item 1), registered last in this order:
+//
+//   - describe(anyelement) → text, immutable, non-strict, traps = false: the bound argument type as
+//     describeType renders it, so one kernel serves every signature a definition gives it;
+//   - int_sum(family:integer, family:integer) → i64, immutable: the sum (22003 past i64);
+//   - label_of(enum ('sad', 'ok', 'happy')) → text, immutable, traps = false: "label:" and the label;
+//   - pair_text(composite (x i32, y text)) → text, immutable, traps = false: the row's text;
+//   - twice(domain over i32) → i64, immutable, traps = false: twice the value;
+//   - echo(text) → text, stable, traps = false, cost 3: its argument;
+//   - prefix_all(text, text[]) → text, immutable, traps = false: the first argument and the array's
+//     text, the shape of a VARIADIC text parameter;
+//   - versioned(i64) → i64, immutable, traps = false, version 2: its argument.
+func kernels() []*jed.Kernel {
+	t := jed.KernelType
+	return []*jed.Kernel{
+		jed.NewKernel(KernelPrefix+"describe", []jed.KernelSlot{t("anyelement")}, t("text"),
+			func(ctx *jed.HostContext, _ []jed.Value) (jed.Value, error) {
+				return jed.TextValue(describeType(ctx.ArgType(0))), nil
+			}).WithVolatility(jed.VolatilityImmutable).WithStrict(false).WithTraps(false),
+		jed.NewKernel(KernelPrefix+"int_sum", []jed.KernelSlot{t("family:integer"), t("family:integer")}, t("i64"),
+			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+				a, b := intArg(args[0]), intArg(args[1])
+				sum := a + b
+				if (a > 0 && b > 0 && sum < 0) || (a < 0 && b < 0 && sum >= 0) {
+					return jed.Value{}, &jed.EngineError{State: jed.NumericValueOutOfRange, Message: "bigint out of range"}
+				}
+				return jed.IntValue(sum), nil
+			}).WithVolatility(jed.VolatilityImmutable),
+		jed.NewKernel(KernelPrefix+"label_of", []jed.KernelSlot{jed.KernelEnum("sad", "ok", "happy")}, t("text"),
+			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+				return jed.TextValue("label:" + args[0].String()), nil
+			}).WithVolatility(jed.VolatilityImmutable).WithTraps(false),
+		jed.NewKernel(KernelPrefix+"pair_text", []jed.KernelSlot{jed.KernelComposite(jed.KernelField{Name: "x", Type: "i32"}, jed.KernelField{Name: "y", Type: "text"})}, t("text"),
+			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+				return jed.TextValue(args[0].String()), nil
+			}).WithVolatility(jed.VolatilityImmutable).WithTraps(false),
+		jed.NewKernel(KernelPrefix+"twice", []jed.KernelSlot{jed.KernelDomain("i32")}, t("i64"),
+			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+				return jed.IntValue(2 * intArg(args[0])), nil
+			}).WithVolatility(jed.VolatilityImmutable).WithTraps(false),
+		jed.NewKernel(KernelPrefix+"echo", []jed.KernelSlot{t("text")}, t("text"),
+			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+				return args[0], nil
+			}).WithVolatility(jed.VolatilityStable).WithTraps(false).WithCost(3),
+		jed.NewKernel(KernelPrefix+"prefix_all", []jed.KernelSlot{t("text"), t("text[]")}, t("text"),
+			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+				return jed.TextValue(args[0].String() + args[1].String()), nil
+			}).WithVolatility(jed.VolatilityImmutable).WithTraps(false),
+		jed.NewKernel(KernelPrefix+"versioned", []jed.KernelSlot{t("i64")}, t("i64"),
+			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+				return args[0], nil
+			}).WithVolatility(jed.VolatilityImmutable).WithTraps(false).WithVersion(2),
+	}
 }
 
 // typedFunctions are the host functions whose kernels read their call's types or a prepared state

@@ -1,0 +1,243 @@
+# CREATE FUNCTION … LANGUAGE internal over host kernels (spec/design/builtin-registration.md D12,
+# step D12a): the `layouts` test extension registers named kernels (KernelPrefix
+# 'jed.example/layouts.', host-types.md §11.1) — describe(anyelement), int_sum(family:integer,
+# family:integer), label_of(enum ('sad','ok','happy')), pair_text(composite (x i32, y text)),
+# twice(domain over i32), echo(text) STABLE, prefix_all(text, text[]) and versioned(i64) — and SQL
+# binds signatures to them, a database's enum, composite and domain types included, checked against
+# each kernel's contract and declared shape. Disk mode reopens before every record, so every call
+# below reads its definition back from the file. jed-only (the kernels are the extension's).
+# requires: ddl.create_function, host.types, host.typed_kernels, ddl.create_table, dml.insert, query.select, query.select_no_from, types.i16, types.i32, types.i64, types.text, types.array, types.enum, types.composite, types.domain, ddl.secondary_index
+# load-extension: layouts
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+statement ok
+CREATE TYPE pair AS (x i32, y text)
+
+statement ok
+CREATE DOMAIN posint AS i32 CHECK (VALUE > 0)
+
+# ---- shapes: an enum, a composite, a domain --------------------------------------------------------
+
+statement ok
+CREATE FUNCTION mood_label(mood) RETURNS text LANGUAGE internal AS 'jed.example/layouts.label_of' IMMUTABLE STRICT LEAKPROOF
+
+statement ok
+CREATE FUNCTION pair_text(p pair) RETURNS text LANGUAGE internal AS 'jed.example/layouts.pair_text'
+
+statement ok
+CREATE FUNCTION twice(posint) RETURNS i64 LANGUAGE internal AS 'jed.example/layouts.twice'
+
+# types: text, text, i64
+query TTI nosort
+SELECT mood_label('happy'), pair_text(ROW(1, 'a')::pair), twice(21::posint)
+----
+label:happy
+(1,a)
+42
+
+# A type whose shape is not the kernel's is 22023: other labels, other fields, a domain over
+# another base, or no domain at all.
+statement ok
+CREATE TYPE mood2 AS ENUM ('sad', 'happy')
+
+statement error 22023
+CREATE FUNCTION bad(mood2) RETURNS text LANGUAGE internal AS 'jed.example/layouts.label_of'
+
+statement ok
+CREATE TYPE pair2 AS (x i64, y text)
+
+statement error 22023
+CREATE FUNCTION bad(pair2) RETURNS text LANGUAGE internal AS 'jed.example/layouts.pair_text'
+
+statement ok
+CREATE DOMAIN bigpos AS i64
+
+statement error 22023
+CREATE FUNCTION bad(bigpos) RETURNS i64 LANGUAGE internal AS 'jed.example/layouts.twice'
+
+statement error 22023
+CREATE FUNCTION bad(i32) RETURNS i64 LANGUAGE internal AS 'jed.example/layouts.twice'
+
+# An unknown kernel of the component is 42883; a type the database lacks 42704.
+statement error 42883
+CREATE FUNCTION bad(mood) RETURNS text LANGUAGE internal AS 'jed.example/layouts.no_such'
+
+statement error 42704
+CREATE FUNCTION bad(nosuch) RETURNS text LANGUAGE internal AS 'jed.example/layouts.label_of'
+
+# The kernel's facts: label_of is immutable and leakproof; declaring it STABLE or NOT LEAKPROOF is
+# 22023, as is a COST other than its 1.
+statement error 22023
+CREATE FUNCTION bad(mood) RETURNS text LANGUAGE internal AS 'jed.example/layouts.label_of' STABLE
+
+statement error 22023
+CREATE FUNCTION bad(mood) RETURNS text LANGUAGE internal AS 'jed.example/layouts.label_of' NOT LEAKPROOF
+
+statement error 22023
+CREATE FUNCTION bad(mood) RETURNS text LANGUAGE internal AS 'jed.example/layouts.label_of' COST 5
+
+# ---- one kernel, several signatures -----------------------------------------------------------------
+
+# describe(anyelement) reads the type its definition bound: one kernel serves an enum, a composite
+# and a polymorphic signature.
+statement ok
+CREATE FUNCTION describe_mood(mood) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe'
+
+statement ok
+CREATE FUNCTION describe_pair(pair) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe'
+
+statement ok
+CREATE FUNCTION describe_any(anyelement) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe'
+
+# types: text, text, text, text
+query TTTT nosort
+SELECT describe_mood('ok'), describe_pair(NULL), describe_any(1::i16), describe_any(ARRAY['a'])
+----
+mood{sad,ok,happy}
+pair(x i32, y text)
+i16
+text[]<text>
+
+# int_sum over the integer family, defined at two exact signatures.
+statement ok
+CREATE FUNCTION isum(i16, i16) RETURNS i64 LANGUAGE internal AS 'jed.example/layouts.int_sum'
+
+statement ok
+CREATE FUNCTION isum(i32, i64) RETURNS i64 LANGUAGE internal AS 'jed.example/layouts.int_sum'
+
+# types: i64, i64
+query II nosort
+SELECT isum(1::i16, 2::i16), isum(3, 4::i64)
+----
+3
+7
+
+statement error 22023
+CREATE FUNCTION isum(text, text) RETURNS i64 LANGUAGE internal AS 'jed.example/layouts.int_sum'
+
+# A polymorphic result needs a polymorphic argument (42P13).
+statement error 42P13
+CREATE FUNCTION bad(i64) RETURNS anyelement LANGUAGE internal AS 'jed.example/layouts.versioned'
+
+# ---- VARIADIC ------------------------------------------------------------------------------------
+
+statement ok
+CREATE FUNCTION prefix_all(p text, VARIADIC xs text[]) RETURNS text LANGUAGE internal AS 'jed.example/layouts.prefix_all'
+
+# types: text, text
+query TT nosort
+SELECT prefix_all('>', 'a', 'b'), prefix_all('>', VARIADIC ARRAY['c'])
+----
+>{a,b}
+>{c}
+
+# Named notation does not reach a variadic parameter without the keyword (PostgreSQL's rule).
+statement error 42883
+SELECT prefix_all(p => '=', xs => ARRAY['d', 'e'])
+
+statement error 42P13
+CREATE FUNCTION bad(VARIADIC xs text[], p text) RETURNS text LANGUAGE internal AS 'jed.example/layouts.prefix_all'
+
+# ---- the preloaded tier first (D1) ----------------------------------------------------------------
+
+# describe(anyelement) is preloaded by the extension; a database's describe(i16) is a strictly
+# cheaper match for an i16 argument (an exact one) and takes it, while a text argument still goes to
+# the preloaded function.
+statement ok
+CREATE FUNCTION describe(i16) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe'
+
+# types: text, text
+query TT nosort
+SELECT describe(1::i16), describe('x'::text)
+----
+i16
+text
+
+# A definition with a preloaded function's signature is allowed and masked by it: the tie goes to
+# the preloaded tier, not 42725.
+statement ok
+CREATE FUNCTION describe(anyelement) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe'
+
+# types: text
+query T nosort
+SELECT describe(1::i32)
+----
+i32
+
+# ---- dependencies on types --------------------------------------------------------------------------
+
+statement error 2BP01
+DROP TYPE mood
+
+statement error 2BP01
+DROP DOMAIN posint
+
+# A label added to an enum a kernel declares the labels of breaks the shape (2BP01).
+statement error 2BP01
+ALTER TYPE mood ADD VALUE 'meh'
+
+# describe's contract names no labels, so mood2 may grow.
+statement ok
+CREATE FUNCTION describe_mood2(mood2) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe'
+
+statement ok
+ALTER TYPE mood2 ADD VALUE 'ok'
+
+# types: text
+query T nosort
+SELECT describe_mood2('ok')
+----
+mood2{sad,happy,ok}
+
+# CASCADE drops the functions that name the type.
+statement ok
+DROP TYPE mood2 CASCADE
+
+statement error 42883
+SELECT describe_mood2('ok')
+
+statement ok
+DROP DOMAIN posint CASCADE
+
+statement error 42883
+SELECT twice(2)
+
+# ---- immutability ---------------------------------------------------------------------------------
+
+statement ok
+CREATE FUNCTION echo(text) RETURNS text LANGUAGE internal AS 'jed.example/layouts.echo' STABLE COST 3
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, m mood, s text)
+
+statement ok
+INSERT INTO t VALUES (1, 'ok', 'x'), (2, 'sad', 'y')
+
+# An index expression needs an immutable function (42P17): echo is stable.
+statement error 42P17
+CREATE INDEX t_echo ON t (echo(s))
+
+statement ok
+CREATE INDEX t_label ON t (mood_label(m))
+
+# types: i32
+query I nosort
+SELECT id FROM t WHERE mood_label(m) = 'label:sad'
+----
+2
+
+# ---- the host-kernel gate -------------------------------------------------------------------------
+
+# allow_host_kernels: off
+statement error 42501
+CREATE FUNCTION gated(text) RETURNS text LANGUAGE internal AS 'jed.example/layouts.echo'
+
+# Calling a defined host-kernel function needs only EXECUTE.
+# allow_host_kernels: off
+# types: text
+query T nosort
+SELECT echo('z')
+----
+z

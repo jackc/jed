@@ -1,0 +1,538 @@
+package jed
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"sync/atomic"
+)
+
+// Function definitions (spec/design/builtin-registration.md D12, step D12a): CREATE FUNCTION …
+// LANGUAGE internal AS 'kernel' binds a SQL signature in a database to a kernel of the environment
+// (kernel_registry.go). A definition is a catalog object written to the file (format.md *Function
+// entry*); its kernel is code and is not. A database's view of the host registry is the
+// environment's preloaded functions followed by its definitions, bound to their kernels
+// (snapshot.funcRegistry): the preloaded tier resolves first, and a definition changes how a call
+// resolves only by a strictly cheaper match (D1, D12 item 4).
+
+// funcParam is one parameter of a function definition.
+type funcParam struct {
+	// Name is the parameter's name ("" for none).
+	Name string
+	// Type is the parameter's type as the definition stores it: jed's canonical spelling of a
+	// built-in type (i64, text[], i32range), a database type's name (an enum, composite or domain),
+	// or a pseudo-type (anyelement, any). A type modifier is not part of a signature.
+	Type     string
+	Variadic bool
+	// Default is the DEFAULT expression (nil: none): its text persists, and it is evaluated where a
+	// call omits the argument.
+	Default *defaultDef
+}
+
+// funcDef is a function definition (the catalog object).
+type funcDef struct {
+	Name   string
+	Params []funcParam
+	Result string
+	// Kernel is the kernel's name: "int64_add" for one of jed's, "myapp.status_label" for a host's.
+	Kernel string
+	// Version is the kernel's version when the definition was created (D5): a host kernel registered
+	// at another version leaves the function uncallable.
+	Version uint32
+}
+
+// identity is the definition's argument types, comma-separated: with the name, what makes it
+// unique (PostgreSQL's identity arguments).
+func (d *funcDef) identity() string {
+	parts := make([]string, len(d.Params))
+	for i, p := range d.Params {
+		parts[i] = p.Type
+	}
+	return strings.Join(parts, ",")
+}
+
+// key is the definition's catalog key: name(identity).
+func (d *funcDef) key() string { return d.Name + "(" + d.identity() + ")" }
+
+// display is the definition as messages name it: name(type, type).
+func (d *funcDef) display() string {
+	parts := make([]string, len(d.Params))
+	for i, p := range d.Params {
+		parts[i] = p.Type
+	}
+	return d.Name + "(" + strings.Join(parts, ", ") + ")"
+}
+
+// arguments is the parameter list as CREATE FUNCTION writes it: [VARIADIC] [name] type
+// [DEFAULT expr], comma-separated.
+func (d *funcDef) arguments() string {
+	parts := make([]string, len(d.Params))
+	for i, p := range d.Params {
+		var b strings.Builder
+		if p.Variadic {
+			b.WriteString("VARIADIC ")
+		}
+		if p.Name != "" {
+			b.WriteString(p.Name)
+			b.WriteByte(' ')
+		}
+		b.WriteString(p.Type)
+		if p.Default != nil {
+			b.WriteString(" DEFAULT ")
+			b.WriteString(p.Default.Text)
+		}
+		parts[i] = b.String()
+	}
+	return strings.Join(parts, ", ")
+}
+
+// createStatement is a CREATE FUNCTION statement that recreates the definition (jed_functions'
+// definition column, introspection.md §5.6).
+func (d *funcDef) createStatement() string {
+	return "CREATE FUNCTION " + d.Name + "(" + d.arguments() + ") RETURNS " + d.Result +
+		" LANGUAGE internal AS '" + strings.ReplaceAll(d.Kernel, "'", "''") + "'"
+}
+
+// funcDefKey is the catalog key of a definition of name over types.
+func funcDefKey(name string, types []string) string {
+	return name + "(" + strings.Join(types, ",") + ")"
+}
+
+// putFunction adds or replaces a function definition.
+func (s *snapshot) putFunction(d *funcDef) {
+	s.bumpCatGen()
+	if s.functions == nil {
+		s.functions = map[string]*funcDef{}
+	}
+	s.functions[d.key()] = d
+}
+
+// removeFunction removes the function definition of key.
+func (s *snapshot) removeFunction(key string) {
+	s.bumpCatGen()
+	delete(s.functions, key)
+}
+
+// functionsSorted is every function definition in ascending key byte order (CLAUDE.md §8).
+func (s *snapshot) functionsSorted() []*funcDef {
+	keys := make([]string, 0, len(s.functions))
+	for k := range s.functions {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]*funcDef, len(keys))
+	for i, k := range keys {
+		out[i] = s.functions[k]
+	}
+	return out
+}
+
+// functionsNamed is the definitions of name, in key order.
+func (s *snapshot) functionsNamed(name string) []*funcDef {
+	var out []*funcDef
+	for _, d := range s.functionsSorted() {
+		if d.Name == name {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// ---- types --------------------------------------------------------------------------------------
+
+// funcBoundType is one type of a definition's signature, resolved against the database.
+type funcBoundType struct {
+	// text is the stored spelling (funcParam.Type).
+	text string
+	// pseudo marks a polymorphic pseudo-type or "any", poly its slot kind.
+	pseudo bool
+	poly   hostSlotKind
+	// rt is a concrete type (a domain's erased base).
+	rt resolvedType
+	// domain is the domain the type names, or "".
+	domain string
+}
+
+// class is the layout class of a concrete scalar or host type.
+func (t funcBoundType) class() (layoutClass, bool) {
+	if t.pseudo {
+		return 0, false
+	}
+	if t.rt.kind == rtHost && t.rt.host != nil {
+		return t.rt.host.class(), true
+	}
+	if st, ok := resolvedToScalar(t.rt); ok {
+		if row, ok := st.layout(); ok {
+			return row.class, true
+		}
+	}
+	return 0, false
+}
+
+// slot is the type as a host signature slot: a pseudo-type's slot, one scalar or host type, or a
+// container or database type (exact, matched by resolvedTypeEqual).
+func (t funcBoundType) slot() hostSlot {
+	if t.pseudo {
+		return hostSlot{kind: t.poly}
+	}
+	if sig, ok := sigOfResolved(t.rt); ok {
+		return hostSlot{kind: slotExact, sig: sig}
+	}
+	rt := t.rt
+	return hostSlot{kind: slotExact, ctype: &rt}
+}
+
+// funcTypeSpelling is the stored spelling of a declared type: the canonical name of a built-in
+// type, a database type's own name, or a pseudo-type's; arrays take one [] whatever their declared
+// dimensions, as PostgreSQL's do. A modifier is dropped, as PostgreSQL drops it from a signature.
+// An unknown name is 42704.
+func (s *snapshot) funcTypeSpelling(name string, array bool) (string, error) {
+	for {
+		b, ok := cutArraySuffix(name)
+		if !ok {
+			break
+		}
+		name, array = b, true
+	}
+	if name == "any" || isPolymorphicTypeName(name) {
+		if array {
+			return "", newError(UndefinedObject, fmt.Sprintf("type %s[] does not exist", name))
+		}
+		return name, nil
+	}
+	suffix := ""
+	if array {
+		suffix = "[]"
+	}
+	if s.domains[name] != nil {
+		return name + suffix, nil
+	}
+	if st, ok := scalarTypeFromName(name); ok {
+		return rtName(resolvedTypeOf(st)) + suffix, nil
+	}
+	if _, ok := rangeByName(name); ok {
+		return name + suffix, nil
+	}
+	if _, ok := s.userType(name); ok {
+		return name + suffix, nil
+	}
+	return "", newError(UndefinedObject, fmt.Sprintf("type %s does not exist", name))
+}
+
+// funcType resolves a stored spelling against the database (42704 for a type that no longer
+// exists).
+func (s *snapshot) funcType(text string) (funcBoundType, error) {
+	out := funcBoundType{text: text}
+	if text == "any" {
+		out.pseudo, out.poly = true, slotAny
+		return out, nil
+	}
+	if k, ok := polymorphicSlotKind(text); ok {
+		out.pseudo, out.poly = true, k
+		return out, nil
+	}
+	base, array := cutArraySuffix(text)
+	missing := newError(UndefinedObject, fmt.Sprintf("type %s does not exist", base))
+	var dt dataType
+	if d := s.domains[base]; d != nil {
+		if array {
+			return out, newError(FeatureNotSupported, "an array of domain "+base+" in a function signature is not supported")
+		}
+		out.domain = base
+		dt = d.Type
+	} else if st, ok := scalarTypeFromName(base); ok {
+		dt = scalarT(st)
+	} else if r, ok := rangeByName(base); ok {
+		dt = rangeT(scalarT(elementScalar(r)))
+	} else if ut, ok := s.userType(base); ok {
+		dt = ut
+	} else {
+		return out, missing
+	}
+	if array {
+		dt = arrayT(dt)
+	}
+	out.rt = resolvedTypeOfCol(dt, s)
+	return out, nil
+}
+
+// ---- binding a definition to its kernel ---------------------------------------------------------
+
+// funcKernel is the kernel a definition names: one of jed's engine kernels or a registered host
+// kernel. Both nil when the environment has none of the name.
+type funcKernel struct {
+	engine *engineKernelRow
+	host   *kernelEntry
+}
+
+// lookupKernel finds kernel name: an unqualified name is jed's (kernels.toml), a qualified one a
+// host's (RegisterKernel).
+func lookupKernel(reg *hostRegistry, name string) funcKernel {
+	if kernelComponent(name) == "" {
+		if k, ok := engineKernelNamed(name); ok {
+			return funcKernel{engine: k}
+		}
+		return funcKernel{}
+	}
+	return funcKernel{host: reg.kernel(name)}
+}
+
+// version is the kernel's version (an engine kernel's is 0).
+func (k funcKernel) version() uint32 {
+	if k.host != nil {
+		return k.host.version
+	}
+	return 0
+}
+
+// facts are the kernel's facts.
+func (k funcKernel) facts() (vol Volatility, strict, traps, preserves bool, cost int64) {
+	if k.engine != nil {
+		return k.engine.volatility, k.engine.strict, k.engine.traps, k.engine.preservesEquality, k.engine.cost
+	}
+	h := k.host
+	return h.volatility, h.strict, h.traps, h.preservesEquality, h.cost
+}
+
+// checkContract checks a definition's bound types against the kernel's contract (22023).
+func (k funcKernel) checkContract(name string, args []funcBoundType, result funcBoundType) error {
+	kname := ""
+	if k.engine != nil {
+		kname = k.engine.name
+	} else {
+		kname = k.host.name
+	}
+	fail := func(format string, a ...any) error {
+		return newError(InvalidParameterValue, fmt.Sprintf("function %s: kernel %s ", name, kname)+fmt.Sprintf(format, a...))
+	}
+	if k.engine != nil {
+		if len(args) != len(k.engine.args) {
+			return fail("takes %d arguments, not %d", len(k.engine.args), len(args))
+		}
+		sigOf := func(t funcBoundType) (hostSigType, bool) {
+			if t.pseudo {
+				return hostSigType{}, false
+			}
+			return sigOfResolved(t.rt)
+		}
+		for i, t := range args {
+			sig, ok := sigOf(t)
+			if !ok || !k.engine.args[i].admits(sig) {
+				return fail("does not accept %s as argument %d (it takes %s)", t.text, i+1, k.engine.args[i].describe())
+			}
+		}
+		sig, ok := sigOf(result)
+		if !ok || !k.engine.result.admits(sig) {
+			return fail("does not return %s (it returns %s)", result.text, k.engine.result.describe())
+		}
+		return nil
+	}
+	if len(args) != len(k.host.args) {
+		return fail("takes %d arguments, not %d", len(k.host.args), len(args))
+	}
+	for i, t := range args {
+		if !k.host.args[i].admits(t) {
+			return fail("does not accept %s as argument %d (it takes %s)", t.text, i+1, k.host.args[i].describe())
+		}
+	}
+	if !k.host.result.admits(result) {
+		return fail("does not return %s (it returns %s)", result.text, k.host.result.describe())
+	}
+	return nil
+}
+
+// boundSignature resolves a definition's types: its arguments' and its result's.
+func (s *snapshot) boundSignature(d *funcDef) ([]funcBoundType, funcBoundType, error) {
+	args := make([]funcBoundType, len(d.Params))
+	for i, p := range d.Params {
+		t, err := s.funcType(p.Type)
+		if err != nil {
+			return nil, funcBoundType{}, err
+		}
+		args[i] = t
+	}
+	res, err := s.funcType(d.Result)
+	return args, res, err
+}
+
+// funcEntryOf builds the host registry entry of definition d over its bound types and kernel k
+// (nil-kernel when unavailable, with reason). It fails (42P13, 22023) for a signature the
+// registry's call machinery cannot take, which CREATE FUNCTION reports.
+func funcEntryOf(reg *hostRegistry, d *funcDef, args []funcBoundType, result funcBoundType, k funcKernel, reason string) (hostFuncEntry, error) {
+	slots := make([]hostSlot, len(args))
+	generic := false
+	for i, t := range args {
+		slots[i] = t.slot()
+		generic = generic || !slots[i].concreteScalar()
+	}
+	var rule hostResultRule
+	if result.pseudo {
+		b := &EnvironmentBuilder{types: reg.types}
+		r, err := b.parseHostResult(d.Name, result.text, slots)
+		if err != nil {
+			return hostFuncEntry{}, err
+		}
+		rule = r
+	} else {
+		rule = hostResultRule{kind: resultFixed, fixed: result.slot()}
+	}
+	generic = generic || rule.kind != resultFixed || !rule.fixed.concreteScalar()
+	entry := hostFuncEntry{name: d.Name, def: d}
+	entry.argTypes = make([]hostSigType, len(slots))
+	for i, sl := range slots {
+		if sl.concreteScalar() {
+			entry.argTypes[i] = sl.sig
+		} else {
+			entry.argTypes[i] = noSig
+		}
+	}
+	entry.result = noSig
+	if rule.kind == resultFixed && rule.fixed.concreteScalar() {
+		entry.result = rule.fixed.sig
+	}
+	if generic {
+		entry.slots, entry.rule = slots, rule
+	}
+	switch {
+	case reason != "":
+		entry.unavailable = reason
+		entry.volatility, entry.traps, entry.cost = VolatilityVolatile, true, 1
+		msg := "function " + d.display() + " cannot be called: " + reason
+		entry.kernel = func(*HostContext, []Value) (Value, error) {
+			return Value{}, newError(CollationVersionMismatch, msg)
+		}
+	case k.engine != nil:
+		if generic {
+			return hostFuncEntry{}, newError(InvalidParameterValue, "function "+d.Name+": an engine kernel takes concrete scalar argument and result types")
+		}
+		entry.volatility, entry.strict, entry.traps, entry.preservesEquality, entry.cost = k.facts()
+		entry.ekernel = k.engine
+	default:
+		h := k.host
+		entry.volatility, entry.strict, entry.traps, entry.preservesEquality, entry.cost = k.facts()
+		entry.perByte, entry.prepare = h.perByte, h.prepare
+		entry.kernel, entry.batchKernel, entry.laneKernel = h.kernel, h.batchKernel, h.laneKernel
+		comp := h.component
+		entry.componentID, entry.semanticVersion = &comp, h.version
+		if h.laneKernel != nil {
+			if generic {
+				return hostFuncEntry{}, newError(InvalidParameterValue, "function "+d.Name+": kernel "+h.name+" is a lane kernel, which takes concrete scalar argument and result types")
+			}
+			la, lr, err := resolveLaneForms(d.Name, entry.argTypes, entry.result)
+			if err != nil {
+				return hostFuncEntry{}, err
+			}
+			entry.laneArgs, entry.laneResult = la, lr
+		}
+	}
+	// The call notation: parameter names, VARIADIC, and the defaults, whose count the call forms
+	// read (defaults holds placeholders; defaultExprs the expressions a call inserts).
+	hf := &HostFunction{name: d.Name}
+	named := false
+	for _, p := range d.Params {
+		named = named || p.Name != ""
+	}
+	if named {
+		hf.paramNames = make([]string, len(d.Params))
+		for i, p := range d.Params {
+			hf.paramNames[i] = p.Name
+		}
+	}
+	hf.variadic = len(d.Params) > 0 && d.Params[len(d.Params)-1].Variadic
+	if err := resolveCallNotation(hf, &entry); err != nil {
+		return hostFuncEntry{}, err
+	}
+	first := -1
+	for i, p := range d.Params {
+		if p.Default != nil && first < 0 {
+			first = i
+		}
+	}
+	if first >= 0 {
+		for i := first; i < len(d.Params); i++ {
+			entry.defaults = append(entry.defaults, Value{})
+			entry.defaultExprs = append(entry.defaultExprs, d.Params[i].Default)
+		}
+	}
+	entry.static = entry.staticCallInfo()
+	return entry, nil
+}
+
+// bindFuncDef is definition d's registry entry in database s: bound to its kernel, or unavailable
+// (a call fails with XX002) when the environment lacks the kernel or registers another version. ok
+// is false when its types no longer resolve.
+func (s *snapshot) bindFuncDef(reg *hostRegistry, d *funcDef) (hostFuncEntry, bool) {
+	args, result, err := s.boundSignature(d)
+	if err != nil {
+		return hostFuncEntry{}, false
+	}
+	k := lookupKernel(reg, d.Kernel)
+	reason := ""
+	switch {
+	case k.engine == nil && k.host == nil:
+		reason = "kernel " + d.Kernel + " is not registered"
+	case k.version() != d.Version:
+		reason = fmt.Sprintf("the database was written with kernel %s version %d, but version %d is registered", d.Kernel, d.Version, k.version())
+	case k.checkContract(d.Name, args, result) != nil:
+		reason = "the registered kernel " + d.Kernel + " no longer accepts its signature"
+	}
+	entry, err := funcEntryOf(reg, d, args, result, k, reason)
+	if err != nil && reason == "" {
+		entry, err = funcEntryOf(reg, d, args, result, k, err.Error())
+	}
+	return entry, err == nil
+}
+
+// funcRegCache is a snapshot's view of the host registry with its definitions, built for one
+// catalog generation.
+type funcRegCache struct {
+	base *hostRegistry
+	gen  uint64
+	reg  *hostRegistry
+}
+
+// funcRegistry is the database's view of the host registry base: base itself when it has no
+// definitions, else base's preloaded functions followed by its definitions in key order (ids from
+// base.fileBase), built once per catalog generation.
+func (s *snapshot) funcRegistry(base *hostRegistry) *hostRegistry {
+	if s == nil || len(s.functions) == 0 || base == nil {
+		return base
+	}
+	if c := s.fnReg.Load(); c != nil && c.base == base && c.gen == s.catGen {
+		return c.reg
+	}
+	r := *base
+	r.functions = make([]hostFuncEntry, base.fileBase, base.fileBase+len(s.functions))
+	copy(r.functions, base.functions[:base.fileBase])
+	for _, d := range s.functionsSorted() {
+		if e, ok := s.bindFuncDef(base, d); ok {
+			r.functions = append(r.functions, e)
+		}
+	}
+	s.fnReg.Store(&funcRegCache{base: base, gen: s.catGen, reg: &r})
+	return &r
+}
+
+// fnRegHolder holds a snapshot's funcRegCache; never copied by clone.
+type fnRegHolder = atomic.Pointer[funcRegCache]
+
+// fileDefCall reports whether call node n calls a function definition of the database (whose
+// persisted uses name the definition, never record a host dependency).
+func (n *rExpr) fileDefCall() bool {
+	if n.hostFn != nil && n.hostFn.def != nil {
+		return true
+	}
+	return n.kreg != nil && n.kreg.def
+}
+
+// hostEntry is host call node e's function: the entry the node was built from, else reg's id.
+func (e *rExpr) hostEntry(reg *hostRegistry) *hostFuncEntry {
+	if e.hostFn != nil {
+		return e.hostFn
+	}
+	return reg.function(e.index)
+}
+
+// isFileTier reports whether function id of reg is a database's definition, not a preloaded
+// function (D1's tiers).
+func (r *hostRegistry) isFileTier(id int) bool { return r != nil && id >= r.fileBase }

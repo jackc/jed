@@ -295,7 +295,7 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 	sigOf := func(id int) []hostSigType { return reg.aggregate(id).argTypes }
 	id, ok := hostExactSigMatch(sigOf, ids, tys)
 	if !ok {
-		chosen, _, matched, err := matchCoerced(s, fc, ids, sigOf, nil, false, false, rargs, tys, sub, params)
+		chosen, _, matched, err := matchCoerced(s, fc, ids, sigOf, nil, false, false, rargs, tys, sub, params, nil)
 		if err != nil {
 			return nil, nil, resolvedType{}, nil, err
 		}
@@ -304,7 +304,7 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 	if !ok {
 		if literals := bareStringLiterals(fc.Args); literals != nil {
 			var err error
-			if id, _, ok, err = matchHostLiteral(s, fc, ids, sigOf, nil, rargs, tys, literals, false, sub, params); err != nil {
+			if id, _, ok, err = matchHostLiteral(s, fc, ids, sigOf, nil, rargs, tys, literals, false, sub, params, nil); err != nil {
 				return nil, nil, resolvedType{}, nil, err
 			}
 		}
@@ -1113,7 +1113,7 @@ func resolveWindowCall(s *scope, fc *funcCallExpr, filter *exprNode, ag *aggCtx,
 		// A known non-window function is PostgreSQL's 42809 (no hint); an unknown name is its
 		// function-lookup failure (error-fields.md §11.7).
 		err := newError(UndefinedFunction, name+" is not a window function")
-		if isScalarFuncName(name) || s.catalog.session.env.hosts.hasFunction(name) {
+		if isScalarFuncName(name) || hostRegistryOf(s).hasFunction(name) {
 			return nil, resolvedType{}, err.noHint()
 		}
 		return nil, resolvedType{}, err.hinted(hintFunctionNoMatch)

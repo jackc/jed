@@ -185,7 +185,24 @@ func isSetReturningName(name string) bool {
 	return ok
 }
 
-// rexprCallsHost reports whether a resolved expression calls a host function anywhere.
+// rexprCallsFuncDef reports whether a resolved expression calls a database's function definition
+// anywhere (funcdef.go).
+func rexprCallsFuncDef(node *rExpr) bool {
+	if node == nil {
+		return false
+	}
+	if node.fileDefCall() {
+		return true
+	}
+	for _, c := range rexprChildren(node) {
+		if rexprCallsFuncDef(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// rexprCallsHost reports whether a resolved expression calls a preloaded host function anywhere.
 func rexprCallsHost(node *rExpr) bool {
 	found := false
 	_ = walkIndexExprHostFuncs(node, func(*rExpr, int) error {
@@ -240,7 +257,7 @@ func (db *engine) admitGeneratedExpr(table *catTable, ci int) error {
 	}
 	// A virtual column may use no user-defined function or type (§2.3 step 5).
 	if isVirtual(col) {
-		if rexprCallsHost(node) {
+		if rexprCallsHost(node) || rexprCallsFuncDef(node) {
 			return newError(FeatureNotSupported, "generation expression uses user-defined function").
 				withDetail("Virtual generated columns that make use of user-defined functions are not yet supported.")
 		}

@@ -320,6 +320,8 @@ field JSONNode.Kind JSONNodeKind
 field JSONNode.Num Decimal
 field JSONNode.Obj []JSONMember
 field JSONNode.S string
+field KernelField.Name string
+field KernelField.Type string
 field Lane.Bool []bool
 field Lane.Bytes []byte
 field Lane.Ends []uint32
@@ -373,6 +375,7 @@ field ScriptSummary.Cost int64
 field ScriptSummary.RowsAffectedTotal int64
 field ScriptSummary.StatementsRun int64
 field SessionOptions.AllowDDL *bool
+field SessionOptions.AllowHostKernels *bool
 field SessionOptions.AllowTempDDL *bool
 field SessionOptions.DefaultPrivileges *PrivilegeSet
 field SessionOptions.LifetimeMaxCost int64
@@ -417,9 +420,15 @@ func IntervalValue(Interval) Value
 func JSONBValue(JSONNode) Value
 func JSONPathValue(string) Value
 func JSONValue(string) Value
+func KernelClass(string) KernelSlot
+func KernelComposite(...KernelField) KernelSlot
+func KernelDomain(string) KernelSlot
+func KernelEnum(...string) KernelSlot
+func KernelType(string) KernelSlot
 func KeyCredential([32]byte) *Credential
 func MapRows[T any](*Rows, func(*Rows) (T, error)) iter.Seq2[T, error]
 func NewAdvancingClock(int64, int64) *AdvancingClock
+func NewBatchKernel(string, []KernelSlot, KernelSlot, HostBatchKernel) *Kernel
 func NewEngineKernelFunction(string, []string, string, string) *HostFunction
 func NewEnvironment() *Environment
 func NewEnvironmentBuilder() *EnvironmentBuilder
@@ -433,6 +442,8 @@ func NewHostLaneAggregate(string, []string, string, string, HostAggregateLaneSte
 func NewHostLaneFunction(string, []string, string, HostLaneKernel) *HostFunction
 func NewHostOperator(string, string, string, string) *HostOperator
 func NewHostType(string, string, HostTypeInput, HostTypeOutput) *HostType
+func NewKernel(string, []KernelSlot, KernelSlot, HostKernel) *Kernel
+func NewLaneKernel(string, []KernelSlot, KernelSlot, HostLaneKernel) *Kernel
 func NewManualClock(int64) *ManualClock
 func NewSeededRandom(uint64) *SeededRandom
 func NullValue() Value
@@ -510,6 +521,7 @@ method (*EnvironmentBuilder) RegisterAggregate(*HostAggregate) error
 method (*EnvironmentBuilder) RegisterCast(string, string, string, CastContext) error
 method (*EnvironmentBuilder) RegisterFunction(*HostFunction) error
 method (*EnvironmentBuilder) RegisterGistOpclass(string, *HostGistOpclass) error
+method (*EnvironmentBuilder) RegisterKernel(*Kernel) error
 method (*EnvironmentBuilder) RegisterOperator(*HostOperator) error
 method (*EnvironmentBuilder) RegisterType(*HostType) error
 method (*EnvironmentBuilder) SetClockSource(ClockSource)
@@ -558,6 +570,14 @@ method (*HostType) WithIntTypmod(HostTypmodIn, HostTypmodOut, HostIntTypmodApply
 method (*HostType) WithKey(HostTypeKey) *HostType
 method (*HostType) WithTypmod(HostTypmodIn, HostTypmodOut, HostTypmodApply) *HostType
 method (*HostType) WithVersion(uint32) *HostType
+method (*Kernel) WithCost(int64) *Kernel
+method (*Kernel) WithPrepare(HostPrepare) *Kernel
+method (*Kernel) WithPreservesEquality(bool) *Kernel
+method (*Kernel) WithSizeCost(int64) *Kernel
+method (*Kernel) WithStrict(bool) *Kernel
+method (*Kernel) WithTraps(bool) *Kernel
+method (*Kernel) WithVersion(uint32) *Kernel
+method (*Kernel) WithVolatility(Volatility) *Kernel
 method (*LaneError) Error() string
 method (*LaneError) Unwrap() error
 method (*ManualClock) Advance(int64)
@@ -589,6 +609,7 @@ method (*Rows) Values() ([]any, error)
 method (*SeededRandom) Fill([]byte) error
 method (*SeededRandom) Reseed(uint64)
 method (*Session) AllowDDL() bool
+method (*Session) AllowHostKernels() bool
 method (*Session) Begin(context.Context, TxOptions) (*Transaction, error)
 method (*Session) BeginFunc(context.Context, TxOptions, func(tx *Transaction) error) error
 method (*Session) Close() error
@@ -625,6 +646,7 @@ method (*Session) ResetVar(string) error
 method (*Session) ResetVars()
 method (*Session) Revoke(PrivilegeSet, string)
 method (*Session) SetAllowDDL(bool)
+method (*Session) SetAllowHostKernels(bool)
 method (*Session) SetAllowTempDDL(bool)
 method (*Session) SetDefaultCollation(context.Context, string) error
 method (*Session) SetDefaultPrivileges(PrivilegeSet)
@@ -753,6 +775,9 @@ type Interval struct
 type JSONMember struct
 type JSONNode struct
 type JSONNodeKind int
+type Kernel struct
+type KernelField struct
+type KernelSlot struct
 type Lane struct
 type LaneError struct
 type LaneOut struct

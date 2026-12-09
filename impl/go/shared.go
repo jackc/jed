@@ -3858,6 +3858,16 @@ func (s *Session) ResetPrivileges() { s.engine.ResetPrivileges() }
 // sequences; while it is false such a statement fails with SQLSTATE 42501. It is true by default.
 func (s *Session) SetAllowTempDDL(allow bool) { s.engine.session.allowTempDDL = allow }
 
+// AllowHostKernels reports whether CREATE FUNCTION may bind a host kernel (one registered with
+// [EnvironmentBuilder.RegisterKernel]) on this session. It defaults to [SessionOptions.AllowDDL]'s
+// value.
+func (s *Session) AllowHostKernels() bool { return s.engine.session.allowHostKernels }
+
+// SetAllowHostKernels sets whether CREATE FUNCTION may bind a host kernel on this session; while it
+// is false such a definition fails with SQLSTATE 42501. A definition binding one of jed's own
+// kernels needs only AllowDDL.
+func (s *Session) SetAllowHostKernels(allow bool) { s.engine.session.allowHostKernels = allow }
+
 // setTempBuffersRaw — the per-session temp-table RESIDENT budget in bytes (0 ⇒ never spill,
 // spec/design/temp-tables.md §6): past it a host with a spill directory moves the temp domain to a
 // scratch file whose page cache it bounds. Residency only — never results, cost, or the 54P03 point.

@@ -277,6 +277,15 @@ func (p *parser) parseStatement() (statement, error) {
 			}
 			return statement{CreateType: ct}, nil
 		}
+		// CREATE [OR REPLACE] FUNCTION … LANGUAGE internal (builtin-registration.md D12):
+		// FUNCTION is recognized positionally.
+		if p.atCreateFunction() {
+			cf, err := p.parseCreateFunction()
+			if err != nil {
+				return statement{}, err
+			}
+			return statement{CreateFunction: cf}, nil
+		}
 		// CREATE / ALTER / DROP DOMAIN (domain.md §1) — DOMAIN is recognized positionally.
 		if p.peekKeywordAt(1) == "domain" {
 			cd, err := p.parseCreateDomain()
@@ -335,6 +344,13 @@ func (p *parser) parseStatement() (statement, error) {
 			}
 			return statement{DropType: dt}, nil
 		}
+		if p.peekKeywordAt(1) == "function" {
+			df, err := p.parseDropFunction()
+			if err != nil {
+				return statement{}, err
+			}
+			return statement{DropFunction: df}, nil
+		}
 		if p.peekKeywordAt(1) == "domain" {
 			dd, err := p.parseDropDomain()
 			if err != nil {
@@ -372,6 +388,13 @@ func (p *parser) parseStatement() (statement, error) {
 				return statement{}, err
 			}
 			return statement{AlterSequence: as}, nil
+		}
+		if p.peekKeywordAt(1) == "function" {
+			af, err := p.parseAlterFunction()
+			if err != nil {
+				return statement{}, err
+			}
+			return statement{AlterFunction: af}, nil
 		}
 		if p.peekKeywordAt(1) == "domain" {
 			ad, err := p.parseAlterDomain()

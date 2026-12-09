@@ -21,6 +21,11 @@ type statement struct {
 	CreateDomain *createDomain
 	AlterDomain  *alterDomain
 	DropDomain   *dropDomain
+	// CreateFunction/DropFunction/AlterFunction are the function-definition statements
+	// (builtin-registration.md D12, funcdef_parse.go).
+	CreateFunction *createFunction
+	DropFunction   *dropFunction
+	AlterFunction  *alterFunction
 	// CreateSequence/AlterSequence/DropSequence are the sequence DDL statements
 	// (spec/design/sequences.md): a named, persisted i64 generator. Non-nil only for that statement.
 	CreateSequence *createSequence

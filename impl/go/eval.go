@@ -5812,7 +5812,7 @@ const hostInlineArgs = 4
 // compiled scalarFunc switch cannot offer a host. Kept out of eval's switch so its argument storage
 // does not grow every eval frame.
 func (e *rExpr) evalHostFunc(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
-	hf := env.exec.session.env.hosts.function(e.index)
+	hf := e.hostEntry(env.exec.session.env.hosts)
 	// The declared static cost (cost.md §6 design (a)), charged once per call; arguments charge
 	// their own. Guard immediately after (the size-scaled-charge discipline) so a large declared
 	// weight aborts BEFORE the kernel runs.

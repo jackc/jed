@@ -33,6 +33,10 @@ Three layers compose into the effective privilege for an operation on an object:
    default, so denying is order-independent.
 
 A separate **`allow_ddl`** flag (default on) gates all `CREATE` / `DROP` / `ALTER`.
+`allow_host_kernels` (default: `allow_ddl`'s value) additionally gates a `CREATE FUNCTION` that binds
+one of the application's named kernels rather than one of jed's own (`42501` when off; Go:
+`SessionOptions.AllowHostKernels`, `Session.SetAllowHostKernels`; see
+[Functions](../../sql/functions/#who-may-define-functions)).
 
 <CodeTabs topic="authorization" />
 

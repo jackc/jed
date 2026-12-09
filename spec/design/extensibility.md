@@ -1450,11 +1450,17 @@ host-types.md §8) — a `varbytes` host type is a `bytea`.
 > soundness**. `CREATE FUNCTION`/`CREATE TYPE … AS HOST` can be layered on later if migration
 > legibility ever demands it; it is not needed for the soundness goal.
 >
-> **Superseded (decided 2026-12-09, not yet built):** [builtin-registration.md](builtin-registration.md)
-> D12 reopens this: kernels stay on the environment, and functions, operators, aggregates and casts are
-> defined in SQL (`CREATE FUNCTION … LANGUAGE internal AS '<kernel>'`, one language for host and jed kernels), with the environment's
-> registrations kept as a preloaded tier. Model B is what is built until D12a lands, and survives
-> as that preloaded tier.
+> **Superseded (decided 2026-12-09; functions built in the Go core as D12a, Rust and TypeScript
+> following):** [builtin-registration.md](builtin-registration.md) D12 reopens this: kernels stay on
+> the environment, and functions, operators, aggregates and casts are defined in SQL (`CREATE
+> FUNCTION … LANGUAGE internal AS '<kernel>'`, one language for host and jed kernels), with the
+> environment's registrations kept as a preloaded tier. A host opts a kernel in to SQL by
+> registering it by name (`RegisterKernel`, [api.md](api.md)); a function registered with an inline
+> callback (`RegisterFunction`) has no kernel name SQL can use. Binding a host kernel needs the
+> envelope's `allow_host_kernels` ([session.md](session.md)). A definition is written to the file
+> (format v76, catalog group 11) with its kernel's name and version; the file opens without the
+> kernel and a call of the function is `XX002`. Operators, aggregates and casts (D12b) are still
+> Model B only, which survives as the preloaded tier.
 
 The two moving parts, and how they stay separate:
 

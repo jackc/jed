@@ -3,10 +3,10 @@
 > How a query (and through it, a host) discovers what a database contains: the decision —
 > **`jed_`-prefixed virtual catalog relations**, scoped per database by the existing qualifier —
 > plus the **`jed_` name reservation** that keeps their namespace clear (§4, **implemented**).
-> Ten relations are implemented — **`jed_tables` + `jed_columns`** (slice I1 — §5),
+> Eleven relations are implemented — **`jed_tables` + `jed_columns`** (slice I1 — §5),
 > **`jed_indexes` + `jed_constraints`** (slice I2 — §5.1), **`jed_statistics`** (P9 — §5.2),
 > **`jed_sequences` + `jed_types` + `jed_type_fields`** (slice I3 — §5.3), **`jed_views`** (§5.4),
-> and **`jed_matviews`** (§5.5).
+> **`jed_matviews`** (§5.5), and **`jed_functions`** (§5.6; Go, Rust and TypeScript following).
 > [attached-databases.md](attached-databases.md) §3 owns the qualifier model the scoping rides;
 > [session.md](session.md) owns the privilege gating; [api.md](api.md) §7 owns the host handle —
 > which deliberately exposes **no** introspection convenience (the old `table_names()` was removed
@@ -585,6 +585,28 @@ not a row of `jed_tables` or `jed_views` (PostgreSQL's `pg_tables` / `pg_views` 
 Its columns are rows of `jed_columns` with their **stored** types — no body is planned —
 `not_null = false`, and no default; its indexes are rows of `jed_indexes`, and its statistics of
 `jed_statistics`, as a table's. Corpus: `suites/introspection/jed_matviews.test`.
+
+## 5.6 `jed_functions` (function definitions) — implemented (Go; Rust and TypeScript following)
+
+```
+jed_functions(
+  name        text NOT NULL,  -- the function's name
+  arguments   text NOT NULL,  -- the parameter list as CREATE FUNCTION writes it: [VARIADIC] [name] type [DEFAULT expr], …
+  result      text NOT NULL,  -- the result type's spelling
+  kernel      text NOT NULL,  -- the bound kernel's name (int64_add, myapp.status_label)
+  definition  text NOT NULL   -- a CREATE FUNCTION … LANGUAGE internal statement that recreates it
+)
+```
+
+One row per function definition of the qualified database ([builtin-registration.md](builtin-registration.md)
+D12, step D12a), generated in catalog key order (the name, then the argument types' spellings; format.md
+*Function entry*), with every §5 gate inherited unchanged. `temp.` and an attachment list none (a
+definition lives in the main database). Preloaded functions (built-ins and a host's `RegisterFunction`)
+are not rows: they are the environment's, not the database's. A type is its stored spelling and a
+`DEFAULT` its stored text (rendered as a `CHECK` expression's is), so `definition` is accepted by
+`CREATE FUNCTION` and recreates the definition; it restates no fact, since a definition's facts are its
+kernel's. A dump writes the `definition` of each row after the types it names. Corpus:
+`suites/ddl/create_function_jed.test`.
 
 ## 6. The host API carries no introspection convenience
 

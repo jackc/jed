@@ -476,6 +476,9 @@ func (db *engine) renameDomain(d *domainType, newName string) (outcome, error) {
 	if what, ok := db.storedExprTypeDependent(old, nil); ok {
 		return outcome{}, renameDomainBlocked(old, what+" names it in its stored expression text")
 	}
+	if defs := db.readSnap().functionsNamingType(old); len(defs) > 0 {
+		return outcome{}, renameDomainBlocked(old, "function "+defs[0].display()+" names it in its signature")
+	}
 	renameUse := func(u *domainUse) *domainUse {
 		if u != nil && u.Name == old {
 			cp := *u
@@ -685,6 +688,12 @@ func (db *engine) executeDropDomain(dd *dropDomain) (outcome, error) {
 			}
 			return outcome{}, newError(DependentObjectsStillExist,
 				"cannot drop type "+n+" because other objects depend on it: "+dep).withDetail(db.dropTypeDetail(n, names))
+		}
+	}
+	// A function definition naming a domain depends on it (builtin-registration.md D12 item 3).
+	for _, n := range names {
+		if err := db.dropTypeFunctions(n, dd.Cascade); err != nil {
+			return outcome{}, err
 		}
 	}
 	deps := make([]viewObject, len(names))

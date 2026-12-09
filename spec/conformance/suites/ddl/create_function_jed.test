@@ -1,0 +1,376 @@
+# CREATE / DROP / ALTER FUNCTION … LANGUAGE internal over jed's own kernels (spec/design/
+# builtin-registration.md D12, step D12a; grammar.md §62): a definition binds a SQL signature to an
+# engine kernel of spec/functions/kernels.toml by name (AS 'int64_add'), is stored in the file (disk
+# mode reopens before every record), and is called as the built-in that uses the kernel. Its facts
+# are the kernel's: a clause may restate one and must match it. jed-only: PostgreSQL's internal
+# routines have other names (int8pl), so the DDL has no oracle; the call blocks marked
+# "oracle-checkable" give PostgreSQL 18's rows for the same definition over int8pl / upper (checked by hand
+# against the jed_oracle cluster, 2026-12-09: each block's rows match).
+# requires: ddl.create_function, ddl.create_table, ddl.check, ddl.secondary_index, ddl.view, dml.insert, query.select, query.select_no_from, types.i32, types.i64, types.text
+
+statement ok
+CREATE FUNCTION my_add(a i64, b i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+# oracle-checkable (CREATE FUNCTION my_add(a int8, b int8) RETURNS int8 LANGUAGE internal AS 'int8pl').
+# types: i64, i64
+query II nosort
+SELECT my_add(1, 2), my_add(b => 10, a => 1)
+----
+3
+11
+
+# An i32 argument converts to the i64 parameter, as a built-in's would.
+# types: i64
+query I nosort
+SELECT my_add(1::i32, 2::i32)
+----
+3
+
+# The kernel's own error: i64 overflow is 22003.
+statement error 22003
+SELECT my_add(9223372036854775807, 1)
+
+# A text kernel, restating the kernel's facts: they match, so the definition is accepted.
+statement ok
+CREATE FUNCTION shout(text) RETURNS text LANGUAGE internal AS 'text_upper' IMMUTABLE STRICT LEAKPROOF
+
+# oracle-checkable (CREATE FUNCTION shout(text) RETURNS text LANGUAGE internal AS 'upper').
+# types: text, text
+query TT nosort
+SELECT shout('abc'), shout(NULL)
+----
+ABC
+NULL
+
+# ---- the checks at CREATE ---------------------------------------------------------------------
+
+# An unknown type is 42704; an unknown kernel 42883.
+statement error 42704
+CREATE FUNCTION bad(nosuch) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement error 42704
+CREATE FUNCTION bad(i64) RETURNS nosuch LANGUAGE internal AS 'int64_neg'
+
+statement error 42883
+CREATE FUNCTION bad(i64) RETURNS i64 LANGUAGE internal AS 'no_such_kernel'
+
+# The signature must meet the kernel's contract (22023): arity, argument and result.
+statement error 22023
+CREATE FUNCTION bad(i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement error 22023
+CREATE FUNCTION bad(text, text) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement error 22023
+CREATE FUNCTION bad(i64, i64) RETURNS text LANGUAGE internal AS 'int64_add'
+
+# A restated fact that differs from the kernel's is 22023: int64_add is immutable, strict and may
+# raise (not leakproof), and charges its own cost.
+statement error 22023
+CREATE FUNCTION bad(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add' STABLE
+
+statement error 22023
+CREATE FUNCTION bad(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add' CALLED ON NULL INPUT
+
+statement error 22023
+CREATE FUNCTION bad(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add' LEAKPROOF
+
+statement error 22023
+CREATE FUNCTION bad(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add' COST 1000
+
+statement ok
+CREATE FUNCTION add_restated(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add' IMMUTABLE RETURNS NULL ON NULL INPUT NOT LEAKPROOF
+
+# Every other language, a SQL-standard body, DO, LOAD and CREATE EXTENSION stay 42601 (functions.md
+# §13).
+statement error 42601
+CREATE FUNCTION bad() RETURNS i32 AS 'select 1' LANGUAGE sql
+
+statement error 42601
+CREATE FUNCTION bad() RETURNS i32 LANGUAGE c AS 'lib', 'sym'
+
+statement error 42601
+CREATE FUNCTION bad() RETURNS i32 RETURN 1
+
+statement error 42601
+DO $$ BEGIN END $$
+
+statement error 42601
+CREATE EXTENSION pgcrypto
+
+# No LANGUAGE, no body, no result: 42P13. A repeated option is 42601; SETOF and SECURITY 0A000;
+# OUT parameters 0A000.
+statement error 42P13
+CREATE FUNCTION bad(i64, i64) RETURNS i64 AS 'int64_add'
+
+statement error 42P13
+CREATE FUNCTION bad(i64, i64) RETURNS i64 LANGUAGE internal
+
+statement error 42601
+CREATE FUNCTION bad(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add' IMMUTABLE STABLE
+
+statement error 0A000
+CREATE FUNCTION bad(i64, i64) RETURNS SETOF i64 LANGUAGE internal AS 'int64_add'
+
+statement error 0A000
+CREATE FUNCTION bad(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add' SECURITY DEFINER
+
+statement error 0A000
+CREATE FUNCTION bad(OUT a i64) LANGUAGE internal AS 'int64_add'
+
+# A name of another kind (an aggregate) is 42723 (builtin-registration.md D10).
+statement error 42723
+CREATE FUNCTION sum(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+# The same signature again is 42723.
+statement error 42723
+CREATE FUNCTION my_add(x i64, y i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+# An overload of the name is a new definition.
+statement ok
+CREATE FUNCTION my_add(i32, i32) RETURNS i32 LANGUAGE internal AS 'int32_add'
+
+# types: i32, i64
+query II nosort
+SELECT my_add(1::i32, 2::i32), my_add(1::i64, 2)
+----
+3
+3
+
+# ---- defaults ------------------------------------------------------------------------------------
+
+# A DEFAULT is any expression, evaluated per call where the argument is omitted.
+statement ok
+CREATE FUNCTION add_dflt(a i64, b i64 DEFAULT 10 * 4 + 2) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+# oracle-checkable (int8pl, DEFAULT 10 * 4 + 2).
+# types: i64, i64
+query II nosort
+SELECT add_dflt(1), add_dflt(1, 2)
+----
+43
+3
+
+# A default that reads the clock makes the call read it: length(now()::text) is evaluated at the call.
+statement ok
+CREATE FUNCTION len_at(t text DEFAULT now()::text) RETURNS i32 LANGUAGE internal AS 'text_length'
+
+# types: boolean
+query B nosort
+SELECT len_at() > 10
+----
+true
+
+# A parameter after a defaulted one needs a default (42P13); a default must convert to its
+# parameter's type (42804); it may not name a column (0A000) or call an aggregate (42803).
+statement error 42P13
+CREATE FUNCTION bad(a i64 DEFAULT 1, b i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement error 42804
+CREATE FUNCTION bad(a i64, b i64 DEFAULT 'x'::text) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement error 0A000
+CREATE FUNCTION bad(a i64, b i64 DEFAULT a) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement error 42803
+CREATE FUNCTION bad(a i64, b i64 DEFAULT count(*)) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+# ---- introspection ----------------------------------------------------------------------------------
+
+# jed_functions lists the definitions in key order (name, then argument types); definition is a
+# CREATE FUNCTION statement that recreates one (introspection.md §5.6).
+# types: text, text, text, text, text
+query TTTTT nosort
+SELECT name, arguments, result, kernel, definition FROM jed_functions WHERE name IN ('add_dflt', 'len_at', 'shout') ORDER BY name
+----
+add_dflt
+a i64, b i64 DEFAULT 10 * 4 + 2
+i64
+int64_add
+CREATE FUNCTION add_dflt(a i64, b i64 DEFAULT 10 * 4 + 2) RETURNS i64 LANGUAGE internal AS 'int64_add'
+len_at
+t text DEFAULT now ( ) :: text
+i32
+text_length
+CREATE FUNCTION len_at(t text DEFAULT now ( ) :: text) RETURNS i32 LANGUAGE internal AS 'text_length'
+shout
+text
+text
+text_upper
+CREATE FUNCTION shout(text) RETURNS text LANGUAGE internal AS 'text_upper'
+
+# The definition round-trips: dropped and recreated from it, the function is the same.
+statement ok
+DROP FUNCTION len_at
+
+statement ok
+CREATE FUNCTION len_at(t text DEFAULT now ( ) :: text) RETURNS i32 LANGUAGE internal AS 'text_length'
+
+# types: text
+query T nosort
+SELECT definition FROM jed_functions WHERE name = 'len_at'
+----
+CREATE FUNCTION len_at(t text DEFAULT now ( ) :: text) RETURNS i32 LANGUAGE internal AS 'text_length'
+
+# types: i64
+query I nosort
+SELECT count(*) FROM jed_functions
+----
+6
+
+# ---- uses and dependencies ------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE t (id i64 PRIMARY KEY, a i64, CONSTRAINT pos CHECK (my_add(a, 1) > 0))
+
+statement ok
+CREATE INDEX t_sum ON t (my_add(id, a))
+
+statement ok
+INSERT INTO t VALUES (1, 5), (2, 7)
+
+statement error 23514
+INSERT INTO t VALUES (3, -5)
+
+statement ok
+CREATE VIEW v AS SELECT id, my_add(id, a) AS s FROM t
+
+# types: i64, i64
+query II rowsort
+SELECT id, s FROM v
+----
+1
+6
+2
+9
+
+# The index serves a lookup on its expression.
+# types: i64
+query I nosort
+SELECT id FROM t WHERE my_add(id, a) = 9
+----
+2
+
+# A function some object uses cannot be dropped (2BP01); with one definition of the name, DROP
+# FUNCTION may omit the argument list.
+statement error 2BP01
+DROP FUNCTION my_add(i64, i64)
+
+statement error 42725
+DROP FUNCTION my_add
+
+statement error 42883
+DROP FUNCTION my_add(text)
+
+statement error 42883
+DROP FUNCTION nosuch
+
+statement ok
+DROP FUNCTION IF EXISTS nosuch, my_add(text)
+
+# CASCADE drops a view that uses the function; a CHECK or index that does is 0A000 (as DROP TYPE's,
+# composite.md §7).
+statement error 0A000
+DROP FUNCTION my_add(i64, i64) CASCADE
+
+statement ok
+DROP INDEX t_sum
+
+statement ok
+ALTER TABLE t DROP CONSTRAINT pos
+
+statement ok
+DROP FUNCTION my_add(i64, i64) CASCADE
+
+statement error 42P01
+SELECT * FROM v
+
+statement error 42883
+SELECT my_add(1::i64, 2::i64)
+
+# The i32 overload stays.
+# types: i32
+query I nosort
+SELECT my_add(2::i32, 3::i32)
+----
+5
+
+# An index expression needs an immutable function (42P17), as PostgreSQL's.
+statement ok
+CREATE FUNCTION my_len(text) RETURNS i32 LANGUAGE internal AS 'text_length'
+
+statement ok
+CREATE TABLE w (s text PRIMARY KEY)
+
+statement ok
+CREATE INDEX w_len ON w (my_len(s))
+
+statement ok
+INSERT INTO w VALUES ('abc'), ('de')
+
+# types: text
+query T nosort
+SELECT s FROM w WHERE my_len(s) = 2
+----
+de
+
+# ---- OR REPLACE and ALTER ------------------------------------------------------------------------
+
+# OR REPLACE keeps the result type, the parameter names and the defaults (42P13), and may rebind the
+# kernel.
+statement error 42P13
+CREATE OR REPLACE FUNCTION add_dflt(a i64, b i64 DEFAULT 1) RETURNS i32 LANGUAGE internal AS 'int64_add'
+
+statement error 42P13
+CREATE OR REPLACE FUNCTION add_dflt(x i64, b i64 DEFAULT 1) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement error 42P13
+CREATE OR REPLACE FUNCTION add_dflt(a i64, b i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement ok
+CREATE OR REPLACE FUNCTION add_dflt(a i64, b i64 DEFAULT 100) RETURNS i64 LANGUAGE internal AS 'int64_sub'
+
+# types: i64
+query I nosort
+SELECT add_dflt(1)
+----
+-99
+
+statement ok
+ALTER FUNCTION add_dflt RENAME TO sub_dflt
+
+# types: i64
+query I nosort
+SELECT sub_dflt(150)
+----
+50
+
+statement error 42883
+SELECT add_dflt(1)
+
+statement error 42723
+ALTER FUNCTION sub_dflt(i64, i64) RENAME TO add_restated
+
+statement error 0A000
+ALTER FUNCTION sub_dflt SET SCHEMA other
+
+# A function an index uses cannot be renamed: the index names it (0A000).
+statement error 0A000
+ALTER FUNCTION my_len RENAME TO my_length
+
+# ---- the gates -----------------------------------------------------------------------------------
+
+# allow_ddl governs function DDL; one of jed's kernels needs nothing more.
+# allow_ddl: off
+statement error 42501
+CREATE FUNCTION gated(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'
+
+# allow_host_kernels: off
+statement ok
+CREATE FUNCTION gated(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'
+
+# types: i64
+query I nosort
+SELECT gated(3)
+----
+-3

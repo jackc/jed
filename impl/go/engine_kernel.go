@@ -188,6 +188,9 @@ type kernelBinding struct {
 	// hostResult is the declared result type when it is a host type: the node computes at the
 	// class's carrier and binds the value to it, with the type's own out-of-range error.
 	hostResult *hostTypeEntry
+	// def marks the call of a database's function definition (funcdef.go): its persisted uses name
+	// the definition and record no host dependency.
+	def bool
 }
 
 // engineKernelCallNode binds a call of host function id, which names an engine kernel, to the
@@ -201,7 +204,7 @@ func engineKernelCallNode(reg *hostRegistry, id int, label string, rargs []*rExp
 		carrier = fn.result.scalar
 	}
 	node := engineKernelBinders[fn.ekernel.name](rargs, carrier)
-	k := &kernelBinding{fn: id, label: label, op: op}
+	k := &kernelBinding{fn: id, label: label, op: op, def: fn.def != nil}
 	if fn.result.isHost() {
 		k.hostResult = fn.result.host
 	}

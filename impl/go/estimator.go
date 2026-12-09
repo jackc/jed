@@ -2609,6 +2609,8 @@ func (db *engine) estimateCatalogRows(srf *srfPlan) int64 {
 		return satEstimateAdd(0, int64(len(snap.sequences)))
 	case srfJedTypes:
 		return satEstimateAdd(0, int64(len(snap.types)))
+	case srfJedFunctions:
+		return satEstimateAdd(0, int64(len(snap.functions)))
 	case srfJedViews, srfJedMatviews:
 		materialized := srf.kind == srfJedMatviews
 		var rows int64

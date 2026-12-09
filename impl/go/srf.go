@@ -861,6 +861,8 @@ func catalogRelKind(name string) (srfKind, bool) {
 		return srfJedViews, true
 	case "jed_matviews":
 		return srfJedMatviews, true
+	case "jed_functions":
+		return srfJedFunctions, true
 	}
 	return 0, false
 }
@@ -998,6 +1000,14 @@ func catalogRelTable(kind srfKind) *catTable {
 			{Name: "check_option", Type: scalarT(scalarText), NotNull: true},
 			{Name: "security_barrier", Type: scalarT(scalarBool), NotNull: true},
 			{Name: "security_invoker", Type: scalarT(scalarBool), NotNull: true},
+		}}
+	case srfJedFunctions:
+		return &catTable{Name: "jed_functions", Columns: []catColumn{
+			{Name: "name", Type: scalarT(scalarText), NotNull: true},
+			{Name: "arguments", Type: scalarT(scalarText), NotNull: true},
+			{Name: "result", Type: scalarT(scalarText), NotNull: true},
+			{Name: "kernel", Type: scalarT(scalarText), NotNull: true},
+			{Name: "definition", Type: scalarT(scalarText), NotNull: true},
 		}}
 	case srfJedMatviews:
 		return &catTable{Name: "jed_matviews", Columns: []catColumn{
@@ -1615,6 +1625,29 @@ func (db *engine) jedMatviewsRows(sp *srfPlan, m *costMeter) ([]storedRow, error
 			cols[i] = TextValue(c)
 		}
 		out = append(out, storedRow{TextValue(v.Name), TextValue(v.Definition), ArrayValue(cols), BoolValue(v.Populated)})
+	}
+	return out, nil
+}
+
+// jedFunctionsRows generates the rows of the jed_functions catalog relation (introspection.md §5.6):
+// one row per function definition of the qualified database, in catalog key order (name, then the
+// argument types' spellings). definition is a CREATE FUNCTION statement that recreates the
+// definition (its facts are its kernel's, so it restates none).
+func (db *engine) jedFunctionsRows(sp *srfPlan, m *costMeter) ([]storedRow, error) {
+	snap := db.snapForScope(sp.introspectScope)
+	if snap == nil {
+		return nil, newError(UndefinedTable, `database "`+sp.introspectScope+`" is not attached`)
+	}
+	var out []storedRow
+	for _, d := range snap.functionsSorted() {
+		if err := m.Step(); err != nil {
+			return nil, err
+		}
+		m.Charge(costs.GeneratedRow)
+		out = append(out, storedRow{
+			TextValue(d.Name), TextValue(d.arguments()), TextValue(d.Result),
+			TextValue(d.Kernel), TextValue(d.createStatement()),
+		})
 	}
 	return out, nil
 }

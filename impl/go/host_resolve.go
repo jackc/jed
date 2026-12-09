@@ -11,10 +11,10 @@ import (
 
 // hostRegistryOf is the statement's frozen host registry (nil without a session).
 func hostRegistryOf(s *scope) *hostRegistry {
-	if s == nil || s.catalog == nil || s.catalog.session.env == nil {
+	if s == nil || s.catalog == nil {
 		return nil
 	}
-	return s.catalog.session.env.hosts
+	return s.catalog.hostRegistry()
 }
 
 // hostRegistry is the handle's frozen host registry (nil without an environment) — what the
@@ -23,7 +23,8 @@ func (db *engine) hostRegistry() *hostRegistry {
 	if db == nil || db.session.env == nil {
 		return nil
 	}
-	return db.session.env.hosts
+	// The database's function definitions follow the preloaded functions (funcdef.go).
+	return db.readSnap().funcRegistry(db.session.env.hosts)
 }
 
 // hostCallNode builds the call node of host function id: a function call named label, or (op) a
@@ -52,7 +53,7 @@ func hostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bo
 	}
 	node := &rExpr{
 		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: fn.result.scalar, hostOp: op, hostArgs: fn.argTypes,
-		hostVolatile: fn.volatility == VolatilityVolatile, trap: hostTrapClass(fn), hostCost: fn.cost, hostInfo: fn.static,
+		hostVolatile: fn.volatility == VolatilityVolatile, trap: hostTrapClass(fn), hostCost: fn.cost, hostInfo: fn.static, hostFn: fn,
 	}
 	if op {
 		node.hostOperator = reg.operatorOf(label, id)
@@ -74,7 +75,7 @@ func genericHostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr
 	node := &rExpr{
 		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: scalar, hostArgs: argSigs, hostRes: &res,
 		hostVolatile: fn.volatility == VolatilityVolatile, trap: hostTrapClass(fn), hostCost: fn.cost,
-		hostInfo: callInfoOf(argTypes, result),
+		hostInfo: callInfoOf(argTypes, result), hostFn: fn,
 	}
 	return node, result
 }
@@ -84,8 +85,18 @@ func genericHostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr
 // a subquery body that calls one is not attempt-safe (cost.md §6.1); a non-volatile one is, as a
 // non-volatile built-in is (builtin-registration.md §3.3 item 4).
 func noteHostCall(params *paramTypes, reg *hostRegistry, id int) {
-	if params != nil && reg.function(id).volatility == VolatilityVolatile {
+	if params == nil {
+		return
+	}
+	fn := reg.function(id)
+	if fn.volatility == VolatilityVolatile {
 		params.attemptUnsafe = true
+	}
+	if fn.def != nil && fn.volatility != VolatilityImmutable {
+		// A database's function is a built-in's peer: one not immutable keeps its call out of an
+		// index or generation expression by PostgreSQL's rule (42P17), where a preloaded host
+		// function's own rule speaks (collectHostDeps).
+		params.nonimmutable = true
 	}
 }
 

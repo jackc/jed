@@ -147,6 +147,8 @@ type hostCallForm struct {
 	// ambiguous marks a form standing for two functions whose forms the call cannot tell apart
 	// (PostgreSQL's oid-0 candidate): selecting it is 42725.
 	ambiguous bool
+	// file marks a form of a database's function definition (D1's file tier, funcdef.go).
+	file bool
 }
 
 // identity reports a form that passes the call's arguments to the parameters as written.
@@ -219,6 +221,7 @@ func (r *hostRegistry) callForms(name string, nargs int, names []*string, variad
 		if !ok {
 			continue
 		}
+		form.file = r.isFileTier(id)
 		out = addCallForm(out, form)
 	}
 	return out
@@ -374,6 +377,9 @@ func addCallForm(forms []hostCallForm, form hostCallForm) []hostCallForm {
 			continue
 		}
 		switch {
+		case form.file && !forms[k].file:
+			// a database's definition is masked by a preloaded form it cannot be told apart from
+			// (builtin-registration.md D1, D12 item 4)
 		case form.nvargs > 0 && forms[k].nvargs == 0:
 			// the earlier non-variadic form masks the spread
 		case form.nvargs == 0 && forms[k].nvargs > 0:
@@ -542,7 +548,17 @@ func buildHostCall(s *scope, fc *funcCallExpr, form *hostCallForm, rargs []*rExp
 		if out[p] != nil {
 			continue
 		}
-		out[p] = valueToRExpr(fn.defaults[p-firstDefault])
+		if fn.defaultExprs != nil {
+			// A definition's DEFAULT expression, evaluated where the call omits the argument
+			// (builtin-registration.md D12 item 2): so DEFAULT now() reads the statement's clock.
+			d, err := resolveFuncDefault(s, fn, p, fn.defaultExprs[p-firstDefault], params)
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			out[p] = d
+		} else {
+			out[p] = valueToRExpr(fn.defaults[p-firstDefault])
+		}
 		if call != nil {
 			sigs[p] = fn.argTypes[p]
 			types[p] = slotType(fn.signatureSlots()[p])

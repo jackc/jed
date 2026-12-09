@@ -420,6 +420,37 @@ reports it; the argument must be an array (`42804`).
 
 <CodeTabs topic="host-typed-kernels" />
 
+<span id="named-kernels"></span>
+
+## Named kernels and CREATE FUNCTION
+
+Everything above **preloads** a function: it exists in every database the environment opens, and its
+signature is fixed before any database does, so it cannot name a database's own enum, composite or
+domain types. A **named kernel** is the other way. `RegisterKernel` registers code under a
+component-qualified name (`myapp.status_label`) with a **contract** — each slot a type (`i64`), a
+family (`family:integer`), a polymorphic pseudo-type (`anyelement`), a layout class, or a **shape** a
+database type must have: `KernelEnum` (exactly these labels), `KernelComposite` (these fields by name
+and type) or `KernelDomain` (a domain over this base) — and with the same facts as a host function
+(volatility, strictness, traps, cost) plus a version. SQL then defines functions over it, stored in the
+database file:
+
+```sql
+CREATE FUNCTION status_label(order_status) RETURNS text
+  LANGUAGE internal AS 'myapp.status_label' IMMUTABLE;
+```
+
+The definition is checked against the contract when it is created (`22023` if the enum's labels are
+not the kernel's), and its facts are the kernel's: a clause may restate one and must match. One kernel
+may back several definitions, reading its bound types from the [call context](#typed-kernels). A
+definition binding an application kernel needs the session's `allow_host_kernels` as well as
+`allow_ddl`; one binding a jed kernel (`AS 'int64_add'`) needs only `allow_ddl`. A file opens without
+its kernels, and a call of a function whose kernel is missing, or registered at another version, is
+`XX002`. A function registered with `RegisterFunction` has no kernel name SQL can use, so registering
+by name is the opt-in. See [Functions](../../sql/functions/) for the DDL. The Rust and TypeScript
+cores do not have this yet.
+
+<CodeTabs topic="host-named-kernels" />
+
 ## Resolution: built-ins win
 
 A host name — or a host **overload** of a built-in name over a *new* argument signature — resolves

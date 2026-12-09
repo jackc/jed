@@ -60,7 +60,7 @@ func prepareHostCall(s *scope, params *paramTypes, r *rExpr) {
 	if reg == nil {
 		return
 	}
-	fn := reg.function(r.index)
+	fn := r.hostEntry(reg)
 	if fn.prepare == nil || (r.hostInfo != nil && r.hostInfo.prep != nil) {
 		return
 	}

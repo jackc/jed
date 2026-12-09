@@ -1532,6 +1532,9 @@ type rExpr struct {
 	// function's shared static description for a concrete call with none of its own; nil for an
 	// engine-kernel call, which has no context.
 	hostInfo *hostCallInfo
+	// hostFn is reHostFunc's function entry (index's in the registry the call was resolved against,
+	// which for a database with function definitions is its own view, snapshot.funcRegistry).
+	hostFn *hostFuncEntry
 	// reHostFunc reached through named notation, a default or a variadic spread (extensibility.md
 	// §4.2.7): the type of each argument as the call spells them, in the call's order, from which its
 	// input collation is derived; nil when the call's arguments are the parameters as declared.
@@ -1999,6 +2002,9 @@ const (
 	// srfJedMatviews is the jed_matviews catalog relation (introspection.md §5.5) — one row per
 	// materialized view of the qualified database, in ascending name byte order.
 	srfJedMatviews
+	// srfJedFunctions is the jed_functions catalog relation (introspection.md §5.6) — one row per
+	// function definition of the qualified database, in catalog key order.
+	srfJedFunctions
 )
 
 // isCatalog reports whether the kind is a built-in catalog relation (introspection.md §5) rather
@@ -2006,7 +2012,7 @@ const (
 func (k srfKind) isCatalog() bool {
 	switch k {
 	case srfJedTables, srfJedColumns, srfJedIndexes, srfJedConstraints, srfJedStatistics,
-		srfJedSequences, srfJedTypes, srfJedTypeFields, srfJedViews, srfJedMatviews:
+		srfJedSequences, srfJedTypes, srfJedTypeFields, srfJedViews, srfJedMatviews, srfJedFunctions:
 		return true
 	}
 	return false

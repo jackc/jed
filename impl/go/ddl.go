@@ -57,6 +57,10 @@ func walkIndexExprHostFuncs(node *rExpr, visit func(n *rExpr, fn int) error) err
 		return nil
 	}
 	switch {
+	case node.fileDefCall():
+		// A database's function definition is no host dependency: a persisted use names the
+		// definition, whose own entry records its kernel (funcdef.go, builtin-registration.md D12
+		// item 3). Its arguments still are walked.
 	case node.kind == reHostFunc:
 		if err := visit(node, node.index); err != nil {
 			return err
@@ -245,6 +249,12 @@ func stmtKind(stmt statement) string {
 		return "DROP TYPE"
 	case stmt.AlterType != nil:
 		return "ALTER TYPE"
+	case stmt.CreateFunction != nil:
+		return "CREATE FUNCTION"
+	case stmt.DropFunction != nil:
+		return "DROP FUNCTION"
+	case stmt.AlterFunction != nil:
+		return "ALTER FUNCTION"
 	case stmt.CreateDomain != nil:
 		return "CREATE DOMAIN"
 	case stmt.AlterDomain != nil:
@@ -436,6 +446,21 @@ func (db *engine) dispatchStmtTarget(stmt statement, params []Value, ic *insertS
 			return outcome{}, err
 		}
 		return db.executeAlterType(stmt.AlterType)
+	case stmt.CreateFunction != nil:
+		if err := rejectParamsForDDL(params); err != nil {
+			return outcome{}, err
+		}
+		return db.executeCreateFunction(stmt.CreateFunction)
+	case stmt.DropFunction != nil:
+		if err := rejectParamsForDDL(params); err != nil {
+			return outcome{}, err
+		}
+		return db.executeDropFunction(stmt.DropFunction)
+	case stmt.AlterFunction != nil:
+		if err := rejectParamsForDDL(params); err != nil {
+			return outcome{}, err
+		}
+		return db.executeAlterFunction(stmt.AlterFunction)
 	case stmt.CreateDomain != nil:
 		if err := rejectParamsForDDL(params); err != nil {
 			return outcome{}, err
@@ -5561,6 +5586,11 @@ func (db *engine) executeDropType(dt *dropType) (outcome, error) {
 		return outcome{}, newError(DependentObjectsStillExist,
 			"cannot drop type "+dt.Name+" because other objects depend on it: "+dep).withDetail(db.dropTypeDetail(dt.Name, nil))
 	}
+	// A function definition naming the type depends on it (builtin-registration.md D12 item 3):
+	// 2BP01, or dropped with its users under CASCADE.
+	if err := db.dropTypeFunctions(dt.Name, dt.Cascade); err != nil {
+		return outcome{}, err
+	}
 	// A view that depends on the type blocks the drop under RESTRICT (2BP01); CASCADE drops it, with
 	// every view that depends on it (views.md §6.1).
 	views, err := db.dropDependentViews([]viewObject{{kind: viewDepType, name: dt.Name}}, dt.Cascade,
@@ -5638,6 +5668,10 @@ func (db *engine) executeAlterType(at *alterType) (outcome, error) {
 	}
 	updated, err := et.withLabel(at.Label, index)
 	if err != nil {
+		return outcome{}, err
+	}
+	// A kernel that declares the enum's labels as its shape no longer matches it (D12 item 3).
+	if err := db.checkEnumShapeUse(at.Name); err != nil {
 		return outcome{}, err
 	}
 	db.working().putEnum(updated)

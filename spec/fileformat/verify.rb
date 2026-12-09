@@ -28,7 +28,12 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 75 # v75: storable jsonpath — a jsonpath column, a jsonpath[] column, a composite field and a domain base
+VERSION = 76 # v76: function definitions — catalog group 11 holds one entry per CREATE FUNCTION … LANGUAGE
+# internal definition, keyed by name(type,…) (the argument types' stored spellings), its body u16 name ‖
+# u16 param_count ‖ per parameter u8 flags (bit 0 VARIADIC, bit 1 named, bit 2 DEFAULT) ‖ [u16 name] ‖
+# u16 type ‖ [u16 default text] ‖ then u16 result ‖ u16 kernel ‖ u32 kernel_version; no other byte
+# changes (format.md *Function entry*; ../design/builtin-registration.md D12).
+# v75: storable jsonpath — a jsonpath column, a jsonpath[] column, a composite field and a domain base
 # hold values, each the path's canonical text stored by class varbytes exactly as a json value (0x00 ‖ u16 len ‖
 # UTF-8, leaf tag 0x05 inline, overflow + LZ4); no other byte changes (format.md v75; ../design/jsonpath.md §1).
 # v74: a per-file type directory — catalog group 10 holds one entry per scalar type the catalog
@@ -644,6 +649,13 @@ def domain_map(types) = (types || []).select { |t| t[:domain] }.to_h { |t| [t[:n
 # An enum type (../design/enum.md): its labels as [label, sort key bytes] pairs in sort-key order.
 # `etype` assigns CREATE TYPE … AS ENUM's keys — [0x80], then after(previous) per label (§3);
 # `add:` inserts later labels as ALTER TYPE … ADD VALUE does: [label, :before|:after|nil, neighbor].
+# A function definition (v76) and one of its parameters: name nil for an unnamed parameter, default
+# the DEFAULT's persisted text.
+def fdef(name, params, result, kernel, version: 0) =
+  { name: name, params: params, result: result, kernel: kernel, version: version }
+def fparam(name, type, variadic: false, default: nil) =
+  { name: name, type: type, variadic: variadic, default: default }
+
 def etype(name, labels, add: [])
   pairs = []
   labels.each { |l| pairs << [l, enum_key_between(pairs.last&.last, nil)] }
@@ -1344,6 +1356,24 @@ DOMAIN_TABLE = {
                                   col("c", "code"), col("ps", "posint[]"), col("arr", "posints"),
                                   col("p", "pt")],
              rows: [[1, 2, "ab", [1, 2], [3], [4, [5]]], [2, nil, nil, nil, nil, nil]] }]
+}.freeze
+
+# Function definitions (v76, format.md *Function entry*, ../design/builtin-registration.md D12): a
+# definition with unnamed parameters, one with named parameters, a domain-typed parameter and a
+# constant DEFAULT, and one with an expression DEFAULT (its text rendered as a CHECK's is). The cores
+# build this via
+#   CREATE DOMAIN posint AS i32 CHECK (VALUE > 0)
+#   CREATE FUNCTION my_add(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+#   CREATE FUNCTION dbl(a posint, b i32 DEFAULT 1) RETURNS i32 LANGUAGE internal AS 'int32_add'
+#   CREATE FUNCTION shout(s text DEFAULT 'x' || 'y') RETURNS text LANGUAGE internal AS 'text_upper' IMMUTABLE
+#   CREATE TABLE t (id i32 PRIMARY KEY, n posint)
+#   INSERT (1, 2); (2, NULL)
+FUNCTION_TABLE = {
+  types: [dtype("posint", "i32", checks: [["posint_check", "value > 0", false]])],
+  functions: [fdef("my_add", [fparam(nil, "i64"), fparam(nil, "i64")], "i64", "int64_add"),
+              fdef("dbl", [fparam("a", "posint"), fparam("b", "i32", default: "1")], "i32", "int32_add"),
+              fdef("shout", [fparam("s", "text", default: "'x' || 'y'")], "text", "text_upper")],
+  tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("n", "posint")], rows: [[1, 2], [2, nil]] }]
 }.freeze
 
 # Array element typmods (v59, ../design/array.md §13): every element descriptor carries its scalar's
@@ -3646,6 +3676,8 @@ FIXTURES = ([
     types: COMPOSITE_KEY_TABLE[:types], tables: COMPOSITE_KEY_TABLE[:tables] },
   { file: "enum_table.jed", page_size: 256, types: ENUM_TABLE[:types], tables: ENUM_TABLE[:tables] },
   { file: "domain_table.jed", page_size: 256, types: DOMAIN_TABLE[:types], tables: DOMAIN_TABLE[:tables] },
+  { file: "function_table.jed", page_size: 256, types: FUNCTION_TABLE[:types], tables: FUNCTION_TABLE[:tables],
+    functions: FUNCTION_TABLE[:functions] },
   { file: "array_typmod_table.jed", page_size: 256, types: ARRAY_TYPMOD_TABLE[:types],
     tables: ARRAY_TYPMOD_TABLE[:tables] },
   { file: "bpchar_table.jed", page_size: 256, types: BPCHAR_TABLE[:types], tables: BPCHAR_TABLE[:tables] },
@@ -4504,12 +4536,60 @@ CAT_VIEW = 7
 CAT_ENUM = 8
 CAT_DOMAIN = 9
 CAT_TYPEDIR = 10
+CAT_FUNCTION = 11
 CATALOG_TABLE = { name: "\x00catalog", catalog: true, columns: [{ name: "body", type: "bytea" }] }.freeze
 
 # group ‖ name_key ‖ suffix: name_key is the text-terminated-escape key of the name's bytes
 # (encoding.md §2.4); the database entry has neither a name nor a suffix.
 def cat_key(group, name = nil, suffix = "".b)
   [group].pack("C") + (name ? enc_terminated(name.b) : "".b) + suffix
+end
+
+# A function entry's key name (v76): the name and its argument types' spellings, comma-separated.
+def function_key_name(f) = "#{f[:name]}(#{f[:params].map { |p| p[:type] }.join(',')})"
+
+# A function entry's BODY (format.md *Function entry*, v76).
+def function_entry_body(f)
+  str = ->(t) { u16(t.bytesize) + t.b }
+  out = str.(f[:name]) + u16(f[:params].size)
+  f[:params].each do |p|
+    out << [(p[:variadic] ? 1 : 0) | (p[:name] ? 2 : 0) | (p[:default] ? 4 : 0)].pack("C")
+    out << str.(p[:name]) if p[:name]
+    out << str.(p[:type])
+    out << str.(p[:default]) if p[:default]
+  end
+  out << str.(f[:result]) << str.(f[:kernel]) << u32(f[:version])
+end
+
+# Decode a function entry (inverse of function_entry_body), validating it as a reader must: no unknown
+# flag bits, no empty parameter name, and a key that is the definition's.
+def decode_function_entry(key_name, buf)
+  pos = 0
+  str = lambda do
+    lb, pos = take(buf, pos, 2)
+    t, pos = take(buf, pos, lb.unpack1("n"))
+    t.dup.force_encoding("UTF-8")
+  end
+  name = str.()
+  cb, pos = take(buf, pos, 2)
+  params = Array.new(cb.unpack1("n")) do
+    fb, pos = take(buf, pos, 1)
+    flags = fb.getbyte(0)
+    raise "a function parameter has unknown flag bits" unless (flags & ~7).zero?
+
+    pname = flags & 2 != 0 ? str.() : nil
+    raise "a function parameter's name is empty" if pname == ""
+
+    type = str.()
+    { name: pname, type: type, variadic: flags & 1 != 0, default: flags & 4 != 0 ? str.() : nil }
+  end
+  f = { name: name, params: params, result: str.(), kernel: str.() }
+  vb, pos = take(buf, pos, 4)
+  f[:version] = vb.unpack1("N")
+  raise "trailing bytes in a function entry" unless pos == buf.bytesize
+  raise "a function entry's key is not its definition's" unless function_key_name(f).b == key_name.b
+
+  f
 end
 
 # A v55 entry that leads with `u16 name_len ‖ name`, without them.
@@ -4546,11 +4626,12 @@ end
 # (the malformed_missing_type forgery). The type directory (v74, group 10) is the set of scalar types the
 # entries reference, so the entries are encoded twice: once collecting the directory, once writing each
 # reference's index into it.
-def catalog_records(types, sequences, collations, tables, root_data, index_roots, views, forge: nil)
+def catalog_records(types, sequences, collations, tables, root_data, index_roots, views, forge: nil, functions: [])
   $tdir = TypeDirectory.new
   catalog_entry_records(types, sequences, collations, tables, root_data, index_roots, views, forge: forge)
   dir = $tdir.build!
   recs = catalog_entry_records(types, sequences, collations, tables, root_data, index_roots, views, forge: forge) + dir
+  functions.each { |f| recs << [cat_key(CAT_FUNCTION, function_key_name(f)), function_entry_body(f)] }
   recs.sort_by!(&:first)
   recs.each_cons(2) { |a, b| raise "duplicate catalog key #{a[0].unpack1('H*')}" if a[0] == b[0] }
   recs
@@ -6537,7 +6618,7 @@ end
 # every node is dirty — data B-trees post-order (per table, name order) from page 2, then the
 # catalog tree built from its entries (v56), then both meta slots at txid 1.
 def build_image(types, sequences, tables, page_size, collations = [], start_page: ROOT_PAGE, views: [],
-                encrypted: false, txid: TXID, forge: nil)
+                encrypted: false, txid: TXID, forge: nil, functions: [])
   return build_encrypted_image(types, sequences, tables, page_size, collations, views, txid) if encrypted
 
   ps = page_size
@@ -6586,7 +6667,7 @@ def build_image(types, sequences, tables, page_size, collations = [], start_page
   # roots (and, encrypted, their tags, so those roots are sealed first — encrypted.md §7). It is
   # serialized, and sealed, post-order like any tree.
   records = catalog_records(sorted_types, sorted_seqs, sorted_colls, sorted, root_data, index_roots,
-                            views.sort_by { |v| v[:name] }, forge: forge)
+                            views.sort_by { |v| v[:name] }, forge: forge, functions: functions)
   cat_root, page_count = serialize_catalog(records, next_index, cap, data_pages)
 
   image = "\x00".b * (page_count * ps)
@@ -6629,7 +6710,7 @@ def fixture_image(fx)
 
   image = build_image(fx[:types] || [], fx[:sequences] || [], fx[:tables], fx[:page_size],
                       fx[:collations] || [], views: fx[:views] || [], encrypted: fx[:encrypted],
-                      txid: fx[:txid] || TXID)
+                      txid: fx[:txid] || TXID, functions: fx[:functions] || [])
   if fx[:corrupt_slot]
     off = fx[:corrupt_slot] * fx[:page_size] + 35 # last CRC byte of that slot
     image.setbyte(off, image.getbyte(off) ^ 0xFF)
@@ -7949,7 +8030,7 @@ end
 # undoing the text-terminated-escape encoding; a malformed key is corruption.
 def split_catalog_key(key)
   group = key.getbyte(0) or raise "empty catalog key"
-  raise "unknown catalog group #{group}" if group > CAT_TYPEDIR
+  raise "unknown catalog group #{group}" if group > CAT_FUNCTION
 
   if group == CAT_DATABASE
     raise "the database entry's key is longer than its group byte" unless key.bytesize == 1
@@ -7993,6 +8074,7 @@ def decode_catalog(entries)
   tables = []
   views = []
   statistics = []
+  functions = []
   expected = {}
   stats_entries = []
   states = {}
@@ -8065,6 +8147,8 @@ def decode_catalog(entries)
       domains[dt[:name]] = dt
     when CAT_TYPEDIR
       nil # read above
+    when CAT_FUNCTION
+      functions << decode_function_entry(name, body)
     when CAT_ENUM
       et, pos = decode_enum_type_entry(name, body, 0)
       whole.call("enum type", body, pos)
@@ -8174,7 +8258,7 @@ def decode_catalog(entries)
                                                (item[:terms] ? item[:terms][:entries].size : 0) == term_count
   end
   { types: types, sequences: sequences, collations: collations, tables: tables,
-    statistics: statistics, views: views }
+    statistics: statistics, views: views, functions: functions }
 end
 
 # Read one value via the value codec (inverse of encode_value): a presence tag, then — when
@@ -8997,6 +9081,7 @@ def decode_unlocked(image, ps, meta)
   collations = cat[:collations]
   views = cat[:views]
   statistics = cat[:statistics]
+  functions = cat[:functions]
   cat[:tables].each do |entry|
     rows = read_tree_rows(image, ps, entry[:root_data_page], leaf_columns(entry[:columns], entry[:pk]))
     raise "persisted row_count does not match decoded rows" unless entry[:row_count] == rows.length
@@ -9019,7 +9104,7 @@ def decode_unlocked(image, ps, meta)
   raise "live page count #{meta[:live]} does not match #{reached.size} reachable pages" unless meta[:live] == reached.size
   raise "a free-list page is reachable" unless (free_pages & reached.to_a).empty?
   { types: types, sequences: sequences, collations: collations, tables: tables,
-    statistics: statistics, views: views, meta: meta, free_pages: free_pages }
+    statistics: statistics, views: views, functions: functions, meta: meta, free_pages: free_pages }
 end
 
 # --check-image FILE… (spec/design/simulation-testing.md §12, slice S6): decode arbitrary database
@@ -9358,6 +9443,10 @@ def verify
       unless content_equal?(c, want_colls[i])
         fail!("#{fx[:file]}: collation #{i} mismatch\n  got:  #{c.inspect}\n  want: #{want_colls[i].inspect}")
       end
+    end
+    want_functions = (fx[:functions] || []).sort_by { |f| function_key_name(f).b }
+    unless content_equal?(decoded[:functions], want_functions)
+      fail!("#{fx[:file]}: functions mismatch\n  got:  #{decoded[:functions].inspect}\n  want: #{want_functions.inspect}")
     end
     want_views = expected_views(fx)
     unless content_equal?(decoded[:views], want_views)

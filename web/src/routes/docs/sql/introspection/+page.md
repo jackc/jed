@@ -95,6 +95,10 @@ Nine relations ship today:
   first refresh after `WITH NO DATA`). Materialized views are not listed in `jed_tables` or
   `jed_views`; `jed_columns` lists their columns with their stored types, and `jed_indexes` their
   indexes.
+- **`jed_functions`** — one row per [function definition](../functions/) created with `CREATE
+  FUNCTION`: `name`, `arguments` (the parameter list as written, defaults included), `result`,
+  `kernel`, and `definition` (a `CREATE FUNCTION` statement that recreates it). Built-in and
+  application-preloaded functions are not listed. Go core only for now.
 
 <LiveSql {seed} {query} rows={10} />
 

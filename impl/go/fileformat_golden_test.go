@@ -1188,6 +1188,22 @@ func domainTableDB(t *testing.T) *Session {
 	return db
 }
 
+// functionTableDB exercises function definitions (format v76, catalog group 11, spec/fileformat/
+// format.md *Function entry*; builtin-registration.md D12): an unnamed-parameter definition over
+// int64_add, one with named parameters, a domain-typed parameter and a constant DEFAULT over
+// int32_add, and one with an expression DEFAULT over text_upper; the table uses the domain.
+func functionTableDB(t *testing.T) *Session {
+	db := mustSession(newInMemoryWithPageSize(goldenPageSize, goldenEnv()), SessionOptions{})
+	run(t, db, "CREATE DOMAIN posint AS i32 CHECK (VALUE > 0)")
+	run(t, db, "CREATE FUNCTION my_add(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'")
+	run(t, db, "CREATE FUNCTION dbl(a posint, b i32 DEFAULT 1) RETURNS i32 LANGUAGE internal AS 'int32_add'")
+	run(t, db, "CREATE FUNCTION shout(s text DEFAULT 'x' || 'y') RETURNS text LANGUAGE internal AS 'text_upper' IMMUTABLE")
+	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, n posint)")
+	run(t, db, "INSERT INTO t VALUES (1, 2)")
+	run(t, db, "INSERT INTO t VALUES (2, NULL)")
+	return db
+}
+
 // decimalWideTableDB: v61 wide and signed-scale numeric(p,s) (spec/fileformat/verify.rb
 // DECIMAL_WIDE_TABLE): 16-byte slots at ±(10^38 − 1) and the 2^63/2^64 edges, negative and
 // above-precision scales in slots, a variable-width numeric(39,2), and signed-scale typmods on a
@@ -1543,6 +1559,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"composite_key_table.jed", compositeKeyTableDB},
 		{"enum_table.jed", enumTableDB},
 		{"domain_table.jed", domainTableDB},
+		{"function_table.jed", functionTableDB},
 		{"array_typmod_table.jed", arrayTypmodTableDB},
 		{"bpchar_table.jed", bpcharTableDB},
 		{"time_table.jed", timeTableDB},
@@ -1656,6 +1673,7 @@ func TestReadGoldensReproducesRows(t *testing.T) {
 		{"time_table.jed", timeTableDB, "v"},
 		{"enum_table.jed", enumTableDB, "t"},
 		{"domain_table.jed", domainTableDB, "t"},
+		{"function_table.jed", functionTableDB, "t"},
 		{"nested_composite_table.jed", nestedCompositeTableDB, "t"},
 		{"array_table.jed", arrayTableDB, "t"},
 		{"range_table.jed", rangeTableDB, "t"},

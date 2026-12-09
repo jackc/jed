@@ -654,16 +654,16 @@ func (ld *typeDirLoad) placeholder(s *typeDirSlot, reason string) *hostTypeEntry
 		return mk()
 	}
 	key := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%d\x00%s", s.name, s.componentID, s.version, s.classCode, s.width, s.flags, reason)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if p := r.placeholders[key]; p != nil {
+	r.ph.mu.Lock()
+	defer r.ph.mu.Unlock()
+	if p := r.ph.m[key]; p != nil {
 		return p
 	}
 	p := mk()
-	if r.placeholders == nil {
-		r.placeholders = map[string]*hostTypeEntry{}
+	if r.ph.m == nil {
+		r.ph.m = map[string]*hostTypeEntry{}
 	}
-	r.placeholders[key] = p
+	r.ph.m[key] = p
 	return p
 }
 

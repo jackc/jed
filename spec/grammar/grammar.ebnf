@@ -62,6 +62,9 @@ sql_statement  ::= create_table
                  | create_domain
                  | alter_domain
                  | drop_domain
+                 | create_function
+                 | drop_function
+                 | alter_function
                  | create_view
                  | drop_view
                  | alter_view
@@ -472,6 +475,30 @@ alter_domain   ::= "ALTER" "DOMAIN" identifier
                    | "RENAME" "CONSTRAINT" identifier "TO" identifier
                    | "RENAME" "TO" identifier )
 drop_domain    ::= "DROP" "DOMAIN" ("IF" "EXISTS")? identifier ("," identifier)* ("CASCADE" | "RESTRICT")?
+
+/* CREATE [OR REPLACE] FUNCTION … LANGUAGE internal / DROP FUNCTION / ALTER FUNCTION
+ * (../design/builtin-registration.md D12, ../design/grammar.md §62). A definition binds a signature
+ * to a kernel by name (AS 'int64_add', AS 'myapp.status_label'). The options after RETURNS come in any
+ * order, each at most once (a second LANGUAGE, AS, volatility, strictness, LEAKPROOF or COST is
+ * 42601). A LANGUAGE other than internal, a RETURN / BEGIN ATOMIC body, or AS 'lib', 'sym' with two
+ * items is 42601 / 42P13; no LANGUAGE or no AS is 42P13. RETURNS SETOF / TABLE, OUT / INOUT
+ * parameters, SECURITY, SET, PARALLEL, ROWS, SUPPORT, WINDOW and TRANSFORM are 0A000. ALTER FUNCTION's
+ * SET SCHEMA and every action but RENAME TO are 0A000. FUNCTION, LANGUAGE, LEAKPROOF, VARIADIC and
+ * the volatility words are not reserved. */
+create_function ::= "CREATE" ("OR" "REPLACE")? "FUNCTION" identifier
+                    "(" (func_param ("," func_param)*)? ")"
+                    "RETURNS" type_name ("[" "]")? function_option*
+func_param      ::= "VARIADIC"? identifier? type_name ("[" "]")? (("DEFAULT" | "=") expr)?
+function_option ::= "LANGUAGE" identifier
+                  | "AS" string_literal
+                  | "IMMUTABLE" | "STABLE" | "VOLATILE"
+                  | "STRICT" | "RETURNS" "NULL" "ON" "NULL" "INPUT" | "CALLED" "ON" "NULL" "INPUT"
+                  | "NOT"? "LEAKPROOF"
+                  | "COST" numeric_literal
+func_ref        ::= identifier ("(" (func_param_type ("," func_param_type)*)? ")")?
+func_param_type ::= "VARIADIC"? identifier? type_name ("[" "]")?
+drop_function   ::= "DROP" "FUNCTION" ("IF" "EXISTS")? func_ref ("," func_ref)* ("CASCADE" | "RESTRICT")?
+alter_function  ::= "ALTER" "FUNCTION" func_ref "RENAME" "TO" identifier
 
 /* CREATE [OR REPLACE] [TEMP] [RECURSIVE] VIEW / DROP VIEW / ALTER VIEW (../design/views.md,
  * ../design/grammar.md §54). A view is a named, persisted query in the relation namespace (a

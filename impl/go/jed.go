@@ -820,6 +820,9 @@ var supportedCapabilities = []string{
 	// Typed kernels, prepare hooks and VARIADIC "any" (builtin-registration.md §3.2 items 3–4, §3.1
 	// item 4, extensibility.md §4.2.8).
 	"host.typed_kernels",
+	// CREATE / DROP / ALTER FUNCTION … LANGUAGE internal over named kernels (builtin-registration.md
+	// D12, step D12a).
+	"ddl.create_function",
 	"func.local_clock",
 	"grammar.datetime_typmod_zone_literal",
 	// interval ± interval → interval and unary minus (interval.md §5).

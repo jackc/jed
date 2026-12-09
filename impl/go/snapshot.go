@@ -76,6 +76,12 @@ type snapshot struct {
 	// namespace with tables, indexes, and sequences; serialized as entry_kind = 5 catalog entries
 	// (format v38). A viewDef is never mutated in place, so clone copies the map shallowly.
 	views map[string]*viewDef
+	// functions holds the function definitions (funcdef.go, builtin-registration.md D12), keyed by
+	// name(identity). A funcDef is never mutated in place, so clone copies the map shallowly.
+	functions map[string]*funcDef
+	// fnReg caches the snapshot's view of the host registry with its definitions (funcRegistry).
+	// Never cloned.
+	fnReg fnRegHolder
 	// collations caches collations RESOLVED from the file's reference entries on open, keyed by their
 	// exact (CASE-SENSITIVE) name — collation names are quoted identifiers ("en-US",
 	// spec/design/collation.md §1). C is never stored (table-free, built in). Under the reference-only
@@ -192,6 +198,13 @@ func (s *snapshot) clone() *snapshot {
 	for k, v := range s.views {
 		views[k] = v
 	}
+	var functions map[string]*funcDef
+	if len(s.functions) > 0 {
+		functions = make(map[string]*funcDef, len(s.functions))
+		for k, v := range s.functions {
+			functions[k] = v
+		}
+	}
 	// Collations, like Table, are never mutated in place — only added — so the map copy is shallow
 	// (spec/design/collation.md §4).
 	collations := make(map[string]*compiledCollation, len(s.collations))
@@ -218,7 +231,7 @@ func (s *snapshot) clone() *snapshot {
 		}
 		statistics[table] = copyColumns
 	}
-	return &snapshot{txid: s.txid, catGen: s.catGen, dataGen: s.dataGen, seqGen: s.seqGen, estimatorIdentity: s.estimatorIdentity, estimatorBaseRevision: s.estimatorBaseRevision, estimatorRevisions: estimatorRevisions, statistics: statistics, tables: tables, types: types, enums: enums, domains: domains, stores: stores, indexStores: indexStores, sequences: sequences, views: views, collations: collations, defaultCollation: s.defaultCollation, gistTrees: gistTrees, storePaging: s.storePaging, env: s.env, catSync: s.catSync}
+	return &snapshot{txid: s.txid, catGen: s.catGen, dataGen: s.dataGen, seqGen: s.seqGen, estimatorIdentity: s.estimatorIdentity, estimatorBaseRevision: s.estimatorBaseRevision, estimatorRevisions: estimatorRevisions, statistics: statistics, tables: tables, types: types, enums: enums, domains: domains, stores: stores, indexStores: indexStores, sequences: sequences, views: views, functions: functions, collations: collations, defaultCollation: s.defaultCollation, gistTrees: gistTrees, storePaging: s.storePaging, env: s.env, catSync: s.catSync}
 }
 
 // changedSince refines candidate dirty domains without reading rows or serializing. A cloned

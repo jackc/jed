@@ -1,0 +1,75 @@
+# skip: disk — a transaction spanning records cannot survive the disk-mode per-record reopen
+# (spec/design/conformance.md §3).
+# A function definition is transactional (builtin-registration.md D12, step D12a): ROLLBACK undoes
+# CREATE FUNCTION, DROP FUNCTION and ALTER FUNCTION … RENAME, and a savepoint's rollback undoes what
+# followed it. jed-only (the kernels are jed's: int64_neg is PostgreSQL's int8um).
+# requires: ddl.create_function, txn.explicit, txn.savepoint, query.select_no_from, types.i64
+
+statement ok
+BEGIN
+
+statement ok
+CREATE FUNCTION tx_neg(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'
+
+# types: i64
+query I nosort
+SELECT tx_neg(4)
+----
+-4
+
+statement ok
+ROLLBACK
+
+statement error 42883
+SELECT tx_neg(4)
+
+statement ok
+CREATE FUNCTION kept(i64) RETURNS i64 LANGUAGE internal AS 'int64_abs'
+
+statement ok
+BEGIN
+
+statement ok
+DROP FUNCTION kept
+
+statement ok
+SAVEPOINT s
+
+statement ok
+CREATE FUNCTION kept(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'
+
+# types: i64
+query I nosort
+SELECT kept(5)
+----
+-5
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+statement error 42883
+SELECT kept(5)
+
+statement ok
+ROLLBACK
+
+# types: i64
+query I nosort
+SELECT kept(-5)
+----
+5
+
+statement ok
+BEGIN
+
+statement ok
+ALTER FUNCTION kept RENAME TO renamed
+
+statement ok
+ROLLBACK
+
+# types: i64
+query I nosort
+SELECT kept(-6)
+----
+6

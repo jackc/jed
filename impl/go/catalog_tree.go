@@ -73,6 +73,7 @@ type catSync struct {
 	domains          map[string]*domainType
 	sequences        map[string]*sequenceDef
 	views            map[string]*viewDef
+	functions        map[string]*funcDef
 	collations       map[string]*compiledCollation
 	stats            map[string]map[int]*columnStatistics
 	defaultCollation string
@@ -283,6 +284,9 @@ func (s *snapshot) catAllEntriesWith(w *typeDirWriter, dirEntries []catEntry, ke
 	for _, d := range s.domainsSorted() {
 		out = append(out, catEntry{key: catKey(catGroupDomain, d.Name), body: domainEntryBody(d, w)})
 	}
+	for _, d := range s.functionsSorted() {
+		out = append(out, catEntry{key: catKey(catGroupFunction, d.key()), body: funcEntryBody(d)})
+	}
 	out = append(out, dirEntries...)
 	sort.SliceStable(out, func(i, j int) bool { return bytes.Compare(out[i].key, out[j].key) < 0 })
 	return out, nil
@@ -422,7 +426,7 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 		// A map of sync is shared with out while its objects are the snapshot's; it is copied from the
 		// snapshot once one differs. No map of a catSync is written after the sync is built.
 		out.types, out.enums, out.sequences, out.views = sync.types, sync.enums, sync.sequences, sync.views
-		out.domains = sync.domains
+		out.domains, out.functions = sync.domains, sync.functions
 		out.tables, out.collations, out.stats, out.state = sync.tables, sync.collations, sync.stats, sync.state
 		typesChanged, seqsChanged, viewsChanged, statsChanged := len(sync.types) != len(s.types), len(sync.sequences) != len(s.sequences), len(sync.views) != len(s.views), false
 		// candidate compares the tree's entries under prefix with want.
@@ -501,6 +505,30 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 			out.domains = make(map[string]*domainType, len(s.domains))
 			for k, v := range s.domains {
 				out.domains[k] = v
+			}
+		}
+		// Function definitions (format v76).
+		funcsChanged := len(sync.functions) != len(s.functions)
+		for key, d := range s.functions {
+			if sync.functions[key] != d {
+				funcsChanged = true
+				if err := one(catGroupFunction, key, true, func() []byte { return funcEntryBody(d) }); err != nil {
+					return nil, err
+				}
+			}
+		}
+		for key := range sync.functions {
+			if s.functions[key] == nil {
+				funcsChanged = true
+				if err := one(catGroupFunction, key, false, nil); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if funcsChanged {
+			out.functions = make(map[string]*funcDef, len(s.functions))
+			for k, v := range s.functions {
+				out.functions[k] = v
 			}
 		}
 		for name, sq := range s.sequences {
@@ -721,6 +749,10 @@ func (c *catSync) fill(s *snapshot, types, sequences, views, tables, collations,
 		for k, v := range s.domains {
 			c.domains[k] = v
 		}
+		c.functions = make(map[string]*funcDef, len(s.functions))
+		for k, v := range s.functions {
+			c.functions[k] = v
+		}
 	}
 	if sequences {
 		c.sequences = make(map[string]*sequenceDef, len(s.sequences))
@@ -923,6 +955,8 @@ type catLoaded struct {
 	// directory is the type directory's entries (group 10) in key order, which the loader resolves
 	// before any entry that references a type (format.md *Load*).
 	directory []catEntry
+	// functions is the function entries (group 11, v76) in key order, installed once every type is.
+	functions []catEntry
 }
 
 // loadCatalogTree reads the catalog tree rooted at root.
@@ -1003,6 +1037,9 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 		case catGroupTypeDir:
 			out.directory = append(out.directory, e)
 			continue
+		case catGroupFunction:
+			out.functions = append(out.functions, e)
+			continue
 		case catGroupType:
 			entry = append(append([]byte{1}, named...), e.body...)
 		case catGroupSequence:
@@ -1053,7 +1090,7 @@ func catSplitKey(key []byte) (group byte, name string, suffix []byte, err error)
 		return bad("empty catalog key")
 	}
 	group = key[0]
-	if group > catGroupTypeDir {
+	if group > catGroupFunction {
 		return bad("unknown catalog entry group")
 	}
 	if group == catGroupDatabase {

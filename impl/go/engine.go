@@ -232,6 +232,10 @@ type SessionOptions struct {
 	// AllowDDL. AllowDDL: new(false) with AllowTempDDL: new(true) lets an untrusted session use
 	// private scratch tables only.
 	AllowTempDDL *bool
+	// AllowHostKernels permits CREATE FUNCTION … LANGUAGE internal to bind a host kernel (one
+	// registered with EnvironmentBuilder.RegisterKernel, named component.name); binding one of
+	// jed's own kernels needs AllowDDL alone (SQLSTATE 42501 when denied). nil follows AllowDDL.
+	AllowHostKernels *bool
 	// TimeZone is the session time zone: UTC, a fixed offset such as "+05:30", or a named zone
 	// the database's Environment loads. "" selects UTC. Anything else makes Database.Session fail
 	// with SQLSTATE 22023.
@@ -386,6 +390,10 @@ type sessionState struct {
 	// (spec/design/temp-tables.md §5); a denied temp DDL is 42501. Resolved at session creation from
 	// SessionOptions.AllowTempDDL (defaulting to allowDDL's value when unset).
 	allowTempDDL bool
+	// allowHostKernels governs whether a function definition may bind a host kernel
+	// (builtin-registration.md D12 item 5, session.md §5.3); resolved at session creation from
+	// SessionOptions.AllowHostKernels, defaulting to allowDDL's value when unset.
+	allowHostKernels bool
 	// tempBuffers is the per-session temp-table RESIDENT budget in BYTES (temp-tables.md §6); 0 ⇒
 	// never spill.
 	tempBuffers int
@@ -492,6 +500,10 @@ func newSessionWithOptions(opts SessionOptions, env *Environment) (sessionState,
 	s.allowTempDDL = s.allowDDL
 	if opts.AllowTempDDL != nil {
 		s.allowTempDDL = *opts.AllowTempDDL
+	}
+	s.allowHostKernels = s.allowDDL
+	if opts.AllowHostKernels != nil {
+		s.allowHostKernels = *opts.AllowHostKernels
 	}
 	s.timeZone = zr
 	return s, nil
@@ -1383,6 +1395,7 @@ func (db *engine) ResetPrivileges() {
 	// The temp-DDL gate is part of the authorization envelope (temp-tables.md §5); reset it with the
 	// rest so a # allow_temp_ddl: directive never leaks past its record. Default-inherit allowDDL=true.
 	db.session.allowTempDDL = true
+	db.session.allowHostKernels = true
 }
 
 // Privileges is read-only access to the default session's authorization envelope (§5.3).
@@ -1401,6 +1414,10 @@ func (db *engine) SetAllowTempDDL(allow bool) { db.session.allowTempDDL = allow 
 
 // AllowTempDDL reports whether session-local temporary-table DDL is permitted on the default session.
 func (db *engine) AllowTempDDL() bool { return db.session.allowTempDDL }
+
+// SetAllowHostKernels sets whether a function definition may bind a host kernel on the default
+// session (builtin-registration.md D12 item 5).
+func (db *engine) SetAllowHostKernels(allow bool) { db.session.allowHostKernels = allow }
 
 // SetTempBuffers sets the default session's temp-table RESIDENT budget in BYTES
 // (spec/design/temp-tables.md §6); 0 ⇒ never spill. Past it a file host moves the temp domain to a

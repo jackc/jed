@@ -4194,3 +4194,31 @@ SCHEMA`, `SET TABLESPACE`, `SET ACCESS METHOD`, `DEPENDS ON EXTENSION`) are reco
 words and refused with `0A000`. `EXPLAIN [ANALYZE] CREATE MATERIALIZED VIEW` renders the body's plan
 (materialized-views.md §7); `EXPLAIN REFRESH …` is `42601`. Every error code, the validation order,
 the storage, and the privileges are specified in [materialized-views.md](materialized-views.md).
+
+## 62. `CREATE FUNCTION` / `DROP FUNCTION` / `ALTER FUNCTION` ([builtin-registration.md](builtin-registration.md) D12)
+
+```
+CREATE [OR REPLACE] FUNCTION name ( [ [VARIADIC] [argname] type [DEFAULT expr] [, …] ] )
+  RETURNS type LANGUAGE internal AS 'kernel'
+  [IMMUTABLE | STABLE | VOLATILE] [STRICT | RETURNS NULL ON NULL INPUT | CALLED ON NULL INPUT]
+  [[NOT] LEAKPROOF] [COST n]
+DROP FUNCTION [IF EXISTS] name [( [type, …] )] [, …] [CASCADE | RESTRICT]
+ALTER FUNCTION name [( [type, …] )] RENAME TO new_name
+```
+
+`create_function`, `drop_function` and `alter_function` in the grammar are PostgreSQL's, narrowed to
+`LANGUAGE internal` (step D12a). The options after `RETURNS type` come in any order, each at most once
+(`42601` otherwise, as PostgreSQL's "conflicting or redundant options"); `= expr` is a synonym for
+`DEFAULT expr`. A parameter's optional name precedes its type, which may be a multi-word type name
+(`double precision`, `character varying`); the parser takes a first word as a name only when a type
+follows it. `LANGUAGE` naming anything but `internal`, a SQL-standard body (`RETURN`, `BEGIN ATOMIC`)
+and `DO` are `42601`; a missing `LANGUAGE` or `AS`, and `AS` with two items (`'lib', 'symbol'`), are
+`42P13`, PostgreSQL's codes. `RETURNS SETOF` / `TABLE`, `OUT` / `INOUT` parameters and the clauses
+`SECURITY`, `SET`, `PARALLEL`, `ROWS`, `SUPPORT`, `WINDOW` and `TRANSFORM` are recognized and refused
+with `0A000`. In `DROP FUNCTION` and `ALTER FUNCTION` the argument list is optional (the name must then
+have one definition, `42725`); a type in it may carry a parameter name and `VARIADIC`, which are
+ignored, as in PostgreSQL. `ALTER FUNCTION … SET SCHEMA` and every other action are `0A000`. None of
+`FUNCTION`, `LANGUAGE`, `LEAKPROOF`, `VARIADIC`, `IMMUTABLE`, `STABLE`, `VOLATILE`, `STRICT` or
+`CALLED` is reserved. The checks, codes and storage are in
+[builtin-registration.md](builtin-registration.md) D12 item 7 and [format.md](../fileformat/format.md)
+*Function entry*.

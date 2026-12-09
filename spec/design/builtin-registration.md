@@ -1,8 +1,10 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
 > **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b, 3a, 3b and 3c and §3.4 item 8 built (2026-12-09),
-> the rest not built; D12 (kernels in the
-> environment, definitions in SQL) was decided 2026-12-09 and adds steps D12a and D12b after 3c.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> the rest not built; D12 (kernels in the environment, definitions in SQL) was decided 2026-12-09
+> and adds steps D12a and D12b after 3c; D12a (the kernel registry, `CREATE` / `DROP` / `ALTER
+> FUNCTION … LANGUAGE internal`, format v76) is built in the Go core (2026-12-09), Rust and
+> TypeScript following.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -901,7 +903,44 @@ weakens the first and third.
      to know its bound types.
    - **D12a**: the kernel registry; `CREATE`, `DROP` and `ALTER FUNCTION … LANGUAGE internal`;
      definitions and their dependencies in the file (a format change); the envelope
-     capability.
+     capability. *Built 2026-12-09 in the Go core* (Rust and TypeScript following): corpus
+     `ddl/create_function_jed.test`, `ddl/create_function_tx_jed.test` and
+     `types/create_function_kernels_jed.test`, capability `ddl.create_function`, format v76
+     (catalog group 11, format.md *Function entry*). As built:
+     - **Kernels.** `RegisterKernel` takes a `Kernel` built by `NewKernel` / `NewBatchKernel` /
+       `NewLaneKernel` with slots `KernelType` (a type spelling, a `family:` or polymorphic slot,
+       `"any"`), `KernelClass`, and the shapes `KernelEnum(labels…)`, `KernelComposite(fields…)` and
+       `KernelDomain(base)`; facts default as `RegisterFunction`'s (volatile, strict, traps, cost
+       1) and a `WithVersion` is the kernel's version. A name is component-qualified (`22023`
+       otherwise) and unique (`42710`). jed's engine kernels answer to their bare names at version
+       0. A domain meets a slot through its base; a shape slot is met only by a type of that kind
+       with exactly those labels or fields.
+     - **CREATE.** The checks run in PostgreSQL's order where it has them: `allow_host_kernels`
+       (`42501`), the name's kind (`42723`, D10), the types (`42704`), the signature's uniqueness
+       (`42723`) or `OR REPLACE`'s rules (`42P13`: the result type, input names and defaults
+       stay), the result and parameter list (`42P13`), the kernel (`42883`), the contract
+       (`22023`), the restated facts (`22023`) and the defaults (`42804` not convertible, `0A000` a
+       column reference, `42803` an aggregate). A table row type is not a type in jed (`42704`);
+       an array of a domain in a signature is `0A000`. Domain-typed parameters and results are
+       bound through their base: a domain's constraints are not checked on a call's argument or
+       result (PostgreSQL checks neither for an `internal` function's arguments).
+     - **Persisted uses.** A use is matched by the function's name across its overloads
+       (conservative): a `CHECK`, index, column default or generated column naming it makes `DROP
+       FUNCTION` `2BP01` and its `CASCADE` `0A000` (DROP TYPE's precedent, composite.md §7: a
+       stored expression is not dropped); a view or another definition's default makes it
+       `2BP01`, and `CASCADE` drops them. `ALTER FUNCTION … RENAME TO` is `0A000` while any use
+       names the function (persisted uses name it by text). A virtual generated column may not
+       call a definition (`0A000`). `DROP TYPE` / `DROP DOMAIN` of a type a signature names is
+       `2BP01`, `CASCADE` dropping the functions; `ALTER TYPE … ADD VALUE` on an enum a kernel
+       declares by shape is `2BP01`.
+     - **Tiers.** The file's definitions follow the preloaded functions in the registry; a tie
+       between a preloaded candidate and a file one goes to the preloaded one (D1), and a file
+       definition with a preloaded call form's exact slots is masked by it.
+     - **Missing kernels.** A definition whose kernel is absent, or registered at another version,
+       loads; its calls are `XX002` at execution (never at `CREATE` time, nor at open).
+     - **Not built here.** Temporary (`pg_temp`) definitions; `SET SCHEMA` (`0A000`); a
+       definition's `SECURITY`, `SET`, `PARALLEL`, `ROWS`, `SUPPORT`, `WINDOW`, `SETOF`/`TABLE`
+       results and `OUT` parameters (`0A000`).
    - **D12b**: `CREATE OPERATOR`, `CREATE AGGREGATE` and `CREATE CAST`.
    - Step 6 then registers the built-ins as preloaded definitions, as planned.
      Step 7's dependency items are largely subsumed by definitions carrying their own.

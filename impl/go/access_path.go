@@ -4637,11 +4637,28 @@ func callsHostFunction(plan *selectPlan) bool {
 		}
 		return errHostCallFound
 	}
-	if plan.filter != nil && walkIndexExprHostFuncs(plan.filter, found) != nil {
+	if plan.filter != nil && (walkIndexExprHostFuncs(plan.filter, found) != nil || rexprCallsHostDef(plan.filter)) {
 		return true
 	}
 	for _, p := range plan.projections {
-		if walkIndexExprHostFuncs(p, found) != nil {
+		if walkIndexExprHostFuncs(p, found) != nil || rexprCallsHostDef(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// rexprCallsHostDef reports whether a resolved expression calls a database's function definition
+// bound to a host kernel (not an engine kernel's built-in node).
+func rexprCallsHostDef(node *rExpr) bool {
+	if node == nil {
+		return false
+	}
+	if node.kind == reHostFunc && node.hostFn != nil && node.hostFn.def != nil {
+		return true
+	}
+	for _, c := range rexprChildren(node) {
+		if rexprCallsHostDef(c) {
 			return true
 		}
 	}

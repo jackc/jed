@@ -110,7 +110,7 @@ func unfetchedArg(a *rExpr, row storedRow, env *evalEnv) bool {
 func collectHostCalls(e *rExpr, ext *hostRegistry, slots []hostBatchSlot) []hostBatchSlot {
 	switch e.kind {
 	case reHostFunc:
-		if len(e.sargs) == 0 || !ext.function(e.index).batchable() {
+		if len(e.sargs) == 0 || !e.hostEntry(ext).batchable() {
 			return slots
 		}
 		if e.hostInfo != nil && e.hostInfo.prep != nil && e.hostInfo.prep.err != nil {
@@ -216,7 +216,7 @@ func (b *hostBatch) take(node *rExpr) (v Value, ok bool, size int64, err error) 
 // slot (hostBatchSlot.disabled).
 func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, end int, env *evalEnv, scratch, meter *costMeter, headroom int64, metered bool) {
 	call := slot.node
-	hf := env.exec.session.env.hosts.function(call.index)
+	hf := call.hostEntry(env.exec.session.env.hosts)
 	strict := call.hostStrict(hf)
 	n := min(end-start, hostBatchRows)
 	// Every replayed row charges at least the declared cost, so the kernel never runs on more rows

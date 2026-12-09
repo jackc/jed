@@ -500,6 +500,14 @@ type hostFuncEntry struct {
 	// types its binding decided.
 	slots []hostSlot
 	rule  hostResultRule
+	// def is the database's function definition this entry binds (funcdef.go), nil for a preloaded
+	// function; defaultExprs are its trailing parameters' DEFAULT expressions, which a call that
+	// omits them evaluates (defaults then holds placeholders of the same count).
+	def          *funcDef
+	defaultExprs []*defaultDef
+	// unavailable says why a definition's kernel cannot run (not registered, another version): its
+	// kernel then fails every call with XX002 (builtin-registration.md D12 item 3).
+	unavailable string
 }
 
 // batchable reports whether the executor may prefetch this function's results in a batch ahead of the
@@ -1098,17 +1106,31 @@ type hostRegistry struct {
 	operators          []hostOperatorEntry
 	// aggregates is every registered host aggregate (extensibility.md §4.2.3); an index is its id.
 	aggregates []hostAggEntry
-	// placeholders caches the unavailable entries bindType makes for persisted identities the
-	// environment does not provide (keyed by name, component and version), under mu.
-	mu           sync.Mutex
-	placeholders map[string]*hostTypeEntry
+	// ph caches the unavailable entries bindType makes for persisted identities the environment does
+	// not provide (keyed by name, component and version). A pointer, so a database's view of the
+	// registry with its own function definitions (snapshot.hostRegistry) shares it.
+	ph *hostPlaceholders
+	// kernels is every kernel registered by name (RegisterKernel, builtin-registration.md D12), in
+	// registration order; kernelsByName indexes it.
+	kernels       []*kernelEntry
+	kernelsByName map[string]*kernelEntry
+	// fileBase is the id of the first function definition of a database's view of the registry
+	// (snapshot.hostRegistry): ids below it are the environment's preloaded functions, ids from it
+	// the file's definitions (funcdef.go). len(functions) on the environment's own registry.
+	fileBase int
+}
+
+// hostPlaceholders is the placeholder cache of a hostRegistry, under mu.
+type hostPlaceholders struct {
+	mu sync.Mutex
+	m  map[string]*hostTypeEntry
 }
 
 // freezeHosts builds the frozen registry of an Environment from the builder: the host type entries
 // are copied, and every signature type in the functions, casts, operators and opclasses is remapped
 // to the copies, so later builder changes never reach a built Environment.
 func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
-	r := &hostRegistry{typesByName: make(map[string]*hostTypeEntry, len(b.types))}
+	r := &hostRegistry{typesByName: make(map[string]*hostTypeEntry, len(b.types)), ph: &hostPlaceholders{}}
 	remap := make(map[*hostTypeEntry]*hostTypeEntry, len(b.types))
 	for _, e := range b.types {
 		c := e.clone()
@@ -1157,6 +1179,13 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 		r.casts = append(r.casts, c)
 	}
 	r.indexCasts()
+	r.kernelsByName = make(map[string]*kernelEntry, len(b.kernels))
+	for _, k := range b.kernels {
+		c := remapKernel(k, sig)
+		r.kernels = append(r.kernels, c)
+		r.kernelsByName[c.name] = c
+	}
+	r.fileBase = len(r.functions)
 	for _, o := range b.operators {
 		o.left, o.right = sig(o.left), sig(o.right)
 		r.operators = append(r.operators, o)
@@ -1180,10 +1209,10 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 // thawHosts fills a builder from a frozen registry (Environment.ToBuilder): the entries are copied
 // back the same way, so the builder never mutates the Environment's.
 func (b *EnvironmentBuilder) thawHosts(r *hostRegistry) {
-	frozen := &EnvironmentBuilder{types: r.types, functions: r.functions, casts: r.casts, operators: r.operators, aggregates: r.aggregates}
+	frozen := &EnvironmentBuilder{types: r.types, functions: r.functions[:r.fileBase], casts: r.casts, operators: r.operators, aggregates: r.aggregates, kernels: r.kernels}
 	copied := frozen.freezeHosts()
 	b.types, b.functions, b.casts, b.operators = copied.types, copied.functions, copied.casts, copied.operators
-	b.aggregates = copied.aggregates
+	b.aggregates, b.kernels = copied.aggregates, copied.kernels
 }
 
 // resolveHostFunction validates a host function and resolves its type names (the registration half

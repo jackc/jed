@@ -255,6 +255,7 @@ because they have different conformance contracts**:
 | `default_privileges` | A — envelope | `{SELECT,INSERT,UPDATE,DELETE}` | per-table DML ops permitted on *every* table (`42501`) | `# default_privileges:` |
 | `grant` / `revoke` | A — envelope | empty | per-table & per-function privilege deltas (`42501`) | `# grant:` / `# revoke:` |
 | `allow_ddl` | A — envelope | on | whether DDL (schema changes) is permitted (`42501`) | `# allow_ddl:` |
+| `allow_host_kernels` | A — envelope | `allow_ddl`'s value | whether `CREATE FUNCTION` may bind a host kernel ([builtin-registration.md](builtin-registration.md) D12; `42501`) | `# allow_host_kernels:` |
 | `max_cost` | A — envelope | `0` (unlimited) | per-statement abort (`54P01`) | `# max_cost:` (existing) |
 | `max_sql_length` | A — envelope | 1 MiB | parse-size abort (`54000`) | `# max_sql_length:` (existing) |
 | `lifetime_max_cost` | A — envelope | `0` (unlimited) | per-session cumulative abort (`54P02`) | concurrency-style schedule |
@@ -482,6 +483,17 @@ default unchanged) and **`allow_temp_ddl`** (session-local temp DDL). The new ga
 untrusted-scratch pattern is `allow_ddl = off` + explicit `allow_temp_ddl = on`. (A third gate,
 `allow_shared_temp_ddl`, for a database-wide shared temp kind, was briefly shipped and then removed —
 temp-tables.md §13, attached-databases.md §6.)
+
+**Function definitions** (`CREATE` / `DROP` / `ALTER FUNCTION … LANGUAGE internal`,
+[builtin-registration.md](builtin-registration.md) D12) are DDL under `allow_ddl`. A definition that
+binds a **host kernel** (one whose name is outside jed's reserved component, registered with
+`RegisterKernel`) additionally needs the capability **`allow_host_kernels`** (bucket A; default
+**`allow_ddl`'s value**, as `allow_temp_ddl`'s is; `SessionOptions.AllowHostKernels`,
+`Session.SetAllowHostKernels`); off, such a `CREATE FUNCTION` is `42501` ("binding host kernel … is
+not permitted in this session"). One binding a jed engine kernel (`int64_add`) needs `allow_ddl`
+alone, since those keep jed's guarantees. Calling a defined function needs neither: only `EXECUTE`,
+as any function. Only a kernel registered by name is visible to SQL, so the envelope needs no
+allow-list. The corpus runner's `# allow_host_kernels: on|off` directive sets it for one record.
 
 **`ANALYZE` (P9)** is SQL-reachable maintenance that reads every requested target-column value and
 publishes planner metadata. It therefore requires target-table `SELECT` **and** `allow_ddl`, is a

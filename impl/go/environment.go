@@ -63,6 +63,7 @@ type EnvironmentBuilder struct {
 	casts      []hostCastEntry
 	operators  []hostOperatorEntry
 	aggregates []hostAggEntry
+	kernels    []*kernelEntry
 	random     RandomSource
 	clock      ClockSource
 	keySeed    *uint64

@@ -2347,9 +2347,9 @@ func (r *hostRegistry) bindType(ref *hostTypeRef) *hostTypeEntry {
 		return e
 	}
 	key := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%t\x00%d\x00%t", ref.Name, ref.ComponentID, ref.Version, ref.ClassCode, ref.Width, ref.Gist, ref.Kind, ref.Typmod != nil)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if p := r.placeholders[key]; p != nil {
+	r.ph.mu.Lock()
+	defer r.ph.mu.Unlock()
+	if p := r.ph.m[key]; p != nil {
 		return p
 	}
 	reason := "it is not registered"
@@ -2368,10 +2368,10 @@ func (r *hostRegistry) bindType(ref *hostTypeRef) *hostTypeEntry {
 			ref.ComponentID, ref.Version, e.componentID, e.version)
 	}
 	p := &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, kind: ref.Kind, unavailable: reason}
-	if r.placeholders == nil {
-		r.placeholders = map[string]*hostTypeEntry{}
+	if r.ph.m == nil {
+		r.ph.m = map[string]*hostTypeEntry{}
 	}
-	r.placeholders[key] = p
+	r.ph.m[key] = p
 	return p
 }
 

@@ -666,6 +666,22 @@ func parseAllowTempDDLDirective(line string) (bool, bool) {
 	}
 }
 
+// parseOnOffDirective parses a `# <key> on|off` directive line (key includes its colon).
+func parseOnOffDirective(line, key string) (bool, bool) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(strings.TrimPrefix(line, "#")), key)
+	if !ok {
+		return false, false
+	}
+	switch strings.ToLower(strings.TrimSpace(rest)) {
+	case "on", "true", "yes":
+		return true, true
+	case "off", "false", "no":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
 // parseWorkMemDirective parses a `# work_mem: N` directive line (spec/design/spill.md §3): the
 // work-memory budget in bytes (0 ⇒ unlimited, never spill) the next record runs under. It overrides
 // JED_CONFORMANCE_WORK_MEM, so a record whose result depends on when operators spill (a query-memory
@@ -1187,6 +1203,7 @@ func runFile(text string, disk bool) error {
 	var pendingRevokes []privDelta
 	var pendingAllowDDL *bool
 	var pendingAllowTempDDL *bool
+	var pendingAllowHostKernels *bool
 	var pendingMaxTempStorage *int
 	var pendingWorkMem *int
 	var pendingScalarBytes *int64
@@ -1323,6 +1340,8 @@ func runFile(text string, disk bool) error {
 				pendingAllowDDL = &a
 			} else if a, ok := parseAllowTempDDLDirective(line); ok {
 				pendingAllowTempDDL = &a
+			} else if a, ok := parseOnOffDirective(line, "allow_host_kernels:"); ok {
+				pendingAllowHostKernels = &a
 			} else if n, ok := parseMaxCostDirective(strings.Replace(line, "max_scalar_bytes:", "max_cost:", 1)); ok {
 				pendingScalarBytes = &n
 			} else if n, ok := parseMaxCostDirective(strings.Replace(line, "max_query_memory_bytes:", "max_cost:", 1)); ok {
@@ -1443,11 +1462,17 @@ func runFile(text string, disk bool) error {
 		if pendingAllowTempDDL != nil {
 			sess.SetAllowTempDDL(*pendingAllowTempDDL)
 		}
+		// `# allow_host_kernels:` overrides the host-kernel gate (session.md §5.3,
+		// builtin-registration.md D12 item 5) for its record only.
+		if pendingAllowHostKernels != nil {
+			sess.SetAllowHostKernels(*pendingAllowHostKernels)
+		}
 		pendingDefaultPrivileges = nil
 		pendingGrants = nil
 		pendingRevokes = nil
 		pendingAllowDDL = nil
 		pendingAllowTempDDL = nil
+		pendingAllowHostKernels = nil
 		// Apply the per-record temp-storage ceiling (temp-tables.md §7); absent ⇒ unlimited (0), so a
 		// `# max_temp_storage_bytes:` directive never leaks past its record. Mirrors `# max_cost:`.
 		maxTempStorage := 0
