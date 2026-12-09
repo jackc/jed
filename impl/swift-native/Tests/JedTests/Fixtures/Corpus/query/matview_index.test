@@ -1,0 +1,222 @@
+# A materialized view's table half is a table (spec/design/materialized-views.md §7): secondary
+# indexes (B-tree, unique, expression, partial), access-path selection, estimates, statistics, and
+# EXPLAIN are a table's, so reading `mv` costs what reading the same rows in table `tc` costs. A fill
+# is an INSERT … SELECT: CREATE MATERIALIZED VIEW costs what CREATE TABLE … AS costs, and REFRESH
+# what INSERT INTO tc SELECT costs after the table is emptied. EXPLAIN CREATE MATERIALIZED VIEW
+# renders the body's plan. CROSS-CORE-checked, NOT PostgreSQL-oracle-checked (jed's EXPLAIN and cost).
+# requires: ddl.materialized_view, ddl.create_table, ddl.create_table_as, ddl.primary_key, ddl.secondary_index, ddl.index_expr, ddl.index_partial, dml.insert, dml.delete, query.select, query.where_eq, query.order_by, query.aggregates, query.explain, query.explain_analyze, maintenance.analyze, introspect.indexes, introspect.statistics, query.set_returning, dml.insert_select, expr.text_concat, expr.arithmetic, cast.operator, types.i32, types.i64, types.text, resource.cost_metering
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, g i32, label text)
+
+statement ok
+INSERT INTO t SELECT n::i32, (n % 20)::i32, 'item ' || n::text FROM generate_series(1, 400) AS n
+
+# the fill costs what CREATE TABLE … AS costs
+# cost: 901
+statement ok
+CREATE TABLE tc AS SELECT id, g, label FROM t WHERE id > 100
+
+# cost: 901
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT id, g, label FROM t WHERE id > 100
+
+# WITH NO DATA runs nothing
+# cost: 0
+statement ok
+CREATE MATERIALIZED VIEW mn AS SELECT id, g, label FROM t WITH NO DATA
+
+# a refresh costs what the INSERT … SELECT costs into the emptied table
+statement ok
+DELETE FROM tc
+
+# cost: 901
+statement ok
+INSERT INTO tc SELECT id, g, label FROM t WHERE id > 100
+
+# cost: 901
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+# cost: 0
+statement ok
+REFRESH MATERIALIZED VIEW mv WITH NO DATA
+
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+# --- indexes and access paths -------------------------------------------------------------------------
+
+statement ok
+CREATE INDEX tc_g ON tc (g)
+
+statement ok
+CREATE INDEX mv_g ON mv (g)
+
+statement ok
+CREATE UNIQUE INDEX mv_id ON mv (id)
+
+statement ok
+CREATE INDEX mv_lower ON mv (lower(label))
+
+statement ok
+CREATE INDEX mv_part ON mv (id) WHERE g = 0
+
+statement ok
+ANALYZE tc
+
+statement ok
+ANALYZE mv
+
+# cost: 542
+query I nosort
+SELECT count(*) FROM tc WHERE g = 7
+----
+15
+
+# cost: 542
+query I nosort
+SELECT count(*) FROM mv WHERE g = 7
+----
+15
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM mv WHERE g = 7
+----
+0
+Filter
+conjuncts=1
+1
+Scan mv
+Index bound: using mv_g; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM mv WHERE lower(label) = 'item 150'
+----
+0
+Filter
+conjuncts=1
+1
+Scan mv
+Index bound: using mv_lower; touched=2
+
+# cost: 45
+query IT nosort
+SELECT id, label FROM mv WHERE lower(label) = 'item 150'
+----
+150
+item 150
+
+query I nosort
+SELECT count(*) FROM mv WHERE g = 0
+----
+15
+
+# the unique index rejects a refresh whose rows repeat a key; the old rows stay
+statement ok
+CREATE TABLE dup (id i32)
+
+statement ok
+INSERT INTO dup VALUES (1), (2)
+
+statement ok
+CREATE MATERIALIZED VIEW md AS SELECT id FROM dup
+
+statement ok
+CREATE UNIQUE INDEX md_id ON md (id)
+
+statement ok
+INSERT INTO dup VALUES (1)
+
+statement error 23505
+REFRESH MATERIALIZED VIEW md
+
+query I nosort
+SELECT count(*) FROM md
+----
+2
+
+statement ok
+DROP MATERIALIZED VIEW md
+
+statement ok
+DROP TABLE dup
+
+# --- introspection of the table half --------------------------------------------------------------
+
+query TTT nosort
+SELECT name, table_name, method FROM jed_indexes WHERE table_name = 'mv' ORDER BY name
+----
+mv_g
+mv
+btree
+mv_id
+mv
+btree
+mv_lower
+mv
+btree
+mv_part
+mv
+btree
+
+query TI nosort
+SELECT column_name, count(*) FROM jed_statistics WHERE table_name = 'mv' GROUP BY column_name ORDER BY column_name
+----
+g
+1
+id
+1
+label
+1
+
+# an unpopulated materialized view analyzes as an empty table
+statement ok
+ANALYZE mn
+
+query TI nosort
+SELECT column_name, count(*) FROM jed_statistics WHERE table_name = 'mn' GROUP BY column_name ORDER BY column_name
+----
+g
+1
+id
+1
+label
+1
+
+# --- EXPLAIN CREATE MATERIALIZED VIEW renders the body's plan ---------------------------------------
+
+query ITT nosort
+EXPLAIN (COSTS false) CREATE MATERIALIZED VIEW me AS SELECT id FROM t WHERE id = 5
+----
+0
+Filter
+conjuncts=1
+1
+Scan t
+PK bound: id = 5; touched=1
+
+statement error 42P01
+SELECT * FROM me
+
+# under IF NOT EXISTS a taken name renders nothing
+query ITT nosort
+EXPLAIN (COSTS false) CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT id FROM t
+----
+
+statement error 42P07
+EXPLAIN CREATE MATERIALIZED VIEW mv AS SELECT id FROM t
+
+statement ok
+EXPLAIN ANALYZE CREATE MATERIALIZED VIEW me AS SELECT id FROM t WHERE id <= 3
+
+query I nosort
+SELECT count(*) FROM me
+----
+3
+
+statement ok
+DROP MATERIALIZED VIEW mv, mn, me
+
+statement ok
+DROP TABLE tc, t

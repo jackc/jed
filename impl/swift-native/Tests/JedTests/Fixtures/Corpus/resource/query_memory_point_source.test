@@ -1,0 +1,73 @@
+# Which folded membership lists count as a key's point source (memory.md §5.4 "Folded membership
+# lists", a pin). The columnar aggregate lane's safe-to-discard allowlist excludes an uncorrelated
+# [NOT] IN (SELECT …) whose one column and scalar left operand have resolved types that are the same
+# type, or both in the integer and decimal family without both being decimal. Such a statement keeps
+# the row path wherever its lane run is an attempt (here: the sum(id::f64) expression operand). The
+# rule depends on the two types alone: no left operand below is a key column. Each budget is the exact
+# peak (a record at budget - 1 fails 54P05):
+#   lane 256 = folded list row 64 + two group rows 2 * 96 (memory.md §6.2 vectorized group table)
+#   row  832 = folded list row 64 + six input rows 6 * 96 + group stage 192 (two entries released
+#              as their two 96-byte group rows are admitted)
+# A jed-specific resource contract, not a PostgreSQL limit.
+# skip: disk — this pins the in-memory group table account
+# requires: query.select, ddl.create_table, dml.insert, dml.insert_multi_row, query.aggregates, query.group_by, types.f64, types.i64, types.decimal, query.subquery_in, cast.explicit, query.is_null, resource.query_memory
+
+statement ok
+CREATE TABLE pt (id i32 PRIMARY KEY, g i32)
+
+statement ok
+INSERT INTO pt VALUES (1,1),(2,0),(3,1),(4,0),(5,1),(6,0)
+
+# An i32 operand against a decimal column is in the integer and decimal family (one side decimal),
+# so the list is a point source and the statement keeps the row path: the lane's 256 bytes do not
+# suffice.
+# max_query_memory_bytes: 832
+query IR rowsort
+SELECT g, sum(id::f64) FROM pt WHERE id NOT IN (SELECT 0::decimal) GROUP BY g
+----
+0
+12
+1
+9
+
+# max_query_memory_bytes: 831
+statement error 54P05
+SELECT g, sum(id::f64) FROM pt WHERE id NOT IN (SELECT 0::decimal) GROUP BY g
+
+# The same with the decimal on the left, and with an i64 operand.
+# max_query_memory_bytes: 831
+statement error 54P05
+SELECT g, sum(id::f64) FROM pt WHERE id::decimal NOT IN (SELECT 0) GROUP BY g
+
+# max_query_memory_bytes: 831
+statement error 54P05
+SELECT g, sum(id::f64) FROM pt WHERE id::i64 NOT IN (SELECT 0::decimal) GROUP BY g
+
+# decimal against decimal is the same type, so it is a point source too.
+# max_query_memory_bytes: 832
+query IR rowsort
+SELECT g, sum(id::f64) FROM pt WHERE id::decimal NOT IN (SELECT 0::decimal) GROUP BY g
+----
+0
+12
+1
+9
+
+# max_query_memory_bytes: 831
+statement error 54P05
+SELECT g, sum(id::f64) FROM pt WHERE id::decimal NOT IN (SELECT 0::decimal) GROUP BY g
+
+# A NULL-typed side never qualifies, even when both sides are NULL-typed: the list is plain values,
+# so the lane attempt runs and fits 256 bytes.
+# max_query_memory_bytes: 256
+query IR rowsort
+SELECT g, sum(id::f64) FROM pt WHERE (NULL NOT IN (SELECT NULL)) IS NULL GROUP BY g
+----
+0
+12
+1
+9
+
+# max_query_memory_bytes: 255
+statement error 54P05
+SELECT g, sum(id::f64) FROM pt WHERE (NULL NOT IN (SELECT NULL)) IS NULL GROUP BY g

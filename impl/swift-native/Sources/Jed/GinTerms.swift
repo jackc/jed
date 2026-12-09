@@ -3,6 +3,7 @@
 internal enum GinTerms {
     static let maximumContentBytes = 128
 
+    static let emptyItem: [UInt8] = [0x02]
     static func terminated(_ bytes: some Sequence<UInt8>) -> [UInt8] {
         var result: [UInt8] = []
         for byte in bytes { result.append(byte); if byte == 0 { result.append(255) } }
@@ -96,6 +97,15 @@ internal struct GinOpclass: Sendable {
         }
         guard case .array(let array) = value else { throw JedError("42804", "GIN value does not match array operator class") }
         return try GinTerms.distinct(array.elements.filter { !$0.isNull }.map(elementTerm))
+    }
+
+    /// The posting prefixes a value's row carries (gin.md §4, format v64): an
+    /// array element term behind the category byte 0x00, and the empty item
+    /// 0x02 for an array with no element at all. jsonb terms carry no category.
+    func postingPrefixes(_ value: SQLValue) throws -> [[UInt8]] {
+        if isJSON { return try indexTerms(value) }
+        if case .array(let array) = value, array.elements.isEmpty { return [GinTerms.emptyItem] }
+        return try indexTerms(value).map { [0x00] + $0 }
     }
 
     /// A comparison operand may be a wider integer, decimal or float than the

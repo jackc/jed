@@ -149,7 +149,8 @@ CREATE TABLE fl (id f64 PRIMARY KEY, a i32)
 statement ok
 INSERT INTO fl VALUES (1, 10), (2, 20)
 
-# Floats are not among the promoted element types: an f32[] against an f64 key does not bound.
+# The float pair is a promoted element type: an f32[] against an f64 key bounds, each element widened
+# exactly to an f64 point.
 query ITTII nosort
 EXPLAIN SELECT a FROM fl WHERE id = ANY('{1}'::f32[])
 ----
@@ -157,12 +158,33 @@ EXPLAIN SELECT a FROM fl WHERE id = ANY('{1}'::f32[])
 Filter
 conjuncts=1
 1
-8
+5
 1
 Scan fl
-Full scan; touched=2
+PK interval set: id; intervals=1; arrays=1; touched=2
+1
 2
-3
+
+# An f64[] against an f32 key bounds too; an element no f32 holds exactly contributes no point.
+statement ok
+CREATE TABLE fl32 (id f32 PRIMARY KEY, a i32)
+
+statement ok
+INSERT INTO fl32 VALUES (1, 10), (2, 20)
+
+query ITTII nosort
+EXPLAIN SELECT a FROM fl32 WHERE id = ANY('{1,0.1}'::f64[])
+----
+0
+Filter
+conjuncts=1
+1
+6
+1
+Scan fl32
+PK interval set: id; intervals=1; arrays=1; touched=2
+1
+2
 
 # An ARRAY[...] of literals adapts to the key's type, so it does bound.
 query ITTII nosort

@@ -1,0 +1,43 @@
+{
+  "fixture": "bool_region_plain.jed",
+  "runs": [
+    {
+      "level": "quick",
+      "max_findings": 100,
+      "report": {
+        "findings": [
+          {
+            "kind": "leaf_not_canonical",
+            "database": "main",
+            "object": "b",
+            "page": 4,
+            "key": null
+          }
+        ],
+        "truncated": false,
+        "skipped": [],
+        "pages": 5,
+        "rows": 300
+      }
+    },
+    {
+      "level": "full",
+      "max_findings": 100,
+      "report": {
+        "findings": [
+          {
+            "kind": "leaf_not_canonical",
+            "database": "main",
+            "object": "b",
+            "page": 4,
+            "key": null
+          }
+        ],
+        "truncated": false,
+        "skipped": [],
+        "pages": 5,
+        "rows": 300
+      }
+    }
+  ]
+}

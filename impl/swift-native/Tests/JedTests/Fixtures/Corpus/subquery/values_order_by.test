@@ -88,8 +88,9 @@ SELECT t.id, v.x FROM t, LATERAL (VALUES (t.a), (t.a + 5), (t.a + 1) ORDER BY 1 
 2
 25
 
-# A scalar subquery inside the body's ORDER BY.
-# cost: 8
+# A scalar subquery inside the body's ORDER BY runs once, not once per body row
+# (subquery/fold_bodies.test).
+# cost: 5
 query I rowsort
 SELECT * FROM (VALUES (3), (1) ORDER BY (SELECT 1), 1 LIMIT 1) AS v
 ----

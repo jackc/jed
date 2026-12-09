@@ -1,0 +1,285 @@
+# skip: disk — transactions spanning records cannot survive the disk-mode per-record reopen
+# (spec/design/conformance.md §3); materialized views reload in storage/matview_reopen.test.
+# REFRESH MATERIALIZED VIEW (spec/design/materialized-views.md §3): WITH DATA replaces the rows with
+# the body's, WITH NO DATA empties the view and leaves it unpopulated; a failure anywhere keeps the
+# old rows. CONCURRENTLY checks PostgreSQL's preconditions in its order (0A000, 42601, 55000) and
+# then refreshes. The name must be a materialized view: a table is 0A000, any other relation 42809.
+# Every record here is PostgreSQL-oracle-checked.
+# requires: ddl.materialized_view, ddl.view, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.sequence, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.select_star, query.where_eq, query.order_by, query.aggregates, txn.explicit, txn.read_only, types.i32, types.i64, types.text
+
+statement ok
+CREATE TABLE t (a i32 PRIMARY KEY, b text, d i32)
+
+statement ok
+INSERT INTO t VALUES (1, 'x', 1), (2, 'y', 1), (3, 'z', 1)
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT a, b, 10 / d AS q FROM t
+
+query ITI nosort
+SELECT * FROM mv ORDER BY a
+----
+1
+x
+10
+2
+y
+10
+3
+z
+10
+
+statement ok
+UPDATE t SET b = 'yy' WHERE a = 2
+
+statement ok
+REFRESH MATERIALIZED VIEW mv WITH DATA
+
+query IT nosort
+SELECT a, b FROM mv ORDER BY a
+----
+1
+x
+2
+yy
+3
+z
+
+# a body error fails the refresh and keeps the old rows
+statement ok
+UPDATE t SET d = 0 WHERE a = 3
+
+statement error 22012
+REFRESH MATERIALIZED VIEW mv
+
+query IT nosort
+SELECT a, b FROM mv ORDER BY a
+----
+1
+x
+2
+yy
+3
+z
+
+statement ok
+UPDATE t SET d = 1 WHERE a = 3
+
+# WITH NO DATA empties it and leaves it unpopulated
+statement ok
+REFRESH MATERIALIZED VIEW mv WITH NO DATA
+
+statement error 55000
+SELECT * FROM mv
+
+statement error 55000
+SELECT count(*) FROM mv
+
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+query I nosort
+SELECT count(*) FROM mv
+----
+3
+
+# --- transactional: a refresh rolls back with its transaction ---------------------------------------
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM t WHERE a = 1
+
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+query I nosort
+SELECT count(*) FROM mv
+----
+2
+
+statement ok
+ROLLBACK
+
+query I nosort
+SELECT count(*) FROM mv
+----
+3
+
+statement ok
+BEGIN
+
+statement ok
+REFRESH MATERIALIZED VIEW mv WITH NO DATA
+
+statement ok
+ROLLBACK
+
+query I nosort
+SELECT count(*) FROM mv
+----
+3
+
+statement ok
+BEGIN READ ONLY
+
+statement error 25006
+REFRESH MATERIALIZED VIEW mv
+
+statement ok
+ROLLBACK
+
+# --- a unique index the new rows violate fails the refresh -----------------------------------------
+
+statement ok
+CREATE UNIQUE INDEX mv_b ON mv (b)
+
+statement ok
+UPDATE t SET b = 'x' WHERE a = 2
+
+statement error 23505
+REFRESH MATERIALIZED VIEW mv
+
+query IT nosort
+SELECT a, b FROM mv ORDER BY a
+----
+1
+x
+2
+yy
+3
+z
+
+statement ok
+UPDATE t SET b = 'y' WHERE a = 2
+
+statement ok
+DROP INDEX mv_b
+
+# --- CONCURRENTLY: PostgreSQL's preconditions, then the refresh -------------------------------------
+
+statement error 55000
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv
+
+statement error 42601
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv WITH NO DATA
+
+# an expression key or a predicate does not qualify
+statement ok
+CREATE UNIQUE INDEX mv_lower ON mv (lower(b))
+
+statement error 55000
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv
+
+statement ok
+CREATE UNIQUE INDEX mv_part ON mv (a) WHERE a > 0
+
+statement error 55000
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv
+
+# a non-unique index does not either
+statement ok
+CREATE INDEX mv_q ON mv (q)
+
+statement error 55000
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv
+
+statement ok
+CREATE UNIQUE INDEX mv_a ON mv (a)
+
+statement ok
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv
+
+statement ok
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv WITH DATA
+
+query IT nosort
+SELECT a, b FROM mv ORDER BY a
+----
+1
+x
+2
+y
+3
+z
+
+statement ok
+REFRESH MATERIALIZED VIEW mv WITH NO DATA
+
+statement error 0A000
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv
+
+statement error 0A000
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv WITH NO DATA
+
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+# --- the refresh reads an unpopulated materialized view ---------------------------------------------
+
+statement ok
+CREATE MATERIALIZED VIEW m2 AS SELECT a FROM mv WITH NO DATA
+
+statement ok
+REFRESH MATERIALIZED VIEW m2
+
+statement ok
+REFRESH MATERIALIZED VIEW mv WITH NO DATA
+
+statement error 55000
+REFRESH MATERIALIZED VIEW m2
+
+statement ok
+REFRESH MATERIALIZED VIEW m2 WITH NO DATA
+
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+statement ok
+REFRESH MATERIALIZED VIEW m2
+
+query I nosort
+SELECT a FROM m2 ORDER BY a
+----
+1
+2
+3
+
+# --- the name -----------------------------------------------------------------------------------------
+
+statement ok
+CREATE VIEW v AS SELECT a FROM t
+
+statement ok
+CREATE SEQUENCE s
+
+statement error 0A000
+REFRESH MATERIALIZED VIEW t
+
+statement error 42809
+REFRESH MATERIALIZED VIEW v
+
+statement error 42809
+REFRESH MATERIALIZED VIEW s
+
+statement error 42809
+REFRESH MATERIALIZED VIEW mv_a
+
+statement error 42P01
+REFRESH MATERIALIZED VIEW nosuch
+
+statement error 42P01
+REFRESH MATERIALIZED VIEW CONCURRENTLY nosuch
+
+statement ok
+DROP MATERIALIZED VIEW m2, mv
+
+statement ok
+DROP VIEW v
+
+statement ok
+DROP SEQUENCE s
+
+statement ok
+DROP TABLE t

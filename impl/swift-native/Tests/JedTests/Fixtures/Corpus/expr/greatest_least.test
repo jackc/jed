@@ -284,8 +284,9 @@ SELECT GREATEST(a, s) FROM t
 statement error 42804
 SELECT GREATEST(CAST(1.5 AS float8), 2) FROM one
 
-# Arrays of incomparable element types do not unify — 42804 (not a silent element-wise mis-compare).
-statement error 42804
+# Arrays whose element types do not unify — 42846, the text[] argument not convertible to i64[]
+# (types.md §4; not a silent element-wise mis-compare).
+statement error 42846
 SELECT LEAST(ARRAY[1], ARRAY['x']) FROM one
 
 # Ranges of different element types do not unify — 42804 (i32range and i64range are distinct).

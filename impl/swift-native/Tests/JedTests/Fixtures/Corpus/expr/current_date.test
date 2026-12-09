@@ -1,11 +1,11 @@
 # CURRENT_DATE (spec/design/functions.md §12, date.md §6) — the SQL-standard niladic current-date:
-# the STATEMENT clock's day in the SESSION zone (here the default UTC) — exactly the 'today'
-# clock-relative literal as a function, sharing its STABLE statement-clock read and its one
+# the TRANSACTION clock's day in the SESSION zone (here the default UTC) — exactly the 'today'
+# clock-relative literal as a function, sharing its STABLE transaction-clock read and its one
 # timezone cost unit. The parser desugars the bare keyword to the current_date() catalog function
 # (like CURRENT_TIMESTAMP → now()); jed ALSO resolves the explicit call form current_date(), which
 # PostgreSQL rejects as a syntax error — a documented jed-lenient divergence, which is why this
 # file is NOT oracle-imported (that, PG's differing wall clock, and PG's parse-time fold). The
-# `# clock:` directive pins the statement clock (1721056591872000 µs = 2024-07-15 15:16:31.872
+# `# clock:` directive pins the clock (1721056591872000 µs = 2024-07-15 15:16:31.872
 # UTC), so values are exact and byte-identical across Rust/Go/TS.
 # Format: ../../../design/conformance.md.
 # requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, dml.insert, query.select, query.select_no_from, types.i32, types.date, types.boolean, types.date_clock_literal, func.current_date, cast.string_literal, cast.operator, expr.date_arithmetic, resource.cost_metering
@@ -35,7 +35,7 @@ SELECT current_date = 'today'::date
 ----
 true
 
-# STABLE under an advancing clock: the statement clock is read once and shared
+# STABLE under an advancing clock: the transaction clock is read once and shared
 # clock_advance: 1721056591872000,86400000000
 query B nosort
 SELECT current_date = 'today'::date

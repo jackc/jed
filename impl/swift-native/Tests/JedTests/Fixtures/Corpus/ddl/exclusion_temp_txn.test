@@ -1,0 +1,94 @@
+# skip: disk — session-local temp tables and multi-record transactions do not survive the disk-mode per-record reopen (spec/design/conformance.md §3).
+# EXCLUDE constraints on TEMPORARY tables across transaction boundaries (spec/design/gist.md §4.1/§7,
+# temp-tables.md §5): a rolled-back write or savepoint leaves no trace in the backing GiST tree, and
+# ON COMMIT DELETE ROWS empties the backing index with the rows. PostgreSQL-faithful, checked by hand
+# against PostgreSQL 18; not oracle-imported, because the importer replays a file inside one
+# rolled-back transaction, where no commit ever happens. Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, ddl.temp_table, ddl.temp_on_commit, ddl.exclusion_constraint, dml.insert, dml.insert_multi_row, dml.delete, query.select, query.aggregates, txn.explicit, txn.savepoint, types.i32, types.range, func.range_constructors, func.range_operators
+
+statement ok
+CREATE TEMP TABLE rsv (id i32 PRIMARY KEY, during int4range, EXCLUDE USING gist (during WITH &&))
+
+statement ok
+INSERT INTO rsv VALUES (1, '[1,5)')
+
+# --- a rolled-back write leaves no trace in the resident tree ------------------------------------------
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO rsv VALUES (7, '[40,50)')
+
+statement error 23P01
+INSERT INTO rsv VALUES (8, '[45,46)')
+
+statement ok
+ROLLBACK
+
+statement ok
+INSERT INTO rsv VALUES (8, '[45,46)')
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT s
+
+statement ok
+DELETE FROM rsv WHERE id = 8
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+statement error 23P01
+INSERT INTO rsv VALUES (9, '[44,47)')
+
+statement ok
+COMMIT
+
+# --- ON COMMIT DELETE ROWS empties the backing index with the rows -----------------------------------------
+statement ok
+CREATE TEMP TABLE hold (id i32 PRIMARY KEY, during int4range, EXCLUDE USING gist (during WITH &&)) ON COMMIT DELETE ROWS
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO hold VALUES (1, '[1,10)')
+
+query I nosort
+SELECT count(*) FROM hold WHERE during && int4range(5,6)
+----
+1
+
+statement ok
+COMMIT
+
+# the committed rows are gone, and so are their backing-index entries
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO hold VALUES (2, '[5,6)')
+
+statement error 23P01
+INSERT INTO hold VALUES (3, '[5,7)')
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO hold VALUES (2, '[5,6)')
+
+query IT nosort
+SELECT id, during FROM hold
+----
+2
+[5,6)
+
+statement ok
+COMMIT
+

@@ -1,0 +1,179 @@
+# bpchar in containers and derived relations (spec/design/bpchar.md §3/§9): char(n)[] arrays pad
+# each element (array.md §13), a char(n) composite field pads, a domain over char(n) pads, a
+# generated char(n) column pads, CREATE TABLE … AS keeps the typmod a column reference keeps, and
+# JSON / array / record output show the padded value. All rows oracle-checked against PostgreSQL.
+# requires: ddl.create_table, ddl.primary_key, ddl.create_table_as, ddl.view, ddl.generated_column, dml.insert, dml.insert_multi_row, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, query.group_by, query.aggregates, cast.explicit, cast.string_literal, cast.array, types.i32, types.text, types.bpchar, types.array, types.array_typmod, types.composite, types.domain, func.array_agg, func.array_to_string, func.unnest, func.to_jsonb, func.json_builders, expr.text_build, expr.array_subscript
+
+# --- arrays: each element pads on assignment and pads or cuts on an explicit cast -------------
+
+statement ok
+CREATE TABLE a (id i32 PRIMARY KEY, v char(3)[], w bpchar[])
+
+statement ok
+INSERT INTO a VALUES (1, '{a,bc,NULL}', '{"x  ",y}'), (2, ARRAY['abc', 'z'], ARRAY['p'])
+
+query TT nosort
+SELECT v, w FROM a ORDER BY id
+----
+{"a  ","bc ",NULL}
+{"x  ",y}
+{abc,"z  "}
+{p}
+
+statement error 22001
+INSERT INTO a (id, v) VALUES (3, '{abcd}')
+
+statement ok
+INSERT INTO a (id, v) VALUES (3, '{"ab    "}')
+
+query T nosort
+SELECT v FROM a WHERE id = 3
+----
+{"ab "}
+
+query TTT nosort
+SELECT '{a,bcd}'::char(2)[], ARRAY['a', 'b']::char(3)[], '{"a ", b}'::char(2)[]
+----
+{"a ",bc}
+{"a  ","b  "}
+{"a ","b "}
+
+# element comparison ignores padding; the subscript yields the element
+query BBT nosort
+SELECT ARRAY['a'::char(3)] = ARRAY['a'::bpchar], '{a}'::char(3)[] = '{"a   "}'::bpchar[], concat(v[2], '|') FROM a WHERE id = 1
+----
+true
+true
+bc |
+
+query T nosort
+SELECT array_to_string(v, ',') || '|' FROM a WHERE id = 1
+----
+a  ,bc |
+
+# bpchar[] -> text[] strips each element
+query T nosort
+SELECT ARRAY['a '::char(3)]::text[]
+----
+{a}
+
+query T rowsort
+SELECT concat(x, '|') FROM a, unnest(v) AS u(x) WHERE id = 2
+----
+abc|
+z  |
+
+query T nosort
+SELECT array_agg(c ORDER BY c) FROM (VALUES ('b'::char(2)), ('a'::char(2))) v(c)
+----
+{"a ","b "}
+
+# --- a composite field pads -------------------------------------------------------------------
+
+statement ok
+CREATE TYPE pair AS (f char(3), g bpchar)
+
+statement ok
+CREATE TABLE r (id i32 PRIMARY KEY, p pair)
+
+statement ok
+INSERT INTO r VALUES (1, ROW('a', 'b '))
+
+query TTT nosort
+SELECT p, concat((p).f, '|'), concat((p).g, '|') FROM r
+----
+("a  ","b ")
+a  |
+b |
+
+statement error 22001
+INSERT INTO r VALUES (2, ROW('abcd', 'x'))
+
+query T nosort
+SELECT ROW('a', NULL)::pair
+----
+("a  ",)
+
+# --- a domain over char(n) pads ---------------------------------------------------------------
+
+statement ok
+CREATE DOMAIN code AS char(4)
+
+statement ok
+CREATE TABLE dt (id i32 PRIMARY KEY, v code)
+
+statement ok
+INSERT INTO dt VALUES (1, 'ab')
+
+statement error 22001
+INSERT INTO dt VALUES (2, 'abcde')
+
+query TI nosort
+SELECT concat(v, '|'), octet_length(v) FROM dt
+----
+ab  |
+4
+
+query T nosort
+SELECT concat('x'::code, '|')
+----
+x   |
+
+# --- a generated char(n) column pads its expression's value ---------------------------------
+
+statement ok
+CREATE TABLE g (id i32 PRIMARY KEY, a text, b char(4) GENERATED ALWAYS AS (a) STORED)
+
+statement ok
+INSERT INTO g (id, a) VALUES (1, 'x')
+
+statement error 22001
+INSERT INTO g (id, a) VALUES (2, 'xxxxx')
+
+query T nosort
+SELECT concat(b, '|') FROM g
+----
+x   |
+
+# --- CREATE TABLE … AS and views keep the typmod a column reference keeps --------------------
+
+statement ok
+CREATE TABLE src (c char(3), b char(5), t text)
+
+statement ok
+INSERT INTO src VALUES ('a', 'b', 'c')
+
+statement ok
+CREATE TABLE copy AS SELECT c, coalesce(c, b) AS cb, c || '' AS cat, c::bpchar AS bp, upper(c) AS up FROM src
+
+statement error 22001
+INSERT INTO copy (c) VALUES ('abcd')
+
+statement ok
+INSERT INTO copy (cb, bp) VALUES ('abcdefg', 'abcdefg')
+
+query TT rowsort
+SELECT concat(cb, '|'), concat(bp, '|') FROM copy
+----
+a  |
+a  |
+abcdefg|
+abcdefg|
+
+statement ok
+CREATE VIEW vw AS SELECT c, b FROM src
+
+query TT nosort
+SELECT concat(c, '|'), concat(b, '|') FROM vw
+----
+a  |
+b    |
+
+# --- JSON shows the padded value --------------------------------------------------------------
+
+query TTT nosort
+SELECT to_json('a'::char(3)), to_jsonb('a'::char(3)), json_build_object('k', 'a'::char(3))
+----
+"a  "
+"a  "
+{"k" : "a  "}

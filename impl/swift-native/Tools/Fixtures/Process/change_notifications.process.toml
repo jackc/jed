@@ -1,0 +1,236 @@
+schema_version = 1
+name = "change-notifications"
+description = "An owner and its page client each report their own commits and the other's with exact tables: the owner as it publishes a client commit, the idle client from its owner's commit notices; a later begin reports nothing more, data_version agrees on both sides, and an unchanged commit is reported nowhere (spec/design/change-notifications.md, spec/pageservice/README.md §3.8)."
+requires = ["file.page_service"]
+
+[[step]]
+actor = "a"
+command = "start"
+argument = "create"
+
+[[step]]
+actor = "a"
+command = "exec"
+sql = "CREATE TABLE t (id i64 PRIMARY KEY)"
+
+[[step]]
+actor = "a"
+command = "exec"
+sql = "CREATE TABLE u (id i64 PRIMARY KEY)"
+
+[[step]]
+actor = "b"
+command = "start"
+argument = "open"
+
+[[step]]
+actor = "a"
+command = "data_version"
+expect = "3"
+
+[[step]]
+actor = "b"
+command = "data_version"
+expect = "3"
+
+[[step]]
+actor = "a"
+command = "commit_hook"
+
+[[step]]
+actor = "b"
+command = "commit_hook"
+
+[[step]]
+actor = "b"
+command = "exec"
+sql = "INSERT INTO t VALUES (1)"
+
+[[step]]
+actor = "b"
+command = "exec"
+sql = "INSERT INTO u VALUES (1)"
+
+[[step]]
+actor = "b"
+command = "commit_events"
+expect = "main 4 t; main 5 u"
+
+# The owner hears of each client commit, with its tables, as it publishes it.
+
+[[step]]
+actor = "a"
+command = "commit_events_wait"
+argument = "2"
+expect = "main 4 t; main 5 u"
+
+[[step]]
+actor = "a"
+command = "data_version"
+expect = "5"
+
+[[step]]
+actor = "a"
+command = "commit_events"
+expect = ""
+
+[[step]]
+actor = "a"
+command = "exec"
+sql = "UPDATE t SET id = 2"
+
+[[step]]
+actor = "a"
+command = "commit_events"
+expect = "main 6 t"
+
+# The idle client is sent the owner's commit; a later begin reports nothing more.
+
+[[step]]
+actor = "b"
+command = "commit_events_wait"
+argument = "1"
+expect = "main 6 t"
+
+[[step]]
+actor = "b"
+command = "query_i64"
+sql = "SELECT id FROM t"
+expect = "2"
+
+[[step]]
+actor = "b"
+command = "commit_events"
+expect = ""
+
+[[step]]
+actor = "b"
+command = "write_open"
+argument = "5000"
+
+[[step]]
+actor = "b"
+command = "write_exec"
+sql = "INSERT INTO t VALUES (5)"
+
+[[step]]
+actor = "b"
+command = "write_exec"
+sql = "CREATE TABLE v (id i64 PRIMARY KEY)"
+
+[[step]]
+actor = "b"
+command = "write_commit"
+
+[[step]]
+actor = "b"
+command = "commit_events"
+expect = "main 7 t,v schema"
+
+[[step]]
+actor = "a"
+command = "commit_events_wait"
+argument = "1"
+expect = "main 7 t,v schema"
+
+[[step]]
+actor = "a"
+command = "query_i64"
+sql = "SELECT count(*) FROM t"
+expect = "2"
+
+[[step]]
+actor = "a"
+command = "commit_events"
+expect = ""
+
+# DDL that changes no rows lists no tables; an unchanged commit is reported nowhere.
+
+[[step]]
+actor = "a"
+command = "exec"
+sql = "CREATE INDEX u_id ON u (id)"
+
+[[step]]
+actor = "a"
+command = "commit_events"
+expect = "main 8 - schema"
+
+[[step]]
+actor = "b"
+command = "commit_events_wait"
+argument = "1"
+expect = "main 8 - schema"
+
+# A sequence's DDL changes the schema; moving its counter does not. The client's commit_end carries
+# the flag to the owner.
+
+[[step]]
+actor = "b"
+command = "exec"
+sql = "CREATE SEQUENCE s"
+
+[[step]]
+actor = "b"
+command = "commit_events"
+expect = "main 9 - schema"
+
+[[step]]
+actor = "a"
+command = "commit_events_wait"
+argument = "1"
+expect = "main 9 - schema"
+
+[[step]]
+actor = "b"
+command = "exec"
+sql = "SELECT nextval('s')"
+
+[[step]]
+actor = "b"
+command = "commit_events"
+expect = "main 10 -"
+
+[[step]]
+actor = "a"
+command = "commit_events_wait"
+argument = "1"
+expect = "main 10 -"
+
+[[step]]
+actor = "b"
+command = "exec"
+sql = "DELETE FROM t WHERE id = 99"
+
+[[step]]
+actor = "b"
+command = "commit_events"
+expect = ""
+
+[[step]]
+actor = "a"
+command = "data_version"
+expect = "10"
+
+[[step]]
+actor = "b"
+command = "data_version"
+expect = "10"
+
+[[step]]
+actor = "a"
+command = "commit_events"
+expect = ""
+
+[[step]]
+actor = "b"
+command = "commit_events"
+expect = ""
+
+[[step]]
+actor = "b"
+command = "close"
+
+[[step]]
+actor = "a"
+command = "close"

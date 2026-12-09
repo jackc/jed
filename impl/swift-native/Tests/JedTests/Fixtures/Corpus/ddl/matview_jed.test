@@ -1,0 +1,205 @@
+# skip: disk — temp tables and transactions spanning records cannot survive the disk-mode per-record
+# reopen (spec/design/conformance.md §3); materialized views reload in storage/matview_reopen.test.
+# Materialized views — the jed-specific behavior of spec/design/materialized-views.md that PostgreSQL
+# cannot oracle-check, or where jed deliberately diverges (§13): the jed_ reservation, the main-only
+# scope, a body reading a temporary relation, the 55000 decided from the
+# statement as written, CONCURRENTLY as the ordinary refresh (23505 for duplicate rows), the ALTER
+# actions jed has no objects for, EXPLAIN REFRESH, bind parameters, and transactional DDL.
+# CROSS-CORE-checked, NOT PostgreSQL-oracle-checked.
+# requires: ddl.materialized_view, ddl.view, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.sequence, ddl.temp_table, dml.insert, dml.insert_multi_row, query.select, query.select_star, query.where_eq, query.order_by, query.aggregates, query.cte, query.union, query.explain, txn.explicit, harness.params, types.i32, types.i64, types.text
+
+statement ok
+CREATE TABLE t (a i32 PRIMARY KEY, b text)
+
+statement ok
+INSERT INTO t VALUES (1, 'x'), (2, 'y')
+
+# --- names and scope (§1, §2) -----------------------------------------------------------------------
+
+statement error 42939
+CREATE MATERIALIZED VIEW jed_mv AS SELECT a FROM t
+
+statement error 0A000
+CREATE MATERIALIZED VIEW temp.mv AS SELECT a FROM t
+
+statement error 42P01
+CREATE MATERIALIZED VIEW nosuchdb.mv AS SELECT a FROM t
+
+statement ok
+CREATE MATERIALIZED VIEW main.mv AS SELECT a, b FROM main.t
+
+query IT nosort
+SELECT * FROM main.mv ORDER BY a
+----
+1
+x
+2
+y
+
+statement error 42939
+ALTER MATERIALIZED VIEW mv RENAME TO jed_mv
+
+# a body reading a temporary relation
+statement ok
+CREATE TEMP TABLE tt (a i32)
+
+statement ok
+CREATE TEMP VIEW tv AS SELECT a FROM t
+
+statement error 0A000
+CREATE MATERIALIZED VIEW mt AS SELECT * FROM tt
+
+statement error 0A000
+CREATE MATERIALIZED VIEW mt AS SELECT * FROM tv
+
+# a temp table shadows the main materialized view for a bare name
+statement ok
+CREATE TEMP TABLE mv2 (z i32)
+
+statement error 0A000
+REFRESH MATERIALIZED VIEW mv2
+
+statement ok
+DROP TABLE tt, mv2
+
+statement ok
+DROP VIEW tv
+
+# the remaining ALTER MATERIALIZED VIEW actions change objects jed does not have
+statement error 0A000
+ALTER MATERIALIZED VIEW mv ALTER COLUMN a SET STATISTICS 10
+
+statement error 0A000
+ALTER MATERIALIZED VIEW mv OWNER TO someone
+
+statement error 0A000
+ALTER MATERIALIZED VIEW mv SET SCHEMA public
+
+statement error 0A000
+ALTER MATERIALIZED VIEW mv SET (fillfactor = 50)
+
+# PostgreSQL renders "Utility statements have no plan structure"; jed has no plan to render
+statement error 42601
+EXPLAIN REFRESH MATERIALIZED VIEW mv
+
+# a sequence statement treats it as it treats a table (PostgreSQL: 42809)
+statement error 42P01
+DROP SEQUENCE mv
+
+statement error 42P01
+SELECT nextval('mv')
+
+# DDL takes no bind parameters
+# params: 1
+statement error 42601
+CREATE MATERIALIZED VIEW mp AS SELECT a FROM t WHERE a = $1
+
+# --- the 55000 is decided from the statement as written (§4) -----------------------------------------
+
+statement ok
+CREATE MATERIALIZED VIEW mz AS SELECT a FROM t WITH NO DATA
+
+statement ok
+CREATE MATERIALIZED VIEW my AS SELECT a FROM t WITH NO DATA
+
+# PostgreSQL's planner removes these scans and returns no row
+statement error 55000
+SELECT * FROM mz WHERE false
+
+statement error 55000
+WITH c AS (SELECT * FROM mz) SELECT 1 AS one
+
+statement error 55000
+SELECT a FROM t UNION ALL SELECT a FROM mz WHERE false
+
+# plain EXPLAIN reads nothing; EXPLAIN ANALYZE runs the statement
+query ITT nosort
+EXPLAIN (COSTS false) SELECT * FROM mz
+----
+0
+Scan mz
+Full scan; touched=1
+
+statement error 55000
+EXPLAIN ANALYZE SELECT * FROM mz
+
+# jed_columns reads the stored types
+query TT nosort
+SELECT name, type FROM jed_columns WHERE table_name = 'mz'
+----
+a
+i32
+
+statement ok
+REFRESH MATERIALIZED VIEW my
+
+statement ok
+REFRESH MATERIALIZED VIEW mz
+
+# --- CONCURRENTLY is the ordinary refresh (§3.2): two identical new rows violate the unique index ---
+# (23505; PostgreSQL's diff reports 21000), and the old rows stay
+
+statement ok
+CREATE TABLE d (a i32)
+
+statement ok
+INSERT INTO d VALUES (1), (2)
+
+statement ok
+CREATE MATERIALIZED VIEW mdup AS SELECT a FROM d
+
+statement ok
+CREATE UNIQUE INDEX mdup_a ON mdup (a)
+
+statement ok
+INSERT INTO d VALUES (1)
+
+statement error 23505
+REFRESH MATERIALIZED VIEW CONCURRENTLY mdup
+
+query I nosort
+SELECT count(*) FROM mdup
+----
+2
+
+# --- transactional DDL ------------------------------------------------------------------------------
+
+statement ok
+BEGIN
+
+statement ok
+CREATE MATERIALIZED VIEW mr AS SELECT a FROM t
+
+statement ok
+DROP MATERIALIZED VIEW mv
+
+statement ok
+ROLLBACK
+
+statement error 42P01
+SELECT * FROM mr
+
+query I nosort
+SELECT count(*) FROM mv
+----
+2
+
+statement ok
+BEGIN
+
+statement ok
+ALTER MATERIALIZED VIEW mv RENAME TO mv9
+
+statement ok
+ROLLBACK
+
+query I nosort
+SELECT count(*) FROM mv
+----
+2
+
+statement ok
+DROP MATERIALIZED VIEW mv, mz, my, mdup
+
+statement ok
+DROP TABLE t, d

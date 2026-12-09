@@ -1,0 +1,86 @@
+# A MIN/MAX fold over text, bpchar or bytea meters each comparison as GREATEST/LEAST does
+# (spec/design/cost.md §3 "varlen_compare", "collate"): every non-NULL input after a group's first
+# compares against the running value and charges `varlen_compare × (W − 1)`, W the shorter operand's
+# length (code points for text, bytes for bytea), or under a non-`C` collation `collate` over both
+# operands' code points. NULL inputs and a group's first value compare with nothing and charge nothing.
+# Other types' folds stay direct compares. jed-specific (PostgreSQL has no cost meter), so the cost
+# directives are not oracle-checked; the results match PostgreSQL.
+# requires: query.select, query.values, query.derived_table, query.table_column_alias, query.aggregates, query.group_by, query.order_by, query.window, query.window_aggregate, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, expr.collate, types.i32, types.text, types.bytea, null.three_valued, resource.cost_metering
+# load-collation: unicode = collation/17.0.0/root.allkeys
+
+# Three inputs, two comparisons: 'aaaab' against 'aaaaa' (W = 5, charged 4), then 'b' against
+# 'aaaab' (W = 1, charged 0).
+# cost: 11
+query T nosort
+SELECT max(v) FROM (VALUES ('aaaaa'), ('aaaab'), ('b')) AS s(v)
+----
+b
+
+# cost: 11
+query T nosort
+SELECT min(v) FROM (VALUES ('aaaaa'), ('aaaab'), ('b')) AS s(v)
+----
+aaaaa
+
+# A NULL compares with nothing: the same two comparisons.
+# cost: 13
+query T nosort
+SELECT max(v) FROM (VALUES ('aaaaa'), (NULL), ('aaaab'), ('b')) AS s(v)
+----
+b
+
+# bytea in bytes: W = min(5, 4) = 4, charged 3.
+# cost: 8
+query T nosort
+SELECT min(b) FROM (VALUES ('\x0102030405'::bytea), ('\x01020304'::bytea)) AS s(b)
+----
+\x01020304
+
+# Under a collation: collate over both operands, 5 + 5 code points.
+# cost: 15
+query T nosort
+SELECT max(v COLLATE "unicode") FROM (VALUES ('aaaaa'), ('aaaab')) AS s(v)
+----
+aaaab
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, g i32, v text)
+
+statement ok
+INSERT INTO t VALUES (1, 1, 'xxxxxxxxxx'), (2, 1, 'xxxxxxxxxy'), (3, 2, 'yy'), (4, 2, NULL), (5, 2, 'yz')
+
+# A grouped fold over a table: group 1 compares once (W = 10, charged 9), group 2 once (W = 2,
+# charged 1).
+# cost: 23
+query IT nosort
+SELECT g, max(v) FROM t GROUP BY g ORDER BY g
+----
+1
+xxxxxxxxxy
+2
+yz
+
+# An ungrouped fold over the table: four non-NULL inputs, three comparisons against the running
+# minimum (W = 10, 2, 2: charged 9 + 1 + 1).
+# cost: 23
+query T nosort
+SELECT min(v) FROM t
+----
+xxxxxxxxxx
+
+# A window aggregate folds the same way, once per input as its running frame grows (charged
+# 9 + 1 + 1; the NULL row compares with nothing).
+# cost: 32
+query IT nosort
+SELECT id, max(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+1
+xxxxxxxxxx
+2
+xxxxxxxxxy
+3
+yy
+4
+yy
+5
+yz

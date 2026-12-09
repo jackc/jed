@@ -1,0 +1,286 @@
+# DISTINCT ON over a scan that already yields its sort order (spec/design/planner.md §4, grammar.md
+# §11.1, cost.md §3): when the primary-key order (or the walk of a bounding index) satisfies the
+# effective sort — the ORDER BY with the unmatched ON keys appended — the sort is elided, rows are
+# deduplicated as they stream (a row of the previous kept row's key run is dropped unprojected), and
+# LIMIT stops the scan once its window is full. The kept rows are the sort-then-dedup answer: the
+# first row of each key run in the fully determined order. Every query's ORDER BY decides the kept
+# row, so the rows are oracle-clean; the `# cost:` lines are jed's.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert_multi_row, query.select, query.distinct_on, query.distinct_on_streaming, query.order_by, query.order_by_keys, query.order_by_pk_scan, query.limit, query.offset, query.where_eq, query.comparison_order, query.explain, expr.arithmetic, types.i32, types.text, resource.cost_metering
+
+statement ok
+CREATE TABLE o (c i32, n i32, amt i32, PRIMARY KEY (c, n))
+
+statement ok
+INSERT INTO o VALUES (1, 1, 10), (1, 2, 11), (1, 3, 12), (2, 1, 20), (2, 2, 21), (3, 1, 30), (4, 1, 40), (4, 2, 41), (4, 3, 42), (4, 4, 43)
+
+# --- each customer's first order: the PK order serves `ORDER BY c, n` ------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT DISTINCT ON (c) c, n, amt FROM o ORDER BY c, n LIMIT 2
+----
+0
+Limit
+limit=2
+2
+13
+1
+Distinct
+on=1
+10
+11
+2
+Scan o
+Full scan; touched=3; ordered: pk ordered
+10
+11
+
+# The scan stops at the second key run's first row: 4 rows read (the 2nd and 3rd are the first
+# run's duplicates), 2 produced — not the 10 rows and the sort the eager plan pays.
+# cost: 7
+query III nosort
+SELECT DISTINCT ON (c) c, n, amt FROM o ORDER BY c, n LIMIT 2
+----
+1
+1
+10
+2
+1
+20
+
+# The ON key alone: the appended sort key is a PK prefix, so the same plan.
+# cost: 10
+query III nosort
+SELECT DISTINCT ON (c) c, n, amt FROM o ORDER BY c LIMIT 3
+----
+1
+1
+10
+2
+1
+20
+3
+1
+30
+
+# No LIMIT: every row is scanned, but the sort is still elided.
+# cost: 15
+query III nosort
+SELECT DISTINCT ON (c) c, n, amt FROM o ORDER BY c, n
+----
+1
+1
+10
+2
+1
+20
+3
+1
+30
+4
+1
+40
+
+# OFFSET skips whole key runs, unprojected.
+# cost: 8
+query III nosort
+SELECT DISTINCT ON (c) c, n, amt FROM o ORDER BY c, n LIMIT 1 OFFSET 2
+----
+3
+1
+30
+
+# A WHERE filters before the dedup.
+# cost: 18
+query III nosort
+SELECT DISTINCT ON (c) c, n, amt FROM o WHERE amt % 2 = 1 ORDER BY c, n LIMIT 2
+----
+1
+2
+11
+2
+2
+21
+
+# A PK bound narrows the scan, still in order.
+# cost: 9
+query III nosort
+SELECT DISTINCT ON (c) c, n, amt FROM o WHERE c >= 2 ORDER BY c, n LIMIT 2
+----
+2
+1
+20
+3
+1
+30
+
+# --- each customer's latest order: the reverse PK scan serves `ORDER BY c DESC, n DESC` -------------
+
+query ITTII nosort
+EXPLAIN SELECT DISTINCT ON (c) c, n, amt FROM o ORDER BY c DESC, n DESC LIMIT 2
+----
+0
+Limit
+limit=2
+2
+13
+1
+Distinct
+on=1
+10
+11
+2
+Scan o
+Full scan; touched=3; ordered: pk ordered (reverse)
+10
+11
+
+# cost: 8
+query III nosort
+SELECT DISTINCT ON (c) c, n, amt FROM o ORDER BY c DESC, n DESC LIMIT 2
+----
+4
+4
+43
+3
+1
+30
+
+# Both PK columns as the ON key: every row is its own run.
+# cost: 7
+query III nosort
+SELECT DISTINCT ON (c, n) c, n, amt FROM o ORDER BY c DESC, n DESC LIMIT 3
+----
+4
+4
+43
+4
+3
+42
+4
+2
+41
+
+# --- an order the PK does not serve keeps the sort and reads every row ---------------------------
+
+query ITTII nosort
+EXPLAIN SELECT DISTINCT ON (c) c, n, amt FROM o ORDER BY c, n DESC LIMIT 2
+----
+0
+Limit
+limit=2
+2
+13
+1
+Distinct
+on=1
+10
+11
+2
+Sort
+keys=2
+10
+11
+3
+Scan o
+Full scan; touched=3
+10
+11
+
+# cost: 13
+query III nosort
+SELECT DISTINCT ON (c) c, n, amt FROM o ORDER BY c, n DESC LIMIT 2
+----
+1
+3
+12
+2
+2
+21
+
+# An expression key always sorts.
+# cost: 23
+query III nosort
+SELECT DISTINCT ON (c + 0) c, n, amt FROM o ORDER BY c + 0, n LIMIT 2
+----
+1
+1
+10
+2
+1
+20
+
+# --- an index walk that bounds the scan and serves the order --------------------------------------
+
+statement ok
+CREATE TABLE ev (id i32 PRIMARY KEY, k i32, at i32)
+
+statement ok
+INSERT INTO ev SELECT g, g % 100, (g * 37) % 1009 FROM generate_series(1, 2000) AS g
+
+statement ok
+CREATE INDEX ev_k_at ON ev (k, at)
+
+statement ok
+ANALYZE ev
+
+# The earliest `at` per key: the walk of `ev_k_at` over `k >= 97` yields `(k, at)` order.
+query ITTII nosort
+EXPLAIN SELECT DISTINCT ON (k) k, at, id FROM ev WHERE k >= 97 ORDER BY k, at LIMIT 2
+----
+0
+Limit
+limit=2
+2
+2164
+1
+Distinct
+on=1
+60
+2162
+2
+Filter
+conjuncts=1
+60
+2162
+3
+Scan ev
+Index bound: using ev_k_at; touched=3; ordered: index order: ev_k_at
+60
+2102
+
+# cost: 760
+query III nosort
+SELECT DISTINCT ON (k) k, at, id FROM ev WHERE k >= 97 ORDER BY k, at LIMIT 2
+----
+97
+226
+197
+98
+263
+198
+
+# cost: 2165
+query III nosort
+SELECT DISTINCT ON (k) k, at, id FROM ev WHERE k >= 97 ORDER BY k, at
+----
+97
+226
+197
+98
+263
+198
+99
+300
+199
+
+# The same rows through the sort: `k + 0` defeats the index.
+# cost: 6065
+query III nosort
+SELECT DISTINCT ON (k + 0) k, at, id FROM ev WHERE k + 0 >= 97 ORDER BY k + 0, at LIMIT 2
+----
+97
+226
+197
+98
+263
+198

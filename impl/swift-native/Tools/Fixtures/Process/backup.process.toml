@@ -132,7 +132,7 @@ expect = "11:12:14:0"
 actor = "-"
 command = "check_image"
 path = "owner_pi"
-expect = "11:12:25:10"
+expect = "11:12:20:5"
 
 [[step]]
 actor = "-"

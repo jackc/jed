@@ -6,7 +6,7 @@ internal indirect enum CatalogType: Sendable, Equatable {
     case scalar(ScalarType), composite(SQLText), array(CatalogType), range(ScalarType)
     var code: UInt8 {
         switch self {
-        case .scalar(let value): value.rawValue
+        case .scalar: 26
         case .composite: 14
         case .array: 15
         case .range: 17

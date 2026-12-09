@@ -1,0 +1,26 @@
+# skip: disk — in-memory host attachments do not survive the disk-mode per-record reopen
+# (spec/design/conformance.md §3, attached-databases.md §5).
+# A domain lives in main's catalog, so an attached database's table cannot use one: a domain column
+# (or an array of one) is 0A000 at CREATE TABLE and at ADD COLUMN, as a composite or enum column is
+# (spec/design/domain.md §1, attached-databases.md §8). jed-specific, so CROSS-CORE-checked, NOT
+# PostgreSQL-oracle-checked.
+# attach: mydb
+# requires: attach.in_memory, harness.attach, query.qualified_table, ddl.create_table, ddl.alter_table, types.domain, types.array, types.i32
+
+statement ok
+CREATE DOMAIN posint AS i32 CHECK (VALUE > 0)
+
+statement error 0A000
+CREATE TABLE mydb.t (id i32 PRIMARY KEY, n posint)
+
+statement error 0A000
+CREATE TABLE mydb.t (id i32 PRIMARY KEY, n posint[])
+
+statement ok
+CREATE TABLE mydb.u (id i32 PRIMARY KEY)
+
+statement error 0A000
+ALTER TABLE mydb.u ADD COLUMN n posint
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, n posint)

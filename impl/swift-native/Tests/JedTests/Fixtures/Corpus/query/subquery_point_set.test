@@ -9,7 +9,7 @@
 # drops. Rows verified against the live PostgreSQL 18 oracle; the costs are jed-owned, so the
 # `# cost:` lines are the cross-core pin. The plans are pinned in subquery_point_set_explain.test.
 # Format + `requires`: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.delete, dml.update, query.select, query.where_eq, query.point_lookup, query.or_in_point_lookup, query.interval_set, query.any_array_point_lookup, query.composite_key_set, query.subquery_in, query.subquery_quantified, query.subquery_correlated, query.limit, query.order_by, query.logical_connectives, query.set_returning, func.array_quantified, types.i32, types.i64, types.decimal, null.three_valued, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.delete, dml.update, query.select, query.where_eq, query.point_lookup, query.or_in_point_lookup, query.interval_set, query.any_array_point_lookup, query.composite_key_set, query.subquery_in, query.subquery_quantified, query.subquery_correlated, query.limit, query.order_by, query.logical_connectives, query.set_returning, func.array_quantified, types.i32, types.i64, types.decimal, null.three_valued, resource.cost_metering, maintenance.analyze
 
 statement ok
 CREATE TABLE big (id i64 PRIMARY KEY, v i64)
@@ -26,7 +26,7 @@ INSERT INTO pick VALUES (7, 7, 7.0), (1500, 1500, 1500.5), (42, 42, 42), (NULL, 
 # --- the subquery spellings --------------------------------------------------------------------------
 
 # IN (SELECT …) probes each value: 7, 42, 1500 (a duplicate and a NULL contribute nothing new).
-# cost: 41
+# cost: 137
 query II rowsort
 SELECT id, v FROM big WHERE id IN (SELECT k FROM pick)
 ----
@@ -38,7 +38,7 @@ SELECT id, v FROM big WHERE id IN (SELECT k FROM pick)
 70
 
 # = ANY (SELECT …) is the same set.
-# cost: 32
+# cost: 128
 query II rowsort
 SELECT id, v FROM big WHERE id = ANY(SELECT k FROM pick)
 ----
@@ -50,7 +50,7 @@ SELECT id, v FROM big WHERE id = ANY(SELECT k FROM pick)
 70
 
 # A promoted i32 column against the i64 key converts each value.
-# cost: 41
+# cost: 137
 query II rowsort
 SELECT id, v FROM big WHERE id IN (SELECT ki FROM pick)
 ----
@@ -62,7 +62,7 @@ SELECT id, v FROM big WHERE id IN (SELECT ki FROM pick)
 70
 
 # Decimal values against the integer key: 1500.5 equals no key and is dropped.
-# cost: 33
+# cost: 97
 query II rowsort
 SELECT id, v FROM big WHERE id IN (SELECT kd FROM pick)
 ----
@@ -78,7 +78,7 @@ SELECT id, v FROM big WHERE id IN (SELECT k FROM pick WHERE k > 5000)
 ----
 
 # The subquery may be one disjunct of a same-key OR, and be clipped by a same-key range.
-# cost: 51
+# cost: 147
 query II rowsort
 SELECT id, v FROM big WHERE (id IN (SELECT k FROM pick) OR id = 2000) AND id > 10
 ----
@@ -89,8 +89,10 @@ SELECT id, v FROM big WHERE (id IN (SELECT k FROM pick) OR id = 2000) AND id > 1
 42
 420
 
-# A LIMIT stops after the first survivors in key order.
-# cost: 31
+# A LIMIT stops after the first survivors in key order. The estimator expects a PK-ordered full
+# scan to meet them within a few rows, so that scan wins over the point set's descents; it reads up
+# to the second survivor, id 42.
+# cost: 95
 query II nosort
 SELECT id, v FROM big WHERE id IN (SELECT k FROM pick) ORDER BY id LIMIT 2
 ----
@@ -116,10 +118,9 @@ SELECT id, v FROM big WHERE id IN (SELECT k FROM pick WHERE pick.k = big.id AND 
 42
 420
 
-# Inside a derived table body the subquery is evaluated with the body, not folded before its scan
-# opens, so the set has no values when the scan reads it and widens to every key: the cost is the
-# unbounded scan's, and the rows are unchanged.
-# cost: 36009
+# Inside a derived table body the subquery runs when the body's block is set up, before its scan
+# opens, so the body's set reads its values exactly as at top level (subquery/fold_bodies.test).
+# cost: 140
 query I rowsort
 SELECT d.v FROM (SELECT v FROM big WHERE id IN (SELECT k FROM pick)) AS d
 ----
@@ -157,8 +158,13 @@ CREATE TABLE tp (tenant i64, id i64, w i64, PRIMARY KEY (tenant, id))
 statement ok
 INSERT INTO tp SELECT t, i, t * 10000 + i FROM generate_series(1, 4) AS t, generate_series(1, 2000) AS i
 
+# Analyzed, so the tenant 2 prefix estimates its 2,000 rows: unanalyzed it estimates 40, cheaper than
+# the ten point descents (each an index_fetch, cost.md §3) assumed for the subquery's values.
+statement ok
+ANALYZE tp
+
 # A tuple member: tenant 2 and each subquery value.
-# cost: 47
+# cost: 143
 query I rowsort
 SELECT w FROM tp WHERE tenant = 2 AND id IN (SELECT k FROM pick)
 ----
@@ -168,11 +174,11 @@ SELECT w FROM tp WHERE tenant = 2 AND id IN (SELECT k FROM pick)
 
 # --- mutations ---------------------------------------------------------------------------------------
 
-# cost: 41
+# cost: 137
 statement ok
 UPDATE big SET v = -v WHERE id IN (SELECT k FROM pick)
 
-# cost: 25
+# cost: 89
 statement ok
 DELETE FROM big WHERE id = ANY(SELECT k FROM pick WHERE k < 100)
 

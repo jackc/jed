@@ -1,0 +1,404 @@
+# One StmtRng per statement (spec/design/entropy.md §5): a statement mints exactly one StmtRng when
+# it starts and every evaluation it makes shares it — every query block, each re-execution of a
+# correlated subquery, CTEs, set-operation arms and their literal conversion, and the write paths
+# (defaults, checks, RETURNING, ON CONFLICT, MERGE actions, a DDL statement's per-row work). Every
+# record here is an autocommit statement, its own transaction, so the transaction clock (now(),
+# 'today', CURRENT_DATE, age(x)) and the statement clock (uuidv7) are each read AT MOST ONCE in it:
+# under an ADVANCING clock (`# clock_advance: start,step`, one step per read) the now() family
+# agrees everywhere in the statement, while clock_timestamp() still takes a fresh read per call. The
+# uuidv7 counter likewise runs across the whole statement in evaluation order and never restarts in
+# a subquery or an arm. Each record's clock directive restarts the clock, so every statement below
+# resolves `start` (2024-07-15 15:16:31.872 UTC) unless it says otherwise; a follow-up SELECT is its
+# own statement and transaction. A block's statements share one transaction clock:
+# expr/transaction_clock.test. NOT oracle-imported: PG's wall clock differs (entropy.md §1).
+# Format: ../../../design/conformance.md.
+# requires: query.select, query.select_no_from, query.set_returning, query.order_by, query.union, query.intersect, query.subquery_scalar, query.subquery_in, query.subquery_exists, query.subquery_correlated, query.cte, query.aggregates, query.aggregate_distinct, types.timestamptz, types.timestamp, types.date, types.date_clock_literal, types.interval, types.boolean, types.uuid, types.domain, func.now, func.clock_timestamp, func.current_date, func.age, func.uuid_generate, ddl.create_table, ddl.primary_key, ddl.column_default_expr, ddl.alter_table, ddl.check, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_select, dml.insert_values_expr, dml.update, dml.update_default, dml.delete, dml.returning, dml.insert_on_conflict, dml.merge
+
+# --- set-operation arms share the clock ------------------------------------------------------
+# clock_advance: 1721056591872000,1000000
+query T nosort
+SELECT now() UNION ALL SELECT now()
+----
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+
+# one instant, so UNION keeps one row and INTERSECT finds it in both arms
+# clock_advance: 1721056591872000,1000000
+query T nosort
+SELECT now() UNION SELECT now()
+----
+2024-07-15 15:16:31.872+00
+
+# clock_advance: 1721056591872000,1000000
+query T nosort
+SELECT now() INTERSECT SELECT now()
+----
+2024-07-15 15:16:31.872+00
+
+# --- a scalar subquery and its outer block ------------------------------------------------------
+# clock_advance: 1721056591872000,1000000
+query TT nosort
+SELECT now(), (SELECT now())
+----
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+
+# --- a correlated subquery re-executes per outer row, on the same clock -----------------------
+# clock_advance: 1721056591872000,1000000
+query IT nosort
+SELECT g, (SELECT now() WHERE g > 0) FROM generate_series(1, 3) AS s(g) ORDER BY g
+----
+1
+2024-07-15 15:16:31.872+00
+2
+2024-07-15 15:16:31.872+00
+3
+2024-07-15 15:16:31.872+00
+
+# clock_advance: 1721056591872000,1000000
+query I nosort
+SELECT count(DISTINCT (SELECT now() WHERE g > 0)) FROM generate_series(1, 5) AS s(g)
+----
+1
+
+# --- a CTE, materialized or inlined, and the main query -----------------------------------------
+# clock_advance: 1721056591872000,1000000
+query TT nosort
+WITH c AS MATERIALIZED (SELECT now() AS t) SELECT c.t, now() FROM c
+----
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+
+# clock_advance: 1721056591872000,1000000
+query TT nosort
+WITH c AS (SELECT now() AS t) SELECT c.t, now() FROM c
+----
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+
+# --- IN and a correlated EXISTS ------------------------------------------------------------------
+# clock_advance: 1721056591872000,1000000
+query B nosort
+SELECT now() IN (SELECT now())
+----
+true
+
+# every re-execution sees `start`, so every outer row qualifies
+# clock_advance: 1721056591872000,1000000
+query I nosort
+SELECT g FROM generate_series(1, 3) AS s(g) WHERE EXISTS (SELECT 1 WHERE g > 0 AND now() = timestamptz '2024-07-15 15:16:31.872+00') ORDER BY g
+----
+1
+2
+3
+
+# --- the read count: now() is one read, clock_timestamp() one read per call, in
+# evaluation order. now() resolves `start`; clock_timestamp() reads start+1s; the subquery's now()
+# reuses `start`; the subquery's clock_timestamp() reads start+2s. ------------------------------
+# clock_advance: 1721056591872000,1000000
+query TTTT nosort
+SELECT now(), clock_timestamp(), (SELECT now()), (SELECT clock_timestamp())
+----
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:32.872+00
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:33.872+00
+
+# --- the date consumers: a one-DAY step, so a second clock read would be the next day ------------
+# clock_advance: 1721056591872000,86400000000
+query T nosort
+SELECT CURRENT_DATE UNION ALL SELECT 'today'::date
+----
+2024-07-15
+2024-07-15
+
+# a bare literal arm takes the set operation's literal conversion to date, on the same clock
+# clock_advance: 1721056591872000,86400000000
+query T nosort
+SELECT CURRENT_DATE UNION ALL SELECT 'today'
+----
+2024-07-15
+2024-07-15
+
+# clock_advance: 1721056591872000,86400000000
+query T nosort
+SELECT 'today' UNION ALL SELECT CURRENT_DATE
+----
+2024-07-15
+2024-07-15
+
+# clock_advance: 1721056591872000,86400000000
+query TT nosort
+SELECT CURRENT_DATE, (SELECT 'tomorrow'::date)
+----
+2024-07-15
+2024-07-16
+
+# age(x) measures from the statement day's midnight, in the subquery as in the outer block
+# clock_advance: 1721056591872000,86400000000
+query TT nosort
+SELECT age(timestamp '2024-07-01'), (SELECT age(timestamp '2024-07-01'))
+----
+14 days
+14 days
+
+# --- DML: defaults, VALUES expressions and subqueries, RETURNING — one instant per statement -----
+statement ok
+CREATE TABLE ev (id integer PRIMARY KEY, t timestamptz DEFAULT now(), u timestamptz)
+
+# clock_advance: 1721056591872000,1000000
+query ITTTT rowsort
+INSERT INTO ev (id, u) VALUES (1, (SELECT now())), (2, now()), (3, (SELECT now())) RETURNING id, t, u, now(), (SELECT now())
+----
+1
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+2
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+3
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+
+# clock_advance: 1721056591872000,1000000
+query ITTT rowsort
+INSERT INTO ev (id, u) SELECT g, (SELECT now()) FROM generate_series(4, 6) AS s(g) RETURNING id, t, u, now()
+----
+4
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+5
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+6
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+
+# the stored values: one distinct instant per column across both statements
+query IIB nosort
+SELECT count(DISTINCT t), count(DISTINCT u), min(t) = timestamptz '2024-07-15 15:16:31.872+00' FROM ev
+----
+1
+1
+true
+
+# clock_advance: 1721056591872000,1000000
+query ITT rowsort
+UPDATE ev SET u = now() WHERE id <= 3 RETURNING id, u, (SELECT now())
+----
+1
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+2
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+3
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+
+# SET … = DEFAULT evaluates the column default on the same clock too
+# clock_advance: 1721056591872000,1000000
+query ITTT nosort
+UPDATE ev SET u = (SELECT now()), t = DEFAULT WHERE id = 4 RETURNING id, t, u, now()
+----
+4
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+
+# ON CONFLICT: the inserted row's default and the DO UPDATE assignments share the clock
+# clock_advance: 1721056591872000,1000000
+query ITT rowsort
+INSERT INTO ev (id, u) VALUES (1, now()), (7, now()) ON CONFLICT (id) DO UPDATE SET u = now(), t = (SELECT now()) RETURNING id, t, u
+----
+1
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+7
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+
+# MERGE: a matched and a not-matched action, the inserted default, and RETURNING
+# clock_advance: 1721056591872000,1000000
+query TITTT rowsort
+MERGE INTO ev USING (VALUES (1), (8)) AS s(id) ON ev.id = s.id WHEN MATCHED THEN UPDATE SET u = now() WHEN NOT MATCHED THEN INSERT (id, u) VALUES (s.id, (SELECT now())) RETURNING merge_action(), ev.id, ev.t, ev.u, now()
+----
+INSERT
+8
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+UPDATE
+1
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+
+# clock_advance: 1721056591872000,1000000
+query ITT rowsort
+DELETE FROM ev WHERE id >= 7 RETURNING id, (SELECT now()), now()
+----
+7
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+8
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+
+# the WHERE's subquery and the stored instants agree, so every remaining row goes
+# clock_advance: 1721056591872000,1000000
+query I rowsort
+DELETE FROM ev WHERE u = (SELECT now()) AND t = now() RETURNING id
+----
+1
+2
+3
+4
+5
+6
+
+# --- date defaults and the date consumers in RETURNING, under a one-day step ---------------------
+statement ok
+CREATE TABLE dv (id integer PRIMARY KEY, a date DEFAULT 'today', b date DEFAULT CURRENT_DATE)
+
+# clock_advance: 1721056591872000,86400000000
+query ITTTT rowsort
+INSERT INTO dv (id) VALUES (1), (2), (3) RETURNING id, a, b, CURRENT_DATE, (SELECT 'today'::date)
+----
+1
+2024-07-15
+2024-07-15
+2024-07-15
+2024-07-15
+2
+2024-07-15
+2024-07-15
+2024-07-15
+2024-07-15
+3
+2024-07-15
+2024-07-15
+2024-07-15
+2024-07-15
+
+# --- DDL: a statement's per-row work shares its one clock ----------------------------------------
+statement ok
+CREATE TABLE dd (id integer PRIMARY KEY, s text)
+
+statement ok
+INSERT INTO dd VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')
+
+# an ADD COLUMN default backfilled over every existing row: one instant
+# clock_advance: 1721056591872000,1000000
+statement ok
+ALTER TABLE dd ADD COLUMN t timestamptz DEFAULT now()
+
+query IB nosort
+SELECT count(DISTINCT t), min(t) = timestamptz '2024-07-15 15:16:31.872+00' FROM dd
+----
+1
+true
+
+# the VOLATILE contrast: clock_timestamp() reads once per backfilled row, in row order
+# clock_advance: 1721056591872000,1000000
+statement ok
+ALTER TABLE dd ADD COLUMN c timestamptz DEFAULT clock_timestamp()
+
+query IT nosort
+SELECT id, c FROM dd ORDER BY id
+----
+1
+2024-07-15 15:16:31.872+00
+2
+2024-07-15 15:16:32.872+00
+3
+2024-07-15 15:16:33.872+00
+4
+2024-07-15 15:16:34.872+00
+
+# a USING rewrite over every row
+# clock_advance: 1721056591872000,1000000
+statement ok
+ALTER TABLE dd ALTER COLUMN s TYPE timestamptz USING now()
+
+query IB nosort
+SELECT count(DISTINCT s), min(s) = timestamptz '2024-07-15 15:16:31.872+00' FROM dd
+----
+1
+true
+
+# a CHECK validated over every row sees one now() (the stored `t` is `start`)
+# clock_advance: 1721056591872000,1000000
+statement ok
+ALTER TABLE dd ADD CONSTRAINT dd_t_now CHECK (t = now())
+
+# a domain CHECK: per-row enforcement in one INSERT, then validation over the stored values
+statement ok
+CREATE DOMAIN stmt_instant AS timestamptz
+
+statement ok
+CREATE TABLE dom (id integer PRIMARY KEY, v stmt_instant)
+
+statement ok
+ALTER DOMAIN stmt_instant ADD CONSTRAINT stmt_instant_now CHECK (VALUE = now())
+
+# clock_advance: 1721056591872000,1000000
+statement ok
+INSERT INTO dom VALUES (1, now()), (2, (SELECT now())), (3, now())
+
+statement ok
+ALTER DOMAIN stmt_instant DROP CONSTRAINT stmt_instant_now
+
+# clock_advance: 1721056591872000,1000000
+statement ok
+ALTER DOMAIN stmt_instant ADD CONSTRAINT stmt_instant_now CHECK (VALUE = now())
+
+# --- uuidv7: the counter runs across the whole statement in evaluation order ---------------------
+# two scalar subqueries: counter 0, then 1 (rand_a = 7000, 7001) — not 0 twice
+# seed: 1
+# clock: 1721056591872000
+query TT nosort
+SELECT (SELECT uuidv7()), (SELECT uuidv7())
+----
+0190b6f7-8000-7000-910a-2dec89025cc1
+0190b6f7-8000-7001-beeb-8da1658eec67
+
+# seed: 1
+# clock: 1721056591872000
+query B nosort
+SELECT (SELECT uuidv7()) < (SELECT uuidv7())
+----
+true
+
+# across UNION ALL arms, ordered by arm
+# seed: 1
+# clock: 1721056591872000
+query IT nosort
+SELECT 1 AS arm, uuidv7() UNION ALL SELECT 2, uuidv7() ORDER BY 1
+----
+1
+0190b6f7-8000-7000-910a-2dec89025cc1
+2
+0190b6f7-8000-7001-beeb-8da1658eec67
+
+# across the re-executions of a correlated subquery
+# seed: 1
+# clock: 1721056591872000
+query IT nosort
+SELECT g, (SELECT uuidv7() WHERE g > 0) FROM generate_series(1, 3) AS s(g) ORDER BY g
+----
+1
+0190b6f7-8000-7000-910a-2dec89025cc1
+2
+0190b6f7-8000-7001-beeb-8da1658eec67
+3
+0190b6f7-8000-7002-b893-a2eefb32555e

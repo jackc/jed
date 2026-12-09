@@ -1,43 +1,99 @@
-# Stored generated columns where jed deliberately differs from PostgreSQL 18
-# (spec/design/generated-columns.md §9): no VIRTUAL generated columns, and the bare form (neither
-# STORED nor VIRTUAL, which PostgreSQL 18 makes VIRTUAL) is rejected rather than read as STORED;
-# SET EXPRESSION and ALTER TYPE of a generated column, a timezone-data-dependent expression, and an
-# ADD COLUMN generation expression over a column added by the same statement are 0A000 this slice.
-# Not oracle-checked.
-# requires: ddl.generated_column, ddl.alter_table, ddl.create_table, dml.insert, query.select, types.i32, types.i64, types.text, types.timestamp, types.timestamptz
+# Generated columns where jed deliberately differs from PostgreSQL 18
+# (spec/design/generated-columns.md §12): a timezone-data-dependent expression is 0A000; a virtual
+# column read on an outer join's NULL-extendable side with no NOT NULL column to test and an
+# expression that is not null-propagating is 0A000; a USING / NATURAL join on a virtual column is
+# 0A000; SET EXPRESSION on a stored column a foreign key references is 0A000; and a virtual column's
+# ALTER TYPE never checks rows beyond NOT NULL and the CHECKs. Not oracle-checked.
+# requires: ddl.generated_column, ddl.generated_column_virtual, ddl.alter_table, ddl.create_table, ddl.primary_key, ddl.unique, ddl.foreign_key, dml.insert, dml.insert_column_list, query.select, query.order_by, query.join_left, query.join_using, query.join_natural, types.i16, types.i32, types.i64, types.text, types.timestamp, types.timestamptz
 
-statement error 0A000
-CREATE TABLE v (a i32, b i32 GENERATED ALWAYS AS (a) VIRTUAL)
-
-statement error 0A000
-CREATE TABLE v (a i32, b i32 GENERATED ALWAYS AS (a))
-
-statement ok
-CREATE TABLE v (a i32)
-
-statement error 0A000
-ALTER TABLE v ADD COLUMN b i32 GENERATED ALWAYS AS (a) VIRTUAL
-
-statement ok
-CREATE TABLE s (a i32, b i32 GENERATED ALWAYS AS (a + 1) STORED)
-
-statement error 0A000
-ALTER TABLE s ALTER COLUMN b SET EXPRESSION AS (a + 2)
-
-statement error 0A000
-ALTER TABLE s ALTER COLUMN b TYPE i64
-
-# a nonconstant zone would pin the whole loaded zone set — 0A000 this slice
+# a nonconstant zone would pin the whole loaded zone set — 0A000 this slice, for either kind
 statement error 0A000
 CREATE TABLE tz (t timestamp, z text, u timestamptz GENERATED ALWAYS AS (t AT TIME ZONE z) STORED)
 
+statement error 0A000
+CREATE TABLE tz (t timestamp, z text, u timestamptz GENERATED ALWAYS AS (t AT TIME ZONE z))
+
 # UTC has no timezone-data dependency and is admitted
 statement ok
-CREATE TABLE tz (t timestamp, u timestamptz GENERATED ALWAYS AS (t AT TIME ZONE 'UTC') STORED)
+CREATE TABLE tz (t timestamp, u timestamptz GENERATED ALWAYS AS (t AT TIME ZONE 'UTC') STORED, v timestamptz GENERATED ALWAYS AS (t AT TIME ZONE 'UTC'))
 
-# an ADD COLUMN generation expression may not read a column added by the same statement
-statement error 0A000
-ALTER TABLE s ADD COLUMN c i32, ADD COLUMN d i32 GENERATED ALWAYS AS (c) STORED
+# --- a virtual column on a NULL-extendable relation -----------------------------------------------
 
 statement ok
-ALTER TABLE s ADD COLUMN c i32, ADD COLUMN d i32 GENERATED ALWAYS AS (a * 10) STORED
+CREATE TABLE w (x i32)
+
+statement ok
+INSERT INTO w VALUES (1), (2)
+
+# no NOT NULL column to tell a NULL-extended row from a real one
+statement ok
+CREATE TABLE nk (k i32, a i32, p i32 GENERATED ALWAYS AS (a + 1), q i32 GENERATED ALWAYS AS (coalesce(a, 5)))
+
+statement ok
+INSERT INTO nk (k, a) VALUES (1, NULL)
+
+# a null-propagating expression needs no test
+query II nosort
+SELECT w.x, nk.p FROM w LEFT JOIN nk ON nk.k = w.x ORDER BY w.x
+----
+1
+NULL
+2
+NULL
+
+statement error 0A000
+SELECT w.x, nk.q FROM w LEFT JOIN nk ON nk.k = w.x ORDER BY w.x
+
+# below the join it is an ordinary read
+query I nosort
+SELECT q FROM nk
+----
+5
+
+query II nosort
+SELECT w.x, s.q FROM w LEFT JOIN (SELECT k, q FROM nk) AS s ON s.k = w.x ORDER BY w.x
+----
+1
+5
+2
+NULL
+
+# --- a USING / NATURAL join on a virtual column ---------------------------------------------------
+
+statement ok
+CREATE TABLE j1 (a i32, v i32 GENERATED ALWAYS AS (a * 2))
+
+statement ok
+CREATE TABLE j2 (v i32)
+
+statement error 0A000
+SELECT * FROM j1 JOIN j2 USING (v)
+
+statement error 0A000
+SELECT * FROM j1 NATURAL JOIN j2
+
+# --- SET EXPRESSION on a column a foreign key references ------------------------------------------
+
+statement ok
+CREATE TABLE fp (a i32, s i32 GENERATED ALWAYS AS (a) STORED UNIQUE)
+
+statement ok
+CREATE TABLE fc (r i32 REFERENCES fp (s))
+
+statement error 0A000
+ALTER TABLE fp ALTER COLUMN s SET EXPRESSION AS (a + 1)
+
+# --- ALTER TYPE of a virtual column checks no rows without NOT NULL / CHECK ------------------------
+
+statement ok
+CREATE TABLE vt (a i32, v i32 GENERATED ALWAYS AS (a * 1000))
+
+statement ok
+INSERT INTO vt (a) VALUES (100)
+
+# PostgreSQL rewrites here and raises 22003; jed changes only the catalog
+statement ok
+ALTER TABLE vt ALTER COLUMN v TYPE i16
+
+statement error 22003
+SELECT v FROM vt

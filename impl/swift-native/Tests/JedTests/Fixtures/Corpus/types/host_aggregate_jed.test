@@ -1,0 +1,379 @@
+# Host aggregates (spec/design/extensibility.md §4.2.3, layout-classes.md §13.6 step 6b), through the
+# `layouts` test extension's six aggregates (host-types.md §11.1): ord_sum (no initial state, so the
+# first value is the state), sum(ord32) (a built-in name overloaded, initial #0), lane_sumsq and
+# hex_xor (lane steps over int64 and bytes(8) lanes, the latter with no initial state), label_join
+# (a final function, order-dependent) and sum_until_neg (a step returning NULL). The folding rules are
+# PostgreSQL's for CREATE AGGREGATE with a strict transition function, oracle-checked with SQL
+# aggregates of the same shapes: a NULL argument is skipped, no initial state takes the first value, a
+# NULL state stays NULL, and an empty group ends in final(initial), the initial state, or NULL — in a
+# plain and grouped query, under FILTER, DISTINCT, an in-aggregate ORDER BY, HAVING, ROLLUP and as a
+# window aggregate. jed-only (the extension has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.types, host.lane_kernels, host.aggregates, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.order_by, query.group_by, query.aggregates, query.explain, cast.explicit, cast.string_literal, types.i32, types.i64, resource.cost_metering
+# load-extension: layouts
+
+# g groups 1: {1, 2, 3, 7}, 2: {4, 5, 8}, 3: {6}. o, p and v carry the same numbers; row 8 repeats
+# row 5's numbers, h and l repeat rows 1's and 5's, for DISTINCT.
+statement ok
+CREATE TABLE ha (id i32 PRIMARY KEY, g i32, o ord64, p ord32, v i64, h hex8, l label)
+
+statement ok
+INSERT INTO ha VALUES
+  (1, 1, '#5', '#5', 5, '0102030405060708', 'b'),
+  (2, 1, NULL, NULL, NULL, NULL, 'a'),
+  (3, 1, '#7', '#7', 7, 'ff00ff00ff00ff00', NULL),
+  (4, 2, '#-1', '#-1', -1, '0000000000000001', 'c'),
+  (5, 2, '#3', '#3', 3, NULL, 'd'),
+  (6, 3, NULL, NULL, NULL, NULL, NULL),
+  (7, 1, '#2', '#2', 2, '1111111111111111', 'e'),
+  (8, 2, '#3', '#3', 3, '0102030405060708', 'd')
+
+# ---- plain ------------------------------------------------------------------------------------------
+
+# 5 + 7 - 1 + 3 + 2 + 3; the squares 25 + 49 + 1 + 9 + 4 + 9; the XOR of the five non-NULL h; the -1
+# turns sum_until_neg NULL for good.
+query TTITTI nosort
+SELECT ord_sum(o), sum(p), lane_sumsq(v), hex_xor(h), label_join(l ORDER BY l), sum_until_neg(v) FROM ha
+----
+#19
+#19
+97
+ee11ee11ee11ee10
+[a,b,c,d,d,e]
+NULL
+
+# sum(ord32) is the host aggregate; sum(i64) and sum(i32) stay the built-ins.
+query TII nosort
+SELECT sum(p), sum(v), sum(g) FROM ha
+----
+#19
+19
+13
+
+# ---- GROUP BY: an all-NULL group (g 3) ends in the initial state, or NULL without one ------------------
+
+query ITTITTI nosort
+SELECT g, ord_sum(o), sum(p), lane_sumsq(v), hex_xor(h), label_join(l ORDER BY l), sum_until_neg(v) FROM ha GROUP BY g ORDER BY g
+----
+1
+#14
+#14
+78
+ef13ed15eb17e919
+[a,b,e]
+14
+2
+#5
+#5
+19
+0102030405060709
+[c,d,d]
+NULL
+3
+NULL
+#0
+0
+NULL
+[]
+0
+
+# ---- no rows: final(initial), the initial state, or NULL ----------------------------------------------
+
+query TTITTI nosort
+SELECT ord_sum(o), sum(p), lane_sumsq(v), hex_xor(h), label_join(l), sum_until_neg(v) FROM ha WHERE id > 100
+----
+NULL
+#0
+0
+NULL
+[]
+0
+
+query IT nosort
+SELECT g, ord_sum(o) FROM ha WHERE id > 100 GROUP BY g
+----
+
+# ---- FILTER, DISTINCT, an in-aggregate ORDER BY -------------------------------------------------------
+
+query TITT nosort
+SELECT ord_sum(o) FILTER (WHERE g = 1), lane_sumsq(v) FILTER (WHERE v > 2), label_join(l ORDER BY l) FILTER (WHERE g <> 1), hex_xor(h) FILTER (WHERE g = 3) FROM ha
+----
+#14
+92
+[c,d,d]
+NULL
+
+query TITT nosort
+SELECT ord_sum(DISTINCT o), lane_sumsq(DISTINCT v), hex_xor(DISTINCT h), label_join(DISTINCT l ORDER BY l) FROM ha
+----
+#16
+88
+ef13ed15eb17e918
+[a,b,c,d,e]
+
+# The fold order is the in-aggregate ORDER BY's.
+query TTT nosort
+SELECT label_join(l ORDER BY id), label_join(l ORDER BY l DESC), label_join(l ORDER BY g, l DESC) FROM ha
+----
+[b,a,c,d,e,d]
+[e,d,d,c,b,a]
+[e,b,a,d,d,c]
+
+# ---- HAVING, ROLLUP -----------------------------------------------------------------------------------
+
+query IT nosort
+SELECT g, ord_sum(o) FROM ha GROUP BY g HAVING lane_sumsq(v) > 15 ORDER BY g
+----
+1
+#14
+2
+#5
+
+query I nosort
+SELECT g FROM ha GROUP BY g HAVING sum_until_neg(v) IS NULL
+----
+2
+
+query ITI nosort
+SELECT g, ord_sum(o), lane_sumsq(v) FROM ha GROUP BY ROLLUP (g) ORDER BY g
+----
+1
+#14
+78
+2
+#5
+19
+3
+NULL
+0
+NULL
+#19
+97
+
+# ---- window aggregates --------------------------------------------------------------------------------
+
+# The default frame with ORDER BY: a running fold. The window's ORDER BY fixes label_join's order.
+query ITITT nosort
+SELECT id, ord_sum(o) OVER (ORDER BY id), sum_until_neg(v) OVER (ORDER BY id), lane_sumsq(v) OVER (ORDER BY id), label_join(l) OVER (ORDER BY id) FROM ha ORDER BY id
+----
+1
+#5
+5
+25
+[b]
+2
+#5
+5
+25
+[b,a]
+3
+#12
+12
+74
+[b,a]
+4
+#11
+NULL
+75
+[b,a,c]
+5
+#14
+NULL
+84
+[b,a,c,d]
+6
+#14
+NULL
+84
+[b,a,c,d]
+7
+#16
+NULL
+88
+[b,a,c,d,e]
+8
+#19
+NULL
+97
+[b,a,c,d,e,d]
+
+# A sliding frame: each frame is folded afresh as its start moves (no inverse), so sum_until_neg
+# recovers once the -1 has left the frame and hex_xor starts over from the frame's first value.
+query ITIIT nosort
+SELECT id, ord_sum(o) OVER w, sum_until_neg(v) OVER w, lane_sumsq(v) OVER w, hex_xor(h) OVER w FROM ha WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id
+----
+1
+#5
+5
+25
+0102030405060708
+2
+#5
+5
+25
+0102030405060708
+3
+#7
+7
+49
+ff00ff00ff00ff00
+4
+#6
+NULL
+50
+ff00ff00ff00ff01
+5
+#2
+NULL
+10
+0000000000000001
+6
+#3
+3
+9
+NULL
+7
+#2
+2
+4
+1111111111111111
+8
+#5
+5
+13
+1013121514171619
+
+query IIT nosort
+SELECT id, g, ord_sum(o) OVER (PARTITION BY g ORDER BY id) FROM ha ORDER BY id
+----
+1
+1
+#5
+2
+1
+#5
+3
+1
+#12
+4
+2
+#-1
+5
+2
+#2
+6
+3
+NULL
+7
+1
+#14
+8
+2
+#5
+
+# ---- resolution ---------------------------------------------------------------------------------------
+
+# A bare string literal reads as the argument type's input; an integer constant widens into i64.
+query TIT nosort
+SELECT ord_sum('#4'), lane_sumsq(3), sum('#6'::ord32)
+----
+#4
+9
+#6
+
+# No host aggregate takes an i64 for ord_sum (the i64 → ord64 cast is assignment, not implicit).
+statement error 42883
+SELECT ord_sum(v) FROM ha
+
+# WITHIN GROUP belongs to the ordered-set aggregates: PostgreSQL's missing overload, as for sum.
+statement error 42883
+SELECT ord_sum(o) WITHIN GROUP (ORDER BY o) FROM ha
+
+statement error 42883
+SELECT sum(v) WITHIN GROUP (ORDER BY v) FROM ha
+
+statement error 42803
+SELECT ord_sum(ord_sum(o)) FROM ha
+
+statement error 42803
+SELECT sum(lane_sumsq(v)) FROM ha
+
+statement error 42803
+SELECT id FROM ha WHERE ord_sum(o) > '#0'
+
+# A host aggregate in a CHECK is the built-in aggregate's error.
+statement error 42803 aggregate functions are not allowed in check constraints
+CREATE TABLE hc (x ord64 CHECK (ord_sum(x) > '#0'))
+
+statement error 42803 aggregate functions are not allowed in check constraints
+CREATE TABLE hc (x i64 CHECK (sum(x) > 0))
+
+# DISTINCT stays aggregate-only: on a host scalar function it is 42809.
+statement error 42809
+SELECT ord_value(DISTINCT o) FROM ha
+
+# ---- errors from the step ----------------------------------------------------------------------------
+
+# The first two rows fold to the i64 maximum; the third overflows.
+query T nosort
+SELECT ord_sum(x) FROM (VALUES ('#9223372036854775800'::ord64), ('#7'::ord64)) AS t(x)
+----
+#9223372036854775807
+
+statement error 22003 ord64 out of range
+SELECT ord_sum(x) FROM (VALUES ('#9223372036854775800'::ord64), ('#7'::ord64), ('#1'::ord64)) AS t(x)
+
+# 3037000500² is past the i64 maximum: the lane step fails at its row.
+statement error 22003 lane_sumsq out of range
+SELECT lane_sumsq(x) FROM (VALUES (1::i64), (3037000500::i64)) AS t(x)
+
+# ---- cost: the declared cost (1) per stepped row -------------------------------------------------------
+
+# count(v) is the baseline: the scan and one aggregate_accumulate per row.
+# cost: 18
+query I nosort
+SELECT count(v) FROM ha
+----
+6
+
+# lane_sumsq has an initial state, so each of the six non-NULL rows steps: 6 more.
+# cost: 24
+query I nosort
+SELECT lane_sumsq(v) FROM ha
+----
+97
+
+# ord_sum adopts the first value without a step: 5 more.
+# cost: 23
+query T nosort
+SELECT ord_sum(o) FROM ha
+----
+#19
+
+# sum_until_neg steps 5, 7 and -1, then holds NULL without stepping: 3 more.
+# cost: 21
+query I nosort
+SELECT sum_until_neg(v) FROM ha
+----
+NULL
+
+# ---- EXPLAIN: a host aggregate renders as a built-in aggregate does -------------------------------------
+
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT g, ord_sum(o) FROM ha GROUP BY g
+----
+0
+Aggregate
+groups=1 aggs=1
+1
+Scan ha
+Full scan; touched=2
+
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT g, count(o) FROM ha GROUP BY g
+----
+0
+Aggregate
+groups=1 aggs=1
+1
+Scan ha
+Full scan; touched=2

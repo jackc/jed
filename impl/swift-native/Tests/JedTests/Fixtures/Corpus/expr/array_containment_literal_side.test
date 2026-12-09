@@ -1,0 +1,51 @@
+# Which operand of @> / <@ / && a bare ARRAY[…] literal adapts on (spec/design/array-functions.md
+# §10.2, a pin marked artifact). The element-type hint comes from the LEFT operand whenever it is an
+# array, and a bare ARRAY[1] is itself an array (i64[] in jed). So a right-hand literal adapts to the
+# column's element type, and a left-hand literal against a non-i64 column is 42883. PostgreSQL types
+# the literal int4[]: over an int4[] column it accepts both orders (the left-literal 42883 rows are
+# ledgered in oracle_overrides.toml), and over an int2[] column it rejects both (the right-literal
+# rows are ledgered too). Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, types.array, types.i16, types.i32, func.array, func.array_containment
+
+statement ok
+CREATE TABLE lit_side (id i32 PRIMARY KEY, xs i32[], ss i16[])
+
+statement ok
+INSERT INTO lit_side VALUES (1, ARRAY[1,2], ARRAY[1,2])
+
+# --- a right-hand literal adapts to the left column's element type --------------------------------
+query BBB nosort
+SELECT xs @> ARRAY[1], xs <@ ARRAY[1,2,3], xs && ARRAY[2] FROM lit_side
+----
+true
+true
+true
+
+# PostgreSQL: smallint[] @> integer[] does not exist (42883); jed adapts the literal to i16[].
+query BBB nosort
+SELECT ss @> ARRAY[1], ss <@ ARRAY[1,2,3], ss && ARRAY[2] FROM lit_side
+----
+true
+true
+true
+
+# --- a left-hand literal does not adapt: i64[] against i32[] / i16[] -------------------------------
+# PostgreSQL accepts the i32[] forms (int4[] on both sides) and rejects the i16[] forms (42883).
+statement error 42883
+SELECT ARRAY[1] <@ xs FROM lit_side
+
+statement error 42883
+SELECT ARRAY[1,2,3] @> xs FROM lit_side
+
+statement error 42883
+SELECT ARRAY[2] && xs FROM lit_side
+
+statement error 42883
+SELECT ARRAY[1] <@ ss FROM lit_side
+
+# --- a typed left operand needs no adaptation ------------------------------------------------------
+query BB nosort
+SELECT ARRAY[1]::i32[] <@ xs, ARRAY[2]::i32[] && xs FROM lit_side
+----
+true
+true

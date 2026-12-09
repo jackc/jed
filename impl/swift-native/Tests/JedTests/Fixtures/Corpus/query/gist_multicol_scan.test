@@ -1,0 +1,160 @@
+# Multi-column GiST indexes serving reads (spec/design/gist.md §5.2): `CREATE INDEX … USING gist
+# (a, b)` keeps one bound component per key column, and the planner descends it when the WHERE
+# constrains EVERY key column with an accelerable conjunct (`&&` / `@>` against a constant range) —
+# the per-column conjunction. Otherwise the query takes another path. Either way the rows are the
+# full-scan answer, which this file pins (PostgreSQL agrees: the rows never depend on the index);
+# the `# cost:` lines pin which path is taken. The scalar `=` column of the booking shape, which
+# PostgreSQL serves only through btree_gist, is in gist_multicol_jed.test.
+# Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.gist_multicolumn_index, query.gist_scan, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.order_by, query.where_eq, query.logical_connectives, types.i32, types.range, func.range_constructors, func.range_operators, resource.cost_metering
+
+statement ok
+CREATE TABLE sched (id i32 PRIMARY KEY, during int4range, span int4range)
+
+statement ok
+CREATE INDEX sched_ds ON sched USING gist (during, span)
+
+statement ok
+INSERT INTO sched VALUES
+  (1, '[1,5)', '[100,200)'),
+  (2, '[3,8)', '[150,160)'),
+  (3, '[10,20)', '[100,110)'),
+  (4, '[4,6)', NULL),
+  (5, NULL, '[150,170)'),
+  (6, 'empty', '[150,155)'),
+  (7, '[2,9)', 'empty'),
+  (8, '[5,7)', '[300,400)')
+
+statement ok
+INSERT INTO sched SELECT g, int4range(g, g + 2), int4range(g * 10, g * 10 + 5) FROM generate_series(1001, 1060) g
+
+# --- every key column constrained: the multi-column index is descended -----------------------------
+# cost: 90
+query I nosort
+SELECT id FROM sched WHERE during && int4range(4,6) AND span && int4range(150,152) ORDER BY id
+----
+1
+2
+
+# conjunct order does not matter; `@>` mixes with `&&`
+query I nosort
+SELECT id FROM sched WHERE span @> int4range(152,153) AND during && int4range(1,10) ORDER BY id
+----
+1
+2
+
+query I nosort
+SELECT id FROM sched WHERE during @> int4range(4,5) AND span @> int4range(150,151) ORDER BY id
+----
+1
+2
+
+# an empty `@>` query is TRUE for every non-NULL range; the other column still narrows
+query I nosort
+SELECT id FROM sched WHERE during @> 'empty'::int4range AND span && int4range(100,105) ORDER BY id
+----
+1
+3
+
+query I nosort
+SELECT id FROM sched WHERE during @> 'empty'::int4range AND span @> 'empty'::int4range AND id < 10 ORDER BY id
+----
+1
+2
+3
+6
+7
+8
+
+# an empty `&&` query overlaps nothing
+query I nosort
+SELECT id FROM sched WHERE during && 'empty'::int4range AND span && int4range(100,200) ORDER BY id
+----
+
+# a NULL query matches nothing
+query I nosort
+SELECT id FROM sched WHERE during && NULL::int4range AND span && int4range(100,200) ORDER BY id
+----
+
+# --- one key column unconstrained: a NULL in it must still be found, so the index is not used -------
+# cost: 210
+query I nosort
+SELECT id FROM sched WHERE during && int4range(4,6) ORDER BY id
+----
+1
+2
+4
+7
+8
+
+query I nosort
+SELECT id FROM sched WHERE span && int4range(150,152) ORDER BY id
+----
+1
+2
+5
+6
+
+query I nosort
+SELECT id FROM sched WHERE (during && int4range(4,6) OR id = 0) AND span && int4range(150,152) ORDER BY id
+----
+1
+2
+
+# --- maintenance --------------------------------------------------------------------------------------
+statement ok
+UPDATE sched SET span = '[151,152)' WHERE id = 4
+
+statement ok
+UPDATE sched SET during = NULL WHERE id = 1
+
+statement ok
+DELETE FROM sched WHERE during && int4range(3,4) AND span && int4range(155,156)
+
+query I nosort
+SELECT id FROM sched WHERE during && int4range(1,10) AND span && int4range(100,200) ORDER BY id
+----
+4
+
+# an UPDATE and a DELETE bounded by the multi-column index
+statement ok
+UPDATE sched SET span = int4range(1, 2) WHERE during && int4range(1001,1003) AND span && int4range(10010,10025)
+
+query ITT nosort
+SELECT id, during, span FROM sched WHERE id BETWEEN 1000 AND 1004 ORDER BY id
+----
+1001
+[1001,1003)
+[1,2)
+1002
+[1002,1004)
+[1,2)
+1003
+[1003,1005)
+[10030,10035)
+1004
+[1004,1006)
+[10040,10045)
+
+statement ok
+DELETE FROM sched WHERE during && int4range(1003,1004) AND span && int4range(0,100000)
+
+query I nosort
+SELECT count(*) FROM sched WHERE id > 1000
+----
+58
+
+# --- a duplicate key column ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE dup (id i32 PRIMARY KEY, r int4range)
+
+statement ok
+CREATE INDEX dup_rr ON dup USING gist (r, r)
+
+statement ok
+INSERT INTO dup VALUES (1, '[1,5)'), (2, '[4,9)'), (3, NULL), (4, '[20,30)')
+
+query I nosort
+SELECT id FROM dup WHERE r && int4range(3,4) ORDER BY id
+----
+1

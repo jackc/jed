@@ -1,0 +1,70 @@
+# The conjunct order (spec/design/planner.md §3.0) is keyed on the FOLDED tree: constant folding
+# (planner.md §3.7) runs as each expression finishes resolving, before the conjuncts are sorted, so
+# a constant subtree of any admitted kind — CASE, COALESCE, GREATEST/LEAST, a cast, `%`, not only
+# literals under signs and `+ - * /` — is one leaf and counts no operator_eval (estimator.md §8.2).
+# Each guard below folds to `d <> 0` (one node), so it runs before the two-node `10 / d > 1`
+# written ahead of it, and the division never sees row 1's zero or row 4's NULL. Counted from the
+# unfolded syntax, each guard would weigh two or more, tie with or follow the division, and trap.
+# PostgreSQL folds these subtrees too (eval_const_expressions) before order_qual_clauses, so the
+# results are oracle-comparable. Verified against PostgreSQL 18. The EXPLAIN (VERBOSE) view of the
+# same orders, and a fold that fails, are in conjunct_order_folding_explain.test.
+# Format + `requires`: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.logical_connectives, query.filter_conjunct_order, query.constant_folding, query.group_by, query.having, expr.arithmetic, expr.case, expr.coalesce, expr.greatest_least, cast.explicit, error.division_by_zero, types.i32, null.three_valued, resource.cost_metering
+
+statement ok
+CREATE TABLE z (id i32 PRIMARY KEY, d i32)
+
+statement ok
+INSERT INTO z VALUES (1, 0), (2, 5), (3, 20), (4, NULL)
+
+# The baseline: the unfolded `d + 0 <> 0` weighs two, ties with the division, keeps its written
+# place second, and the division traps on row 1.
+statement error 22012
+SELECT id FROM z WHERE 10 / d > 1 AND d + 0 <> 0 ORDER BY id
+
+# COALESCE of constants folds to 0. The cost is the guard-first form's, with the folded COALESCE
+# free: 1 page + 4 rows + 4 `and` + 4 `<>` + 2 x 2 for `10 / d > 1` + 1 produced
+# (filter_conjunct_order.test's `d <> 0` form costs the same).
+# cost: 18
+query I nosort
+SELECT id FROM z WHERE 10 / d > 1 AND d <> COALESCE(0, 1) ORDER BY id
+----
+2
+
+# A searched CASE over a constant condition folds to 0.
+# cost: 18
+query I nosort
+SELECT id FROM z WHERE 10 / d > 1 AND d <> CASE WHEN 1 > 0 THEN 0 ELSE 1 END ORDER BY id
+----
+2
+
+# GREATEST of constants folds to 0.
+query I nosort
+SELECT id FROM z WHERE 10 / d > 1 AND d <> GREATEST(0, -1) ORDER BY id
+----
+2
+
+# A cast of a constant folds to 0.
+query I nosort
+SELECT id FROM z WHERE 10 / d > 1 AND d <> CAST(0 AS i32) ORDER BY id
+----
+2
+
+# `%` of constants folds to 0, like `+ - * /`.
+query I nosort
+SELECT id FROM z WHERE 10 / d > 1 AND d <> 5 % 5 ORDER BY id
+----
+2
+
+# Folding goes bottom-up through every admitted kind, however deep: the whole right operand is one
+# constant leaf.
+query I nosort
+SELECT id FROM z WHERE 10 / d > 1 AND d <> COALESCE(CASE WHEN 2 % 2 = 0 THEN GREATEST(-1, 0) END, 7) ORDER BY id
+----
+2
+
+# A HAVING sorts its folded chain the same way.
+query I nosort
+SELECT id FROM z GROUP BY id, d HAVING 10 / d > 1 AND d <> CASE WHEN 1 > 0 THEN 0 ELSE 1 END ORDER BY id
+----
+2

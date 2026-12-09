@@ -4,11 +4,10 @@
 #   - UPDATE validates exclusions against the statement's END STATE (the documented UNIQUE end-state
 #     divergence, constraints.md §6.5): a value shift or swap that PostgreSQL's per-row check rejects
 #     succeeds here when the end state is valid.
-#   - EXCLUDE on a temporary table is 0A000 for either method (gist.md §11).
 #   - USING gin is 0A000 and an unknown access method 42704, worded as jed's CREATE INDEX does.
 #   - A GiST exclusion keeps its repeated-column narrowing (42701); a btree one accepts it, as PG does.
 # Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.exclusion_constraint, ddl.exclusion_btree, ddl.exclusion_partial, ddl.temp_table, dml.insert, dml.insert_multi_row, dml.update, query.select, query.order_by, types.i32, types.range, types.array, expr.case, types.boolean, types.boolean_storable
+# requires: ddl.create_table, ddl.primary_key, ddl.exclusion_constraint, ddl.exclusion_btree, ddl.exclusion_partial, dml.insert, dml.insert_multi_row, dml.update, query.select, query.order_by, types.i32, types.range, types.array, expr.case, types.boolean, types.boolean_storable
 
 # --- end-state UPDATE over a btree exclusion -------------------------------------------------------------
 statement ok
@@ -57,9 +56,6 @@ false
 true
 
 # --- narrowings ------------------------------------------------------------------------------------------
-statement error 0A000
-CREATE TEMP TABLE tmp (id i32 PRIMARY KEY, a i32, EXCLUDE (a WITH =))
-
 statement error 0A000
 CREATE TABLE g (id i32 PRIMARY KEY, a i32[], EXCLUDE USING gin (a WITH =))
 

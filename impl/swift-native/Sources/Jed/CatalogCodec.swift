@@ -42,80 +42,45 @@ internal enum CatalogCodec {
         guard index != 0 || tag.allSatisfy({ $0 == 0 }) else { throw JedError.corruption("nonzero tag on absent catalog root") }
         return PageReference(index, tag: tag)
     }
-    private static func scalar(_ code: UInt8) throws -> ScalarType {
-        guard let type = ScalarType(rawValue: code) else { throw JedError.corruption("invalid scalar type code") }
-        return type
-    }
-    private static func typeTail(_ type: CatalogType, _ w: inout ByteWriter) throws {
+    /// The rest of a type reference after its code (format.md *Type reference*, v74).
+    private static func typeRest(_ use: CatalogTypeUse, _ type: CatalogType, _ dir: TypeDirectory, _ w: inout ByteWriter) throws {
         switch type {
-        case .scalar: break
+        case .scalar(let scalar): w.u16(try dir.rank(scalar)); w.i32(use.packedTypmod)
         case .composite(let name): try short(name, &w)
         case .array(let element):
             guard element.code != 15, element.code != 17 else { throw JedError.corruption("invalid array element descriptor") }
-            w.u8(element.code); try typeTail(element, &w)
-        case .range(let type):
-            _ = try ValueCodec.rangeElement(.scalar(type)); w.u8(type.rawValue)
+            w.u8(element.code); try typeRest(use, element, dir, &w)
+        case .range(let scalar):
+            _ = try ValueCodec.rangeElement(.scalar(scalar)); w.u8(26); w.u16(try dir.rank(scalar)); w.i32(-1)
         }
     }
-    private static func typeTail(_ code: UInt8, _ r: inout ByteReader) throws -> CatalogType {
+    private static func typeRest(_ code: UInt8, _ use: inout CatalogTypeUse, _ dir: TypeDirectory, _ r: inout ByteReader) throws -> CatalogType {
         switch code {
+        case 26:
+            let scalar = try dir.scalar(at: r.u16()), typmod = try r.i32()
+            use.type = .scalar(scalar)
+            try use.unpackTypmod(typmod)
+            return .scalar(scalar)
         case 14: return .composite(try short(&r))
         case 15:
             let code = try r.u8()
-            guard code != 15, code != 17 else { throw JedError.corruption("invalid array element descriptor") }
-            return .array(try typeTail(code, &r))
+            guard code == 26 || code == 14 else { throw JedError.corruption("invalid array element descriptor") }
+            let element = try typeRest(code, &use, dir, &r)
+            return .array(element)
         case 17:
-            let type = try scalar(r.u8())
-            guard [ScalarType.i32, .i64, .decimal, .timestamp, .timestamptz, .date].contains(type) else {
+            guard try r.u8() == 26 else { throw JedError.corruption("invalid range element descriptor") }
+            let type = try dir.scalar(at: r.u16())
+            guard try r.i32() == -1, [ScalarType.i32, .i64, .decimal, .timestamp, .timestamptz, .date].contains(type) else {
                 throw JedError.corruption("invalid range element descriptor")
             }
             return .range(type)
-        default: return .scalar(try scalar(code))
+        default: throw JedError.corruption("invalid type reference code")
         }
     }
-    private static func typmod(_ type: CatalogTypeUse, _ w: inout ByteWriter) throws {
-        switch type.type {
-        case .scalar(.decimal): w.u16(UInt16(type.decimal?.precision ?? 0)); w.u16(UInt16(type.decimal?.scale ?? 0))
-        case .scalar(.text):
-            guard (0...10_485_760).contains(type.textLimit ?? 0) else { throw JedError.corruption("invalid varchar limit") }
-            w.u32(UInt32(type.textLimit ?? 0))
-        case .scalar(.timestamp), .scalar(.timestamptz): w.u8(type.temporal?.precision ?? 255)
-        case .scalar(.interval): w.u8(type.temporal?.fields ?? 0); w.u8(type.temporal?.precision ?? 255)
-        default: break
-        }
-    }
-    private static func typmod(_ type: inout CatalogTypeUse, _ r: inout ByteReader) throws {
-        switch type.type {
-        case .scalar(.decimal):
-            let precision = Int(try r.u16()), scale = Int(try r.u16())
-            if precision == 0 {
-                guard scale == 0 else { throw JedError.corruption("unconstrained decimal has a scale") }
-            } else {
-                do { type.decimal = try DecimalTypmod(precision: precision, scale: scale) }
-                catch { throw JedError.corruption("invalid decimal typmod") }
-            }
-        case .scalar(.text):
-            let limit = Int(try r.u32())
-            guard limit <= 10_485_760 else { throw JedError.corruption("invalid varchar limit") }
-            if limit != 0 { type.textLimit = limit }
-        case .scalar(.timestamp), .scalar(.timestamptz):
-            let precision = try r.u8()
-            guard precision == 255 || precision <= 6 else { throw JedError.corruption("invalid timestamp precision") }
-            if precision != 255 { type.temporal = try TemporalTypmod(precision: precision) }
-        case .scalar(.interval):
-            let fields = try r.u8(), precision = try r.u8()
-            guard fields <= 13, precision == 255 || precision <= 6,
-                  precision == 255 || DateTimeUnits.leastField(fields) == "second" else {
-                throw JedError.corruption("invalid interval typmod")
-            }
-            if fields != 0 || precision != 255 { type.temporal = try TemporalTypmod(fields: fields, precision: precision == 255 ? nil : precision) }
-        default: break
-        }
-    }
-    private static func column(_ column: CatalogColumn, field: Bool, _ w: inout ByteWriter) throws {
+    private static func column(_ column: CatalogColumn, field: Bool, _ dir: TypeDirectory, _ w: inout ByteWriter) throws {
         try short(column.name, &w); w.u8(column.type.type.code)
         var flags: UInt8 = column.notNull ? (field ? 1 : 2) : 0
-        if field { try typeTail(column.type.type, &w) }
+        if field { try typeRest(column.type, column.type.type, dir, &w) }
         else {
             switch column.defaultValue {
             case .constant: flags |= 4
@@ -129,8 +94,7 @@ internal enum CatalogCodec {
             if column.generated != nil { flags |= 8 | 128 }
         }
         w.u8(flags)
-        if !field { try typeTail(column.type.type, &w) }
-        try typmod(column.type, &w)
+        if !field { try typeRest(column.type, column.type.type, dir, &w) }
         if !field {
             if let generated = column.generated { try short(generated.text, &w) }
             else {
@@ -143,13 +107,13 @@ internal enum CatalogCodec {
             if let collation = column.type.collation { try short(collation, &w) }
         }
     }
-    private static func column(_ r: inout ByteReader, field: Bool) throws -> CatalogColumn {
+    private static func column(_ r: inout ByteReader, field: Bool, _ dir: TypeDirectory) throws -> CatalogColumn {
         let name = try short(&r), code = try r.u8()
+        var type = CatalogTypeUse(.scalar(.i64))
         let raw: CatalogType, flags: UInt8
-        if field { raw = try typeTail(code, &r); flags = try r.u8() }
-        else { flags = try r.u8(); raw = try typeTail(code, &r) }
-        var type = CatalogTypeUse(raw)
-        try typmod(&type, &r)
+        if field { raw = try typeRest(code, &type, dir, &r); flags = try r.u8() }
+        else { flags = try r.u8(); raw = try typeRest(code, &type, dir, &r) }
+        type.type = raw
         var column = CatalogColumn(name: name, type: type, notNull: flags & (field ? 1 : 2) != 0)
         if field {
             guard flags & ~1 == 0 else { throw JedError.corruption("invalid composite field flags") }
@@ -187,30 +151,43 @@ internal enum CatalogCodec {
         if flags & 64 != 0 { column.type.collation = try short(&r) }
         return column
     }
-    private static func hosts(_ values: [CatalogHostDependency], _ w: inout ByteWriter) throws {
+    /// v74 order: by name, then the argument types' names one by one, a
+    /// list before every list it is a prefix of.
+    static func hostOrder(_ a: CatalogHostDependency, _ b: CatalogHostDependency) -> Bool {
+        if a.name != b.name { return a.name < b.name }
+        let left = a.arguments.map { Array($0.name.utf8) }, right = b.arguments.map { Array($0.name.utf8) }
+        return left.lexicographicallyPrecedes(right) { $0.lexicographicallyPrecedes($1) }
+    }
+    private static func hosts(_ values: [CatalogHostDependency], _ dir: TypeDirectory, _ w: inout ByteWriter) throws {
         try count(values.count, &w)
-        for value in values {
+        for value in values.sorted(by: hostOrder) {
             try short(value.name, &w); try count(value.arguments.count, &w)
-            for argument in value.arguments { w.u8(argument.rawValue) }
-            w.u8(value.result.rawValue); try short(value.component, &w); w.u32(value.version)
+            for argument in value.arguments { w.u8(26); w.u16(try dir.rank(argument)); w.i32(-1) }
+            w.u8(26); w.u16(try dir.rank(value.result)); w.i32(-1)
+            try short(value.component, &w); w.u32(value.version)
         }
     }
-    private static func hosts(_ r: inout ByteReader) throws -> [CatalogHostDependency] {
+    private static func signatureType(_ dir: TypeDirectory, _ r: inout ByteReader) throws -> ScalarType {
+        guard try r.u8() == 26 else { throw JedError.corruption("invalid host dependency type reference") }
+        let type = try dir.scalar(at: r.u16())
+        guard try r.i32() == -1 else { throw JedError.corruption("a typmod in a host function signature") }
+        return type
+    }
+    private static func hosts(_ r: inout ByteReader, _ dir: TypeDirectory) throws -> [CatalogHostDependency] {
         var output: [CatalogHostDependency] = []
         let count = Int(try r.u16())
         guard count > 0 else { throw JedError.corruption("empty host dependency list") }
         for _ in 0..<count {
             let name = try short(&r), arity = Int(try r.u16())
             var arguments: [ScalarType] = []
-            for _ in 0..<arity { arguments.append(try scalar(r.u8())) }
-            let result = try scalar(r.u8()), component = try short(&r), version = try r.u32()
+            for _ in 0..<arity { arguments.append(try signatureType(dir, &r)) }
+            let result = try signatureType(dir, &r), component = try short(&r), version = try r.u32()
             guard !name.utf8.isEmpty, !component.utf8.isEmpty else { throw JedError.corruption("empty host dependency identity") }
+            let value = CatalogHostDependency(name: name, arguments: arguments, result: result, component: component, version: version)
             if let previous = output.last {
-                guard previous.name < name || (previous.name == name && previous.arguments.map(\.rawValue).lexicographicallyPrecedes(arguments.map(\.rawValue))) else {
-                    throw JedError.corruption("host dependencies are not uniquely ordered")
-                }
+                guard hostOrder(previous, value) else { throw JedError.corruption("host dependencies are not uniquely ordered") }
             }
-            output.append(CatalogHostDependency(name: name, arguments: arguments, result: result, component: component, version: version))
+            output.append(value)
         }
         return output
     }
@@ -227,12 +204,12 @@ internal enum CatalogCodec {
 
     /// `definition` writes a v56 table definition: no index roots and no
     /// trailing root/row count, which live in the table state entry.
-    static func encode(_ entry: CatalogEntry, encrypted: Bool, definition: Bool = false) throws -> [UInt8] {
+    static func encode(_ entry: CatalogEntry, encrypted: Bool, definition: Bool = false, directory: TypeDirectory) throws -> [UInt8] {
         var w = ByteWriter()
         switch entry {
         case .composite(let value):
             w.u8(1); try short(value.name, &w); try count(value.fields.count, &w)
-            for field in value.fields { try column(field, field: true, &w) }
+            for field in value.fields { try column(field, field: true, directory, &w) }
         case .sequence(let value):
             w.u8(2); try short(value.name, &w)
             for number in [value.increment, value.minimum, value.maximum, value.start, value.cache, value.last] { w.i64(number) }
@@ -243,11 +220,11 @@ internal enum CatalogCodec {
             for text in [value.name, value.unicode, value.cldr, value.description] { try short(text, &w) }
         case .table(let value):
             w.u8(0); try short(value.name, &w); try count(value.columns.count, &w)
-            for item in value.columns { try column(item, field: false, &w) }
+            for item in value.columns { try column(item, field: false, directory, &w) }
             try ordinals(value.primaryKey, &w); try count(value.checks.count, &w)
             for item in value.checks {
                 try short(item.name, &w); try short(item.expression.text, &w); w.u8(item.hosts.isEmpty ? 0 : 1)
-                if !item.hosts.isEmpty { try hosts(item.hosts, &w) }
+                if !item.hosts.isEmpty { try hosts(item.hosts, directory, &w) }
             }
             try count(value.indexes.count, &w)
             for item in value.indexes {
@@ -265,7 +242,7 @@ internal enum CatalogCodec {
                 w.u8(flags); w.u8(item.kind)
                 if !definition { try reference(item.root, encrypted, &w) }
                 if let predicate = item.predicate { try short(predicate.text, &w) }
-                if !item.hosts.isEmpty { try hosts(item.hosts, &w) }
+                if !item.hosts.isEmpty { try hosts(item.hosts, directory, &w) }
                 if zoneFlag {
                     w.u8(item.dynamicZones ? 1 : 0); try count(item.zones.count, &w)
                     for zone in item.zones { try short(zone.name, &w); try short(zone.version, &w); w.u32(zone.checksum) }
@@ -304,14 +281,14 @@ internal enum CatalogCodec {
         return w.bytes
     }
 
-    static func decode(_ r: inout ByteReader, encrypted: Bool, definition: Bool = false) throws -> CatalogEntry {
+    static func decode(_ r: inout ByteReader, encrypted: Bool, definition: Bool = false, directory: TypeDirectory) throws -> CatalogEntry {
         switch try r.u8() {
-        case 0: return .table(try readTable(&r, encrypted: encrypted, definition: definition))
+        case 0: return .table(try readTable(&r, encrypted: encrypted, definition: definition, directory: directory))
         case 1:
             let name = try short(&r), count = Int(try r.u16())
             guard count > 0 else { throw JedError.corruption("empty composite definition") }
             var fields: [CatalogColumn] = []
-            for _ in 0..<count { fields.append(try column(&r, field: true)) }
+            for _ in 0..<count { fields.append(try column(&r, field: true, directory)) }
             return .composite(CatalogComposite(name: name, fields: fields))
         case 2:
             let name = try short(&r), increment = try r.i64(), minimum = try r.i64(), maximum = try r.i64()
@@ -355,10 +332,10 @@ internal enum CatalogCodec {
         }
     }
 
-    private static func readTable(_ r: inout ByteReader, encrypted: Bool, definition: Bool) throws -> CatalogTable {
+    private static func readTable(_ r: inout ByteReader, encrypted: Bool, definition: Bool, directory: TypeDirectory) throws -> CatalogTable {
         let name = try short(&r), count = Int(try r.u16())
         var columns: [CatalogColumn] = []
-        for _ in 0..<count { columns.append(try column(&r, field: false)) }
+        for _ in 0..<count { columns.append(try column(&r, field: false, directory)) }
         var table = CatalogTable(name: name, columns: columns, root: PageReference(0))
         table.primaryKey = try ordinals(&r)
         guard Set(table.primaryKey).count == table.primaryKey.count, table.primaryKey.allSatisfy({ $0 < count }) else {
@@ -368,7 +345,7 @@ internal enum CatalogCodec {
         for _ in 0..<checks {
             let name = try short(&r), expression = CatalogExpression(try short(&r)), flags = try r.u8()
             guard flags <= 1 else { throw JedError.corruption("invalid check flags") }
-            table.checks.append(CatalogCheck(name: name, expression: expression, hosts: flags == 1 ? try hosts(&r) : []))
+            table.checks.append(CatalogCheck(name: name, expression: expression, hosts: flags == 1 ? try hosts(&r, directory) : []))
         }
         let indexes = Int(try r.u16())
         for _ in 0..<indexes {
@@ -392,7 +369,7 @@ internal enum CatalogCodec {
             var index = CatalogIndex(name: name, keys: elements, unique: flags & 1 != 0,
                 isConstraint: flags & 32 != 0, kind: kind, root: root)
             if flags & 2 != 0 { index.predicate = CatalogExpression(try short(&r)) }
-            if flags & 4 != 0 { index.hosts = try hosts(&r) }
+            if flags & 4 != 0 { index.hosts = try hosts(&r, directory) }
             if flags & 8 != 0 {
                 let dynamic = try r.u8(), count = Int(try r.u16())
                 guard dynamic <= 1, dynamic == 1 || count > 0 else { throw JedError.corruption("invalid timezone dependency list") }

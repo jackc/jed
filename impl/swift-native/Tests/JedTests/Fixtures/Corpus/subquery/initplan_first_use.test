@@ -1,0 +1,156 @@
+# An uncorrelated subquery (an "initplan") runs at most once per statement, on its first use
+# (grammar.md §26, cost.md §3 "Subqueries"): the first time an evaluation reaches it. One that no
+# row reaches never runs, so it raises nothing and costs nothing, as in PostgreSQL. Before this rule
+# the cores ran every uncorrelated subquery at plan setup, so each 22012 / 21000 probe below raised
+# where PostgreSQL returns rows. The one exception: a `col IN (SELECT …)` or `col = ANY (SELECT …)`
+# that the WHERE or ON reaches through AND / OR alone runs when its block is set up, because a key
+# bound may read its values. Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.where_eq, query.order_by, query.aggregates, query.group_by, query.subquery_scalar, query.subquery_exists, query.subquery_in, query.subquery_correlated, expr.case, expr.coalesce, expr.arithmetic, types.i32, resource.cost_metering, resource.cost_limit
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, z i32)
+
+statement ok
+CREATE TABLE e (id i32 PRIMARY KEY)
+
+statement ok
+CREATE TABLE multi (x i32 PRIMARY KEY)
+
+statement ok
+CREATE TABLE big (id i32 PRIMARY KEY, g i32)
+
+statement ok
+INSERT INTO t VALUES (1, 0)
+
+statement ok
+INSERT INTO multi VALUES (1), (2)
+
+statement ok
+INSERT INTO big VALUES (1, 1), (2, 1), (3, 2), (4, 2), (5, 2), (6, 3), (7, 3), (8, 3)
+
+# --- a subquery no row reaches never runs -----------------------------------------------------
+
+# no outer row
+query I nosort
+SELECT (SELECT 1 / z FROM t) FROM e
+----
+
+# no outer row reaches the WHERE (PostgreSQL raises here: it plans `id = (SELECT …)` as an
+# index-scan key, which it evaluates as the scan opens; jed takes no key bound from a scalar
+# subquery, and an override records the difference)
+query I nosort
+SELECT id FROM e WHERE id = (SELECT 1 / z FROM t)
+----
+
+# behind a CASE branch no row takes
+query I nosort
+SELECT CASE WHEN id > 100 THEN (SELECT 1 / z FROM t) END FROM t
+----
+NULL
+
+# a cardinality violation behind the same branch
+query I nosort
+SELECT CASE WHEN id > 100 THEN (SELECT x FROM multi) END FROM t
+----
+NULL
+
+# behind an OR whose left side is true (on a non-key column: PostgreSQL would turn a key OR into an
+# index scan that evaluates the subquery as it opens)
+query I nosort
+SELECT id FROM t WHERE z = 0 OR z = (SELECT 1 / z FROM t)
+----
+1
+
+# behind an AND whose left side is false
+query I nosort
+SELECT id FROM t WHERE id > 100 AND EXISTS (SELECT 1 / z FROM t)
+----
+
+# behind COALESCE with a non-NULL first argument
+query I nosort
+SELECT COALESCE(id, (SELECT 1 / z FROM t)) FROM t
+----
+1
+
+# a NOT IN is never a key bound, so it too waits for a row
+query I nosort
+SELECT id FROM e WHERE id NOT IN (SELECT 1 / z FROM t)
+----
+
+# --- errors come from the first subquery evaluation reaches -----------------------------------
+
+statement error 22012
+SELECT (SELECT 1 / z FROM t), (SELECT x FROM multi) FROM t
+
+statement error 21000
+SELECT (SELECT x FROM multi), (SELECT 1 / z FROM t) FROM t
+
+# --- cost: once when reached, nothing when not -------------------------------------------------
+
+# reached by eight rows, run once: the subquery's own cost is added a single time
+# cost: 52
+query I nosort
+SELECT sum(id + (SELECT count(*) FROM big)::i32) FROM big
+----
+100
+
+# reached by no row: only the scan and the CASE evaluations
+# cost: 34
+query I nosort
+SELECT count(CASE WHEN id > 100 THEN (SELECT count(*) FROM big) END) FROM big
+----
+0
+
+# an uncorrelated subquery inside a correlated one still runs once for the statement
+# cost: 92
+query I nosort
+SELECT sum((SELECT b.g + (SELECT count(*) FROM big)::i32 FROM big b WHERE b.id = big.id)) FROM big
+----
+81
+
+# --- DML: the same rule in a WHERE and a SET list ----------------------------------------------
+
+statement ok
+DELETE FROM t WHERE CASE WHEN id > 100 THEN z = (SELECT 1 / z FROM t) ELSE false END
+
+statement ok
+UPDATE t SET z = CASE WHEN id > 100 THEN (SELECT 1 / z FROM t) ELSE z END
+
+query II nosort
+SELECT id, z FROM t
+----
+1
+0
+
+# --- a lane attempt under a cost ceiling may run a subquery and be discarded -------------------
+# With a ceiling armed the aggregate below is an attempt on the columnar lane (cost.md §6.1), which
+# runs the subquery as its first row needs it. The capped run costs what the uncapped one does. The
+# third record's attempt fails, so it is discarded with the subquery's result, and the row path that
+# replaces it runs the subquery afresh and raises its own error.
+
+# cost: 29
+query II rowsort
+SELECT g, sum(id + (SELECT 1)) FROM big GROUP BY g
+----
+1
+5
+2
+15
+3
+24
+
+# max_cost: 100000
+# cost: 29
+query II rowsort
+SELECT g, sum(id + (SELECT 1)) FROM big GROUP BY g
+----
+1
+5
+2
+15
+3
+24
+
+# max_cost: 100000
+statement error 22012
+SELECT g, sum((SELECT 1) + 1 / (id - 1)) FROM big GROUP BY g

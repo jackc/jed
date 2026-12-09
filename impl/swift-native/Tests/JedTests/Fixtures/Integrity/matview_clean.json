@@ -1,0 +1,27 @@
+{
+  "fixture": "matview_clean.jed",
+  "runs": [
+    {
+      "level": "quick",
+      "max_findings": 100,
+      "report": {
+        "findings": [],
+        "truncated": false,
+        "skipped": [],
+        "pages": 14,
+        "rows": 80
+      }
+    },
+    {
+      "level": "full",
+      "max_findings": 100,
+      "report": {
+        "findings": [],
+        "truncated": false,
+        "skipped": [],
+        "pages": 14,
+        "rows": 80
+      }
+    }
+  ]
+}

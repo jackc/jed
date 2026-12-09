@@ -1,0 +1,133 @@
+# An uncorrelated subquery inside a GIN or GiST query operand charges the statement (cost.md
+# "Subqueries"). An UPDATE / DELETE runs the uncorrelated pass before it chooses its access path, so
+# a subquery there is a constant operand and may be the index bound's query. Extracting the query's
+# terms is unmetered (cost.md §3), but the subquery first runs there, and its cost still lands on
+# the statement. Each record costs its literal twin plus the subquery's 33. Before 2026-12-01 these
+# cost the same as the literal form, so a costly subquery escaped the meter and max_cost.
+#
+# NOT oracle-imported: the scalar GiST index needs PostgreSQL's btree_gist extension (gist.md §10),
+# and costs are jed's own. The rows are PG-clean.
+# requires: maintenance.analyze, ddl.create_table, ddl.primary_key, ddl.gin_index, ddl.gist_index, ddl.gist_scalar_index, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.set_returning, query.generate_series_numeric, query.aggregates, query.where_eq, query.comparison_order, query.gin_scan, query.gin_any_eq, query.gist_scalar_scan, query.subquery_scalar, func.array_containment, cast.explicit, expr.arithmetic, types.i32, types.array, resource.cost_metering
+
+statement ok
+CREATE TABLE g (id i32 PRIMARY KEY, n i32, tags i32[])
+
+statement ok
+INSERT INTO g SELECT CAST(s AS i32), CAST(s AS i32), ARRAY[CAST(s AS i32), CAST(s + 1 AS i32)] FROM generate_series(1, 2000) AS s
+
+statement ok
+CREATE INDEX g_tags ON g USING gin (tags)
+
+statement ok
+CREATE INDEX g_n ON g USING gist (n)
+
+statement ok
+ANALYZE g
+
+# The subquery on its own.
+# cost: 33
+query I nosort
+SELECT max(n) FROM g WHERE id <= 10
+----
+10
+
+# DML EXPLAIN marks uncorrelated subqueries as execution does before it chooses the target's
+# access path (estimator.md §9.3), without running them, so it shows the plan the statement runs: a
+# subquery operand is a constant GiST / GIN query, estimated as an unknown value. The subquery's body
+# adds its estimate once.
+query ITTII nosort
+EXPLAIN UPDATE g SET id = id WHERE n = (SELECT max(n) FROM g WHERE id <= 10)
+----
+0
+Update g
+sets=1
+10
+407
+1
+Filter
+conjuncts=1
+10
+407
+2
+Scan g
+GiST bound: using g_n; touched=2
+10
+354
+
+query ITTII nosort
+EXPLAIN DELETE FROM g WHERE tags @> ARRAY[(SELECT max(n) FROM g WHERE id <= 10)]
+----
+0
+Delete g
+-
+20
+815
+1
+Filter
+conjuncts=1
+20
+815
+2
+Scan g
+GIN bound: using g_tags; touched=1
+20
+722
+
+query ITTII nosort
+EXPLAIN UPDATE g SET id = id WHERE (SELECT max(n) FROM g WHERE id <= 10) = ANY(tags)
+----
+0
+Update g
+sets=1
+20
+795
+1
+Filter
+conjuncts=1
+20
+795
+2
+Scan g
+GIN bound: using g_tags; touched=2
+20
+722
+
+# GiST scalar `=`: the literal twin, then the subquery operand (+33). A full scan would cost
+# thousands, so both use the GiST bound.
+# cost: 58
+statement ok
+UPDATE g SET id = id WHERE n = 10
+
+# cost: 91
+statement ok
+UPDATE g SET id = id WHERE n = (SELECT max(n) FROM g WHERE id <= 10)
+
+# A ceiling between the two trips only when the subquery is charged.
+# max_cost: 90
+statement error 54P01
+UPDATE g SET id = id WHERE n = (SELECT max(n) FROM g WHERE id <= 10)
+
+# GIN `@>` with the subquery inside the operand: the literal twin folds its ARRAY to a constant, while
+# ARRAY[(SELECT …)] stays a node the residual recheck evaluates per candidate (2 rows, +2), plus 33.
+# cost: 76
+statement ok
+UPDATE g SET id = id WHERE tags @> ARRAY[10]
+
+# cost: 111
+statement ok
+UPDATE g SET id = id WHERE tags @> ARRAY[(SELECT max(n) FROM g WHERE id <= 10)]
+
+# GIN scalar `= ANY`.
+# cost: 112
+statement ok
+UPDATE g SET id = id WHERE (SELECT max(n) FROM g WHERE id <= 10) = ANY(tags)
+
+# DELETE takes the same path.
+# cost: 91
+statement ok
+DELETE FROM g WHERE n = (SELECT max(n) FROM g WHERE id <= 10)
+
+query I nosort
+SELECT count(*) FROM g WHERE n = 10
+----
+0

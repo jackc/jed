@@ -1,15 +1,16 @@
-# Current-time functions (spec/design/entropy.md §5) — now() / current_timestamp (STABLE) and
+# Current-time functions (spec/design/entropy.md §1) — now() / current_timestamp (STABLE) and
 # clock_timestamp() (VOLATILE), on the host-injected clock seam. The `# clock:` directive pins a
-# FIXED statement clock; `# clock_advance: start,step` injects an ADVANCING clock (one increment per
+# FIXED clock; `# clock_advance: start,step` injects an ADVANCING clock (one increment per
 # read, in expression-evaluation order) so clock_timestamp()'s per-call reads are deterministic and
-# distinguishable from the statement-stable now() — byte-identical across Rust/Go/TS, EXACT
+# distinguishable from the transaction-stable now() — byte-identical across Rust/Go/TS, EXACT
 # assertions. NOT oracle-imported (PG's wall clock differs); expected values come from the injected
-# clock. now() reads the clock ONCE per statement and reuses it; clock_timestamp() reads on every
-# call. current_timestamp is the bare-keyword SQL-standard spelling, pure parser sugar for now()
+# clock. now() reads the clock ONCE per transaction (here each autocommit statement is its own; a
+# block's statements share one — expr/transaction_clock.test) and reuses it; clock_timestamp()
+# reads on every call. current_timestamp is the bare-keyword SQL-standard spelling, pure parser sugar for now()
 # (same value, same `now` column label). Format: ../../../design/conformance.md.
 # requires: query.select, query.select_no_from, query.set_returning, types.timestamptz, types.boolean, func.now, func.clock_timestamp, resource.cost_metering
 
-# --- now(): the injected statement clock, rendered as timestamptz (always UTC, +00) ----------
+# --- now(): the injected clock, rendered as timestamptz (always UTC, +00) --------------------
 # clock: 1721056591872000
 # types: timestamptz
 # names: now
@@ -38,8 +39,8 @@ SELECT clock_timestamp()
 ----
 2024-07-15 15:16:31.872+00
 
-# --- current_timestamp shares now()'s STATEMENT clock even under an ADVANCING clock ----------
-# (both read the once-resolved statement clock, NOT a fresh per-call read), so they are equal.
+# --- current_timestamp shares now()'s TRANSACTION clock even under an ADVANCING clock --------
+# (both read the once-resolved transaction clock, NOT a fresh per-call read), so they are equal.
 # clock_advance: 1721056591872000,1000000
 query B nosort
 SELECT now() = current_timestamp

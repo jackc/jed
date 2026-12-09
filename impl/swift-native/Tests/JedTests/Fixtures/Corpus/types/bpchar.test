@@ -1,0 +1,456 @@
+# char(n) / character(n) — the blank-padded character type bpchar (spec/design/bpchar.md). A
+# char(n) value is padded with spaces to exactly n code points on assignment (22001 past n unless
+# the excess is spaces) and padded or cut by an explicit cast; trailing spaces are insignificant to
+# comparison, DISTINCT and GROUP BY; casts to text strip them; length() ignores them and
+# octet_length() counts them; || strips; LIKE / regex match the padded value; the bare char /
+# character spelling is char(1) and bpchar is unbounded. Padded values are shown through
+# concat(…, '|'), which renders the value as is. All rows oracle-checked against PostgreSQL.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, query.distinct, query.group_by, query.aggregates, query.union, query.values_query, cast.explicit, cast.string_literal, cast.scalar_text, cast.runtime_text, cast.text_string_native, types.i32, types.text, types.varchar_length, types.decimal, types.boolean, types.bytea, types.uuid, types.date, types.bpchar, expr.text_concat, expr.text_build, expr.like, expr.ilike, expr.similar_to, expr.regex_match, expr.in_list, expr.coalesce, expr.case, expr.greatest_least, func.string_agg, func.variadic, harness.params
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, c char(3), d character, e bpchar, f character(5), g nchar(2), h national character(4))
+
+# --- assignment pads to n; the bare char / character is char(1); bpchar keeps the value -------
+
+statement ok
+INSERT INTO t VALUES (1, 'a', 'b', 'c  ', 'xy', 'p', 'q'), (2, 'abc', 'z', 'abc', 'abcde', 'pq', 'qrst'), (3, NULL, NULL, NULL, NULL, NULL, NULL)
+
+query TTTTTT nosort
+SELECT concat(c, '|'), concat(d, '|'), concat(e, '|'), concat(f, '|'), concat(g, '|'), concat(h, '|') FROM t ORDER BY id
+----
+a  |
+b|
+c  |
+xy   |
+p |
+q   |
+abc|
+z|
+abc|
+abcde|
+pq|
+qrst|
+|
+|
+|
+|
+|
+|
+
+query IIIII nosort
+SELECT octet_length(c), length(c), char_length(c), character_length(c), octet_length(e) FROM t ORDER BY id
+----
+3
+1
+1
+1
+3
+3
+3
+3
+3
+3
+NULL
+NULL
+NULL
+NULL
+NULL
+
+# the plain value renders padded (no trailing-space-free spelling hides it here: the cell is the
+# full char(5) width)
+query T nosort
+SELECT f FROM t WHERE id = 2
+----
+abcde
+
+# --- assignment: over-length is 22001 unless the excess is spaces -----------------------------
+
+statement error 22001
+INSERT INTO t (id, c) VALUES (10, 'abcd')
+
+statement error 22001
+INSERT INTO t (id, d) VALUES (10, 'ab')
+
+statement ok
+INSERT INTO t (id, c, d) VALUES (4, 'ab      ', 'x   ')
+
+query TT nosort
+SELECT concat(c, '|'), concat(d, '|') FROM t WHERE id = 4
+----
+ab |
+x|
+
+statement error 22001
+UPDATE t SET c = 'wxyz' WHERE id = 1
+
+statement ok
+UPDATE t SET c = 'w' WHERE id = 1
+
+query T nosort
+SELECT concat(c, '|') FROM t WHERE id = 1
+----
+w  |
+
+# an unbounded bpchar keeps whatever it is given, trailing spaces included
+statement ok
+INSERT INTO t (id, e) VALUES (5, 'long value   ')
+
+query TI nosort
+SELECT concat(e, '|'), octet_length(e) FROM t WHERE id = 5
+----
+long value   |
+13
+
+# code points, not bytes: é is one character of char(3)
+statement ok
+INSERT INTO t (id, c) VALUES (6, 'é')
+
+query TII nosort
+SELECT concat(c, '|'), octet_length(c), length(c) FROM t WHERE id = 6
+----
+é  |
+4
+1
+
+# --- explicit cast: pads or cuts, never 22001 -------------------------------------------------
+
+query TTTTT nosort
+SELECT concat('a'::char(3), '|'), concat('abcd'::char(3), '|'), concat(CAST('xy' AS character(4)), '|'), concat('abc'::char, '|'), concat('abc'::character, '|')
+----
+a  |
+abc|
+xy  |
+a|
+a|
+
+query TT nosort
+SELECT concat('ab   '::bpchar, '|'), concat('abc'::bpchar(2), '|')
+----
+ab   |
+ab|
+
+# the typed-literal spellings: a bare char / character typed literal is UNBOUNDED, PostgreSQL's
+# ConstCharacter rule (unlike the cast 'xyz'::character, which is char(1))
+query TTT nosort
+SELECT concat(char(3) 'a', '|'), concat(character 'xyz', '|'), concat(bpchar 'q  ', '|')
+----
+a  |
+xyz|
+q  |
+
+# scalar -> bpchar renders, then pads or cuts
+query TTTTT nosort
+SELECT concat(1::char(3), '|'), concat(1.5::char(5), '|'), concat(true::char(5), '|'), concat(12345::char(3), '|'), concat(DATE '2024-01-02'::char(12), '|')
+----
+1  |
+1.5  |
+true |
+123|
+2024-01-02  |
+
+# bpchar -> T reads the PADDED string, as PostgreSQL's I/O cast
+query IDBT nosort
+SELECT '12'::char(5)::i32, '1.5'::char(5)::decimal, 't'::char(5)::boolean, 'ab'::char(4)::bytea
+----
+12
+1.5
+true
+\x61622020
+
+statement error 22P02
+SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::char(40)::uuid
+
+# bpchar -> text / varchar strips the trailing spaces; text -> bpchar pads by the typmod
+query TTTT nosort
+SELECT concat('a  '::char(3)::text, '|'), concat('a'::char(3)::varchar(5), '|'), concat('abc'::char(3)::varchar(2), '|'), concat('a'::varchar(5)::char(3), '|')
+----
+a|
+a|
+ab|
+a  |
+
+# --- typmod validation ------------------------------------------------------------------------
+
+statement error 22023
+CREATE TABLE bad0 (x char(0))
+
+statement error 22023
+CREATE TABLE bad1 (x char(10485761))
+
+statement error 22023
+SELECT 'a'::bpchar(0)
+
+# a quoted "char" / "character" is no type name: only the bare keywords spell bpchar
+statement error 42704
+CREATE TABLE bad2 (x "character")
+
+# --- comparison: trailing spaces are insignificant -------------------------------------------
+
+query BBBBBB nosort
+SELECT 'a'::char = 'a  '::char(5), 'a'::bpchar < 'a '::bpchar, ' '::char(3) = '', ' a'::char(3) = 'a', ('a' || chr(10))::char(3) = 'a', 'ab'::char(4) > 'a'::char(4)
+----
+true
+false
+true
+false
+false
+true
+
+# a string literal adapts to bpchar on either side
+query BBB nosort
+SELECT 'a'::char(3) = 'a ', 'a ' = 'a'::char(3), 'a'::char(3) IN ('a  ', 'b')
+----
+true
+true
+true
+
+# a text value is compared as text: the bpchar side is stripped, the text side is not
+query BBB nosort
+SELECT 'a'::char(3) = 'a'::text, 'a'::char(3) = 'a '::text, 'a '::text > 'a'::char(3)
+----
+true
+false
+true
+
+# DIVERGENCE (ledgered, bpchar.md §5): jed's varchar is text, so bpchar = varchar compares as text
+# and the varchar side's trailing space counts; PostgreSQL compares a varchar with a bpchar as bpchar
+# (true)
+query BB nosort
+SELECT 'a'::char(3) = 'a '::varchar, 'a'::char(3) = 'a'::varchar(3)
+----
+false
+true
+
+query I nosort
+SELECT id FROM t WHERE c = 'ab' ORDER BY id
+----
+4
+
+# params: 'abc'
+query I nosort
+SELECT id FROM t WHERE c = $1 ORDER BY id
+----
+2
+
+# ORDER BY sorts the stripped values: 'a' < 'a<TAB>' although the padded bytes sort the other way
+query T nosort
+SELECT concat(replace(x::text, chr(9), '<TAB>'), '|') FROM (VALUES (('a' || chr(9))::char(3)), ('a'::char(3)), ('b'::char(3)), (''::char(3))) v(x) ORDER BY x
+----
+|
+a|
+a<TAB>|
+b|
+
+# DISTINCT, GROUP BY and count(DISTINCT) treat values differing only in trailing spaces as equal
+query I nosort
+SELECT count(DISTINCT x) FROM (VALUES ('a'::bpchar), ('a  '::bpchar), ('b'::bpchar)) v(x)
+----
+2
+
+query TI nosort
+SELECT x::text, count(*) FROM (VALUES ('a'::bpchar), ('a  '::bpchar), ('b'::bpchar)) v(x) GROUP BY x ORDER BY 1
+----
+a
+2
+b
+1
+
+query I nosort
+SELECT count(*) FROM (SELECT DISTINCT x FROM (VALUES ('q'::bpchar), ('q '::bpchar), ('q   '::bpchar)) v(x)) s
+----
+1
+
+# min / max keep the type and the stored padding
+query TT nosort
+SELECT concat(min(c), '|'), concat(max(c), '|') FROM t
+----
+ab |
+é  |
+
+# types: bpchar, bpchar
+query TT nosort
+SELECT min(x), max(x) FROM (VALUES ('ab'::bpchar), ('abc'::bpchar)) v(x)
+----
+ab
+abc
+
+# --- functions and operators -----------------------------------------------------------------
+
+# length counts the stripped value; octet_length the padded one; bit_length is the text function
+query IIIII nosort
+SELECT length('ab'::char(5)), length(''::bpchar), octet_length('a'::char(3)), bit_length('a'::char(3)), octet_length('é'::char(3))
+----
+2
+0
+3
+8
+4
+
+# every other string function takes text, so the bpchar argument is stripped first
+query TTTTT nosort
+SELECT concat(upper('ab'::char(4)), '|'), concat(substr('ab'::char(4), 1, 3), '|'), lpad('a'::char(3), 3, '*'), concat(lower('A '::char(3)), '|'), replace('a b'::char(5), ' ', '_')
+----
+AB|
+ab|
+**a
+a|
+a_b
+
+# || strips the bpchar side and yields text
+# types: text, text, text, text
+query TTTT nosort
+SELECT 'a'::char(3) || 'x', 'x' || 'a'::char(3), 'a'::char(3) || 'b'::char(3), 'a'::char(3) || 1
+----
+ax
+xa
+ab
+a1
+
+# concat / format / string_agg: concat and format render the padded value, string_agg takes text
+query TTT nosort
+SELECT concat('a'::char(3), 'b'), format('%s|', 'a'::char(3)), (SELECT string_agg(x, ',') || '|' FROM (VALUES ('a'::char(3)), ('b'::char(3))) v(x))
+----
+a  b
+a  |
+a,b|
+
+# LIKE / ILIKE / SIMILAR TO / ~ match the PADDED value (PostgreSQL's bpcharlike)
+query BBBBBB nosort
+SELECT 'a '::char(3) LIKE 'a', 'a '::char(3) LIKE 'a %', 'a'::char(3) LIKE 'a__', 'a'::char(3) ILIKE 'A__', 'a'::char(3) SIMILAR TO 'a  ', 'a'::char(3) ~ 'a  $'
+----
+false
+true
+true
+true
+true
+true
+
+query I nosort
+SELECT id FROM t WHERE c LIKE '__ ' ORDER BY id
+----
+1
+4
+6
+
+# --- the common type of bpchar and text: the first non-literal input wins -------------------
+
+query TTTT nosort
+SELECT concat(coalesce('a'::char(3), 'xyzzy'), '|'), concat(coalesce(NULL::text, 'a'::char(3)), '|'), concat(coalesce(NULL::char(3), 'zz'::text), '|'), concat(greatest('a'::char(3), 'b'::char(5)), '|')
+----
+a  |
+a|
+zz|
+b    |
+
+# CASE considers its ELSE result first (PostgreSQL's transformCaseExpr), so an ELSE bpchar wins over
+# a THEN text, and an ELSE text over a THEN bpchar
+query TT nosort
+SELECT concat(CASE WHEN 1 = 2 THEN 'a'::text ELSE 'b'::char(3) END, '|'), concat(CASE WHEN 1 = 1 THEN 'b'::char(3) ELSE 'a'::text END, '|')
+----
+b  |
+b|
+
+# a set operation: the literal adapts, and a text arm before a bpchar arm makes the column text
+query T rowsort
+SELECT concat(x, '|') FROM (SELECT 'lit' UNION SELECT 'a'::char(3)) v(x)
+----
+a  |
+lit|
+
+query T rowsort
+SELECT concat(x, '|') FROM (SELECT 'a'::text UNION ALL SELECT 'b'::char(3)) v(x)
+----
+a|
+b|
+
+query T rowsort
+SELECT concat(x, '|') FROM (VALUES ('a'::char(3)), ('bb')) v(x)
+----
+a  |
+bb|
+
+# the result types themselves (values chosen with no trailing padding, which the corpus format
+# cannot show)
+# types: bpchar, text, bpchar, bpchar, bpchar, text, bpchar
+query TTTTTTT nosort
+SELECT coalesce('abc'::char(3), 'xyzzy'), coalesce(NULL::text, 'abc'::char(3)), coalesce(NULL::char(2), 'zz'::text), coalesce('zz', 'abc'::char(3)), greatest('abc'::char(3), 'bcdef'::char(5)), CASE WHEN 1 = 1 THEN 'abc'::char(3) ELSE 'a'::text END, CASE WHEN 1 = 1 THEN 'a'::text ELSE 'abc'::char(3) END
+----
+abc
+abc
+zz
+zz
+bcdef
+abc
+a
+
+# types: bpchar
+query T rowsort
+SELECT x FROM (SELECT 'lit' UNION SELECT 'abc'::char(3)) v(x)
+----
+abc
+lit
+
+# types: text
+query T rowsort
+SELECT x FROM (SELECT 'a'::text UNION ALL SELECT 'abc'::char(3)) v(x)
+----
+a
+abc
+
+# types: bpchar
+query T rowsort
+SELECT x FROM (VALUES ('abc'::char(3)), ('bb')) v(x)
+----
+abc
+bb
+
+# types: bpchar
+query T rowsort
+SELECT x FROM (VALUES ('bb'), ('abc'::char(3))) v(x)
+----
+abc
+bb
+
+# --- more text-only functions read the stripped value; the regex functions too ---------------
+
+query TITTT nosort
+SELECT concat(regexp_replace('ab'::char(4), '$', '|'), ''), regexp_count('a b '::char(6), ' '), array_to_string(regexp_split_to_array('a b'::char(5), ' '), '+'), array_to_string(string_to_array('a,b'::char(5), ','), '+'), concat_ws('a '::char(3), 'x', 'y')
+----
+ab|
+1
+a+b
+a+b
+xay
+
+query TTIT nosort
+SELECT concat(substring('abc'::char(5) FROM 2), '|'), concat(overlay('abcd'::char(6) PLACING 'x' FROM 2), '|'), position(' ' IN 'a b'::char(5)), md5('a'::char(3))
+----
+bc|
+axcd|
+2
+0cc175b9c0f1b6a831c399e269772661
+
+# a bpchar compared with a text array or a text value list compares as text
+query BBBB nosort
+SELECT 'a'::char(3) = ANY (ARRAY['a'::text]), 'a '::text = ANY (ARRAY['a'::char(3)]), 'a'::char(3) IN ('a  '::text, 'b'), 'a'::char(3) IS DISTINCT FROM 'a'::text
+----
+true
+false
+true
+false
+
+# aggregates over bpchar: json_agg and array_agg keep the padding, string_agg strips it
+query TTT nosort
+SELECT json_agg(x ORDER BY x)::text, array_agg(x ORDER BY x)::text, string_agg(x, ',' ORDER BY x) FROM (VALUES ('b'::char(2)), ('a'::char(2))) v(x)
+----
+["a ", "b "]
+{"a ","b "}
+a,b
+
+# NULLIF / GREATEST / LEAST with a string literal compare as bpchar
+query TTB nosort
+SELECT concat(greatest('a'::char(3), 'b'), '|'), concat(least('a'::char(3), 'b'), '|'), nullif('a'::char(3), 'a ') IS NULL
+----
+b|
+a  |
+true

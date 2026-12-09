@@ -1,0 +1,434 @@
+# Key bounds over a HOST-typed key (spec/design/indexes.md §5.1 "A host-typed element", host-types.md
+# §4): an inet key element seeks exactly as a bytea element does — its key is the body's bytea key.
+# EXPLAIN and `# cost:` pin that a primary key, a secondary B-tree index, a composite primary key and
+# an index-nested-loop inner over inet are seeked by equality, range, IN and = ANY, that UPDATE and
+# DELETE use the bound, and that a comparison reached through a cast of the column (a cidr column
+# against an inet value, PostgreSQL's binary coercion) does not bound. The rows are those of the
+# unbounded scan. Cross-core-checked, not oracle-checked (EXPLAIN and cost are jed's own).
+# requires: host.types, host.operators, host.key_bounds, ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.secondary_index, dml.insert, dml.insert_select, dml.update, dml.delete, dml.explain, query.select, query.where_eq, query.comparison_order, query.point_lookup, query.composite_pk_pushdown, query.or_in_point_lookup, query.interval_set, query.any_array_point_lookup, query.composite_key_set, query.subquery_in, func.array_quantified, expr.in_list, query.index_nested_loop, query.index_range, query.explain, query.order_by, query.aggregates, cast.explicit, cast.string_literal, types.i32, types.text, types.array, resource.cost_metering
+# load-extension: inet
+
+statement ok
+CREATE TABLE hk (k inet PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO hk SELECT ('10.0.' || (g / 256)::text || '.' || (g % 256)::text)::inet, g FROM generate_series(1, 600) g
+
+statement ok
+INSERT INTO hk SELECT ('2001:db8::' || to_hex(g) || '/64')::inet, g FROM generate_series(601, 700) g
+
+# ---- the primary key -------------------------------------------------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT v FROM hk WHERE k = '10.0.1.5'
+----
+0
+Filter
+conjuncts=1
+1
+37
+1
+Scan hk
+PK bound: k = <value>; touched=2
+1
+35
+
+# cost: 46
+query I nosort
+SELECT v FROM hk WHERE k = '10.0.1.5'
+----
+261
+
+# The same equality through the full scan (the key wrapped in a host operator): one comparison per row.
+# cost: 8406
+query I nosort
+SELECT v FROM hk WHERE k + 0 = '10.0.1.5'
+----
+261
+
+query ITTII nosort
+EXPLAIN SELECT v FROM hk WHERE k >= '10.0.2.80' AND k < '10.0.2.84'
+----
+0
+Filter
+conjuncts=2
+4
+22
+1
+Scan hk
+PK bound: k >= <value> and k < <value>; touched=2
+4
+6
+
+# cost: 94
+query I nosort
+SELECT v FROM hk WHERE k >= '10.0.2.80' AND k < '10.0.2.84' ORDER BY v
+----
+592
+593
+594
+595
+
+# A mask length orders after the network: 10.0.1.0/24 sorts before every host in it (host-types.md §11).
+# cost: 5892
+query I nosort
+SELECT count(*) FROM hk WHERE k > '10.0.1.0/24' AND k <= '10.0.1.255'
+----
+256
+
+query ITTII nosort
+EXPLAIN SELECT v FROM hk WHERE k IN ('10.0.0.7', '2001:db8::280/64', '10.9.9.9')
+----
+0
+Filter
+conjuncts=1
+3
+120
+1
+Scan hk
+PK interval set: k; intervals=3; touched=2
+3
+102
+
+# cost: 164
+query I nosort
+SELECT v FROM hk WHERE k IN ('10.0.0.7', '2001:db8::280/64', '10.9.9.9') ORDER BY v
+----
+7
+640
+
+query ITTII nosort
+EXPLAIN SELECT v FROM hk WHERE k = ANY (ARRAY['10.0.0.7'::inet, '10.0.0.8'::inet])
+----
+0
+Filter
+conjuncts=1
+2
+76
+1
+Scan hk
+PK interval set: k; intervals=1; arrays=1; touched=2
+2
+68
+
+# cost: 77
+query I nosort
+SELECT v FROM hk WHERE k = ANY (ARRAY['10.0.0.7'::inet, '10.0.0.8'::inet]) ORDER BY v
+----
+7
+8
+
+# A uncorrelated IN subquery over the key's own type is the key's points too.
+# cost: 2884
+query I nosort
+SELECT v FROM hk WHERE k IN (SELECT k FROM hk WHERE v IN (3, 650)) ORDER BY v
+----
+3
+650
+
+# A bytea key is not an inet key: the cross-family comparison is 42804 (layout-classes.md §13.1).
+statement error 42804
+SELECT v FROM hk WHERE k = '\x0a'::bytea
+
+# ---- a secondary B-tree index --------------------------------------------------------------------
+
+statement ok
+CREATE TABLE hs (id i32 PRIMARY KEY, a inet, n cidr)
+
+statement ok
+INSERT INTO hs SELECT g, ('192.168.' || (g % 50)::text || '.' || (g % 7)::text)::inet, ('172.' || (g % 30)::text || '.0.0/16')::cidr FROM generate_series(1, 400) g
+
+statement ok
+INSERT INTO hs VALUES (401, NULL, NULL)
+
+statement ok
+CREATE INDEX hs_a ON hs (a)
+
+statement ok
+CREATE INDEX hs_n ON hs (n)
+
+query ITTII nosort
+EXPLAIN SELECT id FROM hs WHERE a = '192.168.3.3'
+----
+0
+Filter
+conjuncts=1
+3
+109
+1
+Scan hs
+Index bound: using hs_a; touched=2
+3
+103
+
+# cost: 91
+query I nosort
+SELECT id FROM hs WHERE a = '192.168.3.3' ORDER BY id
+----
+3
+353
+
+query ITTII nosort
+EXPLAIN SELECT id FROM hs WHERE a > '192.168.48.0' AND a < '192.168.49.0'
+----
+0
+Filter
+conjuncts=2
+3
+115
+1
+Scan hs
+Index bound: using hs_a; touched=2
+3
+103
+
+# cost: 394
+query I nosort
+SELECT count(*) FROM hs WHERE a > '192.168.48.0' AND a < '192.168.49.0'
+----
+7
+
+query ITTII nosort
+EXPLAIN SELECT id FROM hs WHERE a IN ('192.168.1.1', '192.168.2.2')
+----
+0
+Filter
+conjuncts=1
+6
+229
+1
+Scan hs
+Index interval set: using hs_a; intervals=2; touched=2
+6
+205
+
+# cost: 206
+query I nosort
+SELECT id FROM hs WHERE a IN ('192.168.1.1', '192.168.2.2') ORDER BY id
+----
+1
+2
+351
+352
+
+query ITTII nosort
+EXPLAIN SELECT id FROM hs WHERE n = '172.5.0.0/16'
+----
+0
+Filter
+conjuncts=1
+3
+110
+1
+Scan hs
+Index bound: using hs_n; touched=2
+3
+104
+
+# cost: 633
+query I nosort
+SELECT count(*) FROM hs WHERE n = '172.5.0.0/16'
+----
+14
+
+# A cidr column compared to an inet value compares inet(n), the column under the implicit cidr → inet
+# cast: no bound, a full scan with the cast on every row.
+query ITTII nosort
+EXPLAIN SELECT id FROM hs WHERE n = '172.5.0.0/16'::inet
+----
+0
+Filter
+conjuncts=1
+3
+1207
+1
+Scan hs
+Full scan; touched=2
+401
+402
+
+# cost: 4819
+query I nosort
+SELECT count(*) FROM hs WHERE n = '172.5.0.0/16'::inet
+----
+14
+
+# ---- a composite primary key with an inet member -------------------------------------------------
+
+statement ok
+CREATE TABLE hc (g i32, k inet, v i32, PRIMARY KEY (g, k))
+
+statement ok
+INSERT INTO hc SELECT g % 4, ('10.1.' || (g / 200)::text || '.' || (g % 200)::text)::inet, g FROM generate_series(1, 800) g
+
+query ITTII nosort
+EXPLAIN SELECT v FROM hc WHERE g = 2 AND k = '10.1.1.10'
+----
+0
+Filter
+conjuncts=2
+1
+39
+1
+Scan hc
+PK bound: g = 2 and k = <value>; touched=3
+1
+35
+
+# cost: 48
+query I nosort
+SELECT v FROM hc WHERE g = 2 AND k = '10.1.1.10'
+----
+210
+
+query ITTII nosort
+EXPLAIN SELECT v FROM hc WHERE g = 2 AND k >= '10.1.1.10' AND k < '10.1.1.20'
+----
+0
+Filter
+conjuncts=3
+1
+9
+1
+Scan hc
+PK bound: g = 2 and k >= <value> and k < <value>; touched=3
+1
+3
+
+# cost: 77
+query I nosort
+SELECT v FROM hc WHERE g = 2 AND k >= '10.1.1.10' AND k < '10.1.1.20' ORDER BY v
+----
+210
+214
+218
+
+query ITTII nosort
+EXPLAIN SELECT v FROM hc WHERE g IN (1, 2) AND k IN ('10.1.1.10', '10.1.1.13')
+----
+0
+Filter
+conjuncts=2
+2
+148
+1
+Scan hc
+PK interval set: g, k; intervals=4; touched=3
+2
+132
+
+# cost: 179
+query I nosort
+SELECT v FROM hc WHERE g IN (1, 2) AND k IN ('10.1.1.10', '10.1.1.13') ORDER BY v
+----
+210
+213
+
+# ---- an index-nested-loop join on the inet key ---------------------------------------------------
+
+statement ok
+CREATE TABLE probes (id i32 PRIMARY KEY, addr inet)
+
+statement ok
+INSERT INTO probes VALUES (1, '10.0.1.1'), (2, '10.0.2.200'), (3, '2001:db8::2bc/64'), (4, '10.200.0.1'), (5, NULL)
+
+query ITTII nosort
+EXPLAIN SELECT p.id, hk.v FROM probes p JOIN hk ON hk.k = p.addr
+----
+0
+Nested Loop
+inner; on:conjuncts=1
+5
+191
+1
+Scan probes
+Full scan; touched=2
+5
+6
+1
+Scan hk
+Index-nested-loop PK bound: k = join; touched=2
+5
+175
+
+# cost: 190
+query II nosort
+SELECT p.id, hk.v FROM probes p JOIN hk ON hk.k = p.addr ORDER BY p.id
+----
+1
+257
+3
+700
+
+query ITTII nosort
+EXPLAIN SELECT p.id, hs.id FROM probes p JOIN hs ON hs.a = p.addr
+----
+0
+Nested Loop
+inner; on:conjuncts=1
+15
+551
+1
+Scan probes
+Full scan; touched=2
+5
+6
+1
+Scan hs
+Index-nested-loop Index bound: using hs_a; touched=2
+15
+515
+
+# ---- UPDATE and DELETE use the bound ---------------------------------------------------------------
+
+query ITTII nosort
+EXPLAIN UPDATE hk SET v = v + 1000 WHERE k = '10.0.0.9'
+----
+0
+Update hk
+sets=1
+1
+36
+1
+Filter
+conjuncts=1
+1
+36
+2
+Scan hk
+PK bound: k = <value>; touched=2
+1
+35
+
+# cost: 46
+statement ok
+UPDATE hk SET v = v + 1000 WHERE k = '10.0.0.9'
+
+query ITTII nosort
+EXPLAIN DELETE FROM hs WHERE a IN ('192.168.1.1', '192.168.2.2')
+----
+0
+Delete hs
+-
+6
+223
+1
+Filter
+conjuncts=1
+6
+223
+2
+Scan hs
+Index interval set: using hs_a; intervals=2; touched=1
+6
+205
+
+# cost: 202
+statement ok
+DELETE FROM hs WHERE a IN ('192.168.1.1', '192.168.2.2')
+
+query II nosort
+SELECT (SELECT v FROM hk WHERE k = '10.0.0.9'), (SELECT count(*) FROM hs WHERE a IN ('192.168.1.1', '192.168.2.2'))
+----
+1009
+0

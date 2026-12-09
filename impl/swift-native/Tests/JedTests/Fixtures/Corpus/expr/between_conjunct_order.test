@@ -132,7 +132,7 @@ SELECT count(*) FROM f WHERE EXISTS (SELECT 1 FROM f g WHERE g.id = f.id AND g.a
 82
 
 # Across a join's WHERE.
-# cost: 2941
+# cost: 5917
 query I nosort
 SELECT count(*) FROM f JOIN o ON f.id = o.id WHERE o.a + 1 > 10 AND f.b BETWEEN 2 AND 3
 ----

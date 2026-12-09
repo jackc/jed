@@ -1,7 +1,7 @@
 # EXPLAIN of SELECT DISTINCT ON (spec/design/explain.md §4, grammar.md §11.1): the dedup runs after
 # the sort, so Distinct (detail on=N, the dedup key count) renders above the Sort, and below Limit.
-# The sort is never elided and LIMIT never stops the scan early (planner.md §4), even when the
-# primary-key order would serve the ORDER BY.
+# When the primary-key order serves the effective sort the Sort is elided and the scan streams into
+# the dedup, so LIMIT stops it early (planner.md §4; query/distinct_on_streaming.test).
 # requires: ddl.create_table, ddl.primary_key, dml.insert_multi_row, query.select, query.distinct, query.distinct_on, query.order_by, query.limit, query.explain, query.explain_analyze, types.i32
 
 statement ok
@@ -48,13 +48,8 @@ on=1
 5
 6
 2
-Sort
-keys=1
-5
-6
-3
 Scan ke
-Full scan; touched=2
+Full scan; touched=2; ordered: pk ordered
 5
 6
 
@@ -110,3 +105,32 @@ Full scan; touched=2
 5
 6
 6
+
+# The streaming plan under ANALYZE: the scan stops after the first row.
+query ITTIII nosort
+EXPLAIN (ANALYZE) SELECT DISTINCT ON (id) id, v FROM ke ORDER BY id LIMIT 1
+----
+0
+Analyze
+cost=3 rows=1
+1
+7
+3
+1
+Limit
+limit=1
+1
+7
+3
+2
+Distinct
+on=1
+5
+6
+2
+3
+Scan ke
+Full scan; touched=2; ordered: pk ordered
+5
+6
+2

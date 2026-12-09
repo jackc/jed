@@ -5,7 +5,7 @@
 # proofs, access-path bounds, estimates, and EXPLAIN VERBOSE.
 #
 # Format + the `requires` gate: ../../../design/conformance.md.
-# requires: query.constant_folding, harness.params, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.where_contradiction, query.explain, expr.arithmetic, expr.case, types.i32, types.text, types.decimal, null.three_valued, resource.cost_metering
+# requires: query.constant_folding, harness.params, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.where_contradiction, query.explain, expr.arithmetic, expr.case, expr.coalesce, expr.like, types.i32, types.text, types.decimal, types.date, types.timestamp, types.timestamptz, types.interval, null.three_valued, resource.cost_metering
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, x i32, s text)
@@ -159,3 +159,248 @@ filter=(#1 = 6); output=[#0, 6]
 1
 Scan t
 Full scan; touched=2
+
+# --- the remaining clauses fold too ----------------------------------------------------------------
+
+statement ok
+CREATE TABLE f (id i32 PRIMARY KEY, a i32, n i32 DEFAULT abs(-2) * (2 * 3), CHECK (a < 10 * 10))
+
+# ORDER BY and GROUP BY keys: `2 * 3` folds, so each key charges one `+` per row, not two.
+# cost: 10
+query I nosort
+SELECT id FROM t ORDER BY x + 2 * 3, id
+----
+1
+2
+3
+
+# cost: 13
+query II nosort
+SELECT x - 3 * 2, count(*) FROM t GROUP BY x - 3 * 2 ORDER BY 1
+----
+0
+1
+1
+1
+NULL
+1
+
+# A window PARTITION BY / ORDER BY key folds the same way.
+# cost: 16
+query II nosort
+SELECT id, row_number() OVER (PARTITION BY x * (1 - 1) ORDER BY id + (2 - 2)) FROM t ORDER BY id
+----
+1
+1
+2
+2
+3
+1
+
+# INSERT … VALUES slots, the column DEFAULT `abs(-2) * (2 * 3)` (its constant part), and the CHECK
+# `a < 10 * 10` fold as they resolve: per row the default charges `abs` and one `*`, the CHECK one
+# `<`.
+# cost: 6
+statement ok
+INSERT INTO f (id, a) VALUES (1, 4 * 5), (2, 9 - 1)
+
+# UPDATE assignments and RETURNING fold: `a = 7 * 7` assigns a constant, and RETURNING charges
+# only the `+` over the column (plus the CHECK's `<`).
+# cost: 6
+query II nosort
+UPDATE f SET a = 7 * 7 WHERE id = 1 RETURNING n, a + 1 * 1
+----
+12
+50
+
+# The CHECK still rejects a row its folded form rejects.
+statement error 23514
+UPDATE f SET a = 50 * 2 WHERE id = 2
+
+# --- CASE / COALESCE arm pruning -------------------------------------------------------------------
+
+# COALESCE drops its constant NULL arguments; left with one, it is that argument, so the primary key
+# bounds the scan and the per-row cost is the comparison alone.
+# cost: 4
+query I nosort
+SELECT id FROM t WHERE COALESCE(NULL, id) = 2
+----
+2
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE COALESCE(NULL, id) = 2
+----
+0
+Filter
+conjuncts=1
+1
+4
+1
+Scan t
+PK bound: id = 2; touched=1
+1
+2
+
+# CASE drops an arm whose condition is constant FALSE or NULL, and a constant TRUE condition ends it.
+# cost: 4
+query I nosort
+SELECT id FROM t WHERE CASE WHEN 1 = 2 THEN x = 0 WHEN NULL THEN true WHEN 1 = 1 THEN id = 3 ELSE false END
+----
+3
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE CASE WHEN 1 = 2 THEN x = 0 WHEN NULL THEN true WHEN 1 = 1 THEN id = 3 ELSE false END
+----
+0
+Filter
+conjuncts=1
+1
+4
+1
+Scan t
+PK bound: id = 3; touched=1
+1
+2
+
+# Pruning keeps the arms whose conditions run per row; the CASE node still charges.
+# cost: 13
+query II nosort
+SELECT id, CASE WHEN 1 > 2 THEN 0 WHEN x > 6 THEN 1 ELSE 2 END FROM t ORDER BY id
+----
+1
+2
+2
+1
+3
+2
+
+# A non-NULL constant argument ends a COALESCE: the `1 / 0` after it is gone.
+# cost: 10
+query II nosort
+SELECT id, COALESCE(x, 5, 1 / 0) FROM t ORDER BY id
+----
+1
+6
+2
+7
+3
+5
+
+# A decimal CASE or COALESCE widens its integer results, so it is left as written.
+# cost: 10
+query D nosort
+SELECT COALESCE(NULL, x, 1.5) FROM t ORDER BY id
+----
+6
+7
+1.5
+
+# A pruned arm's error still surfaces where execution reaches it.
+statement error 22012
+SELECT COALESCE(NULL, 1 / 0) FROM t
+
+statement error 22012
+SELECT CASE WHEN x > 6 THEN 1 / 0 WHEN false THEN 5 ELSE 0 END FROM t
+
+# --- non-trapping built-in calls and LIKE ------------------------------------------------------------
+
+# A call of a built-in the catalog classifies `traps = false` (functions.md §15) folds once its
+# arguments are constants, as does LIKE: `id = length('ab')` bounds the primary key like `id = 2`.
+# cost: 4
+query I nosort
+SELECT id FROM t WHERE id = length('ab')
+----
+2
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE id = length('ab')
+----
+0
+Filter
+conjuncts=1
+1
+4
+1
+Scan t
+PK bound: id = 2; touched=1
+1
+2
+
+# cost: 9
+query IT nosort
+SELECT id, md5(lower('AB')) FROM t WHERE 'abc' LIKE 'a%' AND x > strpos('hello', 'l') ORDER BY id
+----
+1
+187ef4436122d1cc2f40dc2b92f0eba0
+2
+187ef4436122d1cc2f40dc2b92f0eba0
+
+# A constant LIKE that is FALSE makes the WHERE a contradiction, which reads nothing.
+# cost: 0
+query I nosort
+SELECT id FROM t WHERE 'abc' LIKE 'b%' AND x > 0
+----
+
+# A call that can raise is not folded (`repeat`, an amplifier), nor is a regular-expression match;
+# both still charge per row.
+# cost: 85
+query I nosort
+SELECT id FROM t WHERE x = length(repeat('a', 6)) AND 'abc' ~ '^a'
+----
+1
+
+# The output-size bound: a folded call's value is at most 1024 bytes. `lower` of a 1024-byte
+# literal folds, and `length` over it; one byte more stays unfolded, and both calls charge per row.
+# cost: 8
+query I nosort
+SELECT id FROM t WHERE x = length(lower('abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab')) - 1018
+----
+1
+
+# cost: 17
+query I nosort
+SELECT id FROM t WHERE x = length(lower('ababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababc')) - 1019
+----
+1
+
+# --- date, timestamp, and interval ------------------------------------------------------------------
+
+statement ok
+CREATE TABLE ev (id i32 PRIMARY KEY, d date, ts timestamp, iv interval)
+
+statement ok
+INSERT INTO ev VALUES (1, '2024-01-05', '2024-01-05 10:00:00', '1 day'), (2, '2024-02-01', '2024-02-01 00:00:00', '36 hours'), (3, NULL, NULL, NULL)
+
+# Date, timestamp, and interval arithmetic, comparison, and rendering read no session state, so a
+# constant subtree of those types folds: the per-row work is each comparison alone.
+# cost: 12
+query I nosort
+SELECT id FROM ev WHERE d < date '2024-01-01' + 30 AND ts >= timestamp '2024-01-01 00:00:00' + interval '2 days' ORDER BY id
+----
+1
+
+# cost: 13
+query IT nosort
+SELECT id, iv * 2 + interval '1 hour' * 3 FROM ev ORDER BY id
+----
+1
+2 days 03:00:00
+2
+75:00:00
+3
+NULL
+
+# cost: 4
+query IT nosort
+SELECT id, CAST(date '2024-02-28' + 1 AS text) FROM ev WHERE id = 1
+----
+1
+2024-02-29
+
+# A text → date cast is not folded: its input grammar admits the clock-relative 'today' (date.md
+# §6). A timestamptz value is outside the fold domain (its arithmetic reads the session zone).
+# cost: 16
+query I nosort
+SELECT id FROM ev WHERE d < CAST('2024-01-10' AS date) AND ts < CAST(timestamptz '2025-01-01 00:00:00+00' - interval '1 day' AS timestamp) ORDER BY id
+----
+1

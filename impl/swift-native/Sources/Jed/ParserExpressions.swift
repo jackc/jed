@@ -219,8 +219,8 @@ extension SQLParser {
             let name = try identifier()
             var type = SQLTypeSyntax(name: name, span: span(start))
             try expectSymbol("(")
-            type.modifiers.append(try integerSpelling(signed: false))
-            if eatSymbol(",") { type.modifiers.append(try integerSpelling(signed: false)) }
+            type.modifiers.append(try integerSpelling(signed: true))
+            if eatSymbol(",") { type.modifiers.append(try integerSpelling(signed: true)) }
             try expectSymbol(")")
             type.span = span(start)
             _ = count

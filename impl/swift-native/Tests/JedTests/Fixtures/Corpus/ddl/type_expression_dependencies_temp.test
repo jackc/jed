@@ -1,0 +1,33 @@
+# skip: disk — session-local temp tables do not survive the disk-mode per-record reopen (spec/design/conformance.md §3).
+# DROP TYPE / DROP DOMAIN dependencies from a temporary table's stored expressions (spec/design/composite.md
+# §7): the dependency check is scope-aware, so a session-temporary table's DEFAULT, CHECK, or index
+# expression that names a type in a cast blocks the drop (2BP01) exactly as a persistent table's does.
+# Format: ../../../design/conformance.md.
+# requires: ddl.type_expression_dependencies, ddl.temp_table, ddl.create_table, ddl.drop_table, ddl.check, ddl.column_default_expr, ddl.index_expr, ddl.secondary_index, types.enum, types.domain, types.i32, types.text, cast.operator
+
+statement ok
+CREATE TYPE mood AS ENUM ('ok', 'sad')
+
+statement ok
+CREATE DOMAIN pos AS i32 CHECK (VALUE > 0)
+
+statement ok
+CREATE TEMP TABLE ttmp (a text DEFAULT 'ok'::mood::text, b i32)
+
+statement error 2BP01
+DROP TYPE mood
+
+statement ok
+CREATE INDEX ttmp_i ON ttmp ((b::pos))
+
+statement error 2BP01
+DROP DOMAIN pos
+
+statement ok
+DROP TABLE ttmp
+
+statement ok
+DROP TYPE mood
+
+statement ok
+DROP DOMAIN pos

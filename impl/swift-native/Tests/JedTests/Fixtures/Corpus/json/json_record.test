@@ -35,6 +35,41 @@ SELECT * FROM json_to_record('{"a": 7, "b": "hi"}') AS t(a i32, b text)
 7
 hi
 
+# A json document's members convert from their source text, as PostgreSQL's json populate path
+# does (json-table.md §2): a container keeps its whitespace and key order, a number its spelling; a
+# string member is de-escaped, and a json column re-quotes it; a jsonb column parses the sub-text.
+query TTTTT nosort
+SELECT * FROM json_to_record('{"a": 1, "b": { "y" :  [1,  2], "x": 1.50 }, "c": [ true ], "d": 1e2, "e": "a\/b", "f": {"k": 1, "k": 2}}') AS t(b json, c text, d text, e json, f jsonb)
+----
+{ "y" :  [1,  2], "x": 1.50 }
+[ true ]
+1e2
+"a/b"
+{"k": 2}
+
+# ... so a number's spelling reaches the column's input function: 1e2 is not an integer's text,
+# while jsonb has already made it the number 100.
+statement error 22P02
+SELECT * FROM json_to_record('{"n": 1e2}') AS t(n i32)
+
+query I nosort
+SELECT * FROM jsonb_to_record('{"n": 1e2}') AS t(n i32)
+----
+100
+
+# A jsonb document has no source text: a container member is its canonical rendering.
+query T nosort
+SELECT * FROM jsonb_to_record('{"b": { "y" :  [1,  2] }}') AS t(b json)
+----
+{"y": [1, 2]}
+
+# json_to_recordset keeps each element's member text the same way.
+query T nosort
+SELECT * FROM json_to_recordset('[{"a": [1,  2]}, {"a": {"x" : 1}}]') AS t(a json)
+----
+[1,  2]
+{"x" : 1}
+
 # _recordset: one row per array element, in array order.
 query IT nosort
 SELECT * FROM jsonb_to_recordset('[{"a": 1, "b": "x"}, {"a": 2, "b": "y"}]') AS t(a i32, b text)

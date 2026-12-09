@@ -1,0 +1,43 @@
+{
+  "fixture": "leaf_region_kind_wrong.jed",
+  "runs": [
+    {
+      "level": "quick",
+      "max_findings": 100,
+      "report": {
+        "findings": [
+          {
+            "kind": "leaf_not_canonical",
+            "database": "main",
+            "object": "t",
+            "page": 4,
+            "key": null
+          }
+        ],
+        "truncated": false,
+        "skipped": [],
+        "pages": 8,
+        "rows": 40
+      }
+    },
+    {
+      "level": "full",
+      "max_findings": 100,
+      "report": {
+        "findings": [
+          {
+            "kind": "leaf_not_canonical",
+            "database": "main",
+            "object": "t",
+            "page": 4,
+            "key": null
+          }
+        ],
+        "truncated": false,
+        "skipped": [],
+        "pages": 8,
+        "rows": 40
+      }
+    }
+  ]
+}

@@ -1,0 +1,218 @@
+# A bind parameter as the argument of a function with its own resolver, and a parameter an earlier
+# occurrence already typed (spec/design/functions.md §9.1, api.md §5). An untyped `$N` in a concrete
+# slot takes that slot's family; in a polymorphic slot it takes the type another argument fixes (the
+# element, its array, or its range), and with every polymorphic argument unknown an anycompatible
+# family is text while a strict one is 42804. A range constructor's flags and jsonb_set_lax's
+# treatment are text, a jsonb_set / jsonb_insert path text[]. Once an occurrence earlier in resolution
+# order has typed `$N`, a later function argument `$N` is that type, not unknown. The bare NULL forms
+# are in expr/unknown_poly_args.test. Each `# params:` record binds host values (conformance.md §1.2).
+# PostgreSQL-oracle-verified (postgres:18); the divergences are in oracle_overrides.toml.
+# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, query.select, query.select_no_from, query.where_eq, query.order_by, types.i32, types.i64, types.text, types.bytea, types.array, types.range, types.jsonb, func.unknown_args, func.abs, func.array, func.array_compatible, func.range_accessors, func.range_constructors, func.range_set_operators, func.json_set, func.json_set_lax, func.json_object, func.jsonb_access
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, n i32)
+
+statement ok
+INSERT INTO t VALUES (1, -4), (2, 5)
+
+# === array functions =====================================================================
+
+# The dimension and start slots are integer.
+# params: 1
+query I nosort
+SELECT array_length(ARRAY[1, 2], $1)
+----
+2
+
+# params: 1
+query I nosort
+SELECT array_position(ARRAY[7, 8, 7], 7, $1 + 1)
+----
+3
+
+# params: 2
+query I nosort
+SELECT array_position(ARRAY[7, 8, 7], 7, $1)
+----
+3
+
+# An array slot takes the array of the element the other argument fixes.
+# params: ARRAY[1, 2]
+# types: i32[]
+query T nosort
+SELECT array_append($1, 3::i32)
+----
+{1,2,3}
+
+# params: ARRAY[1, 2]
+# types: i32[]
+query T nosort
+SELECT array_cat($1, ARRAY[3::i32])
+----
+{1,2,3}
+
+# params: ARRAY[1, 2]
+# types: i32[]
+query T nosort
+SELECT array_prepend(0::i32, $1)
+----
+{0,1,2}
+
+# params: ARRAY[1, 2, 1]
+# types: i32[], i32[]
+query TT nosort
+SELECT array_remove($1, 1::i32), array_positions($1, 1::i32)
+----
+{2}
+{1,3}
+
+# An element slot takes the element type.
+# params: 3
+# types: i32[]
+query T nosort
+SELECT array_append(ARRAY[1, 2]::i32[], $1)
+----
+{1,2,3}
+
+# Every polymorphic argument a parameter: the anycompatible family is text.
+# params: ARRAY['a'], 'b'
+# types: text[]
+query T nosort
+SELECT array_append($1, $2)
+----
+{a,b}
+
+# A strict anyarray slot with nothing to fix its type is 42804.
+# params: ARRAY[1]
+statement error 42804
+SELECT array_ndims($1)
+
+# params: ARRAY[1]
+statement error 42804
+SELECT cardinality($1)
+
+# === range functions and constructors ====================================================
+
+# params: '[3,5)'
+# types: i32range
+query T nosort
+SELECT range_merge($1, int4range(1, 2))
+----
+[1,5)
+
+# params: '[1,2)'
+statement error 42804
+SELECT isempty($1)
+
+# The bounds-flags argument is text.
+# params: '[]'
+query T nosort
+SELECT int4range(1, 5, $1)
+----
+[1,6)
+
+# params: 1, 5, '(]'
+# types: i64range
+query T nosort
+SELECT int8range($1, $2, $3)
+----
+[2,6)
+
+# === jsonb_set / jsonb_set_lax / jsonb_insert ============================================
+
+# The path is text[].
+# params: ARRAY['a']
+query T nosort
+SELECT jsonb_set('{"a": 1}', $1, '2')
+----
+{"a": 2}
+
+# params: ARRAY['a', '0']
+query T nosort
+SELECT jsonb_insert('{"a": [1]}', $1, '0')
+----
+{"a": [0, 1]}
+
+# params: '{"a": 1}', '3', true
+query T nosort
+SELECT jsonb_set($1, '{b}', $2, $3)
+----
+{"a": 1, "b": 3}
+
+# null_value_treatment is text.
+# params: 'delete_key'
+query T nosort
+SELECT jsonb_set_lax('{"a": 1, "b": 2}', '{a}', NULL, true, $1)
+----
+{"b": 2}
+
+# json_object's argument is text[] too.
+# params: ARRAY['a', '1']
+query T nosort
+SELECT json_object($1)
+----
+{"a" : "1"}
+
+# === a parameter an earlier occurrence typed =============================================
+
+# The cast types $1 i64 first, so abs($1) is abs(i64), not an ambiguous unknown.
+# params: -5
+query II nosort
+SELECT $1::i64, abs($1)
+----
+-5
+5
+
+# params: '\x0102'
+query TI nosort
+SELECT $1::bytea, length($1)
+----
+\x0102
+2
+
+# The comparison types $1 i64 (the default for two adaptable operands), and length has no integer
+# overload.
+# params: 5
+statement error 42883
+SELECT $1 = 5, length($1)
+
+# A dedicated resolver sees the earlier type too.
+# params: ARRAY[1, 2]
+query TI nosort
+SELECT $1::i32[], array_length($1, 1)
+----
+{1,2}
+2
+
+# params: '[1,4)'
+query TI nosort
+SELECT $1::int4range, lower($1)
+----
+[1,4)
+1
+
+# The FROM clause resolves before the select list, and WHERE before ORDER BY.
+# params: -4
+query I nosort
+SELECT abs($1) FROM t JOIN t AS u ON u.n = $1 WHERE t.id = 1
+----
+4
+
+# params: 5
+query I nosort
+SELECT id FROM t WHERE n = $1 ORDER BY abs($1), id
+----
+2
+
+# HAVING resolves before WHERE, so its comparison types $1 i32 for abs($1).
+# params: 5
+query I nosort
+SELECT n FROM t WHERE abs($1) > 0 GROUP BY n HAVING n = $1
+----
+5
+
+# Only an earlier occurrence counts: the select list resolves before WHERE, so abs($1) is still
+# unknown there.
+# params: 5
+statement error 42725
+SELECT abs($1) FROM t WHERE n = $1

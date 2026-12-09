@@ -1,0 +1,35 @@
+{
+  "fixture": "matview_index_entry_dropped.jed",
+  "runs": [
+    {
+      "level": "quick",
+      "max_findings": 100,
+      "report": {
+        "findings": [],
+        "truncated": false,
+        "skipped": [],
+        "pages": 14,
+        "rows": 80
+      }
+    },
+    {
+      "level": "full",
+      "max_findings": 100,
+      "report": {
+        "findings": [
+          {
+            "kind": "index_entry_missing",
+            "database": "main",
+            "object": "m_v_idx",
+            "page": null,
+            "key": "8000000000000006"
+          }
+        ],
+        "truncated": false,
+        "skipped": [],
+        "pages": 14,
+        "rows": 80
+      }
+    }
+  ]
+}

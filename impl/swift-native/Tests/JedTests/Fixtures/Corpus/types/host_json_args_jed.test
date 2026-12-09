@@ -1,0 +1,207 @@
+# A host function over the json types (spec/design/host-types.md §2.2, §11.1): every preloaded type
+# may be a host function's parameter, json, jsonb and jsonpath included, through the `layouts` test
+# extension's json_size(json), jsonb_count(jsonb) and path_size(jsonpath) (each → i64). A slot of the
+# type takes a column of it, a domain over it, a cast or an expression of it, a bare string literal
+# read by the type's input (malformed json 22P02, a malformed path 42601), NULL and a bind parameter
+# (its text read by the type's input too).
+# Another json type, or text, stays 42883: no implicit cast reaches the slot, as in PostgreSQL.
+# jed-only (the extension has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.json_args, host.types, harness.params, types.domain, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.order_by, query.explain, cast.explicit, cast.string_literal, types.i32, types.text, types.json, types.jsonb, types.jsonpath, types.json_casts, func.jsonb_path, func.jsonb_access, func.jsonb_mutate, func.json_builders, resource.cost_metering
+# load-extension: layouts
+
+statement ok
+CREATE DOMAIN jbd AS jsonb
+
+statement ok
+CREATE TABLE j (id i32 PRIMARY KEY, a json, b jsonb, d jbd, p text)
+
+statement ok
+INSERT INTO j VALUES (1, '{"x": 1,  "y": [1, 2]}', '{"y": [1, 2], "x": 1}', '[1, 2, 3]', '$.x'), (2, '[]', '"s"', '{}', '$."a b"[*]'), (3, NULL, NULL, NULL, NULL)
+
+# ---- a column, a domain, a cast ----------------------------------------------------------------------
+
+# json_size counts the text as stored (its spacing kept); jsonb_count an object's members or an
+# array's elements, 0 for a scalar; path_size the canonical path text ($."a b"[*]).
+query IIIII nosort
+SELECT id, json_size(a), jsonb_count(b), jsonb_count(d), path_size(p::jsonpath) FROM j ORDER BY id
+----
+1
+22
+2
+3
+5
+2
+2
+0
+0
+10
+3
+NULL
+NULL
+NULL
+NULL
+
+query IIIII nosort
+SELECT json_size('{"a":1}'::json), json_size(CAST('{"a" : 1}' AS json)), jsonb_count('{"a":1, "b":2}'::jsonb), jsonb_count(CAST(a AS jsonb)), json_size(b::json) FROM j WHERE id = 1
+----
+7
+9
+2
+2
+21
+
+query III nosort
+SELECT path_size('$.a'::jsonpath), path_size(CAST('$ . a' AS jsonpath)), path_size(jsonpath '$.a[*] ? (@ > 1)')
+----
+5
+5
+16
+
+# ---- an expression of the type ---------------------------------------------------------------------
+
+query IIII nosort
+SELECT json_size(a -> 'y'), jsonb_count(b -> 'y'), jsonb_count(b #> '{y}'), jsonb_count(b - 'x') FROM j WHERE id = 1
+----
+6
+2
+2
+1
+
+query III nosort
+SELECT jsonb_count(jsonb_build_object('a', 1, 'b', 2)), jsonb_count(jsonb_build_array()), json_size(json_build_array(1, 2))
+----
+2
+0
+6
+
+# ---- a bare string literal, NULL ---------------------------------------------------------------------
+
+# A bare string literal is read by the slot type's input: json keeps the text, jsonb parses it, and
+# jsonpath compiles it to its canonical text.
+query IIII nosort
+SELECT json_size('{"a" :  1}'), jsonb_count('[1, [2, 3]]'), path_size('$.a'), path_size('$ . "a"')
+----
+10
+2
+5
+5
+
+query IIII nosort
+SELECT jsonb_count('3'), jsonb_count('"s"'), jsonb_count('null'), jsonb_count('{}')
+----
+0
+0
+0
+0
+
+query III nosort
+SELECT json_size(NULL), jsonb_count(NULL), path_size(NULL)
+----
+NULL
+NULL
+NULL
+
+# A malformed literal is the input's error, raised when the statement is resolved.
+statement error 22P02
+SELECT json_size('{"a":')
+
+statement error 22P02
+SELECT jsonb_count('[1,')
+
+statement error 42601
+SELECT path_size('$.a[') FROM j WHERE false
+
+# ---- a bind parameter ----------------------------------------------------------------------------------
+
+# params: '{"a": 1, "b": [2]}'
+query I nosort
+SELECT jsonb_count($1)
+----
+2
+
+# params: '{"a":  1}'
+query I nosort
+SELECT json_size($1)
+----
+9
+
+# params: NULL
+query I nosort
+SELECT path_size($1)
+----
+NULL
+
+# params: '[1,'
+statement error 22P02
+SELECT jsonb_count($1)
+
+# A text value bound to a jsonpath parameter is read through jsonpath_in, as a string literal is
+# (api.md §5): compiled, and the host function receives its canonical text ($."a b"[*], 10 bytes); a
+# malformed path is 42601, a malformed json text 22P02.
+# params: '$ . "a b" [*]'
+query I nosort
+SELECT path_size($1)
+----
+10
+
+# params: 'lax $.a ? (@ > 0)'
+query BB nosort
+SELECT jsonb_path_exists('{"a": 1}', $1), '{"a": [0]}'::jsonb @? $1
+----
+true
+false
+
+# params: '$.a['
+statement error 42601
+SELECT path_size($1)
+
+# params: '$ ? ('
+statement error 42601
+SELECT jsonb_path_exists('{}', $1)
+
+# params: '{"a":'
+statement error 22P02
+SELECT json_size($1)
+
+# ---- another json type, or text: no implicit cast -----------------------------------------------------
+
+statement error 42883
+SELECT jsonb_count(a) FROM j
+
+statement error 42883
+SELECT json_size(b) FROM j
+
+statement error 42883
+SELECT path_size(p) FROM j
+
+# ---- plan and cost -----------------------------------------------------------------------------------
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT jsonb_count(b) FROM j WHERE id = 1
+----
+0
+Filter
+filter=(#0 = 1); output=[jsonb_count(#2)]
+1
+Scan j
+PK bound: id = 1; touched=2
+
+# Each call charges the function's declared cost (1), as any host call does.
+# cost: 4
+query T nosort
+SELECT b FROM j WHERE id = 1
+----
+{"x": 1, "y": [1, 2]}
+
+# cost: 5
+query I nosort
+SELECT jsonb_count(b) FROM j WHERE id = 1
+----
+2
+
+# cost: 6
+query II nosort
+SELECT json_size(a), path_size('$.a') FROM j WHERE id = 1
+----
+22
+5

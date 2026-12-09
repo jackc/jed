@@ -22,13 +22,16 @@ internal enum TypeRules {
         } else if let composite = composites[syntax.name] { result = TypeDescriptor(.composite(composite)) }
         else { throw JedError("42704", "type does not exist: \(syntax.name)").at(syntax.span.position) }
         if !syntax.modifiers.isEmpty || !syntax.intervalFields.isEmpty {
+            if case .scalar(.decimal) = result.type {
+                let signed = try syntax.modifiers.map(signedLiteral)
+                let precision = signed.first ?? 0, scale = signed.count > 1 ? signed[1] : 0
+                guard (1...1000).contains(precision) else { throw JedError("22023", "NUMERIC precision \(precision) must be between 1 and 1000") }
+                guard (-1000...1000).contains(scale) else { throw JedError("22023", "NUMERIC scale \(scale) must be between -1000 and 1000") }
+                result.decimal = try DecimalTypmod(precision: Int(precision), scale: Int(scale))
+                return try finishArray(result, syntax)
+            }
             let modifiers = try syntax.modifiers.map(unsignedLiteral)
             switch result.type {
-            case .scalar(.decimal):
-                let precision = modifiers.first ?? 0, scale = modifiers.count > 1 ? modifiers[1] : 0
-                guard (1...1000).contains(precision) else { throw JedError("22023", "NUMERIC precision \(precision) must be between 1 and 1000") }
-                guard scale <= precision else { throw JedError("22023", "NUMERIC scale \(scale) must be between 0 and precision \(precision)") }
-                result.decimal = try DecimalTypmod(precision: Int(precision), scale: Int(scale))
             case .scalar(.text):
                 guard modifiers.count == 1 else { throw JedError("42601", "varchar takes exactly one type modifier (a length)") }
                 guard modifiers[0] >= 1 else { throw JedError("22023", "length for type varchar must be at least 1") }
@@ -48,14 +51,25 @@ internal enum TypeRules {
             default: throw JedError("0A000", "a type modifier is not supported for type \(result.type.name)")
             }
         }
-        if syntax.arrayDimensions != 0 {
-            guard result.decimal == nil, result.textLimit == nil, result.temporal == nil else {
-                throw JedError("0A000", "array element type modifiers are not supported")
-            }
-            _ = try ValueCodec.arrayElement(result.type)
-            result = TypeDescriptor(.array(result.type))
-        }
+        return try finishArray(result, syntax)
+    }
+    /// `T[]` keeps the element's typmod on the array descriptor (array.md §13).
+    private static func finishArray(_ element: TypeDescriptor, _ syntax: SQLTypeSyntax) throws -> TypeDescriptor {
+        guard syntax.arrayDimensions != 0 else { return element }
+        _ = try ValueCodec.arrayElement(element.type)
+        var result = TypeDescriptor(.array(element.type))
+        result.decimal = element.decimal; result.textLimit = element.textLimit; result.temporal = element.temporal
         return result
+    }
+    static func signedLiteral(_ spelling: String) throws -> Int64 {
+        if spelling.hasPrefix("-") {
+            let magnitude = try unsignedLiteral(String(spelling.dropFirst()))
+            guard magnitude <= UInt64(Int64.max) else { throw JedError("22003", "integer literal out of range") }
+            return -Int64(magnitude)
+        }
+        let magnitude = try unsignedLiteral(spelling)
+        guard magnitude <= UInt64(Int64.max) else { throw JedError("22003", "integer literal out of range") }
+        return Int64(magnitude)
     }
 
     /// Lexer-admitted SQL integer spellings (including radix and separators).

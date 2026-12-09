@@ -1,0 +1,120 @@
+# A comparison of two host values charges as a bytea comparison does (spec/design/cost.md
+# "varlen_compare", host-types.md §10): beside its operator_eval, varlen_compare × (W − 1), W the
+# shorter body in bytes. An inet body is 10 bytes for IPv4 and 34 for IPv6 (host-types.md §11), so an
+# IPv4 pair charges 9 more, an IPv6 pair 33, a mixed pair 9 — at every site a bytea pair charges: the
+# comparison operators, NULLIF, GREATEST/LEAST and the MIN/MAX fold. IS [NOT] DISTINCT FROM charges no
+# varlen_compare for either. No row here is bounded (the column is no key). Cross-core-checked, not
+# oracle-checked (cost is jed's own).
+# requires: host.types, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.aggregates, query.is_distinct_from, expr.nullif, expr.greatest_least, cast.string_literal, types.i32, resource.cost_metering, expr.coalesce, query.union, types.array, types.array_multidim
+# load-extension: inet
+
+statement ok
+CREATE TABLE c (id i32 PRIMARY KEY, a inet)
+
+statement ok
+INSERT INTO c VALUES (1, '10.0.0.1'), (2, '10.0.0.2'), (3, '2001:db8::1'), (4, NULL)
+
+# The scan and the one produced row.
+# cost: 10
+query I nosort
+SELECT count(*) FROM c
+----
+4
+
+# Three non-NULL comparisons: the two IPv4 ones charge 9 each, the IPv6 one against the IPv4 constant
+# 9 too (the shorter body).
+# cost: 37
+query I nosort
+SELECT id FROM c WHERE a = '10.0.0.2'
+----
+2
+
+# An IPv6 constant: the IPv6 row charges 33.
+# cost: 63
+query I nosort
+SELECT id FROM c WHERE a < '2001:db8::2'
+----
+1
+2
+3
+
+# IS NOT DISTINCT FROM charges its operator_eval alone.
+# cost: 10
+query I nosort
+SELECT id FROM c WHERE a IS NOT DISTINCT FROM '10.0.0.2'
+----
+2
+
+# cost: 38
+query T nosort
+SELECT NULLIF(a, '2001:db8::1') FROM c WHERE id = 3
+----
+NULL
+
+# cost: 38
+query T nosort
+SELECT GREATEST(a, '2001:db8::5') FROM c WHERE id = 3
+----
+2001:db8::5
+
+# cost: 23
+query T nosort
+SELECT LEAST(a, '10.0.0.0', '9.0.0.0') FROM c WHERE id = 1
+----
+9.0.0.0
+
+# The MIN/MAX fold compares each non-NULL value with the running extreme.
+# cost: 50
+query TT nosort
+SELECT min(a), max(a) FROM c
+----
+10.0.0.1
+2001:db8::1
+
+# An array converted to a common type (host-types.md §5.3 "Arrays of host types") charges the cast
+# function's declared cost (1) for each non-NULL element, and nothing else: a NULL array or element
+# is free. Against the same query over unconverted arrays, COALESCE(ca.c, ca.i) adds 4 (rows 1 and 3
+# convert two elements each; row 2's NULL cidr[] none), and the UNION ALL's cidr[] arm 4.
+statement ok
+CREATE TABLE ca (id i32 PRIMARY KEY, c cidr[], i inet[])
+
+statement ok
+INSERT INTO ca VALUES (1, '{10.0.0.0/8,NULL,10.1.0.0/16}', '{10.0.0.1}'), (2, NULL, '{10.0.0.2}'), (3, '{{10.3.0.0/16},{10.4.0.0/16}}', NULL)
+
+# cost: 10
+query T nosort
+SELECT COALESCE(c, c) FROM ca ORDER BY id
+----
+{10.0.0.0/8,NULL,10.1.0.0/16}
+NULL
+{{10.3.0.0/16},{10.4.0.0/16}}
+
+# cost: 14
+query T nosort
+SELECT COALESCE(c, i) FROM ca ORDER BY id
+----
+{10.0.0.0/8,NULL,10.1.0.0/16}
+{10.0.0.2}
+{{10.3.0.0/16},{10.4.0.0/16}}
+
+# cost: 14
+query T rowsort
+SELECT i FROM ca UNION ALL SELECT i FROM ca
+----
+{10.0.0.1}
+{10.0.0.1}
+{10.0.0.2}
+{10.0.0.2}
+NULL
+NULL
+
+# cost: 18
+query T rowsort
+SELECT c FROM ca UNION ALL SELECT i FROM ca
+----
+{10.0.0.0/8,NULL,10.1.0.0/16}
+NULL
+{{10.3.0.0/16},{10.4.0.0/16}}
+{10.0.0.1}
+{10.0.0.2}
+NULL

@@ -1,0 +1,61 @@
+# The estimate of a regexp SRF (functions.md "The regexp SRFs", regex.md §8c) under EXPLAIN and
+# EXPLAIN ANALYZE. Its single resolved argument is the regexp call node itself, an interior node, so
+# the estimator counts one operator_eval for it (estimator.md §8.2, §8.3 "an SRF owns argument work
+# plus generated_row") on top of the default 1000-row cardinality (estimator.md §7.2): 1000
+# generated_row + 1000 row_produced + 1 = 2001. ANALYZE renders the same planned estimate on its
+# Analyze root and on the SRF row (explain.md §3) — the plan is not re-estimated for being run — and
+# its actual cost is the call node's regexp_match charges plus one generated_row and row_produced
+# per produced row. Pinned by query/explain_shapes.test for plain EXPLAIN of regexp_matches only.
+# EXPLAIN is jed-owned output (cross-core checked, not oracle-comparable).
+# Format + `requires`: ../../../design/conformance.md.
+# requires: query.select, query.set_returning, func.regexp_matches, func.regexp_split_to_table, query.explain, query.explain_analyze, resource.cost_metering, types.text
+
+query ITTII nosort
+EXPLAIN SELECT * FROM regexp_matches('abc', 'b', 'g')
+----
+0
+SRF regexp_matches
+-
+1000
+2001
+
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT * FROM regexp_matches('abc', 'b', 'g')
+----
+0
+Analyze
+cost=84 rows=1
+1000
+2001
+84
+1
+SRF regexp_matches
+-
+1000
+2001
+84
+
+query ITTII nosort
+EXPLAIN SELECT * FROM regexp_split_to_table('a,b,c', ',')
+----
+0
+SRF regexp_split_to_table
+-
+1000
+2001
+
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT * FROM regexp_split_to_table('a,b,c', ',')
+----
+0
+Analyze
+cost=55 rows=3
+1000
+2001
+55
+1
+SRF regexp_split_to_table
+-
+1000
+2001
+55

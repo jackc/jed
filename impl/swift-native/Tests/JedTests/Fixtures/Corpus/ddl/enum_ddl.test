@@ -1,0 +1,232 @@
+# Enum types — the DDL surface (spec/design/enum.md §1): CREATE TYPE … AS ENUM, ALTER TYPE … ADD VALUE
+# [IF NOT EXISTS] [BEFORE | AFTER], DROP TYPE with dependency errors, and the label rules. Enum
+# values, casts, comparison, keys and the support functions are in ../types/enum.test. In disk mode
+# the harness reopens before every record, so each ADD VALUE is read back from the catalog.
+# Ledgered divergences exercised here: a duplicate label in CREATE TYPE is 42710 (PostgreSQL leaks
+# its catalog's 23505), and DROP TYPE … CASCADE of a type a column uses is 0A000 (composite.md §7).
+# Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.drop_table, dml.insert, query.select, query.order_by, types.enum, types.composite, types.array, types.i32, types.text, func.enum_support
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+query T nosort
+SELECT enum_range(NULL::mood)
+----
+{sad,ok,happy}
+
+# The type namespace is shared with composite types.
+statement error 42710
+CREATE TYPE mood AS ENUM ('x')
+
+statement error 42710
+CREATE TYPE mood AS (a i32)
+
+statement ok
+CREATE TYPE pt AS (x i32, y i32)
+
+statement error 42710
+CREATE TYPE pt AS ENUM ('a')
+
+# A label may not repeat (jed 42710; PostgreSQL 23505 from its catalog index — ledgered).
+statement error 42710
+CREATE TYPE dup AS ENUM ('a', 'b', 'a')
+
+# A label is at most 63 bytes; 63 is accepted, 64 is 42602.
+statement error 42602
+CREATE TYPE toolong AS ENUM ('0123456789012345678901234567890123456789012345678901234567890123')
+
+statement ok
+CREATE TYPE longest AS ENUM ('012345678901234567890123456789012345678901234567890123456789012')
+
+statement ok
+DROP TYPE longest
+
+# Zero labels and the empty label are both legal.
+statement ok
+CREATE TYPE nothing AS ENUM ()
+
+query T nosort
+SELECT enum_range(NULL::nothing)
+----
+{}
+
+statement ok
+CREATE TYPE blank AS ENUM ('', ' ', 'a b')
+
+query T nosort
+SELECT enum_range(NULL::blank)
+----
+{""," ","a b"}
+
+statement ok
+DROP TYPE blank
+
+# --- ALTER TYPE … ADD VALUE ---
+
+# With no position the label is appended last.
+statement ok
+ALTER TYPE mood ADD VALUE 'ecstatic'
+
+statement ok
+ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'
+
+statement ok
+ALTER TYPE mood ADD VALUE 'great' AFTER 'happy'
+
+statement ok
+ALTER TYPE mood ADD VALUE 'miserable' BEFORE 'sad'
+
+statement ok
+ALTER TYPE mood ADD VALUE 'blissful' AFTER 'ecstatic'
+
+query T nosort
+SELECT enum_range(NULL::mood)
+----
+{miserable,sad,meh,ok,happy,great,ecstatic,blissful}
+
+# Repeated insertion at one spot keeps the order (each new label lands right after 'ok').
+statement ok
+ALTER TYPE mood ADD VALUE 'ok1' AFTER 'ok'
+
+statement ok
+ALTER TYPE mood ADD VALUE 'ok2' AFTER 'ok'
+
+statement ok
+ALTER TYPE mood ADD VALUE 'ok3' AFTER 'ok'
+
+statement ok
+ALTER TYPE mood ADD VALUE 'ok4' BEFORE 'ok1'
+
+query T nosort
+SELECT enum_range(NULL::mood)
+----
+{miserable,sad,meh,ok,ok3,ok2,ok4,ok1,happy,great,ecstatic,blissful}
+
+# An existing label is 42710, unless IF NOT EXISTS (then a silent no-op).
+statement error 42710
+ALTER TYPE mood ADD VALUE 'ok'
+
+statement ok
+ALTER TYPE mood ADD VALUE IF NOT EXISTS 'ok'
+
+# The existence check comes before the neighbor check.
+statement ok
+ALTER TYPE mood ADD VALUE IF NOT EXISTS 'ok' BEFORE 'nosuch'
+
+statement error 22023
+ALTER TYPE mood ADD VALUE IF NOT EXISTS 'zz' BEFORE 'nosuch'
+
+statement error 22023
+ALTER TYPE mood ADD VALUE 'zz' AFTER 'nosuch'
+
+statement error 42602
+ALTER TYPE mood ADD VALUE '0123456789012345678901234567890123456789012345678901234567890123'
+
+statement error 42602
+ALTER TYPE mood ADD VALUE IF NOT EXISTS '0123456789012345678901234567890123456789012345678901234567890123'
+
+# A missing type is 42704 (a built-in type name too: ALTER TYPE names a catalog type); a composite
+# type is 42809, not an enum.
+statement error 42704
+ALTER TYPE nosuch ADD VALUE 'x'
+
+statement error 42809
+ALTER TYPE pt ADD VALUE 'x'
+
+statement error 42704
+ALTER TYPE integer ADD VALUE 'x'
+
+# ADD VALUE on an empty enum, and BEFORE a label it does not have.
+statement error 22023
+ALTER TYPE nothing ADD VALUE 'a' BEFORE 'b'
+
+statement ok
+ALTER TYPE nothing ADD VALUE 'a'
+
+statement ok
+ALTER TYPE nothing ADD VALUE 'b' BEFORE 'a'
+
+query T nosort
+SELECT enum_range(NULL::nothing)
+----
+{b,a}
+
+# Rows stored before ADD VALUE keep their order relative to the new labels.
+statement ok
+CREATE TABLE feel (id i32 PRIMARY KEY, m mood)
+
+statement ok
+INSERT INTO feel VALUES (1, 'happy'), (2, 'sad'), (3, 'ok'), (4, NULL)
+
+statement ok
+ALTER TYPE mood ADD VALUE 'fine' BEFORE 'happy'
+
+statement ok
+INSERT INTO feel VALUES (5, 'fine'), (6, 'meh')
+
+query IT nosort
+SELECT id, m FROM feel ORDER BY m, id
+----
+2
+sad
+6
+meh
+3
+ok
+5
+fine
+1
+happy
+4
+NULL
+
+# --- DROP TYPE and dependencies ---
+
+statement error 2BP01
+DROP TYPE mood
+
+statement ok
+CREATE TYPE color AS ENUM ('red', 'green')
+
+statement ok
+CREATE TYPE paint AS (c color, coats i32)
+
+statement error 2BP01
+DROP TYPE color
+
+statement ok
+DROP TYPE paint
+
+statement ok
+CREATE TABLE palette (id i32 PRIMARY KEY, cs color[])
+
+statement error 2BP01
+DROP TYPE color
+
+statement ok
+DROP TABLE palette
+
+statement ok
+DROP TYPE color
+
+statement error 42704
+DROP TYPE color
+
+statement ok
+DROP TYPE IF EXISTS color
+
+statement ok
+DROP TABLE feel
+
+statement ok
+DROP TYPE mood
+
+statement ok
+DROP TYPE nothing
+
+statement ok
+DROP TYPE pt
+
+statement error 42704
+SELECT NULL::mood

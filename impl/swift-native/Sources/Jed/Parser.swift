@@ -178,8 +178,8 @@ internal final class SQLParser {
         }
         var result = SQLTypeSyntax(name: name, span: span(start))
         if eatSymbol("(") {
-            result.modifiers.append(try integerSpelling(signed: false))
-            if eatSymbol(",") { result.modifiers.append(try integerSpelling(signed: false)) }
+            result.modifiers.append(try integerSpelling(signed: true))
+            if eatSymbol(",") { result.modifiers.append(try integerSpelling(signed: true)) }
             try expectSymbol(")")
         } else if name.utf8 == Array("interval".utf8) {
             try intervalQualifier(&result)

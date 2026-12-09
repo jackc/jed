@@ -1,0 +1,288 @@
+# A host type beside a built-in one (spec/design/host-types.md §2.4, §5.2, §5.3; layout-classes.md
+# §13.4), through the `layouts` test extension's `label` (host-types.md §11.1): a varbytes type of
+# the string category S, not preferred, with the implicit cast label → text (label_text). It
+# behaves as PostgreSQL's varchar does beside text: CASE, COALESCE, GREATEST/LEAST, ARRAY[…], VALUES
+# and set operations over label and text are text, and a built-in text slot takes a label through
+# the cast. jed-only (the extension has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.types, ddl.create_table, ddl.primary_key, ddl.check, ddl.create_table_as, func.array_quantified, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.order_by, query.derived_table, query.values, query.union, query.explain, expr.case, expr.coalesce, expr.greatest_least, cast.explicit, cast.string_literal, types.i32, types.text, types.bpchar, types.array, resource.cost_metering
+# load-extension: layouts
+
+statement ok
+CREATE TABLE lt (id i32 PRIMARY KEY, l label, t text, ic icase, b bpchar(4))
+
+statement ok
+INSERT INTO lt VALUES (1, 'Lab', 'text1', 'Ab', 'ab'), (2, NULL, 'text2', NULL, NULL), (3, 'Zed', NULL, 'z', 'q')
+
+# ---- unification (§5.3) --------------------------------------------------------------------------
+
+# label then text: label is not preferred and label → text is implicit (text → label is not), so
+# the common type is text; text first is text (text is preferred). label with label stays label. A
+# bare NULL takes no part, and a bare string literal is read as the common type: label beside label
+# alone, text once text is among the inputs. A CASE without ELSE scans its implicit NULL first.
+statement ok
+CREATE TABLE r1 AS SELECT COALESCE(l, t) AS a, COALESCE(t, l) AS b, COALESCE(l, l) AS c, COALESCE(NULL, l, NULL) AS d, COALESCE(l, 'lit') AS e, COALESCE(l, 'lit', t) AS f, CASE WHEN id = 1 THEN l END AS g, CASE WHEN id = 1 THEN l ELSE t END AS h FROM lt
+
+query TT nosort
+SELECT name, type FROM jed_columns WHERE table_name = 'r1' ORDER BY ordinal
+----
+a
+text
+b
+text
+c
+label
+d
+label
+e
+label
+f
+text
+g
+label
+h
+text
+
+query TTTTTTTT nosort
+SELECT a, b, c, d, e, f, g, h FROM r1 ORDER BY a
+----
+Lab
+text1
+Lab
+Lab
+Lab
+Lab
+Lab
+Lab
+Zed
+Zed
+Zed
+Zed
+Zed
+Zed
+NULL
+NULL
+text2
+text2
+NULL
+NULL
+lit
+lit
+NULL
+text2
+
+# A set operation, a VALUES column, ARRAY[…] and GREATEST unify the same way; a literal column
+# beside a label column is a label.
+statement ok
+CREATE TABLE r2 AS SELECT l AS a FROM lt UNION SELECT t FROM lt
+
+statement ok
+CREATE TABLE r3 AS SELECT l AS a FROM lt UNION ALL SELECT 'x'
+
+statement ok
+CREATE TABLE r4 AS SELECT * FROM (VALUES ('a'::label), ('b'), ('c'::text)) v(a)
+
+statement ok
+CREATE TABLE r5 AS SELECT ARRAY[l, t] AS a, GREATEST(l, t) AS b FROM lt
+
+query TT nosort
+SELECT table_name, type FROM jed_columns WHERE table_name IN ('r2', 'r3', 'r4', 'r5') ORDER BY table_name, ordinal
+----
+r2
+text
+r3
+label
+r4
+text
+r5
+text[]
+r5
+text
+
+query T nosort
+SELECT a FROM r2 ORDER BY a
+----
+Lab
+Zed
+text1
+text2
+NULL
+
+query T nosort
+SELECT a FROM r3 ORDER BY a
+----
+Lab
+Zed
+x
+NULL
+
+query T nosort
+SELECT a FROM r4 ORDER BY a
+----
+a
+b
+c
+
+query TT nosort
+SELECT a, b FROM r5 ORDER BY b
+----
+{Zed,NULL}
+Zed
+{Lab,text1}
+text1
+{NULL,text2}
+text2
+
+# icase is of category U: label (S) and icase do not unify, in either order (42804).
+statement error 42804
+SELECT COALESCE(l, ic) FROM lt
+
+statement error 42804
+SELECT CASE WHEN id = 1 THEN ic ELSE l END FROM lt
+
+statement error 42804
+SELECT l FROM lt UNION SELECT ic FROM lt
+
+# bpchar is of category S too, but neither label → bpchar nor bpchar → label is an implicit cast:
+# the candidate stays the first type and the other input cannot convert to it — PostgreSQL's
+# 42846 (coerce_to_common_type).
+statement error 42846
+SELECT COALESCE(l, b) FROM lt
+
+statement error 42846
+SELECT COALESCE(b, l) FROM lt
+
+statement error 42846
+SELECT * FROM (VALUES ('a'::label), ('b'::bpchar)) v(a)
+
+# ---- a built-in function's slot (§5.2) -----------------------------------------------------------
+
+# A label argument fills a text slot through label → text.
+query ITTT nosort
+SELECT length(l), upper(l), lower(l), substr(l, 2) FROM lt ORDER BY id
+----
+3
+LAB
+lab
+ab
+NULL
+NULL
+NULL
+NULL
+3
+ZED
+zed
+ed
+
+# A comparison of label and text applies the one implicit direction (§5.2).
+query BBB nosort
+SELECT l = t, l < t, t = l FROM lt ORDER BY id
+----
+false
+true
+false
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+
+# The host function takes only a label: no cast reaches label from text (42883).
+statement error 42883
+SELECT label_text(t) FROM lt
+
+# EXPLAIN shows the unifying cast and the slot's cast as calls of label_text.
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT CASE WHEN id = 1 THEN l ELSE t END, COALESCE(l, t), length(l) FROM lt
+----
+0
+Scan lt
+Full scan; touched=3; output=[(case when (#0 = 1) then label_text(#1) else #2 end), coalesce(label_text(#1), #2), length(label_text(#1))]
+3
+28
+
+# ---- cost ------------------------------------------------------------------------------------------
+
+# A unifying cast is charged as a call where it is evaluated: label_text (cost 1) on the row's
+# first COALESCE argument, one more than the plain COALESCE(t, t).
+# cost: 5
+query T nosort
+SELECT COALESCE(t, t) FROM lt WHERE id = 1
+----
+text1
+
+# cost: 6
+query T nosort
+SELECT COALESCE(l, t) FROM lt WHERE id = 1
+----
+Lab
+
+# A set-operation column charges the cast once per non-NULL value of the converted arm (two here),
+# before the call; UNION ALL keeps the left arm's rows, then the right's.
+# cost: 14
+query T nosort
+SELECT t FROM lt UNION ALL SELECT t FROM lt
+----
+text1
+text2
+NULL
+text1
+text2
+NULL
+
+# cost: 16
+query T nosort
+SELECT t FROM lt UNION ALL SELECT l FROM lt
+----
+text1
+text2
+NULL
+Lab
+NULL
+Zed
+
+# A built-in call's arguments are probed for a host type once per statement (host-types.md §5.2), so
+# nesting stays cheap: without the memo each level doubled the resolution work.
+query T nosort
+SELECT upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper('a' || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b')
+----
+ABBBBBBBBBBBBBBBBBBBBBBBBB
+
+# ---- op ANY / ALL over an array of labels ----------------------------------------------------------
+
+# text beside label[]: the implicit cast label → text converts every element of the array to text
+# (an element-wise cast through label_text, host-types.md §5.2), and text compares.
+query BB nosort
+SELECT 'Lab'::text = ANY (ARRAY['x'::label, 'Lab'::label]), 'Lab'::text <> ALL (ARRAY['x'::label, NULL])
+----
+true
+NULL
+
+statement ok
+CREATE TABLE la (id i32 PRIMARY KEY, t text, ls label[], CHECK (t = ANY (ls)))
+
+statement ok
+INSERT INTO la VALUES (1, 'a', '{a,b}'), (2, NULL, '{a}'), (3, 'c', NULL)
+
+statement error 23514
+INSERT INTO la VALUES (4, 'z', '{a,b}')
+
+query IB nosort
+SELECT id, t = ANY (ls) FROM la ORDER BY id
+----
+1
+true
+2
+NULL
+3
+NULL
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT id FROM la WHERE t = ANY (ls)
+----
+0
+Filter
+filter=#1 = any(array_cast(#2)); output=[#0]
+1
+Scan la
+Full scan; touched=3

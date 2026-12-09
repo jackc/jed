@@ -1,0 +1,176 @@
+# The jed_matviews catalog relation (spec/design/materialized-views.md §10, introspection.md §5.5):
+# `name text`, `definition text`, `columns text[]`, `populated boolean`, one row per materialized view
+# in ascending name byte order. The definition is stored as a view's (views.md §3/§5, `*` frozen). A
+# materialized view is not a row of jed_tables or jed_views; jed_columns lists its columns with their
+# stored types, and jed_indexes its indexes. Scoping, read-only rejection, privileges, and cost
+# follow jed_tables. jed-specific, so CROSS-CORE-checked, NOT PostgreSQL-oracle-checked.
+# requires: ddl.materialized_view, introspect.views, introspect.tables, introspect.columns, introspect.indexes, ddl.view, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, query.select, query.select_star, query.where_eq, query.order_by, query.explain, session.privileges, resource.cost_metering, types.i32, types.i64, types.text, types.decimal, types.varchar_length, cast.operator
+
+query TTTB rowsort
+SELECT name, definition, columns, populated FROM jed_matviews
+----
+
+statement ok
+CREATE TABLE t (a i32 PRIMARY KEY, b varchar(5), c decimal(6,2))
+
+statement ok
+INSERT INTO t VALUES (1, 'x', 1.50)
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT * FROM t WHERE a > 0
+
+statement ok
+CREATE MATERIALIZED VIEW mz (k, n) AS SELECT a, count(*) FROM t GROUP BY a WITH NO DATA
+
+statement ok
+CREATE VIEW v AS SELECT a FROM mv
+
+query TTTB nosort
+SELECT name, definition, columns, populated FROM jed_matviews ORDER BY name
+----
+mv
+select "t" . "a" , "t" . "b" , "t" . "c" from t where a > 0
+{a,b,c}
+true
+mz
+select a , count ( * ) from t group by a
+{k,n}
+false
+
+# not tables, not views
+query T nosort
+SELECT name FROM jed_tables ORDER BY name
+----
+t
+
+query T nosort
+SELECT name FROM jed_views ORDER BY name
+----
+v
+
+# the stored column types: CREATE TABLE … AS's, typmods kept
+query TITBT nosort
+SELECT table_name, ordinal, type, not_null, name FROM jed_columns WHERE table_name IN ('mv', 'mz') ORDER BY table_name, ordinal
+----
+mv
+1
+i32
+false
+a
+mv
+2
+varchar(5)
+false
+b
+mv
+3
+decimal(6,2)
+false
+c
+mz
+1
+i32
+false
+k
+mz
+2
+i64
+false
+n
+
+statement ok
+CREATE INDEX mv_b ON mv (b)
+
+query TT nosort
+SELECT name, table_name FROM jed_indexes ORDER BY name
+----
+mv_b
+mv
+
+statement ok
+REFRESH MATERIALIZED VIEW mz
+
+statement ok
+ALTER MATERIALIZED VIEW mz RENAME COLUMN n TO total
+
+query TB nosort
+SELECT columns, populated FROM jed_matviews WHERE name = 'mz'
+----
+{k,total}
+true
+
+# --- scoping ---------------------------------------------------------------------------------------
+
+query T nosort
+SELECT name FROM main.jed_matviews ORDER BY name
+----
+mv
+mz
+
+query T nosort
+SELECT name FROM temp.jed_matviews
+----
+
+statement error 42P01
+SELECT name FROM nosuchdb.jed_matviews
+
+# --- read-only, and its name is reserved ---------------------------------------------------------------
+
+statement error 42809
+INSERT INTO jed_matviews VALUES ('x', 'select 1', '{x}', true)
+
+statement error 42809
+DROP MATERIALIZED VIEW jed_matviews
+
+statement error 42939
+CREATE MATERIALIZED VIEW jed_matviews AS SELECT 1 AS one
+
+statement error 42809
+REFRESH MATERIALIZED VIEW jed_matviews
+
+# --- cost: one generated_row per produced row; no page is read ---------------------------------------
+
+# 2 materialized views: 2 generated_row + 2 row_produced = 4
+# cost: 4
+query T rowsort
+SELECT name FROM jed_matviews
+----
+mv
+mz
+
+query ITTII nosort
+EXPLAIN SELECT name FROM jed_matviews
+----
+0
+Catalog Scan jed_matviews
+db=main
+2
+4
+
+# --- privileges: gated like a user table -----------------------------------------------------------
+
+# default_privileges: NONE
+statement error 42501
+SELECT name FROM jed_matviews
+
+# default_privileges: NONE
+# grant: SELECT ON jed_matviews
+query I nosort
+SELECT count(*) FROM jed_matviews
+----
+2
+
+# --- dropping removes its row --------------------------------------------------------------------
+
+statement ok
+DROP MATERIALIZED VIEW mv CASCADE
+
+statement ok
+DROP MATERIALIZED VIEW mz
+
+query T rowsort
+SELECT name FROM jed_matviews
+----
+
+statement ok
+DROP TABLE t

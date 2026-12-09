@@ -1,0 +1,59 @@
+{
+  "fixture": "typmod_time.jed",
+  "runs": [
+    {
+      "level": "quick",
+      "max_findings": 100,
+      "constraints": true,
+      "report": {
+        "findings": [
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "tm",
+            "page": null,
+            "key": "80000002"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "tm",
+            "page": null,
+            "key": "80000003"
+          }
+        ],
+        "truncated": false,
+        "skipped": [],
+        "pages": 2,
+        "rows": 4
+      }
+    },
+    {
+      "level": "full",
+      "max_findings": 100,
+      "constraints": true,
+      "report": {
+        "findings": [
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "tm",
+            "page": null,
+            "key": "80000002"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "tm",
+            "page": null,
+            "key": "80000003"
+          }
+        ],
+        "truncated": false,
+        "skipped": [],
+        "pages": 2,
+        "rows": 4
+      }
+    }
+  ]
+}

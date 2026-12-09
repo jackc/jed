@@ -1,0 +1,332 @@
+# INSERT ... ON CONFLICT inference beyond plain columns (spec/design/upsert.md §2/§3/§4, views.md
+# §15.7 — PostgreSQL's infer_arbiter_indexes): an element may be an expression spelled like a CREATE
+# INDEX key, matched structurally against a unique index's expression keys; every inferable unique
+# index is an arbiter, so several implied partial indexes arbitrate together, checked one at a time
+# with a per-arbiter second-affect rule; and through an updatable view the elements and the WHERE
+# index_predicate are written in the view's columns. Rows and error codes are probed against the
+# PostgreSQL 18 oracle. Format: ../../../design/conformance.md.
+# requires: dml.upsert_arbiter_inference, dml.upsert_partial_arbiter, dml.insert_on_conflict_decorations, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, ddl.index_partial, ddl.collate_column, ddl.view, dml.view_write, dml.view_on_conflict, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_on_conflict, dml.returning, query.select, query.order_by, query.aggregates, query.subquery_scalar, query.window_ranking, expr.arithmetic, types.i32, types.text, types.boolean
+
+statement ok
+CREATE TABLE u (id i32 PRIMARY KEY, email text, n i32)
+
+statement ok
+CREATE UNIQUE INDEX u_lower ON u (lower(email))
+
+statement ok
+INSERT INTO u VALUES (1, 'A@x', 0)
+
+# --- An expression element matches the expression key -------------------------------------------
+
+query ITI
+INSERT INTO u VALUES (2, 'a@X', 5) ON CONFLICT (lower(email)) DO UPDATE SET n = u.n + 10 RETURNING *
+----
+1
+A@x
+10
+
+# A parenthesized form is the same element.
+query ITI
+INSERT INTO u VALUES (3, 'A@X', 5) ON CONFLICT ((lower(email))) DO UPDATE SET n = excluded.n RETURNING *
+----
+1
+A@x
+5
+
+statement ok
+INSERT INTO u VALUES (4, 'B@x', 0), (5, 'b@X', 1) ON CONFLICT (lower(email)) DO NOTHING
+
+query ITI
+SELECT * FROM u ORDER BY id
+----
+1
+A@x
+5
+4
+B@x
+0
+
+# Matching is syntactic: another expression, the bare column, or an extra element match nothing.
+statement error 42P10
+INSERT INTO u VALUES (6, 'c', 0) ON CONFLICT (upper(email)) DO NOTHING
+
+statement error 42P10
+INSERT INTO u VALUES (6, 'c', 0) ON CONFLICT (email) DO NOTHING
+
+statement error 42P10
+INSERT INTO u VALUES (6, 'c', 0) ON CONFLICT (lower(email), id) DO NOTHING
+
+# A parenthesized bare column is a column element.
+statement ok
+CREATE TABLE uc (id i32, email text)
+
+statement ok
+CREATE UNIQUE INDEX uc_email ON uc (email)
+
+statement ok
+INSERT INTO uc VALUES (1, 'x')
+
+query IT
+INSERT INTO uc VALUES (2, 'x') ON CONFLICT ((email)) DO UPDATE SET id = excluded.id RETURNING *
+----
+2
+x
+
+# --- Mixed column and expression keys: the element set equals the key set -----------------------
+
+statement ok
+CREATE TABLE ue (id i32, email text, tag text)
+
+statement ok
+CREATE UNIQUE INDEX ue_k ON ue (lower(email), id)
+
+statement ok
+INSERT INTO ue VALUES (1, 'A', 'old')
+
+query ITT
+INSERT INTO ue VALUES (1, 'a', 'new') ON CONFLICT (id, lower(email)) DO UPDATE SET tag = excluded.tag RETURNING *
+----
+1
+A
+new
+
+statement error 42P10
+INSERT INTO ue VALUES (1, 'a', 'x') ON CONFLICT (lower(email)) DO NOTHING
+
+statement error 42P10
+INSERT INTO ue VALUES (1, 'a', 'x') ON CONFLICT (id) DO NOTHING
+
+# --- Arithmetic keys: the same tree matches, a re-associated or extended one does not ------------
+
+statement ok
+CREATE TABLE ua (a i32, b i32, note text)
+
+statement ok
+CREATE UNIQUE INDEX ua_sum ON ua ((a + b))
+
+statement ok
+INSERT INTO ua VALUES (1, 2, 'first')
+
+query IIT
+INSERT INTO ua VALUES (2, 1, 'second') ON CONFLICT ((a + b)) DO UPDATE SET note = excluded.note RETURNING *
+----
+1
+2
+second
+
+statement error 42P10
+INSERT INTO ua VALUES (2, 1, 'x') ON CONFLICT ((b + a)) DO NOTHING
+
+statement error 42P10
+INSERT INTO ua VALUES (2, 1, 'x') ON CONFLICT ((a + b + 0)) DO NOTHING
+
+# --- Element errors: each resolves like an index expression --------------------------------------
+
+statement error 42703
+INSERT INTO u VALUES (6, 'c', 0) ON CONFLICT (lower(nope)) DO NOTHING
+
+statement error 42P01
+INSERT INTO u VALUES (6, 'c', 0) ON CONFLICT (lower(excluded.email)) DO NOTHING
+
+statement error 0A000
+INSERT INTO u VALUES (6, 'c', 0) ON CONFLICT (((SELECT 1) + 1)) DO NOTHING
+
+statement error 42803
+INSERT INTO u VALUES (6, 'c', 0) ON CONFLICT ((count(*))) DO NOTHING
+
+statement error 42P20
+INSERT INTO u VALUES (6, 'c', 0) ON CONFLICT ((row_number() OVER ())) DO NOTHING
+
+statement error 42P10
+INSERT INTO u VALUES (6, 'c', 0) ON CONFLICT (lower(email) DESC) DO NOTHING
+
+# The written ordering of an earlier element is reported before a later element's column.
+statement error 42P10
+INSERT INTO u VALUES (6, 'c', 0) ON CONFLICT (lower(email) DESC, nope) DO NOTHING
+
+# --- Decorations on an expression element ---------------------------------------------------------
+
+statement ok
+CREATE TABLE ud (id i32, name text COLLATE "C")
+
+statement ok
+CREATE UNIQUE INDEX ud_lower ON ud (lower(name))
+
+statement ok
+INSERT INTO ud VALUES (1, 'Q')
+
+query IT
+INSERT INTO ud VALUES (2, 'q') ON CONFLICT (lower(name) COLLATE "C") DO UPDATE SET id = excluded.id RETURNING *
+----
+2
+Q
+
+query IT
+INSERT INTO ud VALUES (3, 'q') ON CONFLICT (lower(name) text_ops) DO UPDATE SET id = excluded.id RETURNING *
+----
+3
+Q
+
+statement error 42P10
+INSERT INTO ud VALUES (4, 'q') ON CONFLICT (lower(name) int4_ops) DO NOTHING
+
+# --- A partial expression index needs an implying WHERE ------------------------------------------
+
+statement ok
+CREATE TABLE up (id i32, email text, active boolean)
+
+statement ok
+CREATE UNIQUE INDEX up_lower ON up (lower(email)) WHERE active
+
+statement ok
+INSERT INTO up VALUES (1, 'K', true), (2, 'k', false)
+
+statement error 42P10
+INSERT INTO up VALUES (3, 'K', true) ON CONFLICT (lower(email)) DO NOTHING
+
+query ITB
+INSERT INTO up VALUES (3, 'k', true) ON CONFLICT (lower(email)) WHERE active DO UPDATE SET id = excluded.id * 10 RETURNING *
+----
+30
+K
+true
+
+# --- Several partial arbiters at once -------------------------------------------------------------
+
+statement ok
+CREATE TABLE m (id i32, k i32, b i32)
+
+statement ok
+CREATE UNIQUE INDEX m_a ON m (k) WHERE b > 0
+
+statement ok
+CREATE UNIQUE INDEX m_b ON m (k) WHERE b < 10
+
+statement ok
+INSERT INTO m VALUES (1, 1, 20), (2, 1, -5)
+
+# The row lies in both indexes and conflicts on each: skipped.
+statement ok
+INSERT INTO m VALUES (3, 1, 5) ON CONFLICT (k) WHERE b > 0 AND b < 10 DO NOTHING
+
+statement ok
+INSERT INTO m VALUES (3, 2, 5) ON CONFLICT (k) WHERE b > 0 AND b < 10 DO NOTHING
+
+# m_a finds row 1 first; its new version stays outside m_b, so row 2 is left alone.
+query III
+INSERT INTO m VALUES (6, 1, 5) ON CONFLICT (k) WHERE b > 0 AND b < 10 DO UPDATE SET id = excluded.id * 10 RETURNING *
+----
+60
+1
+20
+
+# A proposal outside one arbiter's predicate is still arbitrated by the other: row 3 lies in m_a.
+query III
+INSERT INTO m VALUES (4, 2, 50) ON CONFLICT (k) WHERE b > 0 AND b < 10 DO UPDATE SET id = excluded.id * 10 RETURNING *
+----
+40
+2
+5
+
+# The second-affect rule holds per arbiter: rows 7 and 8 each lie in one index only, and row 9 meets
+# row 8 on m_a.
+statement error 21000
+INSERT INTO m VALUES (7, 3, -1), (8, 3, 50), (9, 3, 5) ON CONFLICT (k) WHERE b > 0 AND b < 10 DO UPDATE SET id = excluded.id * 10
+
+statement error 21000
+INSERT INTO m VALUES (7, 4, 5), (8, 4, 6) ON CONFLICT (k) WHERE b > 0 AND b < 10 DO UPDATE SET id = excluded.id * 10
+
+statement ok
+INSERT INTO m VALUES (7, 5, 5), (8, 5, 6) ON CONFLICT (k) WHERE b > 0 AND b < 10 DO NOTHING
+
+query III
+SELECT * FROM m ORDER BY id
+----
+2
+1
+-5
+7
+5
+5
+40
+2
+5
+60
+1
+20
+
+# One implied index suffices; the other's conflicts are then ordinary 23505s.
+statement error 23505
+INSERT INTO m VALUES (10, 1, -7) ON CONFLICT (k) WHERE b > 0 DO NOTHING
+
+# --- Through an updatable view: elements in the view's columns -----------------------------------
+
+statement ok
+CREATE VIEW uv AS SELECT id, email AS mail, lower(email) AS lm, n FROM u
+
+# A read-only column denotes its select item, which the expression index has as its key.
+query ITTI
+INSERT INTO uv (id, mail, n) VALUES (7, 'a@x', 1) ON CONFLICT (lm) DO UPDATE SET n = uv.n + 100 RETURNING *
+----
+1
+A@x
+a@x
+105
+
+query ITTI
+INSERT INTO uv (id, mail, n) VALUES (8, 'A@x', 1) ON CONFLICT (lower(mail)) DO UPDATE SET n = excluded.n RETURNING *
+----
+1
+A@x
+a@x
+1
+
+statement error 42P10
+INSERT INTO uv (id, mail, n) VALUES (8, 'A@x', 1) ON CONFLICT (upper(mail)) DO NOTHING
+
+# The base table's column names are not visible through the view.
+statement error 42703
+INSERT INTO uv (id, mail, n) VALUES (8, 'A@x', 1) ON CONFLICT (lower(email)) DO NOTHING
+
+# --- Through an updatable view: the WHERE index_predicate -----------------------------------------
+
+statement ok
+CREATE TABLE p (id i32, k i32, active boolean)
+
+statement ok
+CREATE UNIQUE INDEX p_k_active ON p (k) WHERE active
+
+statement ok
+CREATE VIEW pv AS SELECT id, k AS kk, active AS on_ FROM p
+
+statement ok
+INSERT INTO p VALUES (1, 10, true), (2, 10, false)
+
+query IIB
+INSERT INTO pv VALUES (3, 10, true) ON CONFLICT (kk) WHERE on_ DO UPDATE SET id = excluded.id RETURNING *
+----
+3
+10
+true
+
+statement ok
+INSERT INTO pv VALUES (4, 10, true) ON CONFLICT (kk) WHERE on_ AND kk > 0 DO NOTHING
+
+statement error 42P10
+INSERT INTO pv VALUES (4, 10, true) ON CONFLICT (kk) DO NOTHING
+
+statement error 42703
+INSERT INTO pv VALUES (4, 10, true) ON CONFLICT (kk) WHERE active DO NOTHING
+
+statement error 0A000
+INSERT INTO pv VALUES (4, 10, true) ON CONFLICT (kk) WHERE (SELECT true) DO NOTHING
+
+query IIB
+SELECT * FROM p ORDER BY id
+----
+2
+10
+false
+3
+10
+true

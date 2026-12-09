@@ -1,0 +1,250 @@
+# The safe-conjunct gate's value proofs (spec/design/planner.md §3.5): an integer `/` or `%` whose
+# divisor is a plan-time literal outside {0, −1}, a regular-expression match whose pattern compiles
+# at plan time, the further `traps = false` built-ins (functions.md §15), and the timestamp, date and
+# interval renders (casts.toml). Each lets a conjunct over one relation move into that relation's
+# scan (or a derived body); an unproven one stays in the residual, where it raises as joined rows
+# reach it. Rows are PostgreSQL's (PostgreSQL pushes every such qual); the `# cost:` pins are jed's
+# cross-core contract.
+# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.qualified_column, query.join_inner, query.join_left, query.derived_table, query.group_by, query.join_pushdown, query.hash_join, query.where_pushdown, query.derived_pushdown, query.on_pushdown, query.safe_conjunct_gate, expr.arithmetic, expr.regex_match, expr.regex_imatch, error.division_by_zero, func.uuid_extract, cast.explicit, cast.scalar_text, cast.datetime, types.i32, types.text, types.bytea, types.uuid, types.decimal, types.timestamp, types.date, types.interval, resource.cost_metering
+
+statement ok
+CREATE TABLE a (id i32 PRIMARY KEY, s text, k i32, d decimal, u uuid, bt bytea, ts timestamp, dt date, iv interval)
+
+statement ok
+CREATE TABLE b (id i32 PRIMARY KEY, aid i32, w i32)
+
+statement ok
+INSERT INTO a VALUES (1, 'alpha', 1, 1.5, '6f1d7d4c-4a5e-4b8b-9a3c-0d2a1e5b7c9f', '\x00ff', '2024-01-05 12:30:00', '2024-01-05', '1 day'), (2, 'Beta', 2, 2.50, '017f22e2-79b0-7cc3-98c4-dc0c0c07398f', '\x01', '2023-06-01 08:00:00', '2023-06-01', '24 hours'), (3, 'ab', 3, NULL, NULL, NULL, NULL, NULL, NULL), (4, NULL, NULL, -1.50, '6f1d7d4c-4a5e-1b8b-9a3c-0d2a1e5b7c9f', '\x00ff', '2024-02-29 12:00:00', '2024-02-29', '2 days'), (5, 'abcde', 4, 3, NULL, '\x02', '2025-12-31 23:59:59', '2025-12-31', '1 mon'), (6, 'xab', -6, 0.10, NULL, NULL, NULL, NULL, '30 days')
+
+statement ok
+INSERT INTO b VALUES (10, 1, 100), (11, 2, 200), (12, 3, 300), (13, 5, 500), (14, 5, 501), (15, 7, 700), (16, 4, 4000), (17, 6, 60)
+
+# Integer division by a literal outside {0, −1} cannot trap, so the conjunct runs as `a` is read.
+# cost: 46
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k / 2 = 1 ORDER BY b.w
+----
+2
+200
+3
+300
+
+# cost: 56
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k % 2 = 0 ORDER BY b.w
+----
+6
+60
+2
+200
+5
+500
+5
+501
+
+# The same, with the divisor bound as a parameter: the custom plan reads its value.
+# params: 2
+# cost: 56
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k % $1 = 0 ORDER BY b.w
+----
+6
+60
+2
+200
+5
+500
+5
+501
+
+# A divisor of −1 can overflow (i32 MIN / −1), so it stays in the residual; the rows are unchanged.
+# cost: 46
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k / -1 = -2 ORDER BY b.w
+----
+2
+200
+
+# A zero divisor stays in the residual, which raises 22012 on the first joined row it reaches.
+statement error 22012
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k / 0 = 1
+
+# params: 0
+statement error 22012
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k % $1 = 1
+
+# A regular expression whose literal pattern compiled at resolve moves.
+# cost: 162
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s ~ '^ab' ORDER BY b.w
+----
+3
+300
+5
+500
+5
+501
+
+# cost: 149
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s !~* 'B' ORDER BY b.w
+----
+1
+100
+
+# A parameter pattern is compiled from its bound value at plan time; one that compiles moves.
+# params: 'a.$'
+# cost: 214
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s ~ $1 ORDER BY b.w
+----
+6
+60
+3
+300
+
+# One that does not compile stays in the residual and raises 2201B when a joined row reaches it.
+# params: '('
+statement error 2201B
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s ~ $1
+
+# The further non-trapping built-ins.
+# cost: 84
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE left(a.s, 2) = 'ab' OR right(a.s, 1) = 'a' ORDER BY b.w
+----
+1
+100
+2
+200
+3
+300
+5
+500
+5
+501
+
+# cost: 63
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE to_hex(a.k) = '4' OR sign(a.d) = -1 ORDER BY b.w
+----
+5
+500
+5
+501
+4
+4000
+
+# cost: 53
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE scale(a.d) = 1 AND min_scale(a.d) = 1 AND trim_scale(a.d) = 1.5 ORDER BY b.w
+----
+1
+100
+
+# cost: 46
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE uuid_extract_version(a.u) = 4 AND length(sha256(a.bt)) = 32 ORDER BY b.w
+----
+1
+100
+
+# The timestamp, date and interval renders.
+# cost: 56
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE CAST(a.dt AS text) LIKE '2024-%' AND CAST(a.ts AS text) LIKE '% 12:%' ORDER BY b.w
+----
+1
+100
+4
+4000
+
+# cost: 57
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE CAST(a.iv AS text) = '1 day' ORDER BY b.w
+----
+1
+100
+
+# A date render gives equal dates one text, so it moves below a grouping by the date.
+# cost: 40
+query TI nosort
+SELECT g.dt, g.n FROM (SELECT dt, count(*) AS n FROM a GROUP BY dt) g WHERE CAST(g.dt AS text) < '2025' ORDER BY g.dt
+----
+2023-06-01
+1
+2024-01-05
+1
+2024-02-29
+1
+
+# An interval render separates '1 day' from '24 hours', which are equal intervals: over a grouping
+# by the interval it stays above the grouping and judges the group's first-seen value (PostgreSQL
+# pushes it below, a ledgered divergence).
+# cost: 38
+query I nosort
+SELECT g.n FROM (SELECT iv, count(*) AS n FROM a GROUP BY iv) g WHERE CAST(g.iv AS text) = '1 day' ORDER BY g.n
+----
+2
+
+# A costed hash join's residual ON may hold any conjunct the gate admits — here an ordering
+# comparison across the inputs and an integer modulus — evaluated only on key-matched candidates.
+# cost: 56
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid AND a.id < b.w AND b.w % 100 = 0 ORDER BY b.w
+----
+1
+100
+2
+200
+3
+300
+5
+500
+4
+4000
+
+# cost: 55
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid AND a.k < b.w / 100 ORDER BY b.w
+----
+6
+60
+5
+500
+5
+501
+
+statement ok
+CREATE TABLE ha (id i32 PRIMARY KEY, k i32, v i32)
+
+statement ok
+CREATE TABLE hb (id i32 PRIMARY KEY, k i32, w i32)
+
+statement ok
+INSERT INTO ha VALUES (1, 1, 5), (2, 2, 50), (3, 3, 7), (4, 4, 80), (5, 5, 9), (6, 6, 1), (7, 7, 70), (8, 8, 3), (9, 9, 90), (10, 10, NULL)
+
+statement ok
+INSERT INTO hb VALUES (101, 1, 10), (102, 2, 20), (103, 3, 30), (104, 4, 40), (105, 5, 50), (106, 6, 60), (107, 7, 71), (108, 8, 80), (109, 9, 90), (110, 10, 100)
+
+# cost: 149
+query II nosort
+SELECT a.id, b.id FROM ha a JOIN hb b ON a.k = b.k AND a.v < b.w AND b.w % 20 = 0 ORDER BY a.id
+----
+6
+106
+8
+108
+
+# cost: 226
+query II nosort
+SELECT a.id, b.id FROM ha a JOIN hb b ON a.k = b.k AND a.v < b.w / 2 ORDER BY a.id
+----
+3
+103
+5
+105
+6
+106
+8
+108

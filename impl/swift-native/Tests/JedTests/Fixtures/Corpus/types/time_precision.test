@@ -1,0 +1,123 @@
+# time(p) precision typmods (spec/design/time.md §4). A column, composite field, array element, domain
+# base, or cast target may declare 0 <= p <= 6 fractional-second digits; a value stored or cast there
+# is ROUNDED half up measured from midnight (PostgreSQL's AdjustTimeForTypmod — no 2000-01-01 epoch
+# shift, unlike timestamp), and the rounding may land on 24:00:00. A literal rounds at resolve; a
+# runtime value rounds through the cast's typmod, on INSERT/UPDATE assignment, and through a composite
+# field. jed_columns shows time(p). All rows oracle-checked against PostgreSQL.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, cast.explicit, cast.string_literal, types.i32, types.text, types.time, types.composite, types.array, harness.params
+
+query TTTT nosort
+SELECT '12:34:56.789567'::time(3), '12:34:56.5'::time(0), '12:34:56.789567'::time(6), CAST('12:34:56.04' AS time(1))
+----
+12:34:56.79
+12:34:57
+12:34:56.789567
+12:34:56
+
+# the half-way tie rounds UP (away from midnight)
+query TTT nosort
+SELECT '00:00:00.5'::time(0), '10:00:00.125'::time(2), '10:00:00.45'::time(1)
+----
+00:00:01
+10:00:00.13
+10:00:00.5
+
+# a carry may reach 24:00:00, never past it
+query TT nosort
+SELECT '23:59:59.5'::time(0), '23:59:59.995'::time(2)
+----
+24:00:00
+24:00:00
+
+query T nosort
+SELECT TIME(2) '10:00:00.125'
+----
+10:00:00.13
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, a time(0), b time(3), c time)
+
+statement ok
+INSERT INTO t VALUES (1, '12:34:56.5', '12:34:56.12345', '12:34:56.123456'), (2, '23:59:59.6', '23:59:59.9996', '23:59:59.999999')
+
+query ITTT nosort
+SELECT id, a, b, c FROM t ORDER BY id
+----
+1
+12:34:57
+12:34:56.123
+12:34:56.123456
+2
+24:00:00
+24:00:00
+23:59:59.999999
+
+# a runtime value rounds through the cast's typmod
+query T nosort
+SELECT c::time(1) FROM t ORDER BY id
+----
+12:34:56.1
+24:00:00
+
+statement ok
+UPDATE t SET a = c, b = c
+
+query ITT nosort
+SELECT id, a, b FROM t ORDER BY id
+----
+1
+12:34:56
+12:34:56.123
+2
+24:00:00
+24:00:00
+
+# a bound parameter rounds on assignment and through a typmod cast
+# params: '01:02:03.125'
+statement ok
+INSERT INTO t (id, b) VALUES (3, $1)
+
+query T nosort
+SELECT b FROM t WHERE id = 3
+----
+01:02:03.125
+
+# params: '01:02:03.5'
+query T nosort
+SELECT $1::time(0)
+----
+01:02:04
+
+# params: '01:02:03.25'
+query I nosort
+SELECT id FROM t WHERE b < $1 ORDER BY id
+----
+3
+
+# a time(p) composite field and array element round too
+statement ok
+CREATE TYPE slot AS (starts time(0), ends time(2))
+
+query T nosort
+SELECT ROW('09:00:00.5', '10:00:00.125')::slot
+----
+(09:00:01,10:00:00.13)
+
+query T nosort
+SELECT '{10:00:00.123456,NULL,23:59:59.995}'::time(2)[]
+----
+{10:00:00.12,NULL,24:00:00}
+
+query T nosort
+SELECT ARRAY['10:00:00.5'::time, '11:00:00.4'::time]::time(0)[]
+----
+{10:00:01,11:00:00}
+
+# time(6) keeps every microsecond (a 7th input digit rounds); a negative precision is a syntax error
+query T nosort
+SELECT '10:00:00.1234567'::time(6)
+----
+10:00:00.123457
+
+statement error 42601
+SELECT '10:00'::time(-1)

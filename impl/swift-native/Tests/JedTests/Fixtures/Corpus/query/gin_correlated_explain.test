@@ -1,0 +1,83 @@
+# Correlated and sibling-expression GIN operands — the selected plan (jed-only: EXPLAIN is jed's own
+# rendering, never oracle-imported). Pins that a join inner's GIN conjunct over an expression of
+# earlier-sibling columns takes the index-nested-loop GIN bound (spec/design/gin.md §6.1,
+# query.gin_sibling_expression) while an operand reading the inner's own column does not, and the
+# outer plan and estimate of a correlated subquery whose GIN conjunct reads an outer column
+# (query.gin_correlated). EXPLAIN renders no subquery plan, so the correlated bound itself is pinned
+# by the `# cost:` assertions of query/gin_correlated.test. The rows are oracle-checked in
+# query/gin_correlated.test and joins/gin_sibling_expression.test.
+# Format: ../../../design/conformance.md.
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.gin_index, query.gin_scan, query.gin_any_eq, query.gin_correlated, query.gin_index_nested_loop, query.gin_sibling_expression, query.index_nested_loop, query.join_inner, query.qualified_column, query.table_alias, query.subquery_scalar, query.subquery_correlated, query.aggregates, query.explain, dml.insert, dml.insert_select, query.select, query.set_returning, types.i32, types.array, func.array, func.array_containment, func.array_quantified, expr.arithmetic, cast.operator
+
+statement ok
+CREATE TABLE o (id i32 PRIMARY KEY, q i32[], k i32)
+
+statement ok
+CREATE TABLE d (id i32 PRIMARY KEY, tags i32[], alt i32[])
+
+statement ok
+CREATE INDEX d_tags_gin ON d USING gin (tags)
+
+statement ok
+INSERT INTO o SELECT g::i32, ARRAY[g % 10]::i32[], g::i32 FROM generate_series(1, 20) AS g
+
+statement ok
+INSERT INTO d SELECT g::i32, ARRAY[g % 40, g % 13]::i32[], ARRAY[g % 7]::i32[] FROM generate_series(1, 400) AS g
+
+statement ok
+INSERT INTO d SELECT g::i32, NULL, NULL FROM generate_series(1001, 1800) AS g
+
+query ITTII nosort
+EXPLAIN SELECT o.id, (SELECT count(*) FROM d WHERE d.tags @> o.q) FROM o
+----
+0
+Scan o
+Full scan; touched=2
+20
+8981
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT o.id, (SELECT count(*) FROM d WHERE o.k = ANY(d.tags)) FROM o
+----
+0
+Scan o
+Full scan; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT o.id, d.id FROM o JOIN d ON d.tags @> ARRAY[o.k % 40]
+----
+0
+Nested Loop
+inner; on:conjuncts=1
+1
+Scan o
+Full scan; touched=2
+1
+Scan d
+Index-nested-loop GIN bound: using d_tags_gin; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT o.id, d.id FROM o JOIN d ON d.tags && (o.q || ARRAY[o.k])
+----
+0
+Nested Loop
+inner; on:conjuncts=1
+1
+Scan o
+Full scan; touched=3
+1
+Scan d
+Index-nested-loop GIN bound: using d_tags_gin; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT o.id, d.id FROM o JOIN d ON d.tags @> (d.alt || o.q)
+----
+0
+Nested Loop
+inner; on:conjuncts=1
+1
+Scan o
+Full scan; touched=2
+1
+Scan d
+Full scan; touched=3

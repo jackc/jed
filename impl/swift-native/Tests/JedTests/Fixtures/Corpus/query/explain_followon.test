@@ -37,14 +37,22 @@ PK bound: id = 1; touched=2
 streaming
 
 # The verbose printer covers resolved control-flow and function nodes, not only binary predicates.
-# It prints the plan's expressions after plan-time constant folding (planner.md §3.7): `1 = 1` is
-# shown as `true`, while the function call, which folding does not evaluate, stays as written.
+# It prints the plan's expressions after plan-time constant folding (planner.md §3.7): `1 = 2` is
+# FALSE, so its arm is pruned, while the function call, which folding does not evaluate, stays as
+# written. A CASE whose first remaining condition is TRUE is just that arm's result.
 query ITT nosort
-EXPLAIN (VERBOSE, COSTS FALSE) SELECT CASE WHEN 1 = 1 THEN upper('a') ELSE 'b' END
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT CASE WHEN v > 1 THEN repeat('a', 2) WHEN 1 = 2 THEN 'c' ELSE 'b' END FROM t
+----
+0
+Scan t
+Full scan; touched=1; output=[(case when (#1 > 1) then repeat('a', 2) else 'b' end)]
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT CASE WHEN 1 = 1 THEN repeat('a', 2) ELSE 'b' END
 ----
 0
 Result
-output=[(case when true then upper('a') else 'b' end)]
+output=[repeat('a', 2)]
 
 # bytea || prints as the binary operator; the SUBSTRING special form prints as its desugared call,
 # under the kernel name substring shares with substr.
@@ -55,13 +63,17 @@ EXPLAIN (VERBOSE, COSTS FALSE) SELECT bytea '\x01' || bytea '\x02', substring(by
 Result
 output=[('\\x01' || '\\x02'), substr('\\x0102', 2), get_byte('\\x01', 0)]
 
-# the digest functions print under their SQL names
+# the digest functions print under their SQL names (over a bytea column read, since a digest of a
+# constant folds to its value)
 query ITT nosort
-EXPLAIN (VERBOSE, COSTS FALSE) SELECT md5('a'), md5(bytea '\x01'), sha224(bytea '\x01'), sha256(bytea '\x01'), sha384(bytea '\x01'), sha512(bytea '\x01')
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT md5(v::text), md5(b), sha224(b), sha256(b), sha384(b), sha512(b) FROM (SELECT v, decode('01', 'hex') AS b FROM t) s
 ----
 0
-Result
-output=[md5('a'), md5('\\x01'), sha224('\\x01'), sha256('\\x01'), sha384('\\x01'), sha512('\\x01')]
+Subquery s
+output=[md5(cast(#0 as text)), md5(#1), sha224(#1), sha256(#1), sha384(#1), sha512(#1)]
+1
+Scan t
+Full scan; touched=1; output=[#1, decode('01', 'hex')]
 
 # width_bucket's array-threshold variant prints as its call. Its constant ARRAY[…] folds at plan
 # time (planner.md §3.7), so the thresholds print as an array literal.
@@ -92,11 +104,11 @@ Full scan; touched=1; output=[('a' || 'b'), ('a' || cast(#1 as text))]
 # The POSITION and OVERLAY special forms print as their desugared calls; position shares strpos's
 # kernel name.
 query ITT nosort
-EXPLAIN (VERBOSE, COSTS FALSE) SELECT position(bytea '\x02' IN bytea '\x0102'), overlay('abc' PLACING 'X' FROM 2), set_bit(bytea '\x01', 0, 0)
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT position(bytea '\x02' IN decode('0102', 'hex')), overlay('abc' PLACING 'X' FROM 2), set_bit(bytea '\x01', 0, 0)
 ----
 0
 Result
-output=[strpos('\\x0102', '\\x02'), overlay('abc', 'X', 2), set_bit('\\x01', 0, 0)]
+output=[strpos(decode('0102', 'hex'), '\\x02'), overlay('abc', 'X', 2), set_bit('\\x01', 0, 0)]
 
 statement error 42601
 EXPLAIN (COSTS, COSTS FALSE) SELECT 1
@@ -561,9 +573,14 @@ INSERT INTO io VALUES (1, 1, 0), (2, 2, 0), (3, 3, 1)
 
 # Filler rows with NULL v sort after every real key, so the LIMIT 1 ordered walk below stops at id 3
 # before reaching them; they make the table large enough that the index-ordered prefix's point
-# fetches beat sorting the whole table (cost.md §3 "index_fetch").
+# fetches beat sorting the whole table (cost.md §3 "index_fetch"). Their w = 1 and the statistics
+# let the estimate see that nearly every row survives `w = 1`, so the walk is priced as a short
+# prefix (estimator.md §8.3); the default equality selectivity would price it as every row's fetch.
 statement ok
-INSERT INTO io SELECT g, NULL, 0 FROM generate_series(1001, 1100) g
+INSERT INTO io SELECT g, NULL, 1 FROM generate_series(1001, 1100) g
+
+statement ok
+ANALYZE io
 
 query ITTI nosort
 EXPLAIN (ANALYZE, COSTS FALSE) SELECT id FROM io WHERE w = 1 ORDER BY v LIMIT 1

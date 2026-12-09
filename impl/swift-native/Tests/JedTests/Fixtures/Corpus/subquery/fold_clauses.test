@@ -1,8 +1,8 @@
-# An uncorrelated subquery folds ONCE at plan setup in every clause that evaluates an expression
+# An uncorrelated subquery runs at most ONCE, on first use, in every clause that evaluates an expression
 # (spec/design/cost.md "Subqueries", grammar.md §26) — not only WHERE and the select list, but a
 # GROUP BY key, an ORDER BY key, a window PARTITION BY / ORDER BY key, a window function's argument,
 # an aggregate's or window aggregate's FILTER, and an ordered-set / hypothetical-set direct argument.
-# Its cost is added once and the folded constant is a leaf, so each record costs exactly its
+# Its cost is added once and the node is then a leaf, so each record costs exactly its
 # literal twin (the subquery replaced by its value) plus the subquery's own cost: `(SELECT 1)` is 1
 # (one row_produced). A per-row re-execution would instead add 2 per input row (the subquery node's
 # operator_eval plus its cost).
@@ -14,9 +14,9 @@ CREATE TABLE t (id i32 PRIMARY KEY, a i32)
 statement ok
 INSERT INTO t VALUES (1, 1), (2, 1), (3, 2), (4, 2), (5, 3)
 
-# GROUP BY a constant subquery: one group. The literal twin `GROUP BY 1 + 1` charges one
-# operator_eval per row for its `+` (17); the folded key is a leaf, so 1 page + 5 storage_row_read
-# + 5 aggregate_accumulate + 1 row_produced = 12, plus the subquery's 1 = 13.
+# GROUP BY a constant subquery: one group. The folded key is a leaf (as `GROUP BY 1 + 1`, which
+# folds at plan time — planner.md §3.7), so 1 page + 5 storage_row_read + 5 aggregate_accumulate +
+# 1 row_produced = 12, plus the subquery's 1 = 13.
 # names: count
 # cost: 13
 query I nosort

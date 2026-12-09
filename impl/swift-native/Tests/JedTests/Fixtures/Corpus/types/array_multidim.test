@@ -7,7 +7,7 @@
 # subscripts (a[i] on an N-D value with fewer is NULL); the index domain is the value's lb..ub.
 # array_eq considers dimensionality and lower bounds, so [2:4]={7,8,9} ≠ {7,8,9}. Values round-trip
 # through storage. array_out matches PostgreSQL byte-for-byte. Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.order_by, query.where_eq, query.comparison_order, types.array, types.array_multidim, types.i32, expr.array_subscript, func.array, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.order_by, query.where_eq, query.comparison_order, types.array, types.array_multidim, types.i32, types.i64, types.decimal, types.f32, types.f64, types.text, types.bpchar, cast.explicit, expr.array_subscript, func.array, resource.cost_metering
 
 statement ok
 CREATE TABLE m (id i32 PRIMARY KEY, g i32[])
@@ -135,3 +135,119 @@ INSERT INTO m VALUES (5, '[3:1]={1}')
 # pinned here; bounding the constructor is a known follow-on.
 statement error 22P02
 SELECT '{{{{{{{1}}}}}}}'::i32[] FROM m WHERE id = 1
+
+# ---- the nested constructor's sub-arrays unify as two array types (array.md §1, types.md §4) ---------
+# Their element types unify by the built-in rule, the result being the unified element type's array:
+# a sub-array of another element type converts element-wise (an integer to decimal, an f32 to f64,
+# bpchar and text), a NULL element staying NULL and the bounds kept. Element types that do not unify
+# are 42846 at the sub-array that cannot be converted.
+
+statement ok
+CREATE TABLE u (id i32 PRIMARY KEY, a i32[], b i64[], d decimal[], s text[])
+
+statement ok
+INSERT INTO u VALUES (1, '{1,2}', '{3000000000,NULL}', '{1.5,2}', '{x,y}'), (2, '{{1,NULL},{3,4}}', '{{5,6},{7,8}}', '{{0.5,1},{NULL,2}}', '{{p,q},{r,s}}'), (3, '[0:1]={7,8}', '[0:1]={9,10}', '[0:1]={-1.25,7}', '[0:1]={u,v}'), (4, NULL, '{1}', '{1}', '{z}')
+
+# types: i64[]
+query T nosort
+SELECT ARRAY[ARRAY[1::i32], ARRAY[3000000000::i64]]
+----
+{{1},{3000000000}}
+
+# types: decimal[]
+query T nosort
+SELECT ARRAY[ARRAY[1.5::decimal], ARRAY[2::i32]]
+----
+{{1.5},{2}}
+
+# types: f64[]
+query T nosort
+SELECT ARRAY[ARRAY[1.1::f32], ARRAY[2::f64]]
+----
+{{1.100000023841858},{2}}
+
+# types: text[]
+query T nosort
+SELECT ARRAY[ARRAY['a'::text], ARRAY['b'::varchar(3)]]
+----
+{{a},{b}}
+
+# types: decimal[]
+query T nosort
+SELECT ARRAY[ARRAY[-1], ARRAY[2.5]]
+----
+{{-1},{2.5}}
+
+# types: decimal[]
+query T nosort
+SELECT ARRAY[ARRAY[ARRAY[1::i32]], ARRAY[ARRAY[2.5]]]
+----
+{{{1}},{{2.5}}}
+
+# Arrays of anonymous records unify by the record rule (integer widths, a value no-op).
+# types: record[]
+query T nosort
+SELECT ARRAY[ARRAY[ROW(1::i32)], ARRAY[ROW(2::i64)]]
+----
+{{(1)},{(2)}}
+
+# bpchar and text cast implicitly both ways: the first sub-array's type is the common one.
+# types: bpchar[]
+query T nosort
+SELECT ARRAY[ARRAY['a'::char(3)], ARRAY['b'::text]]
+----
+{{"a  "},{b}}
+
+# types: text[]
+query T nosort
+SELECT ARRAY[ARRAY['b'::text], ARRAY['a'::char(3)]]
+----
+{{b},{a}}
+
+# A bare literal is read as the other sub-arrays' common type.
+# types: i32[]
+query T nosort
+SELECT ARRAY[ARRAY[1::i32], '{2}']
+----
+{{1},{2}}
+
+# types: i64[]
+query T nosort
+SELECT ARRAY[ARRAY[1::i32], ARRAY[2::i64], '{3}']
+----
+{{1},{2},{3}}
+
+# Column-backed sub-arrays stack a dimension, each row's bounds kept.
+# types: i32, i64[], decimal[]
+query ITT nosort
+SELECT id, ARRAY[a, b], ARRAY[d, a] FROM u WHERE id < 4 ORDER BY id
+----
+1
+{{1,2},{3000000000,NULL}}
+{{1.5,2},{1,2}}
+2
+{{{1,NULL},{3,4}},{{5,6},{7,8}}}
+{{{0.5,1},{NULL,2}},{{1,NULL},{3,4}}}
+3
+[1:2][0:1]={{7,8},{9,10}}
+[1:2][0:1]={{-1.25,7},{7,8}}
+
+# A NULL sub-array is still 2202E, whether typed or not.
+statement error 2202E
+SELECT ARRAY[ARRAY[1::i32], NULL]
+
+statement error 2202E
+SELECT ARRAY[a, d] FROM u WHERE id = 4
+
+statement error 42846
+SELECT ARRAY[ARRAY[1::i32], ARRAY['a'::text]]
+
+statement error 42846
+SELECT ARRAY[a, s] FROM u
+
+statement error 42846
+SELECT ARRAY[ARRAY[1::i32], ARRAY[2::i64], ARRAY['a'::text]]
+
+# A scalar beside differing sub-arrays: the categories are checked first, so 42804 at the scalar.
+statement error 42804
+SELECT ARRAY[ARRAY[1::i32], ARRAY['a'::text], 5]

@@ -1,0 +1,255 @@
+# time / time without time zone scalar type (spec/design/time.md): a time of day, i64 microseconds
+# since midnight, 00:00:00 ..= 24:00:00 (24:00:00 is a distinct end-of-day value that orders last).
+# Storage, the TIME '…' keyword literal and a string adapting to a time context, the input grammar
+# (an optional leading date and numeric offset are validated then dropped), rendering, comparison
+# and ordering, a time PRIMARY KEY / UNIQUE / secondary index, and the parse-error codes (22007
+# malformed / 22008 field out of range). time is a strict island — it compares only to time.
+# requires: ddl.create_table, ddl.primary_key, ddl.unique, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.is_null, query.is_distinct_from, query.order_by, query.distinct, query.group_by, query.aggregates, cast.explicit, cast.string_literal, types.i32, types.text, types.time
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, v time)
+
+statement ok
+INSERT INTO t VALUES (1, '12:34:56'), (2, '00:00'), (3, '24:00:00'), (4, '23:59:59.999999'), (5, NULL), (6, '01:02:03.5'), (7, '2024-01-15 08:30:00+05:30'), (8, 'allballs')
+
+# rendering: HH:MM:SS, the fraction trimmed of trailing zeros
+query IT nosort
+SELECT id, v FROM t ORDER BY id
+----
+1
+12:34:56
+2
+00:00:00
+3
+24:00:00
+4
+23:59:59.999999
+5
+NULL
+6
+01:02:03.5
+7
+08:30:00
+8
+00:00:00
+
+# ordering: 24:00:00 is the largest value; NULL sorts last ascending
+query IT nosort
+SELECT id, v FROM t ORDER BY v, id
+----
+2
+00:00:00
+8
+00:00:00
+6
+01:02:03.5
+7
+08:30:00
+1
+12:34:56
+4
+23:59:59.999999
+3
+24:00:00
+5
+NULL
+
+query I nosort
+SELECT id FROM t WHERE v = TIME '12:34:56'
+----
+1
+
+query I nosort
+SELECT id FROM t WHERE v > '23:00' ORDER BY id
+----
+3
+4
+
+query I nosort
+SELECT id FROM t WHERE v BETWEEN '01:00' AND '13:00' ORDER BY id
+----
+1
+6
+7
+
+query I nosort
+SELECT id FROM t WHERE v IS NULL
+----
+5
+
+query I nosort
+SELECT count(*) FROM t WHERE v IS DISTINCT FROM '00:00:00'
+----
+6
+
+query TT nosort
+SELECT min(v), max(v) FROM t
+----
+00:00:00
+24:00:00
+
+query TI nosort
+SELECT v, count(*) FROM t WHERE v < '01:00' GROUP BY v ORDER BY v
+----
+00:00:00
+2
+
+query I nosort
+SELECT count(DISTINCT v) FROM t
+----
+6
+
+# --- the input grammar ---------------------------------------------------------------------------
+query TTTT nosort
+SELECT TIME '1:2:3', TIME '04:05', TIME '04:05:06.789', TIME '  10:00:00  '
+----
+01:02:03
+04:05:00
+04:05:06.789
+10:00:00
+
+# a leading date is validated then dropped; so is a numeric offset
+query TTTT nosort
+SELECT TIME '2024-01-15 12:34:56', TIME '2024-01-15 12:34:56.5', TIME '10:00:00-03:30', TIME '10:00:00+14:59:59'
+----
+12:34:56
+12:34:56.5
+10:00:00
+10:00:00
+
+# a seventh fraction digit rounds; a carry may reach 24:00:00 but never past it
+query TTT nosort
+SELECT TIME '01:02:03.1234565', TIME '01:02:03.1234564', TIME '23:59:59.9999995'
+----
+01:02:03.123457
+01:02:03.123456
+24:00:00
+
+query TT nosort
+SELECT TIME '24:00', TIME 'allballs'
+----
+24:00:00
+00:00:00
+
+statement error 22007
+SELECT TIME 'garbage'
+
+statement error 22007
+SELECT TIME '12'
+
+statement error 22007
+SELECT TIME '2024-01-15T12:34:56'
+
+statement error 22007
+SELECT TIME 'infinity'
+
+statement error 22007
+SELECT TIME '2024-01-15'
+
+statement error 22008
+SELECT TIME '25:00'
+
+statement error 22008
+SELECT TIME '24:00:01'
+
+statement error 22008
+SELECT TIME '24:00:00.1'
+
+statement error 22008
+SELECT TIME '10:60'
+
+statement error 22008
+SELECT TIME '2024-13-01 10:00'
+
+statement error 22008
+SELECT TIME '2023-02-29 10:00'
+
+statement error 22008
+INSERT INTO t VALUES (9, '25:00')
+
+# --- time is a strict island ---------------------------------------------------------------------
+statement error 42804
+SELECT TIME '10:00' = TIMESTAMP '2024-01-01 10:00'
+
+statement error 42804
+SELECT TIME '10:00' < INTERVAL '10 hours'
+
+statement error 42804
+SELECT v FROM t WHERE v = 1
+
+statement error 42804
+INSERT INTO t VALUES (9, TIMESTAMP '2024-01-01 10:00')
+
+# --- keys: PRIMARY KEY, UNIQUE, secondary index --------------------------------------------------
+statement ok
+CREATE TABLE k (t time PRIMARY KEY, label text)
+
+statement ok
+INSERT INTO k VALUES ('09:00', 'nine'), ('17:30:00.25', 'half five'), ('00:00', 'midnight'), ('24:00', 'end of day'), ('12:00', 'noon')
+
+statement error 23505
+INSERT INTO k VALUES ('09:00:00.000000', 'dup')
+
+query T nosort
+SELECT label FROM k WHERE t = '17:30:00.25'
+----
+half five
+
+query TT nosort
+SELECT t, label FROM k WHERE t >= '12:00' ORDER BY t
+----
+12:00:00
+noon
+17:30:00.25
+half five
+24:00:00
+end of day
+
+query TT nosort
+SELECT t, label FROM k WHERE t < '12:00' ORDER BY t DESC
+----
+09:00:00
+nine
+00:00:00
+midnight
+
+statement ok
+CREATE TABLE s (id i32 PRIMARY KEY, opens time UNIQUE, closes time)
+
+statement ok
+CREATE INDEX s_closes ON s (closes)
+
+statement ok
+INSERT INTO s VALUES (1, '08:00', '17:00'), (2, '09:30', '18:00'), (3, '07:15', '15:45'), (4, '10:00', '22:00:00.5')
+
+statement error 23505
+INSERT INTO s VALUES (5, '08:00', '12:00')
+
+query IT nosort
+SELECT id, closes FROM s WHERE closes > '17:00' ORDER BY closes
+----
+2
+18:00:00
+4
+22:00:00.5
+
+statement ok
+UPDATE s SET closes = '23:59:59.999999' WHERE id = 3
+
+query I nosort
+SELECT id FROM s WHERE closes = '23:59:59.999999'
+----
+3
+
+statement ok
+DELETE FROM s WHERE opens < '08:00'
+
+query IT nosort
+SELECT id, opens FROM s ORDER BY opens
+----
+1
+08:00:00
+2
+09:30:00
+4
+10:00:00

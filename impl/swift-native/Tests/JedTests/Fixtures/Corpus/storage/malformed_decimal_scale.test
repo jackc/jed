@@ -1,0 +1,6 @@
+# Malformed catalog: a decimal column typmod whose i16 scale is 1001, outside -1000..1000
+# (spec/design/decimal.md §2; format.md v61 *Table definition entry*). Ruby-forged (verify.rb
+# MALFORMED_FIXTURES). No numeric(p,s) has that scale, so open rejects the entry as XX001.
+# requires: harness.fixture_open, harness.fixture_open_error
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_decimal_scale.jed error XX001

@@ -4,8 +4,8 @@
 #   - an ORDER BY whose every key matches the index element's direction AND effective NULL placement
 #     (ASC -> NULLS LAST, DESC -> NULLS FIRST unless written) is served by the FORWARD index walk,
 #     with the LIMIT early-out; ties are broken by the PK suffix, exactly as the eager stable sort.
-#     A mismatched NULL placement or direction keeps the blocking sort (a backward walk of an ASC
-#     index for a DESC order stays a follow-on: it would break ties PK-descending);
+#     A mismatched NULL placement keeps the blocking sort; an order inverting every element is the
+#     backward walk (indexes.md §11.1, query/order_by_index_backward.test);
 #   - equality prefixes, trailing ranges (endpoints swapped under DESC, NULL slot excluded), key-set
 #     probes (IN / = ANY, emitted in physical order), UPDATE / DELETE targets, and index-nested-loop
 #     seeks all bound an ordered index exactly as an ASC one.
@@ -231,7 +231,7 @@ SELECT id, b FROM o WHERE a = 7 AND b > 8
 11
 
 # The bound composes with the walk of the same index: a = 7 ORDER BY a NULLS FIRST, b DESC.
-# cost: 438
+# cost: 150
 query II nosort
 SELECT id, b FROM o WHERE a = 7 ORDER BY a NULLS FIRST, b DESC LIMIT 4
 ----

@@ -1,0 +1,388 @@
+# Host type modifiers (spec/design/host-types.md §2.5; layout-classes.md §13.5), through the
+# `layouts` test extension (host-types.md §11.1): bounded is varchar(n) as a varbytes host type (an
+# explicit cast cuts to n characters, a store raises 22001), and step64(n) an int64 rounded toward
+# zero to a multiple of n in every context. A typmod is written wherever a type name may carry one,
+# applied where PostgreSQL applies a length coercion, ignored by comparison and unification, and kept
+# by a set operation whose inputs agree. Reopening a file under a registration without the typmod is
+# a unit test (impl/*/host_type_api tests). jed-only (the extension has no PostgreSQL counterpart);
+# cross-core-checked.
+# requires: host.types, host.typmods, ddl.create_table, ddl.primary_key, ddl.create_table_as, ddl.column_default, ddl.generated_column, ddl.generated_column_virtual, ddl.alter_table, ddl.view, dml.insert, dml.insert_multi_row, dml.insert_select, dml.insert_on_conflict, dml.update, dml.merge, query.select, query.select_no_from, query.where_eq, query.derived_table, query.order_by, query.values, query.union, query.explain, cast.explicit, cast.string_literal, types.i32, types.i64, types.text, types.array, types.composite, types.domain, introspect.columns, introspect.type_fields, resource.cost_metering
+# load-extension: layouts
+
+# ---- declarations ---------------------------------------------------------------------------------
+
+statement ok
+CREATE TYPE pr AS (x bounded(2), y step64(5))
+
+statement ok
+CREATE DOMAIN bd AS bounded(2)
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, b bounded(3), s step64(10), bs bounded(2)[], p pr, d bd, ds bd[], u bounded)
+
+query TT nosort
+SELECT name, type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal
+----
+id
+i32
+b
+bounded(3)
+s
+step64(10)
+bs
+bounded(2)[]
+p
+pr
+d
+bd
+ds
+bd[]
+u
+bounded
+
+query TT nosort
+SELECT name, type FROM jed_type_fields ORDER BY name
+----
+x
+bounded(2)
+y
+step64(5)
+
+# typmod_in's own error (22023) wherever the modifier is read.
+statement error 22023
+CREATE TABLE bad (v bounded(0))
+
+statement error 22023
+CREATE TABLE bad (v step64(1000001))
+
+statement error 22023
+CREATE TABLE bad (v bounded(2)[], w bounded(1001)[])
+
+statement error 22023
+CREATE TYPE badt AS (x bounded(3, 1))
+
+statement error 22023
+CREATE DOMAIN badd AS bounded(1001)
+
+statement error 22023
+SELECT 'x'::bounded(0)
+
+statement error 22023
+SELECT CAST('x' AS step64(0))
+
+# A host type that registers no typmod keeps 0A000, as a built-in type that takes none.
+statement error 0A000
+CREATE TABLE bad (v icase(3))
+
+statement error 0A000
+SELECT 'x'::label(3)
+
+statement error 0A000
+CREATE TABLE bad (v ord64(3)[])
+
+# ---- stores (explicit false) ----------------------------------------------------------------------
+
+statement ok
+INSERT INTO t VALUES (1, 'abc', '#17', '{ab,c}', ROW('xy', '#12'), 'de', '{fg,NULL}', 'unbounded text')
+
+# step64 rounds toward zero, whatever the value came from (an i64 through the assignment cast too).
+statement ok
+INSERT INTO t (id, s) VALUES (2, 27), (3, -27), (4, '#-9')
+
+query TTTTTTTT nosort
+SELECT id, b, s, bs, p, d, ds, u FROM t ORDER BY id
+----
+1
+abc
+#10
+{ab,c}
+(xy,#10)
+de
+{fg,NULL}
+unbounded text
+2
+NULL
+#20
+NULL
+NULL
+NULL
+NULL
+NULL
+3
+NULL
+#-20
+NULL
+NULL
+NULL
+NULL
+NULL
+4
+NULL
+#0
+NULL
+NULL
+NULL
+NULL
+NULL
+
+# Beyond the typmod: a store raises 22001 — a column, an array element, a composite field, a domain
+# base, a domain array's element.
+statement error 22001
+INSERT INTO t (id, b) VALUES (10, 'abcd')
+
+statement error 22001
+INSERT INTO t (id, bs) VALUES (10, '{ab,abc}')
+
+statement error 22001
+INSERT INTO t (id, p) VALUES (10, ROW('xyz', '#1'))
+
+statement error 22001
+INSERT INTO t (id, d) VALUES (10, 'xyz')
+
+statement error 22001
+INSERT INTO t (id, ds) VALUES (10, '{xyz}')
+
+statement error 22001
+INSERT INTO t (id, b) SELECT 10, 'wxyz'::bounded
+
+statement error 22001
+UPDATE t SET b = 'wxyz' WHERE id = 1
+
+statement error 22001
+INSERT INTO t (id, b) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET b = 'wxyz'
+
+statement error 22001
+MERGE INTO t USING (VALUES (1)) AS v (k) ON t.id = v.k WHEN MATCHED THEN UPDATE SET b = 'wxyz'
+
+statement ok
+UPDATE t SET b = 'xyz', s = 99 WHERE id = 1
+
+statement ok
+INSERT INTO t (id, s) VALUES (2, 0) ON CONFLICT (id) DO UPDATE SET s = 58
+
+statement ok
+MERGE INTO t USING (VALUES (3)) AS v (k) ON t.id = v.k WHEN MATCHED THEN UPDATE SET s = -58
+
+query TTT nosort
+SELECT id, b, s FROM t WHERE id IN (1, 2, 3) ORDER BY id
+----
+1
+xyz
+#90
+2
+NULL
+#50
+3
+NULL
+#-50
+
+# A DEFAULT and a generated column store through the column's typmod: the default is checked when it
+# is applied, not when the table is created (as PostgreSQL's varchar(n)); a virtual column's value is
+# coerced where it is read.
+statement ok
+CREATE TABLE g (id i32 PRIMARY KEY, v bounded(2) DEFAULT 'abc', w step64 DEFAULT '#57', sw step64(10) GENERATED ALWAYS AS (w) STORED, vw step64(20) GENERATED ALWAYS AS (w) VIRTUAL)
+
+statement error 22001
+INSERT INTO g (id) VALUES (1)
+
+statement ok
+INSERT INTO g (id, v) VALUES (1, 'ab')
+
+query TTTT nosort
+SELECT v, w, sw, vw FROM g
+----
+ab
+#57
+#50
+#40
+
+statement ok
+ALTER TABLE g ADD COLUMN aw step64(25) DEFAULT '#57'
+
+query T nosort
+SELECT aw FROM g
+----
+#50
+
+# ---- casts and typed literals (explicit true) -----------------------------------------------------
+
+query TTTTT nosort
+SELECT 'abcdef'::bounded(3), CAST('abcdef' AS bounded(2)), bounded(4) 'abcdef', '#123'::step64(100), 'abcdef'::bounded
+----
+abc
+ab
+abcd
+#100
+abcdef
+
+query TTT nosort
+SELECT 123::step64(100), step64(-123)::step64(50), '{abc,d,NULL}'::bounded(2)[]
+----
+#100
+#-100
+{ab,d,NULL}
+
+query TTTT nosort
+SELECT b::bounded(2), bs::bounded(1)[], s::step64(3), d::bounded(1) FROM t WHERE id = 1
+----
+xy
+{a,c}
+#90
+d
+
+# A cast to a domain over bounded(2) is the cast to its base, which is explicit.
+query T nosort
+SELECT 'abcd'::bd
+----
+ab
+
+# A cast that names the typmod a value already has is not applied again; a different typmod is, and
+# a constant folds.
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT b::bounded(3), b::bounded(2), bs::bounded(2)[], bs::bounded(1)[], s::step64(10), s::step64(3), 7::step64(5) FROM t WHERE id = 1
+----
+0
+Filter
+filter=(#0 = 1); output=[#1, cast(#1 as bounded(2)), #3, cast(#3 as bounded(1)[]), #2, cast(#2 as step64(3)), '#5']
+1
+Scan t
+PK bound: id = 1; touched=4
+
+# Comparison ignores the typmod.
+query B nosort
+SELECT 'abc'::bounded(3) = 'abc'::bounded
+----
+true
+
+# ---- typmods of query columns ---------------------------------------------------------------------
+
+# A set operation or VALUES column keeps a typmod its inputs agree on, else none: a table created from
+# it stores through that typmod or none.
+statement ok
+CREATE TABLE c1 AS SELECT b FROM t UNION ALL SELECT 'x'::bounded(3)
+
+statement ok
+CREATE TABLE c2 AS SELECT b FROM t UNION ALL SELECT 'x'::bounded(4)
+
+statement ok
+CREATE TABLE c3 AS VALUES ('a'::bounded(2)), ('b'::bounded(2))
+
+statement ok
+CREATE TABLE c4 AS SELECT b, s, bs FROM (SELECT b, s, bs FROM t) q
+
+query TTT nosort
+SELECT table_name, name, type FROM jed_columns WHERE table_name IN ('c1', 'c2', 'c3', 'c4') ORDER BY table_name, ordinal
+----
+c1
+b
+bounded(3)
+c2
+b
+bounded
+c3
+column1
+bounded(2)
+c4
+b
+bounded(3)
+c4
+s
+step64(10)
+c4
+bs
+bounded(2)[]
+
+statement error 22001
+INSERT INTO c1 VALUES ('wxyz')
+
+statement ok
+INSERT INTO c2 VALUES ('wxyz')
+
+statement error 22001
+INSERT INTO c3 VALUES ('abc')
+
+statement ok
+CREATE VIEW tv AS SELECT b, bs, s::step64(7) AS s7 FROM t
+
+query TT nosort
+SELECT name, type FROM jed_columns WHERE table_name = 'tv' ORDER BY ordinal
+----
+b
+bounded(3)
+bs
+bounded(2)[]
+s7
+step64(7)
+
+# ---- cost -----------------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE k (id i32 PRIMARY KEY, b bounded(3), bs bounded(2)[], v bounded)
+
+statement ok
+INSERT INTO k VALUES (1, 'abc', '{a,b}', 'abcd')
+
+# Each typmod_apply call charges one operator_eval (host-types.md §2.5): one per typmod'd column a
+# store writes, one per non-NULL element of an array; a NULL charges nothing.
+# cost: 0
+statement ok
+INSERT INTO k (id, v) VALUES (2, 'abc')
+
+# cost: 1
+statement ok
+INSERT INTO k (id, b) VALUES (3, 'abc')
+
+# cost: 2
+statement ok
+INSERT INTO k (id, b, bs) VALUES (4, NULL, '{a,NULL,b}')
+
+# A cast to another typmod charges its call per row; a cast to the typmod the value has charges
+# nothing more than the column read; a constant folds.
+# cost: 4
+query T nosort
+SELECT v FROM k WHERE id = 1
+----
+abcd
+
+# cost: 5
+query T nosort
+SELECT v::bounded(2) FROM k WHERE id = 1
+----
+ab
+
+# cost: 4
+query T nosort
+SELECT b::bounded(3) FROM k WHERE id = 1
+----
+abc
+
+# cost: 6
+query T nosort
+SELECT bs::bounded(1)[] FROM k WHERE id = 1
+----
+{a,b}
+
+# cost: 1
+query T nosort
+SELECT 'abcd'::bounded(2)
+----
+ab
+
+# A store calls typmod_apply even for a value that has the typmod already (a compatibility pin: the
+# store coerces a value, not its expression), so copying b costs one more than copying v. An UPDATE
+# calls it only for the columns it sets.
+# cost: 4
+statement ok
+INSERT INTO k (id, v) SELECT 5, v FROM k WHERE id = 1
+
+# cost: 5
+statement ok
+INSERT INTO k (id, b) SELECT 6, b FROM k WHERE id = 1
+
+# cost: 3
+statement ok
+UPDATE k SET v = 'z' WHERE id = 1
+
+# cost: 4
+statement ok
+UPDATE k SET b = 'z' WHERE id = 1

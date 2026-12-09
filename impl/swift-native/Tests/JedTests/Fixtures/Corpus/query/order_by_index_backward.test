@@ -1,0 +1,317 @@
+# The backward secondary-index walk (spec/design/indexes.md §11.1, cost.md §3 "ORDER BY satisfied by
+# secondary-index order"). An ORDER BY whose every index key inverts the element's declared order
+# (direction AND effective NULL placement) walks the index backward by tie group and forward within
+# each group, so ties still break PK-ascending exactly as the eager stable sort. Either direction
+# also serves ORDER BY keys past the index elements when they are a leading PK prefix, each ASC.
+# Every query here orders totally (ties are jed's PK-ascending order, which PostgreSQL's backward
+# scan does not promise — query/order_by_index_backward_explain.test pins those), so rows agree with
+# the PostgreSQL oracle; costs are jed-owned and cross-core checked.
+# requires: query.order_by_index_backward, query.constant_folding, ddl.index_key_order, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, dml.insert, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.index_range, query.index_prefix, query.or_in_point_lookup, query.interval_set, query.composite_key_set, query.order_by, query.order_by_keys, query.order_by_index_scan, query.bounded_limit_streaming, query.order_by_topk, query.limit, query.offset, query.is_null, query.index_partial_implication, query.index_partial_access_paths, expr.between, expr.in_list, query.set_returning, query.aggregates, types.i32, types.text, resource.cost_metering
+
+statement ok
+CREATE TABLE r (id i32 PRIMARY KEY, a i32, b i32, c i32, pad text)
+
+# 600 rows: a in 0..39 (NULL every 53rd row), b in 0..6, c in 0..100 (NULL every 89th row).
+statement ok
+INSERT INTO r SELECT i, CASE WHEN i % 53 = 0 THEN NULL ELSE i % 40 END, i % 7, CASE WHEN i % 89 = 0 THEN NULL ELSE (i * 13) % 101 END, 'p' FROM generate_series(1, 600) AS i
+
+statement ok
+CREATE INDEX r_a ON r (a)
+
+statement ok
+CREATE INDEX r_ab ON r (a, b)
+
+statement ok
+CREATE INDEX r_c_desc ON r (c DESC)
+
+statement ok
+CREATE INDEX r_b_hi ON r (b) WHERE a > 30
+
+# --- the backward walk of an ASC index ------------------------------------------------------------
+
+# a DESC is NULLS FIRST: the backward walk starts at the NULL group (ids 53, 106, ... ascending),
+# then a = 39 ascending by id.
+# cost: 491
+query II nosort
+SELECT id, a FROM r ORDER BY a DESC, id LIMIT 14
+----
+53
+NULL
+106
+NULL
+159
+NULL
+212
+NULL
+265
+NULL
+318
+NULL
+371
+NULL
+424
+NULL
+477
+NULL
+530
+NULL
+583
+NULL
+39
+39
+79
+39
+119
+39
+
+# OFFSET composes with the walk; the window starts inside a tie group.
+# cost: 606
+query II nosort
+SELECT id, a FROM r ORDER BY a DESC, id LIMIT 5 OFFSET 13
+----
+119
+39
+199
+39
+239
+39
+279
+39
+319
+39
+
+# The forward walk also serves a PK tail past the index elements.
+# cost: 176
+query II nosort
+SELECT id, a FROM r ORDER BY a, id LIMIT 5
+----
+40
+0
+80
+0
+120
+0
+160
+0
+200
+0
+
+# A mismatched NULL placement is neither direction: the blocking top-k sort.
+# cost: 604
+query II nosort
+SELECT id, a FROM r ORDER BY a DESC NULLS LAST, id LIMIT 3
+----
+39
+39
+79
+39
+119
+39
+
+# A DESC PK tail is not the walk's tie-break: the blocking top-k sort.
+# cost: 604
+query II nosort
+SELECT id, a FROM r ORDER BY a DESC, id DESC LIMIT 3
+----
+583
+NULL
+530
+NULL
+477
+NULL
+
+# Two elements, both inverted, walk r_ab backward.
+# cost: 213
+query III nosort
+SELECT id, a, b FROM r ORDER BY a DESC, b DESC, id LIMIT 6
+----
+265
+NULL
+6
+159
+NULL
+5
+530
+NULL
+5
+53
+NULL
+4
+424
+NULL
+4
+318
+NULL
+3
+
+# Mixed directions over r_ab are neither direction.
+# cost: 607
+query III nosort
+SELECT id, a, b FROM r ORDER BY a DESC, b, id LIMIT 6
+----
+371
+NULL
+0
+106
+NULL
+1
+477
+NULL
+1
+212
+NULL
+2
+583
+NULL
+2
+318
+NULL
+3
+
+# --- with a bound over the same index -------------------------------------------------------------
+
+# A range bound over r_a, walked backward from its high end.
+# cost: 191
+query II nosort
+SELECT id, a FROM r WHERE a BETWEEN 10 AND 12 ORDER BY a DESC, id LIMIT 5
+----
+12
+12
+52
+12
+92
+12
+132
+12
+172
+12
+
+# A key-set bound takes its probes high to low, each walked backward by tie group.
+# cost: 201
+query II nosort
+SELECT id, a FROM r WHERE a IN (3, 17, 30) ORDER BY a DESC, id LIMIT 5
+----
+30
+30
+70
+30
+110
+30
+150
+30
+190
+30
+
+# An equality prefix: the cheaper r_a bound plus a top-k sort wins over r_ab's backward walk (the
+# plan is pinned in query/order_by_index_backward_explain.test).
+# cost: 530
+query III nosort
+SELECT id, a, b FROM r WHERE a = 5 ORDER BY a DESC, b DESC, id LIMIT 4
+----
+125
+5
+6
+405
+5
+6
+5
+5
+5
+285
+5
+5
+
+# --- a DESC index walked backward for an ASC order ------------------------------------------------
+
+# c ASC is NULLS LAST: the backward walk of c DESC (NULLS FIRST) ends at the NULL group.
+# cost: 211
+query II nosort
+SELECT id, c FROM r ORDER BY c, id LIMIT 6
+----
+101
+0
+202
+0
+303
+0
+404
+0
+505
+0
+70
+1
+
+# The tail of the walk: the highest c values, then the NULLs.
+# cost: 605
+query II nosort
+SELECT id, c FROM r ORDER BY c, id LIMIT 4 OFFSET 594
+----
+89
+NULL
+178
+NULL
+267
+NULL
+356
+NULL
+
+# c NULLS FIRST inverts only the NULL placement: the blocking sort.
+# cost: 604
+query II nosort
+SELECT id, c FROM r ORDER BY c NULLS FIRST, id LIMIT 3
+----
+89
+NULL
+178
+NULL
+267
+NULL
+
+# --- a partial index walked backward --------------------------------------------------------------
+
+# The WHERE implies r_b_hi's predicate, so its backward walk serves b DESC.
+# cost: 217
+query III nosort
+SELECT id, a, b FROM r WHERE a > 30 ORDER BY b DESC, id LIMIT 6
+----
+34
+34
+6
+76
+36
+6
+111
+31
+6
+118
+38
+6
+153
+33
+6
+195
+35
+6
+
+# Without the implying conjunct the partial index is not walked.
+# cost: 1205
+query III nosort
+SELECT id, a, b FROM r WHERE a > 20 ORDER BY b DESC, id LIMIT 4
+----
+27
+27
+6
+34
+34
+6
+62
+22
+6
+69
+29
+6
+
+query I
+SELECT count(*) FROM r
+----
+600

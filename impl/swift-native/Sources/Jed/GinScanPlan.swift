@@ -40,6 +40,7 @@ internal struct GinPredicate {
                 else {
                     switch operation {
                     case "@>": strategy = .contains
+                    case "<@": strategy = .contained
                     case "&&": strategy = .overlaps
                     case "=": strategy = .equal
                     default: return nil
@@ -56,6 +57,8 @@ internal struct GinPredicate {
             let a = call.arguments[0], b = call.arguments[1]
             if call.name == "<@", a.type?.type == .scalar(.jsonb) { return result(b, a, operation: "@>") }
             if call.name == "&&" { return result(a, b, operation: call.name) ?? result(b, a, operation: call.name) }
+            if call.name == "@>" { return result(a, b, operation: "@>") ?? result(b, a, operation: "<@") }
+            if call.name == "<@" { return result(a, b, operation: "<@") ?? result(b, a, operation: "@>") }
             return result(a, b, operation: call.name)
         default: return nil
         }

@@ -2,6 +2,8 @@
 # commits. A reader legitimately holds reclamation back while it is pinned; once every reader has
 # closed, the next quiet commit must reclaim and the one after must reuse. Crashes and reopens are
 # rare, since each starts a new process whose reclamation trigger restarts from the file it opens.
+# Tables are often all bools (format v72, one bit per value), so one leaf holds a whole table whose
+# bits the update-heavy mix flips and clears.
 
 description = "Short-lived readers between long runs of quiet commits; the file must stop growing"
 
@@ -12,6 +14,7 @@ max_tables = 2
 max_rows = 150
 max_readers = 2
 batch = [1, 10]
+bool = 600
 
 [weights]
 open_write = 14

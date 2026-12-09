@@ -1,0 +1,353 @@
+# Host types follow the built-in conventions (spec/design/layout-classes.md §13.1): each rule below is
+# shown on hex16, the `layouts` extension's bytes(16) type (host-types.md §11.1), next to the same
+# statement on uuid, the built-in type of that class, with the same outcome — error code, plan, cost
+# and result. jed-only (the extension has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.types, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, ddl.gin_index, ddl.gist_scalar_index, ddl.exclusion_constraint, ddl.alter_table, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.order_by, query.aggregates, query.hypothetical_set_aggregate, query.explain, query.set_returning, func.array_containment, func.array_quantified, cast.explicit, cast.string_literal, types.i32, types.uuid, types.bytea, types.text, types.boolean, types.array, resource.cost_metering
+# load-extension: layouts
+
+statement ok
+CREATE TABLE hu (id i32 PRIMARY KEY, h hex16, u uuid)
+
+statement ok
+INSERT INTO hu VALUES (1, '00000000000000000000000000000001', '00000000-0000-0000-0000-000000000001'), (2, '00000000000000000000000000000002', '00000000-0000-0000-0000-000000000002'), (3, 'ffffffffffffffffffffffffffffffff', 'ffffffff-ffff-ffff-ffff-ffffffffffff')
+
+# ---- 1. a comparison with another type is jed's cross-family 42804 ------------------------------
+
+statement error 42804
+SELECT id FROM hu WHERE h = 1
+
+statement error 42804
+SELECT id FROM hu WHERE u = 1
+
+statement error 42804
+SELECT id FROM hu WHERE h = '\x00'::bytea
+
+statement error 42804
+SELECT id FROM hu WHERE u = '\x00'::bytea
+
+statement error 42804
+SELECT id FROM hu WHERE h = u
+
+statement error 42804
+SELECT id FROM hu WHERE h < 'a'::text
+
+statement error 42804
+SELECT id FROM hu WHERE u < 'a'::text
+
+# ---- 2. casts: to the type 42804, from it 0A000 -------------------------------------------------
+
+statement error 42804
+SELECT 1::hex16
+
+statement error 42804
+SELECT 1::uuid
+
+statement error 42804
+SELECT true::hex16
+
+statement error 42804
+SELECT true::uuid
+
+statement error 0A000
+SELECT h::i32 FROM hu
+
+statement error 0A000
+SELECT u::i32 FROM hu
+
+statement error 42804
+SELECT h::boolean FROM hu
+
+statement error 42804
+SELECT u::boolean FROM hu
+
+statement error 42804
+SELECT ARRAY[1]::hex16[]
+
+statement error 42804
+SELECT ARRAY[1]::uuid[]
+
+query TT nosort
+SELECT h::text, u::text FROM hu WHERE id = 1
+----
+00000000000000000000000000000001
+00000000-0000-0000-0000-000000000001
+
+# ---- 3. a type modifier is 0A000 ----------------------------------------------------------------
+
+statement error 0A000
+SELECT 'x'::hex16(4)
+
+statement error 0A000
+SELECT 'x'::uuid(4)
+
+statement error 0A000
+CREATE TABLE tm (a hex16(4))
+
+statement error 0A000
+CREATE TABLE tm (a uuid(4))
+
+# ---- 4. a constant renders in EXPLAIN as its quoted output --------------------------------------
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT id FROM hu WHERE h = '00000000000000000000000000000002'
+----
+0
+Filter
+filter=(#1 = '00000000000000000000000000000002'); output=[#0]
+1
+Scan hu
+Full scan; touched=2
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT id FROM hu WHERE u = '00000000-0000-0000-0000-000000000002'
+----
+0
+Filter
+filter=(#2 = '00000000-0000-0000-0000-000000000002'); output=[#0]
+1
+Scan hu
+Full scan; touched=2
+
+# ---- 5. a literal DEFAULT is a constant default, costed as one --------------------------------
+
+statement ok
+CREATE TABLE dh (id i32 PRIMARY KEY, v hex16 DEFAULT '00000000000000000000000000000007', n hex16 DEFAULT NULL)
+
+statement ok
+CREATE TABLE du (id i32 PRIMARY KEY, v uuid DEFAULT '00000000-0000-0000-0000-000000000007', n uuid DEFAULT NULL)
+
+# cost: 40
+statement ok
+INSERT INTO dh (id) SELECT g FROM generate_series(1, 20) g
+
+# cost: 40
+statement ok
+INSERT INTO du (id) SELECT g FROM generate_series(1, 20) g
+
+query ITT nosort
+SELECT count(*), min(v::text), max(n::text) FROM dh
+----
+20
+00000000000000000000000000000007
+NULL
+
+query ITT nosort
+SELECT count(*), min(v::text), max(n::text) FROM du
+----
+20
+00000000-0000-0000-0000-000000000007
+NULL
+
+statement ok
+ALTER TABLE dh ADD COLUMN w hex16 DEFAULT 'ffffffffffffffffffffffffffffffff'
+
+statement ok
+ALTER TABLE du ADD COLUMN w uuid DEFAULT 'ffffffff-ffff-ffff-ffff-ffffffffffff'
+
+query T nosort
+SELECT w::text FROM dh WHERE id = 3
+----
+ffffffffffffffffffffffffffffffff
+
+query T nosort
+SELECT w::text FROM du WHERE id = 3
+----
+ffffffff-ffff-ffff-ffff-ffffffffffff
+
+statement error 22P02
+CREATE TABLE bad (v hex16 DEFAULT 'zz')
+
+statement error 22P02
+CREATE TABLE bad (v uuid DEFAULT 'zz')
+
+statement error 42804
+CREATE TABLE bad (v hex16 DEFAULT 5)
+
+statement error 42804
+CREATE TABLE bad (v uuid DEFAULT 5)
+
+# ---- 6. storing a value of another type is 42804 ------------------------------------------------
+
+statement error 42804
+INSERT INTO hu (id, h) VALUES (9, 5)
+
+statement error 42804
+INSERT INTO hu (id, u) VALUES (9, 5)
+
+statement error 42804
+INSERT INTO hu (id, h) SELECT 9, u FROM hu WHERE id = 1
+
+statement error 42804
+INSERT INTO hu (id, u) SELECT 9, h FROM hu WHERE id = 1
+
+# A bare string literal in an INSERT … SELECT list reads by the column type's input when the
+# statement is analyzed, so a malformed one is 22P02 even over no rows.
+statement error 22P02
+INSERT INTO hu (id, h) SELECT 9, 'zz' WHERE false
+
+statement error 22P02
+INSERT INTO hu (id, u) SELECT 9, 'zz' WHERE false
+
+# ---- 8. partial-index implication over host constants -------------------------------------------
+
+statement ok
+CREATE TABLE pi (id i32 PRIMARY KEY, n i32, h hex16, u uuid)
+
+statement ok
+INSERT INTO pi SELECT g, g % 50, lpad(to_hex(g * 7919 % 65536), 32, '0')::hex16, lpad(to_hex(g * 7919 % 65536), 32, '0')::uuid FROM generate_series(1, 3000) g
+
+statement ok
+CREATE INDEX pi_h ON pi (n) WHERE h >= '00000000000000000000000000008000'
+
+statement ok
+CREATE INDEX pi_u ON pi (n) WHERE u >= '00000000-0000-0000-0000-000000008000'
+
+query ITTII nosort
+EXPLAIN SELECT id FROM pi WHERE n = 7 AND h >= '0000000000000000000000000000c000'
+----
+0
+Filter
+conjuncts=2
+5
+197
+1
+Scan pi
+Index bound: using pi_h; touched=3
+5
+177
+
+query ITTII nosort
+EXPLAIN SELECT id FROM pi WHERE n = 7 AND u >= '00000000-0000-0000-0000-00000000c000'
+----
+0
+Filter
+conjuncts=2
+5
+197
+1
+Scan pi
+Index bound: using pi_u; touched=3
+5
+177
+
+query I nosort
+SELECT count(*) FROM pi WHERE n = 7 AND h >= '0000000000000000000000000000c000'
+----
+16
+
+query I nosort
+SELECT count(*) FROM pi WHERE n = 7 AND u >= '00000000-0000-0000-0000-00000000c000'
+----
+16
+
+# ---- 9. hypothetical-set aggregates take host arguments -----------------------------------------
+
+query II nosort
+SELECT rank('00000000000000000000000000000002'::hex16) WITHIN GROUP (ORDER BY h), dense_rank('ffffffffffffffffffffffffffffffff'::hex16) WITHIN GROUP (ORDER BY h DESC) FROM hu
+----
+2
+1
+
+query II nosort
+SELECT rank('00000000-0000-0000-0000-000000000002'::uuid) WITHIN GROUP (ORDER BY u), dense_rank('ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid) WITHIN GROUP (ORDER BY u DESC) FROM hu
+----
+2
+1
+
+# ---- 10. EXCLUDE … WITH = takes the scalar = opclass ----------------------------------------------
+
+statement ok
+CREATE TABLE xh (id i32 PRIMARY KEY, a hex16, EXCLUDE USING gist (a WITH =))
+
+statement ok
+CREATE TABLE xu (id i32 PRIMARY KEY, a uuid, EXCLUDE USING gist (a WITH =))
+
+statement ok
+INSERT INTO xh VALUES (1, '00000000000000000000000000000001'), (2, '00000000000000000000000000000002'), (3, NULL), (4, NULL)
+
+statement ok
+INSERT INTO xu VALUES (1, '00000000-0000-0000-0000-000000000001'), (2, '00000000-0000-0000-0000-000000000002'), (3, NULL), (4, NULL)
+
+statement error 23P01
+INSERT INTO xh VALUES (5, '00000000000000000000000000000001')
+
+statement error 23P01
+INSERT INTO xu VALUES (5, '00000000-0000-0000-0000-000000000001')
+
+statement error 42704
+CREATE TABLE xo (a hex16, EXCLUDE USING gist (a WITH &&))
+
+statement error 42704
+CREATE TABLE xo (a uuid, EXCLUDE USING gist (a WITH &&))
+
+# ---- 11. GIN over a host-typed array --------------------------------------------------------------
+
+statement ok
+CREATE TABLE ga (id i32 PRIMARY KEY, hs hex16[], us uuid[])
+
+statement ok
+INSERT INTO ga SELECT g, ARRAY[lpad(to_hex(g % 97), 32, '0')::hex16, lpad(to_hex(g % 89), 32, '0')::hex16], ARRAY[lpad(to_hex(g % 97), 32, '0')::uuid, lpad(to_hex(g % 89), 32, '0')::uuid] FROM generate_series(1, 2000) g
+
+statement ok
+CREATE INDEX ga_h ON ga USING gin (hs)
+
+statement ok
+CREATE INDEX ga_u ON ga USING gin (us)
+
+query ITTII nosort
+EXPLAIN SELECT id FROM ga WHERE hs @> ARRAY['00000000000000000000000000000005'::hex16]
+----
+0
+Filter
+conjuncts=1
+20
+762
+1
+Scan ga
+GIN bound: using ga_h; touched=2
+20
+722
+
+query ITTII nosort
+EXPLAIN SELECT id FROM ga WHERE us @> ARRAY['00000000-0000-0000-0000-000000000005'::uuid]
+----
+0
+Filter
+conjuncts=1
+20
+762
+1
+Scan ga
+GIN bound: using ga_u; touched=2
+20
+722
+
+query I nosort
+SELECT count(*) FROM ga WHERE hs @> ARRAY['00000000000000000000000000000005'::hex16]
+----
+43
+
+query I nosort
+SELECT count(*) FROM ga WHERE us @> ARRAY['00000000-0000-0000-0000-000000000005'::uuid]
+----
+43
+
+# A bare ARRAY[…] of string literals beside a host value reads each literal by the type's input, as
+# beside a built-in (array-functions.md §11.5 item 15); a malformed one is the input's 22P02.
+query I rowsort
+SELECT id FROM hu WHERE h = ANY(ARRAY['00000000000000000000000000000001', 'FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF'])
+----
+1
+3
+
+query I rowsort
+SELECT id FROM hu WHERE u = ANY(ARRAY['00000000-0000-0000-0000-000000000001', 'FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF'])
+----
+1
+3
+
+statement error 22P02
+SELECT id FROM hu WHERE h = ANY(ARRAY['00000000000000000000000000000001', 'zz'])
+
+statement error 22P02
+SELECT id FROM hu WHERE u = ANY(ARRAY['00000000-0000-0000-0000-000000000001', 'zz'])

@@ -1,0 +1,217 @@
+# A materialized view's dependencies, both ways (spec/design/materialized-views.md §9): what its body
+# reads cannot be dropped (2BP01) or have a referenced column's type changed (0A000) while it exists,
+# CASCADE drops it, and renames rewrite its stored text; a view or materialized view over it records
+# a view dependency, so DROP MATERIALIZED VIEW is 2BP01 unless CASCADE, and renaming it or its
+# columns keeps the dependents working. Every record here is PostgreSQL-oracle-checked.
+# requires: ddl.materialized_view, ddl.view, ddl.view_cascade, ddl.view_rename, ddl.view_alter, ddl.view_dependencies, ddl.create_table, ddl.primary_key, ddl.drop_table, ddl.alter_table, ddl.sequence, ddl.alter_sequence, func.sequence, types.composite, dml.insert, dml.insert_multi_row, query.select, query.select_star, query.order_by, query.join_inner, query.aggregates, cast.operator, types.i32, types.i64, types.text
+
+statement ok
+CREATE TABLE t (a i32 PRIMARY KEY, b text, c i32)
+
+statement ok
+INSERT INTO t VALUES (1, 'x', 10), (2, 'y', 20)
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT a, b FROM t
+
+# --- what the body reads -----------------------------------------------------------------------------
+
+statement error 2BP01
+DROP TABLE t
+
+statement error 2BP01
+ALTER TABLE t DROP COLUMN b
+
+# an unreferenced column can go
+statement ok
+ALTER TABLE t DROP COLUMN c
+
+statement error 0A000
+ALTER TABLE t ALTER COLUMN a TYPE i64
+
+# a rename rewrites the stored text
+statement ok
+ALTER TABLE t RENAME COLUMN b TO bb
+
+statement ok
+ALTER TABLE t RENAME TO t2
+
+statement ok
+INSERT INTO t2 VALUES (3, 'z')
+
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+query IT nosort
+SELECT a, b FROM mv ORDER BY a
+----
+1
+x
+2
+y
+3
+z
+
+# a sequence and a composite type
+statement ok
+CREATE SEQUENCE s
+
+statement ok
+CREATE TYPE pair AS (x i32, y i32)
+
+statement ok
+CREATE MATERIALIZED VIEW ms AS SELECT nextval('s') AS n, ROW(1, 2)::pair AS p
+
+statement error 2BP01
+DROP SEQUENCE s
+
+statement error 2BP01
+DROP TYPE pair
+
+statement ok
+ALTER SEQUENCE s RENAME TO s2
+
+statement ok
+REFRESH MATERIALIZED VIEW ms
+
+query I nosort
+SELECT n FROM ms
+----
+2
+
+statement ok
+DROP MATERIALIZED VIEW ms
+
+statement ok
+DROP SEQUENCE s2
+
+statement ok
+DROP TYPE pair
+
+# --- what depends on a materialized view ------------------------------------------------------------
+
+statement ok
+CREATE VIEW v AS SELECT a, b FROM mv WHERE a > 1
+
+statement ok
+CREATE MATERIALIZED VIEW mm AS SELECT count(*) AS n FROM mv
+
+statement error 2BP01
+DROP MATERIALIZED VIEW mv
+
+statement error 2BP01
+DROP MATERIALIZED VIEW mv RESTRICT
+
+# renaming the materialized view keeps its dependents
+statement ok
+ALTER MATERIALIZED VIEW mv RENAME TO mv2
+
+query IT nosort
+SELECT a, b FROM v ORDER BY a
+----
+2
+y
+3
+z
+
+statement ok
+REFRESH MATERIALIZED VIEW mm
+
+query I nosort
+SELECT n FROM mm
+----
+3
+
+# renaming a column keeps the dependents' names
+statement ok
+ALTER MATERIALIZED VIEW mv2 RENAME COLUMN b TO label
+
+query IT nosort
+SELECT a, b FROM v ORDER BY a
+----
+2
+y
+3
+z
+
+query IT nosort
+SELECT a, label FROM mv2 ORDER BY a
+----
+1
+x
+2
+y
+3
+z
+
+# the same renames through ALTER TABLE
+statement ok
+ALTER TABLE mv2 RENAME COLUMN label TO b
+
+statement ok
+ALTER TABLE mv2 RENAME TO mv
+
+query IT nosort
+SELECT a, b FROM mv ORDER BY a
+----
+1
+x
+2
+y
+3
+z
+
+query IT nosort
+SELECT a, b FROM v ORDER BY a
+----
+2
+y
+3
+z
+
+# a taken name, a missing column, a taken column
+statement error 42P07
+ALTER MATERIALIZED VIEW mv RENAME TO t2
+
+statement error 42P07
+ALTER MATERIALIZED VIEW mv RENAME TO mv
+
+statement error 42703
+ALTER MATERIALIZED VIEW mv RENAME COLUMN nosuch TO z
+
+statement error 42701
+ALTER MATERIALIZED VIEW mv RENAME COLUMN a TO b
+
+# CASCADE drops the dependents with it
+statement ok
+DROP MATERIALIZED VIEW mv CASCADE
+
+statement error 42P01
+SELECT * FROM v
+
+statement error 42P01
+SELECT * FROM mm
+
+# --- DROP TABLE … CASCADE takes the materialized views and their dependents --------------------------
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT a FROM t2
+
+statement ok
+CREATE VIEW v AS SELECT a FROM mv
+
+statement ok
+DROP TABLE t2 CASCADE
+
+statement error 42P01
+SELECT * FROM mv
+
+statement error 42P01
+SELECT * FROM v
+
+# the name is free again
+statement ok
+CREATE TABLE mv (a i32)
+
+statement ok
+DROP TABLE mv

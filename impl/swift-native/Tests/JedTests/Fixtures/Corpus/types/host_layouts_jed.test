@@ -1,0 +1,677 @@
+# Host types of the fixed-width layout classes (spec/design/host-types.md §2.1, §8;
+# layout-classes.md §13 step 2), through the `layouts` test extension (host-types.md §11.1): ord16,
+# ord32 and ord64 are the integer classes, hex3, hex8 and hex16 the bytes(n) class. A host type
+# takes every byte rule of the built-in type of its class, so its plans and costs are those of a
+# built-in table of the same shape; the paired tables below check that. jed-only (the extension
+# has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.types, types.composite, ddl.check, ddl.index_expr, expr.array_subscript, ddl.composite_key, types.domain, func.array_containment, host.operators, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.gist_index, ddl.gist_scalar_index, ddl.exclusion_constraint, query.gist_scan, query.gist_scalar_scan, maintenance.analyze, query.set_returning, dml.insert_select, ddl.unique, ddl.foreign_key, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.select_no_from, query.where_eq, query.order_by, query.limit, query.group_by, query.aggregates, query.distinct, query.explain, query.join_inner, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.uuid, types.bytea, types.text, types.array, resource.cost_metering
+# load-extension: layouts
+
+# ---- input, output, and the class checks ---------------------------------------------------------
+
+query TTT nosort
+SELECT '#42'::ord16, '#-7'::ord32, '#9223372036854775807'::ord64
+----
+#42
+#-7
+#9223372036854775807
+
+query TTT nosort
+SELECT 'ABCDEF'::hex3, '0001020304050607'::hex8, 'a0eebc999c0b4ef8bb6d6bb9bd380a11'::hex16
+----
+abcdef
+0001020304050607
+a0eebc999c0b4ef8bb6d6bb9bd380a11
+
+# The input's own error.
+statement error 22P02
+SELECT '42'::ord64
+
+statement error 22P02
+SELECT 'abcd'::hex3
+
+# The class's range is the engine's check, at the input and at a kernel's result (§2.1).
+statement error 22003
+SELECT '#32768'::ord16
+
+statement error 22003
+SELECT '#-2147483649'::ord32
+
+query T nosort
+SELECT '#-32768'::ord16
+----
+#-32768
+
+statement error 22003
+SELECT ord16(40000)
+
+query T nosort
+SELECT ord32(-2147483648)
+----
+#-2147483648
+
+# A bytes(n) value must be n bytes: the engine's check at a kernel's result.
+statement error 22000
+SELECT hex3('\x0102'::bytea)
+
+query T nosort
+SELECT hex3('\x010203'::bytea)
+----
+010203
+
+query T nosort
+SELECT hex_bytes('0a0b0c'::hex3)
+----
+\x0a0b0c
+
+# A kernel's own error.
+statement error 22003
+SELECT '#9223372036854775807'::ord64 + 1
+
+query T nosort
+SELECT '#40'::ord64 + 2
+----
+#42
+
+query I nosort
+SELECT ord_value('#-5'::ord16)
+----
+-5
+
+# The registered casts: i64 → ord64 (assignment), ord64 → i64 (explicit).
+query I nosort
+SELECT CAST('#12'::ord64 AS i64) + 1
+----
+13
+
+# ---- order and equality by class ----------------------------------------------------------------
+
+# An integer class orders numerically (its stored body's byte order); bytes(n) bytewise.
+query T nosort
+SELECT x FROM (VALUES ('#10'::ord32), ('#-3'::ord32), ('#2'::ord32)) v(x) ORDER BY x
+----
+#-3
+#2
+#10
+
+query T nosort
+SELECT x FROM (VALUES ('ff0000'::hex3), ('00ffff'::hex3), ('0100ff'::hex3)) v(x) ORDER BY x DESC
+----
+ff0000
+0100ff
+00ffff
+
+query BBB nosort
+SELECT '#5'::ord64 = '#5'::ord64, '#5'::ord64 < '#-5'::ord64, 'aabbcc'::hex3 <> 'AABBCC'::hex3
+----
+true
+false
+false
+
+# ---- tables, keys and plans ---------------------------------------------------------------------
+
+statement ok
+CREATE TABLE h (id ord64 PRIMARY KEY, a ord16, b ord32, c hex3, d hex8, e hex16)
+
+statement ok
+CREATE TABLE b (id i64 PRIMARY KEY, a i16, b i32, c bytea, d bytea, e uuid)
+
+statement ok
+INSERT INTO h VALUES ('#1', '#10', '#100', '000001', '0000000000000001', '00000000000000000000000000000001'), ('#2', '#20', '#200', '000002', '0000000000000002', '00000000000000000000000000000002'), ('#3', '#30', '#300', '000003', '0000000000000003', '00000000000000000000000000000003'), ('#-4', NULL, NULL, NULL, NULL, NULL), ('#5', '#-50', '#-500', 'ffffff', 'ffffffffffffffff', 'ffffffffffffffffffffffffffffffff')
+
+statement ok
+INSERT INTO b VALUES (1, 10, 100, '\x000001', '\x0000000000000001', '00000000-0000-0000-0000-000000000001'), (2, 20, 200, '\x000002', '\x0000000000000002', '00000000-0000-0000-0000-000000000002'), (3, 30, 300, '\x000003', '\x0000000000000003', '00000000-0000-0000-0000-000000000003'), (-4, NULL, NULL, NULL, NULL, NULL), (5, -50, -500, '\xffffff', '\xffffffffffffffff', 'ffffffff-ffff-ffff-ffff-ffffffffffff')
+
+query TTTTTT nosort
+SELECT * FROM h ORDER BY id
+----
+#-4
+NULL
+NULL
+NULL
+NULL
+NULL
+#1
+#10
+#100
+000001
+0000000000000001
+00000000000000000000000000000001
+#2
+#20
+#200
+000002
+0000000000000002
+00000000000000000000000000000002
+#3
+#30
+#300
+000003
+0000000000000003
+00000000000000000000000000000003
+#5
+#-50
+#-500
+ffffff
+ffffffffffffffff
+ffffffffffffffffffffffffffffffff
+
+# A primary-key lookup seeks the key as it seeks an i64 key: the same plan and cost.
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT a FROM h WHERE id = '#3'
+----
+0
+Filter
+conjuncts=1
+1
+Scan h
+PK bound: id = <value>; touched=2
+
+# cost: 4
+query T nosort
+SELECT a FROM h WHERE id = '#3'
+----
+#30
+
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT a FROM b WHERE id = 3
+----
+0
+Filter
+conjuncts=1
+1
+Scan b
+PK bound: id = 3; touched=2
+
+# cost: 4
+query I nosort
+SELECT a FROM b WHERE id = 3
+----
+30
+
+# A range over the key.
+query T nosort
+SELECT id FROM h WHERE id > '#1' AND id <= '#5' ORDER BY id
+----
+#2
+#3
+#5
+
+# ORDER BY the key with LIMIT walks the key in order.
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM h ORDER BY id DESC LIMIT 2
+----
+0
+Limit
+limit=2
+1
+Scan h
+Full scan; touched=1; ordered: pk ordered (reverse)
+
+query T nosort
+SELECT id FROM h ORDER BY id DESC LIMIT 2
+----
+#5
+#3
+
+# Aggregates by class.
+query TTTI nosort
+SELECT min(a), max(b), max(e), count(DISTINCT c) FROM h
+----
+#-50
+#300
+ffffffffffffffffffffffffffffffff
+4
+
+query TI nosort
+SELECT a, count(*) FROM h GROUP BY a ORDER BY a
+----
+#-50
+1
+#10
+1
+#20
+1
+#30
+1
+NULL
+1
+
+# Secondary and unique indexes over fixed-width host columns.
+statement ok
+CREATE INDEX h_d ON h (d)
+
+statement ok
+CREATE UNIQUE INDEX h_c ON h (c)
+
+statement error 23505
+INSERT INTO h VALUES ('#6', NULL, NULL, '000001', NULL, NULL)
+
+query T nosort
+SELECT id FROM h WHERE d = '0000000000000002'
+----
+#2
+
+query T nosort
+SELECT id FROM h WHERE c IN ('000003', 'ffffff') ORDER BY id
+----
+#3
+#5
+
+# A table keyed by bytes(3): the key is the 3 bytes, unframed.
+statement ok
+CREATE TABLE k3 (k hex3 PRIMARY KEY, v ord16)
+
+statement ok
+INSERT INTO k3 VALUES ('0a0000', '#1'), ('000a00', '#2'), ('00000a', '#3')
+
+query TT nosort
+SELECT k, v FROM k3 ORDER BY k
+----
+00000a
+#3
+000a00
+#2
+0a0000
+#1
+
+query T nosort
+SELECT v FROM k3 WHERE k = '000a00'
+----
+#2
+
+# A foreign key between equal host types.
+statement ok
+CREATE TABLE kids (id i32 PRIMARY KEY, parent ord64 REFERENCES h (id))
+
+statement ok
+INSERT INTO kids VALUES (1, '#2'), (2, '#5')
+
+statement error 23503
+INSERT INTO kids VALUES (3, '#99')
+
+query TT nosort
+SELECT h.id, h.c FROM kids JOIN h ON h.id = kids.parent ORDER BY h.id
+----
+#2
+000002
+#5
+ffffff
+
+# UPDATE and DELETE through the key.
+statement ok
+UPDATE h SET a = '#11', d = '1111111111111111' WHERE id = '#1'
+
+statement ok
+DELETE FROM kids WHERE id = 1
+
+statement ok
+DELETE FROM h WHERE id = '#2'
+
+query TTT nosort
+SELECT id, a, d FROM h WHERE id < '#3' ORDER BY id
+----
+#-4
+NULL
+NULL
+#1
+#11
+1111111111111111
+
+# Arrays of host values.
+query T nosort
+SELECT ARRAY['#3'::ord64, '#1'::ord64]
+----
+{#3,#1}
+
+statement ok
+CREATE TABLE arr (id i32 PRIMARY KEY, xs ord64[], ys hex3[])
+
+statement ok
+INSERT INTO arr VALUES (1, ARRAY['#1'::ord64, '#2'::ord64], ARRAY['010203'::hex3]), (2, '{#5,#-6}', '{aabbcc,ddeeff}')
+
+query TT nosort
+SELECT xs, ys FROM arr ORDER BY id
+----
+{#1,#2}
+{010203}
+{#5,#-6}
+{aabbcc,ddeeff}
+
+# An array cast through a registered cast's function (ord64 → i64 via ord_value) calls it on each
+# element: in an index expression or a CHECK the function is a persisted dependency, as a call is
+# (host-types.md §5.2).
+statement ok
+CREATE TABLE arc (id i32 PRIMARY KEY, xs ord64[], CHECK ((xs::i64[])[1] > 0))
+
+statement ok
+CREATE INDEX arc_x ON arc ((xs::i64[]))
+
+statement ok
+INSERT INTO arc VALUES (1, '{#1,#2}'), (2, '{#3}'), (3, NULL)
+
+statement error 23514
+INSERT INTO arc VALUES (4, '{#-1,#5}')
+
+query IT nosort
+SELECT id, xs::i64[] FROM arc WHERE xs::i64[] = '{3}'
+----
+2
+{3}
+
+# A plain i64 into an ord64 column takes the assignment cast.
+statement ok
+INSERT INTO h (id) VALUES (77)
+
+query T nosort
+SELECT id FROM h WHERE id = '#77'
+----
+#77
+
+# A literal of another type in an INSERT VALUES slot is typed as in any expression: an integer
+# literal is i64, which ord64 takes by its assignment cast and ord16 has no cast from.
+statement error 42804
+INSERT INTO h (id, a) VALUES (78, 5)
+
+# ---- GiST, statistics and estimates -------------------------------------------------------------
+
+# A host type of a constant-width class with no GiST opclass of its own takes the scalar `=`
+# opclass (gist.md §6): the same index, plan and cost as over the built-in type of its class.
+statement ok
+CREATE TABLE gh (id i32 PRIMARY KEY, a ord32, e hex16)
+
+statement ok
+INSERT INTO gh SELECT i, ord32(i % 50), hex16(decode(lpad(to_hex(i % 40), 32, '0'), 'hex')) FROM generate_series(1, 400) AS s(i)
+
+statement ok
+CREATE TABLE gb (id i32 PRIMARY KEY, a i32, e uuid)
+
+statement ok
+INSERT INTO gb SELECT i, i % 50, lpad(to_hex(i % 40), 32, '0')::uuid FROM generate_series(1, 400) AS s(i)
+
+statement ok
+CREATE INDEX gh_a ON gh USING gist (a)
+
+statement ok
+CREATE INDEX gh_e ON gh USING gist (e)
+
+statement ok
+CREATE INDEX gb_a ON gb USING gist (a)
+
+statement ok
+CREATE INDEX gb_e ON gb USING gist (e)
+
+# cost: 10803
+statement ok
+ANALYZE gh
+
+# cost: 10803
+statement ok
+ANALYZE gb
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM gh WHERE a = '#5'
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+75
+1
+Filter
+conjuncts=1
+2
+72
+2
+Scan gh
+GiST bound: using gh_a; touched=1
+2
+70
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM gb WHERE a = 5
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+75
+1
+Filter
+conjuncts=1
+2
+72
+2
+Scan gb
+GiST bound: using gb_a; touched=1
+2
+70
+
+# cost: 334
+query I nosort
+SELECT count(*) FROM gh WHERE a = '#5'
+----
+8
+
+# cost: 334
+query I nosort
+SELECT count(*) FROM gb WHERE a = 5
+----
+8
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM gh WHERE e = '00000000000000000000000000000005'
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+75
+1
+Filter
+conjuncts=1
+2
+72
+2
+Scan gh
+GiST bound: using gh_e; touched=1
+2
+70
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM gb WHERE e = '00000000-0000-0000-0000-000000000005'
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+75
+1
+Filter
+conjuncts=1
+2
+72
+2
+Scan gb
+GiST bound: using gb_e; touched=1
+2
+70
+
+# cost: 411
+query I nosort
+SELECT count(*) FROM gh WHERE e = '00000000000000000000000000000005'
+----
+10
+
+# cost: 411
+query I nosort
+SELECT count(*) FROM gb WHERE e = '00000000-0000-0000-0000-000000000005'
+----
+10
+
+# A range estimate reads the class's statistics: an integer class interpolates as its built-in.
+query ITTII nosort
+EXPLAIN SELECT id FROM gh WHERE a < '#10'
+----
+0
+Filter
+conjuncts=1
+80
+881
+1
+Scan gh
+Full scan; touched=2
+400
+401
+
+query ITTII nosort
+EXPLAIN SELECT id FROM gb WHERE a < 10
+----
+0
+Filter
+conjuncts=1
+80
+881
+1
+Scan gb
+Full scan; touched=2
+400
+401
+
+query ITTII nosort
+EXPLAIN SELECT id FROM gh WHERE e < '00000000000000000000000000000004'
+----
+0
+Filter
+conjuncts=1
+40
+841
+1
+Scan gh
+Full scan; touched=2
+400
+401
+
+query ITTII nosort
+EXPLAIN SELECT id FROM gb WHERE e < '00000000-0000-0000-0000-000000000004'
+----
+0
+Filter
+conjuncts=1
+40
+841
+1
+Scan gb
+Full scan; touched=2
+400
+401
+
+# EXCLUDE … WITH = over a type without its own GiST opclass takes the scalar = opclass, as over i16
+# (layout-classes.md §13.1); a duplicate is 23P01.
+statement ok
+CREATE TABLE gx (a ord16, EXCLUDE USING gist (a WITH =))
+
+statement ok
+INSERT INTO gx VALUES ('#1'), ('#2'), (NULL), (NULL)
+
+statement error 23P01
+INSERT INTO gx VALUES ('#2')
+
+# ---- composite fields, domains and array containment ---------------------------------------------
+
+statement ok
+CREATE TYPE pair AS (x ord64, y hex3)
+
+statement ok
+CREATE DOMAIN pos AS ord32 CHECK (VALUE > '#0')
+
+statement ok
+CREATE TABLE c (id i32 PRIMARY KEY, p pair, d pos, xs ord16[])
+
+statement ok
+INSERT INTO c VALUES (1, ROW('#4', 'aabbcc'), '#3', '{#1,#2}'), (3, ROW('#-4', '000000'), '#30', '{#-1}')
+
+statement error 23514
+INSERT INTO c VALUES (2, ROW('#-4', '000000'), '#-3', NULL)
+
+query TTTTT nosort
+SELECT p, (p).x, (p).y, d, xs FROM c ORDER BY id
+----
+(#4,aabbcc)
+#4
+aabbcc
+#3
+{#1,#2}
+(#-4,000000)
+#-4
+000000
+#30
+{#-1}
+
+query I nosort
+SELECT id FROM c WHERE (p).x = '#4' AND xs @> '{#2}'
+----
+1
+
+statement ok
+CREATE TABLE ck (p pair PRIMARY KEY)
+
+statement ok
+INSERT INTO ck VALUES (ROW('#2', '000001')), (ROW('#-1', 'ffffff'))
+
+query T nosort
+SELECT p FROM ck ORDER BY p
+----
+(#-1,ffffff)
+(#2,000001)
+
+# ---- histogram interpolation ----------------------------------------------------------------------
+
+# An integer-class host column interpolates within a histogram bucket as its built-in does
+# (statistics.md §6.2): the same estimate for the same distribution (a step-only estimate would be
+# 2040 rows here).
+statement ok
+CREATE TABLE sh (id i32 PRIMARY KEY, v ord32)
+
+statement ok
+INSERT INTO sh SELECT i, ord32(i * 10) FROM generate_series(1, 4000) AS s(i)
+
+statement ok
+CREATE TABLE sb (id i32 PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO sb SELECT i, i * 10 FROM generate_series(1, 4000) AS s(i)
+
+statement ok
+ANALYZE sh
+
+statement ok
+ANALYZE sb
+
+query ITTII nosort
+EXPLAIN SELECT id FROM sh WHERE v < '#20015'
+----
+0
+Filter
+conjuncts=1
+2002
+10006
+1
+Scan sh
+Full scan; touched=2
+4000
+4004
+
+query ITTII nosort
+EXPLAIN SELECT id FROM sb WHERE v < 20015
+----
+0
+Filter
+conjuncts=1
+2002
+10006
+1
+Scan sb
+Full scan; touched=2
+4000
+4004

@@ -1,0 +1,76 @@
+# A temporal GROUP BY key takes the columnar aggregate lane, as an integer key does (memory.md §5.4,
+# layout-classes.md §3 "Integer GROUP BY lane"): date, time, timestamp and timestamptz are integer
+# layout classes, so their int64 bucket is a bijection of the row path's key. The lane's group table
+# reserves what an integer key's does — the same thresholds as `id % 5` — rather than the eager path's
+# materialized input.
+# skip: disk — this pins the in-memory group table account
+# requires: query.select, ddl.create_table, dml.insert_select, query.aggregates, query.group_by, query.set_returning, expr.arithmetic, types.i32, types.date, types.timestamp, resource.query_memory
+
+statement ok
+CREATE TABLE ev (id i32 PRIMARY KEY, day date, at timestamp, v i32)
+
+statement ok
+INSERT INTO ev SELECT g, date '2024-03-01' + g % 5, timestamp '2024-03-01 00:00' + (g % 3) * interval '1 hour', g FROM generate_series(1, 50) g
+
+# max_query_memory_bytes: 640
+query III rowsort
+SELECT id % 5, count(*), sum(v) FROM ev GROUP BY id % 5
+----
+0
+10
+275
+1
+10
+235
+2
+10
+245
+3
+10
+255
+4
+10
+265
+
+# max_query_memory_bytes: 639
+statement error 54P05
+SELECT id % 5, count(*), sum(v) FROM ev GROUP BY id % 5
+
+# max_query_memory_bytes: 640
+query TII nosort
+SELECT day, count(*), sum(v) FROM ev GROUP BY day ORDER BY day
+----
+2024-03-01
+10
+275
+2024-03-02
+10
+235
+2024-03-03
+10
+245
+2024-03-04
+10
+255
+2024-03-05
+10
+265
+
+# max_query_memory_bytes: 639
+statement error 54P05
+SELECT day, count(*), sum(v) FROM ev GROUP BY day
+
+# max_query_memory_bytes: 288
+query TI nosort
+SELECT at, max(v) FROM ev GROUP BY at ORDER BY at
+----
+2024-03-01 00:00:00
+48
+2024-03-01 01:00:00
+49
+2024-03-01 02:00:00
+50
+
+# max_query_memory_bytes: 287
+statement error 54P05
+SELECT at, max(v) FROM ev GROUP BY at

@@ -1,7 +1,7 @@
 # `key = ANY(array)` → point lookups (spec/design/cost.md §3 "OR / IN-list"). `x = ANY(a)` is the
 # array spelling of IN (array-functions.md §11), and the usual way a host binds a list: `id =
 # ANY($1)`. When the key is a single-column PK or a leading B-tree index column, the array's element
-# type is the key's type (or an integer/decimal type whose elements convert exactly to it), and the
+# type is the key's type (or an integer/decimal type, or the other float width, whose elements convert exactly to it), and the
 # array is constant for the scan, the ANY is one disjunct of the canonical interval set: at execution
 # each non-NULL element becomes a point, and the points are sorted, de-duplicated, clipped, and
 # merged exactly as an IN-list's are. The whole WHERE stays the
@@ -14,7 +14,7 @@
 # the costs are jed-owned, so the `# cost:` lines are the cross-core pin. The plans are pinned by
 # EXPLAIN in any_array_point_lookup_explain.test.
 # Format + `requires`: ../../../design/conformance.md.
-# requires: query.constant_folding, harness.params, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.delete, dml.update, query.select, query.where_eq, query.point_lookup, query.or_in_point_lookup, query.interval_set, query.any_array_point_lookup, query.bounded_limit_streaming, query.limit, query.logical_connectives, query.order_by, query.subquery_scalar, query.subquery_correlated, query.aggregates, func.array_quantified, func.array, types.array, types.array_multidim, cast.array, types.i16, types.i32, types.i64, types.decimal, types.text, null.three_valued, resource.cost_metering
+# requires: query.constant_folding, harness.params, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.delete, dml.update, query.select, query.where_eq, query.point_lookup, query.or_in_point_lookup, query.interval_set, query.any_array_point_lookup, query.bounded_limit_streaming, query.limit, query.logical_connectives, query.order_by, query.subquery_scalar, query.subquery_correlated, query.aggregates, func.array_quantified, func.array, types.array, types.array_multidim, cast.array, types.i16, types.i32, types.i64, types.decimal, types.f32, types.f64, types.text, null.three_valued, resource.cost_metering
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, a i32)
@@ -269,6 +269,47 @@ query I rowsort
 SELECT a FROM dk WHERE id = ANY('{4,1,2}'::i32[])
 ----
 10
+40
+
+# The float pair is promoted too: every f32 element widens exactly to an f64 key point. 0.1::f32 is
+# not the f64 0.1, so it finds nothing; NaN finds the stored NaN and -0 the stored 0, as `=` does.
+statement ok
+CREATE TABLE fk64 (id f64 PRIMARY KEY, a i32)
+
+statement ok
+INSERT INTO fk64 VALUES (0.5, 10), (1, 20), (0.1, 30), ('NaN', 40), (0, 50)
+
+# cost: 29
+query I rowsort
+SELECT a FROM fk64 WHERE id = ANY('{0.5,1,0.1,NaN,-0}'::f32[])
+----
+10
+20
+40
+50
+
+# An ARRAY[...] of f32 elements folds to a constant array at plan time, so it bounds the same way.
+# cost: 11
+query I rowsort
+SELECT a FROM fk64 WHERE id = ANY(ARRAY[0.5::f32, 1::f32])
+----
+10
+20
+
+# An f64 element against an f32 key is a point only when an f32 holds it exactly: 0.1 and 1e300
+# equal no f32 key and contribute no point.
+statement ok
+CREATE TABLE fk32 (id f32 PRIMARY KEY, a i32)
+
+statement ok
+INSERT INTO fk32 VALUES (0.5, 10), (0.1, 20), (3, 30), ('NaN', 40)
+
+# cost: 21
+query I rowsort
+SELECT a FROM fk32 WHERE id = ANY('{0.5,0.1,3,1e300,NaN}'::f64[])
+----
+10
+30
 40
 
 # A correlated i32[] bounds an i64 key per outer row.

@@ -1,0 +1,45 @@
+# The typed literal with both a precision and a zone suffix (spec/design/grammar.md §36):
+# TIMESTAMP(p) WITH TIME ZONE '…', TIMESTAMP(p) WITHOUT TIME ZONE '…' and TIME(p) WITHOUT TIME ZONE
+# '…' — PostgreSQL's ConstDatetime '(' Iconst ')' opt_timezone Sconst, i.e. CAST('…' AS type(p)) over
+# the string literal (rounded half up at resolve). The bare-word forms TIME WITHOUT TIME ZONE '…' and
+# time without time zone in a type position name time. Oracle-checked against PostgreSQL.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.select_no_from, query.order_by, cast.explicit, cast.string_literal, types.i32, types.time, types.timestamp, types.timestamptz, types.timestamp_precision, grammar.datetime_typmod_zone_literal
+
+query T nosort
+SELECT TIMESTAMP(3) WITH TIME ZONE '2024-01-15 10:11:12.123456+00'
+----
+2024-01-15 10:11:12.123+00
+
+query T nosort
+SELECT TIMESTAMP(0) WITHOUT TIME ZONE '2024-01-15 10:11:12.5'
+----
+2024-01-15 10:11:13
+
+query T nosort
+SELECT TIME(1) WITHOUT TIME ZONE '10:11:12.25'
+----
+10:11:12.3
+
+query T nosort
+SELECT TIME WITHOUT TIME ZONE '23:59:59.9999995'
+----
+24:00:00
+
+query T nosort
+SELECT '10:11:12.987'::time(1) without time zone
+----
+10:11:13
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, a time without time zone, b time(2) without time zone, c timestamp(1) with time zone)
+
+statement ok
+INSERT INTO t VALUES (1, '10:00:00.123', '10:00:00.125', '2024-01-15 10:00:00.25+00')
+
+query ITTT nosort
+SELECT id, a, b, c FROM t
+----
+1
+10:00:00.123
+10:00:00.13
+2024-01-15 10:00:00.3+00

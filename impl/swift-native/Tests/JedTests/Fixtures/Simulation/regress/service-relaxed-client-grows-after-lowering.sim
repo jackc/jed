@@ -1,0 +1,36 @@
+# An owner commit lowers the high-water under synchronous = off and defers its shrink to the batch's
+# flush (validated-cow.md §4); a relaxed page client's commit then grows the file again and joins the
+# batch. Close's flush shrank the file to the owner commit's stale high-water plus one growth step,
+# cutting the pages of the client generation it had just made durable ("main's file is ... bytes,
+# shorter than its durable version's ... pages", in all three cores). The deferred shrink now targets the newest
+# generation's high-water, a client commit's included (format.md *Trailing truncation*,
+# page-service.md §6). Shrunk from the service-relaxed profile, seed 42.
+# format: simulation
+# profile: service-relaxed
+# seed: 42
+# page_size: 1024
+# cache_bytes: 2048
+# synchronous: off
+# processes: service
+# clock: 1700000000000000
+open w1 write p0
+on w1 CREATE TABLE t1 (id i64 PRIMARY KEY, c1 text, c2 i32, c3 text)
+on w1 INSERT INTO t1 (id, c1, c2, c3) SELECT g, md5(g::text), (g * 55 + 32) % 1000, md5(g::text) FROM generate_series(1, 15) g
+commit w1
+crash power survive=871 tear=0
+open w26 write p0
+on w26 DELETE FROM t1 WHERE id % 6 = 2
+commit w26
+reopen
+open w27 write p0
+on w27 ALTER TABLE t1 ADD COLUMN IF NOT EXISTS id i64
+fault io_error op=sync nth=2
+commit w27
+open w28 write p0
+on w28 ALTER TABLE t1 ADD COLUMN c4x3 text
+spawn p2
+commit w28
+open w29 write p2
+on w29 INSERT INTO t1 (id, c1, c2, c3, c4x3) SELECT g, md5(g::text || '488.1') || md5(g::text || '488.2') || md5(g::text || '488.3') || md5(g::text || '488.4') || md5(g::text || '488.5') || md5(g::text || '488.6') || md5(g::text || '488.7') || md5(g::text || '488.8') || md5(g::text || '488.9') || md5(g::text || '488.10') || md5(g::text || '488.11') || md5(g::text || '488.12') || md5(g::text || '488.13') || md5(g::text || '488.14') || md5(g::text || '488.15') || md5(g::text || '488.16') || md5(g::text || '488.17') || md5(g::text || '488.18') || md5(g::text || '488.19') || md5(g::text || '488.20') || md5(g::text || '488.21') || md5(g::text || '488.22') || md5(g::text || '488.23'), (g * 55 + 7) % 1000, md5(g::text || '838.1') || md5(g::text || '838.2') || md5(g::text || '838.3') || md5(g::text || '838.4') || md5(g::text || '838.5') || md5(g::text || '838.6') || md5(g::text || '838.7') || md5(g::text || '838.8') || md5(g::text || '838.9') || md5(g::text || '838.10') || md5(g::text || '838.11'), md5(g::text || '724.1') || md5(g::text || '724.2') || md5(g::text || '724.3') || md5(g::text || '724.4') || md5(g::text || '724.5') || md5(g::text || '724.6') || md5(g::text || '724.7') || md5(g::text || '724.8') || md5(g::text || '724.9') || md5(g::text || '724.10') || md5(g::text || '724.11') || md5(g::text || '724.12') || md5(g::text || '724.13') || md5(g::text || '724.14') || md5(g::text || '724.15') || md5(g::text || '724.16') || md5(g::text || '724.17') FROM generate_series(38, 50) g
+commit w29
+reopen

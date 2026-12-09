@@ -1,0 +1,107 @@
+# skip: disk — in-memory host attachments do not survive the disk-mode per-record reopen (a fresh
+# Database handle is opened from the file, and an in-memory attachment lives only on the old handle;
+# spec/design/conformance.md §3, attached-databases.md §5).
+# DROP INDEX with a database qualifier (spec/design/indexes.md §2, attached-databases.md §3/§8):
+# `db.name` drops the index from that database — `main`, `temp`, or a host attachment — exactly as
+# REINDEX INDEX's qualifier resolves; unqualified, the name resolves in the session's temporary domain,
+# then `main`, as before. Inside the named database the bare form's errors hold (42704 missing, 42809 a
+# table, 2BP01 a constraint's index); an unattached database is 42P01. jed-specific (PostgreSQL's
+# qualifier is a schema), so CROSS-CORE-checked, NOT PostgreSQL-oracle-checked.
+# attach: mydb
+# requires: ddl.drop_index_qualified, attach.in_memory, harness.attach, query.qualified_table, introspect.indexes, ddl.create_table, ddl.temp_table, ddl.primary_key, ddl.secondary_index, ddl.unique, dml.insert, query.select, query.order_by, types.i32, session.allow_temp_ddl
+
+statement ok
+CREATE TABLE mydb.t (id i32 PRIMARY KEY, v i32, w i32)
+
+statement ok
+CREATE INDEX t_v ON mydb.t (v)
+
+statement ok
+CREATE INDEX t_w ON mydb.t (w)
+
+statement ok
+INSERT INTO mydb.t VALUES (1, 10, 100), (2, 20, 200)
+
+statement ok
+DROP INDEX mydb.t_v
+
+query T nosort
+SELECT name FROM mydb.jed_indexes ORDER BY name
+----
+t_w
+
+# The table's rows and remaining index are untouched
+query II nosort
+SELECT id, w FROM mydb.t WHERE w = 200
+----
+2
+200
+
+# Dropped already: 42704, in the named database
+statement error 42704
+DROP INDEX mydb.t_v
+
+# Unqualified names resolve in main (and temp) only, never in an attachment
+statement error 42704
+DROP INDEX t_w
+
+# A table's name in the named database: 42809
+statement error 42809
+DROP INDEX mydb.t
+
+# An unattached database: 42P01
+statement error 42P01
+DROP INDEX nodb.t_w
+
+# The same index name in main and in the attachment: each qualifier drops its own
+statement ok
+CREATE TABLE m (id i32 PRIMARY KEY, v i32)
+
+statement ok
+CREATE INDEX same_ix ON m (v)
+
+statement ok
+CREATE INDEX same_ix ON mydb.t (v)
+
+statement ok
+DROP INDEX mydb.same_ix
+
+query T nosort
+SELECT name FROM main.jed_indexes ORDER BY name
+----
+same_ix
+
+query T nosort
+SELECT name FROM mydb.jed_indexes ORDER BY name
+----
+t_w
+
+statement ok
+DROP INDEX main.same_ix
+
+query T nosort
+SELECT name FROM main.jed_indexes ORDER BY name
+----
+
+# A UNIQUE constraint's backing index belongs to the constraint: 2BP01, also in an attachment
+statement ok
+CREATE TABLE mydb.u (id i32 PRIMARY KEY, k i32 UNIQUE)
+
+statement error 2BP01
+DROP INDEX mydb.u_k_key
+
+# temp. names the session's temporary domain; main. does not reach it
+statement ok
+CREATE TEMP TABLE tt (id i32 PRIMARY KEY, v i32)
+
+statement ok
+CREATE INDEX tt_v ON tt (v)
+
+statement error 42704
+DROP INDEX main.tt_v
+
+statement ok
+DROP INDEX temp.tt_v
+
+statement error 42704
+DROP INDEX tt_v

@@ -1,0 +1,432 @@
+# Virtual generated columns — GENERATED ALWAYS AS (expr) [VIRTUAL] (spec/design/generated-columns.md
+# §3–§5): the bare form is VIRTUAL; nothing is stored, and every reference reads the expression over
+# the same row, coerced to the column type. Writes reject an explicit value (428C9) and evaluate a
+# virtual column only for its NOT NULL and the CHECKs that read it; reads are lazy, follow the
+# filter's conjunct order, see NULL on an outer join's NULL-extended side, and obey the grouping
+# rule. PostgreSQL-oracle-checked.
+# requires: ddl.generated_column_virtual, ddl.create_table, ddl.check, ddl.not_null, ddl.primary_key, ddl.unique, ddl.view, dml.insert, dml.insert_column_list, dml.insert_select, dml.update, dml.update_default, dml.delete, dml.returning, dml.returning_old_new, dml.insert_on_conflict, dml.merge, query.select, query.order_by, query.group_by, query.distinct, query.join_left, query.join_right, query.join_parenthesized, query.subquery_correlated, query.window, ddl.create_table_as, types.i32, types.text, types.decimal, types.varchar_length, func.row_to_json
+
+statement ok
+CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2), c text)
+
+statement ok
+INSERT INTO t (a, c) VALUES (1, 'x'), (NULL, 'y'), (5, 'z')
+
+query ITI nosort
+SELECT a, c, b FROM t ORDER BY c
+----
+1
+x
+2
+NULL
+y
+NULL
+5
+z
+10
+
+# the star expands it in column order
+query IIT nosort
+SELECT * FROM t ORDER BY a
+----
+1
+2
+x
+5
+10
+z
+NULL
+NULL
+y
+
+# --- writes: only DEFAULT ------------------------------------------------------------------------
+
+statement error 428C9
+INSERT INTO t VALUES (3, 6, 'w')
+
+statement error 428C9
+INSERT INTO t (a, b) VALUES (3, 6)
+
+statement ok
+INSERT INTO t (a, b, c) VALUES (3, DEFAULT, 'w')
+
+statement error 428C9
+UPDATE t SET b = 4
+
+statement ok
+UPDATE t SET b = DEFAULT WHERE a = 3
+
+query II nosort
+SELECT a, b FROM t WHERE a = 3
+----
+3
+6
+
+# an UPDATE of a referenced column changes the read value; nothing is recomputed or stored
+statement ok
+UPDATE t SET a = a + 1 WHERE c = 'w'
+
+query II nosort
+SELECT a, b FROM t WHERE c = 'w'
+----
+4
+8
+
+# --- predicates, ordering, grouping --------------------------------------------------------------
+
+query IT nosort
+SELECT b, c FROM t WHERE b > 2 ORDER BY b DESC
+----
+10
+z
+8
+w
+
+query IT nosort
+SELECT b, c FROM t ORDER BY 1 NULLS FIRST, c
+----
+NULL
+y
+2
+x
+8
+w
+10
+z
+
+query I nosort
+SELECT DISTINCT b % 4 FROM t WHERE b IS NOT NULL ORDER BY 1
+----
+0
+2
+
+query II nosort
+SELECT b, count(*) FROM t GROUP BY b ORDER BY b
+----
+2
+1
+8
+1
+10
+1
+NULL
+1
+
+query I nosort
+SELECT b + 1 FROM t GROUP BY t.b ORDER BY 1
+----
+3
+9
+11
+NULL
+
+# b reads only a, but it is still a column of its own: grouping by a does not make it groupable
+statement error 42803
+SELECT b FROM t GROUP BY a
+
+statement error 42803
+SELECT a FROM t GROUP BY b
+
+query II nosort
+SELECT sum(b), max(b) FROM t
+----
+20
+10
+
+query II nosort
+SELECT a, sum(b) OVER () FROM t WHERE a IS NOT NULL ORDER BY a
+----
+1
+20
+4
+20
+5
+20
+
+# a correlated reference reads the outer row's expansion
+query II nosort
+SELECT a, (SELECT o.b + 1) FROM t AS o WHERE a IS NOT NULL ORDER BY a
+----
+1
+3
+4
+9
+5
+11
+
+# --- typmod coercion: the expansion is assigned to the column type --------------------------------
+
+statement ok
+CREATE TABLE n (a decimal, b decimal(4,1) GENERATED ALWAYS AS (a / 3) VIRTUAL, s text, v varchar(2) GENERATED ALWAYS AS (s))
+
+statement ok
+INSERT INTO n (a, s) VALUES (1, 'ab'), (2, 'abc')
+
+query D nosort
+SELECT b FROM n ORDER BY a
+----
+0.3
+0.7
+
+query T nosort
+SELECT v FROM n WHERE a = 1
+----
+ab
+
+# a value that does not fit fails when it is read, not when it is written
+statement error 22001
+SELECT v FROM n WHERE a = 2
+
+query D nosort
+SELECT a FROM n ORDER BY a
+----
+1
+2
+
+# --- laziness ------------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE d (a int, b int GENERATED ALWAYS AS (10 / a))
+
+# the write never evaluates b
+statement ok
+INSERT INTO d (a) VALUES (0), (2), (5)
+
+query I nosort
+SELECT a FROM d ORDER BY a
+----
+0
+2
+5
+
+statement error 22012
+SELECT b FROM d
+
+# the cheaper conjunct runs first, so the division never sees a = 0
+query II nosort
+SELECT a, b FROM d WHERE b > 1 AND a <> 0 ORDER BY a
+----
+2
+5
+5
+2
+
+query I nosort
+SELECT CASE WHEN a = 0 THEN -1 ELSE b END FROM d ORDER BY a
+----
+-1
+5
+2
+
+# --- NOT NULL and CHECK evaluate the expression at every write ------------------------------------
+
+statement ok
+CREATE TABLE nn (a int, b int GENERATED ALWAYS AS (a + 1) NOT NULL, c int GENERATED ALWAYS AS (a - 1) CHECK (c >= 0), e int)
+
+statement ok
+INSERT INTO nn (a) VALUES (1), (5)
+
+statement error 23502
+INSERT INTO nn (a) VALUES (NULL)
+
+statement error 23514
+INSERT INTO nn (a) VALUES (0)
+
+statement error 23502
+UPDATE nn SET a = NULL WHERE a = 1
+
+statement error 23514
+UPDATE nn SET a = 0 WHERE a = 5
+
+# an UPDATE that assigns no referenced column still checks every row
+statement ok
+UPDATE nn SET e = 1
+
+query IIII nosort
+SELECT a, b, c, e FROM nn ORDER BY a
+----
+1
+2
+0
+1
+5
+6
+4
+1
+
+# the NOT NULL check's own evaluation error surfaces at the write
+statement ok
+CREATE TABLE nz (a int, b int GENERATED ALWAYS AS (10 / a) NOT NULL)
+
+statement error 22012
+INSERT INTO nz (a) VALUES (0)
+
+# --- RETURNING -----------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE r (id int PRIMARY KEY, a int NOT NULL, b int GENERATED ALWAYS AS (a * 10))
+
+query II nosort
+INSERT INTO r (id, a) VALUES (1, 1), (2, 2) RETURNING id, b
+----
+1
+10
+2
+20
+
+query III nosort
+UPDATE r SET a = a + 1 WHERE id = 1 RETURNING b, old.b, new.b
+----
+20
+10
+20
+
+query II nosort
+DELETE FROM r WHERE id = 2 RETURNING old.b, new.b
+----
+20
+NULL
+
+query III nosort
+INSERT INTO r (id, a) VALUES (1, 7) ON CONFLICT (id) DO UPDATE SET a = excluded.b RETURNING id, a, b
+----
+1
+70
+700
+
+statement ok
+MERGE INTO r USING (VALUES (1, 3), (9, 4)) AS s (id, a) ON r.id = s.id WHEN MATCHED THEN UPDATE SET a = s.a WHEN NOT MATCHED THEN INSERT (id, a) VALUES (s.id, s.a)
+
+query III nosort
+SELECT id, a, b FROM r ORDER BY id
+----
+1
+3
+30
+9
+4
+40
+
+# --- outer joins: the NULL-extended side reads NULL ----------------------------------------------
+
+statement ok
+CREATE TABLE w (x int)
+
+statement ok
+INSERT INTO w VALUES (1), (2)
+
+statement ok
+CREATE TABLE u (k int NOT NULL, a int, p int GENERATED ALWAYS AS (a + 1), q int GENERATED ALWAYS AS (coalesce(a, 5)))
+
+statement ok
+INSERT INTO u (k, a) VALUES (1, NULL)
+
+# p is NULL wherever a is; q is guarded by the NOT NULL column k
+query IIII nosort
+SELECT w.x, u.a, u.p, u.q FROM w LEFT JOIN u ON u.k = w.x ORDER BY w.x
+----
+1
+NULL
+NULL
+5
+2
+NULL
+NULL
+NULL
+
+query II nosort
+SELECT w.x, u.q FROM u RIGHT JOIN w ON u.k = w.x ORDER BY w.x
+----
+1
+5
+2
+NULL
+
+# a parenthesized join exposes the expansion
+query IIIII nosort
+SELECT * FROM (w LEFT JOIN u ON u.k = w.x) WHERE w.x = 1
+----
+1
+1
+NULL
+NULL
+5
+
+# --- views and CREATE TABLE AS read the expansion -------------------------------------------------
+
+statement ok
+CREATE VIEW tv AS SELECT a, b FROM t WHERE b IS NOT NULL
+
+query II nosort
+SELECT a, b FROM tv ORDER BY a
+----
+1
+2
+4
+8
+5
+10
+
+statement ok
+INSERT INTO tv (a) VALUES (7)
+
+statement error 428C9
+INSERT INTO tv (a, b) VALUES (8, 16)
+
+query I nosort
+SELECT b FROM tv WHERE a = 7
+----
+14
+
+statement ok
+CREATE TABLE ct AS SELECT a, b FROM t WHERE a IS NOT NULL
+
+statement ok
+INSERT INTO ct VALUES (100, 1)
+
+query II nosort
+SELECT a, b FROM ct ORDER BY a
+----
+1
+2
+4
+8
+5
+10
+7
+14
+100
+1
+
+query T nosort
+SELECT row_to_json(t) FROM t WHERE a = 1
+----
+{"a":1,"b":2,"c":"x"}
+
+# a correlated subquery in a write through a view reads the base virtual column's expansion
+statement ok
+CREATE TABLE lt (k int PRIMARY KEY, a int, b int GENERATED ALWAYS AS (a * 2))
+
+statement ok
+CREATE VIEW lv AS SELECT k, a, b FROM lt
+
+statement ok
+CREATE TABLE lu (x int)
+
+statement ok
+INSERT INTO lt (k, a) VALUES (1, 5), (2, 6), (3, 7)
+
+statement ok
+INSERT INTO lu VALUES (10), (14)
+
+statement ok
+UPDATE lv SET a = a + 100 WHERE EXISTS (SELECT 1 FROM lu WHERE lu.x = lv.b)
+
+statement ok
+DELETE FROM lv WHERE EXISTS (SELECT 1 FROM lu WHERE lu.x = lv.b - 200)
+
+query II nosort
+SELECT k, a FROM lt ORDER BY k
+----
+2
+6

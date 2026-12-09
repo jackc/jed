@@ -1,9 +1,9 @@
 # The column types CREATE TABLE … AS creates (spec/design/create-table-as.md §2), read back through
 # jed_columns: each column is the query output's type with the typmod the output keeps (PostgreSQL's
-# exprTypmod), nullable, keyless, with no default. Two recorded divergences show here: a bare integer
-# literal in a select list is i64 (types.md §6), where PostgreSQL makes an integer column, and an
-# array keeps no element typmod (ARRAY[name] over a varchar(5) is text[]; array typmods are deferred,
-# array.md §12). PostgreSQL's planner also reports the left input's typmod for a filled INTERSECT or
+# exprTypmod), nullable, keyless, with no default. One recorded divergence shows here: a bare integer
+# literal in a select list is i64 (types.md §6), where PostgreSQL makes an integer column. An array
+# keeps its element typmod as in PostgreSQL (ARRAY[name] over a varchar(5) is varchar(5)[], array.md
+# §13). PostgreSQL's planner also reports the left input's typmod for a filled INTERSECT or
 # EXCEPT column where the operands disagree; jed uses the operands' common typmod, PostgreSQL's own
 # WITH NO DATA answer. jed_columns is jed-specific, so CROSS-CORE-checked, NOT PostgreSQL-oracle-
 # checked; ddl/create_table_as.test observes the same typmods through PostgreSQL-checked behavior.
@@ -119,7 +119,7 @@ varchar(4)
 13
 decimal(6,2)
 14
-text[]
+varchar(5)[]
 15
 i64
 16

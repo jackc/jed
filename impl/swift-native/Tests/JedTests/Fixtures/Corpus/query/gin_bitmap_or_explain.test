@@ -1,0 +1,203 @@
+# GIN disjunctions across indexes and columns — the selected plan (jed-only: EXPLAIN is jed's own
+# rendering, never oracle-imported). Pins that an `OR` whose arms different GIN indexes, or different
+# key columns of one multi-column GIN index, serve takes one multi-arm GIN bound named by its distinct
+# indexes in first-arm order (spec/design/gin.md §6.3) for SELECT, UPDATE, and DELETE; that a single
+# accelerable conjunct, or a same-column disjunction on one index, is preferred (the multi-arm bound is
+# inventoried only when the relation has no other GIN candidate); that an arm no GIN index serves
+# keeps the full scan; and the estimates before and after ANALYZE (per-arm term estimates summed, per
+# index pages summed). The rows are oracle-checked in query/gin_bitmap_or.test.
+# Format: ../../../design/conformance.md.
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.gin_index, ddl.gin_multi_column, query.gin_scan, query.gin_any_eq, query.gin_mutation, query.gin_disjunction, query.gin_bitmap_or, query.logical_connectives, query.explain, dml.explain, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.set_returning, types.i32, types.text, types.array, func.array_containment, func.array_quantified, expr.arithmetic, cast.operator, maintenance.analyze, maintenance.analyze_gin_terms
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, a i32[], b text[], n i32)
+
+statement ok
+CREATE INDEX t_b_gin ON t USING gin (b)
+
+statement ok
+CREATE INDEX t_a_gin ON t USING gin (a)
+
+statement ok
+INSERT INTO t SELECT g::i32, ARRAY[g % 40, g % 13]::i32[], ARRAY[(g % 30)::text]::text[], g::i32 FROM generate_series(1, 400) AS g
+
+statement ok
+INSERT INTO t SELECT g::i32, NULL, NULL, NULL FROM generate_series(1001, 1800) AS g
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM t WHERE a @> ARRAY[3] OR b && ARRAY['7']
+----
+0
+Filter
+conjuncts=1
+1
+Scan t
+GIN bound: using t_a_gin, t_b_gin; touched=3
+
+# arms in source order name the indexes in first-arm order
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM t WHERE 'x' = ANY(b) OR a && ARRAY[1,2] OR b @> ARRAY['4']
+----
+0
+Filter
+conjuncts=1
+1
+Scan t
+GIN bound: using t_b_gin, t_a_gin; touched=3
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM t WHERE n > 5 AND (a @> ARRAY[3] OR (b && ARRAY['7'] AND n < 100))
+----
+0
+Filter
+conjuncts=2
+1
+Scan t
+GIN bound: using t_a_gin, t_b_gin; touched=4
+
+# a single accelerable conjunct is preferred
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM t WHERE b @> ARRAY['1'] AND (a @> ARRAY[3] OR b && ARRAY['7'])
+----
+0
+Filter
+conjuncts=2
+1
+Scan t
+GIN bound: using t_b_gin; touched=3
+
+# a same-column disjunction on one index is preferred
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM t WHERE (a @> ARRAY[3] OR b && ARRAY['7']) AND (a @> ARRAY[1] OR a @> ARRAY[2])
+----
+0
+Filter
+conjuncts=2
+1
+Scan t
+GIN bound: using t_a_gin; touched=3
+
+# an arm no GIN index serves: full scan
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM t WHERE a @> ARRAY[3] OR n = 7
+----
+0
+Filter
+conjuncts=1
+1
+Scan t
+Full scan; touched=3
+
+query ITT nosort
+EXPLAIN (COSTS false) UPDATE t SET n = 0 WHERE a @> ARRAY[3] OR b && ARRAY['7']
+----
+0
+Update t
+sets=1
+1
+Filter
+conjuncts=1
+2
+Scan t
+GIN bound: using t_a_gin, t_b_gin; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS false) DELETE FROM t WHERE a = ARRAY[3,3] OR b = ARRAY['9']
+----
+0
+Delete t
+-
+1
+Filter
+conjuncts=1
+2
+Scan t
+GIN bound: using t_a_gin, t_b_gin; touched=2
+
+# ---- estimates ----------------------------------------------------------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE a @> ARRAY[3] OR b && ARRAY['7']
+----
+0
+Filter
+conjuncts=1
+24
+962
+1
+Scan t
+GIN bound: using t_a_gin, t_b_gin; touched=3
+24
+866
+
+statement ok
+ANALYZE t
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE a @> ARRAY[3] OR b && ARRAY['7']
+----
+0
+Filter
+conjuncts=1
+54
+2162
+1
+Scan t
+GIN bound: using t_a_gin, t_b_gin; touched=3
+54
+1946
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE a && ARRAY[1,2] OR b @> ARRAY['4'] OR a @> ARRAY[5]
+----
+0
+Filter
+conjuncts=1
+134
+5630
+1
+Scan t
+GIN bound: using t_a_gin, t_b_gin; touched=3
+134
+4826
+
+# ---- two key columns of one multi-column index --------------------------------------------------
+
+statement ok
+CREATE TABLE m (id i32 PRIMARY KEY, x i32[], y i32[])
+
+statement ok
+CREATE INDEX m_xy_gin ON m USING gin (x, y)
+
+statement ok
+INSERT INTO m SELECT g::i32, ARRAY[g % 40]::i32[], ARRAY[g % 30]::i32[] FROM generate_series(1, 400) AS g
+
+statement ok
+INSERT INTO m SELECT g::i32, NULL, NULL FROM generate_series(1001, 1800) AS g
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM m WHERE x @> ARRAY[1] OR y @> ARRAY[1]
+----
+0
+Filter
+conjuncts=1
+1
+Scan m
+GIN bound: using m_xy_gin; touched=3
+
+statement ok
+ANALYZE m
+
+query ITTII nosort
+EXPLAIN SELECT id FROM m WHERE x @> ARRAY[1] OR y @> ARRAY[1]
+----
+0
+Filter
+conjuncts=1
+24
+937
+1
+Scan m
+GIN bound: using m_xy_gin; touched=3
+24
+841

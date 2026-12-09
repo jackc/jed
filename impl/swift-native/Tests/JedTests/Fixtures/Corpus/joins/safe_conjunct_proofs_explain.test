@@ -1,0 +1,182 @@
+# EXPLAIN of the safe-conjunct gate's value proofs (spec/design/planner.md §3.5): a proven integer
+# division, regular expression, or datetime render moves onto its relation's scan
+# (`filter:conjuncts=N`); an unproven one stays in the join's residual Filter. A costed hash join
+# admits any gate-safe residual ON conjunct. This rendering is jed-specific and not oracle-imported.
+# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.qualified_column, query.join_inner, query.join_pushdown, query.hash_join, query.where_pushdown, query.on_pushdown, query.safe_conjunct_gate, query.explain, expr.arithmetic, expr.regex_match, cast.explicit, cast.scalar_text, types.i32, types.text, types.date
+
+statement ok
+CREATE TABLE a (id i32 PRIMARY KEY, s text, k i32, dt date)
+
+statement ok
+CREATE TABLE b (id i32 PRIMARY KEY, aid i32, w i32)
+
+statement ok
+INSERT INTO a VALUES (1, 'alpha', 1, '2024-01-05'), (2, 'Beta', 2, '2023-06-01'), (3, 'ab', 3, NULL), (4, NULL, NULL, '2024-02-29'), (5, 'abcde', 4, '2025-12-31'), (6, 'xab', -6, NULL)
+
+statement ok
+INSERT INTO b VALUES (10, 1, 100), (11, 2, 200), (12, 3, 300), (13, 5, 500), (14, 5, 501), (15, 7, 700), (16, 4, 4000), (17, 6, 60)
+
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k / 2 = 1 AND a.k % -1 = 0
+----
+0
+Filter
+filter=((#2 % -1) = 0); output=[#0, #6]
+1
+39
+1
+Nested Loop
+inner; on=(#0 = #5)
+1
+36
+2
+Scan a
+Full scan; touched=2; filter=((#2 / 2) = 1)
+1
+19
+2
+Scan b
+Full scan; touched=2
+8
+9
+
+# params: 2
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k % $1 = 0
+----
+0
+Nested Loop
+inner; on=(#0 = #5); output=[#0, #6]
+1
+37
+1
+Scan a
+Full scan; touched=2; filter=((#2 % $1) = 0)
+1
+19
+1
+Scan b
+Full scan; touched=2
+8
+9
+
+# params: 0
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k % $1 = 0
+----
+0
+Filter
+filter=((#2 % $1) = 0); output=[#0, #6]
+1
+50
+1
+Nested Loop
+inner; on=(#0 = #5)
+8
+33
+2
+Scan b
+Full scan; touched=2
+8
+9
+2
+Scan a
+Index-nested-loop PK bound: id = join; touched=2
+8
+16
+
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s ~ '^ab' AND CAST(a.dt AS text) LIKE '2024-%'
+----
+0
+Nested Loop
+inner; on=(#0 = #5); output=[#0, #6]
+1
+49
+1
+Scan a
+Full scan; touched=3; filter=((#1 ~ '^ab') and (cast(#3 as text) like '2024-%'))
+1
+31
+1
+Scan b
+Full scan; touched=2
+8
+9
+
+# params: 'a.$'
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s ~ $1
+----
+0
+Nested Loop
+inner; on=(#0 = #5); output=[#0, #6]
+1
+31
+1
+Scan a
+Full scan; touched=2; filter=(#1 ~ $1)
+1
+13
+1
+Scan b
+Full scan; touched=2
+8
+9
+
+# params: '('
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s ~ $1
+----
+0
+Filter
+filter=(#1 ~ $1); output=[#0, #6]
+1
+42
+1
+Nested Loop
+inner; on=(#0 = #5)
+8
+33
+2
+Scan b
+Full scan; touched=2
+8
+9
+2
+Scan a
+Index-nested-loop PK bound: id = join; touched=2
+8
+16
+
+statement ok
+CREATE TABLE ha (id i32 PRIMARY KEY, k i32, v i32)
+
+statement ok
+CREATE TABLE hb (id i32 PRIMARY KEY, k i32, w i32)
+
+statement ok
+INSERT INTO ha VALUES (1, 1, 5), (2, 2, 50), (3, 3, 7), (4, 4, 80), (5, 5, 9), (6, 6, 1), (7, 7, 70), (8, 8, 3), (9, 9, 90), (10, 10, NULL)
+
+statement ok
+INSERT INTO hb VALUES (101, 1, 10), (102, 2, 20), (103, 3, 30), (104, 4, 40), (105, 5, 50), (106, 6, 60), (107, 7, 71), (108, 8, 80), (109, 9, 90), (110, 10, 100)
+
+# A residual ordering comparison and integer division no longer keep the nested loop.
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT a.id, b.id FROM ha a JOIN hb b ON a.k = b.k AND a.v < b.w / 2
+----
+0
+Hash Join
+inner; keys=1; on=((#1 = #4) and (#2 < (#5 / 2))); output=[#0, #3]
+1
+115
+1
+Scan ha
+Full scan; touched=3
+10
+11
+1
+Scan hb
+Full scan; touched=3
+10
+11

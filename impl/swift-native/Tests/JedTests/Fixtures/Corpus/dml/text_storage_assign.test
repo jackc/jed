@@ -81,6 +81,24 @@ SELECT id, d FROM dst WHERE id > 2 ORDER BY id
 statement error 22007
 INSERT INTO dst (id, d) SELECT 9, 'garbage'
 
+# The literal converts when the statement is analyzed, as in PostgreSQL: a malformed one is an
+# error even when the source produces no row ...
+statement error 22007
+INSERT INTO dst (id, d) SELECT 9, 'garbage' WHERE false
+
+statement error 22P02
+INSERT INTO dst (id, u) SELECT id, 'not-a-uuid' FROM src WHERE id < 0
+
+statement error 22P02
+INSERT INTO dst (id, b) SELECT id, '\xzz' FROM src WHERE id < 0
+
+statement error 22007
+INSERT INTO dst (id, iv) SELECT id, 'forever' FROM src LIMIT 0
+
+# ... and before the source runs: a source row that would trap does not get there first
+statement error 22007
+INSERT INTO dst (id, d) SELECT id / (id - 1), 'garbage' FROM src
+
 # --- a text column is text --------------------------------------------------------------
 statement error 42804
 INSERT INTO dst (id, u) SELECT id + 10, x FROM src

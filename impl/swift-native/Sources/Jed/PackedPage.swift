@@ -130,7 +130,9 @@ internal final class PackedLeaf: Sendable {
         case spans([Range<Int>])
         case base(bitmap: Int, values: Int, width: Int, base: UInt64, stride: Int, exceptions: [Int: Int])
         case arrays(counts: [Int], offsets: [Int], values: Int, width: Int, base: UInt64, bits: Int)
+        case bits(bitmap: Int, values: Int)
     }
+    private static let falseByte: [UInt8] = [0], trueByte: [UInt8] = [1]
     let bytes: [UInt8]
     let types: [TypeDescriptor]
     let layout: LeafLayout
@@ -300,6 +302,16 @@ internal final class PackedLeaf: Sendable {
                     guard delta <= maximum - base else { throw JedError.corruption("packed array element overflows") }
                 }
                 regions.append(.arrays(counts: counts, offsets: offsets, values: values, width: width, base: base, bits: bits))
+            case 7:
+                // One bit per bool value (format v72).
+                guard CompactRegion.isBoolClass(type), n >= 2 || integrity else { throw JedError.corruption("invalid bits column") }
+                let bitmap = try bitmap(&region, start: start), values = start + region.offset
+                guard region.remaining == (n + 7) / 8 else { throw JedError.corruption("invalid bits column extent") }
+                for row in 0..<n where null(bitmap, row) {
+                    guard bytes[values + row / 8] & (0x80 >> (row % 8)) == 0 else { throw JedError.corruption("a value bit under a NULL") }
+                }
+                if n % 8 != 0, bytes[values + n / 8] & (UInt8.max >> (n % 8)) != 0 { throw JedError.corruption("invalid bits padding") }
+                regions.append(.bits(bitmap: bitmap, values: values))
             default: throw JedError.corruption("invalid column region kind")
             }
         }
@@ -326,7 +338,7 @@ internal final class PackedLeaf: Sendable {
     func isNull(row: Int, column: Int) -> Bool {
         switch regions[column] {
         case .key: false
-        case .fixed(let bitmap, _, _), .base(let bitmap, _, _, _, _, _): null(bitmap, row)
+        case .fixed(let bitmap, _, _), .base(let bitmap, _, _, _, _, _), .bits(let bitmap, _): null(bitmap, row)
         case .spans(let spans): spans[row].isEmpty
         case .arrays(let counts, _, _, _, _, _): counts[row] < 0
         }
@@ -341,6 +353,9 @@ internal final class PackedLeaf: Sendable {
         case .fixed(_, let values, let width):
             return StoredCell(bytes: bytes[(values + row * width)..<(values + (row + 1) * width)], width: width)
         case .spans(let spans): return StoredCell(bytes: bytes[spans[row]], width: 0)
+        case .bits(_, let values):
+            let set = bytes[values + row / 8] & (0x80 >> (row % 8)) != 0
+            return StoredCell(bytes: (set ? Self.trueByte : Self.falseByte)[...], width: 1)
         case .base(_, let values, let width, let base, let stride, let exceptions):
             if let at = exceptions[row] { return StoredCell(bytes: bytes[at..<(at + width)], width: width) }
             let value = base + CompactRegion.unsigned(bytes[(values + row * stride)..<(values + (row + 1) * stride)])
@@ -367,6 +382,8 @@ internal final class PackedLeaf: Sendable {
         case .base(_, let start, let width, let base, let stride, let exceptions):
             if let at = exceptions[row] { return CompactRegion.unsigned(bytes[at..<(at + width)]) }
             return base + CompactRegion.unsigned(bytes[(start + row * stride)..<(start + (row + 1) * stride)])
+        case .bits(_, let values):
+            return bytes[values + row / 8] & (0x80 >> (row % 8)) != 0 ? 1 : 0
         case .key(let offset, let width) where width <= 8:
             var value: UInt64 = 0
             for index in offset..<(offset + width) {

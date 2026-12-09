@@ -290,13 +290,20 @@ public struct SQLDecimal: Sendable, CustomStringConvertible, Equatable {
         multiplyingUncapped(other).rescaledUncapped(to: scale)
     }
 
+    /// decimal.md §2: round to the scale (negative rounds left of the point),
+    /// then require |value × 10^s| < 10^p; the display scale is max(s, 0).
     public func coerced(precision: Int, scale target: Int) throws -> Self {
-        guard (1...Self.maximumPrecision).contains(precision), target >= 0, target <= precision else {
+        guard (1...Self.maximumPrecision).contains(precision), (-Self.maximumPrecision...Self.maximumPrecision).contains(target) else {
             throw JedError("22023", "invalid numeric precision or scale")
         }
         let result = try rounded(to: target)
-        if !result.isZero && result.magnitude.decimalDigits - target > precision - target {
-            throw JedError("22003", "numeric field overflow").withDataType("decimal")
+        // The rounded value at display scale max(s, 0) has |s| trailing zeros
+        // below the point when s < 0; its unscaled digits are digits − max(s,0) + s.
+        if !result.isZero && result.magnitude.decimalDigits - result.scale + target > precision {
+            var error = JedError("22003", "numeric field overflow").withDataType("decimal")
+            let exponent = precision - target
+            error.detail = "A field with precision \(precision), scale \(target) must round to an absolute value less than \(exponent == 0 ? "1" : "10^\(exponent)")."
+            throw error
         }
         return result
     }

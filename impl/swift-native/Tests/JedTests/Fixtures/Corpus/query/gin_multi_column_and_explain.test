@@ -1,0 +1,139 @@
+# Combined multi-column GIN gathers — the selected plan and estimates (jed-only: EXPLAIN is jed's own
+# rendering, never oracle-imported). Pins that conjuncts on two or more key columns of one
+# multi-column GIN index take one GIN bound on that index (spec/design/gin.md §4.4) for SELECT,
+# UPDATE, and DELETE, and the estimates before ANALYZE (the AND fold of the columns' classes) and
+# after (the columns' term estimates folded in key order). The rows are oracle-checked in
+# query/gin_multi_column_and.test. Format: ../../../design/conformance.md.
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.gin_index, ddl.gin_multi_column, query.gin_scan, query.gin_any_eq, query.gin_contained, query.gin_mutation, query.gin_multi_column_and, query.logical_connectives, query.explain, dml.explain, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.set_returning, types.i32, types.text, types.array, func.array_containment, func.array_quantified, expr.arithmetic, cast.operator, maintenance.analyze, maintenance.analyze_gin_terms
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, a i32[], b text[], n i32)
+
+statement ok
+CREATE INDEX t_ab_gin ON t USING gin (a, b)
+
+statement ok
+INSERT INTO t SELECT g::i32, ARRAY[g % 40, g % 13]::i32[], ARRAY[(g % 30)::text]::text[], g::i32 FROM generate_series(1, 400) AS g
+
+statement ok
+INSERT INTO t SELECT g::i32, NULL, NULL, NULL FROM generate_series(1001, 1800) AS g
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM t WHERE a @> ARRAY[3] AND b @> ARRAY['7']
+----
+0
+Filter
+conjuncts=2
+1
+Scan t
+GIN bound: using t_ab_gin; touched=3
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM t WHERE b && ARRAY['7','8'] AND n > 3 AND a <@ ARRAY[1,2,3]
+----
+0
+Filter
+conjuncts=3
+1
+Scan t
+GIN bound: using t_ab_gin; touched=4
+
+query ITT nosort
+EXPLAIN (COSTS false) UPDATE t SET n = 0 WHERE a @> ARRAY[3] AND 7 = ANY(a) AND b @> ARRAY['7']
+----
+0
+Update t
+sets=1
+1
+Filter
+conjuncts=3
+2
+Scan t
+GIN bound: using t_ab_gin; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS false) DELETE FROM t WHERE a = ARRAY[3,3] AND b = ARRAY['9']
+----
+0
+Delete t
+-
+1
+Filter
+conjuncts=2
+2
+Scan t
+GIN bound: using t_ab_gin; touched=2
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE a @> ARRAY[3] AND b @> ARRAY['7']
+----
+0
+Filter
+conjuncts=2
+1
+41
+1
+Scan t
+GIN bound: using t_ab_gin; touched=3
+1
+37
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE a && ARRAY[3,4] AND b @> ARRAY['7']
+----
+0
+Filter
+conjuncts=2
+1
+41
+1
+Scan t
+GIN bound: using t_ab_gin; touched=3
+1
+37
+
+statement ok
+ANALYZE t
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE a @> ARRAY[3] AND b @> ARRAY['7']
+----
+0
+Filter
+conjuncts=2
+1
+94
+1
+Scan t
+GIN bound: using t_ab_gin; touched=3
+1
+90
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE a && ARRAY[3,4] AND b @> ARRAY['7']
+----
+0
+Filter
+conjuncts=2
+1
+134
+1
+Scan t
+GIN bound: using t_ab_gin; touched=3
+1
+130
+
+# a column with no term estimate (`<@`) keeps the structural default for the whole bound
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE a <@ ARRAY[3,4] AND b @> ARRAY['7']
+----
+0
+Filter
+conjuncts=2
+1
+41
+1
+Scan t
+GIN bound: using t_ab_gin; touched=3
+1
+37

@@ -1,0 +1,255 @@
+# The paths layout-classes.md §3 widens by layout class beyond the integer types: interval (a 16-byte
+# span key) in the fixed-width table-key peel, the foreign-key reverse tail, the key-set merge, the
+# estimator's key width and top-k admission; and the temporal types (date, time, timestamp,
+# timestamptz — integer layout classes) in array containment over stored bytes, the packed element
+# region (kind 4) and the integer GROUP BY lane. The plans and costs pin that each widened path is the
+# one taken (the EXPLAIN records are jed's, so the file is not oracle-imported); every row result was
+# checked against PostgreSQL with `mise run corpus:check` (2026-12-06). The lane's query-memory
+# thresholds are in resource/query_memory_lane_temporal.test.
+# requires: ddl.create_table, ddl.primary_key, ddl.composite_key, ddl.secondary_index, ddl.foreign_key, ddl.foreign_key_child_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.delete, query.select, query.where_eq, query.order_by, query.limit, query.order_by_index_scan, query.composite_key_set, query.hash_join, query.explain, query.aggregates, query.group_by, query.set_returning, func.array_containment, expr.arithmetic, types.i32, types.interval, types.date, types.time, types.timestamp, types.timestamptz, types.array, resource.cost_metering
+
+# --- interval primary key under the secondary-index order walk (cost.md §3) ----------------------
+# The walk peels the PK's 16-byte storage key off the end of each index entry.
+statement ok
+CREATE TABLE w (k interval PRIMARY KEY, id i32, n i32)
+
+statement ok
+INSERT INTO w SELECT g * interval '1 second', g, (g * 37) % 10007 FROM generate_series(1, 5000) g
+
+statement ok
+CREATE INDEX w_n ON w (n)
+
+query ITTII nosort
+EXPLAIN SELECT id FROM w ORDER BY n LIMIT 3
+----
+0
+Limit
+limit=3
+3
+111
+1
+Scan w
+Full scan; touched=2; ordered: index order: w_n
+3
+108
+
+# cost: 122
+query II nosort
+SELECT id, n FROM w ORDER BY n LIMIT 3
+----
+3516
+1
+541
+3
+4057
+4
+
+# --- composite primary key (i32, interval): a key set over every fixed-width member ---------------
+# The members' tuple intervals are canonicalized as fixed-width keys (cost.md §3); '3 days' and
+# '72:00:00' are one value, so one key.
+statement ok
+CREATE TABLE ck (a i32, d interval, v i32, PRIMARY KEY (a, d))
+
+statement ok
+INSERT INTO ck SELECT g % 4, (g / 4) * interval '1 day', g FROM generate_series(0, 7999) g
+
+query ITTII nosort
+EXPLAIN SELECT v FROM ck WHERE a IN (1, 2) AND d IN (interval '2 days', interval '3 days', interval '72:00:00')
+----
+0
+Filter
+conjuncts=2
+3
+163
+1
+Scan ck
+PK interval set: a, d; intervals=5; touched=3
+3
+133
+
+# cost: 172
+query I nosort
+SELECT v FROM ck WHERE a IN (1, 2) AND d IN (interval '2 days', interval '3 days', interval '72:00:00') ORDER BY v
+----
+9
+10
+13
+14
+
+# Two keys one microsecond apart are byte-adjacent 16-byte spans: the closed intervals merge into
+# one range, as adjacent integer keys do.
+statement ok
+INSERT INTO ck VALUES (1, interval '2 days 00:00:00.000001', -1), (2, interval '2 days 00:00:00.000001', -2)
+
+query ITTII nosort
+EXPLAIN SELECT v FROM ck WHERE a IN (1, 2) AND d IN (interval '2 days', interval '48:00:00.000001')
+----
+0
+Filter
+conjuncts=2
+2
+20
+1
+Scan ck
+PK interval set: a, d; intervals=4; touched=3
+2
+4
+
+# cost: 36
+query I nosort
+SELECT v FROM ck WHERE a IN (1, 2) AND d IN (interval '2 days', interval '48:00:00.000001') ORDER BY v
+----
+-2
+-1
+9
+10
+
+# --- foreign-key reverse match through a child index with an interval tail (constraints.md §6.5) --
+statement ok
+CREATE TABLE fp (id i32 PRIMARY KEY)
+
+statement ok
+INSERT INTO fp SELECT g FROM generate_series(1, 40) g
+
+statement ok
+CREATE TABLE fc (id i32 PRIMARY KEY, pid i32 REFERENCES fp (id), d interval)
+
+statement ok
+CREATE INDEX fc_pid_d ON fc (pid, d)
+
+statement ok
+INSERT INTO fc SELECT g, g % 20 + 1, g * interval '1 minute' FROM generate_series(1, 200) g
+
+# A parent no child references (21..40): the probe over the child index finds nothing.
+# cost: 4
+statement ok
+DELETE FROM fp WHERE id = 30
+
+statement error 23503
+DELETE FROM fp WHERE id = 5
+
+# --- a hash join on an interval key: the estimator's key width is the 16-byte key ----------------
+statement ok
+CREATE TABLE ja (id i32 PRIMARY KEY, d interval)
+
+statement ok
+INSERT INTO ja SELECT g, (g % 10) * interval '1 day' FROM generate_series(1, 300) g
+
+statement ok
+CREATE TABLE jb (id i32 PRIMARY KEY, d interval)
+
+statement ok
+INSERT INTO jb SELECT g, (g % 7) * interval '24 hours' FROM generate_series(1, 300) g
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ja JOIN jb ON ja.d = jb.d
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+20103
+1
+Hash Join
+inner; keys=1; on:conjuncts=1
+450
+19652
+2
+Scan ja
+Full scan; touched=1
+300
+301
+2
+Scan jb
+Full scan; touched=1
+300
+301
+
+# cost: 208203
+query I nosort
+SELECT count(*) FROM ja JOIN jb ON ja.d = jb.d
+----
+9000
+
+# --- temporal arrays: containment on stored bytes and the packed element region ------------------
+statement ok
+CREATE TABLE ta (id i32 PRIMARY KEY, ds date[], ts timestamp[], tz timestamptz[], tm time[])
+
+statement ok
+INSERT INTO ta SELECT g,
+  ARRAY[date '2024-01-01' + g, date '2024-01-01' + g * 2],
+  ARRAY[timestamp '2024-01-01 00:00' + g * interval '1 hour'],
+  ARRAY[timestamptz '2024-01-01 00:00+00' + g * interval '1 day', timestamptz '2024-06-01 00:00+00'],
+  ARRAY[time '00:00' + g * interval '1 minute']
+  FROM generate_series(1, 60) g
+
+# cost: 123
+query I nosort
+SELECT id FROM ta WHERE ds @> '{2024-01-11}' ORDER BY id
+----
+5
+10
+
+# cost: 184
+query I nosort
+SELECT count(*) FROM ta WHERE tz && ARRAY[timestamptz '2024-01-03 00:00+00', timestamptz '2024-01-05 00:00+00']
+----
+2
+
+# cost: 184
+query I nosort
+SELECT id FROM ta WHERE ts <@ '{"2024-01-01 07:00", "2024-01-01 09:00"}' AND tm @> '{00:07}' ORDER BY id
+----
+7
+
+query ITTTT nosort
+SELECT id, ds, ts, tz, tm FROM ta WHERE id IN (1, 60) ORDER BY id
+----
+1
+{2024-01-02,2024-01-03}
+{"2024-01-01 01:00:00"}
+{"2024-01-02 00:00:00+00","2024-06-01 00:00:00+00"}
+{00:01:00}
+60
+{2024-03-01,2024-04-30}
+{"2024-01-03 12:00:00"}
+{"2024-03-01 00:00:00+00","2024-06-01 00:00:00+00"}
+{01:00:00}
+
+# --- GROUP BY a temporal key: the integer lane --------------------------------------------------
+statement ok
+CREATE TABLE ev (id i32 PRIMARY KEY, day date, at timestamp, v i32)
+
+statement ok
+INSERT INTO ev SELECT g, date '2024-03-01' + g % 5, timestamp '2024-03-01 00:00' + (g % 3) * interval '1 hour', g FROM generate_series(1, 50) g
+
+# cost: 156
+query TII nosort
+SELECT day, count(*), sum(v) FROM ev GROUP BY day ORDER BY day
+----
+2024-03-01
+10
+275
+2024-03-02
+10
+235
+2024-03-03
+10
+245
+2024-03-04
+10
+255
+2024-03-05
+10
+265
+
+# cost: 104
+query TI nosort
+SELECT at, max(v) FROM ev GROUP BY at ORDER BY at
+----
+2024-03-01 00:00:00
+48
+2024-03-01 01:00:00
+49
+2024-03-01 02:00:00
+50

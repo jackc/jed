@@ -1,0 +1,135 @@
+# ALTER MATERIALIZED VIEW … RENAME and the ALTER TABLE forms on a materialized view
+# (spec/design/materialized-views.md §6, §9): RENAME TO / RENAME [COLUMN] rename both halves, so the
+# rows, indexes, and statistics follow; IF EXISTS makes a missing name a no-op but not another
+# relation kind; every other ALTER TABLE action is 42809, and ALTER VIEW names views only. Every
+# record here is PostgreSQL-oracle-checked; ALTER VIEW mv RENAME COLUMN is a recorded divergence.
+# requires: ddl.materialized_view, ddl.view, ddl.view_alter, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.alter_table, dml.insert, dml.insert_multi_row, query.select, query.select_star, query.order_by, query.where_eq, maintenance.analyze, types.i32, types.text
+
+statement ok
+CREATE TABLE t (a i32 PRIMARY KEY, b text)
+
+statement ok
+INSERT INTO t VALUES (1, 'x'), (2, 'y')
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT a, b FROM t
+
+statement ok
+CREATE UNIQUE INDEX mv_a ON mv (a)
+
+statement ok
+ALTER MATERIALIZED VIEW mv RENAME TO mv2
+
+statement error 42P01
+SELECT * FROM mv
+
+query IT nosort
+SELECT a, b FROM mv2 WHERE a = 2
+----
+2
+y
+
+# the index stays, with its name
+statement ok
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv2
+
+statement error 42P07
+CREATE INDEX mv_a ON t (b)
+
+statement ok
+ALTER MATERIALIZED VIEW mv2 RENAME a TO k
+
+query IT nosort
+SELECT k, b FROM mv2 ORDER BY k
+----
+1
+x
+2
+y
+
+# a refresh writes by position into the renamed column
+statement ok
+INSERT INTO t VALUES (3, 'z')
+
+statement ok
+REFRESH MATERIALIZED VIEW mv2
+
+query IT nosort
+SELECT k, b FROM mv2 ORDER BY k
+----
+1
+x
+2
+y
+3
+z
+
+statement ok
+ALTER TABLE mv2 RENAME COLUMN k TO a
+
+statement ok
+ALTER TABLE IF EXISTS mv2 RENAME TO mv
+
+statement ok
+ANALYZE mv
+
+query IT nosort
+SELECT * FROM mv ORDER BY a
+----
+1
+x
+2
+y
+3
+z
+
+# IF EXISTS: a missing name is a no-op, another kind is not
+statement ok
+ALTER MATERIALIZED VIEW IF EXISTS nosuch RENAME TO x
+
+statement ok
+ALTER MATERIALIZED VIEW IF EXISTS nosuch RENAME COLUMN a TO x
+
+statement error 42P01
+ALTER MATERIALIZED VIEW nosuch RENAME TO x
+
+statement error 42809
+ALTER MATERIALIZED VIEW t RENAME TO x
+
+statement error 42809
+ALTER MATERIALIZED VIEW mv_a RENAME TO x
+
+# ALTER VIEW names views only
+statement error 42809
+ALTER VIEW mv RENAME TO x
+
+statement error 42809
+ALTER VIEW mv RENAME COLUMN a TO x
+
+# every other ALTER TABLE action is the wrong kind
+statement error 42809
+ALTER TABLE mv ADD COLUMN c i32
+
+statement error 42809
+ALTER TABLE mv DROP COLUMN b
+
+statement error 42809
+ALTER TABLE mv ALTER COLUMN b SET NOT NULL
+
+statement error 42809
+ALTER TABLE mv ALTER COLUMN b SET DEFAULT 'q'
+
+statement error 42809
+ALTER TABLE mv ADD PRIMARY KEY (a)
+
+statement error 42809
+ALTER TABLE mv ADD CONSTRAINT u UNIQUE (a)
+
+statement error 42809
+ALTER TABLE mv ALTER COLUMN a TYPE text
+
+statement ok
+DROP MATERIALIZED VIEW mv
+
+statement ok
+DROP TABLE t

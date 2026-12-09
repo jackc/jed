@@ -1,0 +1,133 @@
+# A volatile function in an index query operand (gin.md §6, gist.md §5). nextval(), the uuid
+# generators and clock_timestamp() return a new value per evaluation, so an operand built from one
+# is not a one-time constant: the predicate is evaluated per row exactly as with no index, and
+# PostgreSQL's per-row results and sequence state hold whether or not an index exists. Before this
+# rule the cores gathered a GIN/GiST bound from one evaluation and re-evaluated the residual per
+# row, so `tags @> ARRAY[nextval('s')]` returned no rows. Each probe is an INSERT … SELECT so the sequence
+# state it leaves is a statement effect the oracle replays. B-tree bounds already took no volatile
+# operand; the first block pins that too. Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.gin_index, ddl.gist_index, ddl.sequence, func.sequence, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.order_by, query.gin_scan, query.gist_scan, types.i32, types.i64, types.array, types.range, func.array_containment, func.array_quantified, func.range_constructors, func.range_operators, resource.cost_metering
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, k i32, tags i32[], r int4range)
+
+statement ok
+CREATE INDEX t_k ON t (k)
+
+statement ok
+CREATE INDEX t_tags ON t USING gin (tags)
+
+statement ok
+CREATE INDEX t_r ON t USING gist (r)
+
+statement ok
+INSERT INTO t VALUES (1, 1, ARRAY[1], '[1,5)'), (2, 2, ARRAY[2], '[2,6)'), (3, 3, ARRAY[3], '[3,7)'), (4, 4, ARRAY[4], '[4,8)')
+
+statement ok
+CREATE TABLE hits (probe text, id i32)
+
+statement ok
+CREATE SEQUENCE s_pk
+
+# pk: id = nextval('s_pk')::i32
+statement ok
+INSERT INTO hits SELECT 'pk', id FROM t WHERE id = nextval('s_pk')::i32
+
+statement ok
+CREATE SEQUENCE s_k
+
+# k: k = nextval('s_k')::i32
+statement ok
+INSERT INTO hits SELECT 'k', id FROM t WHERE k = nextval('s_k')::i32
+
+statement ok
+CREATE SEQUENCE s_contains
+
+# contains: tags @> ARRAY[nextval('s_contains')::i32]
+statement ok
+INSERT INTO hits SELECT 'contains', id FROM t WHERE tags @> ARRAY[nextval('s_contains')::i32]
+
+statement ok
+CREATE SEQUENCE s_overlaps
+
+# overlaps: tags && ARRAY[nextval('s_overlaps')::i32]
+statement ok
+INSERT INTO hits SELECT 'overlaps', id FROM t WHERE tags && ARRAY[nextval('s_overlaps')::i32]
+
+statement ok
+CREATE SEQUENCE s_any
+
+# any: nextval('s_any')::i32 = ANY(tags)
+statement ok
+INSERT INTO hits SELECT 'any', id FROM t WHERE nextval('s_any')::i32 = ANY(tags)
+
+statement ok
+CREATE SEQUENCE s_eq
+
+# eq: tags = ARRAY[nextval('s_eq')::i32]
+statement ok
+INSERT INTO hits SELECT 'eq', id FROM t WHERE tags = ARRAY[nextval('s_eq')::i32]
+
+statement ok
+CREATE SEQUENCE s_range
+
+# range: r && int4range(nextval('s_range')::i32, 10)
+statement ok
+INSERT INTO hits SELECT 'range', id FROM t WHERE r && int4range(nextval('s_range')::i32, 10)
+
+# Every probe evaluated its nextval() once per row: four draws each, so the next value is 5.
+query TI nosort
+SELECT p, v FROM (VALUES ('pk', nextval('s_pk')), ('k', nextval('s_k')), ('contains', nextval('s_contains')), ('overlaps', nextval('s_overlaps')), ('any', nextval('s_any')), ('eq', nextval('s_eq')), ('range', nextval('s_range'))) AS x(p, v) ORDER BY p
+----
+any
+5
+contains
+5
+eq
+5
+k
+5
+overlaps
+5
+pk
+5
+range
+5
+
+# Every probe matched all four rows, as with no index.
+query TI nosort
+SELECT probe, count(*) FROM hits GROUP BY probe ORDER BY probe
+----
+any
+4
+contains
+4
+eq
+4
+k
+4
+overlaps
+4
+pk
+4
+range
+4
+
+# Filler rows no predicate below admits: they make the table large enough that the GIN bound's
+# point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO t SELECT g, NULL, NULL, NULL FROM generate_series(1001, 1050) g
+
+# A non-volatile function or a subscript over constants is still a constant operand: the cost is
+# the GIN gather of one posting and its index_fetch (EXPLAIN shows the GIN bound), not a full scan.
+# cost: 41
+query I nosort
+SELECT id FROM t WHERE tags @> ARRAY[abs(-2)::i32] ORDER BY id
+----
+2
+
+# cost: 39
+query I nosort
+SELECT id FROM t WHERE tags @> (ARRAY[3::i32, 9::i32])[1:1] ORDER BY id
+----
+3

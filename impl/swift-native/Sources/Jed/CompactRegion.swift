@@ -9,8 +9,15 @@ internal enum CompactRegion {
     }
     static func arrayWidth(_ type: SQLType) -> Int? {
         guard case .array(.scalar(let element)) = type else { return nil }
-        return element.integerWidth
+        // Kind 4 serves every int-be-signflip element body (format v68).
+        switch element {
+        case .date: return 4
+        case .timestamp, .timestamptz: return 8
+        default: return element.integerWidth
+        }
     }
+    /// Layout class `bool` (format v72 kind 7).
+    static func isBoolClass(_ type: TypeDescriptor) -> Bool { type.type == .scalar(.boolean) }
     static func arrayBodies(_ cell: StoredCell, width: Int) -> [UInt64]? {
         guard let bytes = cell.bytes else { return [] }
         var reader = ByteReader(bytes)
@@ -71,6 +78,12 @@ internal enum CompactRegion {
                 else { bitmap[row / 8] |= 0x80 >> (row % 8); values += repeatElement(UInt8(0), count: width) }
             }
             plain.append(bitmap); plain.append(values)
+            if isBoolClass(type) && n >= 2 {
+                var bits = [UInt8](repeating: 0, count: (n + 7) / 8)
+                for (row, cell) in cells.enumerated() where cell.bytes?.first == 1 { bits[row / 8] |= 0x80 >> (row % 8) }
+                var packed = ByteWriter(); packed.u8(7); packed.append(bitmap); packed.append(bits)
+                return packed.bytes
+            }
             if LeafValue.integer(type) {
                 let present = cells.compactMap { $0.bytes.map(unsigned) }
                 let base = present.min() ?? 0, delta = (present.max() ?? 0) - base

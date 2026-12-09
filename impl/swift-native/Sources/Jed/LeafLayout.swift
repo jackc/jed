@@ -32,8 +32,8 @@ internal struct LeafLayout: Sendable, Equatable {
 
 internal enum LeafValue {
     static func width(_ type: TypeDescriptor) -> Int? {
-        if type.type == .scalar(.decimal), let mod = type.decimal, mod.precision <= 18 {
-            return mod.precision <= 4 ? 2 : mod.precision <= 9 ? 4 : 8
+        if type.type == .scalar(.decimal), let mod = type.decimal, mod.precision <= 38 {
+            return mod.precision <= 4 ? 2 : mod.precision <= 9 ? 4 : mod.precision <= 18 ? 8 : 16
         }
         return ValueCodec.fixedWidth(type.type)
     }
@@ -43,30 +43,59 @@ internal enum LeafValue {
     static func integer(_ type: TypeDescriptor) -> Bool {
         switch type.type {
         case .scalar(.i16), .scalar(.i32), .scalar(.i64), .scalar(.date), .scalar(.timestamp), .scalar(.timestamptz): true
-        case .scalar(.decimal): width(type) != nil
+        case .scalar(.decimal): width(type).map { $0 <= 8 } ?? false
         default: false
         }
+    }
+    /// The slot's unscaled integer `value × 10^s` (decimal.md §6a, v61).
+    private static func unscaled(_ value: SQLDecimal, scale: Int) -> (negative: Bool, magnitude: String) {
+        if scale >= 0 {
+            let scaled = value.rescaled(to: scale, round: true)
+            return (scaled.negative && !scaled.isZero, scaled.magnitude.description)
+        }
+        let whole = value.rescaled(to: scale, round: true).rescaled(to: 0, round: false)
+        let digits = whole.magnitude.description
+        let cut = -scale
+        let kept = digits.count > cut ? String(digits.dropLast(cut)) : "0"
+        return (whole.negative && kept != "0", kept)
     }
     static func encode(_ value: SQLValue, type: TypeDescriptor) throws -> [UInt8] {
         if type.type == .scalar(.decimal), let width = width(type), let mod = type.decimal {
             guard case .decimal(let value) = value else { throw JedError("42804", "expected decimal slot") }
-            let scaled = value.rescaled(to: mod.scale, round: true)
-            guard let magnitude = UInt64(scaled.magnitude.description), magnitude <= UInt64(Int64.max) else {
+            let (negative, digits) = unscaled(value, scale: mod.scale)
+            if width == 16 {
+                guard let magnitude = UInt128(digits), magnitude <= UInt128(Int128.max) else { throw JedError("22003", "decimal slot overflow") }
+                let integer = negative ? -Int128(magnitude) : Int128(magnitude)
+                let bits = UInt128(bitPattern: integer) ^ (UInt128(1) << 127)
+                return (0..<16).map { UInt8(truncatingIfNeeded: bits >> ((15 - $0) * 8)) }
+            }
+            guard let magnitude = UInt64(digits), magnitude <= UInt64(Int64.max) else {
                 throw JedError("22003", "decimal slot overflow")
             }
-            let integer = scaled.negative ? -Int64(magnitude) : Int64(magnitude)
+            let integer = negative ? -Int64(magnitude) : Int64(magnitude)
             let scalar: ScalarType = width == 2 ? .i16 : width == 4 ? .i32 : .i64
             return try ValueCodec.encodeBody(.integer(integer), type: TypeDescriptor(.scalar(scalar)))
         }
         return try ValueCodec.encodeRawBody(value, type: type)
     }
+    private static func decimal(negative: Bool, magnitude: String, scale: Int) -> SQLValue {
+        let digits = scale < 0 && magnitude != "0" ? magnitude + String(repeating: "0", count: -scale) : magnitude
+        let big = BigMagnitude(decimalDigits: Array(digits.utf8)[...])
+        return .decimal(SQLDecimal(negative: negative && !big.isZero, magnitude: big, scale: max(scale, 0)))
+    }
     static func decode(_ bytes: ArraySlice<UInt8>, type: TypeDescriptor) throws -> SQLValue {
         if type.type == .scalar(.decimal), let width = width(type), let mod = type.decimal {
+            if width == 16 {
+                guard bytes.count == 16 else { throw JedError.corruption("invalid decimal slot") }
+                let bits = bytes.reduce(UInt128(0)) { $0 << 8 | UInt128($1) } ^ (UInt128(1) << 127)
+                let integer = Int128(bitPattern: bits)
+                return decimal(negative: integer < 0, magnitude: integer.magnitude.description, scale: mod.scale)
+            }
             let scalar: ScalarType = width == 2 ? .i16 : width == 4 ? .i32 : .i64
             guard case .integer(let integer) = try ValueCodec.decodeBody(bytes, type: TypeDescriptor(.scalar(scalar))) else {
                 throw JedError.corruption("invalid decimal slot")
             }
-            return .decimal(SQLDecimal(negative: integer < 0, magnitude: BigMagnitude(integer.magnitude), scale: mod.scale))
+            return decimal(negative: integer < 0, magnitude: integer.magnitude.description, scale: mod.scale)
         }
         return try ValueCodec.decodeBody(bytes, type: type)
     }

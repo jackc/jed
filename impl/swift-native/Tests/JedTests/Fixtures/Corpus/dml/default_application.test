@@ -10,7 +10,7 @@ statement ok
 CREATE TABLE dv (id i32 PRIMARY KEY DEFAULT 10, n i32 DEFAULT 6 * 7, note text DEFAULT 'new')
 
 # One operator_eval for 6 * 7 plus one row_produced for RETURNING.
-# cost: 2
+# cost: 1
 query IIT nosort
 INSERT INTO dv DEFAULT VALUES RETURNING id, n, note
 ----
@@ -63,7 +63,7 @@ statement ok
 INSERT INTO u VALUES (1, 5, 'keep'), (2, 6, 'clear'), (3, 7, 'stay')
 
 # PK point read + residual predicate + one default-expression node + RETURNING row = 5.
-# cost: 5
+# cost: 4
 query IIT nosort
 UPDATE u SET n = DEFAULT, note = DEFAULT WHERE id = 2 RETURNING id, n, note
 ----

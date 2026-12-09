@@ -12,10 +12,10 @@
 # The `# cost:` assertions PIN that the GIN bound (not a full scan) is taken: page_read for each
 # distinct-element posting range + gin_entry per posting entry visited + per-candidate point lookup
 # (page_read + storage_row_read + index_fetch) + the residual `operator_eval` + row_produced (gin.md §6 /
-# cost.md §3). The two no-non-NULL-term shapes — `= '{}'` and a whole-NULL const — FALL BACK to the
-# full scan (their matching rows carry no index terms), charging the full scan, not 0. The costs are
+# cost.md §3). `= '{}'` gathers the empty item (format v64); an all-NULL-element const FALLS BACK to the
+# full scan (its matching rows carry no index entry), charging the full scan, not 0. The costs are
 # cross-core identical (CLAUDE.md §8). Format: ../../../design/conformance.md.
-# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.gin_index, query.gin_array_eq, dml.insert, dml.insert_multi_row, dml.delete, query.select, query.order_by, query.where_eq, types.i32, types.i64, types.array, resource.cost_metering
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.gin_index, query.gin_array_eq, query.gin_contained, dml.insert, dml.insert_multi_row, dml.delete, query.select, query.order_by, query.where_eq, types.i32, types.i64, types.array, resource.cost_metering
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, tags i32[])
@@ -83,14 +83,21 @@ SELECT id FROM t WHERE tags = ARRAY[10,NULL] ORDER BY id
 ----
 7
 
-# --- no-non-NULL-term shape: full-scan fallback (rows with no index terms — gin.md §6) ----------
-# = '{}' → row 5 (the empty-array row carries no terms; the bound cannot enumerate it, so this
-# falls back to the full scan and the residual = keeps row 5)
-# cost: 116
+# --- no-non-NULL-term shapes (gin.md §6) -----------------------------------------------------------
+# = '{}' → row 5 (the empty-array row carries the empty item, format v64, so the bound gathers it
+# alone and the residual = keeps row 5)
+# cost: 38
 query I nosort
 SELECT id FROM t WHERE tags = '{}'::i32[] ORDER BY id
 ----
 5
+
+# = '{NULL}' → nothing here (row 7 is {10,NULL}); the rows it could match carry no index entry, so
+# this falls back to the full scan
+# cost: 115
+query I nosort
+SELECT id FROM t WHERE tags = '{NULL}'::i32[] ORDER BY id
+----
 
 # --- the index is transparent under maintenance: results stay correct after DELETE -------------
 statement ok

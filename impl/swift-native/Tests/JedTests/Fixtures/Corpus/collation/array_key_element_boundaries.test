@@ -1,0 +1,84 @@
+# A collated text[] key (spec/design/encoding.md §2.14 with §2.12): each present element is encoded
+# as its full UCA sort key. A sort key is prefix-free, so element boundaries never shift the order:
+# arrays whose elements split the same letters differently ({a,b} / {ab} / {"a b"} / {a,bc} /
+# {ab,c} / {abc}), that differ only at the tertiary level ({a,B} / {A,b} / {aB} / {Ab}), or that hold
+# an empty element ({""} / {"",b}) order the same through the primary key's stored order (the plan
+# streams the PK, no sort) as through an in-memory sort of an unkeyed column.
+# The vendored `unicode` collation is the CLDR-DUCET root: a < A < b < B, and a space is a
+# non-ignorable primary below every letter.
+# Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.order_by, query.window, types.array, types.text, types.i32, ddl.collate_column, types.array_collation
+
+# load-collation: unicode = collation/17.0.0/root.allkeys
+
+statement ok
+CREATE TABLE ak (a text[] COLLATE "unicode" PRIMARY KEY)
+
+statement ok
+CREATE TABLE an (id i32 PRIMARY KEY, a text[] COLLATE "unicode")
+
+# None of these collide as keys: every pair differs at some level or in the identical level.
+statement ok
+INSERT INTO ak VALUES ('{a,b}'), ('{ab}'), ('{a,B}'), ('{A,b}'), ('{"a b"}'), ('{a}'), ('{"",b}'), ('{""}'), ('{}'), ('{a,NULL}'), ('{NULL}'), ('{b}'), ('{a,b,c}'), ('{abc}'), ('{a,bc}'), ('{ab,c}'), ('{Ab}'), ('{aB}')
+
+statement ok
+INSERT INTO an SELECT row_number() OVER (), a FROM ak
+
+# The primary key's stored order (memcmp over the encoded keys).
+query T nosort
+SELECT a FROM ak ORDER BY a
+----
+{}
+{""}
+{"",b}
+{a}
+{a,b}
+{a,b,c}
+{a,B}
+{a,bc}
+{a,NULL}
+{A,b}
+{"a b"}
+{ab}
+{ab,c}
+{aB}
+{Ab}
+{abc}
+{b}
+{NULL}
+
+# The same order from the in-memory comparator.
+query T nosort
+SELECT a FROM an ORDER BY a
+----
+{}
+{""}
+{"",b}
+{a}
+{a,b}
+{a,b,c}
+{a,B}
+{a,bc}
+{a,NULL}
+{A,b}
+{"a b"}
+{ab}
+{ab,c}
+{aB}
+{Ab}
+{abc}
+{b}
+{NULL}
+
+# A key differing only in element boundaries is a distinct key, not a duplicate.
+statement error 23505
+INSERT INTO ak VALUES ('{a,b}')
+
+statement ok
+INSERT INTO ak VALUES ('{a,b,""}')
+
+query T nosort
+SELECT a FROM ak WHERE a > '{a,b}' AND a < '{a,B}' ORDER BY a
+----
+{a,b,""}
+{a,b,c}

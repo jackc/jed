@@ -13,6 +13,19 @@ batch = [1, 40]                  # rows per INSERT / upsert
 max_readers = 3
 attachments = 0                  # file attachments a1..aN the generator may attach (attachments.toml)
 attached_writes = 0              # the chance a write transaction or a new table targets an attachment
+enum = 0                         # 1: a `mood` enum type at bootstrap, `mood` / `mood[]` columns, ADD VALUE
+domain = 0                       # 1: a `posint` domain at bootstrap, `posint` / `posint[]` columns, ALTER DOMAIN
+array_typmod = 0                 # 1: `decimal(5,2)[]` / `varchar(8)[]` columns (array element typmods), also via ADD COLUMN
+bpchar = 0                       # 1: `char(12)` / `bpchar` / `char(4)[]` columns (bpchar), also via ADD COLUMN and indexed
+decimal_wide = 0                 # 1: `numeric(30,4)` / `numeric(38,-3)` / `numeric(5,-2)` / `numeric(3,5)` / `numeric(4,-1)[]` columns (16-byte and signed-scale slots), also via ADD COLUMN and indexed
+time = 0                         # 1: `time` / `time(2)` / `time(0)[]` columns (the 8-byte slot, 24:00:00, typmod rounding), also via ADD COLUMN and indexed
+host_inet = 0                    # 1: the inet extension's `inet` / `cidr` / `inet[]` columns in main (type code 25), GiST-indexed with inet_ops, also via ADD COLUMN
+host_layouts = 0                 # 1: the layouts extension's `icase` (custom key, the unique key column) / `bounded(8)` / `step64(10)` / `bounded(4)[]` (typmods) columns in main, B-tree-indexed, also via ADD COLUMN
+host_class_rule = 0              # 1: the layouts extension's class-rule `tag(3)` / `scaled(4)` / `scaled(12)` / `tag(2)[]` columns in main (format v73), B-tree-indexed, also via ADD COLUMN
+jsonpath = 0                     # 1: `jsonpath` / `jsonpath[]` columns (canonical path text, format v75; some past the record cap), also via ADD COLUMN
+bool = 0                         # >0: `boolean` / `flag` columns (one bit per value, format v72), also via ADD COLUMN and indexed; the permille chance a new table is all bools
+gin = 0                          # 1: `i32[]` columns holding `{}` / NULL / element arrays, GIN-indexed (the empty item), also via ADD COLUMN
+generated = 0                    # 1: stored and virtual generated columns over id (`i64` / `text`), created and added by ADD COLUMN, never written
 
 # Relative weights of generator actions (scripts/sim_gen.rb). An action that is impossible in the
 # current state (e.g. a statement with no write session open) is skipped for that draw.
@@ -31,6 +44,7 @@ drop_table = 1
 create_index = 2
 drop_index = 1
 add_column = 1
+drop_column = 0                 # drops a column add_column added (types leave the type directory, format v74)
 analyze = 1
 sequence = 1
 invalid = 1
@@ -47,6 +61,9 @@ corrupt = 0
 temp_table = 0
 temp_insert = 0
 temp_read = 0
+enum_label = 0                  # ALTER TYPE mood ADD VALUE (under the `enum` knob)
+domain_alter = 0                # ALTER DOMAIN posint … (under the `domain` knob)
+matview = 0                     # CREATE / REFRESH [CONCURRENTLY] / index / ANALYZE / DROP of materialized views over a main table
 
 # Value shapes for text/bytea columns (relative weights).
 [values]

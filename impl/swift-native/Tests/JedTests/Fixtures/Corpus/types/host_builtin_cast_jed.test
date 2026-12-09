@@ -1,0 +1,251 @@
+# Casts a host registers between two built-in types (spec/design/layout-classes.md §13.9,
+# host-types.md §5.2), through the `layouts` test extension (host-types.md §11.1): boolean → decimal
+# EXPLICIT (via bool_to_decimal: true is 1, false 0) and i16 → boolean ASSIGNMENT (via i16_to_bool:
+# nonzero is true), two pairs with no cast in jed or PostgreSQL. Such a cast behaves as every
+# registered cast does: CAST and ::, a store in its context, element-wise over arrays, the typmod step
+# on a modified target, and a dependency of a persisted index expression or CHECK (element-wise too).
+# It reconciles no comparison and unifies nothing, and every pair still without a cast stays 42804.
+# The registration errors, and the dependency across a reopen, are per-core host-API tests. jed-only
+# (the extension has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.builtin_casts, host.types, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, ddl.check, expr.array_subscript, dml.insert, dml.insert_multi_row, dml.insert_select, dml.insert_on_conflict, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, query.explain, expr.case, cast.explicit, cast.string_literal, types.i16, types.i32, types.boolean, types.decimal, types.array, resource.cost_metering
+# load-extension: layouts
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, b boolean, s i16, n decimal(4,2), f boolean, ba boolean[], sa i16[])
+
+statement ok
+INSERT INTO t VALUES (1, true, 7, NULL, NULL, '{t,f,NULL}', '{0,3,NULL}'), (2, false, 0, NULL, NULL, '{}', NULL), (3, NULL, NULL, NULL, NULL, NULL, NULL)
+
+# ---- the explicit cast: boolean → decimal ---------------------------------------------------------
+
+query IDD nosort
+SELECT id, CAST(b AS decimal), b::numeric FROM t ORDER BY id
+----
+1
+1
+1
+2
+0
+0
+3
+NULL
+NULL
+
+# A modified target: the cast function, then the typmod step (numeric(p,s) rounds and checks the
+# precision, 22003).
+query IDD nosort
+SELECT id, b::decimal(4,2), CAST(b AS numeric(3,1)) FROM t ORDER BY id
+----
+1
+1.00
+1.0
+2
+0.00
+0.0
+3
+NULL
+NULL
+
+statement error 22003
+SELECT b::decimal(1,1) FROM t WHERE id = 1
+
+query D nosort
+SELECT b::decimal(1,1) FROM t WHERE id = 2
+----
+0.0
+
+# A constant operand: the immutable cast folds when the statement is planned.
+query DD nosort
+SELECT true::decimal, false::decimal(5,3)
+----
+1
+0.000
+
+query D nosort
+SELECT CAST(NULL::boolean AS decimal)
+----
+NULL
+
+# Explicit only: storing a boolean into a decimal column stays 42804.
+statement error 42804
+INSERT INTO t (id, n) SELECT 20, b FROM t WHERE id = 1
+
+statement error 42804
+UPDATE t SET n = b
+
+statement error 42804
+INSERT INTO t (id, n) VALUES (21, true)
+
+# ---- the assignment cast: i16 → boolean -----------------------------------------------------------
+
+# An assignment cast applies in an explicit cast too.
+query IBB nosort
+SELECT id, s::boolean, CAST(s AS boolean) FROM t ORDER BY id
+----
+1
+true
+true
+2
+false
+false
+3
+NULL
+NULL
+
+# A store: INSERT … SELECT, an INSERT … VALUES expression, UPDATE, ON CONFLICT DO UPDATE.
+statement ok
+INSERT INTO t (id, f) SELECT 10, s FROM t WHERE id = 1
+
+statement ok
+INSERT INTO t (id, f) VALUES (11, 0::i16), (12, CAST(5 AS i16))
+
+statement ok
+UPDATE t SET f = s WHERE id IN (1, 2)
+
+statement ok
+INSERT INTO t (id, f) VALUES (2, NULL) ON CONFLICT (id) DO UPDATE SET f = excluded.id::i16 - 1::i16
+
+query IB nosort
+SELECT id, f FROM t ORDER BY id
+----
+1
+true
+2
+true
+3
+NULL
+10
+true
+11
+false
+12
+true
+
+# An integer literal is typed as in any store of a built-in column: it is not an i16, so it stays
+# 42804.
+statement error 42804
+INSERT INTO t (id, f) VALUES (13, 7)
+
+# ---- arrays of the pair: element-wise --------------------------------------------------------------
+
+query TTT nosort
+SELECT ba::decimal[], ba::decimal(2,1)[], sa::boolean[] FROM t WHERE id = 1
+----
+{1,0,NULL}
+{1.0,0.0,NULL}
+{f,t,NULL}
+
+query T nosort
+SELECT ba::decimal[] FROM t WHERE id = 2
+----
+{}
+
+# ---- pairs still without a cast, and the implicit sites ---------------------------------------------
+
+statement error 42804
+SELECT b::i64 FROM t
+
+statement error 42804
+SELECT b::i16 FROM t
+
+statement error 42804
+SELECT s::i64::boolean FROM t
+
+statement error 42804
+SELECT n::boolean FROM t
+
+statement error 42804
+SELECT ba::i16[] FROM t
+
+statement error 42804
+INSERT INTO t (id, f) SELECT 30, n FROM t WHERE id = 1
+
+# Neither cast is implicit, so neither reconciles a comparison nor unifies.
+statement error 42804
+SELECT b = s FROM t
+
+statement error 42804
+SELECT CASE WHEN id = 1 THEN s ELSE b END FROM t
+
+# ---- plans -----------------------------------------------------------------------------------------
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT b::decimal(4,2), s::boolean FROM t WHERE id = 1
+----
+0
+Filter
+filter=(#0 = 1); output=[cast(bool_to_decimal(#1) as decimal), i16_to_bool(#2)]
+1
+Scan t
+PK bound: id = 1; touched=3
+
+# ---- an index expression: the cast's function is a persisted dependency ----------------------------
+
+statement ok
+CREATE INDEX t_bd ON t ((b::decimal))
+
+statement ok
+INSERT INTO t (id, b) VALUES (40, true)
+
+query I nosort
+SELECT id FROM t WHERE b::decimal = 1 ORDER BY id
+----
+1
+40
+
+# ---- an element-wise array cast: a call of the cast's function ---------------------------------------
+
+# Cast element by element, the array cast calls bool_to_decimal on each element, so in an index
+# expression or a CHECK the function is a persisted dependency, as a call is (host-types.md §5.2).
+statement ok
+CREATE TABLE u (id i32 PRIMARY KEY, ba boolean[], CHECK ((ba::decimal[])[1] = 1))
+
+statement ok
+CREATE INDEX u_bd ON u ((ba::decimal[]))
+
+statement ok
+INSERT INTO u VALUES (1, '{t,f}'), (2, '{t,NULL}'), (3, NULL), (4, '{t,f}'), (5, '{NULL}')
+
+statement error 23514
+INSERT INTO u VALUES (6, '{f,t}')
+
+statement error 23514
+UPDATE u SET ba = '{f}' WHERE id = 1
+
+query I nosort
+SELECT id FROM u WHERE ba::decimal[] = '{1,0}' ORDER BY id
+----
+1
+4
+
+# ---- cost ------------------------------------------------------------------------------------------
+
+# A cast call charges the function's declared cost (1) per non-NULL value, as a call would; the
+# typmod step one operator_eval; an array cast one operator_eval and a call per non-NULL element.
+# cost: 4
+query B nosort
+SELECT b FROM t WHERE id = 1
+----
+true
+
+# cost: 5
+query D nosort
+SELECT b::decimal FROM t WHERE id = 1
+----
+1
+
+# cost: 6
+query D nosort
+SELECT b::decimal(4,2) FROM t WHERE id = 1
+----
+1.00
+
+# cost: 7
+query T nosort
+SELECT ba::decimal[] FROM t WHERE id = 1
+----
+{1,0,NULL}
+
+# cost: 5
+statement ok
+INSERT INTO t (id, f) SELECT 50, s FROM t WHERE id = 1

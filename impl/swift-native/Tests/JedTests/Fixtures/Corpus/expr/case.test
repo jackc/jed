@@ -96,7 +96,7 @@ SELECT 1 + CASE WHEN a > 15 THEN 10 ELSE 0 END FROM t ORDER BY id
 
 # A one-row table to prove laziness directly: the first WHEN is TRUE, so neither the later WHEN
 # (whose `1/0` would trap 22012) nor the ELSE is evaluated — the query succeeds and the cost
-# reflects only the case node + the first (constant, leaf) condition = 1 per row.
+# reflects only the case node + the first condition (`id = 1`, one node) = 2 per row.
 statement ok
 CREATE TABLE one (id i32 PRIMARY KEY)
 
@@ -104,7 +104,16 @@ statement ok
 INSERT INTO one VALUES (1)
 
 # names: ?column?
-# cost: 4
+# cost: 5
+query I nosort
+SELECT CASE WHEN id = 1 THEN 100 WHEN 1 / 0 = 0 THEN 200 ELSE 300 END FROM one
+----
+100
+
+# A constant TRUE condition ends the CASE at plan time (arm pruning, planner.md §3.7): its result
+# becomes the whole expression, so the later arms are gone and the CASE node charges nothing.
+# names: ?column?
+# cost: 3
 query I nosort
 SELECT CASE WHEN true THEN 100 WHEN 1 / 0 = 0 THEN 200 ELSE 300 END FROM one
 ----

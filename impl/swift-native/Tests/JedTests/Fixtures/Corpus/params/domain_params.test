@@ -1,0 +1,55 @@
+# Bind parameters in a domain context (spec/design/domain.md §2, §4): a `$N` assigned to a domain
+# column or cast to a domain takes the domain's base type, and the bound value is checked against
+# the domain's constraints like any other assigned value. Oracle-clean.
+# Format + the `requires` gate: ../../../design/conformance.md.
+# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, dml.update, query.select, query.select_no_from, query.order_by, types.domain, types.i32, types.text, cast.operator
+
+statement ok
+CREATE DOMAIN posint AS i32 CHECK (VALUE > 0)
+
+statement ok
+CREATE DOMAIN nn AS text NOT NULL
+
+statement ok
+CREATE TABLE p (id i32 PRIMARY KEY, n posint, s nn)
+
+# params: 1, 5, 'a'
+statement ok
+INSERT INTO p VALUES ($1, $2, $3)
+
+# params: 2, -5, 'b'
+statement error 23514
+INSERT INTO p VALUES ($1, $2, $3)
+
+# params: 3, 1, NULL
+statement error 23502
+INSERT INTO p VALUES ($1, $2, $3)
+
+# params: 0
+statement error 23514
+UPDATE p SET n = $1
+
+# params: 7
+statement ok
+UPDATE p SET n = $1
+
+# params: 7
+query IT nosort
+SELECT id, s FROM p WHERE n = $1
+----
+1
+a
+
+# params: 4
+query I nosort
+SELECT $1::posint
+----
+4
+
+# params: -4
+statement error 23514
+SELECT $1::posint
+
+# params: NULL
+statement error 23502
+SELECT $1::nn

@@ -1,0 +1,92 @@
+# bpchar through the catalog (spec/design/bpchar.md §9): jed_columns and jed_type_fields render a
+# char(n) / character(n) / nchar(n) column or field as the canonical `bpchar(n)` (the bare char is
+# bpchar(1)), an unbounded one as `bpchar`, an array as `bpchar(n)[]`. CREATE TABLE … AS and a view
+# keep the length a column reference, a char(n) cast, or an agreeing COALESCE carries, and drop it
+# for an expression (min, a disagreeing COALESCE, a function); an expression over text is text. A
+# constant default renders as its padded literal. jed-specific catalog text, so CROSS-CORE-checked,
+# NOT PostgreSQL-oracle-checked (PostgreSQL's format_type spells the bounded type character(n)).
+# requires: introspect.columns, introspect.type_fields, ddl.view, ddl.create_table, ddl.create_table_as, ddl.column_default, dml.insert, query.select, query.order_by, query.aggregates, query.window, cast.explicit, expr.coalesce, types.i32, types.text, types.array, types.composite, types.bpchar
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, a char(3), b character, c bpchar, d nchar(2), e national character(5), f char(4)[], g char DEFAULT 'x', h char varying(6))
+
+query ITT nosort
+SELECT ordinal, type, column_default FROM jed_columns WHERE table_name = 't' ORDER BY ordinal
+----
+1
+i32
+NULL
+2
+bpchar(3)
+NULL
+3
+bpchar(1)
+NULL
+4
+bpchar
+NULL
+5
+bpchar(2)
+NULL
+6
+bpchar(5)
+NULL
+7
+bpchar(4)[]
+NULL
+8
+bpchar(1)
+'x'
+9
+varchar(6)
+NULL
+
+statement ok
+CREATE TYPE pc AS (f char(3), g bpchar)
+
+query TT nosort
+SELECT name, type FROM jed_type_fields WHERE type_name = 'pc' ORDER BY ordinal
+----
+f
+bpchar(3)
+g
+bpchar
+
+statement ok
+CREATE TABLE src (a char(3), b char(5), t text)
+
+statement ok
+CREATE TABLE copy AS SELECT a, a::char(4) AS a4, a::bpchar AS bp, coalesce(a, a) AS same, coalesce(a, b) AS mixed, min(a) OVER () AS mn, a || '' AS cat, upper(a) AS up, coalesce(t, a) AS ta FROM src
+
+query TT nosort
+SELECT name, type FROM jed_columns WHERE table_name = 'copy' ORDER BY ordinal
+----
+a
+bpchar(3)
+a4
+bpchar(4)
+bp
+bpchar
+same
+bpchar(3)
+mixed
+bpchar
+mn
+bpchar
+cat
+text
+up
+text
+ta
+text
+
+statement ok
+CREATE VIEW v AS SELECT a, b FROM src
+
+query TT nosort
+SELECT name, type FROM jed_columns WHERE table_name = 'v' ORDER BY ordinal
+----
+a
+bpchar(3)
+b
+bpchar(5)

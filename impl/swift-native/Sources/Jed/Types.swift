@@ -107,7 +107,7 @@ public struct DecimalTypmod: Sendable, Equatable {
     public let precision: Int
     public let scale: Int
     public init(precision: Int, scale: Int) throws {
-        guard (1...1000).contains(precision), (0...precision).contains(scale) else {
+        guard (1...1000).contains(precision), (-1000...1000).contains(scale) else {
             throw JedError("22023", "invalid decimal precision or scale")
         }
         self.precision = precision

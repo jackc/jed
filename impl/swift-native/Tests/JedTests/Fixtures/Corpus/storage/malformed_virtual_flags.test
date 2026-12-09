@@ -1,0 +1,6 @@
+# Malformed catalog: an ordinary column whose flags set bit0 generated_virtual without bit7
+# is_generated (spec/design/generated-columns.md §9; format.md v62). Ruby-forged (verify.rb
+# MALFORMED_FIXTURES). Only a generated column may be virtual, so open rejects the entry as XX001.
+# requires: harness.fixture_open, harness.fixture_open_error
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_virtual_flags.jed error XX001

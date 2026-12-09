@@ -1,6 +1,7 @@
-# numeric(p,s) columns across the stored column classes (spec/fileformat/format.md v51,
-# spec/design/decimal.md §6a): a column with p <= 18 is a fixed-width leaf slot of 2 (p <= 4), 4
-# (p <= 9), or 8 (p <= 18) bytes; a wider or unconstrained column keeps the variable-width codec.
+# numeric(p,s) columns across the stored column classes (spec/fileformat/format.md v51/v61,
+# spec/design/decimal.md §6a): a column with p <= 38 is a fixed-width leaf slot of 2 (p <= 4), 4
+# (p <= 9), 8 (p <= 18), or 16 (p <= 38 — w here; types/decimal_wide_slot.test covers it fully)
+# bytes; a wider or unconstrained column keeps the variable-width codec.
 # The stored form is invisible to SQL, so every record here is PostgreSQL-oracle-checked: values
 # round-trip at the declared scale, the typmod checks are unchanged, and ALTER COLUMN TYPE moves a
 # column between the classes with its values intact.
@@ -182,7 +183,7 @@ SELECT id, a::text, b::text, c::text FROM t WHERE id IN (1, 4, 6) ORDER BY id
 statement error 22003
 UPDATE t SET a = a * 4 WHERE id = 1
 
-# ALTER COLUMN TYPE moves a column between the classes: 2-byte -> 8-byte -> variable -> 4-byte
+# ALTER COLUMN TYPE moves a column between the classes: 2-byte -> 8-byte -> 16-byte -> 4-byte
 statement ok
 ALTER TABLE t ALTER COLUMN a TYPE numeric(12,4)
 
@@ -276,7 +277,7 @@ SELECT id, b::text FROM t WHERE b IS NOT NULL ORDER BY id
 9
 0
 
-# variable -> fixed, and unconstrained -> fixed
+# 16-byte -> 4-byte, and unconstrained (variable) -> 8-byte
 statement ok
 DELETE FROM t WHERE id IN (1, 2)
 

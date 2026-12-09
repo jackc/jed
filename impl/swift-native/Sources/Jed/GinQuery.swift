@@ -38,7 +38,7 @@ internal indirect enum GinQueryTree: Sendable {
 }
 
 internal enum GinStrategy: Sendable {
-    case contains, overlaps, member, equal
+    case contains, contained, overlaps, member, equal
     case jsonContains, jsonHasKey, jsonHasAnyKey, jsonHasAllKeys
 }
 internal enum GinQuery: Sendable { case empty, fullScan, gather(GinQueryTree) }
@@ -64,14 +64,23 @@ internal extension GinOpclass {
             }
         } else if strategy == .member {
             guard let term = try queryTerm(value) else { return .empty }
-            terms = [term]
+            terms = [[0x00] + term]
+        } else if strategy == .contained {
+            // gin.md §2: the non-NULL elements plus the empty item, mode ANY.
+            guard case .array(let array) = value else { throw JedError("42804", "GIN query does not match array operator class") }
+            any = true
+            for element in array.elements where !element.isNull {
+                if let term = try queryTerm(element) { terms.append([0x00] + term) }
+            }
+            terms.append(GinTerms.emptyItem)
         } else {
             guard strategy == .contains || strategy == .overlaps || strategy == .equal,
                   case .array(let array) = value else { throw JedError("42804", "GIN query does not match array operator class") }
             any = strategy == .overlaps
+            if strategy == .equal && array.elements.isEmpty { return .gather(.term(GinTerms.emptyItem)) }
             for element in array.elements {
                 if element.isNull { if strategy == .contains { return .empty }; continue }
-                if let term = try queryTerm(element) { terms.append(term) }
+                if let term = try queryTerm(element) { terms.append([0x00] + term) }
                 else if !any { return .empty }
             }
             if terms.isEmpty { return any ? .empty : .fullScan }

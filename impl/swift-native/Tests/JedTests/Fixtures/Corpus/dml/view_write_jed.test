@@ -276,22 +276,27 @@ rows=1
 1
 0
 
-# An ON CONFLICT through the view costs its base statement too (§15.7): `INSERT INTO m … ON CONFLICT
-# (id) DO UPDATE SET x = excluded.x + (m.x + m.y) RETURNING id, x + y` — the SET's two `+` + `x + y`
-# for `s` + 1 produced = 4. The view's WHERE is not part of the conflict path.
-# cost: 4
+# An ON CONFLICT through the view costs its base statement `INSERT INTO m … ON CONFLICT (id) DO
+# UPDATE SET x = excluded.x + (m.x + m.y) RETURNING id, x + y` — the SET's two `+` + `x + y` for `s`
+# + 1 produced = 4 — plus the view's WHERE (`y > 0`, 1 node), which the existing row must pass before
+# the update (§15.7): 5.
+# cost: 5
 query II nosort
-INSERT INTO mv (id, x) VALUES (2, 7) ON CONFLICT (id) DO UPDATE SET x = excluded.x + mv.s RETURNING id, s
+INSERT INTO mv (id, x) VALUES (1, 7) ON CONFLICT (id) DO UPDATE SET x = excluded.x + mv.s RETURNING id, s
 ----
-2
-27
+1
+19
 
 # cost: 4
 query II nosort
-INSERT INTO m (id, x) VALUES (2, 7) ON CONFLICT (id) DO UPDATE SET x = excluded.x + m.x + m.y RETURNING id, x + y
+INSERT INTO m (id, x) VALUES (1, 7) ON CONFLICT (id) DO UPDATE SET x = excluded.x + m.x + m.y RETURNING id, x + y
 ----
-2
-34
+1
+27
+
+# Row 2 (y = 0) is hidden: the visibility check fails before the SET runs (§15.7).
+statement error 55000
+INSERT INTO mv (id, x) VALUES (2, 7) ON CONFLICT (id) DO UPDATE SET x = excluded.x + mv.s RETURNING id, s
 
 query III nosort
 SELECT * FROM v ORDER BY id

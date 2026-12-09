@@ -1,0 +1,37 @@
+# skip: disk — session-local temp tables do not survive the disk-mode per-record reopen (spec/design/conformance.md §3).
+# The multi-column `EXCLUDE USING gist (room WITH =, during WITH &&)` booking shape on a TEMPORARY
+# table (spec/design/gist.md §7). Cross-core-checked, not oracle-checked: the scalar `=` member is
+# jed's in-core btree_gist (gist.md §10); PostgreSQL needs the extension for it.
+# Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, ddl.temp_table, ddl.exclusion_constraint, dml.insert, dml.insert_multi_row, dml.update, query.select, query.order_by, types.i32, types.range
+
+statement ok
+CREATE TEMP TABLE booking (id i32 PRIMARY KEY, room i32, during int4range, CONSTRAINT no_double EXCLUDE USING gist (room WITH =, during WITH &&))
+
+statement ok
+INSERT INTO booking VALUES (1, 101, '[1,5)'), (2, 102, '[1,5)')
+
+statement error 23P01
+INSERT INTO booking VALUES (3, 101, '[4,6)')
+
+statement ok
+INSERT INTO booking VALUES (3, 101, '[5,6)')
+
+statement error 23P01
+UPDATE booking SET room = 101 WHERE id = 2
+
+statement ok
+UPDATE booking SET during = '[6,9)' WHERE id = 3
+
+query IIT nosort
+SELECT id, room, during FROM booking ORDER BY id
+----
+1
+101
+[1,5)
+2
+102
+[1,5)
+3
+101
+[6,9)

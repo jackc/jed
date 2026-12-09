@@ -1,0 +1,887 @@
+# A host type's class follows its typmod (spec/design/host-types.md §2.5, §8; layout-classes.md
+# §13.7 7i), through the `layouts` test extension's class-rule types (host-types.md §11.1): `tag(n)`,
+# a varbytes type whose use with a typmod stores as bytes(n) (padded with spaces to n, as char(n)),
+# and `scaled(p)`, an int64 type whose use stores as int16 for p ≤ 4, int32 for p ≤ 9, int64 otherwise.
+# Each use stores, keys and indexes in its own class, while every value keeps the registered class's
+# form, equality and order: values of two typmods compare, join, group and sort as one type. An index
+# probed with a value its use's class cannot hold matches nothing on equality and moves a range bound,
+# so each indexed result equals the same query over an unindexed twin table. jed-only (the extension
+# has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.types, host.typmods, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.foreign_key, ddl.gin_index, ddl.gist_index, ddl.gist_scalar_index, ddl.alter_table, ddl.column_default, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, query.group_by, query.distinct, query.union, query.aggregates, query.join_inner, query.explain, query.gin_scan, query.gist_scalar_scan, expr.in_list, cast.explicit, cast.string_literal, types.i32, types.text, types.array, types.composite, types.domain, func.array_containment, introspect.columns, resource.cost_metering
+# load-extension: layouts
+
+# ---- typmods, rendering and the class checks ------------------------------------------------------
+
+query TTT nosort
+SELECT 'ab'::tag(3)::text || '|', 'abcd'::tag(3)::text || '|', '#12'::scaled(4)
+----
+ab |
+abc|
+#12
+
+# typmod_in's own errors.
+statement error 22023
+SELECT 'a'::tag(0)
+
+statement error 22023
+SELECT 'a'::tag(256)
+
+statement error 22023
+SELECT '#1'::scaled(0)
+
+statement error 22023
+SELECT '#1'::scaled(19)
+
+# The input's own error: tag takes printable ASCII.
+statement error 22P02
+SELECT 'é'::tag
+
+# typmod_apply's errors, explicit or not: scaled(p) holds |v| < 10^p.
+statement error 22003
+SELECT '#10000'::scaled(4)
+
+statement ok
+CREATE TYPE tpair AS (a tag(2), b scaled(4))
+
+statement ok
+CREATE DOMAIN tdom AS scaled(9)
+
+statement ok
+CREATE TABLE c (id i32 PRIMARY KEY, k tag(3), s scaled(4), w scaled(9), v scaled(12), u tag, n scaled, d tdom, xs tag(2)[], ys scaled(4)[], p tpair)
+
+query TT nosort
+SELECT name, type FROM jed_columns WHERE table_name = 'c' ORDER BY ordinal
+----
+id
+i32
+k
+tag(3)
+s
+scaled(4)
+w
+scaled(9)
+v
+scaled(12)
+u
+tag
+n
+scaled
+d
+tdom
+xs
+tag(2)[]
+ys
+scaled(4)[]
+p
+tpair
+
+statement ok
+INSERT INTO c VALUES (1, 'ab', '#-9999', '#123456789', '#-123456789012', 'free', '#9223372036854775807', '#-999999999', '{a,bc,NULL}', '{#1,#9999}', ROW('x', '#12')), (2, 'zz   ', '#0', NULL, NULL, '', NULL, NULL, '{}', '{}', ROW(NULL, NULL)), (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+
+query ITTTTTTTTTT nosort
+SELECT id, k::text || '|', s, w, v, u::text || '|', n, d, xs, ys, p FROM c ORDER BY id
+----
+1
+ab |
+#-9999
+#123456789
+#-123456789012
+free|
+#9223372036854775807
+#-999999999
+{"a ",bc,NULL}
+{#1,#9999}
+("x ",#12)
+2
+zz |
+#0
+NULL
+NULL
+|
+NULL
+NULL
+{}
+{}
+(,)
+3
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+
+# Stores that do not fit the use: 22001 past tag's n (unless the excess is spaces), 22003 past
+# scaled's p, in a column, an array element, a composite field and a domain base alike.
+statement error 22001
+INSERT INTO c (id, k) VALUES (4, 'abcd')
+
+statement error 22003
+INSERT INTO c (id, s) VALUES (4, '#10000')
+
+statement error 22003
+INSERT INTO c (id, w) VALUES (4, '#-1000000000')
+
+statement error 22001
+INSERT INTO c (id, xs) VALUES (4, '{abc}')
+
+statement error 22003
+INSERT INTO c (id, ys) VALUES (4, '{#1,#-10000}')
+
+statement error 22001
+INSERT INTO c (id, p) VALUES (4, ROW('abc', '#1'))
+
+statement error 22003
+INSERT INTO c (id, p) VALUES (4, ROW('a', '#30000'))
+
+statement error 22003
+INSERT INTO c (id, d) VALUES (4, '#1000000000')
+
+statement error 22003
+UPDATE c SET s = '#-10000' WHERE id = 1
+
+# A scaled without a typmod is the registered int64, a tag without one any length.
+statement ok
+INSERT INTO c (id, u, n) VALUES (4, 'any length at all', '#-9223372036854775808')
+
+query TT nosort
+SELECT u, n FROM c WHERE id = 4
+----
+any length at all
+#-9223372036854775808
+
+# ---- a primary key of each class ------------------------------------------------------------------
+
+# tag(3) is a bytes(3) key, elided from the leaf; tk_seq is its unindexed twin.
+statement ok
+CREATE TABLE tk (k tag(3) PRIMARY KEY, n i32)
+
+statement ok
+CREATE TABLE tk_seq (k tag(3), n i32)
+
+statement ok
+INSERT INTO tk SELECT lpad(i::text, 3, '0')::tag, i FROM generate_series(1, 200) AS s(i)
+
+statement ok
+INSERT INTO tk VALUES ('ab', 0), ('a', -1)
+
+statement ok
+INSERT INTO tk_seq SELECT k, n FROM tk
+
+statement error 23505
+INSERT INTO tk VALUES ('ab ', 9)
+
+# An equality from another use (an unconstrained tag) of another length matches nothing, with the
+# plan of a value that fits.
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT n FROM tk WHERE k = '07'::tag
+----
+0
+Filter
+conjuncts=1
+1
+Scan tk
+PK bound: k = <value>; touched=2
+
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT n FROM tk WHERE k = '007'::tag
+----
+0
+Filter
+conjuncts=1
+1
+Scan tk
+PK bound: k = <value>; touched=2
+
+# cost: 6
+query I nosort
+SELECT n FROM tk WHERE k = '007'::tag
+----
+7
+
+# An emptied probe reads nothing, as a NULL probe does.
+# cost: 0
+query I nosort
+SELECT n FROM tk WHERE k = '07'::tag
+----
+
+query I nosort
+SELECT n FROM tk WHERE k = '0070'::tag
+----
+
+query I nosort
+SELECT n FROM tk WHERE k = 'ab'::tag
+----
+
+query I nosort
+SELECT n FROM tk WHERE k = 'ab '::tag
+----
+0
+
+# Range bounds of another length move to the nearest bytes(3) key, keeping the rows the value
+# comparison keeps: each pair is the indexed table and its unindexed twin.
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT count(*) FROM tk WHERE k >= '19'::tag
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+Filter
+conjuncts=1
+2
+Scan tk
+PK bound: k >= <value>; touched=1
+
+# cost: 134
+query ITT nosort
+SELECT count(*), min(k), max(k)::text || '|' FROM tk WHERE k >= '19'::tag
+----
+13
+190
+ab |
+
+query ITT nosort
+SELECT count(*), min(k), max(k)::text || '|' FROM tk_seq WHERE k >= '19'::tag
+----
+13
+190
+ab |
+
+query ITT nosort
+SELECT count(*), min(k), max(k)::text || '|' FROM tk WHERE k > '19'::tag
+----
+13
+190
+ab |
+
+query ITT nosort
+SELECT count(*), min(k), max(k)::text || '|' FROM tk WHERE k < '0105'::tag
+----
+10
+001
+010|
+
+query ITT nosort
+SELECT count(*), min(k), max(k)::text || '|' FROM tk_seq WHERE k < '0105'::tag
+----
+10
+001
+010|
+
+query ITT nosort
+SELECT count(*), min(k), max(k)::text || '|' FROM tk WHERE k <= '0105'::tag
+----
+10
+001
+010|
+
+query ITT nosort
+SELECT count(*), min(k), max(k)::text || '|' FROM tk WHERE k > '0105'::tag
+----
+192
+011
+ab |
+
+query ITT nosort
+SELECT count(*), min(k), max(k)::text || '|' FROM tk_seq WHERE k > '0105'::tag
+----
+192
+011
+ab |
+
+query ITT nosort
+SELECT count(*), min(k), max(k)::text || '|' FROM tk WHERE k >= '0105'::tag
+----
+192
+011
+ab |
+
+query ITT nosort
+SELECT count(*), min(k), max(k)::text || '|' FROM tk WHERE k <= '01'::tag
+----
+9
+001
+009|
+
+query ITT nosort
+SELECT count(*), min(k), max(k)::text || '|' FROM tk_seq WHERE k <= '01'::tag
+----
+9
+001
+009|
+
+query ITT nosort
+SELECT count(*), min(k), max(k)::text || '|' FROM tk WHERE k < '01'::tag
+----
+9
+001
+009|
+
+query ITT nosort
+SELECT count(*), min(k), max(k)::text || '|' FROM tk WHERE k BETWEEN '05'::tag AND '0505'::tag
+----
+1
+050
+050|
+
+query ITT nosort
+SELECT count(*), min(k), max(k)::text || '|' FROM tk_seq WHERE k BETWEEN '05'::tag AND '0505'::tag
+----
+1
+050
+050|
+
+query TI nosort
+SELECT k::text || '|', n FROM tk WHERE k >= 'a'::tag AND k < 'ab'::tag ORDER BY k
+----
+a  |
+-1
+
+# An IN list keeps only the points the class holds.
+query TI nosort
+SELECT k::text || '|', n FROM tk WHERE k IN ('001'::tag, '02'::tag, '0030'::tag, 'ab '::tag) ORDER BY k
+----
+001|
+1
+ab |
+0
+
+# scaled(4) is an int16 key, scaled(9) an int32 key.
+statement ok
+CREATE TABLE sk (s scaled(4), w scaled(9), PRIMARY KEY (s, w))
+
+statement ok
+INSERT INTO sk VALUES ('#9999', '#1'), ('#-9999', '#-999999999'), ('#0', '#999999999'), ('#0', '#5')
+
+statement error 23505
+INSERT INTO sk VALUES ('#0', '#5')
+
+query TT nosort
+SELECT s, w FROM sk ORDER BY s, w
+----
+#-9999
+#-999999999
+#0
+#5
+#0
+#999999999
+#9999
+#1
+
+query T nosort
+SELECT w FROM sk WHERE s = '#0' AND w > '#-5000000000' ORDER BY w
+----
+#5
+#999999999
+
+query T nosort
+SELECT w FROM sk WHERE s = '#0' AND w < '#5000000000' ORDER BY w
+----
+#5
+#999999999
+
+query T nosort
+SELECT w FROM sk WHERE s = '#0' AND w > '#5000000000'
+----
+
+query T nosort
+SELECT w FROM sk WHERE s = '#65536'
+----
+
+# ---- secondary indexes ----------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE ts (id i32 PRIMARY KEY, s scaled(4), w scaled(9))
+
+statement ok
+CREATE TABLE ts_seq (id i32 PRIMARY KEY, s scaled(4), w scaled(9))
+
+statement ok
+INSERT INTO ts SELECT i, ('#' || (i * 97 % 19999 - 9999))::scaled, ('#' || (i * 7919 - 800000))::scaled FROM generate_series(1, 200) AS s(i)
+
+statement ok
+INSERT INTO ts_seq SELECT id, s, w FROM ts
+
+statement ok
+CREATE INDEX ts_s ON ts (s)
+
+statement ok
+CREATE INDEX ts_w ON ts (w)
+
+query TTTT nosort
+SELECT min(s), max(s), min(w), max(w) FROM ts
+----
+#-9902
+#9401
+#-792081
+#783800
+
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM ts WHERE s = '#100000'::scaled
+----
+0
+Filter
+conjuncts=1
+1
+Scan ts
+Index bound: using ts_s; touched=2
+
+# cost: 37
+query I nosort
+SELECT id FROM ts WHERE s = '#-9902'::scaled
+----
+1
+
+# -9902 wraps to 55634 in 16 bits: the probe must not find it.
+# cost: 0
+query I nosort
+SELECT id FROM ts WHERE s = '#55634'::scaled
+----
+
+# Integer bounds outside the class: a lower bound above it or an upper bound below it is empty, a
+# lower bound below it or an upper bound above it is dropped.
+query I nosort
+SELECT count(*) FROM ts WHERE s > '#100000'::scaled
+----
+0
+
+query I nosort
+SELECT count(*) FROM ts WHERE s >= '#-100000'::scaled
+----
+200
+
+query I nosort
+SELECT count(*) FROM ts WHERE s < '#100000'::scaled
+----
+200
+
+query I nosort
+SELECT count(*) FROM ts WHERE s <= '#-100000'::scaled
+----
+0
+
+query ITT nosort
+SELECT count(*), min(s), max(s) FROM ts WHERE s BETWEEN '#-50000'::scaled AND '#-9000'::scaled
+----
+10
+#-9902
+#-9029
+
+query ITT nosort
+SELECT count(*), min(s), max(s) FROM ts_seq WHERE s BETWEEN '#-50000'::scaled AND '#-9000'::scaled
+----
+10
+#-9902
+#-9029
+
+query ITT nosort
+SELECT count(*), min(s), max(s) FROM ts WHERE s BETWEEN '#9000'::scaled AND '#50000'::scaled
+----
+5
+#9013
+#9401
+
+query ITT nosort
+SELECT count(*), min(s), max(s) FROM ts_seq WHERE s BETWEEN '#9000'::scaled AND '#50000'::scaled
+----
+5
+#9013
+#9401
+
+query IT nosort
+SELECT id, s FROM ts WHERE s IN ('#-9902'::scaled, '#70000'::scaled, '#55634'::scaled) ORDER BY id
+----
+1
+#-9902
+
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT count(*) FROM ts WHERE w >= '#-3000000000'::scaled AND w < '#-700000'::scaled
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+Filter
+conjuncts=2
+2
+Scan ts
+Index bound: using ts_w; touched=1
+
+# cost: 482
+query ITT nosort
+SELECT count(*), min(w), max(w) FROM ts WHERE w >= '#-3000000000'::scaled AND w < '#-700000'::scaled
+----
+12
+#-792081
+#-704972
+
+query ITT nosort
+SELECT count(*), min(w), max(w) FROM ts_seq WHERE w >= '#-3000000000'::scaled AND w < '#-700000'::scaled
+----
+12
+#-792081
+#-704972
+
+# ---- joins between typmods ------------------------------------------------------------------------
+
+# An outer scaled(9) row probes the scaled(4) index: #70000 does not fit, #55634 would wrap onto
+# #-9902, and neither matches.
+statement ok
+CREATE TABLE o (id i32 PRIMARY KEY, x scaled(9))
+
+statement ok
+INSERT INTO o VALUES (1, '#-9902'), (2, '#70000'), (3, '#55634'), (4, NULL)
+
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT o.id, ts.id FROM o JOIN ts ON ts.s = o.x
+----
+0
+Nested Loop
+inner; on:conjuncts=1
+1
+Scan o
+Full scan; touched=2
+1
+Scan ts
+Index-nested-loop Index bound: using ts_s; touched=2
+
+query II nosort
+SELECT o.id, ts.id FROM o JOIN ts ON ts.s = o.x ORDER BY o.id
+----
+1
+1
+
+query II nosort
+SELECT o.id, ts.id FROM o JOIN ts_seq ts ON ts.s = o.x ORDER BY o.id
+----
+1
+1
+
+query II nosort
+SELECT o.id, (SELECT count(*) FROM ts WHERE ts.s > o.x) FROM o ORDER BY o.id
+----
+1
+199
+2
+0
+3
+0
+4
+0
+
+query II nosort
+SELECT o.id, (SELECT count(*) FROM ts_seq ts WHERE ts.s > o.x) FROM o ORDER BY o.id
+----
+1
+199
+2
+0
+3
+0
+4
+0
+
+# Values of two typmods compare as one type: a tag(2) 'ab' equals an unconstrained 'ab', not a
+# tag(3) 'ab '.
+statement ok
+CREATE TABLE g (id i32 PRIMARY KEY, a scaled(4), b scaled(9), c scaled, t2 tag(2), t4 tag(4), tu tag)
+
+statement ok
+INSERT INTO g VALUES (1, '#5', '#5', '#5', 'x', 'x', 'x '), (2, '#-7', '#100000', '#-7', 'ab', 'ab', 'ab'), (3, '#5', '#-7', '#100000', 'x ', 'ab  ', 'x   '), (4, NULL, '#5', NULL, NULL, NULL, 'ab  ')
+
+query I nosort
+SELECT id FROM g WHERE a = b ORDER BY id
+----
+1
+
+query I nosort
+SELECT id FROM g WHERE t2 = tu ORDER BY id
+----
+1
+2
+
+query II nosort
+SELECT g1.id, g2.id FROM g g1 JOIN g g2 ON g1.a = g2.b ORDER BY 1, 2
+----
+1
+1
+1
+4
+2
+3
+3
+1
+3
+4
+
+query II nosort
+SELECT g1.id, g2.id FROM g g1 JOIN g g2 ON g1.t4 = g2.tu ORDER BY 1, 2
+----
+1
+3
+2
+4
+3
+4
+
+# GROUP BY, DISTINCT and UNION across typmods.
+query TI nosort
+SELECT x, count(*) FROM (SELECT a AS x FROM g UNION ALL SELECT b FROM g UNION ALL SELECT c FROM g) u GROUP BY x ORDER BY x
+----
+#-7
+3
+#5
+5
+#100000
+2
+NULL
+2
+
+query T nosort
+SELECT DISTINCT x::text || '|' FROM (SELECT t2 AS x FROM g UNION ALL SELECT t4 FROM g UNION ALL SELECT tu FROM g) u WHERE x IS NOT NULL ORDER BY 1
+----
+ab  |
+ab|
+x   |
+x |
+
+query T nosort
+SELECT a FROM g UNION SELECT b FROM g ORDER BY 1
+----
+#-7
+#5
+#100000
+NULL
+
+query I nosort
+SELECT count(DISTINCT (a, t2)) FROM g
+----
+3
+
+# ---- arrays and GIN -------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE ga (id i32 PRIMARY KEY, a tag(2)[], b scaled(4)[])
+
+statement ok
+CREATE INDEX ga_a ON ga USING gin (a)
+
+statement ok
+CREATE INDEX ga_b ON ga USING gin (b)
+
+statement ok
+INSERT INTO ga VALUES (1, '{ab,c}', '{#1,#9999}'), (2, '{x}', '{#2}'), (3, '{}', '{}'), (4, NULL, NULL)
+
+query ITT nosort
+SELECT id, a, b FROM ga ORDER BY id
+----
+1
+{ab,"c "}
+{#1,#9999}
+2
+{"x "}
+{#2}
+3
+{}
+{}
+4
+NULL
+NULL
+
+# A query element of another length or out of the element's range equals no element.
+query I nosort
+SELECT id FROM ga WHERE a @> ARRAY['c '::tag] ORDER BY id
+----
+1
+
+query I nosort
+SELECT id FROM ga WHERE a @> ARRAY['c'::tag]
+----
+
+query I nosort
+SELECT id FROM ga WHERE a && ARRAY['c'::tag, 'x '::tag] ORDER BY id
+----
+2
+
+query I nosort
+SELECT id FROM ga WHERE b @> ARRAY['#100000'::scaled]
+----
+
+query I nosort
+SELECT id FROM ga WHERE b && ARRAY['#75535'::scaled, '#2'::scaled] ORDER BY id
+----
+2
+
+query I nosort
+SELECT id FROM ga WHERE '#9999'::scaled = ANY(b) ORDER BY id
+----
+1
+
+query I nosort
+SELECT id FROM ga WHERE '#75535'::scaled = ANY(b)
+----
+
+# ---- GiST: a bytes(n) use takes the scalar `=` opclass --------------------------------------------
+
+statement ok
+CREATE TABLE gt (id i32 PRIMARY KEY, t tag(3))
+
+statement ok
+INSERT INTO gt SELECT i, lpad(i::text, 3, '0')::tag FROM generate_series(1, 200) AS s(i)
+
+statement ok
+CREATE INDEX gt_t ON gt USING gist (t)
+
+# An unconstrained tag takes none: its class is varbytes.
+statement error 42704
+CREATE INDEX gc_u ON c USING gist (u)
+
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM gt WHERE t = '07'::tag
+----
+0
+Filter
+conjuncts=1
+1
+Scan gt
+GiST bound: using gt_t; touched=2
+
+query I nosort
+SELECT id FROM gt WHERE t = '007'::tag
+----
+7
+
+query I nosort
+SELECT id FROM gt WHERE t = '07'::tag
+----
+
+query I nosort
+SELECT id FROM gt WHERE t = '0070'::tag
+----
+
+# ---- foreign keys between typmods -----------------------------------------------------------------
+
+statement ok
+CREATE TABLE fp (k scaled(4) PRIMARY KEY)
+
+statement ok
+CREATE TABLE fc (id i32 PRIMARY KEY, r scaled(9) REFERENCES fp (k))
+
+statement ok
+INSERT INTO fp VALUES ('#5'), ('#-9999')
+
+statement ok
+INSERT INTO fc VALUES (1, '#5'), (2, '#-9999'), (3, NULL)
+
+# #65541 wraps onto #5 in 16 bits and #100005 is outside the parent's class: neither references it.
+statement error 23503
+INSERT INTO fc VALUES (4, '#65541')
+
+statement error 23503
+INSERT INTO fc VALUES (4, '#100005')
+
+statement error 23503
+DELETE FROM fp WHERE k = '#5'
+
+# ---- ALTER COLUMN TYPE between typmods ------------------------------------------------------------
+
+statement ok
+CREATE TABLE al (id i32 PRIMARY KEY, s scaled(4), t tag(2))
+
+statement ok
+INSERT INTO al VALUES (1, '#9999', 'ab'), (2, '#-5', 'c')
+
+statement ok
+CREATE INDEX al_s ON al (s)
+
+statement ok
+ALTER TABLE al ALTER COLUMN s TYPE scaled(9)
+
+statement ok
+ALTER TABLE al ALTER COLUMN t TYPE tag(4)
+
+statement ok
+INSERT INTO al VALUES (3, '#123456789', 'wxyz')
+
+query ITT nosort
+SELECT id, s, t::text || '|' FROM al ORDER BY id
+----
+1
+#9999
+ab  |
+2
+#-5
+c   |
+3
+#123456789
+wxyz|
+
+query I nosort
+SELECT id FROM al WHERE s = '#123456789'
+----
+3
+
+query I nosort
+SELECT id FROM al WHERE s > '#10000' ORDER BY id
+----
+3
+
+statement error 22003
+ALTER TABLE al ALTER COLUMN s TYPE scaled(4)
+
+# Without USING the change is explicit: the tag is cut.
+statement ok
+ALTER TABLE al ALTER COLUMN t TYPE tag(1)
+
+statement ok
+ALTER TABLE al ALTER COLUMN t TYPE tag
+
+query IT nosort
+SELECT id, t::text || '|' FROM al ORDER BY id
+----
+1
+a|
+2
+c|
+3
+w|
+
+# ---- defaults -------------------------------------------------------------------------------------
+
+# A constant default of a class-rule use is kept as its expression and applied per row.
+statement ok
+CREATE TABLE df (id i32 PRIMARY KEY, t tag(3) DEFAULT 'x', s scaled(4) DEFAULT NULL, n scaled DEFAULT '#5', big scaled(2) DEFAULT '#100')
+
+query TT nosort
+SELECT name, column_default FROM jed_columns WHERE table_name = 'df' ORDER BY ordinal
+----
+id
+NULL
+t
+'x'
+s
+NULL
+n
+'#5'
+big
+'#100'
+
+statement ok
+INSERT INTO df (id, big) VALUES (1, '#7')
+
+statement error 22003
+INSERT INTO df (id) VALUES (2)
+
+query ITTTT nosort
+SELECT id, t::text || '|', s, n, big FROM df
+----
+1
+x  |
+NULL
+#5
+#7

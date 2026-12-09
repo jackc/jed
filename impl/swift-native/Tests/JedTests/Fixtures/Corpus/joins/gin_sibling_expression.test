@@ -1,0 +1,114 @@
+# GIN sibling-expression index-nested-loop operands — a join inner's GIN query operand may be an
+# expression over earlier-sibling columns, evaluated once per outer row before that row's posting
+# reads (spec/design/gin.md §6.1). Per-row NULL / empty / fallback values take the ordinary paths and
+# the complete ON/WHERE stays residual, so the rows are the nested loop's — the oracle agrees.
+#
+# The `# cost:` assertions pin the per-outer-row gathers. Costs are cross-core identical (CLAUDE.md
+# §8); query/gin_correlated_explain.test pins the plans. Format: ../../../design/conformance.md.
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.gin_index, dml.insert, dml.insert_multi_row, query.select, query.join_inner, query.join_left, query.qualified_column, query.table_alias, query.logical_connectives, query.order_by, query.index_nested_loop, query.gin_scan, query.gin_any_eq, query.gin_array_eq, query.gin_jsonb_ops, query.gin_index_nested_loop, query.gin_sibling_expression, types.i32, types.text, types.array, types.jsonb, func.array, func.array_containment, func.array_quantified, func.jsonb_contains, expr.arithmetic, expr.text_concat, null.three_valued, resource.cost_metering
+
+statement ok
+CREATE TABLE p (id i32 PRIMARY KEY, q i32[], r i32[], term i32, key text)
+
+statement ok
+CREATE TABLE d (id i32 PRIMARY KEY, tags i32[], alt i32[], doc jsonb)
+
+statement ok
+CREATE INDEX d_tags_gin ON d USING gin (tags)
+
+statement ok
+CREATE INDEX d_doc_gin ON d USING gin (doc)
+
+statement ok
+INSERT INTO p VALUES
+  (1, '{10}', '{20}', 20, 'a'),
+  (2, '{40}', '{}', 39, 'b'),
+  (3, '{}', '{}', NULL, NULL),
+  (4, NULL, '{30}', 9, 'c')
+
+statement ok
+INSERT INTO d VALUES
+  (10, '{10,20,30}', '{20}', '{"a": 1}'),
+  (11, '{20,40}', '{40}', '{"b": 2}'),
+  (12, '{40}', '{}', '{"ab": 3}'),
+  (13, '{}', '{10}', '{}'),
+  (14, NULL, NULL, NULL)
+
+statement ok
+INSERT INTO d SELECT g, NULL, NULL, NULL FROM generate_series(1001, 1060) g
+
+# an array constructor over a sibling scalar
+# cost: 180
+query II nosort
+SELECT p.id, d.id FROM p JOIN d ON d.tags @> ARRAY[p.term] ORDER BY p.id, d.id
+----
+1
+10
+1
+11
+
+# array concatenation of two sibling columns
+# cost: 504
+query II nosort
+SELECT p.id, d.id FROM p JOIN d ON d.tags && (p.q || p.r) ORDER BY p.id, d.id
+----
+1
+10
+1
+11
+2
+11
+2
+12
+4
+10
+
+# arithmetic over a sibling scalar, as the membership's scalar
+# cost: 126
+query II nosort
+SELECT p.id, d.id FROM p JOIN d ON p.term + 1 = ANY(d.tags) ORDER BY p.id, d.id
+----
+2
+11
+2
+12
+4
+10
+
+# a jsonb key built from a sibling column; a LEFT join extends the misses with NULLs
+# cost: 51
+query II nosort
+SELECT p.id, d.id FROM p LEFT JOIN d ON d.doc ? (p.key || 'b') ORDER BY p.id, d.id
+----
+1
+12
+2
+NULL
+3
+NULL
+4
+NULL
+
+# an operand reading the inner's own column is not a sibling bound (nested loop over a full scan)
+# cost: 7320
+query II nosort
+SELECT p.id, d.id FROM p JOIN d ON d.tags @> (d.alt || p.q) ORDER BY p.id, d.id
+----
+1
+10
+2
+11
+2
+12
+3
+10
+3
+11
+3
+12
+4
+10
+4
+11
+4
+12

@@ -7,9 +7,11 @@
 # The whole WHERE stays the residual filter, so the rows are unchanged and only the cost drops.
 #
 # `cp` is 1,200 rows (three tenants of 400 ids) in a two-level tree, so each probe charges 2
-# page_read (root and leaf) whether it hits or misses; a full scan reads every leaf. On a much smaller
-# table the estimator rightly cannot tell a tuple set from the plain prefix bound (both round to one
-# row), and the canonical tie order keeps the prefix bound. Rows verified against the live PostgreSQL
+# page_read (root and leaf) and one index_fetch (32, cost.md §3 "index_fetch") whether it hits or
+# misses; a full scan reads every leaf. `cp` is analyzed: unanalyzed, a `tenant = 1` prefix estimates
+# only 6 rows, cheaper than a few point descents. On a much smaller table the estimator rightly
+# cannot tell a tuple set from the plain prefix bound (both round to one row), and the canonical tie
+# order keeps the prefix bound. Rows verified against the live PostgreSQL
 # 18 oracle; the costs are jed-owned, so the `# cost:` lines are the cross-core pin. The plans are pinned by EXPLAIN in composite_key_set_explain.test.
 # Format + `requires`: ../../../design/conformance.md.
 # requires: query.constant_folding, harness.params, ddl.create_table, ddl.primary_key, ddl.composite_primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, dml.delete, dml.update, query.select, query.where_eq, query.point_lookup, query.composite_pk_pushdown, query.or_in_point_lookup, query.interval_set, query.any_array_point_lookup, query.composite_key_set, query.bounded_limit_streaming, query.limit, query.logical_connectives, query.order_by, expr.between, query.subquery_scalar, query.subquery_correlated, query.join_inner, query.aggregates, query.derived_table, maintenance.analyze, func.array_quantified, func.array, query.set_returning, types.array, cast.array, types.i32, types.i64, types.text, null.three_valued, resource.cost_metering
@@ -20,14 +22,19 @@ CREATE TABLE cp (tenant i32, id i64, v i64, PRIMARY KEY (tenant, id))
 statement ok
 INSERT INTO cp SELECT t, i, t * 1000 + i FROM generate_series(1, 3) AS t, generate_series(1, 400) AS i
 
+# Analyzed, so a tenant prefix estimates its 400 rows: a few point descents (each an index_fetch,
+# cost.md §3) then beat the prefix range they narrow.
+statement ok
+ANALYZE cp
+
 # --- trailing-member point sets --------------------------------------------------------------------
 
 # Equality on the leading member and an array on the trailing one: three tuple points, one a miss.
 # 3 probes × 2 page_read + 2 storage_row_read + the residual (AND, `tenant = 1`, the ANY node, and
 # elements up to the match: 4 for id 2, 5 for id 4; the constant ARRAY[...] folds at plan time,
-# planner.md §3.7) + 2 row_produced = 19.
+# planner.md §3.7) + 2 row_produced + 3 × 32 index_fetch = 115.
 # The plain `tenant = 1` prefix bound would read all 400 of the tenant's rows.
-# cost: 19
+# cost: 115
 query I rowsort
 SELECT v FROM cp WHERE tenant = 1 AND id = ANY(ARRAY[2, 4, 900])
 ----
@@ -35,7 +42,7 @@ SELECT v FROM cp WHERE tenant = 1 AND id = ANY(ARRAY[2, 4, 900])
 1004
 
 # The IN spelling reads the same tuple points.
-# cost: 21
+# cost: 117
 query I rowsort
 SELECT v FROM cp WHERE tenant = 1 AND id IN (2, 4, 900)
 ----
@@ -44,7 +51,7 @@ SELECT v FROM cp WHERE tenant = 1 AND id IN (2, 4, 900)
 
 # A bound list.
 # params: 2, ARRAY[1, 3]
-# cost: 17
+# cost: 81
 query I rowsort
 SELECT v FROM cp WHERE tenant = $1 AND id = ANY($2)
 ----
@@ -52,7 +59,7 @@ SELECT v FROM cp WHERE tenant = $1 AND id = ANY($2)
 2003
 
 # The conjuncts may come in any order.
-# cost: 17
+# cost: 81
 query I rowsort
 SELECT v FROM cp WHERE id = ANY(ARRAY[3, 5]) AND tenant = 1
 ----
@@ -62,7 +69,7 @@ SELECT v FROM cp WHERE id = ANY(ARRAY[3, 5]) AND tenant = 1
 # --- leading-member point sets ---------------------------------------------------------------------
 
 # A set on the leading member and an equality on the trailing one: one tuple point per tenant.
-# cost: 17
+# cost: 81
 query I rowsort
 SELECT v FROM cp WHERE tenant IN (1, 3) AND id = 7
 ----
@@ -127,7 +134,7 @@ SELECT v FROM cp WHERE tenant = 1 AND (id < 2 OR id > 399)
 # --- clipping, duplicates, NULLs, empty sets -------------------------------------------------------
 
 # A same-member range clips the member's points: only 2 and 5 survive id > 1.
-# cost: 25
+# cost: 89
 query I rowsort
 SELECT v FROM cp WHERE tenant = 1 AND id IN (1, 2, 5) AND id > 1
 ----
@@ -135,14 +142,14 @@ SELECT v FROM cp WHERE tenant = 1 AND id IN (1, 2, 5) AND id > 1
 1005
 
 # Duplicate points probe once.
-# cost: 9
+# cost: 41
 query I rowsort
 SELECT v FROM cp WHERE tenant IN (2, 2) AND id = ANY(ARRAY[1, 1, 1])
 ----
 2001
 
 # A NULL element contributes no point.
-# cost: 8
+# cost: 40
 query I rowsort
 SELECT v FROM cp WHERE tenant = 1 AND id = ANY(ARRAY[1, NULL])
 ----
@@ -154,7 +161,9 @@ query I rowsort
 SELECT v FROM cp WHERE tenant = 1 AND id = ANY('{}'::i64[])
 ----
 
-# So does a leading member with no surviving points.
+# So does a leading member with no surviving points. With statistics the `tenant > 5` range also
+# estimates zero rows and ties; a provably empty candidate wins a cost tie (estimator.md §9.1), so
+# no level is descended.
 # cost: 0
 query I rowsort
 SELECT v FROM cp WHERE tenant IN (1, 2) AND tenant > 5 AND id = ANY(ARRAY[1, 2])
@@ -182,7 +191,7 @@ SELECT v FROM cp WHERE tenant = 1 AND id = ANY(ARRAY[2, 4]::i32[])
 
 # The tuple points come out in key order, so ORDER BY the key needs no sort, and LIMIT stops after
 # the second point.
-# cost: 21
+# cost: 85
 query II nosort
 SELECT tenant, id FROM cp WHERE tenant IN (1, 2, 3) AND id = ANY(ARRAY[3, 1]) ORDER BY tenant, id LIMIT 2
 ----
@@ -206,12 +215,9 @@ SELECT tenant, id FROM cp WHERE tenant IN (1, 2) AND id IN (1, 2) ORDER BY tenan
 1
 
 # A correlated outer array bounds the inner scan per outer row. Without statistics the estimator
-# reads `tenant = o.t` as 6 of 1,200 rows, fewer than the 10 elements it assumes for an unreadable
-# array, so it keeps the prefix bound; ANALYZE shows each tenant holds 400 rows.
-statement ok
-ANALYZE cp
-
-# cost: 35
+# would read `tenant = o.t` as 6 of 1,200 rows, fewer than the 10 elements it assumes for an
+# unreadable array, and keep the prefix bound; the ANALYZE above shows each tenant holds 400 rows.
+# cost: 131
 query ID rowsort
 SELECT o.t, (SELECT sum(v) FROM cp WHERE tenant = o.t AND id = ANY(o.ids)) FROM (VALUES (1, ARRAY[1, 5]::i64[]), (3, ARRAY[3]::i64[])) AS o(t, ids)
 ----
@@ -241,11 +247,11 @@ two
 2002
 
 # UPDATE and DELETE share the path.
-# cost: 15
+# cost: 79
 statement ok
 UPDATE cp SET v = 0 WHERE tenant = 2 AND id IN (1, 3)
 
-# cost: 36
+# cost: 164
 statement ok
 DELETE FROM cp WHERE tenant IN (1, 3) AND id = ANY(ARRAY[1, 4])
 
@@ -294,7 +300,7 @@ SELECT count(*) FROM events WHERE region IN ('west', 'east') AND seq = 1
 40
 
 # Every member a point: complete tuple points across all three members, 2 × 2 × 1 = 4 probes.
-# cost: 66
+# cost: 194
 query TI rowsort
 SELECT region, n FROM events WHERE region IN ('west', 'east') AND day IN (1, 2) AND seq = 1
 ----
@@ -324,10 +330,12 @@ west
 # --- the probe cap ---------------------------------------------------------------------------------
 
 # 1,000 rows of a three-member key. 40 × 40 × 40 = 64,000 tuple points is within MAX_KEY_SET_PROBES
-# (65,536), so all three members are consumed; every member is fixed-width, so each `(a, b)`'s
-# consecutive `c` points are byte-adjacent and merge, leaving 1,600 ranges. 41 × 41 × 41 = 68,921 is
-# over the cap, so `c` is not consumed (its array stays residual) and the 1,681 `(a, b)` prefix ranges
-# are scanned instead — which, consecutive again, merge into 41. The rows are the same.
+# (65,536), so a tuple set may consume all three members; every member is fixed-width, so each
+# `(a, b)`'s consecutive `c` points are byte-adjacent and merge into 1,600 ranges. The elements are
+# constants, so the estimator prices the 1,600 merged ranges execution reads, none a point descent
+# (estimator.md §8.1). 41 × 41 × 41 = 68,921 is over the cap, so `c` is not consumed (its array stays
+# residual) and the 1,681 `(a, b)` prefix ranges are scanned instead — which, consecutive again,
+# merge into 41. The rows are the same.
 statement ok
 CREATE TABLE wide (a i32, b i32, c i32, PRIMARY KEY (a, b, c))
 

@@ -1,0 +1,29 @@
+# Malformed pages: CRC-valid leaves whose bool column is a bit region (format v72, kind 7) with a bit
+# the format forbids. Ruby-forged (verify.rb MALFORMED_FIXTURES): the 300-row t (v NULL every tenth
+# row, true on odd ids) spans three leaves under an interior root — ids 1-179, 180-279 and 280-300.
+# The second leaf's first padding bit is set in its value bitmap, and the third leaf's first NULL
+# (id 280) has its value bit set; each page's checksum is resealed. Leaves fault on first touch, so
+# the database opens and the intact leaf still serves; reading either bad leaf is XX001 — not a
+# crash, not a misread value.
+# requires: harness.fixture_open, query.select, query.where_eq, query.aggregates, types.i32, types.boolean
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_bool_bits.jed
+
+query B nosort
+SELECT v FROM t WHERE id = 1
+----
+true
+
+query B nosort
+SELECT v FROM t WHERE id = 170
+----
+NULL
+
+statement error XX001
+SELECT v FROM t WHERE id = 200
+
+statement error XX001
+SELECT v FROM t WHERE id = 281
+
+statement error XX001
+SELECT count(*) FROM t WHERE v

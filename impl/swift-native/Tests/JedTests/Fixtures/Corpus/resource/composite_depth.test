@@ -22,7 +22,7 @@
 #
 # jed-SPECIFIC (PG bounds composite nesting only by a runtime stack probe, not a fixed deterministic
 # limit), so the 54001 records are NOT oracle-checked.
-# requires: types.composite, types.array, types.composite_array_field, types.i32, resource.composite_depth_limit
+# requires: types.composite, types.array, types.composite_array_field, types.i32, types.domain, dml.insert, query.select, query.aggregates, resource.composite_depth_limit
 
 # === Boundary: depth 32 is the deepest ACCEPTED composite type. ===
 # Build the chain c1 (depth 1) … c32 (depth 32), one nesting level per CREATE TYPE.
@@ -128,6 +128,122 @@ CREATE TYPE c32 AS (x c31)
 # without overflow — proof the limit leaves the derived walks safe at the boundary.
 statement ok
 CREATE TABLE deep32 (id i32 PRIMARY KEY, v c32)
+
+# Writing it plans the column's domain checks (none here) over all 32 levels; that walk is bounded
+# by this gate, not by a second limit of its own (domain.md §3).
+statement ok
+INSERT INTO deep32 VALUES (1, NULL)
+
+query I nosort
+SELECT count(*) FROM deep32
+----
+1
+
+# A domain-typed field at the bottom of a depth-32 chain plans there too.
+statement ok
+CREATE DOMAIN posint AS i32 CHECK (VALUE > 0)
+
+statement ok
+CREATE TYPE e1 AS (x posint)
+
+statement ok
+CREATE TYPE e2 AS (x e1)
+
+statement ok
+CREATE TYPE e3 AS (x e2)
+
+statement ok
+CREATE TYPE e4 AS (x e3)
+
+statement ok
+CREATE TYPE e5 AS (x e4)
+
+statement ok
+CREATE TYPE e6 AS (x e5)
+
+statement ok
+CREATE TYPE e7 AS (x e6)
+
+statement ok
+CREATE TYPE e8 AS (x e7)
+
+statement ok
+CREATE TYPE e9 AS (x e8)
+
+statement ok
+CREATE TYPE e10 AS (x e9)
+
+statement ok
+CREATE TYPE e11 AS (x e10)
+
+statement ok
+CREATE TYPE e12 AS (x e11)
+
+statement ok
+CREATE TYPE e13 AS (x e12)
+
+statement ok
+CREATE TYPE e14 AS (x e13)
+
+statement ok
+CREATE TYPE e15 AS (x e14)
+
+statement ok
+CREATE TYPE e16 AS (x e15)
+
+statement ok
+CREATE TYPE e17 AS (x e16)
+
+statement ok
+CREATE TYPE e18 AS (x e17)
+
+statement ok
+CREATE TYPE e19 AS (x e18)
+
+statement ok
+CREATE TYPE e20 AS (x e19)
+
+statement ok
+CREATE TYPE e21 AS (x e20)
+
+statement ok
+CREATE TYPE e22 AS (x e21)
+
+statement ok
+CREATE TYPE e23 AS (x e22)
+
+statement ok
+CREATE TYPE e24 AS (x e23)
+
+statement ok
+CREATE TYPE e25 AS (x e24)
+
+statement ok
+CREATE TYPE e26 AS (x e25)
+
+statement ok
+CREATE TYPE e27 AS (x e26)
+
+statement ok
+CREATE TYPE e28 AS (x e27)
+
+statement ok
+CREATE TYPE e29 AS (x e28)
+
+statement ok
+CREATE TYPE e30 AS (x e29)
+
+statement ok
+CREATE TYPE e31 AS (x e30)
+
+statement ok
+CREATE TYPE e32 AS (x e31)
+
+statement ok
+CREATE TABLE deepd (id i32 PRIMARY KEY, v e32)
+
+statement ok
+INSERT INTO deepd VALUES (1, NULL)
 
 # === One level over (depth 33) aborts with 54001 at CREATE TYPE — the producer gate. ===
 

@@ -14,12 +14,13 @@ require "fileutils"
 
 module SwiftSpecGenerator
   ROOT = File.expand_path("../../..", __dir__)
-  BASELINE = "637bd3e7a701fcc4f571cc24b39ac6198af14d36"
+  BASELINE = "c7d5df45b37f4fb14339ef8118e4d889cc2513f1"
   INPUTS = %w[
     spec/integrity/findings.toml
     spec/types/scalars.toml
     spec/types/ranges.toml
     spec/types/compare.toml
+    spec/types/layout_classes.toml
     spec/types/casts.toml
     spec/functions/catalog.toml
     spec/functions/coercion_snapshot.toml
@@ -43,6 +44,10 @@ module SwiftSpecGenerator
     spec/encoding/float.toml
     spec/encoding/range.toml
     spec/encoding/composite.toml
+    spec/encoding/enum.toml
+    spec/encoding/bpchar.toml
+    spec/encoding/times.toml
+    spec/encoding/jsonb.toml
     spec/encoding/ordered.toml
     spec/encoding/gin_posting_runs.toml
     spec/encoding/gin_jsonb_terms.toml
@@ -75,7 +80,7 @@ module SwiftSpecGenerator
   )
   abort "cannot list frozen conformance corpus: #{corpus_error}" unless corpus_status.success?
   CORPUS_INPUTS = corpus_listing.lines.map(&:strip).select { |path| path.end_with?(".test") }.sort.freeze
-  abort "frozen corpus inventory changed" unless CORPUS_INPUTS.length == 782 &&
+  abort "frozen corpus inventory changed" unless CORPUS_INPUTS.length == 922 &&
     CORPUS_INPUTS.count { |path| path.include?("/concurrency/") } == 7
 
   process_listing, process_error, process_status = Open3.capture3(
@@ -84,7 +89,7 @@ module SwiftSpecGenerator
   )
   abort "cannot list frozen process corpus: #{process_error}" unless process_status.success?
   PROCESS_INPUTS = process_listing.lines.map(&:strip).select { |path| path.end_with?(".process.toml") }.sort.freeze
-  abort "frozen process inventory changed" unless PROCESS_INPUTS.length == 32
+  abort "frozen process inventory changed" unless PROCESS_INPUTS.length == 34
 
   simulation_listing, simulation_error, simulation_status = Open3.capture3(
     "git", "ls-tree", "-r", "--name-only", BASELINE,
@@ -92,7 +97,7 @@ module SwiftSpecGenerator
   )
   abort "cannot list frozen simulation inputs: #{simulation_error}" unless simulation_status.success?
   SIMULATION_INPUTS = simulation_listing.lines.map(&:strip).select { |path| path.end_with?(".sim", ".toml") }.sort.freeze
-  abort "frozen simulation inventory changed" unless SIMULATION_INPUTS.count { |path| path.end_with?(".sim") } == 20 &&
+  abort "frozen simulation inventory changed" unless SIMULATION_INPUTS.count { |path| path.end_with?(".sim") } == 26 &&
     SIMULATION_INPUTS.count { |path| path.end_with?(".toml") } == 22
 
   integrity_listing, integrity_error, integrity_status = Open3.capture3(
@@ -100,8 +105,8 @@ module SwiftSpecGenerator
   )
   abort "cannot list frozen integrity fixtures: #{integrity_error}" unless integrity_status.success?
   INTEGRITY_INPUTS = integrity_listing.lines.map(&:strip).select { |path| path.end_with?(".jed", ".json") }.sort.freeze
-  abort "frozen integrity inventory changed" unless INTEGRITY_INPUTS.count { |path| path.end_with?(".jed") } == 24 &&
-    INTEGRITY_INPUTS.count { |path| path.end_with?(".json") } == 24
+  abort "frozen integrity inventory changed" unless INTEGRITY_INPUTS.count { |path| path.end_with?(".jed") } == 37 &&
+    INTEGRITY_INPUTS.count { |path| path.end_with?(".json") } == 37
 
   module_function
 
@@ -251,6 +256,7 @@ module SwiftSpecGenerator
     supplementary = {
       "integrity" => "spec/integrity/findings.toml",
       "comparison" => "spec/types/compare.toml",
+      "layoutClasses" => "spec/types/layout_classes.toml",
       "casts" => "spec/types/casts.toml",
       "estimator" => "spec/cost/estimator.toml",
       "datetimeUnits" => "spec/types/datetime_units.toml",

@@ -29,6 +29,13 @@ SELECT * FROM json_populate_record(NULL::addr, '{"street": "X", "zip": 7}')
 X
 7
 
+# A json document's container member keeps its source text (json-table.md §2).
+query TI nosort
+SELECT * FROM json_populate_record(NULL::addr, '{"street": { "a" :  1 }, "zip": 7}')
+----
+{ "a" :  1 }
+7
+
 # _recordset: one row per array element, in order.
 query TI nosort
 SELECT * FROM jsonb_populate_recordset(NULL::addr, '[{"street": "A", "zip": 1}, {"street": "B", "zip": 2}]')

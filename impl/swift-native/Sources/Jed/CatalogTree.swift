@@ -23,6 +23,7 @@ internal enum CatalogTree {
     static let databaseKey: [UInt8] = [0]
     static let groupComposite: UInt8 = 1, groupSequence: UInt8 = 2, groupCollation: UInt8 = 3
     static let groupTable: UInt8 = 4, groupState: UInt8 = 5, groupStatistic: UInt8 = 6, groupView: UInt8 = 7
+    static let groupEnum: UInt8 = 8, groupDomain: UInt8 = 9, groupTypeDirectory: UInt8 = 10
 
     /// `group ‖ name_key`, the name as text-terminated-escape: each 00 is
     /// written 00 FF and the terminator 00 01 follows.
@@ -39,7 +40,7 @@ internal enum CatalogTree {
     /// Splits a key into its group, name and suffix; a malformed key is XX001.
     static func split(_ key: [UInt8]) throws -> (group: UInt8, name: SQLText, suffix: [UInt8]) {
         guard let group = key.first else { throw JedError.corruption("empty catalog key") }
-        guard group <= groupView else { throw JedError.corruption("unknown catalog entry group") }
+        guard group <= groupTypeDirectory else { throw JedError.corruption("unknown catalog entry group") }
         if group == 0 {
             guard key.count == 1 else { throw JedError.corruption("the catalog's database entry has a key longer than its group") }
             return (0, SQLText(validatedUTF8: []), [])
@@ -89,21 +90,26 @@ internal enum CatalogTree {
     /// Every entry of the catalog, in key order, the database entry included.
     static func entries(_ image: CatalogImage, encrypted: Bool) throws -> [CatalogTreeEntry] {
         var output = [CatalogTreeEntry(key: databaseKey, body: [])]
+        let directory = try TypeDirectory.build(image)
+        for entry in directory.entries {
+            var w = ByteWriter(); entry.encode(&w)
+            output.append(.init(key: key(groupTypeDirectory, entry.name), body: w.bytes))
+        }
         for entry in image.entries() {
             switch entry {
             case .composite(let value):
-                output.append(.init(key: key(groupComposite, value.name), body: try dropName(CatalogCodec.encode(entry, encrypted: encrypted), at: 1)))
+                output.append(.init(key: key(groupComposite, value.name), body: try dropName(CatalogCodec.encode(entry, encrypted: encrypted, directory: directory), at: 1)))
             case .sequence(let value):
-                output.append(.init(key: key(groupSequence, value.name), body: try dropName(CatalogCodec.encode(entry, encrypted: encrypted), at: 1)))
+                output.append(.init(key: key(groupSequence, value.name), body: try dropName(CatalogCodec.encode(entry, encrypted: encrypted, directory: directory), at: 1)))
             case .collation(let value):
-                let bytes = try CatalogCodec.encode(entry, encrypted: encrypted)
+                let bytes = try CatalogCodec.encode(entry, encrypted: encrypted, directory: directory)
                 output.append(.init(key: key(groupCollation, value.name), body: [bytes[1]] + (try dropName(bytes, at: 2))))
             case .table(let value):
-                let bytes = try CatalogCodec.encode(entry, encrypted: encrypted, definition: true)
+                let bytes = try CatalogCodec.encode(entry, encrypted: encrypted, definition: true, directory: directory)
                 output.append(.init(key: key(groupTable, value.name), body: try dropName(bytes, at: 1)))
                 output.append(.init(key: key(groupState, value.name), body: try stateBody(value, encrypted: encrypted)))
             case .statistic(let value):
-                let bytes = try CatalogCodec.encode(entry, encrypted: encrypted)
+                let bytes = try CatalogCodec.encode(entry, encrypted: encrypted, directory: directory)
                 let kind = bytes[1]
                 var rest = try dropName(bytes, at: 2)
                 var entryKey = key(groupStatistic, value.table)
@@ -113,7 +119,7 @@ internal enum CatalogTree {
                 else { entryKey.append(rest[0]); entryKey.append(rest[1]); rest.removeFirst(2) }
                 output.append(.init(key: entryKey, body: rest))
             case .view(let value):
-                output.append(.init(key: key(groupView, value.name), body: try dropName(CatalogCodec.encode(entry, encrypted: encrypted), at: 1)))
+                output.append(.init(key: key(groupView, value.name), body: try dropName(CatalogCodec.encode(entry, encrypted: encrypted, directory: directory), at: 1)))
             }
         }
         output.sort { $0.key.lexicographicallyPrecedes($1.key) }
@@ -130,10 +136,19 @@ internal enum CatalogTree {
         }
         func decodeOne(_ bytes: [UInt8], definition: Bool = false) throws -> CatalogEntry {
             var reader = ByteReader(bytes)
-            let value = try CatalogCodec.decode(&reader, encrypted: encrypted, definition: definition)
+            let value = try CatalogCodec.decode(&reader, encrypted: encrypted, definition: definition, directory: directory)
             guard reader.remaining == 0 else { throw JedError.corruption("catalog entry has trailing bytes") }
             return value
         }
+        // The type directory resolves first (format.md *Type directory entry*).
+        var directoryEntries: [TypeDirectory.Entry] = []
+        for entry in entries where entry.key.first == groupTypeDirectory {
+            let (_, name, _) = try split(entry.key)
+            var reader = ByteReader(entry.body)
+            directoryEntries.append(try TypeDirectory.Entry.decode(name: name, &reader))
+            guard reader.remaining == 0 else { throw JedError.corruption("type directory entry has trailing bytes") }
+        }
+        let directory = TypeDirectory(entries: directoryEntries)
         var previous: [UInt8]?
         for entry in entries {
             if let previous { guard previous.lexicographicallyPrecedes(entry.key) else { throw JedError.corruption("catalog keys out of order") } }
@@ -157,10 +172,23 @@ internal enum CatalogTree {
                 var bytes: [UInt8] = [4, kind] + named(name) + [suffix[0], suffix[1]]
                 if kind != 0 { bytes += [suffix[3], suffix[4]] }
                 output.append(try decodeOne(bytes + entry.body))
-            default: output.append(try decodeOne([5] + named(name) + entry.body))
+            case groupView: output.append(try decodeOne([5] + named(name) + entry.body))
+            case groupTypeDirectory: break
+            default: throw JedError.corruption("unknown catalog entry group")
             }
         }
         guard database else { throw JedError.corruption("the catalog tree has no database entry") }
+        var referenced = CatalogImage()
+        for entry in output {
+            switch entry {
+            case .composite(let value): referenced.composites.append(value)
+            case .table(let value): referenced.tables.append(value)
+            default: break
+            }
+        }
+        guard try TypeDirectory.build(referenced).entries.map(\.name) == directory.entries.map(\.name) else {
+            throw JedError.corruption("a type directory entry no reference uses")
+        }
         guard Set(states.keys) == Set(tableNames), states.count == tableNames.count else {
             throw JedError.corruption("a table definition and its state entry do not pair")
         }

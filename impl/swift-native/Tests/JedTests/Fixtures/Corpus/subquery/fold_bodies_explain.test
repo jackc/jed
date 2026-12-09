@@ -1,0 +1,45 @@
+# EXPLAIN ANALYZE of a derived body whose key-bound `IN (SELECT …)` folds once and runs when the body's
+# block is set up (spec/design/cost.md §3 "Subqueries"): the body's interval set reads the values, and
+# the subquery's cost lands in the body's block. The plans are jed-owned, so this file is cross-core
+# checked, not oracle-checked. Rows and costs are pinned in fold_bodies.test.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.where_eq, query.point_lookup, query.or_in_point_lookup, query.interval_set, query.subquery_in, query.derived_table, query.set_returning, query.explain, query.explain_analyze, resource.cost_metering, types.i64
+
+statement ok
+CREATE TABLE big (id i64 PRIMARY KEY, v i64)
+
+statement ok
+INSERT INTO big SELECT g, g * 10 FROM generate_series(1, 2000) AS g
+
+statement ok
+CREATE TABLE pick (k i64)
+
+statement ok
+INSERT INTO pick VALUES (7), (1500), (42), (NULL)
+
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT d.v FROM (SELECT v FROM big WHERE id IN (SELECT k FROM pick)) AS d
+----
+0
+Analyze
+cost=135 rows=3
+10
+372
+135
+1
+Subquery d
+-
+10
+372
+135
+2
+Filter
+conjuncts=1
+10
+362
+132
+3
+Scan big
+PK interval set: id; intervals=1; arrays=1; touched=2
+10
+333
+105

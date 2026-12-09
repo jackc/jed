@@ -1,0 +1,129 @@
+{
+  "fixture": "typmod_nested.jed",
+  "runs": [
+    {
+      "level": "quick",
+      "max_findings": 100,
+      "constraints": true,
+      "report": {
+        "findings": [
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "a",
+            "page": null,
+            "key": "80000002"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "a",
+            "page": null,
+            "key": "80000003"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "a",
+            "page": null,
+            "key": "80000004"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "a",
+            "page": null,
+            "key": "80000005"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "b",
+            "page": null,
+            "key": "80000002"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "b",
+            "page": null,
+            "key": "80000003"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "b",
+            "page": null,
+            "key": "80000004"
+          }
+        ],
+        "truncated": false,
+        "skipped": [],
+        "pages": 5,
+        "rows": 11
+      }
+    },
+    {
+      "level": "full",
+      "max_findings": 100,
+      "constraints": true,
+      "report": {
+        "findings": [
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "a",
+            "page": null,
+            "key": "80000002"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "a",
+            "page": null,
+            "key": "80000003"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "a",
+            "page": null,
+            "key": "80000004"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "a",
+            "page": null,
+            "key": "80000005"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "b",
+            "page": null,
+            "key": "80000002"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "b",
+            "page": null,
+            "key": "80000003"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "b",
+            "page": null,
+            "key": "80000004"
+          }
+        ],
+        "truncated": false,
+        "skipped": [],
+        "pages": 5,
+        "rows": 11
+      }
+    }
+  ]
+}

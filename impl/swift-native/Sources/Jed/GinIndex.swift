@@ -69,7 +69,7 @@ internal struct GinIndex: Sendable {
         }
         var postings: [GinPosting] = []
         for index in values.indices {
-            for term in try opclasses[index].indexTerms(values[index]) {
+            for term in try opclasses[index].postingPrefixes(values[index]) {
                 postings.append(GinPosting(term: try GinTerms.tagged(term, column: index, columnCount: values.count), storageKey: storageKey))
             }
         }

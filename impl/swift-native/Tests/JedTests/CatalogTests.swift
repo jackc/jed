@@ -102,8 +102,9 @@ final class CatalogTests: XCTestCase {
         var counts = try CatalogImage.collect(countCatalog.entries, catalogID: 1)
         XCTAssertEqual(counts.tables[0].rowCount, 25)
         counts.tables[0].root = PageReference(0)
-        var countReader = ByteReader(try CatalogCodec.encode(.table(counts.tables[0]), encrypted: false))
-        XCTAssertThrowsError(try CatalogCodec.decode(&countReader, encrypted: false)) {
+        let countDirectory = try TypeDirectory.build(counts)
+        var countReader = ByteReader(try CatalogCodec.encode(.table(counts.tables[0]), encrypted: false, directory: countDirectory))
+        XCTAssertThrowsError(try CatalogCodec.decode(&countReader, encrypted: false, directory: countDirectory)) {
             XCTAssertEqual(($0 as? JedError)?.code, "XX001")
         }
         let a = try SQLText("a"), b = try SQLText("b"), field = try SQLText("x")

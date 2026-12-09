@@ -1,0 +1,57 @@
+{
+  "fixture": "text_pk_rekeyed.jed",
+  "runs": [
+    {
+      "level": "quick",
+      "max_findings": 100,
+      "report": {
+        "findings": [
+          {
+            "kind": "row_key_not_primary_key",
+            "database": "main",
+            "object": "s",
+            "page": 3,
+            "key": "6b6579203031347e0001"
+          }
+        ],
+        "truncated": false,
+        "skipped": [],
+        "pages": 12,
+        "rows": 60
+      }
+    },
+    {
+      "level": "full",
+      "max_findings": 100,
+      "report": {
+        "findings": [
+          {
+            "kind": "row_key_not_primary_key",
+            "database": "main",
+            "object": "s",
+            "page": 3,
+            "key": "6b6579203031347e0001"
+          },
+          {
+            "kind": "index_entry_missing",
+            "database": "main",
+            "object": "s_v_idx",
+            "page": null,
+            "key": "6b6579203031347e0001"
+          },
+          {
+            "kind": "index_entry_count_mismatch",
+            "database": "main",
+            "object": "s_v_idx",
+            "page": null,
+            "key": null
+          }
+        ],
+        "truncated": false,
+        "skipped": [],
+        "pages": 12,
+        "rows": 60
+      }
+    }
+  ]
+}

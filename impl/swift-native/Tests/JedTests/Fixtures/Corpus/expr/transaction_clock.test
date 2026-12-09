@@ -1,0 +1,287 @@
+# skip: disk — a transaction spanning records cannot survive the disk-mode per-record reopen (spec/design/conformance.md §3).
+# The transaction clock (spec/design/entropy.md §1, functions.md §12): now() / current_timestamp,
+# CURRENT_DATE, LOCALTIMESTAMP / LOCALTIME, the clock-relative date literals and the one-argument
+# age(x) read ONE clock per transaction, PostgreSQL's now() = transaction_timestamp(). A transaction
+# is an explicit block (BEGIN … COMMIT / ROLLBACK) or, in autocommit, the statement's own implicit
+# transaction; savepoints do not affect it. Reads are lazy, so the transaction clock is the
+# transaction's FIRST clock read, whichever reader made it (clock_timestamp() included) — never later
+# than any clock_timestamp() or uuidv7 timestamp in the transaction. uuidv7 reads the per-statement
+# statement clock instead, so it keeps moving between the statements of a block, and its counter
+# restarts per statement. clock_timestamp() reads the source on every call.
+# Each record's `# clock:` / `# clock_advance:` directive installs that record's clock source, so a
+# record inside a block whose transaction clock is already resolved shows the earlier instant.
+# Instants: A = 1721056591872000 µs (2024-07-15 15:16:31.872 UTC), B = A + 2 days, C = A + 5 days,
+# D = A + 9 days, E = A + 12 days.
+# NOT oracle-imported: PG's wall clock differs, and PG's transaction timestamp is the block's start,
+# not its first clock read. Format: ../../../design/conformance.md.
+# requires: txn.explicit, txn.savepoint, query.select, query.select_no_from, types.timestamptz, types.timestamp, types.time, types.date, types.date_clock_literal, types.interval, types.uuid, types.boolean, types.i32, func.now, func.clock_timestamp, func.current_date, func.local_clock, func.age, func.uuid_generate, func.uuid_extract, ddl.create_table, ddl.primary_key, ddl.column_default_expr, dml.insert, dml.update, dml.returning, error.division_by_zero
+
+statement ok
+CREATE TABLE ev (id integer PRIMARY KEY, t timestamptz DEFAULT now(), d date DEFAULT CURRENT_DATE)
+
+# --- autocommit: each statement is its own transaction, so each reads its own clock -------------
+# clock: 1721056591872000
+query T nosort
+SELECT now()
+----
+2024-07-15 15:16:31.872+00
+
+# clock: 1721229391872000
+query T nosort
+SELECT now()
+----
+2024-07-17 15:16:31.872+00
+
+# --- an explicit block: the first clock read resolves the transaction clock (A) -----------------
+# BEGIN reads no clock, so its directive's instant (E) is never seen
+# clock: 1722093391872000
+statement ok
+BEGIN
+
+# clock: 1721056591872000
+query T nosort
+SELECT now()
+----
+2024-07-15 15:16:31.872+00
+
+# a later statement under a later clock (B) still sees A
+# clock: 1721229391872000
+query TT nosort
+SELECT now(), current_timestamp
+----
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+
+# every now()-family reader shares it: the date consumers see A's day, LOCALTIMESTAMP its wall clock
+# clock: 1721229391872000
+query TTTTTT nosort
+SELECT CURRENT_DATE, 'today'::date, 'tomorrow'::date, localtimestamp, localtime, current_timestamp(0)
+----
+2024-07-15
+2024-07-15
+2024-07-16
+2024-07-15 15:16:31.872
+15:16:31.872
+2024-07-15 15:16:32+00
+
+# age(x) measures from A's midnight (under B it would be 16 days)
+# clock: 1721229391872000
+query T nosort
+SELECT age(timestamp '2024-07-01')
+----
+14 days
+
+# clock_timestamp() still reads the source: B, later than the transaction clock
+# clock: 1721229391872000
+query TB nosort
+SELECT clock_timestamp(), clock_timestamp() > now()
+----
+2024-07-17 15:16:31.872+00
+true
+
+# a write in the block: the column defaults and RETURNING read the transaction clock too
+# clock: 1721229391872000
+query ITTT nosort
+INSERT INTO ev (id) VALUES (1) RETURNING id, t, d, now()
+----
+1
+2024-07-15 15:16:31.872+00
+2024-07-15
+2024-07-15 15:16:31.872+00
+
+# clock: 1721229391872000
+query IT nosort
+UPDATE ev SET t = now() WHERE id = 1 RETURNING id, t
+----
+1
+2024-07-15 15:16:31.872+00
+
+# --- savepoints do not touch it -----------------------------------------------------------------
+statement ok
+SAVEPOINT s1
+
+# clock: 1721488591872000
+query T nosort
+SELECT now()
+----
+2024-07-15 15:16:31.872+00
+
+statement ok
+ROLLBACK TO SAVEPOINT s1
+
+# clock: 1721488591872000
+query T nosort
+SELECT now()
+----
+2024-07-15 15:16:31.872+00
+
+statement ok
+RELEASE SAVEPOINT s1
+
+# --- uuidv7 reads the statement clock: a later read than A, its counter restarting per statement --
+# seed: 1
+# clock: 1721229391872000
+query TTB nosort
+SELECT uuidv7(), uuidv7(), uuid_extract_timestamp(uuidv7()) > now()
+----
+0190c144-3800-7000-910a-2dec89025cc1
+0190c144-3800-7001-beeb-8da1658eec67
+true
+
+# seed: 1
+# clock: 1721488591872000
+query TTT nosort
+SELECT uuidv7(), uuid_extract_timestamp(uuidv7()), now()
+----
+0190d0b7-4c00-7000-910a-2dec89025cc1
+2024-07-20 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+
+# clock: 1721488591872000
+statement ok
+COMMIT
+
+# the committed rows keep A
+query ITT nosort
+SELECT id, t, d FROM ev
+----
+1
+2024-07-15 15:16:31.872+00
+2024-07-15
+
+# after COMMIT the next statement is a new transaction with its own clock (C)
+# clock: 1721488591872000
+query T nosort
+SELECT now()
+----
+2024-07-20 15:16:31.872+00
+
+# --- ROLLBACK ends it too -----------------------------------------------------------------------
+statement ok
+BEGIN
+
+# clock: 1721488591872000
+query T nosort
+SELECT now()
+----
+2024-07-20 15:16:31.872+00
+
+statement ok
+ROLLBACK
+
+# clock: 1721834191872000
+query T nosort
+SELECT now()
+----
+2024-07-24 15:16:31.872+00
+
+# --- a READ ONLY block, whose first statement reads no clock: resolved by the later first read ---
+statement ok
+BEGIN READ ONLY
+
+# clock: 1721056591872000
+query I nosort
+SELECT 1
+----
+1
+
+# clock: 1721834191872000
+query T nosort
+SELECT now()
+----
+2024-07-24 15:16:31.872+00
+
+# clock: 1722093391872000
+query T nosort
+SELECT CURRENT_DATE
+----
+2024-07-24
+
+statement ok
+COMMIT
+
+# --- the first clock read is clock_timestamp(): it resolves the transaction clock ---------------
+# under an advancing clock (one step per read) both columns show the first read
+statement ok
+BEGIN
+
+# clock_advance: 1721056591872000,1000000
+query TT nosort
+SELECT clock_timestamp(), now()
+----
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+
+# the next statement: now() stays, clock_timestamp() takes a fresh read
+# clock_advance: 1721229391872000,1000000
+query TT nosort
+SELECT now(), clock_timestamp()
+----
+2024-07-15 15:16:31.872+00
+2024-07-17 15:16:31.872+00
+
+# uuidv7 and clock_timestamp() each take their own read; now() takes none
+# clock_advance: 1721229391872000,1000000
+query TTT nosort
+SELECT uuid_extract_timestamp(uuidv7()), clock_timestamp(), now()
+----
+2024-07-17 15:16:31.872+00
+2024-07-17 15:16:32.872+00
+2024-07-15 15:16:31.872+00
+
+statement ok
+COMMIT
+
+# --- the same rule in one autocommit statement ---------------------------------------------------
+# clock_timestamp()'s read resolves the transaction clock but not the statement clock, so uuidv7
+# takes the next read; the second clock_timestamp() the one after
+# clock_advance: 1721056591872000,1000000
+query TTTT nosort
+SELECT clock_timestamp(), now(), uuid_extract_timestamp(uuidv7()), clock_timestamp()
+----
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:32.872+00
+2024-07-15 15:16:33.872+00
+
+# now() and uuidv7 first in a statement share one read (the statement clock and transaction clock
+# resolve together)
+# clock_advance: 1721056591872000,1000000
+query TTT nosort
+SELECT now(), uuid_extract_timestamp(uuidv7()), clock_timestamp()
+----
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:31.872+00
+2024-07-15 15:16:32.872+00
+
+# --- a failed block: aborted statements read nothing, and the next block has a new clock -------
+statement ok
+BEGIN
+
+# clock: 1721056591872000
+query T nosort
+SELECT now()
+----
+2024-07-15 15:16:31.872+00
+
+statement error 22012
+SELECT 1 / 0
+
+# clock: 1721229391872000
+statement error 25P02
+SELECT now()
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+# clock: 1721229391872000
+query T nosort
+SELECT now()
+----
+2024-07-17 15:16:31.872+00
+
+statement ok
+COMMIT
