@@ -225,12 +225,14 @@ choosePhys t preds sh orderKeys =
         , ixName ix `notElem` [cName c | (c, _) <- base, cKind c == AkBtree]
         ]
       pipelines = sortBy (comparing (\(c, _) -> (cKind c, encode (cName c)))) (base ++ orderOnly)
-      scored = [(estCost (enEst (estimatePipeline (mk c o) sh)), mk c o) | (c, o) <- pipelines]
+      scored = [((estCost (enEst (estimatePipeline (mk c o) sh)), provablyEmpty t c), mk c o) | (c, o) <- pipelines]
       mk c o = Phys t preds (realCandidate c o) o
       realCandidate c o = case (cBound c, o) of
         (BFull, OrdIndex _ _) -> c
         _ -> c
-   in snd (foldl1 (\a b -> if fst b < fst a then b else a) scored)
+      -- on an exact cost tie a provably empty candidate wins (estimator.md §9.1)
+      better ((cb, eb), _) ((ca, ea), _) = cb < ca || (cb == ca && eb && not ea)
+   in snd (foldl1 (\a b -> if better b a then b else a) scored)
 
 -- | The selected scan estimate for a pipeline candidate.
 scanFor :: Phys -> Est

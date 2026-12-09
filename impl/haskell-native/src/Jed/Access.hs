@@ -10,6 +10,7 @@ module Jed.Access
   , Bound (..)
   , inventory
   , candidateSel
+  , provablyEmpty
   , estimateCandidates
   , scanEstimate
   , runAccess
@@ -868,6 +869,28 @@ estimateCandidates t ixPreds cands wh produces =
             fetches = if usesIndexFetch (cKind c) then scanRows else pkDescents t c s
             units = noUnits {uPage = pages, uRow = scanRows, uOps = satMulE scanRows filterNodes, uProduced = if produces then outRows else 0, uOther = ginEntries, uFetch = fetches}
       ]
+
+-- | A provably empty candidate (estimator.md §9.1): its access predicate's structural selectivity is
+-- zero, or it is a PK interval set whose plan-time readable sources build no interval. It wins an
+-- exact cost tie.
+provablyEmpty :: Table -> Candidate -> Bool
+provablyEmpty t c = case cBound c of
+  BPk eqs rng -> any eqImpossible eqs || maybe False rangeEmpty rng
+  BIndex _ eqs rng -> any eqImpossible eqs || maybe False rangeEmpty rng
+  BPkSet m specs clip -> structural m specs clip || exactEmpty (canonicalSet planMeter m specs clip) (specSources specs ++ map tSrc clip)
+  BIndexSet _ m specs clip -> structural m specs clip
+  BPkTuple tms n allFixed -> exactEmpty (pkTupleIntervals planMeter tms n allFixed) (concatMap tmSources tms)
+  _ -> False
+  where
+    rangeEmpty m = isZeroSel (rangeTermsSel (mType m) (mTerms m))
+    structural m specs clip =
+      all (\ts -> isZeroSel (rangeTermsSel (mType m) (ts ++ clip))) (estimatorSpecs specs)
+    exactEmpty act srcs
+      | all readable srcs = planTime (fromIntegral . length <$> act) == Just 0
+      | otherwise = False
+    tmSources tm = maybe [] specSources (tmSpecs tm) ++ map tSrc (tmClip tm) ++ mEqs (tmMem tm) ++ map tSrc (mTerms (tmMem tm))
+    specSources = concatMap (\sp -> case sp of Spec ts -> map tSrc ts; SpecArray a ts -> a : map tSrc ts)
+    readable e = isJust (exFolded e) || case exNode e of NParam _ _ -> True; _ -> False
 
 -- | The PK point descents a PK candidate estimates (estimator.md §8.1): one per whole-key point
 -- interval, none into a one-leaf tree.
