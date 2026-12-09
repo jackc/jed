@@ -1,6 +1,6 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: proposed (2026-12-09); D4 decided 2026-12-09, the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
+> **Status: proposed (2026-12-09); D3 revised, D4 and D5 decided 2026-12-09, the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
 > Nothing here is built. The contract docs describe what the cores do today; §7's steps would
 > change them, each in the same change as its code.
 >
@@ -283,7 +283,8 @@ so.
    lifting today's `0A000`. M, a format change.
 2. **`EXCLUDE` with a host operator** persists the operator's identity instead of a built-in
    strategy byte. M, a format change.
-3. **Built-in functions stay unrecorded** (§4 D5). No format change.
+3. **Built-in functions stay unrecorded** (§4 D5, decided): no dependency is recorded under the
+   reserved component. No format change.
 
 ### 3.8 Consistency fixes, independent of everything else
 
@@ -329,9 +330,16 @@ marked; D4 is decided, the rest are not.
   place**, a breaking change to the host API in all three cores, rather than gaining a second form
   beside the old one: jed is in development and does not yet keep backward compatibility of its
   host API (CLAUDE.md §10).
-- **D5. Built-in versioning.** *Recommended: unversioned.* Built-ins keep the reserved component and
-  stay versioned by `format_version` (compatibility.md's per-function semantic version stays an
-  unratified proposal); no dependency entries for built-ins, no format change.
+- **D5. Built-in versioning — decided 2026-12-09: unversioned.** The rule is stated by component,
+  not by origin: a dependency is recorded for every registration outside the reserved empty
+  component, and the reserved component's version is the format version. Built-ins register under
+  it, so they record no dependency entries and change only with `format_version`'s exact-version
+  policy; preloaded types keep the directory entry format.md already writes (component `""`,
+  version 1). No format change. Per-built-in semantic versions (compatibility.md's proposal) are
+  revisited only together with its requirements manifest and graded verdict
+  ([compatibility.md §6–§7](compatibility.md)), the only policy under which they would
+  let a file outlive a built-in's change; they would also need versions for the engine kernels of
+  D3.
 - **D6. Role types.** *Recommended: preloaded by role.* The types the grammar and engine name
   (`boolean` for `WHERE`, the integer of `LIMIT`, `text`, the literal types) are registered by
   `registerBuiltins` like any other, but no host registration may stand in for one
