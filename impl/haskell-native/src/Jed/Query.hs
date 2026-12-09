@@ -2549,7 +2549,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
         (Just jc, _) -> if chPkOrdered jc then Just False else Nothing
         (_, Just ph) -> case phOrder ph of
           OrdPk rv -> Just rv
-          OrdIndex _ -> Just False
+          OrdIndex _ _ -> Just False
           OrdNone -> Nothing
         _ -> if distinctOn then Nothing else pkOrderElided rel (selOrder sel) orderSyntax
       reverseScan = elided == Just True

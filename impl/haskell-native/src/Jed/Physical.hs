@@ -48,7 +48,7 @@ import Jed.Types
 import Jed.Utf8 (encode)
 import Jed.Value
 
-data OrderChoice = OrdNone | OrdPk Bool | OrdIndex Index
+data OrderChoice = OrdNone | OrdPk Bool | OrdIndex Index Bool -- ^ the index, walked backward (indexes.md §11.1)
 
 data Phys = Phys
   { phTable :: Table
@@ -151,19 +151,27 @@ pkOrder t keys
     pk = tblPrimaryKey t
     (_, rev, _) = head keys
 
--- | Every B-tree whose column keys are exactly the ORDER BY keys, in name order.
-indexOrders :: Table -> [(Index, Maybe Expression)] -> Maybe Expression -> [OrderKey] -> [Index]
+-- | Every B-tree whose column keys serve the ORDER BY keys, in name order: each element matched
+-- (forward) or each inverted (backward, indexes.md §11.1), then any further keys a leading prefix of
+-- the PK columns, each ASC.
+indexOrders :: Table -> [(Index, Maybe Expression)] -> Maybe Expression -> [OrderKey] -> [(Index, Bool)]
 indexOrders t preds wh keys
   | not (pkFixedWidth t) = []
   | otherwise =
-      sortBy (comparing (encode . ixName))
-        [ ix
+      sortBy (comparing (encode . ixName . fst))
+        [ (ix, backward)
         | (ix, p) <- preds
         , ixKind ix == 0
         , maybe True (\pe -> maybe False (\w -> all (\x -> any (structEq x) (conjunctsOf w)) (conjunctsOf pe)) wh) p
         , all ((>= 0) . ikColumn) (ixKeys ix)
-        , length (ixKeys ix) == length keys
-        , and [ikColumn k == c && ikDesc k == d && ikNullsFirst k == nf | (k, (c, d, nf)) <- zip (ixKeys ix) keys]
+        , length keys >= length (ixKeys ix)
+        , let (heads, tailKeys) = splitAt (length (ixKeys ix)) keys
+              forward = and [ikColumn k == c && ikDesc k == d && ikNullsFirst k == nf | (k, (c, d, nf)) <- zip (ixKeys ix) heads]
+              inverted = and [ikColumn k == c && ikDesc k /= d && ikNullsFirst k /= nf | (k, (c, d, nf)) <- zip (ixKeys ix) heads]
+              backward = not forward
+        , forward || inverted
+        , length tailKeys <= length (tblPrimaryKey t)
+        , and [c == pc && not d | ((c, d, _), pc) <- zip tailKeys (tblPrimaryKey t)]
         ]
 
 orderElided :: OrderChoice -> Bool
@@ -178,7 +186,7 @@ physStreaming ph sh
   | shOrderCount sh == 0 = isJust (shLimit sh) && not (shDistinct sh)
   | otherwise = case phOrder ph of
       OrdPk _ -> cKind (phCand ph) `elem` [AkFull, AkPk, AkPkSet, AkGin, AkGist]
-      OrdIndex ix -> cKind (phCand ph) /= AkFull && candidateIndexName (phCand ph) == Just (ixName ix)
+      OrdIndex ix _ -> cKind (phCand ph) /= AkFull && candidateIndexName (phCand ph) == Just (ixName ix)
       OrdNone -> False
 
 topK :: Phys -> Shape -> Maybe Int64
@@ -205,21 +213,21 @@ choosePhys t preds sh orderKeys =
           else []
       withOrder c
         | candidateHasStorageOrder c = maybe OrdNone OrdPk pkOk
-        | otherwise = case [ix | ix <- ixOrders, Just (ixName ix) == candidateIndexName c] of
-            (ix : _) -> OrdIndex ix
+        | otherwise = case [o | o@(ix, _) <- ixOrders, Just (ixName ix) == candidateIndexName c] of
+            ((ix, b) : _) -> OrdIndex ix b
             [] -> OrdNone
       base = [(c, withOrder c) | c <- cands]
       orderOnly =
-        [ (Candidate AkBtree (ixName ix) BFull False 0, OrdIndex ix)
+        [ (Candidate AkBtree (ixName ix) BFull False 0, OrdIndex ix b)
         | isJust (shLimit sh)
-        , ix <- ixOrders
+        , (ix, b) <- ixOrders
         , ixName ix `notElem` [cName c | (c, _) <- base, cKind c == AkBtree]
         ]
       pipelines = sortBy (comparing (\(c, _) -> (cKind c, encode (cName c)))) (base ++ orderOnly)
       scored = [(estCost (enEst (estimatePipeline (mk c o) sh)), mk c o) | (c, o) <- pipelines]
       mk c o = Phys t preds (realCandidate c o) o
       realCandidate c o = case (cBound c, o) of
-        (BFull, OrdIndex _) -> c
+        (BFull, OrdIndex _ _) -> c
         _ -> c
    in snd (foldl1 (\a b -> if fst b < fst a then b else a) scored)
 
@@ -229,7 +237,7 @@ scanFor ph =
   let t = phTable ph
       est = scanEstimate t (phPreds ph) (phCand ph)
    in case (phOrder ph, cBound (phCand ph)) of
-        (OrdIndex ix, BFull) ->
+        (OrdIndex ix _, BFull) ->
           let u = eUnits est
            in est {eUnits = u {uPage = satAddE (fromIntegral (scanPageCount (ixTree ix))) (satMulE (eRows est) (fromIntegral (treeHeight (tblRows t)))), uFetch = eRows est}}
         _ -> est
@@ -247,7 +255,7 @@ estimatePipeline ph sh =
       scan0 = if contradiction then emptyEst else scanFor ph
       streaming = isJust (shLimit sh) && not (shDistinct sh) && isNothing (shDistinctOn sh) && (physStreaming ph sh || isIndexOrder)
       isIndexOrder = case phOrder ph of
-        OrdIndex _ -> True
+        OrdIndex _ _ -> True
         _ -> False
       scan =
         if streaming
@@ -269,12 +277,12 @@ estimatePipeline ph sh =
             pages
               | cap == old = uPage u
               | cKind (phCand ph) `elem` [AkBtree, AkGin, AkGist, AkIndexSet] && not (isFullBound (phCand ph)) = uPage u - min (uPage u) (satMulE delta height)
-              | OrdIndex ix <- phOrder ph, isFullBound (phCand ph) = satAddE (clampPages cap (fromIntegral (scanPageCount (ixTree ix))) (fromIntegral (treeHeight (ixTree ix)))) (satMulE cap height)
+              | OrdIndex ix _ <- phOrder ph, isFullBound (phCand ph) = satAddE (clampPages cap (fromIntegral (scanPageCount (ixTree ix))) (fromIntegral (treeHeight (ixTree ix)))) (satMulE cap height)
               | otherwise = min (uPage u) (clampPages cap (fromIntegral (scanPageCount (tblRows t))) height)
             -- a streaming prefix fetches only the rows it reads (estimator.md §7)
             fetches
               | cKind (phCand ph) `elem` [AkBtree, AkGin, AkGist, AkIndexSet, AkPkSet] && not (isFullBound (phCand ph)) = min cap (uFetch u)
-              | OrdIndex _ <- phOrder ph, isFullBound (phCand ph) = cap
+              | OrdIndex _ _ <- phOrder ph, isFullBound (phCand ph) = cap
               | otherwise = uFetch u
          in if cap == old then e else e {eRows = cap, eUnits = u {uRow = cap, uPage = pages, uFetch = fetches}}
       isFullBound c = case cBound c of
@@ -283,7 +291,7 @@ estimatePipeline ph sh =
       orderNote = case phOrder ph of
         OrdPk False -> "; ordered: pk ordered"
         OrdPk True -> "; ordered: pk ordered (reverse)"
-        OrdIndex ix -> "; ordered: index order: " ++ ixName ix
+        OrdIndex ix b -> "; ordered: index order: " ++ ixName ix ++ (if b then " (reverse)" else "")
         OrdNone -> ""
       scanDetail = candidateDetail (phCand ph) ++ (if shTouched sh > 0 then "; touched=" ++ show (shTouched sh) else "") ++ orderNote
       scanNode = leafNode ("Scan " ++ displayName (tblName t)) scanDetail scan
@@ -379,7 +387,7 @@ pipelineAbove fromNode0 sh elided topk contradiction =
 -- | Charge only the streaming scan's up-front block (a LIMIT 0 window).
 physStart :: Phys -> Meter -> IO ()
 physStart ph m = case (phOrder ph, cBound (phCand ph)) of
-  (OrdIndex ix, BFull) -> chargeN m (fromIntegral (scanPageCount (ixTree ix)) * costPageRead) >> guard m
+  (OrdIndex ix _, BFull) -> chargeN m (fromIntegral (scanPageCount (ixTree ix)) * costPageRead) >> guard m
   _ -> accessBlockOnly m (phTable ph) (phCand ph)
 
 -- | Run the selected access path, feeding decoded rows (storage_row_read per row) to the sink.
@@ -393,11 +401,15 @@ physSource ph lazy decode m sink = do
         sink vals
       rev = case phOrder ph of
         OrdPk r -> r
+        OrdIndex _ b -> b
+        _ -> False
+      backIndex = case phOrder ph of
+        OrdIndex _ b -> b
         _ -> False
   case (phOrder ph, cBound (phCand ph)) of
-    (OrdIndex ix, BFull) -> walkIndex m t ix deliver
+    (OrdIndex ix b, BFull) -> walkIndex m t ix b deliver
     _
-      | lazy -> streamAccess m t (phCand ph) rev deliver
+      | lazy || backIndex -> streamAccess m t (phCand ph) rev deliver
       | otherwise -> do
           es <- runAccess m t (phCand ph)
           let go [] = pure ()

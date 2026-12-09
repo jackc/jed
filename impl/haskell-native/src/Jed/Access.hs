@@ -34,7 +34,7 @@ import Jed.Zone (utcZone)
 import Control.Monad.State.Strict (State, evalState, get, put)
 import qualified Data.ByteString as B
 import Data.Int (Int64)
-import Data.List (sortBy)
+import Data.List (groupBy, sortBy)
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Ord (comparing)
 import Jed.Catalog
@@ -1342,10 +1342,10 @@ streamAccess m t c rev sink = case cBound c of
           Just i | not (intervalEmpty i) -> do
             let (lo, hi) = boundOf i
             block (rangePageCount (ixTree ix) lo hi)
-            _ <- fetchEach ix (treeRange (ixTree ix) lo hi)
+            _ <- fetchEach ix (ixOrient ix (treeRange (ixTree ix) lo hi))
             pure ()
           _ -> pure ()
-  BIndexScan ix -> walkIndex m t ix sink
+  BIndexScan ix -> walkIndex m t ix rev sink
   BGist ix strat ct q -> gistGather m t ix strat ct q >>= streamGathered
   BGin ix arms -> ginGather m ix arms >>= streamGathered
   BIndexSet ix mem specs clip -> do
@@ -1354,18 +1354,18 @@ streamAccess m t c rev sink = case cBound c of
         go (iv : rest) = do
           let (lo, hi) = boundOf iv
           block (rangePageCount (ixTree ix) lo hi)
-          more <- fetchEach ix (treeRange (ixTree ix) lo hi)
+          more <- fetchEach ix (ixOrient ix (treeRange (ixTree ix) lo hi))
           if more then go rest else pure ()
-    go ivs >> pure ()
+    go (orient ivs) >> pure ()
   BIndexTuple ix tms fixed -> do
     ivs <- indexTupleIntervals m tms fixed
     let go [] = pure ()
         go (iv : rest) = do
           let (lo, hi) = boundOf iv
           block (rangePageCount (ixTree ix) lo hi)
-          more <- fetchEach ix (treeRange (ixTree ix) lo hi)
+          more <- fetchEach ix (ixOrient ix (treeRange (ixTree ix) lo hi))
           if more then go rest else pure ()
-    go ivs >> pure ()
+    go (orient ivs) >> pure ()
   BPkTuple tms n fixed -> pkTupleIntervals m tms n fixed >>= streamPk
   BPkSet mem specs clip -> canonicalSet m mem specs clip >>= streamPk
   _ -> do
@@ -1399,6 +1399,7 @@ streamAccess m t c rev sink = case cBound c of
                   if continue then go ks else pure ()
         go keys
     orient xs = if rev then reverse xs else xs
+    ixOrient ix es = if rev then backwardGroups ix es else es
     block n = do
       chargeN m (fromIntegral n * costPageRead)
       guard m
@@ -1451,8 +1452,8 @@ accessBlockOnly m t c = case cBound c of
       _ -> pure ()
 
 -- | A whole-index walk in key order with lazy point fetches (the order-only top-N walk).
-walkIndex :: Meter -> Table -> Index -> (Entry -> IO Bool) -> IO ()
-walkIndex m t ix sink = do
+walkIndex :: Meter -> Table -> Index -> Bool -> (Entry -> IO Bool) -> IO ()
+walkIndex m t ix backward sink = do
   chargeN m (fromIntegral (scanPageCount (ixTree ix)) * costPageRead)
   guard m
   let go [] = pure ()
@@ -1465,7 +1466,15 @@ walkIndex m t ix sink = do
           Just row -> do
             continue <- sink row
             if continue then go es else pure ()
-  go (treeEntries (ixTree ix))
+  go ((if backward then backwardGroups ix else id) (treeEntries (ixTree ix)))
+
+-- | Index entries walked backward over tie groups and forward within each (indexes.md §11.1): a
+-- group is a run of entries whose key bytes before the storage-key suffix are equal.
+backwardGroups :: Index -> [Entry] -> [Entry]
+backwardGroups ix es = concat (reverse (groupBy sameGroup es))
+  where
+    prefix e = let k = eKey e in B.take (B.length k - B.length (storageKeyOf ix k)) k
+    sameGroup a b = prefix a == prefix b
 
 indexEntryStorageKey :: Index -> B.ByteString -> B.ByteString
 indexEntryStorageKey = storageKeyOf
