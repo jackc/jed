@@ -10,6 +10,26 @@ final class ExplainExpression {
     private final CostMeter meter;
     ExplainExpression(List<ScalarPlan.Binding> bindings, ScalarPlan.Resolver resolver, CostMeter meter) { this.bindings = bindings; this.resolver = resolver; this.meter = meter; }
     String list(List<SqlParser.Expr> expressions) { return expressions.stream().map(this::print).collect(Collectors.joining(", ")); }
+    /** TRUE / FALSE for a constant condition that decides its arm (NULL counts as FALSE); null otherwise. */
+    private static Boolean constantCondition(SqlParser.Expr condition) {
+        if (condition instanceof SqlParser.StoredValue stored) {
+            if (stored.value().isNull()) return Boolean.FALSE;
+            return stored.value().type() == SqlType.BOOLEAN ? stored.value().asBoolean() : null;
+        }
+        if (condition instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD)
+            return switch (literal.text()) { case "true" -> Boolean.TRUE; case "false", "null" -> Boolean.FALSE; default -> null; };
+        return null;
+    }
+    /** TRUE for a constant NULL, FALSE for a non-NULL constant, null for a non-constant. */
+    private static Boolean constantNull(SqlParser.Expr argument) {
+        if (argument instanceof SqlParser.StoredValue stored) return ConstantFolding.domain(stored.value()) ? stored.value().isNull() : null;
+        if (argument instanceof SqlParser.Literal literal) return switch (literal.kind()) {
+            case INTEGER, DECIMAL, STRING -> Boolean.FALSE;
+            case WORD -> literal.text().equals("null") ? Boolean.TRUE : literal.text().equals("true") || literal.text().equals("false") ? Boolean.FALSE : null;
+            default -> null;
+        };
+        return null;
+    }
     static String quote(String text) { return "'" + text.replace("\\", "\\\\").replace("'", "''") + "'"; }
     String print(SqlParser.Expr expression) {
         expression = DefaultExpression.unwrap(expression);
@@ -83,6 +103,18 @@ final class ExplainExpression {
             for (int i = 0; i < types.length; i++) args.add(typed(normalized.args().get(i), types[i]));
             return call.name() + "(" + String.join(", ", args) + ")";
         }
+        if (expression instanceof SqlParser.Call call && call.name().equals("coalesce") && !call.star() && call.filter() == null) {
+            java.util.List<SqlParser.Expr> kept = new java.util.ArrayList<>();
+            for (SqlParser.Expr argument : call.args()) {
+                Boolean isNull = constantNull(argument);
+                if (isNull == Boolean.TRUE) continue;
+                kept.add(argument);
+                if (isNull == Boolean.FALSE) break;
+            }
+            if (kept.isEmpty()) return "NULL";
+            if (kept.size() == 1) return print(kept.getFirst());
+            return "coalesce(" + list(kept) + ")";
+        }
         if (expression instanceof SqlParser.Call call) {
             call = NamedFunctions.normalize(call);
             return (call.name().equals("substring") ? "substr" : call.name().equals("position") ? "strpos" : call.name()) + "(" + (call.distinct() ? "distinct " : "") + (call.star() ? "*" : list(call.args())) + ")";
@@ -91,13 +123,23 @@ final class ExplainExpression {
         if (expression instanceof SqlParser.ArrayConstructor array && array.query() == null) return "array[" + list(array.values()) + "]";
         if (expression instanceof SqlParser.RowConstructor row) return "row(" + list(row.values()) + ")";
         if (expression instanceof SqlParser.Conditional conditional) {
-            StringBuilder text = new StringBuilder("(case");
+            // The plan prunes constant arms (planner.md §3.7); EXPLAIN shows the pruned CASE.
+            SqlParser.Expr otherwise = conditional.otherwise();
+            java.util.List<SqlParser.Expr> conditions = new java.util.ArrayList<>(), results = new java.util.ArrayList<>();
             for (int i = 0; i < conditional.conditions().size(); i++) {
-                String condition = print(conditional.conditions().get(i));
-                if (conditional.input() != null) condition = "(" + print(conditional.input()) + " = " + condition + ")";
-                text.append(" when ").append(condition).append(" then ").append(print(conditional.results().get(i)));
+                Boolean decided = conditional.input() == null ? constantCondition(conditional.conditions().get(i)) : null;
+                if (decided == Boolean.FALSE) continue;
+                if (decided == Boolean.TRUE) { otherwise = conditional.results().get(i); break; }
+                conditions.add(conditional.conditions().get(i)); results.add(conditional.results().get(i));
             }
-            text.append(" else ").append(conditional.otherwise() == null ? "NULL" : print(conditional.otherwise()));
+            if (conditions.isEmpty()) return otherwise == null ? "NULL" : print(otherwise);
+            StringBuilder text = new StringBuilder("(case");
+            for (int i = 0; i < conditions.size(); i++) {
+                String condition = print(conditions.get(i));
+                if (conditional.input() != null) condition = "(" + print(conditional.input()) + " = " + condition + ")";
+                text.append(" when ").append(condition).append(" then ").append(print(results.get(i)));
+            }
+            text.append(" else ").append(otherwise == null ? "NULL" : print(otherwise));
             return text.append(" end)").toString();
         }
         if (expression instanceof SqlParser.In in) {

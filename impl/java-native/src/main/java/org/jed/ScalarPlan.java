@@ -923,6 +923,28 @@ final class ScalarPlan implements QueryPlan {
                 return winner;
             });
         }
+        /** 1 when arm i's condition is a constant TRUE (a match), 0 a constant FALSE or NULL, -1 otherwise. */
+        private int decidedArm(SqlParser.Conditional syntax, int i, Expression input, Expression condition) {
+            if (meter() == null || !foldedSyntax(syntax.conditions().get(i)) || syntax.input() != null && !foldedSyntax(syntax.input())) return -1;
+            try {
+                CostMeter scratch = CostMeter.folding(meter(), ConstantFolding.LIMIT);
+                SqlValue value = condition.run(scratch);
+                if (input == null) return value.isNull() ? 0 : value.asBoolean() ? 1 : 0;
+                SqlValue subject = input.run(scratch);
+                if (scratch.ceilingReached()) return -1;
+                return value.isNull() || subject.isNull() ? 0 : compare(subject, value, scratch) == 0 ? 1 : 0;
+            } catch (RuntimeException failure) { return -1; }
+        }
+        /** A constant of the fold domain as written: a literal, or a value plan-time folding produced. */
+        static boolean foldedSyntax(SqlParser.Expr syntax) {
+            if (syntax instanceof SqlParser.Collate collate) return foldedSyntax(collate.value());
+            if (syntax instanceof SqlParser.StoredValue stored) return ConstantFolding.domain(stored.value());
+            return syntax instanceof SqlParser.Literal literal && switch (literal.kind()) {
+                case INTEGER, DECIMAL, STRING -> true;
+                case WORD -> literal.text().equals("true") || literal.text().equals("false") || literal.text().equals("null");
+                default -> false;
+            };
+        }
         private Expression conditional(SqlParser.Conditional syntax, SqlType context) {
             Expression input = syntax.input() == null ? null : resolve(syntax.input(), null);
             List<Expression> conditions = new ArrayList<>(), results = new ArrayList<>();
@@ -946,16 +968,39 @@ final class ScalarPlan implements QueryPlan {
                 case TEXT -> SqlType.TEXT; case DECIMAL -> SqlType.DECIMAL; case TIMESTAMP -> SqlType.TIMESTAMP; case TIMESTAMPTZ -> SqlType.TIMESTAMPTZ; case INTERVAL -> SqlType.INTERVAL; default -> selected;
             };
             SqlType type = selected;
+            // Arm pruning (planner.md §3.7): a constant FALSE / NULL condition drops its arm, the first
+            // constant TRUE one ends the CASE; a CASE left with no arm is its ELSE. A decimal CASE stays.
+            if (type.kind() != SqlType.Kind.DECIMAL) {
+                List<Integer> kept = new ArrayList<>(); Expression chosen = otherwise; boolean pruned = false;
+                for (int i = 0; i < conditions.size(); i++) {
+                    int decided = decidedArm(syntax, i, input, conditions.get(i));
+                    if (decided == 0) { pruned = true; continue; }
+                    if (decided == 1) { chosen = results.get(i); pruned = true; break; }
+                    kept.add(i);
+                }
+                if (pruned) {
+                    Expression fallback = chosen;
+                    if (kept.isEmpty()) {
+                        if (fallback == null) return new Expression(type, ignored -> SqlValue.nullValue(type), true);
+                        return new Expression(type, meter -> SqlCasts.cast(fallback.run(meter), type), fallback.constant());
+                    }
+                    List<Expression> keptConditions = new ArrayList<>(), keptResults = new ArrayList<>();
+                    for (int i : kept) { keptConditions.add(conditions.get(i)); keptResults.add(results.get(i)); }
+                    conditions = keptConditions; results = keptResults; otherwise = fallback;
+                }
+            }
+            List<Expression> finalConditions = conditions, finalResults = results; Expression finalOtherwise = otherwise;
             return new Expression(type, meter -> {
+                List<Expression> conditions1 = finalConditions, results1 = finalResults; Expression otherwise1 = finalOtherwise;
                 meter.operation();
                 SqlValue subject = input == null ? null : input.run(meter);
-                for (int i = 0; i < conditions.size(); i++) {
-                    SqlValue condition = conditions.get(i).run(meter);
-                    if (input != null) { meter.operation(); if (input.type == SqlType.F32 && conditions.get(i).type == SqlType.F64) meter.operation(); }
+                for (int i = 0; i < conditions1.size(); i++) {
+                    SqlValue condition = conditions1.get(i).run(meter);
+                    if (input != null) { meter.operation(); if (input.type == SqlType.F32 && conditions1.get(i).type == SqlType.F64) meter.operation(); }
                     boolean matches = input == null ? !condition.isNull() && condition.asBoolean() : !condition.isNull() && !subject.isNull() && compare(subject, condition, meter) == 0;
-                    if (matches) return SqlCasts.cast(results.get(i).run(meter), type);
+                    if (matches) return SqlCasts.cast(results1.get(i).run(meter), type);
                 }
-                return SqlCasts.cast(otherwise.run(meter), type);
+                return otherwise1 == null ? SqlValue.nullValue(type) : SqlCasts.cast(otherwise1.run(meter), type);
             });
         }
 
@@ -1007,6 +1052,25 @@ final class ScalarPlan implements QueryPlan {
                 }
                 for (SqlParser.Expr arg : syntax.args()) args.add(resolve(arg, unknown(arg) ? type : null));
                 SqlType resultType = type == null ? SqlType.TEXT : type;
+                // Argument pruning (planner.md §3.7): a constant NULL drops out, the first non-NULL
+                // constant ends the list; one argument left is that argument, none is NULL.
+                if (resultType.kind() != SqlType.Kind.DECIMAL && meter() != null) {
+                    List<Expression> kept = new ArrayList<>(); boolean pruned = false;
+                    for (int i = 0; i < args.size(); i++) {
+                        SqlParser.Expr arg = syntax.args().get(i);
+                        if (foldedSyntax(arg)) {
+                            boolean isNull;
+                            try { isNull = args.get(i).run(CostMeter.folding(meter(), ConstantFolding.LIMIT)).isNull(); } catch (RuntimeException failure) { kept.add(args.get(i)); continue; }
+                            if (isNull) { pruned = true; continue; }
+                            kept.add(args.get(i)); if (i < args.size() - 1) pruned = true;
+                            break;
+                        }
+                        kept.add(args.get(i));
+                    }
+                    if (kept.isEmpty()) return new Expression(resultType, ignored -> SqlValue.nullValue(resultType), true);
+                    if (kept.size() == 1) { Expression only = kept.getFirst(); return new Expression(resultType, meter -> SqlCasts.cast(only.run(meter), resultType), only.constant()); }
+                    if (pruned) { args.clear(); args.addAll(kept); }
+                }
                 return new Expression(resultType, meter -> {
                     meter.operation();
                     for (Expression arg : args) { SqlValue value = arg.run(meter); if (!value.isNull()) return SqlCasts.cast(value, resultType); }
