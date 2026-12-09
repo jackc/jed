@@ -56,6 +56,8 @@ module JedNative
     end
 
     def context_assignable?(expression, target)
+      # A folded slot is assignable exactly as it was written (planner.md §3.7).
+      expression = expression.extra[:folded_from] while expression.kind == :literal && expression.extra.is_a?(Hash) && expression.extra[:folded_from]
       source = Types.normalize(expression.type)
       return true if source == target || source == 'unknown'
       return true if source == 'jsonb' && target == 'json'

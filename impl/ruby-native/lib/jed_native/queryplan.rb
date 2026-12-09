@@ -458,6 +458,8 @@ module JedNative
       own + (expression.args || []).sum { |argument| expression_work(argument) }
     end
 
+    PLAN_ARRAY_OPERATORS = { "@>" => "contains", "<@" => "contained_by", "&&" => "overlaps" }.freeze
+
     def plan_expression(expression)
       args = expression.args || []
       case expression.kind
@@ -470,7 +472,12 @@ module JedNative
       when :column then "##{expression.value}"
       when :param then "$#{expression.value + 1}"
       when :outer then "outer(#{Array(expression.value).join(',')})"
-      when :binary, :json_operator then "(#{plan_expression(args[0])} #{expression.value} #{plan_expression(args[1])})"
+      when :binary, :json_operator
+        # Array containment renders as its catalog function (contains / contained_by / overlaps).
+        if expression.kind == :binary && (name = PLAN_ARRAY_OPERATORS[expression.value]) && args.any? { |argument| argument.type.to_s.end_with?('[]') }
+          return "#{name}(#{plan_expression(args[0])}, #{plan_expression(args[1])})"
+        end
+        "(#{plan_expression(args[0])} #{expression.value} #{plan_expression(args[1])})"
       when :unary
         %w[is\ null is\ not\ null is\ true is\ false is\ unknown].include?(expression.value) ? "(#{plan_expression(args[0])} #{expression.value})" : "(#{expression.value} #{plan_expression(args[0])})"
       when :cast then "cast(#{plan_expression(args[0])} as #{expression.type})"

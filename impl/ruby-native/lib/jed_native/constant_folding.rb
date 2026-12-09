@@ -219,7 +219,7 @@ module JedNative
       return nil unless fold_value?(value, expression.type)
       return nil if expression.kind == :call && fold_safe_function?(expression) &&
                     LogicalMemory.payload(value, expression.type) > FOLD_MAX_CALL_BYTES
-      Expression.new(kind: :literal, type: expression.type, value: value, extra: { folded: true })
+      Expression.new(kind: :literal, type: expression.type, value: value, extra: { folded: true, folded_from: expression })
     rescue StandardError
       nil
     ensure
