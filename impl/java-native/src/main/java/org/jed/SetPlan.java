@@ -65,7 +65,7 @@ final class SetPlan implements QueryPlan {
     private List<SqlValue> convert(Row row, CostMeter meter, List<ScalarPlan.Expression> adapted) {
         List<SqlValue> values = new ArrayList<>();
         for (int c = 0; c < types.size(); c++) {
-            SqlValue value = c < adapted.size() && adapted.get(c) != null ? adapted.get(c).run(meter) : SqlCasts.cast(row.get(c), types.get(c)); values.add(value);
+            SqlValue value = c < adapted.size() && adapted.get(c) != null ? adapted.get(c).run(meter) : SqlCasts.unified(row.get(c), types.get(c), meter); values.add(value);
             if (!(operation.equals("union") && all)) meter.charge(MemoryAccount.payload(value) * Costs.HASH_KEY);
         }
         meter.guard(); return values;

@@ -401,7 +401,7 @@ final class QueryEnvironment implements AutoCloseable {
                 else if (left.type().kind() == SqlType.Kind.RECORD) {
                     SqlValue equal = CompositeValues.sqlCompare("=", left, right, meter);
                     if (equal.isNull()) unknown = true; else if (equal.asBoolean()) match = true;
-                } else if (ScalarPlan.compare(left, right, meter) == 0) match = true;
+                } else if (ScalarPlan.compare(left, right, left.type().kind() == SqlType.Kind.HOST ? null : meter) == 0) match = true;
             }
         }
         return match ? SqlValue.ofBoolean(!negated) : unknown ? SqlValue.nullValue(SqlType.BOOLEAN) : SqlValue.ofBoolean(negated);

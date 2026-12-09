@@ -112,8 +112,12 @@ final class HostCasts {
         return explicit ? SqlCasts.cast(result, target, meter) : SqlCasts.assign(result, target, meter);
     }
 
+    /** A registered cast's call node: constant folding reads its function's volatility. */
+    record CastEval(HostRegistry.Cast cast, ScalarPlan.Expression operand, SqlType target, boolean explicit) implements ScalarPlan.Eval {
+        @Override public SqlValue run(CostMeter meter) { return apply(cast, operand.run(meter), target, explicit, meter); }
+    }
     static ScalarPlan.Expression call(ScalarPlan.Expression operand, HostRegistry.Cast cast, SqlType target, boolean explicit) {
-        return new ScalarPlan.Expression(target, meter -> apply(cast, operand.run(meter), target, explicit, meter));
+        return new ScalarPlan.Expression(target, new CastEval(cast, operand, target, explicit));
     }
     static ScalarPlan.Expression arrayCast(ScalarPlan.Expression operand, HostRegistry.Cast cast, SqlType target) {
         return new ScalarPlan.Expression(target, meter -> convertArray(operand.run(meter), cast, target, true, meter));

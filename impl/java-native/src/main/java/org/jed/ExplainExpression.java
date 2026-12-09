@@ -31,6 +31,14 @@ final class ExplainExpression {
         return null;
     }
     static String quote(String text) { return "'" + text.replace("\\", "\\\\").replace("'", "''") + "'"; }
+    /** A key bound's constant operand: a value of a type with no plain rendering (a host type) is {@code <value>}. */
+    String bound(SqlParser.Expr expression, Engine.Table table, String key) {
+        SqlType type = null;
+        for (Engine.Column column : table.columns()) if (column.name().equals(key)) type = column.type();
+        SqlParser.Expr bare = DefaultExpression.unwrap(expression);
+        if (type != null && type.kind() == SqlType.Kind.HOST && (bare instanceof SqlParser.Literal || bare instanceof SqlParser.StoredValue || bare instanceof SqlParser.Cast cast && (cast.value() instanceof SqlParser.Literal || cast.value() instanceof SqlParser.StoredValue))) return "<value>";
+        return print(expression);
+    }
     String print(SqlParser.Expr expression) {
         expression = DefaultExpression.unwrap(expression);
         if (expression instanceof SqlParser.Literal literal) return switch (literal.kind()) {
@@ -59,6 +67,12 @@ final class ExplainExpression {
         }
         if (expression instanceof SqlParser.Binary binary) {
             String left = print(binary.left()), right = print(binary.right());
+            if (HostOperators.registered(binary.op(), resolver)) {
+                // A host operator is a call of its function; the plan prints it by its symbol.
+                ScalarPlan.Expression resolved = null;
+                try { resolved = meter.unmetered(() -> resolver.resolve(binary, null)); } catch (SqlException ignored) { }
+                if (resolved != null && resolved.eval() instanceof HostFunctions.Call) return binary.op() + "(" + left + ", " + right + ")";
+            }
             if (binary.op().equals("||")) {
                 SqlType a = resolver.resolve(binary.left(), null).type(), b = resolver.resolve(binary.right(), null).type();
                 if (a.kind() == SqlType.Kind.TEXT && b.kind() != SqlType.Kind.TEXT) right = "cast(" + right + " as text)";

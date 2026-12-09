@@ -907,7 +907,7 @@ final class ScalarPlan implements QueryPlan {
                 return new Expression(SqlType.BOOLEAN, meter -> {
                     meter.operation(); SqlValue x = left.run(meter), y = right.run(meter);
                     if (op.equals("is distinct from") || op.equals("is not distinct from")) {
-                        boolean equal = x.isNull() && y.isNull() || !x.isNull() && !y.isNull() && compare(x, y, meter) == 0;
+                        boolean equal = x.isNull() && y.isNull() || !x.isNull() && !y.isNull() && compare(x, y, x.type().kind() == SqlType.Kind.HOST ? null : meter) == 0;
                         return SqlValue.ofBoolean(op.equals("is not distinct from") == equal);
                     }
                     if (x.isNull() || y.isNull()) return SqlValue.nullValue(SqlType.BOOLEAN);
@@ -972,7 +972,7 @@ final class ScalarPlan implements QueryPlan {
             Expression left = a, right = b;
             return new Expression(result, meter -> {
                 meter.operation(); SqlValue x = left.run(meter), y = right.run(meter);
-                return !x.isNull() && !y.isNull() && compare(x, y, meter) == 0 ? SqlValue.nullValue(result) : SqlCasts.cast(x, result);
+                return !x.isNull() && !y.isNull() && compare(x, y, meter) == 0 ? SqlValue.nullValue(result) : SqlCasts.unified(x, result, meter);
             });
         }
         private Expression extrema(SqlParser.Extrema syntax) {
@@ -997,7 +997,7 @@ final class ScalarPlan implements QueryPlan {
                 meter.operation(); SqlValue winner = SqlValue.nullValue(result);
                 for (Expression arg : args) {
                     SqlValue value = arg.run(meter); if (value.isNull()) continue;
-                    value = SqlCasts.cast(value, result);
+                    value = SqlCasts.unified(value, result, meter);
                     if (winner.isNull()) winner = value;
                     else { int order = CollationDerivation.compare(value, winner, meter, collation); if (syntax.kind().equals("greatest") ? order > 0 : order < 0) winner = value; }
                 }
@@ -1072,7 +1072,7 @@ final class ScalarPlan implements QueryPlan {
                     Expression fallback = chosen;
                     if (kept.isEmpty()) {
                         if (fallback == null) return new Expression(type, ignored -> SqlValue.nullValue(type), true);
-                        return new Expression(type, meter -> SqlCasts.cast(fallback.run(meter), type), fallback.constant());
+                        return new Expression(type, meter -> SqlCasts.unified(fallback.run(meter), type, meter), fallback.constant());
                     }
                     List<Expression> keptConditions = new ArrayList<>(), keptResults = new ArrayList<>();
                     for (int i : kept) { keptConditions.add(conditions.get(i)); keptResults.add(results.get(i)); }
@@ -1088,9 +1088,9 @@ final class ScalarPlan implements QueryPlan {
                     SqlValue condition = conditions1.get(i).run(meter);
                     if (input != null) { meter.operation(); if (input.type == SqlType.F32 && conditions1.get(i).type == SqlType.F64) meter.operation(); }
                     boolean matches = input == null ? !condition.isNull() && condition.asBoolean() : !condition.isNull() && !subject.isNull() && compare(subject, condition, meter) == 0;
-                    if (matches) return SqlCasts.cast(results1.get(i).run(meter), type);
+                    if (matches) return SqlCasts.unified(results1.get(i).run(meter), type, meter);
                 }
-                return otherwise1 == null ? SqlValue.nullValue(type) : SqlCasts.cast(otherwise1.run(meter), type);
+                return otherwise1 == null ? SqlValue.nullValue(type) : SqlCasts.unified(otherwise1.run(meter), type, meter);
             });
         }
 
@@ -1167,12 +1167,12 @@ final class ScalarPlan implements QueryPlan {
                         kept.add(args.get(i));
                     }
                     if (kept.isEmpty()) return new Expression(resultType, ignored -> SqlValue.nullValue(resultType), true);
-                    if (kept.size() == 1) { Expression only = kept.getFirst(); return new Expression(resultType, meter -> SqlCasts.cast(only.run(meter), resultType), only.constant()); }
+                    if (kept.size() == 1) { Expression only = kept.getFirst(); return new Expression(resultType, meter -> SqlCasts.unified(only.run(meter), resultType, meter), only.constant()); }
                     if (pruned) { args.clear(); args.addAll(kept); }
                 }
                 return new Expression(resultType, meter -> {
                     meter.operation();
-                    for (Expression arg : args) { SqlValue value = arg.run(meter); if (!value.isNull()) return SqlCasts.cast(value, resultType); }
+                    for (Expression arg : args) { SqlValue value = arg.run(meter); if (!value.isNull()) return SqlCasts.unified(value, resultType, meter); }
                     return SqlValue.nullValue(resultType);
                 });
             }

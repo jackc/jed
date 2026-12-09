@@ -57,7 +57,7 @@ final class TableExplanation {
                         if (original instanceof SqlParser.Binary equal && equal.op().equals("=") && equal.left() instanceof SqlParser.Name name && name.parts().getLast().equals(key)) authored.add(equal);
                     }
                     if (authored.isEmpty()) authored.add(binary);
-                    for (SqlParser.Binary bound : authored) parts.add(key + " " + bound.op() + " " + (outer(bound.right(), names, alias) ? "outer" : bound.right() instanceof SqlParser.Literal literal && literal.text().equals("null") ? "<value>" : printer.print(bound.right())));
+                    for (SqlParser.Binary bound : authored) parts.add(key + " " + bound.op() + " " + (outer(bound.right(), names, alias) ? "outer" : bound.right() instanceof SqlParser.Literal literal && literal.text().equals("null") ? "<value>" : printer.bound(bound.right(), table, key)));
                 }
                 detail = "PK bound: " + String.join(" and ", parts); scanRows = primary.rows(); pages = primary.pages(); incumbent = primary.cost(); bounded = true; rank = 0; pointFetches = primary.fetches();
             }

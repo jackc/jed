@@ -21,6 +21,10 @@ public final class SqlCasts {
     public static SqlValue cast(SqlValue source, SqlType target) {
         return cast(source, target, null);
     }
+    /** A value converted to a unified result type: a host conversion is a charged cast call (host-types.md §5.3). */
+    static SqlValue unified(SqlValue source, SqlType target, CostMeter meter) {
+        return source.type().containsHost() || target.containsHost() ? cast(source, target, meter) : cast(source, target);
+    }
     static SqlValue cast(SqlValue source, SqlType target, CostMeter meter) {
         SqlType from = source.type();
         if (target.kind() == SqlType.Kind.RANGE && !from.equals(target) && from != SqlType.UNKNOWN) throw new SqlException("0A000", "runtime range casts are not supported");

@@ -1001,7 +1001,7 @@ final class AggregatePlan implements QueryPlan {
                 }
                 case "min", "max" -> {
                     // A text or bytea fold comparison is metered as GREATEST/LEAST meter theirs (cost.md "Aggregate folds").
-                    CostMeter charged = value.type().kind() == SqlType.Kind.TEXT || value.type().kind() == SqlType.Kind.BYTEA ? meter : null;
+                    CostMeter charged = value.type().kind() == SqlType.Kind.TEXT || value.type().kind() == SqlType.Kind.BYTEA || value.type().kind() == SqlType.Kind.HOST ? meter : null;
                     if (extremum == null) extremum = value;
                     else { int order = CollationDerivation.compare(value, extremum, charged, meter.environment().collation(fold.input.collation().require())); if (fold.name.equals("min") ? order < 0 : order > 0) extremum = value; }
                 }

@@ -438,7 +438,10 @@ final class ConstantFolding {
         return result == null ? values : result;
     }
 
-    private static boolean admitted(SqlParser.Expr expression) {
+    private boolean admitted(SqlParser.Expr expression) {
+        // planner.md §3.7: immutable host functions and operators fold too; evaluate() checks the volatility.
+        if (expression instanceof SqlParser.Call call && plainCall(call) && environment.resolver().hostFunctions().stream().anyMatch(f -> f.name().equals(call.name()))) return true;
+        if (expression instanceof SqlParser.Binary binary && HostOperators.registered(binary.op(), environment.resolver())) return true;
         return switch (expression) {
             case SqlParser.Unary unary -> UNARY.contains(unary.op());
             case SqlParser.Binary binary -> BINARY.contains(binary.op()) || LIKE.contains(binary.op());
@@ -507,6 +510,8 @@ final class ConstantFolding {
                     || cast.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING && clockWord(literal.text()))) return null;
             }
             ScalarPlan.Expression resolved = base.unmetered(() -> environment.resolver().resolve(expression, null));
+            if (resolved.eval() instanceof HostFunctions.Call host && host.function.volatility() != HostFunction.Volatility.IMMUTABLE) return null;
+            if (resolved.eval() instanceof HostCasts.CastEval cast && cast.cast().function().volatility() != HostFunction.Volatility.IMMUTABLE) return null;
             // Array casts never fold: to an array type, or from one.
             if (expression instanceof SqlParser.Cast cast && (resolved.type().kind() == SqlType.Kind.ARRAY
                 || cast.value() instanceof SqlParser.StoredValue operand && operand.value().type().kind() == SqlType.Kind.ARRAY)) return null;
@@ -563,7 +568,7 @@ final class ConstantFolding {
     }
     private static boolean scalar(SqlType type) {
         return switch (type.kind()) {
-            case I16, I32, I64, DECIMAL, F32, F64, BOOLEAN, TEXT, BYTEA, UUID, DATE, TIMESTAMP, INTERVAL, UNKNOWN -> true;
+            case I16, I32, I64, DECIMAL, F32, F64, BOOLEAN, TEXT, BYTEA, UUID, DATE, TIMESTAMP, INTERVAL, UNKNOWN, HOST -> true;
             default -> false;
         };
     }

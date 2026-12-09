@@ -2413,7 +2413,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                     List<ScalarPlan.Expression> expressions = rows.get(index++);
                     meter.charge(Costs.ROW_PRODUCED); meter.guard();
                     List<SqlValue> result = new ArrayList<>();
-                    for (int c = 0; c < width; c++) result.add(SqlCasts.cast(expressions.get(c).run(meter), types.get(c)));
+                    for (int c = 0; c < width; c++) result.add(SqlCasts.unified(expressions.get(c).run(meter), types.get(c), meter));
                     return new Row(names, result);
                 }
                 return null;

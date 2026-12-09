@@ -33,7 +33,7 @@ final class TableRelation implements RelationPlan {
                 List<String> parts = new ArrayList<>();
                 for (SqlParser.Expr term : FilterRules.terms(candidate.predicate())) {
                     var bound = (SqlParser.Binary)term;
-                    parts.add(((SqlParser.Name)bound.left()).parts().getLast() + " " + bound.op() + " " + printer.print(bound.right()));
+                    parts.add(((SqlParser.Name)bound.left()).parts().getLast() + " " + bound.op() + " " + printer.bound(bound.right(), table, ((SqlParser.Name)bound.left()).parts().getLast()));
                 }
                 yield "PK bound: " + String.join(" and ", parts);
             }
@@ -248,7 +248,7 @@ final class TableRelation implements RelationPlan {
                 for (SqlParser.Expr term : FilterRules.terms(selected.predicate())) {
                     SqlParser.Binary bound = (SqlParser.Binary)term;
                     boolean sibling = bound.right() instanceof SqlParser.Name name && !FilterRules.belongs(name, bindings);
-                    parts.add(((SqlParser.Name)bound.left()).parts().getLast() + " " + bound.op() + " " + (sibling ? "join" : printer.print(bound.right())));
+                    parts.add(((SqlParser.Name)bound.left()).parts().getLast() + " " + bound.op() + " " + (sibling ? "join" : printer.bound(bound.right(), table, ((SqlParser.Name)bound.left()).parts().getLast())));
                 }
                 detail += String.join(" and ", parts);
             } else if (candidate.index() == null) detail += candidate.keys().stream().map(key -> key + " = join").collect(java.util.stream.Collectors.joining(" and "));
