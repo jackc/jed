@@ -1331,6 +1331,16 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         return snapshot.putSequence(Sequences.definition(name, previous, command.options(), environment.resolver()));
     }
     private Snapshot dropSequence(SqlParser.DropSequence command, Snapshot snapshot) {
+        // PostgreSQL's order (sequences.md §12.3): every name resolves first, then an identity column's
+        // sequence is refused (even under CASCADE) before any other name's dependency.
+        if (!command.ifExists()) for (SqlParser.Name syntax : command.names()) if (!snapshot.sequences().containsKey(name(syntax))) throw new SqlException("42P01", "sequence does not exist: " + name(syntax));
+        for (SqlParser.Name syntax : command.names()) {
+            Sequence sequence = snapshot.sequences().get(name(syntax));
+            if (sequence == null || sequence.owner() == null) continue;
+            Table owner = snapshot.tables().get(sequence.owner());
+            if (owner != null && sequence.ownerColumn() < owner.columns().size() && owner.columns().get(sequence.ownerColumn()).identity() != 0)
+                throw new SqlException("2BP01", "cannot drop sequence " + name(syntax) + " because column " + owner.columns().get(sequence.ownerColumn()).name() + " of table " + owner.name() + " requires it");
+        }
         for (SqlParser.Name syntax : command.names()) {
             String name = name(syntax); Sequence sequence = snapshot.sequences().get(name);
             if (sequence == null) { if (!command.ifExists()) throw new SqlException("42P01", "sequence does not exist: " + name); continue; }
