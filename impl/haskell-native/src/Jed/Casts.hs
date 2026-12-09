@@ -202,7 +202,8 @@ hostCastValue :: Maybe Meter -> Value -> SqlType -> IO Value
 hostCastValue meter source target
   | isNull source = pure (nullOf target)
   | from == target = pure source
-  | Just c <- meter >>= \m -> hostCastBetween (envHost (mEnv m)) from target =
+  -- text takes the output function: concatenation and containers render by it (host-types.md §5.1)
+  | Just c <- meter >>= \m -> hostCastBetween (envHost (mEnv m)) from target, isHost target =
       either (\(cd, msg) -> throwIO (sqlError cd msg)) pure (hfKernel (hcFunc c) [source])
   -- a registered implicit cast between host types, through its body conversion (no registry needed)
   | Just h <- hostInfo from, Just conv <- lookup (typeName target) (hiImplicitTo h), DBytes b <- vDatum source =

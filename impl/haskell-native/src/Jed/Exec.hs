@@ -36,6 +36,8 @@ import Jed.Gist
 import qualified Data.Set as S
 import Jed.Gen.Costs
 import Jed.Meter
+import Jed.Env (envHost)
+import Jed.Host (hostTypeNamed)
 import Jed.Query
 import Jed.Resolve
 import Jed.Gen.Scalars (scalarFacts)
@@ -182,6 +184,14 @@ executeStatement pages committed tx hooksFor meter stmt args = case stmt of
       SDropView names ifExists cascade -> do
         mapM_ (checkQualifier base) names
         (,) noRows <$> dropViews base (map last names) ifExists cascade
+      -- a host type's name belongs to the environment (host-types.md §2)
+      SCreateType qn _ | hostNamed (qcMeter ctx) (last qn) -> throwIO (sqlError "42710" ("type \"" ++ last qn ++ "\" already exists"))
+      SCreateEnum qn _ | hostNamed (qcMeter ctx) (last qn) -> throwIO (sqlError "42710" ("type \"" ++ last qn ++ "\" already exists"))
+      SCreateDomain qn _ _ _ | hostNamed (qcMeter ctx) (last qn) -> throwIO (sqlError "42710" ("type \"" ++ last qn ++ "\" already exists"))
+      SDropType names _ _ | (n : _) <- filter (hostNamed (qcMeter ctx)) (map last names) -> throwIO (sqlError "2BP01" ("cannot drop type " ++ n ++ " because it is required by the database system"))
+      SDropDomain names _ _ | (n : _) <- filter (hostNamed (qcMeter ctx)) (map last names) -> throwIO (sqlError "42809" ("\"" ++ n ++ "\" is not a domain"))
+      SAlterTypeAddValue qn _ _ _ | hostNamed (qcMeter ctx) (last qn) -> throwIO (sqlError "42809" ("\"" ++ last qn ++ "\" is not an enum"))
+      SAlterDomain qn _ | hostNamed (qcMeter ctx) (last qn) -> throwIO (sqlError "42809" ("\"" ++ last qn ++ "\" is not a domain"))
       SCreateType qn fields -> (,) noRows <$> createType ctx base (last qn) fields
       SCreateEnum qn _ | Just _ <- attachedOf base qn -> throwIO (featureNotSupported "a type in an attached database is not supported")
       SCreateEnum qn labels -> (,) noRows <$> createEnum base (last qn) labels
@@ -3399,6 +3409,9 @@ generatedColumn ctx tname genNames cols (d, c) = case cdGenerated d of
           else throwIO e
       immutableCheck r "expression" ex `catch` \(e :: SqlError) ->
         if errCode e == "42P17" then throwIO (sqlError "42P17" "generation expression is not immutable") else throwIO e
+      -- a host function: virtual is PostgreSQL's user-defined-function rule, stored a follow-on (§2.3 steps 5, 6)
+      hosts <- readIORef (rHostCalls r)
+      when (hosts > 0) $ throwIO (featureNotSupported (if virtual then "generation expression uses user-defined function" else "a host function in a column generation expression is not supported yet"))
       -- a virtual expression may not use a user-defined type (§2.3 step 5)
       let castsUserType = any (\k -> exprNamesType k ex) (M.keys (snTypes (qcSnapshot ctx)))
       when (virtual && (castsUserType || any (\n -> maybe False (usesUserDefinedType . colType) (lookupCol n)) (columnNamesIn ex))) $
@@ -4658,6 +4671,8 @@ domainCheckText ctx base e0 = do
   r <- newResolver [] [binding [] "value" (stripDomain base)] frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
   ce <- resolve r e (Just tBool)
   when (exType ce /= tBool) $ throwIO (typeMismatch "argument of CHECK must be type boolean")
+  hosts <- readIORef (rHostCalls r)
+  when (hosts > 0) $ throwIO (featureNotSupported "a host function in a domain check is not supported")
   pure txt
 
 -- | A domain DEFAULT validated as a column expression default (domain.md §1); its source text.
@@ -4666,6 +4681,8 @@ domainDefaultText ctx base e = do
   frame <- newFrame
   r <- newResolver [] [] frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
   _ <- columnDefault r e (stripDomain base)
+  hosts <- readIORef (rHostCalls r)
+  when (hosts > 0) $ throwIO (featureNotSupported "a host function in a domain default is not supported")
   pure (case e of Stored s _ -> s; _ -> "")
 
 createDomain :: QCtx -> Snapshot -> Name -> TypeName -> [Maybe Name] -> [Constraint] -> IO Snapshot
@@ -5007,3 +5024,7 @@ typeNameText tn =
   tnName tn
     ++ (if tnPrecision tn >= 0 then " ( " ++ show (tnPrecision tn) ++ (if tnScale tn > 0 || (tnScale tn == 0 && tnName tn `elem` ["numeric", "decimal"] && False) then " , " ++ show (tnScale tn) else if tnScale tn /= 0 && tnScale tn /= -1 then " , " ++ show (tnScale tn) else "") ++ " )" else "")
     ++ concat (replicate (tnDims tn) " [ ]")
+
+-- | A name the environment's host registry holds as a type (host-types.md §2).
+hostNamed :: Meter -> Name -> Bool
+hostNamed m n = isJust (hostTypeNamed (envHost (mEnv m)) n)

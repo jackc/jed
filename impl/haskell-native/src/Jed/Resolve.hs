@@ -91,9 +91,11 @@ newResolver args bs frame outer hooks meter = do
   oref <- newIORef False
   fold <- newIORef False
   frames <- newIORef []
+  hc <- newIORef 0
   pure
     Resolver
-      { rArgs = args
+      { rHostCalls = hc
+      , rArgs = args
       , rBindings = bs
       , rFrame = frame
       , rOuter = outer
@@ -1600,7 +1602,11 @@ nullIf r [first, second] = do
   throwR (requireComparable (exType x))
   throwR (requireComparable (exType y))
   _ <- throwR (collComparison (exColl x) (exColl y) >>= collRequire)
-  let rt = if isInteger (exType x) && tKind (exType y) == KDecimal then tDecimal else exType x
+  let rt
+        | isInteger (exType x) && tKind (exType y) == KDecimal = tDecimal
+        -- a host pair takes the common type (host-types.md §5.3)
+        | isHost (exType x) && isHost (exType y), Right t <- common (exType x) (exType y) = t
+        | otherwise = exType x
   -- an admitted node so an index on NULLIF(…) matches it structurally (indexes.md §5.1)
   pure . (\e -> e {exNode = NAdmitted "nullif" [x, y]}) . mkExpr rt $ \m -> do
     operation m
@@ -2048,7 +2054,7 @@ hostRegistry r = maybe emptyRegistry (envHost . mEnv) (rMeter r)
 -- | A host function call node (extensibility.md §4.2): it charges the declared cost and guards,
 -- evaluates every argument, yields NULL for a NULL one, then runs the kernel.
 hostCall :: Resolver -> HostFunc -> [Expression] -> IO Expression
-hostCall r f args = foldWith r (mkExpr (hfResult f) run) {exNode = NCall ("host:" ++ hfName f) args}
+hostCall r f args = modifyIORef' (rHostCalls r) (+ 1) >> foldWith r (mkExpr (hfResult f) run) {exNode = NCall ("host:" ++ hfName f) args}
   where
     run m = do
       chargeN m (fromIntegral (hfCost f))
