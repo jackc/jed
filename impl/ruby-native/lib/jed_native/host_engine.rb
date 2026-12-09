@@ -275,6 +275,8 @@ module JedNative
     end
 
     def persist = with_host_registry { super }
+    # A cursor types its statement before it runs (cursors.rb): that typing sees the registry too.
+    def cursor_metadata(statement) = with_host_registry { super }
     def to_image = with_host_registry { super }
 
     def validate_type(type, modifier = nil)
@@ -544,6 +546,11 @@ module JedNative
         bind_host_result(expression.value, super)
       when :host_typmod
         host_apply_typmod(evaluate(expression.args[0], row, group), expression.value, expression.extra[:typmod], true)
+      when :cast
+        return super unless expression.extra[:host_output]
+        # anynonarray || text renders the host value through its output, not a registered cast.
+        value = evaluate(expression.args[0], row, group)
+        value.is_a?(HostValue) ? value.to_s : super
       when :binary
         if HOST_VARLEN_COMPARISONS.include?(expression.value) && expression.args.any? { |arg| host_scalar_type?(arg.type) }
           charge
@@ -965,7 +972,7 @@ module JedNative
     def host_text_concatenation(left, right)
       [left, right].map do |operand|
         next operand unless host_type?(operand.type)
-        Expression.new(kind: :cast, type: 'text', args: [operand], extra: { kind: :cast, type: 'text' })
+        Expression.new(kind: :cast, type: 'text', args: [operand], extra: { kind: :cast, type: 'text', host_output: true })
       end
     end
 
@@ -1743,6 +1750,12 @@ module JedNative
   # Statement typing (the metadata pass) of host constructs reads the compiled expression's type, and
   # a bare string literal beside an adopting type is read as that type (host-types.md §5.3).
   module HostBindings
+    # Binding a cursor's parameters converts text through host inputs: the engine's registry is current.
+    def bind(params)
+      return super unless @engine.respond_to?(:with_host_registry)
+      @engine.with_host_registry { super }
+    end
+
     def resolve_expression(node, scope, wanted = nil)
       return super unless node.is_a?(Hash)
       return Types.normalize(node[:type]) if node[:kind] == :cast && node[:adopted_literal]
@@ -1846,6 +1859,40 @@ module JedNative
       end
     end
 
+    # NULLIF's bare string literal beside a host operand reads as the operand's type (host-types.md §5).
+    def function(node, scope, wanted)
+      if node[:name] == 'nullif' && node[:args].is_a?(Array) && node[:args].length == 2 &&
+         node[:args].any? { |arg| @engine.untyped_string_node?(arg) }
+        types = node[:args].map { |arg| @engine.untyped_string_node?(arg) || @engine.null_node?(arg) ? nil : expression(arg, scope) }
+        adopted = types.compact.find { |type| @engine.literal_adopting?(type) }
+        if adopted
+          args = node[:args].map do |arg|
+            @engine.untyped_string_node?(arg) ? { kind: :cast, expr: arg, type: adopted, type_mod: nil, adopted_literal: true } : arg
+          end
+          return super(node.merge(args: args), scope, wanted)
+        end
+      end
+      begin
+        super
+      rescue Error => error
+        # A built-in call retries a host argument through its implicit cast to a built-in type, as
+        # compilation does (host-types.md §6.2).
+        raise unless error.sqlstate == '42883' && node[:args].is_a?(Array) && !node[:over]
+        implicit = @engine.host_registry.casts.values.select { |cast| cast.context == :implicit && @engine.host_type?(cast.source) && !@engine.host_type?(cast.target) }
+        raise if implicit.empty?
+        converted = false
+        args = node[:args].map do |arg|
+          next arg unless arg.is_a?(Hash) && !%i[param literal].include?(arg[:kind])
+          cast = implicit.find { |candidate| candidate.source == expression(arg, scope).to_s }
+          next arg unless cast
+          converted = true
+          { kind: :cast, expr: arg, type: cast.target, type_mod: nil }
+        end
+        raise unless converted
+        super(node.merge(args: args), scope, wanted)
+      end
+    end
+
     def unify(nodes, scope, wanted = nil)
       if nodes.any? { |node| @engine.untyped_string_node?(node) }
         types = nodes.map { |node| @engine.untyped_string_node?(node) || @engine.null_node?(node) ? nil : expression(node, scope) }
@@ -1856,6 +1903,11 @@ module JedNative
             { kind: :cast, expr: node, type: adopted, type_mod: nil, adopted_literal: true }
           end
         end
+      end
+      # A wanted type (an enclosing cast's) does not join a host input's common type.
+      if wanted && !@engine.host_involved?(wanted.to_s) &&
+         nodes.any? { |node| !@engine.untyped_string_node?(node) && !@engine.null_node?(node) && @engine.host_involved?(expression(node, scope).to_s) }
+        wanted = nil
       end
       super(nodes, scope, wanted)
     end
