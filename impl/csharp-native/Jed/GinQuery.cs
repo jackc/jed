@@ -68,7 +68,10 @@ internal static class GinQuery
         { (operand, query) = (query, operand); operation = operation == "@>" ? "<@" : "@>"; }
         operand = Column(operand);
         if (operand.Op != "column" || operand.Slot != column) return false;
-        if (query.ParameterUnbound)
+        // A plan-time shape over an unknown value (a parameter or a marked subquery slot) is unbound.
+        static bool Unknown(Resolved value) => value.ParameterUnbound ||
+            value.Op is "array" or "cast" or "promote" && value.Args.Any(Unknown) && value.Args.All(arg => arg.Op == "constant" || Unknown(arg));
+        if (Unknown(query))
         {
             if (type.Kind == SqlKind.Array && operation is "@>" or "<@" or "&&" or "=" or "member" || type == SqlType.Jsonb && operation is "@>" or "?" or "?|" or "?&" or "@?" or "@@")
             { result = new(operation is not ("&&" or "?|" or "<@"), [], [], Unbound: true); return true; }

@@ -77,12 +77,13 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
         {
             var unknown = access.Predicate.Args.Any(arg => arg.ParameterUnbound);
             var rows = !unknown && (access.Query.IsNull || access.Strategy == 0 && access.Query.Type.Kind == SqlKind.Range && access.Query.AsRange().IsEmpty)
-                ? 0 : access.Strategy != 1 ? Estimate.Fraction(table.RowCount, "matching") : Estimate.Rows(table, storage.Catalog, access.Predicate);
-            // The shared structural estimator uses table shape for GiST;
+                ? 0 : Estimate.Fraction(table.RowCount, access.Strategy != 1 ? "matching" : "equality");
+            // estimator.md §7: scalar GiST = is the structural equality class, range strategies
+            // matching; the shared structural estimator uses table shape for GiST;
             // resident opclass nodes are execution facts, not planning inputs.
             var height = tree.Height;
             var nodeCount = tree.NodeCount;
-            var pages = rows == 0 ? 0 : Math.Clamp(access.Strategy != 1 ? Estimate.Fraction(nodeCount, "matching") : Estimate.Rows(table, storage.Catalog, access.Predicate, nodeCount), height, nodeCount);
+            var pages = rows == 0 ? 0 : Math.Clamp(Estimate.Fraction(nodeCount, access.Strategy != 1 ? "matching" : "equality"), height, nodeCount);
             var descents = pages;
             var cost = Estimate.Add(Estimate.Add(pages, descents), Estimate.Multiply(rows, Estimate.Add(tree.Height + 1L + Costs.IndexFetch, filter is null ? 0 : PredicatePlan.Nodes(filter))));
             yield return new(AccessKind.Gist, rows, pages, descents, cost, access.Predicate, access.Index, Gist: access);

@@ -248,8 +248,9 @@ internal static partial class StatementExecution
                     if (changedColumn.DefaultExpression is { } defaultText)
                     {
                         _ = StoredExpression(defaultText);
-                        var castText = "CAST ( " + defaultText + " AS " + action.Name + " )";
-                        changedColumn = WithDefault(changedColumn, Parser.ParseExpression(castText), castText, meter, pending.Catalog);
+                        // alter.md §2.4: the converted default is stored canonically.
+                        var (castExpression, castText) = Parser.CanonicalExpression("CAST ( " + defaultText + " AS " + action.Name + " )");
+                        changedColumn = WithDefault(changedColumn, castExpression, castText, meter, pending.Catalog);
                     }
                     columns[ordinal] = changedColumn; table = table with { Columns = columns };
                     values[ordinal] = values[ordinal] with { Cast = type }; rewrite = true; break;

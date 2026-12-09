@@ -206,6 +206,19 @@ internal static partial class StatementExecution
     }
     private static StatementResult DropSequence(PendingDatabase pending, DropSequenceSyntax drop, Meter meter)
     {
+        // sequences.md §13: every name resolves first; an identity column's sequence is internal
+        // to it, so it is 2BP01 under RESTRICT, CASCADE and IF EXISTS alike, before anything else.
+        var found = new List<CatalogSequence>();
+        foreach (var name in drop.Names)
+        {
+            var sequence = (pending.Catalog.Sequences ?? []).FirstOrDefault(sequence => sequence.Name == name);
+            if (sequence is null) { if (drop.IfExists) continue; throw new SqlException(SqlStates.UndefinedTable, "sequence does not exist"); }
+            found.Add(sequence);
+        }
+        foreach (var sequence in found)
+            if (sequence.OwnerTable is { } owner && pending.Catalog.Tables.FirstOrDefault(table => table.Name == owner) is { } table &&
+                sequence.OwnerColumn < table.Columns.Length && table.Columns[sequence.OwnerColumn].Identity)
+                throw new SqlException(SqlStates.DependentObjectsStillExist, $"cannot drop sequence {sequence.Name} because column {table.Columns[sequence.OwnerColumn].Name} of table {owner} requires it");
         foreach (var name in drop.Names)
         {
             var sequence = (pending.Catalog.Sequences ?? []).FirstOrDefault(sequence => sequence.Name == name);

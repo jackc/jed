@@ -70,7 +70,7 @@ internal static class DomainExecution
             InsertSyntax value => value with { Table = Name(value.Table) }, UpdateSyntax value => value with { Table = Name(value.Table) }, DeleteSyntax value => value with { Table = Name(value.Table) }, MergeSyntax value => value with { Table = Name(value.Table) },
             CreateTableSyntax value => value with { Name = Name(value.Name), Constraints = value.Constraints?.Select(Constraint).ToArray() },
             CreateTableAsSyntax value => value with { Name = Name(value.Name) }, DropTableSyntax value => value with { Name = Name(value.Name) }, DropTablesSyntax value => value with { Names = value.Names.Select(Name).ToArray() },
-            CreateIndexSyntax value => value with { Table = Name(value.Table), Name = value.Name is null ? null : Name(value.Name) }, DropIndexSyntax value => value with { Name = Name(value.Name) },
+            CreateIndexSyntax value => value with { Table = Name(value.Table), Name = value.Name is null ? null : Name(value.Name), Attached = domain is not ("main" or "temp") }, DropIndexSyntax value => value with { Name = Name(value.Name) },
             AlterTableSyntax value => Alter(value), AlterBatchSyntax value => value with { Actions = value.Actions.Select(Alter).ToArray() },
             CreateViewSyntax value => value with { Name = Name(value.Name) }, AlterViewSyntax value => value with { Name = Name(value.Name) }, DropViewSyntax value => value with { Names = value.Names.Select(Name).ToArray() },
             RefreshMatviewSyntax value => value with { Name = Name(value.Name) },

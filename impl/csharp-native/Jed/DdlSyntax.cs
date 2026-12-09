@@ -19,7 +19,11 @@ internal sealed record ConstraintSyntax(string Kind, string? Name, string[] Colu
 internal sealed record ExclusionSyntax(string Method, Expression[] Elements, string[] Operators, Expression? Predicate, string? PredicateText);
 internal sealed record IndexKeySyntax(Expression Expression, string Text, byte Options, bool Ordered = false);
 internal sealed record CreateIndexSyntax(string? Name, string Table, IndexKeySyntax[] Keys, bool Unique, bool IfNotExists,
-    string Method, Expression? Predicate = null, string? PredicateText = null) : StatementSyntax;
+    string Method, Expression? Predicate = null, string? PredicateText = null) : StatementSyntax
+{
+    // attached-databases.md §3: an attachment's index names are its own namespace.
+    internal bool Attached { get; init; }
+}
 internal sealed record DropIndexSyntax(string Name, bool IfExists, bool Cascade) : StatementSyntax;
 internal sealed record AlterBatchSyntax(AlterTableSyntax[] Actions) : StatementSyntax;
 internal sealed record AlterTableSyntax(string Table, string Operation, string? Column = null, string? Name = null,
@@ -33,6 +37,13 @@ internal sealed partial class Parser
         var parser = new Parser(text); var expression = parser.Expr();
         if (parser.token.Kind != TokenKind.End) throw Errors.Syntax("unexpected token after expression");
         return expression;
+    }
+    // format.md "Check-expression text": the canonical token rendering of a stored expression.
+    internal static (Expression Expression, string Text) CanonicalExpression(string text)
+    {
+        var parser = new Parser(text); var captured = parser.CapturedExpression();
+        if (parser.token.Kind != TokenKind.End) throw Errors.Syntax("unexpected token after expression");
+        return captured;
     }
     private (Expression Expression, string Text) CapturedExpression()
     {

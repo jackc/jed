@@ -22,7 +22,8 @@ internal static class PredicatePlan
     private static bool Correlated(Resolved expression) => expression.Subquery?.IsCorrelated == true || expression.Args.Any(Correlated);
     internal static long Nodes(Resolved expression)
     {
-        var local = expression.Op is "column" or "outer" or "constant" or "promote" ? 0L : 1;
+        // A marked subquery slot (PlanTransform.Marked) is still the subquery's read.
+        var local = expression.Op is "column" or "outer" or "promote" || expression.Op == "constant" && expression.Text != "marked" ? 0L : 1;
         if (expression.HostFunction is { } host) local = host.Cost;
         if (expression.Op == "not" && expression.Text == "predicate") local = 0;
         if (expression.Op == "in_list") local = 2L * (expression.Args.Length - 1) - 1;

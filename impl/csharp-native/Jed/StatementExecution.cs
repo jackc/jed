@@ -328,7 +328,15 @@ internal static partial class StatementExecution
         var storage = new QueryStorage(database, pending.Before, readState, readState.Catalog);
         var planningDomain = readState.Catalog.Scope?.Items.FirstOrDefault(domain => ReferenceEquals(domain.Database, database));
         var planningTable = planningDomain is { Name: not ("main" or "temp") } ? table with { Domain = planningDomain } : table;
-        var access = AccessPlan.Select(planningTable, scanTree, filter is null ? null : PlanTransform.InitialValues(filter), storage, meter);
+        // estimator.md §9.3: an unrun uncorrelated subquery is a marked constant operand while the
+        // access path is chosen; a bound that uses one runs it first, and its cost lands here.
+        var initialFilter = filter is null ? null : PlanTransform.InitialValues(filter);
+        var access = AccessPlan.Select(planningTable, scanTree, initialFilter is null ? null : PlanTransform.Marked(initialFilter), storage, meter);
+        if (initialFilter is not null && access.Kind is not AccessKind.Full && PlanTransform.HasMarked(initialFilter))
+        {
+            await PlanTransform.EnsureMarked(initialFilter).ConfigureAwait(false);
+            access = AccessPlan.Rebind(access, planningTable, scanTree, PlanTransform.InitialValues(filter!), storage, meter);
+        }
         var touched = new HashSet<int>();
         void Touch(Resolved? node)
         {

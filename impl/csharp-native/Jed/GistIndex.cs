@@ -30,7 +30,7 @@ internal static partial class StatementExecution
             keys.Add(new(resolved.Slot));
         }
         if (create.Unique || keys.Count != 1 || create.Predicate is not null) throw Errors.Unsupported("GiST unique, multi-column or partial CREATE INDEX");
-        if (create.Name is { } explicitName && RelationExistsAnywhere(pending.Catalog, explicitName))
+        if (create.Name is { } explicitName && (create.Attached ? RelationExists(pending.Catalog, explicitName) : RelationExistsAnywhere(pending.Catalog, explicitName)))
         { if (create.IfNotExists) return new([], []); throw new SqlException(SqlStates.DuplicateTable, "relation already exists"); }
         var name = create.Name ?? GeneratedName(table.Name, table.Columns[keys[0].Column].Name, "idx", candidate => RelationExists(pending.Catalog, candidate));
         var index = new CatalogIndex(name, keys.ToArray(), Kind: 2);

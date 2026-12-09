@@ -23,6 +23,21 @@ internal static class PlanTransform
         for (var i = 0; i < args.Length; i++) args[i] = await AccessValues(expression.Args[i], token).ConfigureAwait(false);
         return expression with { Args = args };
     }
+    // estimator.md §9.3: DML EXPLAIN marks uncorrelated subqueries as execution does, without
+    // running them: an unrun one is a constant operand of unknown value.
+    internal static Resolved Marked(Resolved expression)
+    {
+        if (expression.Op == "initplan" && expression.Subquery is { IsCorrelated: false })
+            return new("constant", expression.Type, SqlValue.Null(expression.Type), [], "marked", Collation: expression.Collation, ParameterUnbound: true);
+        return expression.Args.Length == 0 ? expression : expression with { Args = expression.Args.Select(Marked).ToArray() };
+    }
+    internal static bool HasMarked(Resolved expression) =>
+        expression.Op == "initplan" && expression.Subquery is { IsCorrelated: false } || expression.Args.Any(HasMarked);
+    internal static async ValueTask EnsureMarked(Resolved expression)
+    {
+        if (expression.Op == "initplan" && expression.Subquery is { IsCorrelated: false } cell) { await cell.EnsureAsync().ConfigureAwait(false); return; }
+        foreach (var argument in expression.Args) await EnsureMarked(argument).ConfigureAwait(false);
+    }
     internal static Resolved InitialValues(Resolved expression)
     {
         if (expression.Op == "outer") return new("constant", expression.Type, expression.Outer!.Value, [], Collation: expression.Collation, BoundSource: true);

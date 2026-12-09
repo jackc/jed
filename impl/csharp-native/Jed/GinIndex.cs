@@ -116,7 +116,7 @@ internal static partial class StatementExecution
             if (resolved.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("index predicate requires boolean");
             ValidateIndexDependencies(resolved); PinExpressionCollations(pending, resolved, meter);
         }
-        if (create.Name is { } explicitName && RelationExistsAnywhere(pending.Catalog, explicitName))
+        if (create.Name is { } explicitName && (create.Attached ? RelationExists(pending.Catalog, explicitName) : RelationExistsAnywhere(pending.Catalog, explicitName)))
         { if (create.IfNotExists) return new([], []); throw new SqlException(SqlStates.DuplicateTable, "relation already exists"); }
         var used = new HashSet<string>(StringComparer.Ordinal);
         for (var i = 0; i < parts.Count; i++)

@@ -219,7 +219,7 @@ internal static partial class StatementExecution
             ValidateIndexDependencies(resolved); PinExpressionCollations(pending, resolved, meter); dependencies.Add(resolved);
         }
         if (create.Method != "btree") throw Errors.Unsupported($"index access method {create.Method}");
-        if (create.Name is { } explicitName && RelationExistsAnywhere(pending.Catalog, explicitName))
+        if (create.Name is { } explicitName && (create.Attached ? RelationExists(pending.Catalog, explicitName) : RelationExistsAnywhere(pending.Catalog, explicitName)))
         {
             if (create.IfNotExists) return new([], []);
             throw new SqlException(SqlStates.DuplicateTable, "relation already exists");

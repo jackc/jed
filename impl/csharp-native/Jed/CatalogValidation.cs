@@ -42,7 +42,7 @@ internal static class CatalogValidation
         }
         foreach (var sequence in sequences.Values)
             if (sequence.OwnerTable is { } name && (!tables.TryGetValue(name, out var owner) ||
-                sequence.OwnerColumn < 0 || sequence.OwnerColumn >= owner.Columns.Length || !owner.Columns[sequence.OwnerColumn].Type.Type.IsInteger()))
+                sequence.OwnerColumn < 0 || sequence.OwnerColumn >= owner.Columns.Length))
                 throw StorageFormat.Corrupt("invalid sequence owner");
         visiting.Clear(); visited.Clear();
         void View(string name, int depth)

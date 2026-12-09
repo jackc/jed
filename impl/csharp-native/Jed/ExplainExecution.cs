@@ -108,7 +108,7 @@ internal static class ExplainExecution
             if (returning.Length != 0)
                 foreach (var projection in Resolve.Select(new(returning, null, null, 0), viewBinding?.Returning ?? columns).Projections) Touch(projection.Expression);
             var tree = database.Tree(table, pending, snapshot);
-            var access = AccessPlan.Select(table, tree, filter, new(database, snapshot, pending, catalog), meter);
+            var access = AccessPlan.Select(table, tree, filter is null ? null : PlanTransform.Marked(filter), new(database, snapshot, pending, catalog), meter);
             var scan = ExplainPlanning.Scan(table, access, filter, touched, false, meter, catalog, tree.Height);
             var child = filter is null ? scan : new ExplainNode("Filter", ExplainPlanning.Predicate(filter, meter.Explain!.Verbose),
                 Math.Min(scan.EstimatedRows, Estimate.Rows(table, catalog, filter)),
