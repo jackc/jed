@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	jed "github.com/jackc/jed/impl/go"
+	"github.com/jackc/jed/impl/go/hostext/inet"
+	"github.com/jackc/jed/impl/go/hostext/layouts"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,6 +98,13 @@ func run() error {
 		if e := b.RegisterFunction(f); e != nil {
 			return e
 		}
+		// The example extensions the host-type fixtures need (host-types.md §11).
+		if e := inet.Register(b); e != nil {
+			return e
+		}
+		if e := layouts.Register(b); e != nil {
+			return e
+		}
 	}
 	jed.SetInsecureSeededKeyEntropyForTooling(b, 0x4a454442)
 	env := b.Build()
@@ -107,7 +116,7 @@ func run() error {
 	var db *jed.Database
 	switch a[0] {
 	case "create":
-		db, e = jed.Create(jed.CreateOptions{Path: a[1], PageSize: 1024, Environment: env, Credential: c, KDF: kdf, Locking: jed.LockingNone, ScratchEncryption: jed.ScratchEncryptionOn})
+		db, e = jed.Create(a[1], jed.CreateOptions{PageSize: 1024, KDF: kdf, Open: jed.OpenOptions{Environment: env, Credential: c, Locking: jed.LockingNone, ScratchEncryption: jed.ScratchEncryptionOn}})
 	case "open":
 		db, e = jed.Open(a[1], jed.OpenOptions{Environment: env, Credential: c, Locking: jed.LockingNone, ScratchEncryption: jed.ScratchEncryptionOn})
 	default:

@@ -51,6 +51,9 @@ import Foundation
                     guard !result.overflow else { throw JedError("22003", "host integer overflow") }
                     return .integer(result.partialValue)
                 }))
+            // The example extensions the host-type fixtures need (host-types.md §11).
+            try JedInetExtension.register(&builder)
+            try JedLayoutsExtension.register(&builder)
         }
         builder.useInsecureKeyEntropy(seed: 0x4a454442)
         let environment = builder.build(), cred = try credential(args[3], args[4])

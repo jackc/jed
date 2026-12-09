@@ -1,5 +1,5 @@
 {
-  "baseline": "c7d5df45b37f4fb14339ef8118e4d889cc2513f1",
+  "baseline": "6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f",
   "scope": "144 frozen spec/fileformat/fixtures images; excludes separate 37 integrity finding images",
   "classes": {
     "ordinary_writable": 98,
@@ -76,7 +76,7 @@
       "open": "success",
       "sidecar_mutation": true,
       "environment": [
-        "layouts example extension (JedLayoutsExtension.register, Sources/Jed/HostExtLayouts.swift:239; Go hostext/layouts.Register, Rust jed::hostext::layouts::register, TS registerLayouts); not registered by the interop actors' \"full\" environment"
+        "layouts example extension (JedLayoutsExtension.register, Sources/Jed/HostExtLayouts.swift:239; Go hostext/layouts.Register, Rust jed::hostext::layouts::register, TS registerLayouts); registered by every interop actor's \"full\" environment"
       ],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
@@ -3275,7 +3275,7 @@
       "open": "success",
       "sidecar_mutation": true,
       "environment": [
-        "layouts example extension (JedLayoutsExtension.register, Sources/Jed/HostExtLayouts.swift:239; Go hostext/layouts.Register, Rust jed::hostext::layouts::register, TS registerLayouts); not registered by the interop actors' \"full\" environment"
+        "layouts example extension (JedLayoutsExtension.register, Sources/Jed/HostExtLayouts.swift:239; Go hostext/layouts.Register, Rust jed::hostext::layouts::register, TS registerLayouts); registered by every interop actor's \"full\" environment"
       ],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
@@ -3294,7 +3294,7 @@
       "open": "success",
       "sidecar_mutation": true,
       "environment": [
-        "layouts example extension (JedLayoutsExtension.register, Sources/Jed/HostExtLayouts.swift:239; Go hostext/layouts.Register, Rust jed::hostext::layouts::register, TS registerLayouts); not registered by the interop actors' \"full\" environment"
+        "layouts example extension (JedLayoutsExtension.register, Sources/Jed/HostExtLayouts.swift:239; Go hostext/layouts.Register, Rust jed::hostext::layouts::register, TS registerLayouts); registered by every interop actor's \"full\" environment"
       ],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
@@ -3313,7 +3313,7 @@
       "open": "success",
       "sidecar_mutation": true,
       "environment": [
-        "inet example extension (JedInetExtension.register, Sources/Jed/HostExtInet.swift:11; Go hostext/inet.Register, Rust jed::hostext::inet::register, TS registerInet); not registered by the interop actors' \"full\" environment"
+        "inet example extension (JedInetExtension.register, Sources/Jed/HostExtInet.swift:11; Go hostext/inet.Register, Rust jed::hostext::inet::register, TS registerInet); registered by every interop actor's \"full\" environment"
       ],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
@@ -3333,7 +3333,7 @@
       "open": "success",
       "sidecar_mutation": true,
       "environment": [
-        "layouts example extension (JedLayoutsExtension.register, Sources/Jed/HostExtLayouts.swift:239; Go hostext/layouts.Register, Rust jed::hostext::layouts::register, TS registerLayouts); not registered by the interop actors' \"full\" environment"
+        "layouts example extension (JedLayoutsExtension.register, Sources/Jed/HostExtLayouts.swift:239; Go hostext/layouts.Register, Rust jed::hostext::layouts::register, TS registerLayouts); registered by every interop actor's \"full\" environment"
       ],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
@@ -4391,7 +4391,7 @@
       "open": "success",
       "sidecar_mutation": true,
       "environment": [
-        "layouts example extension (JedLayoutsExtension.register, Sources/Jed/HostExtLayouts.swift:239; Go hostext/layouts.Register, Rust jed::hostext::layouts::register, TS registerLayouts); not registered by the interop actors' \"full\" environment"
+        "layouts example extension (JedLayoutsExtension.register, Sources/Jed/HostExtLayouts.swift:239; Go hostext/layouts.Register, Rust jed::hostext::layouts::register, TS registerLayouts); registered by every interop actor's \"full\" environment"
       ],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [

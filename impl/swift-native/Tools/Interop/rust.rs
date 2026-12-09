@@ -86,6 +86,9 @@ fn run() -> Result<()> {
             .component_id("com.example/geo_hash")
             .semantic_version(1),
         )?;
+        // The example extensions the host-type fixtures need (host-types.md §11).
+        builder = jed::hostext::inet::register(builder)?;
+        builder = jed::hostext::layouts::register(builder)?;
     }
     let environment = jed::tooling::insecure_seeded_key_entropy(builder, 0x4a454442).build();
     let cred = credential(&a[3], &a[4])?;
@@ -94,17 +97,21 @@ fn run() -> Result<()> {
         iterations: 1,
         parallelism: 1,
     };
-    let mut database = match a[0].as_str() {
-        "create" => Database::create(CreateOptions {
-            path: Some(PathBuf::from(&a[1])),
-            page_size: 1024,
-            environment,
-            credential: cred,
-            kdf,
-            locking: Locking::None,
-            scratch_encryption: ScratchEncryption::On,
-            ..Default::default()
-        })?,
+    let database = match a[0].as_str() {
+        "create" => Database::create(
+            &a[1],
+            CreateOptions {
+                page_size: 1024,
+                kdf,
+                open: OpenOptions {
+                    environment,
+                    credential: cred,
+                    locking: Locking::None,
+                    scratch_encryption: ScratchEncryption::On,
+                    ..Default::default()
+                },
+            },
+        )?,
         "open" => Database::open_with_options(
             &a[1],
             OpenOptions {
