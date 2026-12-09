@@ -56,7 +56,7 @@ spell e = case exFolded e of
 
 -- | Operators resolved as calls, printed infix.
 binaryCalls :: [String]
-binaryCalls = ["like", "not like", "ilike", "not ilike", "~", "~*", "!~", "!~*", "similar", "not similar", "@>", "<@", "&&", "->", "->>", "#>", "#>>", "?", "?|", "?&", "@?", "@@", "-", "#-"]
+binaryCalls = ["like", "not like", "ilike", "not ilike", "~", "~*", "!~", "!~*", "similar", "not similar", "@>", "<@", "&&", "->", "->>", "#>", "#>>", "?", "?|", "?&", "@?", "@@", "-", "#-", "||"]
 
 -- | A function's kernel name where it differs from the spelling written (substring → substr).
 callName :: String -> String

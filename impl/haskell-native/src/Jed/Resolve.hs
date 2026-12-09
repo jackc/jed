@@ -1203,6 +1203,8 @@ binaryWritten r op a b filterCtx = do
               -- an operator keeps no typmod: a || a over decimal(5,2)[] is decimal[] (array.md §13)
               pure (fmap (\e -> if tKind (exType e) == KArray then e {exType = withoutModifiers (exType e), exRun = \m -> (\v -> if tKind (vType v) == KArray then v {vType = withoutModifiers (vType v)} else v) <$> exRun e m} else e) arr)
                 >>= maybe (concatOp x y) pure
+                -- the concatenation is one call node over its operands (a GIN operand reads through it)
+                >>= \e -> pure (case (exFolded e, exNode e) of (Nothing, NLeaf) -> e {exNode = NCall "||" [x, y]}; _ -> e)
             else do
               t <- hkTemporal (rHooks r) op x y
               case t of

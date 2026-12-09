@@ -318,7 +318,9 @@ arrayBinaryOn r op a b x0 y0 = do
               -- literal constructor on the right adapts to the left side's array type
               let sameElem p q = fmap withoutModifiers (tElement (exType p)) == fmap withoutModifiers (tElement (exType q))
                   adaptable syn = case syn of
-                    ArrayCtor es Nothing -> not (null es) && all (\e -> isAdaptable e || isNullLiteral e || isJust (literalOf e)) es
+                    -- an untyped constructor re-resolves with the other side's type as its hint
+                    -- (array-functions.md §2 two-pass literal adaptation): its literals adapt
+                    ArrayCtor es Nothing -> not (null es)
                     _ -> False
               (x, y) <-
                 if sameElem x1 y1

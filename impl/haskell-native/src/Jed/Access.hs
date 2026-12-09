@@ -141,6 +141,30 @@ constSource sibling t e = case (exFolded e, exNode e) of
       | isInteger t || tKind t == KDecimal = isInteger vt || tKind vt == KDecimal
       | otherwise = tKind vt == tKind t
 
+-- | A GIN query operand over earlier-sibling columns, outer columns, constants and parameters by
+-- pure operations (gin.md §6, §6.1).
+ginOperandOver :: (Int -> Bool) -> Expression -> Bool
+ginOperandOver sibling q
+  | isJust (exFolded q) = True
+  | otherwise = case exNode q of
+      NColumn i -> sibling i
+      NOuter _ -> True
+      NParam _ _ -> True
+      NConst -> True
+      NAdmitted k xs | k `notElem` ["case", "coalesce", "nullif"] -> all (ginOperandOver sibling) xs
+      NCall _ xs@(_ : _) -> all (ginOperandOver sibling) xs
+      _ -> exConstant q
+
+-- | Whether a GIN operand reads a sibling column (an index-nested-loop source, rebuilt per outer row).
+ginSiblingOperand :: Expression -> Bool
+ginSiblingOperand q
+  | isJust (exFolded q) = False
+  | otherwise = case exNode q of
+      NColumn _ -> True
+      NAdmitted _ xs -> any ginSiblingOperand xs
+      NCall _ xs -> any ginSiblingOperand xs
+      _ -> False
+
 siblingSource :: Expression -> Bool
 siblingSource e = case exNode e of
   NColumn _ -> isNothing (exFolded e)
@@ -608,7 +632,7 @@ inventory off t ixPreds single sibling wh = case wh of
         usesSibling eqs rng = sib (concatMap mEqs eqs) || maybe False (sib . map tSrc . mTerms) rng
         specsSibling specs clip = sib (map tSrc (clip ++ concat [ts | Spec ts <- specs]) ++ [a | SpecArray a _ <- specs])
         gin =
-          [ Candidate AkGin (ixName ix) (BGin ix conj arms) (any (siblingSource . gaOperand) arms) off
+          [ Candidate AkGin (ixName ix) (BGin ix conj arms) (any (ginSiblingOperand . gaOperand) arms) off
           | (ix, p) <- ixPreds
           , ixKind ix == 1
           , partialImplied cs p
@@ -668,7 +692,7 @@ ginBound sibling off t ix cs =
   case [a | (pos, k) <- keys, Just a <- [firstJust (map (ginArm sibling off t pos k) flat)]] of
     -- two or more key columns: one combined gather of their AND (gin.md §4.4); a sibling operand
     -- tries each column alone
-    as@(a : _ : _) | not (any (siblingSource . gaOperand) as) -> Just (True, as)
+    as@(a : _ : _) | not (any (ginSiblingOperand . gaOperand) as) -> Just (True, as)
     (a : _) -> Just (False, [a])
     [] -> case [arms | (pos, k) <- keys, Just arms <- [firstJust [disjunction pos k c | c <- flat, isOr c]]] of
       (arms : _) -> Just (False, arms)
@@ -743,7 +767,9 @@ ginArm sibling off t pos k e
     isCol x = case exNode x of
       NColumn i -> i == off + ikColumn k && isNothing (exFolded x)
       _ -> False
-    operand q = rowIndependent q || (case exNode q of NColumn i -> sibling i && isNothing (exFolded q); _ -> False)
+    -- a constant, or one reading outer columns (fixed per execution, gin.md §6) or earlier siblings
+    -- (per outer row, §6.1): pure operations over those, never the relation's own column
+    operand q = rowIndependent q || ginOperandOver sibling q
 
 -- | Built only from literals and parameters (gin.md §6 "constant").
 rowIndependent :: Expression -> Bool
