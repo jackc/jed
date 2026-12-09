@@ -13,7 +13,7 @@ final class RegexFunctions {
         if (!Set.of("~", "~*", "!~", "!~*").contains(syntax.op())) return null;
         var left = ScalarPlan.paddedText(resolver.resolve(syntax.left(),SqlType.TEXT)); var right = ScalarPlan.stripped(resolver.resolve(syntax.right(),SqlType.TEXT));
         if (left.type().kind() != SqlType.Kind.TEXT || right.type().kind() != SqlType.Kind.TEXT) throw new SqlException("42804","regular expression operands must be text");
-        String flags = syntax.op().endsWith("*") ? "i" : ""; ProgramSite site = new ProgramSite(syntax, literal(syntax.right()),flags,right.constant(),false);
+        String flags = syntax.op().endsWith("*") ? "i" : ""; ProgramSite site = new ProgramSite(syntax, literal(syntax.right()),flags,right.constant() && parameterFree(syntax.right()),false);
         return new ScalarPlan.Expression(SqlType.BOOLEAN,meter -> { meter.operation(); SqlValue a = left.run(meter), b = right.run(meter); if (a.isNull() || b.isNull()) return SqlValue.nullValue(SqlType.BOOLEAN); RegexProgram program = site.program(b.asText(),flags,meter); boolean found = program.search(a.asText(),0,meter) != null; return SqlValue.ofBoolean(found != syntax.op().startsWith("!")); },left.constant() && right.constant());
     }
     static ScalarPlan.Expression resolve(SqlParser.Call call, ScalarPlan.Resolver resolver) {
@@ -32,7 +32,7 @@ final class RegexFunctions {
         ArrayList<ScalarPlan.Expression> arguments = new ArrayList<>();
         for (int i = 0; i < count; i++) { boolean text = i < 2 || i == flagIndex || name.equals("regexp_replace"); var expression = ScalarPlan.stripped(resolver.resolve(call.args().get(i),text ? SqlType.TEXT : SqlType.I32)); if (text ? expression.type().kind() != SqlType.Kind.TEXT : !expression.type().isInteger()) throw missing(); arguments.add(expression); }
         String flags = flagIndex < 0 || flagIndex >= count ? "" : literal(call.args().get(flagIndex));
-        boolean fixed = arguments.get(1).constant() && (flagIndex < 0 || flagIndex >= count || arguments.get(flagIndex).constant());
+        boolean fixed = arguments.get(1).constant() && parameterFree(call.args().get(1)) && (flagIndex < 0 || flagIndex >= count || arguments.get(flagIndex).constant());
         ProgramSite site = new ProgramSite(call, literal(call.args().get(1)),flags,fixed,false);
         SqlType type = switch (name) { case "regexp_like" -> SqlType.BOOLEAN; case "regexp_count", "regexp_instr" -> SqlType.I32; case "regexp_match", "regexp_matches", "regexp_split_to_array" -> SqlType.array(SqlType.TEXT); default -> SqlType.TEXT; };
         return new Invocation(name,List.copyOf(arguments),flagIndex,site,type,arguments.stream().allMatch(ScalarPlan.Expression::constant));
@@ -93,6 +93,13 @@ final class RegexFunctions {
     static void validateFlags(String name,String flags) { for (int c : flags.codePoints().toArray()) if(c!='i' && c!='g') throw RegexProgram.invalid("invalid option: " + Character.toString(c)); if(flags.indexOf('g')>=0 && !name.equals("regexp_replace") && !name.equals("regexp_matches")) throw new SqlException("22023",name+"() does not support the \"global\" option"); }
     private static void positive(String name,long value) { if(value<1) throw parameter(name,value); }
     private static SqlException parameter(String name,long value) { return new SqlException("22023","invalid value for parameter \""+name+"\": "+value); }
+    /** regex.md §5: a parameter pattern is not a constant; it compiles (and charges) per evaluation. */
+    static boolean parameterFree(SqlParser.Expr expression) {
+        if (expression == null) return true;
+        if (expression instanceof SqlParser.Parameter) return false;
+        for (SqlParser.Expr child : DefaultExpression.children(expression)) if (!parameterFree(child)) return false;
+        return true;
+    }
     private static SqlException missing() { return new SqlException("42883","regular expression function argument types do not match"); }
     private static String literal(SqlParser.Expr expression) { if(expression instanceof SqlParser.Literal literal && literal.kind()==Lexer.Kind.STRING) return literal.text(); if(expression instanceof SqlParser.Cast cast && cast.target().name().equals("text")) return literal(cast.value()); return null; }
     static final class ProgramSite {

@@ -46,6 +46,18 @@ final class FilterRules {
         if (expression instanceof SqlParser.Unary u) return Set.of("not", "is null", "is not null", "is unknown", "is not unknown", "is true", "is false", "is not true", "is not false").contains(u.op()) && safe(u.value(), resolver);
         if (expression instanceof SqlParser.Binary b) {
             if (Set.of("like", "not like", "ilike", "not ilike").contains(b.op())) return safe(b.left(), resolver) && provenPattern(b.right(), resolver);
+            if (Set.of("~", "~*", "!~", "!~*", "similar", "not similar").contains(b.op())) return safe(b.left(), resolver) && provenRegex(b, resolver);
+            if (Set.of("/", "%").contains(b.op())) {
+                // planner.md §3.5: integer / and % trap only on a 0 or -1 divisor.
+                if (resolver == null || !safe(b.left(), resolver) || !safe(b.right(), resolver)) return false;
+                if (!resolver.resolve(b, null).type().isInteger()) return false;
+                SqlValue divisor = planLiteral(b.right(), resolver);
+                if (divisor == null) return false;
+                if (divisor.isNull()) return true;
+                if (!divisor.type().isInteger()) return false;
+                long value = divisor.asInteger();
+                return value != 0 && value != -1;
+            }
             if (!Set.of("and", "or", "=", "<>", "!=", "<", ">", "<=", ">=", "is distinct from", "is not distinct from").contains(b.op()) || !safe(b.left(), resolver) || !safe(b.right(), resolver)) return false;
             if (resolver != null && !Set.of("and", "or").contains(b.op())) {
                 ScalarPlan.Expression a = resolver.resolve(b.left(), null), c = resolver.resolve(b.right(), null);
@@ -66,6 +78,45 @@ final class FilterRules {
         if (expression instanceof SqlParser.Call call) return !call.distinct() && !call.star() && call.filter() == null && call.order().isEmpty()
             && FunctionCatalog.FACTS.stream().anyMatch(fact -> fact.name().equals(call.name()) && !fact.traps()) && call.args().stream().allMatch(value -> safe(value, resolver));
         return false;
+    }
+    /** A plan-time literal (a literal, or a parameter read through the custom-plan frame), else null. */
+    private static SqlValue planLiteral(SqlParser.Expr expression, ScalarPlan.Resolver resolver) {
+        if (expression instanceof SqlParser.Parameter parameter) return resolver == null ? null : resolver.planParameter(parameter.index());
+        if (expression instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equalsIgnoreCase("null")) return SqlValue.nullValue(SqlType.UNKNOWN);
+        if (expression instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.INTEGER) {
+            try { return SqlValue.ofInteger(Long.parseLong(literal.text())); } catch (NumberFormatException error) { return null; }
+        }
+        if (expression instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) return SqlValue.ofText(literal.text());
+        return null;
+    }
+    /**
+     * planner.md §3.5: a regex traps only when its pattern fails to compile. A constant pattern was
+     * compiled at resolve; a case-sensitive parameter pattern is compiled from its bound value.
+     */
+    private static boolean provenRegex(SqlParser.Binary b, ScalarPlan.Resolver resolver) {
+        boolean similar = b.op().endsWith("similar");
+        SqlParser.Expr pattern = b.right(); SqlParser.Expr escape = null;
+        if (similar) {
+            if (!(pattern instanceof SqlParser.Call call) || !call.name().equals("similar_to_escape")) return false;
+            pattern = call.args().getFirst(); escape = call.args().size() > 1 ? call.args().get(1) : null;
+        }
+        if (pattern instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING
+            && (escape == null || escape instanceof SqlParser.Literal e && e.kind() == Lexer.Kind.STRING)) return true;
+        SqlValue value = planLiteral(pattern, resolver);
+        if (value == null) return false;
+        if (value.isNull()) return true;
+        if (b.op().endsWith("*") || value.type().kind() != SqlType.Kind.TEXT) return false;
+        String escapeText = "\\";
+        if (escape != null) {
+            SqlValue e = planLiteral(escape, resolver);
+            if (e == null || e.isNull() || e.type().kind() != SqlType.Kind.TEXT) return false;
+            escapeText = e.asText();
+        }
+        try {
+            if (similar) RegexProgram.compile(SimilarFunctions.translate(value.asText(), escapeText).text(), "s", false);
+            else RegexProgram.compile(value.asText(), "", false);
+            return true;
+        } catch (SqlException failure) { return false; }
     }
     private static boolean provenPattern(SqlParser.Expr expression, ScalarPlan.Resolver resolver) {
         SqlValue pattern;
