@@ -1617,6 +1617,11 @@ module JedNative
       if host[:typmod] && !type.end_with?('[]') && (registered = host_type(host[:name])) && registered.class_rule
         result[:type] = HostTypmodName.new(host[:name], host[:typmod])
       end
+      # A constant default decoded from value-codec bytes is a literal of the host type, not its stand-in.
+      default = result[:default]
+      if default.is_a?(Hash) && default[:kind] == :literal && default[:type].equal?(type)
+        result[:default] = default.merge(type: type.end_with?('[]') ? "#{host[:name]}[]" : host[:name])
+      end
       result[:host_storage] = type
       result
     end
