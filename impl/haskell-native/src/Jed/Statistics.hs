@@ -22,7 +22,7 @@ import Jed.Catalog
 import Jed.Casts (throwR)
 import Jed.Encoding (collateKey, encodeBody, encodeKey)
 import Jed.Gen.Costs
-import Jed.Gin (valueTerms, elementTerm)
+import Jed.Gin (statTerms, elementTerm)
 import Jed.Meter
 import Jed.Storage.Leaf (Entry (..))
 import Jed.Storage.Tree
@@ -90,7 +90,7 @@ collectColumn m rowValues t col = do
             let (kmv', ov) = if eligible then kmvAdd kmv (statsHash key) else (kmv, False)
             tc' <-
               if termsOn
-                then foldM (\c term -> do chargeN m (costStatisticsValue * fromIntegral (max 1 (B.length term))); pure (termAdd c term)) tc (valueTerms v)
+                then foldM (\c term -> do chargeN m (costStatisticsValue * fromIntegral (max 1 (B.length term))); pure (termAdd c term)) tc (statTerms v)
                 else pure tc
             let oversized = B.length body > maxValueBytes || (eligible && B.length key > maxValueBytes)
                 ret = if eligible && not oversized then Just (v, key) else Nothing

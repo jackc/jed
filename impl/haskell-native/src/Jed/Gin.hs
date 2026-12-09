@@ -12,6 +12,8 @@ module Jed.Gin
   , elementTerm
   , arrayTerms
   , valueTerms
+  , statTerms
+  , emptyItem
   , jsonbTerms
   , jsonKeyTerm
   , tagged
@@ -269,10 +271,30 @@ termWithBody flag src =
       escaped = B.concatMap (\w -> if w == 0 then B.pack [0, 0xFF] else B.singleton w) body
    in B.cons (if truncated then flag .|. 0x10 else flag) (escaped `B.append` B.pack [0, 1])
 
+-- | An array value's posting prefixes (gin.md §4, format v64): the category byte 0x00 before each
+-- distinct element term, or the empty item 0x02 alone for an array with no element.
 arrayTerms :: Value -> [B.ByteString]
 arrayTerms v = case vDatum v of
+  DArray a
+    | null (arrElems a) -> [emptyItem]
+    | otherwise -> map (B.cons 0x00) (bareArrayTerms v)
+  _ -> []
+
+-- | The empty item (PostgreSQL's GIN_CAT_EMPTY_ITEM).
+emptyItem :: B.ByteString
+emptyItem = B.singleton 0x02
+
+-- | The bare element terms an array carries (what ANALYZE counts, statistics.md §4.5).
+bareArrayTerms :: Value -> [B.ByteString]
+bareArrayTerms v = case vDatum v of
   DArray a -> S.toAscList (S.fromList [t | e <- arrElems a, Just t <- [elementTerm e]])
   _ -> []
+
+-- | A GIN-indexed value's opclass terms as statistics count them (no category byte).
+statTerms :: Value -> [B.ByteString]
+statTerms v = case vDatum v of
+  DJsonb j -> jsonbTerms j
+  _ -> bareArrayTerms v
 
 -- | A multi-column index prefixes each term with its key position (gin.md §4.4).
 tagged :: Bool -> Int -> B.ByteString -> B.ByteString
@@ -554,13 +576,17 @@ ginQuery op et v
         ts -> GqTerms ModeAll ts
       _ -> GqFull
   | otherwise = case op of
-      "=any" -> maybe GqEmpty (\t -> GqTerms ModeAll [t]) (toElem v >>= elementTerm)
-      "&&" -> case [t | e <- elems, not (isNull e), Just t <- [toElem e >>= elementTerm]] of
+      "=any" -> maybe GqEmpty (\t -> GqTerms ModeAll [cat t]) (toElem v >>= elementTerm)
+      "&&" -> case [cat t | e <- elems, not (isNull e), Just t <- [toElem e >>= elementTerm]] of
         [] -> GqEmpty
         ts -> GqTerms ModeAny ts
       "@>"
         | any isNull elems -> GqEmpty
         | otherwise -> terms
+      -- contained-by: Q's element terms plus the empty item, a superset rechecked (gin.md §2)
+      "<@" -> GqTerms ModeAny (S.toAscList (S.fromList [cat t | e <- nonNull, Just t <- [toElem e >>= elementTerm]]) ++ [emptyItem])
+      -- '{}' equals exactly the rows holding an empty array
+      "=" | null elems -> GqTerms ModeAll [emptyItem]
       _ -> terms
   where
     elems = case vDatum v of
@@ -571,8 +597,9 @@ ginQuery op et v
     terms
       | any isNothing converted = GqEmpty
       | null nonNull = GqFull
-      | otherwise = GqTerms ModeAll [t | Just e <- converted, Just t <- [elementTerm e]]
+      | otherwise = GqTerms ModeAll [cat t | Just e <- converted, Just t <- [elementTerm e]]
     toElem x = elementEqual x et
+    cat = B.cons 0x00
 
 -- | A value's exact equal in the element type (gin.md §2 float/numeric terms).
 elementEqual :: Value -> SqlType -> Maybe Value
@@ -620,8 +647,14 @@ ginTermTotal cs = (\tf -> scaleC (stRows cs) (tfOccurrences tf) (tfAnalyzed tf))
 -- | A GIN query's (rows, gin_entry) estimate from the column's term facts; Nothing when the column
 -- has none or the query is the full-scan fallback.
 ginTermEstimate :: ColStat -> GinQuery -> Maybe (Int64, Int64)
-ginTermEstimate cs q = do
+ginTermEstimate cs q0 = do
   tf <- stTerms cs
+  -- an array_ops prefix's term is its element key; the empty item has no term estimate
+  q <- if tKind (stType cs) == KJsonb then Just q0 else case q0 of
+    GqTerms md ts
+      | emptyItem `elem` ts -> Nothing
+      | otherwise -> Just (GqTerms md (map (B.drop 1) ts))
+    other -> Just other
   let n = stRows cs
       nonnull = stNonNull cs
       termRows t

@@ -600,6 +600,9 @@ ginArm sibling off t pos k e
   | tKind ct /= KArray = Nothing
   | otherwise = case exNode e of
       NCall "@>" [x, q] | isCol x && operand q -> arm "@>" q
+      NCall "<@" [q, x] | isCol x && operand q -> arm "@>" q
+      NCall "<@" [x, q] | isCol x && operand q -> arm "<@" q
+      NCall "@>" [q, x] | isCol x && operand q -> arm "<@" q
       NCall "&&" [x, q] | isCol x && operand q -> arm "&&" q
       NCall "=any" [c, x] | isCol x && operand c -> arm "=any" c
       NCompare "=" x q | isCol x && operand q && tKind (exType q) == KArray -> arm "=" q
