@@ -59,6 +59,7 @@ import Data.IORef
 import Data.Int (Int64)
 import qualified Data.Map.Strict as M
 import Jed.Env
+import Jed.Types (SqlType)
 import Jed.Error
 import Jed.Gen.Costs
 import Jed.Zone
@@ -100,6 +101,7 @@ data Meter = Meter
   , mParamWidth :: IORef (M.Map Int (Int, Int)) -- ^ per integer $N: (widest context bits, bits its value needs) (api.md §5)
   , mRefDepths :: IORef (M.Map String Int) -- ^ the statement text's deepest reference to each relation (views.md §4.1)
   , mPendingHeld :: IORef Int64 -- ^ the transaction's pending write bytes the account holds (memory.md §7.3)
+  , mParamFixed :: IORef (M.Map Int SqlType) -- ^ per $N: the type its first typed occurrence fixed (functions.md §9.1)
   }
 
 newMeter :: SessionCost -> Int64 -> Int64 -> Int64 -> Zone -> Environment -> M.Map String String -> IO Meter
@@ -128,6 +130,7 @@ newMeter sc limit memLimit scalarLimit zone env vars =
     <*> newIORef M.empty
     <*> newIORef M.empty
     <*> newIORef 0
+    <*> newIORef M.empty
   where
     memoryLimitsDefault = limitsDefaultScalarBytes
 

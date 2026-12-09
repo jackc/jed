@@ -79,6 +79,9 @@ rangeCall r f = case fName f of
       pure (Value rt (DRange rg))
   n | n `elem` ["lower", "upper", "isempty", "lower_inc", "upper_inc", "lower_inf", "upper_inf"], [a] <- fArgs f -> do
     x <- resolve r a Nothing
+    let untyped = tKind (exType x) == KUnknown || (case unwrap a of Param _ -> True; _ -> False)
+    when (untyped && n `notElem` ["lower", "upper"]) $
+      throwIO (sqlError "42804" "could not determine polymorphic type because input has type unknown")
     if not (isRange (exType x))
       then if n `elem` ["lower", "upper"] then pure Nothing else throwIO (notExist (n ++ "(" ++ typeName (exType x) ++ ")"))
       else do
@@ -101,7 +104,22 @@ rangeCall r f = case fName f of
                 "lower_inf" -> b (not (rgEmpty rg) && maybe True (const False) (rgLower rg))
                 _ -> b (not (rgEmpty rg) && maybe True (const False) (rgUpper rg))
   "range_merge" -> do
-    args <- mapM (\a -> resolve r a Nothing) (fArgs f)
+    let untypedSyn syn = case unwrap syn of
+          Param _ -> True
+          Lit LWord "null" -> True
+          _ -> False
+    args <- case fArgs f of
+      [p, q]
+        | untypedSyn p && untypedSyn q -> throwIO (sqlError "42804" "could not determine polymorphic type because input has type unknown")
+        | untypedSyn p -> do
+            y <- resolve r q Nothing
+            x <- resolve r p (Just (exType y))
+            pure [x, y]
+        | untypedSyn q -> do
+            x <- resolve r p Nothing
+            y <- resolve r q (Just (exType x))
+            pure [x, y]
+      _ -> mapM (\a -> resolve r a Nothing) (fArgs f)
     case args of
       [x, y] | isRange (exType x) && exType x == exType y -> Just <$> setNode "range_merge" x y
       _ -> throwIO (notExist "range_merge")

@@ -21,10 +21,11 @@ module Jed.Arrays
 import Control.Exception (catch, throwIO)
 import Control.Monad (forM, unless, when)
 import Data.IORef
+import qualified Data.Map.Strict as M
 import Data.List (intercalate)
 import Data.Maybe (fromMaybe, isJust)
 import Jed.Ast
-import Jed.AstUtil (isAdaptable, literalOf)
+import Jed.AstUtil (isAdaptable, literalOf, unwrap)
 import Jed.Casts
 import Jed.Compare (compareValues)
 import Jed.Error
@@ -449,7 +450,7 @@ arrayCall r f
                 _ -> arrLower x !! (k - 1) + arrDims x !! (k - 1) - 1)))
   | name == "array_append" = binaryArr
   | name == "array_prepend" = do
-      args <- argsWith
+      args <- polyArgs 1 0
       case args of
         [e, a] | tKind (exType a) == KArray -> do
           e' <- adapt e (fArgs f !! 0) (tElement (exType a))
@@ -457,7 +458,7 @@ arrayCall r f
           Just <$> concatArrays e' a False False
         _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
   | name == "array_cat" = do
-      args <- argsWith
+      args <- catArgs
       case args of
         [a, b] | tKind (exType a) == KArray || tKind (exType b) == KArray -> do
           unless (all (\(x, syn) -> tKind (exType x) == KArray || isNullLiteral syn) (zip [a, b] (fArgs f))) $
@@ -465,7 +466,7 @@ arrayCall r f
           Just <$> concatArrays a b (isNullLiteral (fArgs f !! 0)) (isNullLiteral (fArgs f !! 1))
         _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
   | name `elem` ["array_remove", "array_position", "array_positions"] = do
-      args <- argsWith
+      args <- polyArgs 0 1
       case args of
         (a : e : rest) | tKind (exType a) == KArray -> do
           e' <- adapt e (fArgs f !! 1) (tElement (exType a))
@@ -591,7 +592,41 @@ arrayCall r f
       case args of
         [a, b] -> Just <$> k a b
         _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
-    requireArray a = unless (tKind (exType a) == KArray) $ throwIO (undefinedFunction ("function " ++ name ++ "(" ++ typeName (exType a) ++ ") does not exist"))
+    requireArray a = do
+      -- a bare NULL or an untyped parameter cannot fix anyarray (functions.md §9.1)
+      fixedMap <- maybe (pure M.empty) (readIORef . mParamFixed) (rMeter r)
+      let untypedParam = case map unwrap (take 1 (fArgs f)) of
+            [Param i] -> not (M.member i fixedMap)
+            _ -> False
+      when (tKind (exType a) == KUnknown || untypedParam) $
+        throwIO (sqlError "42804" ("could not determine polymorphic type because input has type unknown"))
+      unless (tKind (exType a) == KArray) $ throwIO (undefinedFunction ("function " ++ name ++ "(" ++ typeName (exType a) ++ ") does not exist"))
+    isParamSyn syn = case unwrap syn of
+      Param _ -> True
+      _ -> False
+    untypedSyn syn = isNullLiteral syn || isParamSyn syn
+    -- the array argument at @ai@ is a bare NULL or a parameter: the element argument at @ei@ fixes
+    -- its element type, text when it too is untyped (anycompatible, functions.md §9.1)
+    polyArgs ai ei
+      | length (fArgs f) > max ai ei && untypedSyn (fArgs f !! ai) = do
+          let synE = fArgs f !! ei
+          e0 <- resolve r synE Nothing
+          e <- if tKind (exType e0) == KUnknown then resolve r synE (Just tText) else pure e0
+          a <- resolve r (fArgs f !! ai) (Just (tArray (exType e)))
+          forM (zip [0 :: Int ..] (fArgs f)) $ \(i, syn) -> if i == ai then pure a else if i == ei then pure e else resolve r syn Nothing
+      | otherwise = argsWith
+    catArgs = case fArgs f of
+      [x, y]
+        | untypedSyn x && untypedSyn y -> mapM (\syn -> resolve r syn (Just (tArray tText))) [x, y]
+        | untypedSyn x -> do
+            b <- resolve r y Nothing
+            a <- resolve r x (if tKind (exType b) == KArray then Just (exType b) else Nothing)
+            pure [a, b]
+        | untypedSyn y -> do
+            a <- resolve r x Nothing
+            b <- resolve r y (if tKind (exType a) == KArray then Just (exType a) else Nothing)
+            pure [a, b]
+      _ -> argsWith
     strict t es k = mkExpr t $ \m -> do
       operation m
       vs <- mapM (\e -> exRun e m) es
@@ -608,7 +643,7 @@ arrayCall r f
       y <- exRun b m
       k x y >>= growthCharge m (exConstant a && exConstant b)
     binaryArr = do
-      args <- argsWith
+      args <- polyArgs 0 1
       case args of
         [a, e] | tKind (exType a) == KArray -> do
           e' <- adapt e (fArgs f !! 1) (tElement (exType a))

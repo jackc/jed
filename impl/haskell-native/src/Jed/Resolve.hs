@@ -419,9 +419,17 @@ dateLiteralExpr text = mkExpr tDate $ \m -> do
   castValue (Just m) (vText text) tDate
 
 parameter :: Resolver -> Int -> Maybe SqlType -> IO Expression
-parameter r i context = do
-  let typed = maybe False ((/= KUnknown) . tKind) context
+parameter r i context0 = do
+  -- an occurrence earlier in resolution order that typed $N types a context-free one (functions.md §9.1)
+  fixed <- maybe (pure Nothing) (\m -> MS.lookup i <$> readIORef (mParamFixed m)) (rMeter r)
+  let context = case context0 of
+        Nothing -> fixed
+        Just t | tKind t == KUnknown -> maybe context0 Just fixed
+        _ -> context0
+      typed = maybe False ((/= KUnknown) . tKind) context
   forM_ (rMeter r) $ \m -> modifyIORef' (mParamUse m) (MS.insertWith (\_ (u, f) -> (u + 1, f)) i (1, 0))
+  forM_ (rMeter r) $ \m -> forM_ context $ \t -> when (tKind t `notElem` [KUnknown, KRecord]) $
+    modifyIORef' (mParamFixed m) (MS.insertWith (\_ old -> old) i t)
   parameter' r i context typed
 
 parameter' :: Resolver -> Int -> Maybe SqlType -> Bool -> IO Expression
@@ -1719,8 +1727,11 @@ callExpr r f = do
           throwIO (sqlError "42809" (fName f ++ " is not an aggregate function"))
       | otherwise -> do
           f' <- normalizeNamed f
+          -- a parameter an earlier occurrence typed is a typed argument (functions.md §9.1)
+          fixedMap <- maybe (pure MS.empty) (readIORef . mParamFixed) (rMeter r)
+          let origins = [case unwrap a of Param i | MS.member i fixedMap -> "value"; _ -> o | (a, o) <- zip (fArgs f') (callOrigins (fArgs f'))]
           args <- mapM (\a -> resolve r a Nothing) (fArgs f')
-          res <- scalarCall (fName f') args (callOrigins (fArgs f'))
+          res <- scalarCall (fName f') args origins
           case res of
             Just e -> foldWith r (case exNode e of
                               NLeaf -> e {exNode = NCall (fName f') args}
