@@ -55,6 +55,8 @@ module Jed.Types
   , GistRoutines (..)
   , HostLane (..)
   , hostClassWidth
+  , layoutKind
+  , isFixedBytesHost
   , tHostType
   , isHost
   , hostInfo
@@ -270,6 +272,23 @@ tIntervalQ :: Int -> Int -> SqlType
 tIntervalQ q p
   | q == 0 && p == -1 = tInterval
   | otherwise = tInterval {tPrecision = if p < 0 then p else min 6 p, tScale = q}
+
+-- | The built-in kind whose bytes a type's layout class shares (layout-classes.md §3): a host
+-- type of an integer or bool class reads as that kind on the storage and key paths; any other type
+-- (a varbytes or bytes(n) host type included) is its own kind.
+layoutKind :: SqlType -> Kind
+layoutKind t = case (tKind t, fmap hiClass (tHost t)) of
+  (KHost, Just HcInt16) -> KI16
+  (KHost, Just HcInt32) -> KI32
+  (KHost, Just HcInt64) -> KI64
+  (KHost, Just HcBool) -> KBool
+  (k, _) -> k
+
+-- | A bytes(n) host type (its key bytes are its body bytes).
+isFixedBytesHost :: SqlType -> Bool
+isFixedBytesHost t = case fmap hiClass (tHost t) of
+  Just (HcBytes _) -> tKind t == KHost
+  _ -> False
 
 isInteger, isFloat, isNumeric, isComposite :: SqlType -> Bool
 isInteger t = tKind t `elem` [KI16, KI32, KI64]

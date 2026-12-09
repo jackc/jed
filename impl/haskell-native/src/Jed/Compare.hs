@@ -102,6 +102,8 @@ compareValuesM m a b = case (vDatum a, vDatum b) of
         y = cmpText b
     chargeN m (max 0 (fromIntegral (min (length x) (length y)) - 1) * costVarlenCompare)
     pure (compare x y)
+  -- a fixed-width (bytes(n)) host body compares as a fixed slot does: no varlen_compare
+  (DBytes x, DBytes y) | isFixedBytesHost (vType a) -> pure (compare x y)
   (DBytes x, DBytes y) -> do
     chargeN m (max 0 (fromIntegral (min (B.length x) (B.length y)) - 1) * costVarlenCompare)
     pure (compare x y)

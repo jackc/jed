@@ -504,7 +504,7 @@ interpScale = fromInteger estStatisticsInterpolationScale
 
 -- | Whether a column type has the numeric distance statistics.md §6.2 interpolates over.
 interpolates :: SqlType -> Bool
-interpolates t = tKind t `elem` [KI16, KI32, KI64, KDate, KTimestamp, KTimestamptz, KTime, KDecimal]
+interpolates t = layoutKind t `elem` [KI16, KI32, KI64, KDate, KTimestamp, KTimestamptz, KTime, KDecimal]
 
 -- | floor(S × (v - lo) / (hi - lo)) for lo < v < hi (statistics.md §6.2), exact; Nothing when the
 -- three are not one interpolating family.

@@ -3453,7 +3453,7 @@ accumulate' m spec st v extra firstFold = case agName spec of
           when (tKind (vType v) `elem` [KText, KBpchar]) $ chargeN m (fromIntegral (length (cmpText v) + length (cmpText acc)) * costCollate)
           compareValues <$> decorateKey c v <*> decorateKey c acc
         Nothing
-          | tKind (vType v) `elem` [KText, KBpchar, KBytea, KHost] -> compareM m v acc
+          | tKind (vType v) `elem` [KText, KBpchar, KBytea] || (isHost (vType v) && fixedWidth (vType v) == 0) -> compareM m v acc
           | otherwise -> pure (compareValues v acc)
       pure st {asValue = Just (if (n == "min" && o == LT) || (n == "max" && o == GT) then v else acc)}
   n | n `elem` ["bool_and", "every"] -> pure st {asValue = Just (vBool (boolOf v && maybe True boolOf (asValue st)))}
