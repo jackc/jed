@@ -420,7 +420,10 @@ module JedNative
                  old[:rows]
                else
                  tree = physical[entry[:name]]
-                 if tree && tree[:children].empty?
+                 # large-values.md §15.2: a root leaf is re-read from the page the commit just wrote,
+                 # so a value that went to an overflow chain keeps that chain at the next rewrite. A
+                 # leaf with no chain is byte-identical either way and stays resident.
+                 if tree && tree[:children].empty? && !tree[:recs].any? { |record| record[:forms]&.any? { |form| form == :external || form == :external_comp } }
                    leaf = ResidentLeaf.new(pool, entry[:root_data_page], entry[:columns], tree[:recs])
                    PagedRows.new(pool, 0, entry[:columns], entry[:row_count], tree: leaf)
                  else

@@ -72,6 +72,16 @@ SCENARIOS = {
     s += (0...60).map { |i| format('DROP TABLE s%03d', i) }
     s + (1..20).map { |i| "UPDATE big SET v = 'fourth-#{i}' WHERE id = #{i * 41}" }
   },
+  # large-values.md §15.2: a root leaf's rows keep their overflow chains when a later commit
+  # rewrites the leaf.
+  'root_leaf_chains' => lambda {
+    ['CREATE TABLE u (id i64 PRIMARY KEY, body text)',
+     "INSERT INTO u SELECT g, (SELECT string_agg(md5((g * 1000 + k)::text), '') FROM generate_series(1, 200) k) FROM generate_series(1, 10) g",
+     'DELETE FROM u WHERE id > 5',
+     "INSERT INTO u VALUES (20, 'short')",
+     "UPDATE u SET body = 'edited' WHERE id = 2",
+     'DELETE FROM u WHERE id = 3']
+  },
   'catalog_deep' => lambda {
     s = (0...400).map { |i| format('CREATE TABLE wide_table_name_%03d (id i32 PRIMARY KEY, a_long_column_name text, another_long_column_%03d i64, third_column_with_a_name_%03d text)', i, i, i) }
     s += (0...400).step(5).map { |i| format("INSERT INTO wide_table_name_%03d VALUES (1, 'x', 2, 'y')", i) }
