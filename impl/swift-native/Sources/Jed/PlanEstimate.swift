@@ -5,8 +5,12 @@ internal struct PlanEstimate {
         let minimumScanPages: Int64
         let pointFetchPagesPerRow: Int64
         let pagePolicy: PagePolicy
+        /// A PK interval set's point descents; a prefix starts only the
+        /// intervals it needs, so a LIMIT caps them by the rows pulled.
+        var pointDescents: Int64 = 0
         init(scanPages: Int64, minimumScanPages: Int64, pointFetchPagesPerRow: Int64,
-             pagePolicy: PagePolicy = .clamped) {
+             pagePolicy: PagePolicy = .clamped, pointDescents: Int64 = 0) {
+            self.pointDescents = pointDescents
             self.scanPages = scanPages; self.minimumScanPages = minimumScanPages
             self.pointFetchPagesPerRow = pointFetchPagesPerRow; self.pagePolicy = pagePolicy
         }
@@ -30,22 +34,22 @@ internal struct PlanEstimate {
 /// estimate as EXPLAIN. Its override belongs only to this frame; child queries
 /// retain their own source estimates. Estimation never opens a storage cursor.
 internal enum SelectEstimate {
-    /// Invert the same ceiling-rounded selectivity program used by the residual.
-    /// Scaling by its full-input output loses the first qualifying ceiling step.
+    /// The rows a filtered streaming scan expects to read to deliver `target`
+    /// survivors (estimator.md §8.3): with S survivors (the filter applied once
+    /// to the logical population, capped by N), the target-th survivor's
+    /// expected position min(N, ceil(T(N+1)/(S+1))); all N when S < T.
     static func requiredInput(model: PlanCardinality, predicate: ResolvedExpression?,
-                              target: Int64, maximum: Int64) throws -> Int64 {
+                              target: Int64, maximum: Int64, logical: Int64) throws -> Int64 {
         guard target > 0, maximum > 0 else { return 0 }
         guard let predicate else { return min(target, maximum) }
         var model = model
         model.statisticsPopulation = model.table?.rowCount
-        if try model.rows(predicate, input: maximum) < target { return maximum }
-        var lower: Int64 = 0, upper = maximum
-        while lower < upper {
-            let middle = lower + (upper - lower) / 2
-            if try model.rows(predicate, input: middle) >= target { upper = middle }
-            else { lower = middle + 1 }
-        }
-        return lower
+        let survivors = min(try model.rows(predicate, input: logical), maximum)
+        if survivors < target { return maximum }
+        let numerator = QueryEstimate.multiply(target, saturatingAdd(maximum, 1))
+        let denominator = saturatingAdd(survivors, 1)
+        let quotient = numerator / denominator, ceiling = numerator % denominator == 0 ? quotient : saturatingAdd(quotient, 1)
+        return min(maximum, ceiling)
     }
     static func estimate(plan: SelectPlan, source: PlanEstimate? = nil,
                          parameters: [SQLValue]? = nil, context: ExpressionContext,

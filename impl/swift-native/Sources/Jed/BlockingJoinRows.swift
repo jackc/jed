@@ -196,7 +196,7 @@ internal enum BlockingJoinRows {
                                 if index < layout.relation.precedingWidth { return try context.column(index) }
                                 return prefix[index - layout.relation.precedingWidth]
                             }
-                            current.subqueries = SubqueryExecution()
+                            // Uncorrelated subqueries fold once per statement, LATERAL bodies included (cost.md §3).
                         } else { current.outerRows.insert({ prefix[$0] }, at: 0) }
                         candidates = try scan(input, mask: masks[step.input], context: current, config: config)
                     } else if let hash {

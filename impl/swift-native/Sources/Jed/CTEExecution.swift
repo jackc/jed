@@ -20,7 +20,7 @@ internal final class CTEExecution {
     }
     func bindingContext(_ binding: CTEBinding, meter: CostMeter? = nil) -> ExpressionContext {
         var current = bodyContext(); current.patterns = PatternExecution()
-        current.eagerSubqueries = false
+        current.eagerSubqueries = true
         if let meter {
             current.meter = meter; current.scalar.meter = meter
             current.sequences?.install(into: &current)

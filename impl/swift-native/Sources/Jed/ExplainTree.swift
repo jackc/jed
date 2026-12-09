@@ -91,7 +91,7 @@ internal final class ExplainTree {
            !plan.distinct, plan.distinctOn == nil, plan.order.isEmpty || plan.orderedByScan {
             let target = saturatingAdd(limit, plan.offset)
             let pulled = try SelectEstimate.requiredInput(model: model, predicate: plan.predicate,
-                target: target, maximum: node.rows)
+                target: target, maximum: node.rows, logical: node.logicalRows)
             if pulled < node.rows {
                 let prefix = try override?.prefix ?? plan.chosenAccess?.estimate(parameters: parameters, context: context).prefix
                     ?? PlanEstimate.ScanPrefix(scanPages: max(0, node.cost - node.rows),
@@ -100,6 +100,7 @@ internal final class ExplainTree {
                 if prefix.pointFetchPagesPerRow > 0 { perRow = saturatingAdd(perRow, ScanCost.indexFetchWeight) }
                 node.rows = pulled
                 node.cost = saturatingAdd(QueryEstimate.multiply(pulled, perRow), prefix.pages(pulling: pulled))
+                node.cost = saturatingAdd(node.cost, QueryEstimate.multiply(min(pulled, prefix.pointDescents), ScanCost.indexFetchWeight))
             }
         }
         if plan.orderedByScan, !plan.order.isEmpty {

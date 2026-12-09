@@ -185,7 +185,8 @@ internal struct ScanCandidate {
             accessPages: pages, tableHeight: pointPages, pointProbes: pointProbes)
         return PlanEstimate(rows: rows, cost: work.cost,
             logicalRows: table.rowCount, prefix: .init(scanPages: pages, minimumScanPages: height, pointFetchPagesPerRow: pointPages,
-                pagePolicy: ordered.map { $0.bounded || $0.definition.predicate != nil } == true ? .retained : .clamped))
+                pagePolicy: ordered.map { $0.bounded || $0.definition.predicate != nil } == true ? .retained : .clamped,
+                pointDescents: pointProbes))
     }
     func providesOrder(_ order: [ResolvedOrderTerm]) -> Bool {
         guard let definition = orderedDefinition, !order.isEmpty, order.count == definition.keys.count,

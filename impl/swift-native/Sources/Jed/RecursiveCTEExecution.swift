@@ -19,7 +19,7 @@ internal final class RecursiveCTEExecution {
         rows.reduce(0) { saturatingAdd($0, MemorySizes.row($1)) }
     }
     private func collect(_ plan: SelectPlan) throws -> [[SQLValue]] {
-        var current = context; current.patterns = PatternExecution(); current.subqueries = SubqueryExecution()
+        var current = context; current.patterns = PatternExecution()
         current.meter = CostMeter(limit: context.meter.limit, lifetime: context.meter.lifetime,
             resources: context.meter.resources, cancellation: context.meter.cancellation)
         current.scalar.meter = current.meter

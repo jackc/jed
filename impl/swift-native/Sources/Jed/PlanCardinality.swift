@@ -166,6 +166,14 @@ internal struct PlanCardinality {
                 found = min(input, saturatingAdd(found, try rows(equality, input: input)))
             }
             return all ? input - found : found
+        case .subquery(let query):
+            // An uncorrelated membership subquery not yet run reads as `= ANY`
+            // over default_array_elements entries of unknown value (estimator.md §7).
+            guard case .membership("=", false, let negated, _, let value) = query.kind,
+                  query.rowArity == nil, !query.correlated else { return QueryEstimate.fraction("opaque", rows: input) }
+            _ = value
+            let found = min(input, QueryEstimate.multiply(QueryEstimate.fraction("equality", rows: input), Self.constant("default_array_elements")))
+            return negated ? input - found : found
         case .column:
             if let slot = column(predicate), let count = try statistical(Comparison(slot: slot, operation: "=",
                 value: ResolvedExpression(type: predicate.type, node: .constant(.boolean(true)), position: 0),

@@ -547,7 +547,9 @@ internal final class RelationExecution {
         }
         var current = context; current.patterns = PatternExecution()
         current.executionProfile = profile
-        current.eagerSubqueries = false
+        // An uncorrelated subquery in a derived or LATERAL body folds once per
+        // statement, on first use (cost.md §3 "Subqueries").
+        current.eagerSubqueries = true
         if lateral {
             current.outerRows = [context.column] + context.outerRows
             current.encloseHostBatchRow(from: context)
@@ -575,7 +577,7 @@ internal final class RelationExecution {
                     if index < plan.precedingWidth { return try context.column(index) }
                     return a[index - plan.precedingWidth]
                 }
-                current.subqueries = SubqueryExecution()
+                // Uncorrelated subqueries fold once per statement, LATERAL bodies included (cost.md §3).
                 let right = try materialize(rhs, touched: rightTouched, context: current)
                 var matched = false
                 for b in right {

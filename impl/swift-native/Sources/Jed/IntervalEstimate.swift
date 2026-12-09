@@ -195,6 +195,7 @@ internal struct IntervalEstimate {
             scanRows: rows, outputRows: rows, accessPages: pages, tableHeight: fetch, pointProbes: pointProbes(store.tree))
         return PlanEstimate(rows: rows, cost: work.cost,
             logicalRows: tableRows, prefix: .init(scanPages: pages, minimumScanPages: height,
-                pointFetchPagesPerRow: fetch, pagePolicy: index == nil ? .clamped : .retained))
+                pointFetchPagesPerRow: fetch, pagePolicy: index == nil ? .clamped : .retained,
+                pointDescents: pointProbes(store.tree)))
     }
 }

@@ -169,7 +169,7 @@ internal final class NWayAccessExecution {
                                 if index < self.physical.source.precedingWidth { return try self.context.column(index) }
                                 return prefix[index - self.physical.source.precedingWidth]
                             }
-                            current.subqueries = SubqueryExecution()
+                            // Uncorrelated subqueries fold once per statement, LATERAL bodies included (cost.md §3).
                         }
                         let candidates = try gather(ordinal, current: current)
                         defer { for row in candidates { release(row) } }
