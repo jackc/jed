@@ -11,9 +11,8 @@
 import { Meter } from "./cost.ts";
 import { EngineError } from "./errors.ts";
 import { evalExpr } from "./eval.ts";
-import { type EvalEnv, type RExpr, type ScalarFuncName, valueToRExpr } from "./executor.ts";
+import { type EvalEnv, type RExpr, valueToRExpr } from "./executor.ts";
 import { payloadBytes } from "./memsize.ts";
-import { OPERATORS } from "./operators.ts";
 import type { Value } from "./value.ts";
 
 // FOLD_COST_LIMIT bounds one fold attempt's evaluation work (planner.md §3.7). An attempt that
@@ -33,8 +32,9 @@ function foldNode(e: RExpr, env: EvalEnv): RExpr {
   if (!foldAdmitted(e, env)) return e;
   if (foldOperandsConstant(e)) {
     let v: Value | null = null;
+    const m = new Meter(FOLD_COST_LIMIT);
     try {
-      v = evalExpr(e, [], env, new Meter(FOLD_COST_LIMIT));
+      v = evalExpr(e, [], env, m);
     } catch (err) {
       // Host code may raise anything; its raise is simply not folded and surfaces where execution
       // reaches it.
@@ -43,7 +43,9 @@ function foldNode(e: RExpr, env: EvalEnv): RExpr {
       }
       v = null;
     }
-    if (v !== null && foldValueInDomain(v) && foldSizeOk(e, v)) return valueToRExpr(v);
+    if (v !== null && !foldReservedScalar(m) && foldValueInDomain(v) && foldSizeOk(e, v)) {
+      return valueToRExpr(v);
+    }
   }
   return pruneArms(foldConnective(e));
 }
@@ -264,7 +266,13 @@ function foldAdmitted(e: RExpr, env: EvalEnv): boolean {
     case "casing":
       return true;
     case "scalarFunc":
-      return scalarFuncFoldable(e.func);
+    case "arrayFunc":
+    case "variadic":
+    case "widthBucketArray":
+    case "dateTrunc":
+      // A built-in function call whose registration is immutable (builtin-registration.md D7),
+      // recorded at resolve; an array operator's "arrayFunc" never is.
+      return e.immutableCall === true;
     case "hostFunc": {
       // A host function, host operator or registered host cast whose function is declared
       // immutable (planner.md §3.7, layout-classes.md §4).
@@ -288,27 +296,28 @@ function hostIOCast(e: RExpr & { kind: "compositeCast" }): boolean {
   return e.operand.kind === "constHost";
 }
 
-// scalarFuncFoldable reports whether a built-in call folds: the catalog classifies its name
-// traps = false (functions.md §15) — immutable, reading only its arguments, raising nothing.
-function scalarFuncFoldable(func: ScalarFuncName): boolean {
-  let found = false;
-  for (const op of OPERATORS) {
-    if (op.name !== func) continue;
-    if (op.traps) return false;
-    found = true;
-  }
-  return found;
+// foldReservedScalar reports whether a fold evaluation reserved against the scalar-byte allowance
+// (memory.md §3, max_scalar_bytes): an amplifying kernel (repeat, lpad, replace, a decimal
+// transcendental, …). Such an evaluation is not folded: the allowance is a session setting, so its
+// 54P04 must surface where execution reaches the call, under the session that runs it
+// (planner.md §3.7).
+function foldReservedScalar(m: Meter): boolean {
+  return m.scalarBytes.used > 0n;
 }
 
 // FOLD_MAX_CALL_BYTES is the largest folded function-call value (planner.md §3.7), in payload bytes.
 const FOLD_MAX_CALL_BYTES = 1024;
 
 // foldSizeOk is the output-size bound on a folded function call (planner.md §3.7): a built-in
-// call, and a host call or I/O cast (host code; a host value's payload is its body).
+// call (|| included), and a host call or I/O cast (host code; a host value's payload is its body).
 function foldSizeOk(e: RExpr, v: Value): boolean {
   switch (e.kind) {
     case "scalarFunc":
     case "casing":
+    case "arrayFunc":
+    case "variadic":
+    case "widthBucketArray":
+    case "dateTrunc":
     case "hostFunc":
     case "compositeCast":
     case "hostTypmod":
@@ -355,7 +364,15 @@ function foldOperandsConstant(e: RExpr): boolean {
       return foldConstant(e.lhs) && foldConstant(e.rhs);
     case "scalarFunc":
     case "hostFunc":
+    case "arrayFunc":
+    case "variadic":
       return e.args.every(foldConstant);
+    case "widthBucketArray":
+      return foldConstant(e.operand) && foldConstant(e.thresholds);
+    case "dateTrunc":
+      return (
+        foldConstant(e.unit) && foldConstant(e.value) && (e.zone === null || foldConstant(e.zone))
+      );
     case "compositeCast":
     case "hostTypmod":
       return foldConstant(e.operand);

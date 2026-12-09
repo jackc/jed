@@ -197,10 +197,10 @@ SELECT id, row_number() OVER (PARTITION BY x * (1 - 1) ORDER BY id + (2 - 2)) FR
 3
 1
 
-# INSERT … VALUES slots, the column DEFAULT `abs(-2) * (2 * 3)` (its constant part), and the CHECK
-# `a < 10 * 10` fold as they resolve: per row the default charges `abs` and one `*`, the CHECK one
-# `<`.
-# cost: 6
+# INSERT … VALUES slots, the column DEFAULT `abs(-2) * (2 * 3)` (wholly constant: abs is an immutable
+# call), and the CHECK `a < 10 * 10` fold as they resolve: per row the default charges nothing, the
+# CHECK one `<`.
+# cost: 2
 statement ok
 INSERT INTO f (id, a) VALUES (1, 4 * 5), (2, 9 - 1)
 

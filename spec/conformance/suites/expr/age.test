@@ -18,7 +18,7 @@
 # load-timezone: Asia/Kolkata
 
 # --- timestamp: PostgreSQL's documented example, both directions --------------------------------
-# cost: 2
+# cost: 1
 query T nosort
 SELECT age(timestamp '2001-04-10', timestamp '1957-06-13')
 ----

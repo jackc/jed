@@ -2663,7 +2663,9 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
             estimator_operator_nodes(Some(zone)),
             estimator_operator_nodes(Some(value)),
         ),
-        RExpr::DateTrunc { unit, value, zone } => sat_add(
+        RExpr::DateTrunc {
+            unit, value, zone, ..
+        } => sat_add(
             sat_add(
                 estimator_operator_nodes(Some(unit)),
                 estimator_operator_nodes(Some(value)),
@@ -2794,7 +2796,9 @@ pub(crate) fn estimator_expression_children(expr: &RExpr) -> Vec<&RExpr> {
         RExpr::Not(child) => vec![child],
         RExpr::Casing { arg, .. } => vec![arg],
         RExpr::AtTimeZone { zone, value, .. } => vec![zone, value],
-        RExpr::DateTrunc { unit, value, zone } => {
+        RExpr::DateTrunc {
+            unit, value, zone, ..
+        } => {
             let mut children = vec![unit.as_ref(), value.as_ref()];
             children.extend(zone.iter().map(Box::as_ref));
             children
@@ -5378,6 +5382,7 @@ where
         RExpr::ArrayFunc {
             func: func @ (ArrayFunc::Contains | ArrayFunc::ContainedBy),
             args,
+            ..
         } if args.len() == 2 => {
             let (container, contained) = if matches!(func, ArrayFunc::Contains) {
                 (&args[0], &args[1])
@@ -5395,6 +5400,7 @@ where
         RExpr::ArrayFunc {
             func: ArrayFunc::Overlaps,
             args,
+            ..
         } if args.len() == 2 => {
             if is_column(&args[0], col_global) && query_ok(&args[1]) {
                 Some((GinStrategy::Overlaps, &args[1]))
@@ -5537,7 +5543,9 @@ pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: 
         RExpr::AtTimeZone { zone, value, .. } => {
             rexpr_available(zone, col_ok, outer) && rexpr_available(value, col_ok, outer)
         }
-        RExpr::DateTrunc { unit, value, zone } => {
+        RExpr::DateTrunc {
+            unit, value, zone, ..
+        } => {
             rexpr_available(unit, col_ok, outer)
                 && rexpr_available(value, col_ok, outer)
                 && zone
@@ -8877,9 +8885,9 @@ pub(crate) fn discard_safe(e: &RExpr) -> bool {
         RExpr::DateConvert { inner, .. } => discard_safe(inner),
         RExpr::Casing { arg, .. } => discard_safe(arg),
         RExpr::AtTimeZone { zone, value, .. } => discard_safe(zone) && discard_safe(value),
-        RExpr::DateTrunc { unit, value, zone } => {
-            discard_safe(unit) && discard_safe(value) && zone.as_deref().is_none_or(discard_safe)
-        }
+        RExpr::DateTrunc {
+            unit, value, zone, ..
+        } => discard_safe(unit) && discard_safe(value) && zone.as_deref().is_none_or(discard_safe),
         // An uncorrelated `IN (subquery)`, folded to its value list before the lane runs — unless
         // the list is also a key's point source, whose bound is planned around the fold. (A literal
         // `IN` list resolves to comparisons.)

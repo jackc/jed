@@ -1159,7 +1159,9 @@ pub(crate) fn rexpr_references_outer(e: &RExpr, depth: usize) -> bool {
         RExpr::AtTimeZone { zone, value, .. } => {
             rexpr_references_outer(zone, depth) || rexpr_references_outer(value, depth)
         }
-        RExpr::DateTrunc { unit, value, zone } => {
+        RExpr::DateTrunc {
+            unit, value, zone, ..
+        } => {
             rexpr_references_outer(unit, depth)
                 || rexpr_references_outer(value, depth)
                 || zone
@@ -1353,7 +1355,9 @@ fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: b
             collect_touched_mode(zone, depth, touched, direct);
             collect_touched_mode(value, depth, touched, direct);
         }
-        RExpr::DateTrunc { unit, value, zone } => {
+        RExpr::DateTrunc {
+            unit, value, zone, ..
+        } => {
             collect_touched_mode(unit, depth, touched, direct);
             collect_touched_mode(value, depth, touched, direct);
             if let Some(z) = zone {

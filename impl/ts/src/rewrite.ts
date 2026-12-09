@@ -445,8 +445,10 @@ function pushedChildren(e: RExpr): RExpr[] {
     case "not":
     case "isNull":
     case "cast":
+    case "compositeCast":
       return [e.operand];
     case "scalarFunc":
+    case "hostFunc":
       return e.args;
     case "casing":
       return [e.arg];
@@ -479,8 +481,10 @@ function mapPushedColumns(e: RExpr, column: (col: RExpr & { kind: "column" }) =>
       return { kind: "not", operand: map(e.operand) };
     case "isNull":
     case "cast":
+    case "compositeCast":
       return { ...e, operand: map(e.operand) };
     case "scalarFunc":
+    case "hostFunc":
       return { ...e, args: e.args.map(map) };
     case "casing":
       return { ...e, arg: map(e.arg) };

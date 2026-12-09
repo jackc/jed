@@ -25,6 +25,8 @@ fn main() -> jed::Result<()> {
         )
         .volatility(Volatility::Immutable) // same inputs ⇒ same output
         .cost(2)
+        .traps(false) // never returns an error, so a filter on it may run early
+        .preserves_equality(true) // equal inputs ⇒ equal outputs
         .component_id("com.example/discount") // a stable identity for index-backing
         .semantic_version(1), // bump when a formula change would invalidate stored index keys
     )?

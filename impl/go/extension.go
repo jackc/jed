@@ -30,7 +30,8 @@ import (
 //     error order, and results are identical to batch-of-one by construction.
 //
 // `Volatility` is read by the planner (folding, index admission, plan-time constants, batch
-// prefetch). `Cost` IS enforced: the declared static weight (cost.md §6 design (a)) is charged per
+// prefetch); `traps` and `preservesEquality` by the safe-conjunct gate and body pushdown
+// (planner.md §3.2, §3.5; builtin-registration.md §3.3 item 1). `Cost` IS enforced: the declared static weight (cost.md §6 design (a)) is charged per
 // call. extensibility.md §10's cross-core declaration and its taint are design only, not built, so
 // the API has no such declaration.
 
@@ -174,6 +175,11 @@ type HostFunction struct {
 	resultName   string
 	volatility   Volatility
 	cost         int64
+	// traps (default true) and preservesEquality (default false) are the planner facts a built-in
+	// function's catalog row carries (functions.md §15), declared by the host and trusted as declared
+	// (builtin-registration.md D2): see WithTraps / WithPreservesEquality.
+	traps             bool
+	preservesEquality bool
 	// componentID is the host's stable COMPONENT IDENTITY (extensibility.md §7, step 4) — a string
 	// naming this function's IMPLEMENTATION independently of its SQL name (e.g. "com.example/geo_hash").
 	// nil (the default) is fine for an ad-hoc-query-only function; it is REQUIRED to use the function in
@@ -195,8 +201,8 @@ type HostFunction struct {
 }
 
 // NewHostFunction returns a host function named name that takes arguments of argTypes, returns
-// resultType, and computes each row with kernel. It starts volatile, with cost 1
-// and no component identity. Use [NewHostBatchFunction] to process many rows per call instead.
+// resultType, and computes each row with kernel. It starts volatile, with cost 1, possibly
+// trapping, not preserving equality, and with no component identity. Use [NewHostBatchFunction] to process many rows per call instead.
 func NewHostFunction(name string, argTypes []string, resultType string, kernel HostKernel) *HostFunction {
 	return &HostFunction{
 		name:         name,
@@ -204,6 +210,7 @@ func NewHostFunction(name string, argTypes []string, resultType string, kernel H
 		resultName:   resultType,
 		volatility:   VolatilityVolatile,
 		cost:         1,
+		traps:        true,
 		kernel:       kernel,
 	}
 }
@@ -217,6 +224,7 @@ func NewHostBatchFunction(name string, argTypes []string, resultType string, ker
 		resultName:   resultType,
 		volatility:   VolatilityVolatile,
 		cost:         1,
+		traps:        true,
 		batchKernel:  kernel,
 	}
 }
@@ -232,12 +240,34 @@ func NewHostLaneFunction(name string, argTypes []string, resultType string, kern
 		resultName:   resultType,
 		volatility:   VolatilityVolatile,
 		cost:         1,
+		traps:        true,
 		laneKernel:   kernel,
 	}
 }
 
 // WithVolatility sets the function's volatility (default VolatilityVolatile) and returns f.
 func (f *HostFunction) WithVolatility(v Volatility) *HostFunction { f.volatility = v; return f }
+
+// WithTraps declares whether the function may raise an error (default true) and returns f.
+// WithTraps(false) asserts that the kernel raises nothing for any argument values of its declared
+// types, so the planner may evaluate a call of it on rows the query as written would not reach: a
+// WHERE or ON conjunct over it may move into one relation's scan or into a derived table's body,
+// as a conjunct over a built-in function that cannot fail does. A volatile function is never moved,
+// whatever it declares. The declaration also covers the function's use as a registered cast or
+// operator. jed trusts it: a function declared WithTraps(false) that raises may raise an error the
+// query as written avoids.
+func (f *HostFunction) WithTraps(traps bool) *HostFunction { f.traps = traps; return f }
+
+// WithPreservesEquality declares whether equal arguments always give equal results (default false)
+// and returns f. Equal means equal by the argument and result types' own equality, so a function
+// that renders 1.5 and 1.50 differently does not preserve it. With WithTraps(false), it lets a
+// conjunct over the function move into the body of a grouped, DISTINCT, windowed or set-operation
+// query, where a function that can separate equal values could split rows that should match; it is
+// read only together with WithTraps(false). jed trusts it as declared.
+func (f *HostFunction) WithPreservesEquality(preserves bool) *HostFunction {
+	f.preservesEquality = preserves
+	return f
+}
 
 // WithCost sets the cost charged to the statement's execution-cost meter for each call (default
 // 1) and returns f. A negative cost fails at registration with SQLSTATE 22023.
@@ -267,6 +297,10 @@ type hostFuncEntry struct {
 	result     hostSigType
 	volatility Volatility
 	cost       int64
+	// traps / preservesEquality are the declared planner facts (HostFunction.WithTraps,
+	// WithPreservesEquality), read through hostTrapClass.
+	traps             bool
+	preservesEquality bool
 	// componentID / semanticVersion carry the step-4 identity (extensibility.md §7/§8.1): the stable
 	// implementation id + version an index-backing function pins into the file's dependency list. nil
 	// componentID ⇒ the function may NOT back a persisted index expression (42P17 at CREATE INDEX).
@@ -906,18 +940,20 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 		}
 	}
 	return hostFuncEntry{
-		name:            f.name,
-		argTypes:        argTypes,
-		result:          result,
-		volatility:      f.volatility,
-		cost:            f.cost,
-		componentID:     f.componentID,
-		semanticVersion: f.semanticVersion,
-		kernel:          f.kernel,
-		batchKernel:     f.batchKernel,
-		laneKernel:      f.laneKernel,
-		laneArgs:        laneArgs,
-		laneResult:      laneResult,
+		name:              f.name,
+		argTypes:          argTypes,
+		result:            result,
+		volatility:        f.volatility,
+		cost:              f.cost,
+		traps:             f.traps,
+		preservesEquality: f.preservesEquality,
+		componentID:       f.componentID,
+		semanticVersion:   f.semanticVersion,
+		kernel:            f.kernel,
+		batchKernel:       f.batchKernel,
+		laneKernel:        f.laneKernel,
+		laneArgs:          laneArgs,
+		laneResult:        laneResult,
 	}, nil
 }
 

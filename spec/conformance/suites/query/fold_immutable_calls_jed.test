@@ -1,0 +1,110 @@
+# Plan-time folding of immutable built-in function calls (spec/design/planner.md §3.7,
+# builtin-registration.md D7): a call folds when its catalog row is immutable and every argument is
+# a constant of the fold domain — whether or not the function may trap — so EXPLAIN VERBOSE prints
+# its value and a row charges nothing for it. A call whose evaluation raises is left as written and
+# raises only where execution reaches it, with the error it always raised; an evaluation that
+# reserves scalar bytes (an amplifier such as repeat) is never folded, since that allowance is a
+# session setting; a stable or volatile call, and a call over a column, stay calls. EXPLAIN and cost
+# are jed's own, so the file is not oracle-checked.
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.order_by, query.explain, types.i32, types.decimal, types.f64, types.text, resource.cost_metering, resource.scalar_memory, func.abs, func.round
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO t VALUES (1, -5), (2, 65), (3, NULL)
+
+# ---- an immutable call that may trap folds over constants -------------------------------------------
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT abs(-5), round(2.5), chr(65), sqrt(2::f64) FROM t
+----
+0
+Scan t
+Full scan; output=[5, 3, 'A', 1.4142135623730951]
+
+# Folded, the calls charge nothing per row: the cost is the scan and the produced rows alone.
+# cost: 7
+query IRTR nosort
+SELECT abs(-5), round(2.5), chr(65), sqrt(2::f64) FROM t ORDER BY id
+----
+5
+3
+A
+1.4142135623730951
+5
+3
+A
+1.4142135623730951
+5
+3
+A
+1.4142135623730951
+
+# Over a column, each call is evaluated per row.
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT abs(v), chr(v) FROM t WHERE id = 2
+----
+0
+Filter
+filter=(#0 = 2); output=[abs(#1), chr(#1)]
+1
+Scan t
+PK bound: id = 2; touched=2
+
+# A folded call is a constant to the key bound, as a literal is.
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT v FROM t WHERE id = abs(-2)
+----
+0
+Filter
+filter=(#0 = 2); output=[#1]
+1
+Scan t
+PK bound: id = 2; touched=2
+
+# ---- a call that raises is left as written -------------------------------------------------------
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT id FROM t WHERE id > 100 AND chr(-1) = 'x'
+----
+0
+Filter
+filter=((#0 > 100) and (chr(-1) = 'x')); output=[#0]
+1
+Scan t
+PK bound: id > 100; touched=1
+
+# Never reached, it never raises: no row passes id > 100 first.
+query I nosort
+SELECT id FROM t WHERE id > 100 AND chr(-1) = 'x'
+----
+
+# Where execution reaches it, it raises as it always did.
+statement error 22023
+SELECT chr(-1)
+
+statement error 22023
+SELECT id FROM t WHERE chr(-1) = 'x'
+
+# ---- what does not fold ------------------------------------------------------------------------
+
+# repeat reserves scalar bytes, so it is not folded and still meets the session's allowance.
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT repeat('ab', 3)
+----
+0
+Result
+output=[repeat('ab', 3)]
+
+# max_scalar_bytes: 5
+statement error 54P04
+SELECT repeat('ab', 3)
+
+# now() is stable: never folded.
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT now() IS NULL
+----
+0
+Result
+output=[(now() is null)]

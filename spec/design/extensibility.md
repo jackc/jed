@@ -369,7 +369,19 @@ must carry:
   `immutable` function may back an index expression (§8.1) or be constant-folded
   ([planner.md §3.7](planner.md)), and any but a `volatile` one is a plan-time constant over constant
   arguments — a GIN or GiST operand evaluated once at scan open ([gin.md §6](gin.md)) — exactly as a
-  non-volatile built-in call is. A cross-core declaration (whether an `immutable` function is also
+  non-volatile built-in call is.
+- **Planner facts** (`traps`, default true, and `preserves_equality`, default false — the fields a
+  built-in's catalog row carries, [functions.md §15](functions.md)): a function declared unable to
+  trap, and not `volatile`, is a non-trapping value expression to the safe-conjunct gate, so a
+  conjunct over it moves into a relation's scan or a derived body as one over a classified built-in
+  does; declared to preserve equality too, it also moves into a grouped, `DISTINCT`, windowed or
+  set-operation body ([planner.md §3.2, §3.5](planner.md);
+  [builtin-registration.md](builtin-registration.md) §3.3 item 1, D2). A host operator and a
+  registered cast take their function's declarations, as they take its volatility. jed trusts them
+  as declared: a false `traps = false` can raise an error the query as written avoids, a false
+  `preserves_equality` can split rows that should match. Go `WithTraps(false)` /
+  `WithPreservesEquality(true)`; neither declaration affects folding, which reads volatility alone.
+  A cross-core declaration (whether an `immutable` function is also
   byte-identical on every core, governing G2) is part of §10's design and is **not built**: the
   registration API has no such field, and nothing taints a host result today.
 - **A checked result.** jed's strict type system is the engine's own invariant, so it does not take a
@@ -654,7 +666,8 @@ register_operator(symbol, function_name, [left_type, right_type])
 
 The named function must already be registered with exactly that two-argument signature. The operator
 takes everything else from the function: its kernel (single-row or batch), result type, strictness,
-`volatility`, cost, and component identity. A resolved `a && b` is the call node
+`volatility`, the planner facts `traps` and `preserves_equality` (§4.2), cost, and component
+identity. A resolved `a && b` is the call node
 `f(a, b)`, so it is evaluated, charged (declared cost, guarded against `max_cost`), batched (§4.2.1),
 type-checked (§4.2 checked result), and recorded as a dependency (§7/§7.1/§8.1) exactly as the
 call is. The function stays callable by its own name too, as PostgreSQL's operator functions are.
@@ -725,8 +738,9 @@ built-in resolution over the two declared types, implicit promotions included.
 
 **What the operator does not carry.** PostgreSQL's `COMMUTATOR`, `NEGATOR`, `RESTRICT`, `JOIN`,
 `HASHES` and `MERGES` clauses are not part of a registration. The planner treats a host operator as
-the opaque function call it is: it is never index-matched until §8.2 opclasses reference it, folded
-and treated as a plan-time constant by its function's volatility (§4.2), and estimated as the same
+the function call it is: it is never index-matched until §8.2 opclasses reference it, folded
+and treated as a plan-time constant by its function's volatility, moved by the safe-conjunct gate
+by its function's declared `traps` and `preserves_equality` (§4.2), and estimated as the same
 call written with the function name would be. Error messages, `EXPLAIN`, and persisted expression
 text keep the operator spelling: `EXPLAIN` renders it infix with its symbol, `(a && b)`, as a
 built-in operator ([explain.md](explain.md)); a host operator's result of a collatable type carries

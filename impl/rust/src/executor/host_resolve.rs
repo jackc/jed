@@ -66,6 +66,7 @@ pub(crate) fn host_call_node(
             result: f.result.clone(),
             op_right,
             volatile: f.volatility == crate::extension::Volatility::Volatile,
+            trap: host_trap_class(f),
         },
         sig_resolved(registry, &f.result),
     )

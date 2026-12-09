@@ -324,8 +324,9 @@ collation is deterministic):
 
 Every argument above needs the conjunct to give one answer for every member of an equality class.
 Comparisons, null tests, LIKE over text (not over a `bpchar` subject, which reads the padding — [bpchar.md](bpchar.md) §7), and every function and cast classified `traps = false` with
-`preserves_equality = true` do: equal arguments give equal results. A cast classified
-`preserves_equality = false` does not: `decimal` and the floats have equal values that render
+`preserves_equality = true` do — a host function, operator or registered cast by its function's
+declaration (§3.5): equal arguments give equal results. A cast classified
+`preserves_equality = false` does not, nor a host call not declared to preserve equality: `decimal` and the floats have equal values that render
 differently (`1.5 = 1.50`, `-0 = 0`), so `x::text = '1.50'` can separate rows `DISTINCT`, a grouping,
 a window partition, or a set operation's match treat as one. A conjunct containing such a cast is
 therefore body-pushed only into a **non-matching** body: every SELECT it reaches is ungrouped, has no
@@ -548,6 +549,14 @@ have yielded where it was written. The gate is decided per node over the resolve
     ([functions.md](functions.md) §15) — the scalar function calls and the text case folders
     (`lower`/`upper`, collation.md §16). The classification is name-level, so the planner looks it up
     by the call's catalog name;
+  - a call of a **host function**, a **host operator** or a **registered host cast** whose function
+    declares `traps = false` and is not `volatile` ([builtin-registration.md](builtin-registration.md)
+    §3.3 item 1, D2; Go `HostFunction.WithTraps(false)`). Its `preserves_equality` declaration
+    plays the catalog field's part in §3.2's body rule. The declaration is the host's, trusted as
+    declared (extensibility.md §2): a false one can raise an error the query as written avoids. A
+    volatile function never moves, whatever it declares — moving it would change how often it runs;
+    a `traps = false` built-in is immutable by definition. The resolver records the class on the
+    call node from the function's declarations;
   - an **integer `/` or `%`** (both operands, and so the result, of an integer type) whose divisor is
     a **plan-time literal** (below) that is NULL or an integer outside {0, −1}: integer division and
     modulus trap only on a zero divisor (`22012`) and on `MIN / −1` (`22003`).
@@ -555,7 +564,8 @@ have yielded where it was written. The gate is decided per node over the resolve
 Everything else stays in place: `+ - *` and unary minus (overflow), a decimal or float `/` or `%`,
 an integer one by a column or by 0 or −1, every trapping cast or function, `CASE` / `COALESCE` /
 `GREATEST` / `LEAST`, array, range, and json operators, an unproven regular expression, subqueries,
-outer references, and host functions (opaque, CLAUDE.md §13). A
+outer references, and every host function, operator or cast whose function declares nothing (the
+default: may trap, does not preserve equality) or is volatile. A
 `traps = false` classification asserts that the kernel raises nothing for any argument values, is
 immutable, and reads only its arguments and the handle's immutable Environment data; cost (`54P01`)
 and the plan-defined query-memory aborts are not traps — their visitation is defined by the selected
@@ -658,12 +668,19 @@ kinds** and every operand is a **constant of the fold domain**:
 - admitted kinds: cast (to a scalar type), unary minus, NOT, the arithmetic operators `+ - * / %`
   (not `||`, which resolves to a function call), comparison (any collation), AND, OR,
   IS [NOT] NULL, IS [NOT] DISTINCT FROM, CASE (both forms), COALESCE, GREATEST/LEAST, the
-  `ARRAY[…]` constructor, [NOT] LIKE / ILIKE, and a call of a built-in function whose name the
-  catalog classifies `traps = false` ([functions.md](functions.md) §15: `length`, `lower`, `upper`,
-  `left`, `strpos`, `md5`, `sha256`, `sign`, `trim_scale`, …). Such a kernel is immutable, reads
-  only its arguments (and the handle's immutable casing tables), and raises nothing, so it cannot
-  trip a guardrail — no amplifier reserves against the scalar allowance among them. **Host code
-  declared `immutable`** is admitted too ([layout-classes.md §4](layout-classes.md)): a call of a
+  `ARRAY[…]` constructor, [NOT] LIKE / ILIKE, and a call of a built-in function whose registration
+  is **`immutable`** — its catalog row's `volatility` for the overload the call resolved to
+  ([builtin-registration.md](builtin-registration.md) D7): the scalar functions (`abs`, `round`,
+  `sqrt`, `chr`, `encode`, `make_interval`, `to_char` over a non-timestamptz value, `age` of two
+  timestamps, …), the text case folders, the array functions spelled as calls (`array_length`,
+  `array_append`, `cardinality`, …; an array *operator* is excluded below), `num_nulls` /
+  `num_nonnulls`, and the text and bytea `||`. A hand-resolved name with no catalog row takes
+  PostgreSQL's volatility: `div`, `gcd`, `lcm`, both `width_bucket` forms, and `date_trunc` over a
+  timestamp or an interval are immutable; `date_trunc` over a `timestamptz` is not. Whether the
+  function may trap does not matter (`traps` is the conjunct-movement fact of §3.5, not a folding
+  one): an evaluation that raises is simply not folded (below). An immutable kernel reads only its
+  arguments and the handle's immutable Environment data (the casing tables), never the session, the
+  clock or entropy. **Host code declared `immutable`** is admitted too ([layout-classes.md §4](layout-classes.md)): a call of a
   host function registered `immutable`, a host operator whose function is `immutable`, a registered
   host cast whose function is `immutable`, and a host type's I/O casts (text → host type runs its
   input, host type → text its output; both immutable, [host-types.md §5.1](host-types.md)), and a
@@ -688,7 +705,11 @@ bytes of a text, bytes of a bytea, element headers plus payloads of an array) is
 bytes — the output-size bound, which keeps a constructed value out of the plan and EXPLAIN. If the
 evaluation raises any error (including that ceiling), or its value is outside the domain or the
 bound, the node stays as written and its error surfaces only where execution reaches
-it, exactly as before.
+it, exactly as before. Nor is an evaluation folded that **reserved scalar bytes**
+([cost.md](cost.md) §8.1: an amplifier such as `repeat`, `lpad`, `replace` or `array_replace`, a
+decimal transcendental): the scalar allowance is the session's `max_scalar_bytes`, so its `54P04`
+must surface where execution reaches the call, under the session that runs it, and a plan never
+depends on the session that resolved it.
 
 Then, whether or not the node folded, AND and OR drop a constant operand that cannot change the
 value:
@@ -726,17 +747,20 @@ reduces to `x` (identical results; the bare operand can then bound an access pat
 **What is never folded.** Columns, outer references, parameters (a bound parameter is a literal to
 the estimator — [estimator.md](estimator.md) §6.1 — but is not folded, so a cached plan never
 depends on a bound value), subqueries (the uncorrelated ones still fold at execution, §1), every
-built-in function call the catalog does not classify `traps = false` (an amplifier such as
-`repeat`, a growth kernel, anything that can raise, every stable or volatile function), a host
-function, operator or cast that is not `immutable`, a
-regular-expression match (its `regex_compile` / `regex_step` work and program limit are what a
-statement's cost ceiling bounds, [regex.md](regex.md) §6), the JSON, range, and array operators other than the constructor, array
-casts, a cast from text to a datetime type, and any value of type timestamptz, json, jsonb,
-jsonpath, range, or composite. These exclusions keep the pass free of session state (the time zone,
-input zone, and loaded zone data), clock, entropy, sequences, and every host code that is not
-declared `immutable`, and they keep folded output O(query text): no admitted built-in kind
-amplifies its input, and a host call's output is held to the same 1024-byte bound (a host value's
-payload is its body). Whether an immutable host kernel is pure is the host's promise
+built-in function call whose registration is `stable` or `volatile` (`now()`, `current_date`,
+`age` of one timestamp, `concat`, `format`, `nextval`, `random()`, the enum functions, …), an
+evaluation that raises or reserves scalar bytes (above), a host function, operator or cast that is
+not `immutable`, a regular-expression match or regular-expression function (`regexp_replace` and
+kin: its `regex_compile` / `regex_step` work and program limit are what a statement's cost ceiling
+bounds, [regex.md](regex.md) §6), the JSON, range, and array operators other than the constructor
+(an array `||`, `@>`, `<@`, `&&`, a subscript), array casts, a cast from text to a datetime type,
+the grammar forms that are not calls (`EXTRACT`, `NULLIF`, `AT TIME ZONE`), and any value of type
+timestamptz, json, jsonb, jsonpath, range, or composite (so a JSON, range or time-zone function
+never folds: an argument or its result is outside the domain). These exclusions keep the pass free
+of session state (the time zone, input zone, loaded zone data, and the scalar allowance), clock,
+entropy, sequences, and every host code that is not declared `immutable`, and they keep folded
+output O(query text): a folded call's output, built-in or host, is held to the 1024-byte bound (a
+host value's payload is its body), and an amplifier never folds. Whether an immutable host kernel is pure is the host's promise
 ([extensibility.md §2](extensibility.md)); the fold calls it once, where execution would have
 called it once per row. A persisted expression (a `DEFAULT`, `CHECK`, view, or index key) keeps its
 text and its recorded host dependencies as written: folding happens when a statement resolves it,
@@ -760,7 +784,10 @@ setting; [interval.md](interval.md) §4).
   operand loses its own `operator_eval` per evaluation (`SELECT CASE WHEN true THEN 100 … END FROM
   one` costs 3, not 4; `expr/case.test`, `expr/coalesce.test`). A folded function call or LIKE charges nothing per row, so
   `SELECT length('abc')` costs 1, the produced row (`expr/string_functions.test`), and
-  `id = length('ab')` bounds the primary key like `id = 2`. A folded immutable host call or cast
+  `id = length('ab')` bounds the primary key like `id = 2`; an immutable call that may trap folds the
+  same way when its evaluation succeeds (`SELECT abs(-5), round(2.5), chr(65)` charges nothing for
+  the calls, `query/fold_immutable_calls_jed.test`), while `chr(-1)` stays a call that raises
+  `22023` where it is reached. A folded immutable host call or cast
   charges neither its declared cost nor its `operator_eval` per row, so `addr << '10.0.0.0/8'::cidr`
   and `masklen('10.0.0.0/8'::cidr)` reach the operator as constants
   (`types/host_fold_jed.test`). Date, timestamp, and interval
@@ -780,14 +807,19 @@ setting; [interval.md](interval.md) §4).
   `INSERT … VALUES` slot, an UPDATE assignment, and a RETURNING item, and CASE / COALESCE trees
   whose constant conditions and arguments sit beside column arms (arm pruning), and non-trapping
   built-in calls (`length`, `strpos`, `sign`, `lower`, `left`, `md5`) and LIKE over constants,
+  immutable calls that may trap (`abs`, `gcd`, `chr`, `ascii`) and a raising `chr(-1)` behind an
+  unsatisfiable conjunct (left unfolded, never reached),
   date / timestamp / interval arithmetic and renders,
   with the same trees
   whose every literal is bound as a parameter.
 
-**PostgreSQL.** PostgreSQL's `eval_const_expressions` folds more (every immutable function and
-operator, in every clause) and raises a folding error at plan time, so `SELECT 1 / 0 FROM t WHERE
-false` fails there. jed folds a narrower set and never raises at plan time: that query returns no
-rows, as it did before folding existed. The rows of every query that succeeds in both are the same.
+**PostgreSQL.** PostgreSQL's `eval_const_expressions` folds every immutable function and operator
+of constant arguments, in every clause — the rule jed's function calls follow
+([builtin-registration.md](builtin-registration.md) D7) — and more (the JSON, range and array
+operators, values outside jed's fold domain, amplifiers), and it raises a folding error at plan
+time, so `SELECT 1 / 0 FROM t WHERE false` fails there. jed folds a narrower set and never raises at
+plan time: that query returns no rows, as it did before folding existed, and so does `SELECT
+chr(-1) FROM t WHERE false`. The rows of every query that succeeds in both are the same.
 
 ## 4. Stage 3 — physical/access-path selection: the rule inventory
 

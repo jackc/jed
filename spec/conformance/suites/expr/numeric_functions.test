@@ -207,7 +207,7 @@ SELECT factorial(5)
 120
 
 # beyond i64 range, exact (the result is arbitrary-precision numeric)
-# cost: 51
+# cost: 1
 query D nosort
 SELECT factorial(25)
 ----

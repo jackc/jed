@@ -694,6 +694,7 @@ pub(crate) fn resolve_set_op(
         RExpr::ArrayFunc {
             func,
             args: vec![rl, rr],
+            immutable: false,
         },
         ResolvedType::Bool,
     ))
@@ -893,6 +894,7 @@ pub(crate) fn resolve_bytea_concat(
             func: ScalarFunc::ByteaConcat,
             args: vec![a, b],
             result: ScalarType::Bytea,
+            immutable: true,
         },
         ResolvedType::bytea(),
     ))
@@ -942,6 +944,7 @@ fn resolve_text_concat(
             func: ScalarFunc::TextConcat,
             args: vec![a, b],
             result: ScalarType::Text,
+            immutable: true,
         },
         ResolvedType::Text,
     ))
@@ -1756,6 +1759,7 @@ pub(crate) fn resolve_width_bucket_array(
             operand: Box::new(ro),
             thresholds: Box::new(rt),
             collation,
+            immutable: true,
         },
         resolved_type_of(ScalarType::Int32),
     ))
@@ -1918,6 +1922,7 @@ pub(crate) fn resolve_concat(
         RExpr::ArrayFunc {
             func,
             args: vec![rl, rr],
+            immutable: false,
         },
         result,
     ))

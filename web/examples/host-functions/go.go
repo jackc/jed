@@ -33,6 +33,8 @@ func main() {
 			}).
 			WithVolatility(jed.VolatilityImmutable). // same inputs ⇒ same output
 			WithCost(2).                             //
+			WithTraps(false).                        // never returns an error, so a filter on it may run early
+			WithPreservesEquality(true).             // equal inputs ⇒ equal outputs
 			WithComponentID("com.example/discount"). // a stable identity for index-backing
 			WithSemanticVersion(1))                  // bump when a formula change invalidates keys
 	if err != nil {

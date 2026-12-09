@@ -50,7 +50,7 @@ SELECT to_char(ts, substr(s, 1, 0) || 'J') FROM t
 2460375
 
 # Constant operands are free.
-# cost: 2
+# cost: 1
 query T nosort
 SELECT to_char(timestamp '2024-03-05 13:04:05', 'YYYY-MM-DD')
 ----

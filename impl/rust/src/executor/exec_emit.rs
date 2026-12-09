@@ -2003,7 +2003,9 @@ impl Engine {
                 self.fold_uncorrelated_in_rexpr(zone, bound, ctes, cost)?;
                 self.fold_uncorrelated_in_rexpr(value, bound, ctes, cost)
             }
-            RExpr::DateTrunc { unit, value, zone } => {
+            RExpr::DateTrunc {
+            unit, value, zone, ..
+        } => {
                 self.fold_uncorrelated_in_rexpr(unit, bound, ctes, cost)?;
                 self.fold_uncorrelated_in_rexpr(value, bound, ctes, cost)?;
                 if let Some(z) = zone {

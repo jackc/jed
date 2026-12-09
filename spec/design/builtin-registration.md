@@ -1,11 +1,11 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: decided (2026-12-09); step 0 and §3.4 item 8 built (2026-12-09), the rest not built.**
-> An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on 2026-12-09;
-> most were refined or revised from the first proposal. §7 step 0 (the consistency fixes) and step
-> 4's item 8 (generic operator lexing, D11) are built in all three cores; nothing else is. The
-> contract docs describe what the cores do today; §7's steps change them, each in the same change as
-> its code.
+> **Status: decided (2026-12-09); step 0, step 1a and §3.4 item 8 built (2026-12-09), the rest not
+> built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
+> fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule) and step 4's item 8
+> (generic operator lexing, D11) are built; nothing else is. The contract docs describe what the
+> cores do today; §7's steps change them, each in the same change as its code.
 >
 > The goal, set by the maintainer: the only difference between a built-in and a host-provided
 > type, function, operator, aggregate or cast is that the built-in one is registered automatically.
@@ -216,7 +216,14 @@ so.
 
 1. **`traps` and `preserves_equality`** on functions, operators and casts, read by
    `nodeTrapClass`, `conjunctLossy` and `castTrapClass` (planner.md §3.2, §3.5). Default: may trap,
-   does not preserve equality. S.
+   does not preserve equality. S. *Built 2026-12-09 (step 1a)* on host functions (Go
+   `HostFunction.WithTraps(false)`, `WithPreservesEquality(true)`); a host operator and a registered
+   cast take their function's declarations, as they take its volatility, since each resolves to a
+   call of it (a cast-level field would only restate the function's). The resolver records the
+   declared class on the call node, which `nodeTrapClass` and `conjunctLossy` read as they read a
+   built-in's catalog class; a `volatile` function never moves, whatever it declares (moving it
+   changes how often it runs, and a `traps = false` built-in is immutable by definition). A host
+   that declares nothing keeps today's plans exactly. Corpus `types/host_planner_facts_jed.test`.
 2. **Plan-time constant.** A non-volatile call of constant arguments is a plan-time constant
    whatever its origin, so index bounds, GIN and GiST operands and estimator literals see through
    it (fixes `inet_col = $1::cidr`). S. *Built 2026-12-09 (step 0)* as the built-in rule: a host
@@ -230,7 +237,20 @@ so.
    see through a call of any registrant either. §8 item 5.
 3. **One fold rule.** A call folds when it is immutable, for every registrant, under the fold's
    existing bounds (§4 D7). `traps` no longer gates folding; it stays the conjunct-order and
-   pushdown fact of item 1. S, with corpus cost and `EXPLAIN` churn.
+   pushdown fact of item 1. S, with corpus cost and `EXPLAIN` churn. *Built 2026-12-09 (step 1a)*:
+   a built-in call folds when the overload it resolved to is `immutable` — its catalog row's
+   `volatility`, or PostgreSQL's for a hand-resolved name with no row (`div`, `gcd`, `lcm`,
+   `width_bucket`, `date_trunc` over a timestamp or interval, the text and bytea `||`) — over the
+   scalar functions, the array functions spelled as calls (an array operator stays excluded),
+   `num_nulls`/`num_nonnulls`, and the hand-resolved forms; the resolver records it on the call node.
+   One bound the design did not name proved necessary: an evaluation that **reserves scalar bytes**
+   (an amplifier: `repeat`, the pads, `replace`, `array_replace`, a decimal transcendental) is not
+   folded, because the allowance is the session's `max_scalar_bytes` and its `54P04` must still
+   surface where execution reaches the call (planner.md §3.7). 103 corpus records moved (costs down,
+   `EXPLAIN` printing constants); no result, type or error changed. `array_to_string` is catalog
+   `immutable` but renders a `timestamptz` element in the session zone; a `timestamptz[]` argument is
+   outside the fold domain, so folding is unaffected, and the call is recorded as not immutable for
+   folding — its index admission (which does not mark it) is §8 item 6.
 4. **Safe to discard** (layout-classes §4), read by `discardSafe`, admitting the declaring
    function to the columnar lanes. The hand-written `volatileScalarFuncs` list becomes the
    volatility field. S–M.
@@ -284,7 +304,10 @@ so.
 ### 3.5 Casts
 
 1. **Cast properties**: `traps`, `preserves_equality`, overflow behavior (casts.toml's fields on
-   `RegisterCast`). S.
+   `RegisterCast`). S. *Built 2026-12-09 (step 1a)* through the cast's function (§3.3 item 1).
+   Overflow behavior needs no field: casts.toml's `on_overflow` and `overflow_error` are read by no
+   core (only `traps` and `preserves_equality` are codegen'd); a host cast's kernel raises its own
+   error, as its function does.
 2. **Implicit-cast grading** (D9). A registered implicit cast's cost is a flat 10, so a host's own
    widening chain ties (`42725`). An implicit cast declares its coercion cost (default 10), and
    compare.toml's value `[[arg_coercion]]` rows become the costs of casts.toml's implicit casts.
@@ -608,7 +631,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
 1. **Declared properties** (§3.3 items 1, 3–6; §3.5 item 1), with D2 and D7. The built-ins' values
    come from the catalog fields they already have. D7 changes planner.md §3.7's admitted kinds to
    every immutable call and re-pins the corpus costs and `EXPLAIN` output that folding moves, the
-   one step here that changes corpus costs.
+   one step here that changes corpus costs. Split in two: **1a** (§3.3 items 1 and 3, §3.5 item 1:
+   declared `traps` and `preserves_equality`, D7's fold rule) is *built 2026-12-09*; **1b** (§3.3
+   items 4–6: discard safety and the lanes, estimator facts, commutator and negator) is not.
 2. **Kernel context, NULL handling and the engine-kernel catalog** (§3.2 items 1–2 and 5; §3.1
    item 3), with D3 and D4. The first named kernels are the ones a host type of an existing layout
    class can reuse (the integer arithmetic, the text functions).
@@ -649,3 +674,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    literal, a parameter, an outer or a sibling column, so `inet_col = $1::cidr` (the key compared
    to `inet($1)`), `dec_col = $1::i32` and `k = abs($1)` scan in full. Taking it moves built-in plans
    and costs too, so it is decided on its own, not as step 0's host-symmetry fix (§3.3 item 2).
+6. `array_to_string` (catalog `immutable`) renders a `timestamptz` element in the session zone, but
+   index admission does not mark the call nonimmutable as it does `to_jsonb` over a `timestamptz`
+   (`containsTimestamptz`), so an index over `array_to_string(tstz_array_col, ',')` is accepted and
+   its keys depend on the session zone. Found in step 1a; a catalog or admission fix (PostgreSQL
+   marks `array_to_string` stable), not taken there.

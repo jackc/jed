@@ -211,30 +211,52 @@ SELECT width_bucket(5, ARRAY['a', 'c'])
 statement error 42883
 SELECT width_bucket('a'::text, ARRAY[1, 2])
 
-# --- cost: 1 (the width_bucket node) + 3 (one operator_eval per search step over 5 thresholds: mid 2,
-# 4, 3) + 1 (the produced row) = 5; the constant ARRAY[…] folds at plan time (planner.md §3.7) -----
-# cost: 5
+# --- cost: a call over constants folds at plan time (planner.md §3.7), so it costs only the
+# produced row; over a value read per row it charges 1 (the width_bucket node) + 3 (one operator_eval
+# per search step over 5 thresholds: mid 2, 4, 3) on each row ------------------------------------
+# cost: 1
 query I nosort
 SELECT width_bucket(5, ARRAY[1, 3, 4, 6, 7])
 ----
 3
 
 # a long decimal pair adds its size-scaled decimal_work per search step (cost.md §3)
-# cost: 18
+# cost: 1
 query I nosort
 SELECT width_bucket(0.123456789012345678901234567890, ARRAY[0.1234567890123456789012345678, 0.12345678901234567890123456789012])
 ----
 1
 
 # a text pair adds varlen_compare per search step (the shorter operand's code points − 1, cost.md §3)
-# cost: 18
+# cost: 1
 query I nosort
 SELECT width_bucket('abcdefgh', ARRAY['abcdefga', 'abcdefgz'])
 ----
 1
 
-# the empty array searches nothing: 1 (the node; the constant '{}' literal is free) + 1 (the row)
-# cost: 2
+# The same three calls over a derived table's column, evaluated per row: each costs the derived
+# row (its scan and production) plus the call's node and search steps — the integer call 4, the
+# decimal and text calls 13 more, as the units above state.
+# cost: 9
+query I nosort
+SELECT width_bucket(v, ARRAY[1, 3, 4, 6, 7]) FROM (SELECT 5 AS v FROM wb WHERE id = 1) s
+----
+3
+
+# cost: 22
+query I nosort
+SELECT width_bucket(v, ARRAY[0.1234567890123456789012345678, 0.12345678901234567890123456789012]) FROM (SELECT 0.123456789012345678901234567890 AS v FROM wb WHERE id = 1) s
+----
+1
+
+# cost: 22
+query I nosort
+SELECT width_bucket(v, ARRAY['abcdefga', 'abcdefgz']) FROM (SELECT 'abcdefgh' AS v FROM wb WHERE id = 1) s
+----
+1
+
+# the empty array searches nothing, and a constant call folds: 1 (the row)
+# cost: 1
 query I nosort
 SELECT width_bucket(5, '{}'::i32[])
 ----

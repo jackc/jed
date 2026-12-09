@@ -11,7 +11,7 @@
 # requires: query.select, query.select_no_from, cast.operator, types.i32, types.text, types.bytea, resource.cost_metering
 
 # --- the format name folds ASCII case ----------------------------------------------------
-# cost: 6
+# cost: 1
 query TTTTT nosort
 SELECT encode('abc'::bytea, 'BASE64'), encode('a'::bytea, 'bAsE64'), encode('\x00'::bytea, 'ESCAPE'), decode('616263', 'HEX'), decode('YWJj', 'Base64')
 ----
@@ -30,7 +30,7 @@ SELECT decode('a', 'BASE65')
 # --- encode's line wrap: 57·k input bytes end with a newline ------------------------------
 # 56 bytes: 18 full groups + a padded group = 76 chars, no newline; 57: 76 + '\n'; 58: 76 + '\n' +
 # 'YQ=='; 60: 81 (the former pin); 114: two full lines, each newline-terminated; 115: 154 + 4
-# cost: 493
+# cost: 491
 query IIIIIII nosort
 SELECT length(encode(repeat('a', 56)::bytea, 'base64')), length(encode(repeat('a', 57)::bytea, 'base64')), length(encode(repeat('a', 58)::bytea, 'base64')), length(encode(repeat('a', 60)::bytea, 'base64')), length(encode(repeat('a', 114)::bytea, 'base64')), length(encode(repeat('a', 115)::bytea, 'base64')), length(encode(''::bytea, 'base64'))
 ----
@@ -50,7 +50,7 @@ SELECT decode(encode(repeat('a', 115)::bytea, 'base64'), 'base64') = repeat('a',
 true
 
 # --- decode: padding as PostgreSQL accepts it ---------------------------------------------
-# cost: 9
+# cost: 1
 query TTTTTTTT nosort
 SELECT decode('YW=j', 'base64'), decode('YQ==YQ==', 'base64'), decode('YQ=A', 'base64'), decode('Y Q = =', 'base64'), decode('AB==', 'base64'), decode('AAB=', 'base64'), decode('', 'base64'), decode('AA==', 'base64')
 ----

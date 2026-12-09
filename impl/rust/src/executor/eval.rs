@@ -1954,7 +1954,9 @@ impl RExpr {
                     )
                 })
             }),
-            RExpr::DateTrunc { unit, value, zone } => outline(|| {
+            RExpr::DateTrunc {
+                unit, value, zone, ..
+            } => outline(|| {
                 m.charge(COSTS.operator_eval);
                 let uv = unit.eval(row, env, m)?;
                 let vv = value.eval(row, env, m)?;
@@ -2199,7 +2201,9 @@ impl RExpr {
             RExpr::HostFunc { id, args, .. } => {
                 outline(|| eval_host_func(self, *id, args, row, env, m))
             }
-            RExpr::ScalarFunc { func, args, result } => outline(|| {
+            RExpr::ScalarFunc {
+                func, args, result, ..
+            } => outline(|| {
                 // One operator_eval per call (the uniform weight); arguments charge their own.
                 m.charge(COSTS.operator_eval);
                 // quote_nullable is the one NON-STRICT scalar function (null = "none"): a NULL
@@ -3385,7 +3389,7 @@ impl RExpr {
             // per call; arguments charge their own. NULL handling is per-kernel (the introspectors
             // propagate, the builders are non-strict), so — unlike `ScalarFunc` — there is no
             // blanket NULL short-circuit here.
-            RExpr::ArrayFunc { func, args } => outline(|| {
+            RExpr::ArrayFunc { func, args, .. } => outline(|| {
                 m.charge(COSTS.operator_eval);
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
@@ -3454,6 +3458,7 @@ impl RExpr {
                 func,
                 args,
                 array_form,
+                ..
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
                 if matches!(
@@ -3829,6 +3834,7 @@ impl RExpr {
                 operand,
                 thresholds,
                 collation,
+                ..
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
                 let ov = operand.eval(row, env, m)?;

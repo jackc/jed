@@ -11,7 +11,8 @@
 // §4.2.1 "Lane kernels"), one or more per lane form — six aggregates (extensibility.md §4.2.3)
 // covering the folding rules — and lower(icase), mod(ord64, ord64) and twice(text): overloads of
 // names dedicated resolvers own and a collatable host result (builtin-registration.md §3.8, §3.3
-// item 8). It has no PostgreSQL counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
+// item 8) — and declared planner facts on ord_value and flag_value (builtin-registration.md §3.3
+// item 1). It has no PostgreSQL counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
 // errors.
 //
 //   const b = new EnvironmentBuilder();
@@ -252,6 +253,24 @@ function hostBoolArg(v: Value): boolean {
 }
 
 type Fn = { name: string; args: string[]; result: string; kernel: HostKernel };
+
+// plannerFacts is a function's declared traps / preservesEquality (builtin-registration.md §3.3
+// item 1). ord_value reads the integer an ord value carries: it cannot fail, and equal ords give
+// equal integers; it backs the explicit ord64 → i64 cast, which takes the same facts. flag_value
+// reads a flag's boolean: it cannot fail. It preserves equality too, but declares only
+// traps = false — an under-claim, still true — so the corpus shows a function that moves into a
+// plain body and not into a grouped or DISTINCT one (planner.md §3.2). step_value, as total as
+// ord_value, declares neither: a call of it never moves.
+function plannerFacts(name: string): { traps?: boolean; preservesEquality?: boolean } {
+  switch (name) {
+    case "ord_value":
+      return { traps: false, preservesEquality: true };
+    case "flag_value":
+      return { traps: false };
+    default:
+      return {};
+  }
+}
 
 function functions(): Fn[] {
   const fs: Fn[] = [];
@@ -700,6 +719,7 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
       kernel: f.kernel,
       volatility: "immutable",
       componentId: componentOf(f.name, f.args),
+      ...plannerFacts(f.name),
     });
   }
   b.registerCast({ source: "i64", target: "ord64", function: "ord64", context: "assignment" });

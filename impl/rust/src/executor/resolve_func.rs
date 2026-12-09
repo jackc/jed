@@ -490,6 +490,7 @@ fn resolve_func_call_dispatch(
                 func: ScalarFunc::Div,
                 args: vec![rl, rr],
                 result: ScalarType::Decimal,
+                immutable: true,
             },
             resolved_type_of(ScalarType::Decimal),
         ));
@@ -517,6 +518,7 @@ fn resolve_func_call_dispatch(
                 func,
                 args: vec![rl, rr],
                 result,
+                immutable: true,
             },
             resolved_type_of(result),
         ));
@@ -577,6 +579,7 @@ fn resolve_func_call_dispatch(
                 func: ScalarFunc::WidthBucket,
                 args: rargs,
                 result: ScalarType::Int32,
+                immutable: true,
             },
             resolved_type_of(ScalarType::Int32),
         ));
@@ -786,6 +789,7 @@ pub(crate) fn resolve_array_text_func(
     }
     let to_string = name == "array_to_string";
     let mut rargs = Vec::with_capacity(args.len());
+    let mut array_tstz = false;
     for (i, a) in args.iter().enumerate() {
         if i == 0 && to_string {
             // An untyped operand (a bare string literal or `$N`) cannot bind the polymorphic type.
@@ -794,7 +798,7 @@ pub(crate) fn resolve_array_text_func(
             }
             let (r, t) = resolve(scope, a, None, agg, params)?;
             match t {
-                ResolvedType::Array(_) => {}
+                ResolvedType::Array(_) => array_tstz = t.contains_timestamptz(),
                 ResolvedType::Null => return Err(untyped_array_operand()),
                 _ => return Err(no_func_overload(name)),
             }
@@ -816,6 +820,9 @@ pub(crate) fn resolve_array_text_func(
         RExpr::ArrayFunc {
             func: array_func_id(name),
             args: rargs,
+            // array_to_string renders a timestamptz element in the session zone, though its catalog
+            // row says immutable: such a call is not immutable (and so never folds, planner.md §3.7).
+            immutable: !to_string || !array_tstz,
         },
         result,
     ))
@@ -1066,6 +1073,7 @@ pub(crate) fn resolve_make_interval(
             func: ScalarFunc::MakeInterval,
             args: rargs,
             result: ScalarType::Interval,
+            immutable: desc.volatility == "immutable",
         },
         ResolvedType::Interval,
     ))
@@ -1159,6 +1167,7 @@ pub(crate) fn resolve_make_timestamp(
             func,
             args: rargs,
             result,
+            immutable: !is_tz && desc.volatility == "immutable",
         },
         resolved_type_of(result),
     ))
@@ -1928,6 +1937,7 @@ fn adopt_scalar_overload(
             func,
             args: rargs,
             result,
+            immutable: desc.volatility == "immutable",
         },
         resolved_type_of(result),
     ))
@@ -2083,6 +2093,7 @@ pub(crate) fn resolve_variadic_func(
             func: variadic_func_id(name),
             args: rargs,
             array_form: variadic,
+            immutable: desc.volatility == "immutable",
         },
         resolved_type_of(result),
     ))
@@ -4036,7 +4047,9 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             std::slice::from_ref(arg),
         ),
         RExpr::AtTimeZone { zone, value, .. } => binary(value, "at time zone", zone),
-        RExpr::DateTrunc { unit, value, zone } => {
+        RExpr::DateTrunc {
+            unit, value, zone, ..
+        } => {
             let mut args = vec![render_rexpr(unit), render_rexpr(value)];
             if let Some(zone) = zone {
                 args.push(render_rexpr(zone));
@@ -4078,7 +4091,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             ..
         } if args.len() == 2 => binary(&args[0], name, &args[1]),
         RExpr::HostFunc { name, args, .. } => explain_call(name, args),
-        RExpr::ArrayFunc { func, args } => explain_call(explain_array_func(func), args),
+        RExpr::ArrayFunc { func, args, .. } => explain_call(explain_array_func(func), args),
         RExpr::RangeFunc { func, args } => explain_call(explain_range_func(*func), args),
         RExpr::RegexFunc { func, args, .. } => explain_call(explain_regex_func(*func), args),
         RExpr::RangeCtor { elem, args } => explain_call(

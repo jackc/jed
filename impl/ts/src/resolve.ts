@@ -5315,7 +5315,13 @@ export function resolveByteaConcat(
     );
   }
   return {
-    node: { kind: "scalarFunc", func: "bytea_concat", args: [a.node, b.node], result: "bytea" },
+    node: {
+      kind: "scalarFunc",
+      func: "bytea_concat",
+      args: [a.node, b.node],
+      result: "bytea",
+      immutableCall: true,
+    },
     type: BYTEA_RT,
   };
 }
@@ -5350,7 +5356,13 @@ function resolveTextConcat(
   const a = operand(lhs, rl);
   const b = operand(rhs, rr);
   return {
-    node: { kind: "scalarFunc", func: "text_concat", args: [a, b], result: "text" },
+    node: {
+      kind: "scalarFunc",
+      func: "text_concat",
+      args: [a, b],
+      result: "text",
+      immutableCall: true,
+    },
     type: { kind: "text" },
   };
 }
@@ -6224,7 +6236,13 @@ export function resolveWidthBucketArray(
         )
       : null;
   return {
-    node: { kind: "widthBucketArray", operand: ro.node, thresholds: rt.node, collation },
+    node: {
+      kind: "widthBucketArray",
+      operand: ro.node,
+      thresholds: rt.node,
+      collation,
+      immutableCall: true,
+    },
     type: resolvedTypeOf("i32"),
   };
 }

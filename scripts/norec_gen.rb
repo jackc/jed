@@ -857,7 +857,7 @@ VIEW_WRITE_REQ = %w[ddl.view dml.view_write dml.view_on_conflict ddl.create_tabl
                     expr.comparison_value null.three_valued types.i32].freeze
 CONSTANT_FOLDING_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                           query.where_eq query.comparison_order query.logical_connectives query.order_by
-                          query.constant_folding harness.params expr.arithmetic expr.case expr.coalesce
+                          query.constant_folding harness.params expr.arithmetic expr.case expr.coalesce func.abs
                           expr.comparison_value null.three_valued types.i32 dml.update dml.returning
                           query.group_by query.aggregates query.order_by_keys query.order_by_expr types.text expr.like
                           types.date types.timestamp types.interval cast.scalar_text].freeze
@@ -6625,6 +6625,28 @@ def gen_constant_folding(seed)
     out << "# evaluated per row (every literal bound)"
     out << "# params: #{lq.call(w)}"
     q(out, "T", "SELECT md5(lower($1::text)) FROM t WHERE id = #{rows.first[0]}", [Digest::MD5.hexdigest(w.downcase)])
+  end
+
+  # Immutable built-in calls that may trap (builtin-registration.md D7): `abs`, `gcd`, `chr` and
+  # `ascii` fold over constants; a raising call (`chr(-1)`, 22023) is left as written, so behind a
+  # conjunct no row passes it is never reached in either spelling.
+  3.times do
+    n = rng.rand(-9..9)
+    g = rng.rand(1..12)
+    c = rng.rand(65..90)
+    val = n.abs + g.gcd(6) + (c - 64)
+    lq = ->(x) { "'#{x}'" }
+    exp = rows.select { |_, x| cmp3.call(x, "<", val) == true }.map { |id, _| id.to_s }
+    out << "# folded (literals)"
+    q(out, "I", "SELECT id FROM t WHERE x < abs(#{n}) + gcd(#{g}, 6) + ascii(chr(#{c})) - 64 ORDER BY id", exp)
+    out << "# evaluated per row (every literal bound)"
+    out << "# params: #{n}, #{g}, #{c}"
+    q(out, "I", "SELECT id FROM t WHERE x < abs($1::i32) + gcd($2::i32, 6) + ascii(chr($3::i32)) - 64 ORDER BY id", exp)
+    out << "# folded (literals): the raising call stays unfolded and unreached"
+    q(out, "I", "SELECT id FROM t WHERE id > 1000 AND chr(-1) = #{lq.call('a')} ORDER BY id", [])
+    out << "# evaluated per row (every literal bound)"
+    out << "# params: -1"
+    q(out, "I", "SELECT id FROM t WHERE id > 1000 AND chr($1::i32) = #{lq.call('a')} ORDER BY id", [])
   end
 
   # Date, timestamp, and interval arithmetic over constants (planner.md §3.7): the day count of a

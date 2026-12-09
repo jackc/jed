@@ -113,9 +113,10 @@ INSERT INTO l VALUES (1, 'a%'), (2, 'ab'), (3, NULL)
 statement error 42804
 SELECT 5 LIKE $1
 
-# A LIKE pattern or ESCAPE may be bound (both are like_escape arguments, typed text), and a bound
-# pattern costs exactly what the literal does.
-# cost: 11
+# A LIKE pattern or ESCAPE may be bound (both are like_escape arguments, typed text). A literal
+# pattern's like_escape call folds at plan time (planner.md §3.7) while a bound one, a parameter, is
+# never folded, so the bound pattern costs one like_escape operator_eval per row more.
+# cost: 8
 query I nosort
 SELECT id FROM l WHERE s LIKE 'a#%' ESCAPE '#' ORDER BY id
 ----

@@ -1294,8 +1294,9 @@ type rExpr struct {
 	temporal *temporalTypmod // reCast: a timestamp(p) / timestamptz(p) / qualified-interval target's typmod (timestamp.md §8, interval.md §6.1); reArrayCast: the element's
 	castElem *colType        // reArrayCast: the target element ColType (nil ⇒ array → text); reCompositeCast: the target composite ColType (nil ⇒ composite → text)
 	// trap is a reCast's trap classification (functions.md §15), recorded at resolve from the
-	// cast's source and target types (casts.toml); the zero value may trap. Read only by the
-	// planner's safe-conjunct gate (planner.md §3.5).
+	// cast's source and target types (casts.toml), or a reHostFunc's from its function's declared
+	// traps / preserves_equality (hostTrapClass); the zero value may trap. Read only by the
+	// planner's safe-conjunct gate and body pushdown (planner.md §3.2, §3.5).
 	trap    trapClass
 	lhs     *rExpr // reArith, reCompare, reAnd, reOr, reDistinct
 	rhs     *rExpr // reArith, reCompare, reAnd, reOr, reDistinct
@@ -1492,6 +1493,13 @@ type rExpr struct {
 	// reHostFunc: the call is a host OPERATOR (cText its symbol), rendered infix (extensibility.md
 	// §4.2.2).
 	hostOp bool
+	// immutableCall marks a built-in function call whose registration is immutable — its catalog
+	// row's volatility, or PostgreSQL's for a hand-resolved name with no row (div, gcd, lcm,
+	// width_bucket, date_trunc over a timestamp or interval) and the text and bytea || — on a
+	// reScalarFunc, reArrayFunc (a function spelling: an array operator never sets it), reVariadic,
+	// reWidthBucketArray or reDateTrunc. Such a call folds over constants (planner.md §3.7,
+	// builtin-registration.md D7); the zero value never folds.
+	immutableCall bool
 	// reHostFunc: the function is declared volatile, so the call is never a plan-time constant
 	// (rexprAvailable), as a volatile built-in is not.
 	hostVolatile bool

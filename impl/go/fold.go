@@ -73,8 +73,9 @@ func foldSelf(db *engine, e *rExpr) {
 	}
 	if foldOperandsConstant(e) {
 		env := &evalEnv{exec: db}
-		v, err := e.eval(nil, env, newMeterWithLimit(foldCostLimit))
-		if err == nil && foldValueInDomain(v) && foldSizeOK(e, v) {
+		m := newMeterWithLimit(foldCostLimit)
+		v, err := e.eval(nil, env, m)
+		if err == nil && !foldReservedScalar(m) && foldValueInDomain(v) && foldSizeOK(e, v) {
 			*e = *valueToRExpr(v)
 			return
 		}
@@ -190,8 +191,10 @@ func foldAdmitted(db *engine, e *rExpr) bool {
 	case reCast, reNeg, reNot, reArith, reCompare, reAnd, reOr, reIsNull, reDistinct,
 		reCase, reCoalesce, reGreatestLeast, reArray, reLike, reCasing:
 		return true
-	case reScalarFunc:
-		return scalarFuncFoldable(e.sfunc)
+	case reScalarFunc, reArrayFunc, reVariadic, reWidthBucketArray, reDateTrunc:
+		// A built-in function call whose registration is immutable (builtin-registration.md D7),
+		// recorded at resolve; an array operator's reArrayFunc never is.
+		return e.immutableCall
 	case reHostFunc:
 		// A host function, host operator or registered host cast whose function is declared
 		// immutable (planner.md §3.7, layout-classes.md §4).
@@ -226,34 +229,24 @@ func foldHostRegistry(db *engine) *hostRegistry {
 	return db.session.env.hosts
 }
 
-// scalarFuncFoldable reports whether a built-in call folds: the catalog classifies its name
-// traps = false (functions.md §15) — immutable, reading only its arguments, raising nothing.
-func scalarFuncFoldable(f scalarFunc) bool {
-	if f == sfByteaConcat || f == sfTextConcat {
-		// The || forms have no catalog row (Rust names them bytea_concat / text_concat).
-		return false
-	}
-	name := explainScalarFunc(f)
-	found := false
-	for i := range operators {
-		if operators[i].Name == name {
-			if operators[i].Traps {
-				return false
-			}
-			found = true
-		}
-	}
-	return found
+// foldReservedScalar reports whether a fold evaluation reserved against the scalar-byte allowance
+// (memory.md §3, max_scalar_bytes): an amplifying kernel (repeat, lpad, replace, a decimal
+// transcendental, …). Such an evaluation is not folded: the allowance is a session setting, so its
+// 54P04 must surface where execution reaches the call, under the session that runs it
+// (planner.md §3.7).
+func foldReservedScalar(m *costMeter) bool {
+	return m.scalarBytes != nil && *m.scalarBytes > 0
 }
 
 // foldMaxCallBytes is the largest folded function-call value (planner.md §3.7), in payload bytes.
 const foldMaxCallBytes = 1024
 
 // foldSizeOK is the output-size bound on a folded function call (planner.md §3.7): a built-in
-// call, and a host call or I/O cast (host code; a host value's payload is its body).
+// call (|| included), and a host call or I/O cast (host code; a host value's payload is its body).
 func foldSizeOK(e *rExpr, v Value) bool {
 	switch e.kind {
-	case reScalarFunc, reCasing, reHostFunc, reCompositeCast, reHostTypmod:
+	case reScalarFunc, reCasing, reArrayFunc, reVariadic, reWidthBucketArray, reDateTrunc,
+		reHostFunc, reCompositeCast, reHostTypmod:
 		return memPayloadBytes(v) <= foldMaxCallBytes
 	}
 	return true

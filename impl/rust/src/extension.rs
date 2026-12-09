@@ -26,7 +26,8 @@
 //     it, so cost, error order, and results are identical to batch-of-one by construction.
 //
 // `volatility` is read by the planner (folding, index admission, plan-time constants, batch
-// prefetch). `cost` IS enforced: a host function's declared static weight is charged per call
+// prefetch); `traps` and `preserves_equality` by the safe-conjunct gate and body pushdown
+// (planner.md §3.2, §3.5; builtin-registration.md §3.3 item 1). `cost` IS enforced: a host function's declared static weight is charged per call
 // (cost.md §6 design (a)). extensibility.md §10's cross-core declaration and its taint are design
 // only, not built, so the API has no such declaration.
 
@@ -349,6 +350,12 @@ pub struct HostFunction {
     pub(crate) volatility: Volatility,
     /// The declared static cost weight (cost.md §6 design (a)), charged once per call. Non-negative.
     pub(crate) cost: i64,
+    /// `traps` (default `true`) and `preserves_equality` (default `false`) are the planner facts a
+    /// built-in function's catalog row carries (functions.md §15), declared by the host and trusted
+    /// as declared (builtin-registration.md D2): see [`traps`](Self::traps) /
+    /// [`preserves_equality`](Self::preserves_equality).
+    pub(crate) traps: bool,
+    pub(crate) preserves_equality: bool,
     /// The **component identity** (extensibility.md §7, step 4) — a stable string the host chooses
     /// (e.g. `"com.example.geo/geo_hash"`) that identifies this function's *implementation*
     /// independently of its SQL name. `None` (the default) is fine for an ad-hoc-query-only function;
@@ -416,7 +423,7 @@ pub(crate) fn call_scratch_addresses() -> (Vec<usize>, usize) {
 
 impl HostFunction {
     /// A host scalar function with a **single-row** kernel and safe defaults — `Volatile`, unit
-    /// cost. Refine with [`volatility`](Self::volatility) / [`cost`](Self::cost). A batch evaluation calls it once per
+    /// cost, possibly trapping, not preserving equality. Refine with [`volatility`](Self::volatility) / [`cost`](Self::cost). A batch evaluation calls it once per
     /// row (§4.2.1); use [`batched`](Self::batched) to take a whole column per call instead.
     ///
     /// An argument or result type is a [`ScalarType`] or a type name ([`DeclaredType`]) — a host
@@ -474,6 +481,8 @@ impl HostFunction {
             declared_result: result,
             volatility: Volatility::Volatile,
             cost: 1,
+            traps: true,
+            preserves_equality: false,
             component_id: None,
             semantic_version: 0,
             kernel,
@@ -484,6 +493,30 @@ impl HostFunction {
     /// Declare the planning volatility (default `Volatile`).
     pub fn volatility(mut self, v: Volatility) -> Self {
         self.volatility = v;
+        self
+    }
+
+    /// Declare whether the function may raise an error (default `true`). `traps(false)` asserts that
+    /// the kernel raises nothing for any argument values of its declared types, so the planner may
+    /// evaluate a call of it on rows the query as written would not reach: a WHERE or ON conjunct
+    /// over it may move into one relation's scan or into a derived table's body, as a conjunct over
+    /// a built-in function that cannot fail does. A volatile function is never moved, whatever it
+    /// declares. The declaration also covers the function's use as a registered cast or operator.
+    /// jed trusts it: a function declared `traps(false)` that raises may raise an error the query as
+    /// written avoids.
+    pub fn traps(mut self, traps: bool) -> Self {
+        self.traps = traps;
+        self
+    }
+
+    /// Declare whether equal arguments always give equal results (default `false`). Equal means
+    /// equal by the argument and result types' own equality, so a function that renders 1.5 and
+    /// 1.50 differently does not preserve it. With [`traps(false)`](Self::traps), it lets a conjunct
+    /// over the function move into the body of a grouped, DISTINCT, windowed or set-operation
+    /// query, where a function that can separate equal values could split rows that should match;
+    /// it is read only together with `traps(false)`. jed trusts it as declared.
+    pub fn preserves_equality(mut self, preserves: bool) -> Self {
+        self.preserves_equality = preserves;
         self
     }
 

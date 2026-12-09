@@ -1,7 +1,10 @@
 //! The planner's safe-conjunct gate (spec/design/planner.md §3.5) and the widened set-operation arm
 //! rewrite (§3.6). Which casts and functions cannot trap is catalog data (functions.md §15):
 //! casts.toml and catalog.toml classify them, and the codegen emits `NON_TRAPPING_CASTS` and the
-//! operators' `traps` / `preserves_equality` fields. This module only reads that data.
+//! operators' `traps` / `preserves_equality` fields. A host function, operator or registered cast
+//! declares the same two facts on its function (`HostFunction::traps` / `preserves_equality`;
+//! builtin-registration.md §3.3 item 1, D2), recorded on its call node at resolve. This module only
+//! reads that data.
 
 use super::*;
 use std::collections::HashMap;
@@ -77,6 +80,18 @@ pub(crate) fn cast_trap_class(
         .map_or(TrapClass::May, |c| TrapClass::of(c.preserves_equality))
 }
 
+/// A host function's declared trap classification (builtin-registration.md §3.3 item 1): `May`
+/// unless it declares `traps = false` (the default may trap), then by its declared
+/// `preserves_equality`. A volatile function is `May` whatever it declares: moving a call changes
+/// how many times it runs, and a built-in classified `traps = false` is immutable by definition
+/// (functions.md §15). Its use as a host operator or registered cast is the same call node.
+pub(crate) fn host_trap_class(f: &crate::extension::HostFunction) -> TrapClass {
+    if f.traps || f.volatility == crate::extension::Volatility::Volatile {
+        return TrapClass::May;
+    }
+    TrapClass::of(f.preserves_equality)
+}
+
 /// Each catalog function name's (name-level) trap classification.
 fn function_traps() -> &'static HashMap<&'static str, TrapClass> {
     static TABLE: OnceLock<HashMap<&'static str, TrapClass>> = OnceLock::new();
@@ -117,13 +132,16 @@ fn function_trap_class(e: &RExpr) -> TrapClass {
 }
 
 /// A value node's own trap classification, ignoring its children: `None` for a column, parameter,
-/// or literal; the cast's recorded class; a function's catalog class.
+/// or literal; the cast's recorded class; a function's catalog class; a host call's declared class,
+/// recorded at resolve.
 fn node_trap_class(e: &RExpr) -> TrapClass {
     match e {
         RExpr::Column(_) | RExpr::Param(_) => TrapClass::None,
         // A composite cast records `None` only for host → text (resolve_func.rs `cast_to_text`);
         // every other one is `May`.
-        RExpr::Cast { trap, .. } | RExpr::CompositeCast { trap, .. } => *trap,
+        RExpr::Cast { trap, .. }
+        | RExpr::CompositeCast { trap, .. }
+        | RExpr::HostFunc { trap, .. } => *trap,
         RExpr::ScalarFunc { .. } | RExpr::Casing { .. } => function_trap_class(e),
         // Integer `/` and `%` trap only on a zero divisor (22012) and on `MIN / -1` (22003): a
         // plan-time divisor outside {0, −1} (or NULL, which yields NULL) proves neither can happen.
@@ -147,12 +165,16 @@ pub(crate) fn non_trapping(e: &RExpr) -> bool {
             .all(non_trapping)
 }
 
-/// Whether a pushdown-safe conjunct contains a cast or function that may give different results for
-/// equal values (`NoneLossy`), which keeps it out of bodies that match rows (planner.md §3.2).
+/// Whether a pushdown-safe conjunct contains a cast or function — built-in or host — that may give
+/// different results for equal values (`NoneLossy`), which keeps it out of bodies that match rows
+/// (planner.md §3.2).
 pub(crate) fn conjunct_lossy(e: &RExpr) -> bool {
     (matches!(
         e,
-        RExpr::Cast { .. } | RExpr::ScalarFunc { .. } | RExpr::Casing { .. }
+        RExpr::Cast { .. }
+            | RExpr::ScalarFunc { .. }
+            | RExpr::Casing { .. }
+            | RExpr::HostFunc { .. }
     ) && node_trap_class(e) == TrapClass::NoneLossy)
         || estimator_expression_children(e)
             .into_iter()
@@ -277,5 +299,114 @@ pub(crate) fn non_matching_body(q: &QueryPlan) -> bool {
                 && non_matching_body(&so.rhs)
         }
         _ => false,
+    }
+}
+
+/// Declared planner facts on host functions (builtin-registration.md §3.3 item 1, D2; planner.md
+/// §3.2, §3.5): the registration API's defaults and setters, and the class the planner reads —
+/// host-API surface the corpus cannot express (its test extensions register only immutable
+/// functions; types/host_planner_facts_jed.test covers the rest). The public half is
+/// tests/host_planner_facts.rs. Mirrors impl/go/host_planner_facts_test.go.
+#[cfg(test)]
+mod host_planner_facts_tests {
+    use super::*;
+    use crate::extension::{HostFunction, Volatility};
+    use crate::value::Value;
+
+    fn shapes() -> Vec<(&'static str, HostFunction)> {
+        let i64 = || vec![ScalarType::Int64];
+        vec![
+            (
+                "row",
+                HostFunction::new(
+                    "f",
+                    i64(),
+                    ScalarType::Int64,
+                    Box::new(|a: &[Value]| -> crate::Result<Value> { Ok(a[0].clone()) }),
+                ),
+            ),
+            (
+                "batch",
+                HostFunction::batched(
+                    "f",
+                    i64(),
+                    ScalarType::Int64,
+                    Box::new(
+                        |a: &[Vec<Value>], out: &mut Vec<Value>| -> crate::Result<()> {
+                            out.extend(a[0].iter().cloned());
+                            Ok(())
+                        },
+                    ),
+                ),
+            ),
+            (
+                "lane",
+                HostFunction::lanes(
+                    "f",
+                    i64(),
+                    ScalarType::Int64,
+                    Box::new(|_: &[crate::extension::Lane<'_>], _: &mut _| Ok(())),
+                ),
+            ),
+        ]
+    }
+
+    #[test]
+    fn defaults_and_setters() {
+        for (name, f) in shapes() {
+            assert!(
+                f.traps && !f.preserves_equality,
+                "{name}: defaults traps={} preserves_equality={}, want true/false",
+                f.traps,
+                f.preserves_equality
+            );
+            let f = f.traps(false);
+            assert!(!f.traps, "{name}: traps(false) must set the field");
+            let f = f.preserves_equality(true);
+            assert!(
+                f.preserves_equality,
+                "{name}: preserves_equality(true) must set the field"
+            );
+            let f = f.traps(true).preserves_equality(false);
+            assert!(
+                f.traps && !f.preserves_equality,
+                "{name}: the setters must restore the defaults"
+            );
+            let env = crate::Environment::builder()
+                .register_function(f.traps(false).preserves_equality(true))
+                .unwrap_or_else(|e| panic!("{name}: register: {}", e.message))
+                .build();
+            let (_, e) = env
+                .functions()
+                .overloads("f", 1)
+                .next()
+                .expect("the registered function");
+            assert!(
+                !e.traps && e.preserves_equality,
+                "{name}: the registered entry must carry the declarations"
+            );
+        }
+    }
+
+    #[test]
+    fn host_trap_class_table() {
+        for (traps, preserves, vol, want) in [
+            (true, false, Volatility::Immutable, TrapClass::May),
+            // preserves_equality is read only with traps = false.
+            (true, true, Volatility::Immutable, TrapClass::May),
+            (false, false, Volatility::Immutable, TrapClass::NoneLossy),
+            (false, true, Volatility::Immutable, TrapClass::None),
+            (false, true, Volatility::Stable, TrapClass::None),
+            // A volatile function never moves.
+            (false, true, Volatility::Volatile, TrapClass::May),
+        ] {
+            let (_, f) = shapes().remove(0);
+            let f = f.traps(traps).preserves_equality(preserves).volatility(vol);
+            assert_eq!(
+                host_trap_class(&f),
+                want,
+                "traps={traps} preserves={preserves} volatility={vol:?}"
+            );
+        }
     }
 }

@@ -66,10 +66,11 @@ SELECT num_nonnulls(ARRAY[1, NULL, 3])
 1
 
 # --- VARIADIC-array form: the array's flattened elements are the arguments -------------------------
-# Cost: 1 (the num_nulls node) + 1 (the produced row) = 2 — the constant ARRAY[…] folds at plan time
-# (planner.md §3.7), and the per-element count walk is UNMETERED (like the array introspectors, §3.3),
-# byte-identical cross-core.
-# cost: 2
+# Cost: 1 (the produced row) — the constant ARRAY[…] folds at plan time (planner.md §3.7), and so
+# does the immutable num_nulls call over it; evaluated per row, it charges 1 (the num_nulls node),
+# the per-element count walk being UNMETERED (like the array introspectors, §3.3), byte-identical
+# cross-core.
+# cost: 1
 query I nosort
 SELECT num_nulls(VARIADIC ARRAY[1, NULL, 3])
 ----

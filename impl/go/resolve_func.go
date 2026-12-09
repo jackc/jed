@@ -1111,6 +1111,7 @@ func resolveArrayTextFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramT
 	}
 	textHint := scalarText
 	rargs := make([]*rExpr, len(fc.Args))
+	var arrayT resolvedType
 	for i, a := range fc.Args {
 		if i == 0 && toString {
 			// An untyped operand (a bare string literal or $N) cannot bind the polymorphic type.
@@ -1128,7 +1129,7 @@ func resolveArrayTextFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramT
 			default:
 				return nil, resolvedType{}, noFuncOverload(name)
 			}
-			rargs[i] = r
+			rargs[i], arrayT = r, t
 			continue
 		}
 		r, t, err := resolve(s, *a, &textHint, ag, params)
@@ -1146,7 +1147,10 @@ func resolveArrayTextFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramT
 		elem := resolvedType{kind: rtText}
 		result = resolvedType{kind: rtArray, elem: &elem}
 	}
-	return &rExpr{kind: reArrayFunc, afunc: arrayFuncID(name), sargs: rargs}, result, nil
+	// array_to_string renders a timestamptz element in the session zone, though its catalog row says
+	// immutable: such a call is not immutable (and so never folds, planner.md §3.7).
+	immutable := !toString || !arrayT.containsTimestamptz()
+	return &rExpr{kind: reArrayFunc, afunc: arrayFuncID(name), sargs: rargs, immutableCall: immutable}, result, nil
 }
 
 // resolveArrayFunc resolves a polymorphic array function call (array-functions.md §3): resolve the
@@ -1244,7 +1248,7 @@ func resolveArrayFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 			rargs[j] = coerceCompatibleArg(rargs[j], tys[j], slot, *elem)
 		}
 	}
-	return &rExpr{kind: reArrayFunc, afunc: arrayFuncID(name), sargs: rargs}, result, nil
+	return &rExpr{kind: reArrayFunc, afunc: arrayFuncID(name), sargs: rargs, immutableCall: desc.Volatility == "immutable"}, result, nil
 }
 
 // resolveRegexFunc resolves regexp_replace/regexp_match (regex.md §8) and the Oracle-compat
@@ -1577,7 +1581,8 @@ func resolveDateTrunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	} else {
 		params.nonimmutable = params.nonimmutable || valueT.kind == rtTimestamptz
 	}
-	return &rExpr{kind: reDateTrunc, sargs: sargs}, result, nil
+	// date_trunc over a timestamp or an interval is immutable; over a timestamptz it reads a zone.
+	return &rExpr{kind: reDateTrunc, sargs: sargs, immutableCall: result.kind != rtTimestamptz}, result, nil
 }
 
 // resolvePolyUnknowns types the unknown-typed arguments in the concrete slots of a polymorphic
@@ -2359,7 +2364,7 @@ func resolveWidthBucketArray(s *scope, operand, thresholds exprNode, ag *aggCtx,
 			return nil, resolvedType{}, err
 		}
 	}
-	return &rExpr{kind: reWidthBucketArray, lhs: ro, rhs: rt, collation: coll}, resolvedTypeOf(scalarInt32), nil
+	return &rExpr{kind: reWidthBucketArray, lhs: ro, rhs: rt, collation: coll, immutableCall: true}, resolvedTypeOf(scalarInt32), nil
 }
 
 // resolveQuantified resolves a quantified array comparison `x op ANY/SOME/ALL(arr)`
@@ -2770,7 +2775,7 @@ func resolveByteaConcat(s *scope, lhs, rhs exprNode, fl, fr firstPass, ag *aggCt
 		return nil, resolvedType{}, newError(UndefinedFunction,
 			fmt.Sprintf("operator does not exist: %s || %s", rtName(at), rtName(bt)))
 	}
-	return &rExpr{kind: reScalarFunc, sfunc: sfByteaConcat, sargs: []*rExpr{a, b}, result: scalarBytea},
+	return &rExpr{kind: reScalarFunc, sfunc: sfByteaConcat, sargs: []*rExpr{a, b}, result: scalarBytea, immutableCall: true},
 		byteaRT, nil
 }
 
@@ -2802,7 +2807,7 @@ func resolveTextConcat(s *scope, lhs, rhs exprNode, fl, fr firstPass, ag *aggCtx
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	return &rExpr{kind: reScalarFunc, sfunc: sfTextConcat, sargs: []*rExpr{a, b}, result: scalarText},
+	return &rExpr{kind: reScalarFunc, sfunc: sfTextConcat, sargs: []*rExpr{a, b}, result: scalarText, immutableCall: true},
 		resolvedType{kind: rtText}, nil
 }
 
@@ -4093,7 +4098,7 @@ func resolveFuncCallByName(s *scope, fc *funcCallExpr, isAgg bool, ag *aggCtx, p
 			return nil, resolvedType{}, noFuncOverload("div")
 		}
 		dec := scalarResultType("decimal", nil)
-		return &rExpr{kind: reScalarFunc, sfunc: sfDiv, sargs: []*rExpr{rl, rr}, result: dec}, resolvedTypeOf(dec), nil
+		return &rExpr{kind: reScalarFunc, sfunc: sfDiv, sargs: []*rExpr{rl, rr}, result: dec, immutableCall: true}, resolvedTypeOf(dec), nil
 	}
 	// `gcd(a, b)` / `lcm(a, b)` — resolver-routed for the same integer-promotion the arithmetic
 	// operators do (a function row's "promoted" result would take only the first operand's width).
@@ -4113,7 +4118,7 @@ func resolveFuncCallByName(s *scope, fc *funcCallExpr, isAgg bool, ag *aggCtx, p
 		if name == "lcm" {
 			sf = sfLcm
 		}
-		return &rExpr{kind: reScalarFunc, sfunc: sf, sargs: []*rExpr{rl, rr}, result: result}, resolvedTypeOf(result), nil
+		return &rExpr{kind: reScalarFunc, sfunc: sf, sargs: []*rExpr{rl, rr}, result: result, immutableCall: true}, resolvedTypeOf(result), nil
 	}
 	// `width_bucket(op, low, high, count)` — resolver-routed so the three value operands reconcile
 	// across the integer/decimal families PG's implicit casts span (all-integer or mixed
@@ -4165,7 +4170,7 @@ func resolveFuncCallByName(s *scope, fc *funcCallExpr, isAgg bool, ag *aggCtx, p
 				}
 			}
 		}
-		return &rExpr{kind: reScalarFunc, sfunc: sfWidthBucket, sargs: rargs, result: scalarInt32}, resolvedTypeOf(scalarInt32), nil
+		return &rExpr{kind: reScalarFunc, sfunc: sfWidthBucket, sargs: rargs, result: scalarInt32, immutableCall: true}, resolvedTypeOf(scalarInt32), nil
 	}
 	// `width_bucket(operand, thresholds)` — the array-threshold variant (array-functions.md §14): a
 	// binary search over a sorted thresholds array, its operand paired with the array's element type
@@ -4430,7 +4435,7 @@ func resolveMakeInterval(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTy
 		}
 		rargs = append(rargs, r)
 	}
-	return &rExpr{kind: reScalarFunc, sfunc: sfMakeInterval, sargs: rargs, result: scalarInterval},
+	return &rExpr{kind: reScalarFunc, sfunc: sfMakeInterval, sargs: rargs, result: scalarInterval, immutableCall: desc.Volatility == "immutable"},
 		resolvedTypeOf(scalarInterval), nil
 }
 
@@ -4520,7 +4525,7 @@ func resolveMakeTimestamp(s *scope, name string, fc *funcCallExpr, ag *aggCtx, p
 	if name == "make_time" {
 		sf, result = sfMakeTime, scalarTime
 	}
-	return &rExpr{kind: reScalarFunc, sfunc: sf, sargs: rargs, result: result},
+	return &rExpr{kind: reScalarFunc, sfunc: sf, sargs: rargs, result: result, immutableCall: !isTz && desc.Volatility == "immutable"},
 		resolvedTypeOf(result), nil
 }
 
@@ -5152,7 +5157,7 @@ func adoptScalarOverload(s *scope, fc *funcCallExpr, desc *operatorDesc, rargs [
 			rargs[i] = widenFloatToF64(rargs[i], tys[i])
 		}
 	}
-	return &rExpr{kind: reScalarFunc, sfunc: fn, sargs: rargs, result: result}, resolvedTypeOf(result), nil
+	return &rExpr{kind: reScalarFunc, sfunc: fn, sargs: rargs, result: result, immutableCall: desc.Volatility == "immutable"}, resolvedTypeOf(result), nil
 }
 
 // fixedSlotMatches reports whether a VARIADIC function's FIXED parameter (concat_ws's separator,
@@ -5276,7 +5281,7 @@ func resolveVariadicFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTy
 		}
 		return &rExpr{kind: reJsonBuild, jbKind: kind, jbJson: isJSON, sargs: rargs, variadicArray: fc.Variadic, jbTypes: rtys}, resolvedTypeOf(result), nil
 	}
-	return &rExpr{kind: reVariadic, vfunc: variadicFuncID(name), sargs: rargs, variadicArray: fc.Variadic}, resolvedTypeOf(result), nil
+	return &rExpr{kind: reVariadic, vfunc: variadicFuncID(name), sargs: rargs, variadicArray: fc.Variadic, immutableCall: desc.Volatility == "immutable"}, resolvedTypeOf(result), nil
 }
 
 // jsonBuildClassify classifies a VARIADIC json/jsonb builder name → (kind, is-json, ok). ok is false

@@ -89,7 +89,7 @@ application thread.
 ## A function's shape
 
 Each registered function carries a name, an **exact scalar argument signature**, a scalar result
-type, a kernel, and two declarations:
+type, a kernel, and four declarations:
 
 - **`cost`** — a non-negative static weight, charged once per call. This is the load-bearing one: it
   is **guarded against a session's `max_cost`**, so a heavy host function aborts `54P01` *before its
@@ -100,6 +100,21 @@ type, a kernel, and two declarations:
   are constants; any but a `volatile` one is computed once per scan when its arguments are constants
   or parameters, so `addr << network($1)` can use a GiST index as a built-in call would. Defaults to
   `volatile` (the safe assumption).
+- **`traps`** — whether the function may raise an error (defaults to `true`). Declaring it `false`
+  (Go `WithTraps(false)`, Rust `.traps(false)`, TS `traps: false`) promises the kernel never fails
+  for any arguments of its declared types, so the planner may run a `WHERE` or `ON` condition over
+  it earlier — on one table's rows as they are read, or inside a subquery in `FROM` — as it does a
+  built-in function that cannot fail. A `volatile` function is never moved.
+- **`preserves_equality`** — whether equal arguments always give equal results (defaults to
+  `false`). With `traps` false, declaring it (Go `WithPreservesEquality(true)`, Rust
+  `.preserves_equality(true)`, TS `preservesEquality: true`) also lets such a condition move into a
+  subquery that groups, uses `DISTINCT`, a window or a set operation.
+
+A host operator and a registered cast take all four from their function. jed trusts the
+declarations: a function declared unable to trap that does raise can fail a query that, as written,
+would never have called it on that row, and a false `preserves_equality` can change which rows a
+grouped or `DISTINCT` subquery returns. Neither affects constant folding, which reads only
+`volatility`.
 
 Two behaviors are guaranteed and free:
 

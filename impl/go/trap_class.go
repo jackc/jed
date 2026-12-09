@@ -3,7 +3,10 @@ package jed
 // The planner's safe-conjunct gate (spec/design/planner.md §3.5) and the widened set-operation arm
 // rewrite (§3.6). Which casts and functions cannot trap is catalog data (functions.md §15):
 // casts.toml and catalog.toml classify them, and the codegen emits nonTrappingCasts and the
-// operators' Traps / PreservesEq fields. This file only reads that data.
+// operators' Traps / PreservesEq fields. A host function, operator or registered cast declares the
+// same two facts on its function (HostFunction.WithTraps / WithPreservesEquality;
+// builtin-registration.md §3.3 item 1, D2), recorded on its call node at resolve. This file only reads
+// that data.
 
 // trapClass is the trap classification of a cast or function (functions.md §15).
 type trapClass uint8
@@ -82,6 +85,18 @@ func castTrapClass(from resolvedType, target scalarType, typmod *decimalTypmod) 
 	return trapMay
 }
 
+// hostTrapClass is a host function's declared trap classification (builtin-registration.md §3.3
+// item 1): trapMay unless it declares traps = false (the default may trap), then by its declared
+// preserves_equality. A volatile function is trapMay whatever it declares: moving a call changes how
+// many times it runs, and a built-in classified traps = false is immutable by definition
+// (functions.md §15). Its use as a host operator or registered cast is the same call node.
+func hostTrapClass(f *hostFuncEntry) trapClass {
+	if f.traps || f.volatility == VolatilityVolatile {
+		return trapMay
+	}
+	return trapClassOf(f.preservesEquality)
+}
+
 // functionTraps maps each catalog function name to its (name-level) trap classification.
 var functionTraps = func() map[string]trapClass {
 	m := map[string]trapClass{}
@@ -123,11 +138,14 @@ func functionTrapClass(e *rExpr) trapClass {
 }
 
 // nodeTrapClass is a value node's own trap classification, ignoring its children: trapNone for a
-// column, parameter, or literal; the cast's recorded class; a function's catalog class.
+// column, parameter, or literal; the cast's recorded class; a function's catalog class; a host
+// call's declared class, recorded at resolve.
 func nodeTrapClass(e *rExpr) trapClass {
 	switch e.kind {
 	case reColumn, reParam:
 		return trapNone
+	case reHostFunc:
+		return e.trap
 	case reCast, reCompositeCast:
 		// A composite cast records trapNone only for host → text (resolve.go castToText); every
 		// other one keeps the zero trapMay.
@@ -163,11 +181,11 @@ func nonTrapping(e *rExpr) bool {
 	return true
 }
 
-// conjunctLossy reports whether a pushdown-safe conjunct contains a cast or function that may give
-// different results for equal values (trapNoneLossy), which keeps it out of bodies that match rows
-// (planner.md §3.2).
+// conjunctLossy reports whether a pushdown-safe conjunct contains a cast or function — built-in or
+// host — that may give different results for equal values (trapNoneLossy), which keeps it out of
+// bodies that match rows (planner.md §3.2).
 func conjunctLossy(e *rExpr) bool {
-	if (e.kind == reCast || e.kind == reScalarFunc || e.kind == reCasing) && nodeTrapClass(e) == trapNoneLossy {
+	if (e.kind == reCast || e.kind == reScalarFunc || e.kind == reCasing || e.kind == reHostFunc) && nodeTrapClass(e) == trapNoneLossy {
 		return true
 	}
 	for _, c := range rexprChildren(e) {

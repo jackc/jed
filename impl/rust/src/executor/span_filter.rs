@@ -523,7 +523,7 @@ fn compile_atom<'a>(
                 },
             })
         }
-        RExpr::ArrayFunc { func, args } if args.len() == 2 => {
+        RExpr::ArrayFunc { func, args, .. } if args.len() == 2 => {
             let (col, other, col_first) = match (column(&args[0]), column(&args[1])) {
                 (Some(c), None) => (c, &args[1], true),
                 (None, Some(c)) => (c, &args[0], false),

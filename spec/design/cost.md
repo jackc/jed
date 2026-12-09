@@ -121,7 +121,7 @@ hard-fenced inputs retain their staged policies ([estimator.md §9–§10](estim
   must track genuine evaluation work. A subtree of constants that plan-time constant folding
   ([planner.md](planner.md) §3.7) evaluates once becomes such a leaf, so it charges nothing at
   run time either — in every clause it folds in (assignments, `VALUES` slots, `RETURNING`,
-  `CHECK`, `DEFAULT`, sort / grouping / window keys), including a folded `traps = false` function
+  `CHECK`, `DEFAULT`, sort / grouping / window keys), including a folded immutable function
   call, `LIKE`, and a date / timestamp / interval subtree. A `CASE` or `COALESCE` that arm pruning
   reduces to one operand loses its own `operator_eval` too (planner.md §3.7 states each decision and
   its corpus pins). A **decimal** arithmetic/comparison node additionally

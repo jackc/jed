@@ -359,11 +359,19 @@ SELECT id, width_bucket(t, ARRAY['a', 'b']) FROM at ORDER BY id
 statement error 42P22
 SELECT width_bucket(s, c) FROM at
 
-# Each search step charges collate per code point of both strings (two steps × 2 code points). The
-# constant ARRAY constructor folds at plan time, so it charges no operator_eval.
-# cost: 8
+# A call over constants folds at plan time (planner.md §3.7): it costs only the produced row.
+# cost: 1
 query I nosort
 SELECT width_bucket('A', ARRAY['a', 'b'] COLLATE "unicode")
+----
+1
+
+# Over a column read, each search step charges collate per code point of both strings (two steps ×
+# 2 code points) beside the node's operator_eval; the constant ARRAY constructor folds at plan
+# time, so it charges no operator_eval.
+# cost: 12
+query I nosort
+SELECT width_bucket(v, ARRAY['a', 'b'] COLLATE "unicode") FROM (SELECT 'A' AS v FROM at WHERE id = 1) s
 ----
 1
 

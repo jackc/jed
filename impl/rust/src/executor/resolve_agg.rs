@@ -225,7 +225,9 @@ pub(crate) fn rebase_placeholder_cols(e: &mut RExpr, from: usize, target: usize)
             rebase_placeholder_cols(zone, from, target);
             rebase_placeholder_cols(value, from, target);
         }
-        RExpr::DateTrunc { unit, value, zone } => {
+        RExpr::DateTrunc {
+            unit, value, zone, ..
+        } => {
             rebase_placeholder_cols(unit, from, target);
             rebase_placeholder_cols(value, from, target);
             if let Some(z) = zone {
@@ -1294,6 +1296,7 @@ pub(crate) fn resolve_array_func(
         RExpr::ArrayFunc {
             func: array_func_id(name),
             args: rargs,
+            immutable: desc.volatility == "immutable",
         },
         result,
     ))
@@ -1599,6 +1602,9 @@ pub(crate) fn resolve_date_trunc(
             unit: Box::new(unit_r),
             value: Box::new(value_r),
             zone,
+            // date_trunc over a timestamp or an interval is immutable; over a timestamptz it reads
+            // a zone.
+            immutable: !matches!(result, ResolvedType::Timestamptz),
         },
         result,
     ))

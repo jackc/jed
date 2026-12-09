@@ -16,7 +16,7 @@ statement error 22003
 SELECT exp(-745.1332191019412::float8)
 
 # the bound itself and the band above it are the smallest subnormal, 5e-324
-# cost: 5
+# cost: 1
 query RRRR nosort
 SELECT exp(-745.1332191019411::float8), exp(-744.8::float8), exp(-744.5::float8), exp(-708.5::float8)
 ----
@@ -26,7 +26,7 @@ SELECT exp(-745.1332191019411::float8), exp(-744.8::float8), exp(-744.5::float8)
 2.006132305331306e-308
 
 # ... and not a zero the R compare would let through
-# cost: 7
+# cost: 1
 query BBB nosort
 SELECT exp(-745.1332191019411::float8) > 0::float8, exp(-745.0::float8) > 0::float8, exp(-744.8::float8) = 5e-324::float8
 ----
@@ -40,7 +40,7 @@ statement error 22003
 SELECT exp(709.7827128933841::float8)
 
 # the bound itself and the band below it are finite
-# cost: 5
+# cost: 1
 query RRRR nosort
 SELECT exp(709.782712893384::float8), exp(709.5::float8), exp(709.44::float8), exp(709.0::float8)
 ----
@@ -50,7 +50,7 @@ SELECT exp(709.782712893384::float8), exp(709.5::float8), exp(709.44::float8), e
 8.218407461554972e+307
 
 # --- an f32 operand widens exactly to f64 and takes the same bounds ----------------------------
-# cost: 3
+# cost: 1
 query RR nosort
 SELECT exp(-745::float4), exp(709.5::float4)
 ----

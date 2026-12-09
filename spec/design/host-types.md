@@ -1126,6 +1126,12 @@ input does not check an `ord16` or `ord32` value's range: that is the engine's c
 | `mod(ord64, ord64)` → `ord64` | the remainder, its sign the dividend's (`22012` *division by zero* for `#0`); a host overload of a name a dedicated resolver owns (extensibility.md §4.2; corpus `types/host_consistency_jed.test`) |
 | `twice(text)` → `text` | the text repeated twice: a host function of a collatable result (collation.md §1) |
 
+**Declared planner facts** ([builtin-registration.md](builtin-registration.md) §3.3 item 1):
+`ord_value` declares `traps = false` and `preserves_equality = true`, and `flag_value` declares
+`traps = false` only (it preserves equality too; the under-claim lets the corpus show both); every
+other function keeps the defaults, so `step_value`, as total as `ord_value`, never moves (corpus
+`types/host_planner_facts_jed.test`).
+
 **Casts:** `i64 → ord64` assignment (via `ord64`), `ord64 → i64` explicit (via `ord_value`);
 `bool → flag` assignment (via `flag`), `flag → bool` explicit (via `flag_value`), so no implicit
 cast reconciles a `flag` with a `boolean` and `flag` stays refused where a boolean is needed.

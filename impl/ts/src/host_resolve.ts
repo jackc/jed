@@ -89,7 +89,7 @@ import {
   typeHostEntry,
 } from "./types.ts";
 import { typeError } from "./store.ts";
-import { castTrapClass } from "./trap_class.ts";
+import { castTrapClass, hostTrapClass } from "./trap_class.ts";
 import { bpcharValue, textValue, type Value } from "./value.ts";
 
 // ---- signature helpers -----------------------------------------------------------------------
@@ -157,6 +157,7 @@ export function hostCallNode(
       op,
       argTypes: fn.argTypes,
       volatile: fn.volatility === "volatile",
+      trap: hostTrapClass(fn),
     },
     type: sigResolved(fn.result),
   };

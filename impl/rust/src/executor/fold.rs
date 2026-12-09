@@ -41,7 +41,7 @@ fn fold_node(engine: &Engine, e: &mut RExpr) {
         };
         let mut meter = Meter::with_limit(FOLD_COST_LIMIT);
         if let Ok(v) = e.eval(&[], &env, &mut meter) {
-            if fold_value_in_domain(&v) && fold_size_ok(e, &v) {
+            if !fold_reserved_scalar(&meter) && fold_value_in_domain(&v) && fold_size_ok(e, &v) {
                 *e = value_to_rexpr(&v);
                 return;
             }
@@ -73,7 +73,9 @@ fn fold_children(engine: &Engine, e: &mut RExpr) {
             fold_constants(engine, zone);
             fold_constants(engine, value);
         }
-        RExpr::DateTrunc { unit, value, zone } => {
+        RExpr::DateTrunc {
+            unit, value, zone, ..
+        } => {
             fold_constants(engine, unit);
             fold_constants(engine, value);
             if let Some(z) = zone {
@@ -369,7 +371,20 @@ fn fold_admitted(engine: &Engine, e: &RExpr) -> bool {
             | RExpr::Array { .. }
             | RExpr::Like { .. }
             | RExpr::Casing { .. }
-    ) || matches!(e, RExpr::ScalarFunc { func, .. } if scalar_func_foldable(*func))
+    ) || fold_immutable_call(e)
+}
+
+/// Whether `e` is a built-in function call whose registration is immutable (builtin-registration.md
+/// D7), recorded at resolve; an array operator's `ArrayFunc` never is.
+fn fold_immutable_call(e: &RExpr) -> bool {
+    match e {
+        RExpr::ScalarFunc { immutable, .. }
+        | RExpr::ArrayFunc { immutable, .. }
+        | RExpr::Variadic { immutable, .. }
+        | RExpr::WidthBucketArray { immutable, .. }
+        | RExpr::DateTrunc { immutable, .. } => *immutable,
+        _ => false,
+    }
 }
 
 /// Whether `e` is a host type's I/O cast (host-types.md §5.1): text → host runs the type's input,
@@ -384,27 +399,28 @@ fn host_io_cast(e: &RExpr) -> bool {
     }
 }
 
-/// A built-in function call folds when the catalog classifies its name `traps = false`
-/// (functions.md §15): immutable, reading only its arguments, and raising nothing — so no guardrail
-/// (`54P04`'s scalar allowance) can fire in it — and in-contract across cores.
-fn scalar_func_foldable(func: ScalarFunc) -> bool {
-    let name = super::resolve_func::explain_scalar_func(func);
-    let mut rows = crate::operators::OPERATORS
-        .iter()
-        .filter(|d| d.name == name)
-        .peekable();
-    rows.peek().is_some() && rows.all(|d| !d.traps)
+/// Whether a fold evaluation reserved against the scalar-byte allowance (memory.md §3,
+/// `max_scalar_bytes`): an amplifying kernel (`repeat`, `lpad`, `replace`, a decimal
+/// transcendental, …). Such an evaluation is not folded: the allowance is a session setting, so its
+/// `54P04` must surface where execution reaches the call, under the session that runs it
+/// (planner.md §3.7).
+fn fold_reserved_scalar(meter: &Meter) -> bool {
+    meter.scalar_bytes.get() > 0
 }
 
 /// The output-size bound on a folded function call (planner.md §3.7): its value's payload is at
 /// most [`FOLD_MAX_CALL_BYTES`], so folding never puts a large constructed value into the plan. It
-/// bounds a built-in call, and a host call or I/O cast (host code; a host value's payload is its
-/// body).
+/// bounds a built-in call (`||` included), and a host call or I/O cast (host code; a host value's
+/// payload is its body).
 fn fold_size_ok(e: &RExpr, v: &Value) -> bool {
     !matches!(
         e,
         RExpr::ScalarFunc { .. }
             | RExpr::Casing { .. }
+            | RExpr::ArrayFunc { .. }
+            | RExpr::Variadic { .. }
+            | RExpr::WidthBucketArray { .. }
+            | RExpr::DateTrunc { .. }
             | RExpr::HostFunc { .. }
             | RExpr::CompositeCast { .. }
             | RExpr::HostTypmod { .. }
@@ -439,8 +455,19 @@ fn fold_operands_constant(e: &RExpr) -> bool {
         }
         RExpr::Array { elems, .. } => elems.iter().all(fold_constant),
         RExpr::Like { lhs, rhs, .. } => fold_constant(lhs) && fold_constant(rhs),
-        RExpr::ScalarFunc { args, .. } | RExpr::HostFunc { args, .. } => {
-            args.iter().all(fold_constant)
+        RExpr::ScalarFunc { args, .. }
+        | RExpr::HostFunc { args, .. }
+        | RExpr::ArrayFunc { args, .. }
+        | RExpr::Variadic { args, .. } => args.iter().all(fold_constant),
+        RExpr::WidthBucketArray {
+            operand,
+            thresholds,
+            ..
+        } => fold_constant(operand) && fold_constant(thresholds),
+        RExpr::DateTrunc {
+            unit, value, zone, ..
+        } => {
+            fold_constant(unit) && fold_constant(value) && zone.as_deref().is_none_or(fold_constant)
         }
         RExpr::Casing { arg, .. } => fold_constant(arg),
         RExpr::CompositeCast { inner, .. } | RExpr::HostTypmod { inner, .. } => {

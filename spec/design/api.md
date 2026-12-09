@@ -1707,6 +1707,7 @@ cost** — the defaults match):
 | lane kernel | `HostFunction::lanes("f", vec![ScalarType::Int64], ScalarType::Int64, Box::new(\|args, out\| { …; Ok(()) }))` | `NewHostLaneFunction("f", []string{"i64"}, "i64", func(args []Lane, out *LaneOut) error { for i, x := range args[0].Int64 { out.Int64[i] = … }; return nil })` | `b.registerFunction({ name: "f", argTypes: ["i64"], result: "i64", laneKernel: (args, out) => { … } })` |
 | aggregate | `b.register_aggregate(HostAggregate::new("agg", vec!["i64"], "i64", "i64", Box::new(\|st, a\| …)).initial(Value::Int(0)))?` | `b.RegisterAggregate(NewHostAggregate("agg", []string{"i64"}, "i64", "i64", func(state Value, args []Value) (Value, error) { … }).WithInitial(IntValue(0)))` | `b.registerAggregate({ name: "agg", args: ["i64"], state: "i64", result: "i64", step: (st, a) => …, initial: 0n })` |
 | index-backing | `HostFunction::new(…).volatility(Volatility::Immutable).component_id("com.example/f").semantic_version(1)` | `NewHostFunction(…).WithVolatility(VolatilityImmutable).WithComponentID("com.example/f").WithSemanticVersion(1)` | `{ …, volatility: "immutable", componentId: "com.example/f", semanticVersion: 1 }` |
+| planner facts | `HostFunction::new(…).traps(false).preserves_equality(true)` | `NewHostFunction(…).WithTraps(false).WithPreservesEquality(true)` | `{ …, traps: false, preservesEquality: true }` |
 | install | `Database::create_memory(MemoryOptions { environment: b.build(), ..Default::default() })` | `CreateMemory(MemoryOptions{Environment: b.Build()})` | `createMemoryDatabase({ environment: b.build() })` |
 
 Then a query calls the function by name: `SELECT f(a, b) FROM t`. The kernel receives the evaluated
@@ -1715,6 +1716,14 @@ Go `error`, a TS `throw`), exactly the surrounding idiom. Because a host kernel 
 engine, host functions are **outside** the built-in untrusted-query safety guarantee (CLAUDE.md §13):
 a host that exposes them to untrusted SQL owns that decision; the cost gate is the one mechanical
 defense, and it binds only a function that declared its cost.
+
+The planner facts are the two a built-in function's catalog row carries (functions.md §15), with
+the same defaults: a function may trap and does not preserve equality. Declaring `traps = false`
+(and not being `volatile`) lets the planner move a `WHERE` or `ON` conjunct over the function to a
+relation's scan or into a derived body; declaring `preserves_equality` too lets it move into a
+grouped, `DISTINCT`, windowed or set-operation body ([planner.md](planner.md) §3.2, §3.5). A host
+operator and a registered cast take their function's declarations. jed trusts them as declared: a
+false one can raise an error, or split rows, that the query as written would not.
 
 A host **aggregate** (`RegisterAggregate` / `register_aggregate` / `registerAggregate`) is
 PostgreSQL's `CREATE AGGREGATE` with a strict step: argument, state and result types, an optional

@@ -991,6 +991,12 @@ true`; `decimal` / `f32` / `f64` / `interval` → `text` are `traps = false, pre
 into each core's descriptor tables (`operators.*`). Unclassified casts (narrowing, text parsing, the
 other datetime casts, `timestamptz` → `text` in the session zone) keep their traps.
 
+`traps` is a conjunct-movement fact only. Constant folding reads `volatility` instead: an
+`immutable` call of constants folds whether or not it may trap, and one whose evaluation raises is
+left as written ([planner.md](planner.md) §3.7, [builtin-registration.md](builtin-registration.md)
+D7). A host function, operator or registered cast declares the same two facts on its function
+(extensibility.md §4.2), with the same defaults, and the planner reads them as it reads these rows.
+
 Beyond the classification, one predicate is proven safe at plan time from a literal operand: a LIKE
 whose pattern has no unpaired trailing escape (planner.md §3.5), read through the custom-plan frame
 when the pattern is a parameter.

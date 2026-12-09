@@ -1286,6 +1286,9 @@ pub(crate) enum RExpr {
         unit: Box<RExpr>,
         value: Box<RExpr>,
         zone: Option<Box<RExpr>>,
+        /// `date_trunc` over a timestamp or an interval is immutable; over a timestamptz it reads a
+        /// zone. Such a call folds over constants (planner.md §3.7).
+        immutable: bool,
     },
     /// `EXTRACT(field FROM value)` (timezones.md §9.2) — the `numeric` value of `field` (lowercased,
     /// validated at resolve). For a `timestamptz` `value`, every field but `epoch` is computed in the
@@ -1365,6 +1368,10 @@ pub(crate) enum RExpr {
         func: ScalarFunc,
         args: Vec<RExpr>,
         result: ScalarType,
+        /// The call's registration is immutable — its catalog row's volatility, or PostgreSQL's for
+        /// a hand-resolved name with no row — so it folds over constants (planner.md §3.7,
+        /// builtin-registration.md D7). Recorded at resolve; `false` never folds.
+        immutable: bool,
     },
     /// A **host-defined** scalar-function call (spec/design/extensibility.md §4.2 / §5.1) — the
     /// injection seam that reaches a host-registered kernel a compiled `match` on the closed
@@ -1388,6 +1395,10 @@ pub(crate) enum RExpr {
         /// The function is declared volatile, so the call is never a plan-time constant
         /// (`rexpr_available`), as a volatile built-in is not.
         volatile: bool,
+        /// The function's declared trap classification (`host_trap_class`: its `traps` /
+        /// `preserves_equality`), recorded at resolve. Read only by the planner's safe-conjunct
+        /// gate and body pushdown (planner.md §3.2, §3.5).
+        trap: TrapClass,
     },
     /// A polymorphic array-function call (spec/design/array-functions.md §3). Resolved over the
     /// `anyarray`/`anyelement` pseudo-families (§2); the resolved element/array type lives in the
@@ -1398,6 +1409,9 @@ pub(crate) enum RExpr {
     ArrayFunc {
         func: ArrayFunc,
         args: Vec<RExpr>,
+        /// A function spelling whose registration is immutable (an array operator never sets
+        /// it), so it folds over constants (planner.md §3.7).
+        immutable: bool,
     },
     /// A polymorphic range accessor (spec/design/range-functions.md §1 — lower/upper/isempty/
     /// lower_inc/upper_inc/lower_inf/upper_inf). Like [`RExpr::ArrayFunc`], the resolved element type
@@ -1461,6 +1475,10 @@ pub(crate) enum RExpr {
         func: VariadicFunc,
         args: Vec<RExpr>,
         array_form: bool,
+        /// The call's registration is immutable — its catalog row's volatility, or PostgreSQL's for
+        /// a hand-resolved name with no row — so it folds over constants (planner.md §3.7,
+        /// builtin-registration.md D7). Recorded at resolve; `false` never folds.
+        immutable: bool,
     },
     /// A VARIADIC json/jsonb builder (json-sql-functions.md §2 — json[b]_build_array / _object).
     /// Non-strict: a NULL argument is included as JSON null (array) or a value (object). `json`
@@ -1584,6 +1602,9 @@ pub(crate) enum RExpr {
         /// The comparison collation for a text operand/thresholds pair (collation.md §1): the
         /// combined derivation of both arguments, `None` for `C` / a non-text pair.
         collation: Option<std::sync::Arc<Collation>>,
+        /// Always `true` at resolve (PostgreSQL's `width_bucket` is immutable); folds over
+        /// constants (planner.md §3.7).
+        immutable: bool,
     },
 }
 

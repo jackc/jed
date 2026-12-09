@@ -32,7 +32,7 @@ func hostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bo
 	fn := reg.function(id)
 	node := &rExpr{
 		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: fn.result.scalar, hostOp: op, hostArgs: fn.argTypes,
-		hostVolatile: fn.volatility == VolatilityVolatile,
+		hostVolatile: fn.volatility == VolatilityVolatile, trap: hostTrapClass(fn),
 	}
 	return node, fn.result.resolved()
 }

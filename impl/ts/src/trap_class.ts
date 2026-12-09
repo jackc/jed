@@ -1,9 +1,13 @@
 // The planner's safe-conjunct gate (spec/design/planner.md §3.5) and the widened set-operation arm
 // rewrite (§3.6). Which casts and functions cannot trap is catalog data (functions.md §15):
 // casts.toml and catalog.toml classify them, and the codegen emits NON_TRAPPING_CASTS and the
-// operators' traps / preservesEquality fields. This module only reads that data.
+// operators' traps / preservesEquality fields. A host function, operator or registered cast declares
+// the same two facts on its function (HostFunctionSpec.traps / preservesEquality;
+// builtin-registration.md §3.3 item 1, D2), recorded on its call node at resolve. This module only
+// reads that data.
 
 import type { QueryPlan, RExpr, ResolvedType } from "./executor.ts";
+import type { HostFuncEntry } from "./extension.ts";
 import {
   estimatorIsNull,
   estimatorLiteral,
@@ -70,6 +74,16 @@ export function castTrapClass(from: ResolvedType, target: ScalarType, typmod: un
   return row === undefined ? "may" : trapClassOf(row.preservesEquality);
 }
 
+// hostTrapClass is a host function's declared trap classification (builtin-registration.md §3.3
+// item 1): "may" unless it declares traps = false (the default may trap), then by its declared
+// preservesEquality. A volatile function is "may" whatever it declares: moving a call changes how
+// many times it runs, and a built-in classified traps = false is immutable by definition
+// (functions.md §15). Its use as a host operator or registered cast is the same call node.
+export function hostTrapClass(f: HostFuncEntry): TrapClass {
+  if (f.traps || f.volatility === "volatile") return "may";
+  return trapClassOf(f.preservesEquality);
+}
+
 // FUNCTION_TRAPS maps each catalog function name to its (name-level) trap classification.
 const FUNCTION_TRAPS: ReadonlyMap<string, TrapClass> = (() => {
   const m = new Map<string, TrapClass>();
@@ -86,12 +100,15 @@ const FUNCTION_TRAPS: ReadonlyMap<string, TrapClass> = (() => {
 
 // nodeTrapClass is a value node's own trap classification, ignoring its children: "none" for a
 // column, parameter, or literal; the cast's recorded class; a function's catalog class (looked up by
-// its catalog name — the classification is name-level).
+// its catalog name — the classification is name-level); a host call's declared class, recorded at
+// resolve.
 function nodeTrapClass(e: RExpr): TrapClass {
   switch (e.kind) {
     case "column":
     case "param":
       return "none";
+    case "hostFunc":
+      return e.trap;
     case "cast":
       return e.trap ?? "may";
     case "compositeCast":
@@ -161,6 +178,7 @@ function valueChildren(e: RExpr): RExpr[] {
     case "arith":
       return [e.lhs, e.rhs];
     case "scalarFunc":
+    case "hostFunc":
       return e.args;
     case "casing":
       return [e.arg];
@@ -175,9 +193,9 @@ export function nonTrapping(e: RExpr): boolean {
   return nodeTrapClass(e) !== "may" && valueChildren(e).every(nonTrapping);
 }
 
-// conjunctLossy reports whether a pushdown-safe conjunct contains a cast or function that may give
-// different results for equal values, which keeps it out of bodies that match rows (planner.md
-// §3.2). Only the gate's node kinds reach it.
+// conjunctLossy reports whether a pushdown-safe conjunct contains a cast or function — built-in or
+// host — that may give different results for equal values, which keeps it out of bodies that match
+// rows (planner.md §3.2). Only the gate's node kinds reach it.
 export function conjunctLossy(e: RExpr): boolean {
   switch (e.kind) {
     case "and":
@@ -196,6 +214,7 @@ export function conjunctLossy(e: RExpr): boolean {
     case "cast":
     case "compositeCast":
     case "scalarFunc":
+    case "hostFunc":
     case "casing":
       return nodeTrapClass(e) === "lossy" || valueChildren(e).some(conjunctLossy);
     default:

@@ -14,6 +14,8 @@ export function configure(builder: EnvironmentBuilder): void {
     result: 'i64',
     volatility: 'immutable', // same inputs ⇒ same output
     cost: 2n,
+    traps: false, // never throws, so a filter on it may run early
+    preservesEquality: true, // equal inputs ⇒ equal outputs
     componentId: 'com.example/discount', // a stable identity for index-backing
     semanticVersion: 1, // bump when a formula change would invalidate stored index keys
     kernel: (args) => {

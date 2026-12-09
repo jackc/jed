@@ -815,17 +815,44 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
             trap: *trap,
             temporal: *temporal,
         },
-        RExpr::ScalarFunc { func, args, result } => RExpr::ScalarFunc {
+        RExpr::ScalarFunc {
+            func,
+            args,
+            result,
+            immutable,
+        } => RExpr::ScalarFunc {
             func: *func,
             args: args
                 .iter()
                 .map(|a| map_pushdown_safe(a, column))
                 .collect::<Option<Vec<_>>>()?,
             result: *result,
+            immutable: *immutable,
         },
         RExpr::Casing { upper, arg } => RExpr::Casing {
             upper: *upper,
             arg: boxed(arg)?,
+        },
+        // A host call whose function declares `traps = false` (planner.md §3.5).
+        RExpr::HostFunc {
+            id,
+            name,
+            args,
+            result,
+            op_right,
+            volatile,
+            trap,
+        } => RExpr::HostFunc {
+            id: *id,
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| map_pushdown_safe(a, column))
+                .collect::<Option<Vec<_>>>()?,
+            result: result.clone(),
+            op_right: op_right.clone(),
+            volatile: *volatile,
+            trap: *trap,
         },
         RExpr::ConstInt(v) => RExpr::ConstInt(*v),
         RExpr::ConstBool(v) => RExpr::ConstBool(*v),

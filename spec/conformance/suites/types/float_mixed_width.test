@@ -272,14 +272,14 @@ SELECT sqrt(abs(a)), round(a) FROM t WHERE id IN (1, 2, 4) ORDER BY id
 0
 -0
 
-# cost: 3
+# cost: 1
 query RR nosort
 SELECT sqrt(2::f32), sqrt(0.1::f32)
 ----
 1.4142135623730951
 0.3162277683729184
 
-# cost: 3
+# cost: 1
 query RR nosort
 SELECT power(2::f32, 0.5::f32), power(0.1::f32, 2::f64)
 ----

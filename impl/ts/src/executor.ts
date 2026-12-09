@@ -45768,7 +45768,10 @@ export type RExpr =
   // date_trunc(unit, value[, zone]) (timezones.md §9.1): truncate value down to unit. For a
   // timestamptz value the truncation is in zone (3-arg) or the session zone (2-arg). The result
   // family is the value family.
-  | { kind: "dateTrunc"; unit: RExpr; value: RExpr; zone: RExpr | null }
+  //
+  // `immutableCall` (as on "scalarFunc"): date_trunc over a timestamp or an interval is immutable
+  // and folds over constants (planner.md §3.7); over a timestamptz it reads a zone.
+  | { kind: "dateTrunc"; unit: RExpr; value: RExpr; zone: RExpr | null; immutableCall?: boolean }
   // EXTRACT(field FROM value) (timezones.md §9.2): the numeric value of field (lowercased, validated
   // at resolve). For a timestamptz value every field but `epoch` is computed in the session zone.
   | { kind: "extract"; field: string; value: RExpr }
@@ -45824,6 +45827,13 @@ export type RExpr =
       args: RExpr[];
       result: ScalarType;
       argWidth?: ScalarType;
+      // immutableCall marks a built-in call whose registration is immutable — its catalog row's
+      // volatility, or PostgreSQL's for a hand-resolved name with no row (div, gcd, lcm,
+      // width_bucket) and the text and bytea || — recorded at resolve. Such a call folds over
+      // constants (planner.md §3.7, builtin-registration.md D7); unset never folds. Also on
+      // "arrayFunc" (a function spelling: an array operator never sets it), "variadic",
+      // "widthBucketArray" and "dateTrunc".
+      immutableCall?: boolean;
     }
   // A HOST-defined scalar-function call (spec/design/extensibility.md §4.2 / §5.1) — the injection
   // seam that reaches a host-registered kernel, which the compiled scalarFunc dispatch cannot. `id`
@@ -45835,7 +45845,9 @@ export type RExpr =
   // `op` marks a host OPERATOR call (`name` its symbol, extensibility.md §4.2.2); `argTypes` are the
   // function's declared argument types, so a GiST match can check an operator's operand types
   // without the registry; `volatile` that the function is declared volatile, so the call is never a
-  // plan-time constant (rexprAvailable), as a volatile built-in is not.
+  // plan-time constant (rexprAvailable), as a volatile built-in is not; `trap` the class its
+  // function's declared traps / preserves_equality give it (hostTrapClass), read by the planner's
+  // safe-conjunct gate and body pushdown (planner.md §3.2, §3.5).
   | {
       kind: "hostFunc";
       id: number;
@@ -45845,13 +45857,14 @@ export type RExpr =
       op: boolean;
       argTypes: readonly HostSig[];
       volatile: boolean;
+      trap: TrapClass;
     }
   // A polymorphic array-function call (spec/design/array-functions.md §3), evaluated per row.
   // Distinct from "scalarFunc": it resolves over anyarray/anyelement (§2) and its builders return an
   // array; the result type lives in the surrounding ResolvedType (carried out of resolve), not on the
   // node. NULL handling is per-kernel (the introspectors propagate, the builders are non-strict), so
   // — unlike "scalarFunc" — there is no blanket NULL short-circuit at eval.
-  | { kind: "arrayFunc"; func: ArrayFuncName; args: RExpr[] }
+  | { kind: "arrayFunc"; func: ArrayFuncName; args: RExpr[]; immutableCall?: boolean }
   // A polymorphic range-accessor call (spec/design/range-functions.md §1, RF1), evaluated per row.
   // Like "arrayFunc", it resolves over a pseudo-family (anyrange, binding ELEM := the element type)
   // and the result type lives in the surrounding ResolvedType (carried out of resolve), not on the
@@ -45906,6 +45919,7 @@ export type RExpr =
       func: VariadicFuncName;
       args: RExpr[];
       arrayForm: boolean;
+      immutableCall?: boolean;
     }
   // A VARIADIC json/jsonb builder (json-sql-functions.md §2 — json[b]_build_array / _object).
   // Non-strict: a NULL argument is included as JSON null (array) or a value (object). `json` selects
@@ -46062,7 +46076,13 @@ export type RExpr =
   // a NULL operand → NULL without evaluating `thresholds`. A multidimensional array is 2202E, a NULL
   // element 22004. Charges one operator_eval for the node plus one per search step (plus
   // decimal_work / collate). `collation` is the text comparison collation (null for C / non-text).
-  | { kind: "widthBucketArray"; operand: RExpr; thresholds: RExpr; collation: Collation | null };
+  | {
+      kind: "widthBucketArray";
+      operand: RExpr;
+      thresholds: RExpr;
+      collation: Collation | null;
+      immutableCall?: boolean;
+    };
 
 // SubqueryKind selects which subquery form a "subquery" RExpr is (spec/design/grammar.md §26).
 export type SubqueryKind = "scalar" | "exists" | "in" | "quantified";
@@ -53391,7 +53411,7 @@ export function resolveFuncCall(
     if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
     const p = resolveOperandPair(scope, e.args[0]!, e.args[1]!, ag, params);
     if (!decimalArgument(p.lt) || !decimalArgument(p.rt)) throw noFuncOverload("div");
-    return scalarFuncNode("div", [p.rl, p.rr], "decimal", undefined);
+    return scalarFuncNode("div", [p.rl, p.rr], "decimal", undefined, true);
   }
   // `gcd(a, b)` / `lcm(a, b)` — resolver-routed for the same integer-promotion the arithmetic
   // operators do (a function row's "promoted" result would take only the first operand's width).
@@ -53407,7 +53427,7 @@ export function resolveFuncCall(
       ag,
       params,
     );
-    return scalarFuncNode(lname, args, result, undefined);
+    return scalarFuncNode(lname, args, result, undefined, true);
   }
   // `width_bucket(op, low, high, count)` — resolver-routed so the three value operands reconcile
   // across the integer/decimal families PG's implicit casts span (all-integer or mixed
@@ -53439,7 +53459,7 @@ export function resolveFuncCall(
     if (anyFloat && !tys.slice(0, 3).every(t => t.kind === "float" || t.kind === "null")) {
       throw noFuncOverload("width_bucket");
     }
-    return scalarFuncNode("width_bucket", rargs, "i32", undefined);
+    return scalarFuncNode("width_bucket", rargs, "i32", undefined, true);
   }
   // `width_bucket(operand, thresholds)` — the array-threshold variant (array-functions.md §14): a
   // binary search over a sorted thresholds array, its operand paired with the array's element type
@@ -53814,7 +53834,13 @@ export function resolveMakeInterval(
     if (!ok) throw noFuncOverload("make_interval");
     rargs.push(r.node);
   }
-  return scalarFuncNode("make_interval", rargs, "interval", undefined);
+  return scalarFuncNode(
+    "make_interval",
+    rargs,
+    "interval",
+    undefined,
+    desc.volatility === "immutable",
+  );
 }
 
 // resolveMakeTimestamp resolves make_timestamp(year, month, mday, hour, min, sec) /
@@ -53873,11 +53899,12 @@ export function resolveMakeTimestamp(
     params.nonimmutable ||= desc.volatility !== "immutable";
     params.attemptUnsafe ||= desc.volatility === "volatile";
   }
-  if (name === "make_date") return scalarFuncNode("make_date", rargs, "date", undefined);
-  if (name === "make_time") return scalarFuncNode("make_time", rargs, "time", undefined);
+  const immutable = !isTz && desc.volatility === "immutable";
+  if (name === "make_date") return scalarFuncNode("make_date", rargs, "date", undefined, immutable);
+  if (name === "make_time") return scalarFuncNode("make_time", rargs, "time", undefined, immutable);
   return isTz
-    ? scalarFuncNode("make_timestamptz", rargs, "timestamptz", undefined)
-    : scalarFuncNode("make_timestamp", rargs, "timestamp", undefined);
+    ? scalarFuncNode("make_timestamptz", rargs, "timestamptz", undefined, false)
+    : scalarFuncNode("make_timestamp", rargs, "timestamp", undefined, immutable);
 }
 
 // f64ToMicros converts make_interval's secs (double precision) to a microsecond count: one
@@ -54052,7 +54079,7 @@ export function resolveScalarFunc(
     }
     if (argWidth === "f32") argWidth = "f64";
   }
-  return scalarFuncNode(func, rargs, result, argWidth);
+  return scalarFuncNode(func, rargs, result, argWidth, desc.volatility === "immutable");
 }
 
 // An argument's source for the argument-coercion pass (arg-coercion.md §4): a typed value (ty null
@@ -54495,15 +54522,17 @@ export function bareStringLiterals(args: Expr[]): boolean[] | null {
   return marks.includes(true) ? marks : null;
 }
 
-// scalarFuncNode builds a resolved scalar-function node + its public type.
+// scalarFuncNode builds a resolved scalar-function node + its public type. immutableCall is
+// whether the overload the call resolved to is immutable (so the call folds over constants).
 export function scalarFuncNode(
   func: ScalarFuncName,
   args: RExpr[],
   result: ScalarType,
   argWidth: ScalarType | undefined,
+  immutableCall: boolean,
 ): { node: RExpr; type: ResolvedType } {
   return {
-    node: { kind: "scalarFunc", func, args, result, argWidth },
+    node: { kind: "scalarFunc", func, args, result, argWidth, immutableCall },
     type: resolvedTypeOf(result),
   };
 }
@@ -54625,7 +54654,13 @@ export function resolveVariadicFunc(
     };
   }
   return {
-    node: { kind: "variadic", func: name as VariadicFuncName, args: rargs, arrayForm: e.variadic },
+    node: {
+      kind: "variadic",
+      func: name as VariadicFuncName,
+      args: rargs,
+      arrayForm: e.variadic,
+      immutableCall: desc.volatility === "immutable",
+    },
     type: resolvedTypeOf(result),
   };
 }
@@ -54990,6 +55025,7 @@ function resolveArrayTextFunc(
       "could not determine polymorphic type because input has type unknown",
     );
   const rargs: RExpr[] = [];
+  let arrayTstz = false;
   e.args.forEach((a, i) => {
     if (i === 0 && toString) {
       // An untyped operand (a bare string literal or $N) cannot bind the polymorphic type.
@@ -54999,6 +55035,7 @@ function resolveArrayTextFunc(
       if (r.type.kind === "null") throw untyped();
       if (r.type.kind !== "array") throw noFuncOverload(name);
       rargs.push(r.node);
+      arrayTstz = containsTimestamptz(r.type);
       return;
     }
     const r = textOperand(resolve(scope, a, "text", ag, params));
@@ -55008,7 +55045,10 @@ function resolveArrayTextFunc(
   const type: ResolvedType = toString
     ? { kind: "text" }
     : { kind: "array", elem: { kind: "text" } };
-  return { node: { kind: "arrayFunc", func: name, args: rargs }, type };
+  // array_to_string renders a timestamptz element in the session zone, though its catalog row says
+  // immutable: such a call is not immutable (and so never folds, planner.md §3.7).
+  const immutableCall = !toString || !arrayTstz;
+  return { node: { kind: "arrayFunc", func: name, args: rargs, immutableCall }, type };
 }
 
 // resolveArrayFunc resolves a polymorphic array function call (array-functions.md §3): resolve the
@@ -55080,7 +55120,15 @@ export function resolveArrayFunc(
       rargs[j] = coerceCompatibleArg(rargs[j]!, tys[j]!, slots[j]!, elem);
     }
   }
-  return { node: { kind: "arrayFunc", func: name, args: rargs }, type };
+  return {
+    node: {
+      kind: "arrayFunc",
+      func: name,
+      args: rargs,
+      immutableCall: desc.volatility === "immutable",
+    },
+    type,
+  };
 }
 
 // resolvePolyUnknowns types the unknown-typed arguments in the concrete slots of a polymorphic
@@ -55273,8 +55321,15 @@ export function resolveDateTrunc(
   }
   if (zone) params.noteIndexZone(zone, scope.catalog.environment);
   else params.nonimmutable ||= vk === "timestamptz";
+  // date_trunc over a timestamp or an interval is immutable; over a timestamptz it reads a zone.
   return {
-    node: { kind: "dateTrunc", unit: unit.node, value: value.node, zone },
+    node: {
+      kind: "dateTrunc",
+      unit: unit.node,
+      value: value.node,
+      zone,
+      immutableCall: vk !== "timestamptz",
+    },
     type: value.type,
   };
 }

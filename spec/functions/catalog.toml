@@ -122,7 +122,9 @@ volatility     = "immutable"
 #                 literal ADAPTS to the slot's family (e.g. "0" → f64 for `secs`).
 # volatility      REQUIRED value-stability class: immutable | stable | volatile.
 #                 Drives persisted-index admission for ordinary resolved scalar overloads;
-#                 argument-sensitive datetime rules live in ../design/index-dependencies.md.
+#                 argument-sensitive datetime rules live in ../design/index-dependencies.md. An
+#                 immutable overload's call of constants folds at plan time, traps or not
+#                 (../design/planner.md §3.7, builtin-registration.md D7).
 # variadic        OPTIONAL boolean (scalar functions only — ../design/array-functions.md §12),
 #                 absent ⇒ false. true marks the LAST parameter as VARIADIC (PostgreSQL): the call
 #                 accepts EITHER a SPREAD of trailing arguments — f(a, b, c), each matching the
@@ -147,7 +149,8 @@ volatility     = "immutable"
 #                 immutable, and reads only its arguments + the handle's immutable Environment data
 #                 (cost/memory guardrail aborts are not traps). The planner moves a predicate
 #                 containing such a call to rows the written plan would not evaluate it on
-#                 (planner.md §3.5). NAME-level: overloads sharing a name must agree; false requires
+#                 (planner.md §3.5); it does not gate constant folding (volatility does).
+#                 NAME-level: overloads sharing a name must agree; false requires
 #                 errors = [] and volatility = "immutable" (verify.rb). Codegen'd into
 #                 OperatorDesc.traps.
 # preserves_equality  REQUIRED boolean when traps = false (functions.md §15): true asserts equal

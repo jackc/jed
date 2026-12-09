@@ -789,6 +789,8 @@ var supportedCapabilities = []string{
 	"host.gist_opclass",
 	"host.key_bounds",
 	"host.constant_folding",
+	// Declared traps / preserves_equality on host code (builtin-registration.md §3.3 item 1).
+	"host.planner_facts",
 	"host.comparison_casts",
 	"host.typmods",
 	// Host lane kernels (extensibility.md §4.2.1 "Lane kernels").

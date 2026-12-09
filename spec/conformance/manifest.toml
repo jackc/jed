@@ -1193,6 +1193,10 @@ id = "host.constant_folding"
 description = "Plan-time constant folding of host code declared immutable (spec/design/planner.md §3.7): a host function, host operator or registered host cast whose function is immutable, and a host type's I/O casts (text → host input, host → text output), fold when every operand is a constant, so they charge nothing per row and a folded host constant bounds a key. Host values are in the fold domain; a folded host result is held to the 1024-byte call bound; an evaluation that raises stays unfolded and raises only where execution reaches it; a stable or volatile host function never folds. A persisted expression still records the host dependencies of the calls it folds. Builds on host.types and query.constant_folding."
 
 [[capability]]
+id = "host.planner_facts"
+description = "Declared planner facts on host code (spec/design/builtin-registration.md §3.3 item 1, D2; planner.md §3.2, §3.5): a host function declared traps = false (WithTraps(false) in Go) — and a host operator or registered cast whose function is — is a non-trapping value expression to the safe-conjunct gate, so a conjunct over it moves into one relation's scan or a plain derived body as a conjunct over a traps = false built-in does; declared preserves_equality too, it also moves into a grouped, DISTINCT, windowed or set-operation body. A host function that declares nothing (may trap, does not preserve equality), or is volatile, never moves. Builds on host.types and query.safe_conjunct_gate."
+
+[[capability]]
 id = "host.comparison_casts"
 description = "The implicit-cast reconciliation of two different host types (spec/design/host-types.md §5.2) in every comparison form, not only the binary operators: IS [NOT] DISTINCT FROM, NULLIF (the result is the first argument of the implied =), IN and op ANY/ALL over a subquery (the body's column; a value of it is converted when the cast runs that way), and op ANY/ALL over an array (its element type, an element-wise array cast when the elements are converted). Oracle-checked against PostgreSQL's inet/cidr. Builds on host.operators."
 

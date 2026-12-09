@@ -11,7 +11,8 @@
 // kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane form — six aggregates
 // (extensibility.md §4.2.3) covering the folding rules — and lower(icase), mod(ord64, ord64) and
 // twice(text): overloads of names dedicated resolvers own and a collatable host result
-// (builtin-registration.md §3.8, §3.3 item 8). It has no PostgreSQL counterpart.
+// (builtin-registration.md §3.8, §3.3 item 8) — and declared planner facts on ord_value and
+// flag_value (builtin-registration.md §3.3 item 1). It has no PostgreSQL counterpart.
 package layouts
 
 import (
@@ -607,6 +608,18 @@ func Register(b *jed.EnvironmentBuilder) error {
 		hf := jed.NewHostFunction(f.name, f.args, f.result, f.kernel).
 			WithVolatility(jed.VolatilityImmutable).
 			WithComponentID(componentOf(f.name, f.args))
+		switch f.name {
+		case "ord_value":
+			// Reads the integer an ord value carries: it cannot fail, and equal ords give equal
+			// integers. It backs the explicit ord64 → i64 cast, which takes the same facts.
+			hf.WithTraps(false).WithPreservesEquality(true)
+		case "flag_value":
+			// Reads a flag's boolean: it cannot fail. It preserves equality too, but declares only
+			// traps = false — an under-claim, still true — so the corpus shows a function that moves
+			// into a plain body and not into a grouped or DISTINCT one (planner.md §3.2).
+			hf.WithTraps(false)
+		}
+		// step_value, as total as ord_value, declares neither: a call of it never moves.
 		if err := b.RegisterFunction(hf); err != nil {
 			return err
 		}

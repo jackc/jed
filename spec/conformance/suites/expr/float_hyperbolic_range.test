@@ -10,7 +10,7 @@
 
 # --- the bound ---------------------------------------------------------------------------
 # the bound itself is the last finite result, for both functions and both signs
-# cost: 5
+# cost: 1
 query RRRR nosort
 SELECT sinh(710.4758600739439::float8), cosh(710.4758600739439::float8), sinh(-710.4758600739439::float8), cosh(-710.4758600739439::float8)
 ----
@@ -20,7 +20,7 @@ SELECT sinh(710.4758600739439::float8), cosh(710.4758600739439::float8), sinh(-7
 1.7976931348621744e+308
 
 # the smallest double above the bound overflows to an infinity of the right sign; no error
-# cost: 5
+# cost: 1
 query RRRR nosort
 SELECT sinh(710.475860073944::float8), cosh(710.475860073944::float8), sinh(-710.475860073944::float8), cosh(-710.475860073944::float8)
 ----
@@ -30,7 +30,7 @@ Infinity
 Infinity
 
 # --- the band where exp(|x|) alone has already overflowed -----------------------------------
-# cost: 5
+# cost: 1
 query RRRR nosort
 SELECT sinh(709.44::float8), sinh(709.5::float8), sinh(710::float8), sinh(710.4::float8)
 ----
@@ -39,7 +39,7 @@ SELECT sinh(709.44::float8), sinh(709.5::float8), sinh(710::float8), sinh(710.4:
 1.1169973830808555e+308
 1.6663642832806496e+308
 
-# cost: 5
+# cost: 1
 query RRRR nosort
 SELECT cosh(709.44::float8), cosh(709.5::float8), cosh(710::float8), cosh(710.4::float8)
 ----
@@ -48,7 +48,7 @@ SELECT cosh(709.44::float8), cosh(709.5::float8), cosh(710::float8), cosh(710.4:
 1.1169973830808555e+308
 1.6663642832806496e+308
 
-# cost: 3
+# cost: 1
 query RR nosort
 SELECT sinh(-710::float8), cosh(-710::float8)
 ----
@@ -56,7 +56,7 @@ SELECT sinh(-710::float8), cosh(-710::float8)
 1.1169973830808555e+308
 
 # ... and finite, stated as a comparison too
-# cost: 5
+# cost: 1
 query BB nosort
 SELECT sinh(710::float8) < 'Infinity'::float8, cosh(-710::float8) < 'Infinity'::float8
 ----
@@ -64,7 +64,7 @@ true
 true
 
 # --- an f32 operand widens exactly to f64 and takes the same bound -----------------------------
-# cost: 5
+# cost: 1
 query RRRR nosort
 SELECT sinh(710::float4), cosh(710::float4), sinh(711::float4), cosh(-711::float4)
 ----
