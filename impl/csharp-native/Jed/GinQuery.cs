@@ -1,6 +1,7 @@
 namespace Jed;
 
-internal sealed record GinQueryNode(bool All, byte[][] Terms, GinQueryNode[] Children, bool Unbound = false, bool Fallback = false)
+// WithEmpty (gin.md §2, format v64): the element terms plus the array_ops empty item, mode ANY; it has no term estimate.
+internal sealed record GinQueryNode(bool All, byte[][] Terms, GinQueryNode[] Children, bool Unbound = false, bool Fallback = false, bool WithEmpty = false)
 {
     internal static GinQueryNode Empty { get; } = new(false, [], []);
     internal static GinQueryNode Make(bool all, IEnumerable<byte[]> terms, IEnumerable<GinQueryNode>? children = null)
@@ -11,8 +12,12 @@ internal sealed record GinQueryNode(bool All, byte[][] Terms, GinQueryNode[] Chi
         if (leaves.Count == 0 && nested.Count == 1) return nested[0];
         return new(all, leaves.ToArray(), nested.ToArray());
     }
-    internal GinQueryNode Tagged(CatalogIndex index, int slot) => this with
-    { Terms = Terms.Select(term => GinIndex.Tag(index, slot, term)).ToArray(), Children = Children.Select(child => child.Tagged(index, slot)).ToArray() };
+    internal GinQueryNode Tagged(CatalogIndex index, int slot, bool array) => this with
+    {
+        Terms = Terms.Select(term => GinIndex.Tag(index, slot, array ? GinIndex.Element(term) : term))
+            .Concat(WithEmpty ? [GinIndex.Tag(index, slot, [GinIndex.EmptyItem])] : []).ToArray(),
+        Children = Children.Select(child => child.Tagged(index, slot, array)).ToArray()
+    };
 }
 
 internal static class GinQuery
@@ -59,20 +64,25 @@ internal static class GinQuery
         if (expression.Op == "quantified" && expression.Text == "= any") { operation = "member"; (operand, query) = (query, operand); }
         else if (operation == "=" && Column(query).Op == "column" && Column(query).Slot == column || type == SqlType.Jsonb && operation == "<@")
         { (operand, query) = (query, operand); if (operation == "<@") operation = "@>"; }
+        else if (type.Kind == SqlKind.Array && operation is "@>" or "<@" && Column(query).Op == "column" && Column(query).Slot == column)
+        { (operand, query) = (query, operand); operation = operation == "@>" ? "<@" : "@>"; }
         operand = Column(operand);
         if (operand.Op != "column" || operand.Slot != column) return false;
         if (query.ParameterUnbound)
         {
-            if (type.Kind == SqlKind.Array && operation is "@>" or "&&" or "=" or "member" || type == SqlType.Jsonb && operation is "@>" or "?" or "?|" or "?&" or "@?" or "@@")
-            { result = new(operation is not ("&&" or "?|"), [], [], Unbound: true); return true; }
+            if (type.Kind == SqlKind.Array && operation is "@>" or "<@" or "&&" or "=" or "member" || type == SqlType.Jsonb && operation is "@>" or "?" or "?|" or "?&" or "@?" or "@@")
+            { result = new(operation is not ("&&" or "?|" or "<@"), [], [], Unbound: true); return true; }
             return false;
         }
         if (!Value(query, out var value, meter)) return false;
         if (type.Kind == SqlKind.Array)
         {
-            if (operation is not ("@>" or "&&" or "=" or "member")) return false;
+            if (operation is not ("@>" or "<@" or "&&" or "=" or "member")) return false;
             if (value.IsNull) { result = GinQueryNode.Empty; return true; }
             var values = operation == "member" ? [value] : value.AsArray().Values.ToArray();
+            // gin.md §4.6: an anonymous record whose fields are not the composite's field types gathers by the full scan.
+            if (operation == "member" && type.Element!.Kind == SqlKind.Composite && !value.IsNull && value.Type.Kind == SqlKind.Composite && value.Type.Identity != type.Element.Identity
+                && !RecordMatches(value, type.Element)) { result = new(false, [], [], Fallback: true); return true; }
             if (operation == "@>" && values.Any(item => item.IsNull)) { result = GinQueryNode.Empty; return true; }
             var converted = new List<SqlValue>();
             foreach (var item in values)
@@ -81,10 +91,12 @@ internal static class GinQuery
                 SqlValue cast;
                 try { cast = Resolve.Cast(item, type.Element!); if (Evaluate.Compare(cast, item) != 0) throw Errors.Type("GIN term loses value"); }
                 catch (SqlException)
-                { if (operation == "&&") continue; result = GinQueryNode.Empty; return true; }
+                { if (operation is "&&" or "<@") continue; result = GinQueryNode.Empty; return true; }
                 converted.Add(cast);
             }
             var terms = StatisticsTerms.Extract(SqlValue.Array(new(type.Element!, converted))).ToArray();
+            if (operation == "<@" || operation == "=" && values.Length == 0)
+            { result = new(false, terms.Order(StatisticsBytes.Instance).ToArray(), [], WithEmpty: true); return true; }
             if (terms.Length == 0 && operation is "@>" or "=") { result = new(false, [], [], Fallback: true); return true; }
             result = GinQueryNode.Make(operation != "&&", terms); return true;
         }
@@ -97,6 +109,25 @@ internal static class GinQuery
         var list = extracted.ToArray();
         if (list.Length == 0 && operation is "@>" or "?&") { result = new(false, [], [], Fallback: true); return true; }
         result = GinQueryNode.Make(operation != "?|", list); return true;
+    }
+    private static bool RecordMatches(SqlValue record, SqlType composite)
+    {
+        var fields = record.AsComposite().Fields;
+        if (fields.Count != composite.Fields.Count) return false;
+        for (var i = 0; i < fields.Count; i++)
+        {
+            var field = fields[i]; var target = composite.Fields[i].Type;
+            if (field.IsNull) continue;
+            if (field.Type.IsInteger() && target.IsInteger())
+            {
+                var integer = field.AsInteger();
+                var width = StoredValues.ScalarWidth(target);
+                if (width == 2 && integer is < short.MinValue or > short.MaxValue || width == 4 && integer is < int.MinValue or > int.MaxValue) return false;
+                continue;
+            }
+            if (field.Type.Kind != target.Kind) return false;
+        }
+        return true;
     }
     internal static bool Value(Resolved expression, out SqlValue value, Meter? meter = null)
     {

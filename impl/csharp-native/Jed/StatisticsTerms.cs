@@ -3,9 +3,19 @@ namespace Jed;
 // Shared GIN term bytes, also used by ANALYZE without requiring an index.
 internal static class StatisticsTerms
 {
-    internal static bool Eligible(SqlType type) => type.Kind == SqlKind.Jsonb || type.Kind == SqlKind.Array && type.Element!.Kind is
+    internal static bool Eligible(SqlType type) => type.Kind == SqlKind.Jsonb || type.Kind == SqlKind.Array && (type.Element!.Kind is
         SqlKind.Boolean or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or
-        SqlKind.F32 or SqlKind.F64 or SqlKind.Decimal or SqlKind.Text or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Interval;
+        SqlKind.F32 or SqlKind.F64 or SqlKind.Decimal or SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Interval or
+        SqlKind.Enum or SqlKind.Jsonb || type.Element.Kind == SqlKind.Composite && KeyableComposite(type.Element));
+    // gin.md §3: every field, recursively, a key type (the composite PRIMARY KEY gate).
+    private static bool KeyableComposite(SqlType type) => type.Fields.All(field => Keyable(field.Type));
+    private static bool Keyable(SqlType type) => type.Kind switch
+    {
+        SqlKind.Unknown or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath => false,
+        SqlKind.Array => type.Element!.Kind != SqlKind.Composite && Keyable(type.Element),
+        SqlKind.Composite => KeyableComposite(type),
+        _ => true
+    };
     internal static IEnumerable<byte[]> Extract(SqlValue value)
     {
         var terms = new SortedSet<byte[]>(StatisticsBytes.Instance);
@@ -16,11 +26,38 @@ internal static class StatisticsTerms
             if (element.IsNull) continue;
             byte[] term;
             if (element.Type == SqlType.Text) term = Escape(Prefix(TextEncoding.Utf8.GetBytes(element.AsText())));
+            else if (element.Type.Kind == SqlKind.Bpchar) term = Escape(Prefix(TextEncoding.Utf8.GetBytes(element.ComparableText())));
             else if (element.Type == SqlType.Bytea) term = Escape(Prefix(element.ByteSpan));
-            else { term = KeyEncoding.Encode(element); if (element.Type == SqlType.Decimal) term = Prefix(term).ToArray(); }
+            else if (element.Type.Kind == SqlKind.Jsonb) term = Prefix(JsonbKey(element.AsJsonb())).ToArray();
+            else { term = KeyEncoding.Encode(element); if (element.Type.Kind is SqlKind.Decimal or SqlKind.Enum or SqlKind.Composite) term = Prefix(term).ToArray(); }
             terms.Add(term);
         }
         return terms;
+    }
+    // encoding.md §2.13 jsonb-order-preserving, exercised as the jsonb[] GIN element term (gin.md §4.6).
+    internal static byte[] JsonbKey(SqlJsonNode root)
+    {
+        if (root.Kind == SqlJsonKind.Array && root.Elements.Count == 0) return [1];
+        var writer = new WireWriter(); JsonbNode(writer, root); return writer.ToArray();
+    }
+    private static void JsonbNode(WireWriter writer, SqlJsonNode node)
+    {
+        switch (node.Kind)
+        {
+            case SqlJsonKind.Null: writer.Byte(2); break;
+            case SqlJsonKind.String: writer.Byte(3); writer.Bytes(Escape(TextEncoding.Utf8.GetBytes(node.Text!))); break;
+            case SqlJsonKind.Number: writer.Byte(4); writer.Bytes(KeyEncoding.Encode(SqlValue.StoredDecimal(node.Number!))); break;
+            case SqlJsonKind.False: writer.Byte(5); break;
+            case SqlJsonKind.True: writer.Byte(6); break;
+            case SqlJsonKind.Array:
+                writer.Byte(7); writer.U32((uint)node.Elements.Count);
+                foreach (var element in node.Elements) JsonbNode(writer, element);
+                break;
+            case SqlJsonKind.Object:
+                writer.Byte(8); writer.U32((uint)node.Members.Count);
+                foreach (var member in node.Members) { writer.Bytes(Escape(TextEncoding.Utf8.GetBytes(member.Key))); JsonbNode(writer, member.Value); }
+                break;
+        }
     }
     internal static byte[] Scalar(SqlJsonNode scalar, bool arrayElement = true)
     {

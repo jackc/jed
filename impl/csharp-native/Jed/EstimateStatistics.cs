@@ -102,6 +102,7 @@ internal static partial class Estimate
                 if (predicate.Op == "open_predicate" && predicate.Text == "=") continue;
                 var arms = GinQuery.Match(predicate, slot, table.Columns[slot].Type.Type);
                 if (arms is null || arms.Any(arm => arm.Unbound)) continue;
+                if (arms.Any(arm => arm.WithEmpty)) break;
                 result = arms.Aggregate(0L, (rows, arm) => Math.Min(statistics.NonnullRows, Add(rows, GinAccess.EstimateNode(arm, statistics).Rows))); break;
             }
         }

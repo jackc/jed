@@ -5,15 +5,30 @@ internal static class GinIndex
     internal static void ValidateType(SqlType type)
     {
         if (StatisticsTerms.Eligible(type)) return;
+        if (type.Kind == SqlKind.Array && type.Element!.Kind == SqlKind.Json) throw new SqlException(SqlStates.UndefinedFunction, "could not identify a comparison function for type json");
         if (type.Kind == SqlKind.Array) throw Errors.Unsupported("GIN array element type");
         throw new SqlException(SqlStates.UndefinedObject, "type has no GIN operator class");
     }
     internal static byte[] Tag(CatalogIndex index, int slot, byte[] term) => index.Keys.Length == 1 ? term : [(byte)slot, ..term];
+    // gin.md §4 (format v64): an array_ops posting prefix is a category byte, 0x00 then the element key,
+    // or 0x02 alone for the empty item an element-less array carries. jsonb_ops terms are unchanged.
+    internal const byte EmptyItem = 0x02;
+    internal static byte[] Element(byte[] term) => [0x00, ..term];
     internal static SortedSet<byte[]> Terms(CatalogIndex index, SqlValue[] values)
     {
         var result = new SortedSet<byte[]>(StatisticsBytes.Instance);
         for (var i = 0; i < index.Keys.Length; i++)
-            foreach (var term in StatisticsTerms.Extract(values[index.Keys[i].Column])) result.Add(Tag(index, i, term));
+        {
+            var value = values[index.Keys[i].Column];
+            if (value.Type.Kind != SqlKind.Array)
+            {
+                foreach (var term in StatisticsTerms.Extract(value)) result.Add(Tag(index, i, term));
+                continue;
+            }
+            if (value.IsNull) continue;
+            if (value.AsArray().Count == 0) { result.Add(Tag(index, i, [EmptyItem])); continue; }
+            foreach (var term in StatisticsTerms.Extract(value)) result.Add(Tag(index, i, Element(term)));
+        }
         return result;
     }
 }

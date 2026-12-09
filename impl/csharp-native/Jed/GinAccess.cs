@@ -27,19 +27,19 @@ internal sealed record GinAccess(CatalogIndex Index, StorageTree Tree, int Colum
                 long rows = 0, entries = 0;
                 foreach (var arm in arms)
                 {
-                    var estimate = stats is null || arm.Unbound || arm.Fallback ? (Rows: !arm.Unbound && !arm.Fallback && arm.Terms.Length == 0 && arm.Children.Length == 0 ? 0 : Estimate.Fraction(table.RowCount, "matching"), Entries: 0L) : EstimateNode(arm, stats);
+                    var estimate = stats is null || arm.Unbound || arm.Fallback || arm.WithEmpty ? (Rows: !arm.Unbound && !arm.Fallback && !arm.WithEmpty && arm.Terms.Length == 0 && arm.Children.Length == 0 ? 0 : Estimate.Fraction(table.RowCount, "matching"), Entries: 0L) : EstimateNode(arm, stats);
                     rows = Math.Min(stats?.NonnullRows ?? table.RowCount, Estimate.Add(rows, estimate.Rows));
-                    entries = Estimate.Add(entries, stats is null || arm.Unbound || arm.Fallback ? estimate.Rows : estimate.Entries);
+                    entries = Estimate.Add(entries, stats is null || arm.Unbound || arm.Fallback || arm.WithEmpty ? estimate.Rows : estimate.Entries);
                 }
                 long pages = 0;
                 if (entries > 0)
                 {
                     var totalEntries = index.Keys.Aggregate(0L, (count, key) => Estimate.Add(count, StatisticsView.Find(context.Catalog, table, key.Column)?.TermEntries ?? 0));
-                    pages = stats is null || arms.Any(arm => arm.Unbound || arm.Fallback) || totalEntries == 0 ? Estimate.Fraction(tree.NodeCount, "matching") : Estimate.Scale(tree.NodeCount, entries, totalEntries);
+                    pages = stats is null || arms.Any(arm => arm.Unbound || arm.Fallback || arm.WithEmpty) || totalEntries == 0 ? Estimate.Fraction(tree.NodeCount, "matching") : Estimate.Scale(tree.NodeCount, entries, totalEntries);
                     pages = Math.Clamp(pages, tree.Height, tree.NodeCount);
                 }
                 var cost = Estimate.Add(Estimate.Add(pages, entries), Estimate.Multiply(rows, Estimate.Add(primary.Height + 1L + Costs.IndexFetch, PredicatePlan.Nodes(filter))));
-                yield return new(index, tree, column, arms.Select(arm => arm.Tagged(index, slot)).ToArray(), rows, entries, pages, cost);
+                yield return new(index, tree, column, arms.Select(arm => arm.Tagged(index, slot, table.Columns[column].Type.Type.Kind == SqlKind.Array)).ToArray(), rows, entries, pages, cost);
             }
         }
     }
