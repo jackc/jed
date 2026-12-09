@@ -37,6 +37,11 @@ module Jed.Value
   , arrayEmpty
   , arrayVector
   , intervalSpan
+  , hostLaneValue
+  , hostValueLane
+  , hostInput
+  , hostOutput
+  , hostCheck
   ) where
 
 import qualified Data.ByteString as B
@@ -199,3 +204,59 @@ arrayEmpty = SqlArr [] [] []
 arrayVector :: [Value] -> SqlArr
 arrayVector [] = arrayEmpty
 arrayVector xs = SqlArr [length xs] [1] xs
+
+-- Host lane values (host-types.md §2.1) ----------------------------------------------------------
+
+-- | A lane value as a value of the host type, with the class checks: an integer outside the class
+-- range is 22003, a bytes(n) value of another length or a value of another class's form 22000.
+hostLaneValue :: SqlType -> HostLane -> Either (String, String) Value
+hostLaneValue t lane = case (cls, lane) of
+  (HcVarbytes, LBytes b) -> Right (Value t (DBytes b))
+  (HcBytes n, LBytes b)
+    | B.length b == n -> Right (Value t (DBytes b))
+    | otherwise -> Left ("22000", "a value of host type " ++ name ++ " must be " ++ show n ++ " bytes, not " ++ show (B.length b))
+  (HcBool, LBool b) -> Right (Value t (DBool b))
+  (HcBool, _) -> Left ("22000", "a value of host type " ++ name ++ " must be built from a boolean")
+  (HcVarbytes, _) -> Left ("22000", "a value of host type " ++ name ++ " must be built from bytes")
+  (HcBytes _, _) -> Left ("22000", "a value of host type " ++ name ++ " must be built from bytes")
+  (c, LInt n)
+    | n < lo c || n > hi c -> Left ("22003", "value out of range for type " ++ name)
+    | otherwise -> Right (Value t (DInt (fromInteger n)))
+  (_, _) -> Left ("22000", "a value of host type " ++ name ++ " must be built from an integer")
+  where
+    cls = maybe HcVarbytes hiClass (tHost t)
+    name = maybe "" id (tName t)
+    lo c = case c of
+      HcInt16 -> -32768
+      HcInt32 -> -2147483648
+      _ -> -9223372036854775808
+    hi c = case c of
+      HcInt16 -> 32767
+      HcInt32 -> 2147483647
+      _ -> 9223372036854775807
+
+-- | A host value's lane value.
+hostValueLane :: Value -> HostLane
+hostValueLane v = case vDatum v of
+  DInt n -> LInt (toInteger n)
+  DBool b -> LBool b
+  DBytes b -> LBytes b
+  _ -> LBytes B.empty
+
+-- | A host type's input (text → value, with the class checks).
+hostInput :: SqlType -> String -> Either (String, String) Value
+hostInput t text = case tHost t of
+  Just h -> hiInput h text >>= hostLaneValue t
+  Nothing -> Left ("42804", "not a host type")
+
+-- | A host value's output text.
+hostOutput :: Value -> String
+hostOutput v = maybe "" (\h -> hiOutput h (hostValueLane v)) (tHost (vType v))
+
+-- | A value entering the engine as the host type (a kernel's or cast function's result): the class
+-- checks of 'hostLaneValue'.
+hostCheck :: Value -> Either (String, String) Value
+hostCheck v
+  | isNull v || tKind (vType v) /= KHost = Right v
+  | otherwise = hostLaneValue (vType v) (hostValueLane v)
+

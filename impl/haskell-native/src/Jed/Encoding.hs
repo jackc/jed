@@ -70,6 +70,7 @@ beSigned b = beUnsigned b - 2 ^ (8 * B.length b - 1)
 
 fixedWidth :: SqlType -> Int
 fixedWidth t = case tKind t of
+  KHost -> maybe 0 (hostClassWidth . hiClass) (tHost t)
   KBool -> 1
   KI16 -> 2
   KI32 -> 4
@@ -133,6 +134,7 @@ keyB v = case vDatum v of
   DInterval i -> Right (putSigned (intervalSpan i) 16)
   DText _ -> Right (terminated (encode (cmpText v)))
   DRawKey b -> Right (BB.byteString b)
+  DBytes b | fixedWidth (vType v) > 0 -> Right (BB.byteString b)
   DBytes b -> Right (terminated b)
   DFloat f
     | tKind (vType v) == KF32 ->
@@ -252,6 +254,7 @@ bodyB v = case vDatum v of
   DTs u -> Right (putSigned (toInteger u) 8)
   DInterval (Interval m d u) -> Right (putUnsigned (toInteger m `mod` 2 ^ (32 :: Int)) 4 <> putUnsigned (toInteger d `mod` 2 ^ (32 :: Int)) 4 <> putUnsigned (toInteger u `mod` 2 ^ (64 :: Int)) 8)
   DText s -> sized (encode s)
+  DBytes b | fixedWidth (vType v) > 0 -> Right (BB.byteString b) -- a bytes(n) host body (host-types.md §8)
   DBytes b -> sized b
   DFloat f
     | tKind (vType v) == KF32 -> Right (BB.word32BE (castFloatToWord32 (double2Float f)))
@@ -358,6 +361,15 @@ liftR = either failR pure
 
 decodeBody :: SqlType -> Reader Value
 decodeBody t = case tKind t of
+  -- a host body by its class (host-types.md §8)
+  KHost -> case maybe HcVarbytes hiClass (tHost t) of
+    HcVarbytes -> Value t . DBytes <$> (rU16 >>= rRaw)
+    HcBytes n -> Value t . DBytes <$> rRaw n
+    HcBool -> do
+      b <- rU8
+      when (b > 1) (failR (corrupt "invalid boolean"))
+      pure (Value t (DBool (b /= 0)))
+    c -> Value t . DInt . fromInteger <$> rSigned (hostClassWidth c)
   k | k `elem` [KI16, KI32, KI64] -> do
     n <- rSigned (fixedWidth t)
     pure (Value t (DInt (fromInteger n)))

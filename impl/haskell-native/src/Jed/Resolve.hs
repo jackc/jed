@@ -440,8 +440,8 @@ literal r k text context = case k of
       _ -> pure (constExpr (vDec d))
   LString -> case context of
     -- an untyped string literal in a host-type context reads through the type's input (host-types.md §5.1)
-    Just t | Just h <- hostInfo t -> case hiInput h text of
-      Right b -> pure (constExpr (Value t (DBytes b)))
+    Just t | isHost t -> case hostInput t text of
+      Right hv -> pure (constExpr hv)
       Left (c, msg) -> throwIO (sqlError c msg)
     Just t | tKind t == KDate && isClockDate text -> pure (dateLiteralExpr text)
     Just t | tKind t `elem` [KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval, KJson, KJsonb, KJsonpath, KArray, KRange, KComposite, KEnum] ->
@@ -2082,7 +2082,7 @@ hostCall r f args = modifyIORef' (rHostCalls r) (+ 1) >> foldWith r (mkExpr (hfR
       vs <- mapM (\a -> exRun a m) args
       if any isNull vs
         then pure (nullOf (hfResult f))
-        else case hfKernel f vs of
+        else case hfKernel f vs >>= hostCheck of
           Right v -> pure v
           Left (c, msg) -> throwIO (sqlError c msg)
 
@@ -2096,23 +2096,22 @@ hostCastExpr r value operand target
       e <- hostCall r (hcFunc c) [operand]
       -- a varchar(n) target coerces the cast's result (host-types.md §5.2)
       if tKind target == KText && tMaxLength target >= 0 then pure e {exType = target, exRun = \m -> exRun e m >>= \v -> castValue (Just m) v target} else pure e
-  | Just h <- hostInfo target, isStr value = case hiInput h (strOf value) of
-      Right b -> pure (constExpr (Value target (DBytes b)))
+  | isHost target, isStr value = case hostInput target (strOf value) of
+      Right hv -> pure (constExpr hv)
       Left (c, msg) -> throwIO (sqlError c msg)
-  | Just h <- hostInfo target, tKind from `elem` [KText, KBpchar, KUnknown] =
+  | isHost target, tKind from `elem` [KText, KBpchar, KUnknown] =
       foldWith r (mkExpr target (\m -> do
         operation m
         v <- exRun operand m
-        if isNull v then pure (nullOf target) else case hiInput h (renderValue utcZone v) of
-          Right b -> pure (Value target (DBytes b))
+        if isNull v then pure (nullOf target) else case hostInput target (renderValue utcZone v) of
+          Right hv -> pure hv
           Left (c, msg) -> throwIO (sqlError c msg))) {exNode = NAdmitted "cast" [operand]}
-  | Just h <- hostInfo from, tKind target `elem` [KText, KBpchar] =
+  | isHost from, tKind target `elem` [KText, KBpchar] =
       foldWith r (mkExpr target (\m -> do
         operation m
         v <- exRun operand m
         if isNull v then pure (nullOf target) else case vDatum v of
-          DBytes b -> castValue (Just m) (Value tText (DText (hiOutput h b))) target
-          _ -> pure (nullOf target))) {exNode = NAdmitted "cast" [operand]}
+          _ -> castValue (Just m) (Value tText (DText (hostOutput v))) target)) {exNode = NAdmitted "cast" [operand]}
   | isHost target = throwIO (sqlError "42804" ("cannot cast " ++ typeName from ++ " to " ++ typeName target))
   | otherwise = throwIO (featureNotSupported ("casting from " ++ typeName from ++ " is not supported yet"))
   where

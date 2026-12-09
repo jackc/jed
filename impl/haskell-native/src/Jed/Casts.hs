@@ -168,7 +168,7 @@ literalValue :: Maybe Meter -> String -> SqlType -> IO Value
 literalValue meter text target = case tKind target of
   KEnum -> enumIn target text
   -- a host type reads its text through the registered input function (host-types.md §5.1)
-  KHost | Just h <- hostInfo target -> either (\(c, msg) -> throwIO (sqlError c msg)) (pure . Value target . DBytes) (hiInput h text)
+  KHost -> either (\(c, msg) -> throwIO (sqlError c msg)) pure (hostInput target text)
   KRange -> do
     r <- parseRange meter text (fromMaybe tUnknown (tElement target))
     pure (Value target (DRange r))
@@ -207,14 +207,14 @@ hostCastValue meter source target
   | Just m <- meter, Just c <- hostCastBetween (envHost (mEnv m)) from target, isHost target = do
       -- the cast function's declared cost, per converted non-NULL value (host-types.md §5.3)
       chargeN m (fromIntegral (hfCost (hcFunc c)))
-      either (\(cd, msg) -> throwIO (sqlError cd msg)) pure (hfKernel (hcFunc c) [source])
+      either (\(cd, msg) -> throwIO (sqlError cd msg)) pure (hfKernel (hcFunc c) [source] >>= hostCheck)
   -- a registered implicit cast between host types, through its body conversion (no registry needed)
   | Just h <- hostInfo from, Just conv <- lookup (typeName target) (hiImplicitTo h), DBytes b <- vDatum source =
       pure (Value target (DBytes (conv b)))
-  | Just h <- hostInfo target, tKind from `elem` [KText, KBpchar, KUnknown] =
-      either (\(c, msg) -> throwIO (sqlError c msg)) (pure . Value target . DBytes) (hiInput h (textOf source))
-  | Just h <- hostInfo from, tKind target `elem` [KText, KBpchar], DBytes b <- vDatum source =
-      castValuePlain meter (Value tText (DText (hiOutput h b))) target
+  | isHost target, tKind from `elem` [KText, KBpchar, KUnknown] =
+      either (\(c, msg) -> throwIO (sqlError c msg)) pure (hostInput target (textOf source))
+  | isHost from, tKind target `elem` [KText, KBpchar] =
+      castValuePlain meter (Value tText (DText (hostOutput source))) target
   | otherwise = throwIO (typeMismatch ("cannot cast type " ++ typeName from ++ " to " ++ typeName target))
   where
     from = vType source

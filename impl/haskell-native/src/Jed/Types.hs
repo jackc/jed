@@ -53,6 +53,8 @@ module Jed.Types
   , HostClass (..)
   , HostInfo (..)
   , GistRoutines (..)
+  , HostLane (..)
+  , hostClassWidth
   , tHostType
   , isHost
   , hostInfo
@@ -106,12 +108,27 @@ data HostInfo = HostInfo
   , hiComparable :: Int
   , hiComponent :: String
   , hiVersion :: Int
-  , hiInput :: String -> Either (String, String) B.ByteString -- ^ text → body, or (SQLSTATE, message)
-  , hiOutput :: B.ByteString -> String
+  , hiInput :: String -> Either (String, String) HostLane -- ^ text → lane value, or (SQLSTATE, message)
+  , hiOutput :: HostLane -> String
   , hiKey :: Maybe (B.ByteString -> B.ByteString)
   , hiImplicitTo :: [(String, B.ByteString -> B.ByteString)] -- ^ host types a registered implicit cast reaches, with its body conversion (host-types.md §5.3)
   , hiGist :: Maybe GistRoutines -- ^ the type's GiST operator class (host-types.md §7)
   }
+
+-- | A host value as host code sees it (host-types.md §2.1): bytes for varbytes and bytes(n), an
+-- integer for the integer classes, a boolean for bool.
+data HostLane = LBytes B.ByteString | LInt Integer | LBool Bool
+  deriving (Eq, Show)
+
+-- | A host class's fixed body width; 0 for varbytes.
+hostClassWidth :: HostClass -> Int
+hostClassWidth c = case c of
+  HcVarbytes -> 0
+  HcBytes n -> n
+  HcInt16 -> 2
+  HcInt32 -> 4
+  HcInt64 -> 8
+  HcBool -> 1
 
 -- | A host GiST opclass's routines over bodies and bounds (host-types.md §7): the query is the
 -- operator's right operand's body.

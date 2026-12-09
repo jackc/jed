@@ -30,7 +30,7 @@ import Numeric (showHex)
 renderValue :: Zone -> Value -> String
 renderValue zone v = case vDatum v of
   -- a host value renders by its type's output (host-types.md §3)
-  DBytes b | Just h <- hostInfo (vType v) -> hiOutput h b
+  _ | isHost (vType v), not (isNull v) -> hostOutput v
   DNull -> "NULL"
   DBool b -> if b then "true" else "false"
   DInt n -> show n

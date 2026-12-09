@@ -263,8 +263,8 @@ cidrNtop a
 -- Functions ---------------------------------------------------------------------------------------
 
 inetInfo, cidrInfo :: HostInfo
-inetInfo = HostInfo HcVarbytes 'I' True 0 "jed.example/inet" 0 (fmap toBody . parseAddr False) (ntop . fromBody) Nothing [] (Just inetGistRoutines)
-cidrInfo = HostInfo HcVarbytes 'I' False 0 "jed.example/inet" 0 (fmap toBody . parseAddr True) (\b -> let a = fromBody b in addrText a ++ "/" ++ show (aBits a)) Nothing [("inet", id)] (Just inetGistRoutines) -- the bodies share one form
+inetInfo = HostInfo HcVarbytes 'I' True 0 "jed.example/inet" 0 (fmap (LBytes . toBody) . parseAddr False) (ntop . fromBody . laneBytes) Nothing [] (Just inetGistRoutines)
+cidrInfo = HostInfo HcVarbytes 'I' False 0 "jed.example/inet" 0 (fmap (LBytes . toBody) . parseAddr True) (\l -> let a = fromBody (laneBytes l) in addrText a ++ "/" ++ show (aBits a)) Nothing [("inet", id)] (Just inetGistRoutines) -- the bodies share one form
 
 -- | inet_ops as the tree reads it (host-types.md §7, §11).
 inetGistRoutines :: GistRoutines
@@ -435,3 +435,8 @@ consistent b _ q =
       a = addrOf q
       n = min bits (aBits a)
    in f == 0 || (f == aFamily a && bitsEqual (take (length (aBytes a)) (p ++ repeat 0)) (aBytes a) n)
+
+laneBytes :: HostLane -> B.ByteString
+laneBytes l = case l of
+  LBytes b -> b
+  _ -> B.empty
