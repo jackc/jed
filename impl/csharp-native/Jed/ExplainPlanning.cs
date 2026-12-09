@@ -333,7 +333,7 @@ internal static class ExplainPlanning
                 Estimate.Multiply(node.EstimatedRows, Expressions(order.Select(key => key.Expression)))), node);
         }
         if (plan.DistinctOnCount != 0)
-            distinct = node = new("Distinct", "on=" + plan.DistinctOnCount, Groups(node.EstimatedRows, (plan.Order ?? []).Take(plan.DistinctOnCount).Select(key => key.Expression), input), node.EstimatedCost, node);
+            distinct = node = new("Distinct", "on=" + plan.DistinctOnCount, Groups(node.EstimatedRows, (plan.StreamDistinctOn ?? plan.Order ?? []).Take(plan.DistinctOnCount).Select(key => key.Expression), input), node.EstimatedCost, node);
         if (plan.Limit is not null || plan.Offset != 0)
         {
             var rows = Math.Max(0, node.EstimatedRows - plan.Offset);

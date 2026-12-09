@@ -26,6 +26,8 @@ internal sealed partial class Parser
     private readonly List<Token> lookahead = [];
     private List<Token>? capturedTokens = null;
     private int nesting;
+    private long consumed; // tokens taken, for the IN-list expansion bound (cost.md §7f)
+    private const long MaxInListExpansion = 1_048_576;
     private readonly List<int> queryDepths = [];
     internal Parser(string sql) { lexer = new(sql); token = lexer.Next(); }
     private bool Is(string text) => token.Kind is TokenKind.Word or TokenKind.Symbol && token.Text == text;
@@ -36,7 +38,7 @@ internal sealed partial class Parser
     }
     private Token Take()
     {
-        var result = token; capturedTokens?.Add(result);
+        var result = token; capturedTokens?.Add(result); consumed++;
         if (lookahead.Count == 0) token = lexer.Next();
         else { token = lookahead[0]; lookahead.RemoveAt(0); }
         return result;
@@ -192,6 +194,7 @@ internal sealed partial class Parser
     private Expression Expr(int minimum = 0)
     {
         Depth(nesting);
+        var start = consumed;
         Expression left; var fieldBase = false;
         if (Eat("("))
         {
@@ -399,6 +402,7 @@ internal sealed partial class Parser
                 else throw Errors.Syntax("expected IS predicate");
                 continue;
             }
+            var leftTokens = consumed - start;
             if (minimum <= 35 && (Is("between") || Is("in") || Is("like") || Is("ilike") || Is("similar") && Peek().Text == "to" || Is("not") && Peek().Text is "between" or "in" or "like" or "ilike" or "similar"))
             {
                 var negate = Eat("not");
@@ -417,8 +421,10 @@ internal sealed partial class Parser
                         var operands = new List<Expression> { left };
                         do
                         {
-                            if (operands.Count > 1000) throw new SqlException(SqlStates.StatementTooComplex, "IN list exceeds 1000 elements");
                             operands.Add(Expr());
+                            // cost.md §7f: every element holds its own copy of the left operand.
+                            if (operands.Count > 2 && leftTokens * (operands.Count - 1) > MaxInListExpansion)
+                                throw new SqlException(SqlStates.StatementTooComplex, "IN list expansion exceeds 1048576");
                         } while (Eat(","));
                         left = operands.Count == 2 && operands[1] is { Op: "subquery", Query: { } nestedQuery }
                             ? Node("in_subquery", "", operands[0], Node("subquery_set", "") with { Query = QueryTail(SetQueryTail(nestedQuery, 0)) })

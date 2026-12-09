@@ -4,12 +4,14 @@ internal static class DerivedPushdown
 {
     internal static (Resolved? Pushed, Resolved? Residual) Split(SelectPlan body, Resolved filter)
     {
-        if (body.DistinctOnCount != 0) return (null, filter);
+        // planner.md §3.2: into a DISTINCT ON body only a conjunct over bare ON keys moves.
+        var onKeys = body.DistinctOnCount == 0 ? null : (body.StreamDistinctOn ?? body.Order ?? []).Take(body.DistinctOnCount).Select(key => key.Expression).ToArray();
         Resolved? Output(int slot)
         {
             if ((uint)slot >= body.Projections.Length) return null;
             var value = body.Projections[slot].Expression;
             if (value.Op != "column") return null;
+            if (onKeys is not null && !onKeys.Any(key => key.Op == "column" && Resolve.Equivalent(key, value))) return null;
             if (body.Windows is { } windows && windows.Plans.Any(window => !window.Partition.Any(key => Resolve.Equivalent(key, value)))) return null;
             if (body.Group is not { } group) return value;
             if (group.Keys.Length == 0 || group.Sets is { Length: > 1 } || (uint)value.Slot >= group.Keys.Length) return null;

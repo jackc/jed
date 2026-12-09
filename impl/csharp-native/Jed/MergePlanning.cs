@@ -44,9 +44,9 @@ internal sealed record MergePlanning(AccessPlan Probe, HashJoinPlan? Hash, Expla
         foreach (var child in input.Children.Where(child => child.Label == "Values"))
             child.Detail = string.Join("; ", child.Detail.Split("; ").Where(part => !part.StartsWith("output=[", StringComparison.Ordinal)));
         var scan = ExplainPlanning.Scan(table, probe, generic, touched, false, meter, storage.Catalog, tree.Height);
-        if (probe.Kind == AccessKind.Primary) scan.Detail = scan.Detail.Replace(" = null", " = outer", StringComparison.Ordinal)
-            .Replace(" < null", " < outer", StringComparison.Ordinal).Replace(" > null", " > outer", StringComparison.Ordinal)
-            .Replace(" <= null", " <= outer", StringComparison.Ordinal).Replace(" >= null", " >= outer", StringComparison.Ordinal);
+        if (probe.Kind == AccessKind.Primary) scan.Detail = scan.Detail.Replace(" = NULL", " = outer", StringComparison.Ordinal)
+            .Replace(" < NULL", " < outer", StringComparison.Ordinal).Replace(" > NULL", " > outer", StringComparison.Ordinal)
+            .Replace(" <= NULL", " <= outer", StringComparison.Ordinal).Replace(" >= NULL", " >= outer", StringComparison.Ordinal);
         if (hash is null)
         {
             scan.EstimatedRows = Estimate.Multiply(sourceRows, scan.EstimatedRows);

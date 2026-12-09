@@ -63,7 +63,7 @@ internal sealed record IndexSetAccess(CatalogIndex Index, StorageTree Tree, Tabl
             yield return new(index, tree, canonical, count, pages, cost, filter);
         }
     }
-    internal static Resolved[]? Expand(Resolved term, Resolved key)
+    internal static Resolved[]? Expand(Resolved term, Resolved key, bool distinct = true)
     {
         if (term.Op == "or" && PredicatePlan.Slots(term).SetEquals([key.Slot]))
         {
@@ -113,7 +113,7 @@ internal sealed record IndexSetAccess(CatalogIndex Index, StorageTree Tree, Tabl
                 if (point is null) continue;
                 value = new("constant", key.Type, point.Value, []);
             }
-            if (!seen.Add(GroupExecution.Identity([value.Constant]))) continue;
+            if (!seen.Add(GroupExecution.Identity([value.Constant])) && (distinct || term.Op != "in_list")) continue;
             result.Add(new("=", SqlType.Boolean, default, [term.Args[0], value], Collation: term.Collation));
             if (result.Count > MaximumProbes) return null;
         }

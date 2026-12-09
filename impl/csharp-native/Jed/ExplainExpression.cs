@@ -10,7 +10,7 @@ internal static class ExplainExpression
         ? text : "\"" + text.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
     internal static string Literal(SqlValue value)
     {
-        if (value.IsNull) return "null";
+        if (value.IsNull) return "NULL";
         return value.Type.IsNumeric() || value.Type == SqlType.Boolean ? value.ToString() : Quote(value.ToString());
     }
     internal static string Print(Resolved expression)

@@ -60,7 +60,8 @@ internal static class KeySetEstimate
     }
     internal static Resolved[]? Expand(Resolved term, Resolved key)
     {
-        if (IndexSetAccess.Expand(term, key) is { } known) return known;
+        // estimator.md §7: the estimate reads an IN list's elements as written, duplicates included.
+        if (IndexSetAccess.Expand(term, key, distinct: false) is { } known) return known;
         if (term.Args.Length == 0 || !Resolve.Equivalent(term.Args[0], key) ||
             !Estimate.ArrayMembership(term, out var elements, out var complement, out var nullArray) || complement) return null;
         if (nullArray) return [];

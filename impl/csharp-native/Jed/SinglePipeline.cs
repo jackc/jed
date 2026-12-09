@@ -4,7 +4,9 @@ internal sealed record SinglePipeline(AccessPlan Access, SelectPlan Plan, bool O
 {
     internal static SinglePipeline Select(CatalogTable table, StorageTree tree, SelectPlan plan, QueryStorage storage, Meter meter)
     {
-        var simple = plan.Group is null && plan.Windows is null && !plan.Distinct;
+        var simple = plan.Group is null && plan.Windows is null && (!plan.Distinct || plan.DistinctOnCount != 0);
+        // planner.md §4: a DISTINCT ON plans as if it had no LIMIT/OFFSET.
+        var limited = plan.Limit is not null && plan.DistinctOnCount == 0;
         if (!simple)
         {
             var original = AccessPlan.Select(table, tree, plan.Filter, storage, meter);
@@ -14,7 +16,7 @@ internal sealed record SinglePipeline(AccessPlan Access, SelectPlan Plan, bool O
         }
         var candidates = AccessPlan.Inventory(table, tree, plan.Filter, storage, meter).ToList();
         var order = plan.Order ?? [];
-        if (simple && table.Domain is not { Name: not ("main" or "temp") } && order.Length != 0 && plan.Limit is not null)
+        if (simple && table.Domain is not { Name: not ("main" or "temp") } && order.Length != 0 && limited)
             foreach (var index in (table.Indexes ?? []).OrderBy(index => index.Name, Utf8NameComparer.Instance))
             {
                 if (candidates.Any(candidate => candidate.Index == index) || !IndexOrder(table, index, order, storage.Catalog)) continue;
@@ -35,7 +37,7 @@ internal sealed record SinglePipeline(AccessPlan Access, SelectPlan Plan, bool O
             var indexOrder = simple && order.Length != 0 && access.Index is { } index && (access.Btree is not null || access.IndexSet is not null) && IndexOrder(table, index, order, storage.Catalog);
             var naturallyOrdered = indexOrder || pkOrder && access.Btree is null && access.IndexSet is null;
             if (indexOrder) access = access with { Backward = IndexWalk(table, access.Index!, order, storage.Catalog) < 0 };
-            var streaming = simple && plan.Limit is not null && (order.Length == 0 || naturallyOrdered);
+            var streaming = simple && limited && (order.Length == 0 || naturallyOrdered);
             access = access with { Streaming = streaming };
             if ((access.Btree is not null || access.IndexSet is not null) && (indexOrder || streaming)) access = access with { Ordered = true };
             var matched = Math.Min(access.EstimatedRows, Estimate.Rows(table, storage.Catalog, plan.Filter));
@@ -55,7 +57,7 @@ internal sealed record SinglePipeline(AccessPlan Access, SelectPlan Plan, bool O
             var cost = Estimate.Add(Estimate.Add(Estimate.Add(pages, access.EstimatedEntries), access.FetchCost(pulled)), Estimate.Multiply(pulled, Estimate.Add(fetch, filterNodes)));
             if (!naturallyOrdered) cost = Estimate.Add(cost, Estimate.Multiply(matched, order.Aggregate(0L, (count, key) => Estimate.Add(count, PredicatePlan.Nodes(key.Expression)))));
             cost = Estimate.Add(cost, Estimate.Multiply(output, projection));
-            var active = naturallyOrdered ? plan with { Order = [] } : plan;
+            var active = !naturallyOrdered ? plan : plan.DistinctOnCount != 0 ? plan with { Order = [], StreamDistinctOn = order.Take(plan.DistinctOnCount).ToArray() } : plan with { Order = [] };
             var reverse = naturallyOrdered && !indexOrder && pk.Scan.Reverse;
             active = active with { Access = access, ScanReverse = reverse, AccessOrdering = naturallyOrdered, BeforeZeroLimit = streaming && plan.Limit == 0 ? () => access.Prime(table, tree, storage, meter, StorageTouchedColumns.Collect(plan), meter.Cancellation) : null };
             var choice = new SinglePipeline(access, active, naturallyOrdered, reverse, cost);

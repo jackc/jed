@@ -294,10 +294,21 @@ internal static class QueryExecution
         if (groupSpool)
             source = HostPullWindow.Read(source, bufferedRoots, meter, Costs.RowProduced,
                 () => plan.Limit is { } count ? Math.Max(0, Meter.Add(plan.Offset, count) - skipped) : null, cancellationToken);
+        SortValue[]? previousOn = null;
         await foreach (var row in source.WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             if (!await KeepsAsync(plan.Filter, row, meter, plan.Observation?.Filter).ConfigureAwait(false)) { inputMemory.Release(row); continue; }
             hostScan?.Passed();
+            if (plan.StreamDistinctOn is { } onKeys)
+            {
+                // cost.md §3 "SELECT DISTINCT ON": the unmetered compare with the previous kept row.
+                var keys = new SortValue[onKeys.Length];
+                using (meter.SuppressCost())
+                    for (var i = 0; i < keys.Length; i++)
+                        keys[i] = CollationRules.Decorate(await Evaluate.ExprAsync(onKeys[i].Expression, meter, row: row).ConfigureAwait(false), onKeys[i].Expression, meter);
+                if (previousOn is not null && Enumerable.Range(0, keys.Length).All(i => SortValue.Compare(previousOn[i], keys[i], onKeys[i]) == 0)) { inputMemory.Release(row); continue; }
+                previousOn = keys;
+            }
             if (skipped++ < plan.Offset) { inputMemory.Release(row); continue; }
             if (transferIdentity && sourceMemory)
             {

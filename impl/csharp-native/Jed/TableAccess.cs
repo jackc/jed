@@ -9,12 +9,14 @@ internal static class TableAccess
     {
         var scan = Bounds(plan.Filter, table);
         var order = plan.Order ?? [];
-        if (plan.DistinctOnCount == 0 && plan.Group is null && order.Length > 0 && table.PrimaryKey.Length > 0 && (!order[0].Descending || order.Length >= table.PrimaryKey.Length) &&
+        if ((plan.DistinctOnCount == 0 || plan.Windows is null) && plan.Group is null && order.Length > 0 && table.PrimaryKey.Length > 0 && (!order[0].Descending || order.Length >= table.PrimaryKey.Length) &&
             order.Take(table.PrimaryKey.Length).Select((key, i) => SortPlan.Column(key.Expression) == table.PrimaryKey[i] && key.Descending == order[0].Descending && Compatible(key.Expression, table.Columns[table.PrimaryKey[i]])).All(b => b) &&
             order.Skip(table.PrimaryKey.Length).All(key => SortPlan.Column(key.Expression) is not null))
         {
             scan = scan with { Reverse = order[0].Descending };
-            plan = plan with { Order = [], StreamDistinct = plan.Distinct, WindowPrefix = WindowPrefix.Eligible(plan, table, order[0].Descending) };
+            // planner.md §4: a DISTINCT ON whose effective sort the scan serves dedups as rows stream.
+            plan = plan.DistinctOnCount != 0 ? plan with { Order = [], StreamDistinctOn = order.Take(plan.DistinctOnCount).ToArray() } :
+                plan with { Order = [], StreamDistinct = plan.Distinct, WindowPrefix = WindowPrefix.Eligible(plan, table, order[0].Descending) };
         }
         return (plan, scan);
     }
