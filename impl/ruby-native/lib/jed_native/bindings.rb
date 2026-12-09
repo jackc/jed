@@ -553,10 +553,12 @@ module JedNative
       if left[:kind] == :literal && left[:untyped] && left[:value].is_a?(String)
         lt = rt if rt.end_with?('[]') || Types::RANGES.key?(rt)
         lt = 'interval' if op == '+' && %w[timestamp timestamptz].include?(rt)
+        lt = op == '+' ? 'interval' : 'time' if %w[+ -].include?(op) && rt == 'time'
       end
       if right[:kind] == :literal && right[:untyped] && right[:value].is_a?(String)
         rt = lt if lt.end_with?('[]') || Types::RANGES.key?(lt)
         rt = op == '+' ? 'interval' : lt if %w[+ -].include?(op) && %w[timestamp timestamptz].include?(lt)
+        rt = op == '+' ? 'interval' : 'time' if %w[+ -].include?(op) && lt == 'time'
       end
       # JSON deletion has heterogeneous operands; it does not use arithmetic's
       # common-type rule. Resolution still validates the operand in compile.

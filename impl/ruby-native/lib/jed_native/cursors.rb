@@ -147,6 +147,9 @@ module JedNative
 
     def initialize(session, statement, params)
       @session, @database = session, session.database
+      # The statement clock starts here: a clock read while typing the cursor
+      # (a clock literal an arm adopts) is the statement's read, carried into the copy.
+      session.engine.native_statement_clock
       ast, binding, metadata = session.engine.cursor_metadata(statement.ast)
       raise Error.new('42601', 'bind parameter count mismatch') unless params.length == binding.count
       bound = binding.bind(params) unless binding.count.zero?
@@ -170,7 +173,7 @@ module JedNative
         @engine.instance_variable_set(name, name == :@sequences ? values.transform_values(&:dup) : values.dup)
       end
       # A cursor opened in a block shares the block's transaction clock.
-      @engine.instance_variable_set(:@native_cursor_tx_clock, session.engine.transaction_open?)
+      @engine.instance_variable_set(:@native_cursor_tx_clock, true)
       @engine.instance_variable_set(:@transaction, nil)
       @engine.instance_variable_set(:@savepoints, [])
       @engine.instance_variable_set(:@dirty, false)

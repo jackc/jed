@@ -95,12 +95,30 @@ module JedNative
     # One StmtRng per statement (entropy.md §5): Engine#run resets the
     # statement clock and uuidv7 counter; a transaction keeps its clock cell.
     def run(statement, params = [])
-      unless @native_cursor_tx_clock || (@transaction && @native_tx_clock_owner.equal?(@transaction) && @native_tx_clock)
+      native_transaction_clock unless @native_cursor_tx_clock
+      @native_cursor_statement_clock = @native_cursor_tx_clock ? @statement_clock : nil
+      @native_cursor_tx_clock = false
+      super
+    end
+
+    # A cursor's statement begins on the session engine, where typing may
+    # already read the clock: a fresh cell in autocommit (the block's cell
+    # inside one) and a fresh statement clock and uuidv7 counter. The cursor's
+    # engine copy keeps both through its own run.
+    def native_statement_clock
+      native_transaction_clock
+      @statement_clock, @uuid_counter = nil, 0
+    end
+
+    # The open transaction's clock cell, created on its first use. A cursor
+    # opened in a block takes this cell before it copies the engine, so the
+    # block's later statements see whatever instant the cursor resolves.
+    def native_transaction_clock
+      unless @transaction && @native_tx_clock_owner.equal?(@transaction) && @native_tx_clock
         @native_tx_clock = TransactionClock.new
         @native_tx_clock_owner = @transaction
       end
-      @native_cursor_tx_clock = false
-      super
+      @native_tx_clock
     end
 
     def clock_value(name)
@@ -113,7 +131,7 @@ module JedNative
         instant
       when 'statement'
         # uuidv7 reads the statement clock, resolving the transaction clock too.
-        @statement_clock ||= begin
+        @statement_clock ||= @native_cursor_statement_clock || begin
           instant = clock_read
           @native_tx_clock.instant ||= instant
           instant
@@ -121,7 +139,7 @@ module JedNative
       else
         @native_tx_clock.instant ||= begin
           instant = clock_read
-          @statement_clock ||= instant
+          @statement_clock ||= @native_cursor_statement_clock || instant
           instant
         end
       end

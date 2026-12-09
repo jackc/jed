@@ -478,4 +478,21 @@ module JedNative
       end
     end
   end
+
+  # The query API types enum_first/enum_last/enum_range before compile (enum.md
+  # §4): the one enum among the arguments is the anyenum binding, an unknown
+  # argument (NULL or an untyped parameter) takes it, and enum_range returns its
+  # array. Compile keeps the arity and 42883 checks.
+  module EnumBindings
+    def function(node, scope, wanted)
+      name = node[:name].to_s.downcase
+      return super unless EnumTypes::ENUM_FUNCTIONS.include?(name)
+      args = node[:args] || []
+      types = args.map { |arg| expression(arg, scope) }
+      enums = types.select { |type| known?(type) }.uniq
+      return super unless enums.length == 1 && @engine.enum_type(enums[0])
+      args.each_with_index { |arg, index| expression(arg, scope, enums[0]) if arg[:kind] == :param && !known?(types[index]) }
+      name == 'enum_range' ? "#{enums[0]}[]" : enums[0]
+    end
+  end
 end
