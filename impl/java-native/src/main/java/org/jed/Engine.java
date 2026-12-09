@@ -2458,13 +2458,15 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         // A char(n)[] target reads its source unbounded, then pads each element or traps 22001 (bpchar.md §3).
         boolean bpcharArray = target.kind() == SqlType.Kind.ARRAY && target.element().kind() == SqlType.Kind.BPCHAR;
         if (bpcharArray && context != null) context = target.withoutModifiers();
+        // An array typmod applies after the value is built, as an assignment coercion (array.md §13).
+        if (target.kind() == SqlType.Kind.ARRAY && !unmodified(target.element()).equals(target.element())) context = SqlType.array(unmodified(target.element()));
         if (unwrapped instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING && (target.isInteger() || target.kind() == SqlType.Kind.DECIMAL || target == SqlType.BOOLEAN))
             throw SqlException.typeMismatch("text literal cannot be assigned to " + target);
         ScalarPlan.Expression source = unwrapped instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING && target.isFloat()
             ? ScalarPlan.constant(SqlCasts.literal(literal.text(), target, null)) : resolver.resolve(syntax, context);
         if (target.isComposite() && source.type().kind() == SqlType.Kind.RECORD) throw CompositeValues.cannotCast();
-        if ((target.kind() == SqlType.Kind.ARRAY && source.type().kind() == SqlType.Kind.ARRAY || target.kind() == SqlType.Kind.RANGE && source.type().kind() == SqlType.Kind.RANGE) && !source.type().equals(target)
-                && !(bpcharArray && source.type().element().isString())) throw SqlException.typeMismatch("array assignment requires the same element type");
+        if (target.kind() == SqlType.Kind.ARRAY && source.type().kind() == SqlType.Kind.ARRAY && !sameElement(source.type().element(), target.element()) && !(bpcharArray && source.type().element().isString())
+            || target.kind() == SqlType.Kind.RANGE && source.type().kind() == SqlType.Kind.RANGE && !source.type().equals(target)) throw SqlException.typeMismatch("array assignment requires the same element type");
         if (source.type() != SqlType.UNKNOWN && !source.type().equals(target) && !(source.type().isInteger() && target.isInteger())
                 && !(source.type().isInteger() && target.kind() == SqlType.Kind.DECIMAL)
                 && !(source.type() == SqlType.F32 && target == SqlType.F64)
@@ -2473,6 +2475,12 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 && source.type().kind() != target.kind()) throw SqlException.typeMismatch("cannot assign " + source.type() + " to " + target);
         return new ScalarPlan.Expression(target, meter -> {
             SqlValue value = source.run(meter);
+            if (!value.isNull() && target.kind() == SqlType.Kind.ARRAY && value.type().kind() == SqlType.Kind.ARRAY && !value.type().equals(target)) {
+                // An array typmod coerces every element as the scalar assignment would (array.md §13).
+                if (target.element().kind() == SqlType.Kind.TEXT && target.element().maxLength() >= 0)
+                    for (SqlValue element : value.asArray().elements()) if (!element.isNull()) varcharAssignment(element.asText(), target.element());
+                return SqlCasts.cast(value, target, meter);
+            }
             if (!value.isNull() && target.kind() == SqlType.Kind.TEXT && target.maxLength() >= 0) {
                 String text = value.type().kind() == SqlType.Kind.BPCHAR ? Bpchar.strip(value.asText()) : value.asText();
                 if (SqlText.length(text) > target.maxLength()) {
@@ -2484,6 +2492,24 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             }
             return SqlCasts.assign(value, target, meter);
         }, source.constant());
+    }
+    /** An element type without its typmod. */
+    static SqlType unmodified(SqlType type) {
+        return switch (type.kind()) {
+            case DECIMAL -> SqlType.DECIMAL; case TEXT -> type.name() == null ? SqlType.TEXT : type; case TIMESTAMP -> SqlType.TIMESTAMP; case TIMESTAMPTZ -> SqlType.TIMESTAMPTZ; case INTERVAL -> SqlType.INTERVAL;
+            default -> type;
+        };
+    }
+    /** Array assignment needs the same element type up to its typmod (array.md §13). */
+    private static boolean sameElement(SqlType source, SqlType target) {
+        if (source.equals(target)) return true;
+        return source.kind() == target.kind() && switch (source.kind()) { case DECIMAL, TEXT, TIMESTAMP, TIMESTAMPTZ, INTERVAL -> true; default -> false; };
+    }
+    /** A varchar(n) assignment: 22001 unless every excess code point is a space. */
+    private static void varcharAssignment(String text, SqlType target) {
+        if (SqlText.length(text) <= target.maxLength()) return;
+        int cut = text.offsetByCodePoints(0, target.maxLength());
+        for (int i = cut; i < text.length(); i++) if (text.charAt(i) != ' ') throw new SqlException("22001", "value too long for " + target);
     }
     static SqlParser.Expr defaultOf(Column column) {
         if (column.defaultValue != null) return column.defaultValue;

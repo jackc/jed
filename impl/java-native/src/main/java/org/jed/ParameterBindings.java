@@ -37,6 +37,8 @@ final class ParameterBindings {
         } finally { binder.environment.close(); }
     }
     static SqlValue value(SqlValue value, SqlType target, CostMeter meter) {
+        // An array typmod is an assignment coercion at the slot, not a parameter conversion (array.md §13).
+        if (target.kind() == SqlType.Kind.ARRAY) target = SqlType.array(Engine.unmodified(target.element()));
         if (value.isNull()) return SqlValue.nullValue(target);
         if (value.type().kind() == SqlType.Kind.TEXT && target.kind() == SqlType.Kind.RANGE) return SqlCasts.literal(value.asText(), target, meter);
         SqlType source = value.type();

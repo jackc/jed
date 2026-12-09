@@ -56,7 +56,7 @@ final class TableFunctionPlan implements RelationPlan {
             var value = resolver.resolve(syntax.call().args().getFirst(), null); arguments.add(value);
             if (value.type() == SqlType.UNKNOWN) throw new SqlException("42P18", "could not determine array element type");
             if (value.type().kind() != SqlType.Kind.ARRAY) throw new SqlException("42883", "unnest requires an array argument");
-            type = value.type().element();
+            type = Engine.unmodified(value.type().element());
         } else if (json) {
             SqlType input = SqlType.named(fact.families().getFirst());
             var value = resolver.resolve(syntax.call().args().getFirst(), input);

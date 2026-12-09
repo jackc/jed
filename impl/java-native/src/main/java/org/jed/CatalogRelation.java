@@ -48,7 +48,7 @@ final class CatalogRelation implements RelationPlan {
             case "jed_indexes" -> tables().mapToLong(t -> t.indexes().size()).sum();
             case "jed_constraints" -> tables().mapToLong(t -> t.checks().size() + t.indexes().stream().filter(i -> i.unique() && i.constraint()).count() + t.foreignKeys().size() + t.exclusions().size()).sum();
             case "jed_sequences" -> snapshot.sequences().size();
-            case "jed_types" -> snapshot.types().size();
+            case "jed_types" -> typesByName().count();
             case "jed_type_fields" -> typesByName().mapToLong(t -> t.fields().size()).sum();
             case "jed_views" -> views().count();
             case "jed_matviews" -> matviews().count();
@@ -63,7 +63,7 @@ final class CatalogRelation implements RelationPlan {
     private Stream<Engine.View> views() { return sorted(snapshot.views()).filter(view -> !view.materialized()); }
     private Stream<Engine.View> matviews() { return sorted(snapshot.views()).filter(Engine.View::materialized); }
     private Stream<Engine.Table> plainTables() { return tables().filter(table -> Matviews.of(snapshot, table.name()) == null); }
-    private Stream<SqlType> typesByName() { return sorted(snapshot.types()); }
+    private Stream<SqlType> typesByName() { return sorted(snapshot.types()).filter(type -> type.kind() == SqlType.Kind.COMPOSITE); }
     private static <T> Stream<T> sorted(Map<String,T> map) { return map.entrySet().stream().sorted((a,b) -> SqlText.compare(a.getKey(), b.getKey())).map(Map.Entry::getValue); }
     private boolean viewsVisible() { return domain.equals("main") || domain.equals("temp"); }
     private Stream<List<SqlValue>> rows() {
@@ -75,7 +75,7 @@ final class CatalogRelation implements RelationPlan {
             case "jed_constraints" -> tables().flatMap(this::constraints);
             case "jed_sequences" -> sorted(snapshot.sequences()).map(sequence -> List.of(text(sequence.name()), integer(sequence.start()), integer(sequence.minimum()), integer(sequence.maximum()), integer(sequence.increment()), bool(sequence.cycle()), integer(sequence.cache()), sequence.called() ? integer(sequence.last()) : SqlValue.nullValue(SqlType.I64), text(sequence.owner()), text(sequence.owner() == null ? null : snapshot.tables().get(sequence.owner()).columns().get(sequence.ownerColumn()).name())));
             case "jed_types" -> typesByName().map(type -> List.of(text(type.name()), text("composite")));
-            case "jed_type_fields" -> typesByName().flatMap(type -> java.util.stream.IntStream.range(0, type.fields().size()).mapToObj(i -> { SqlType.Field field = type.fields().get(i); return List.of(text(type.name()), text(field.name()), ordinal(i + 1), text(field.type().toString()), bool(field.notNull())); }));
+            case "jed_type_fields" -> typesByName().flatMap(type -> java.util.stream.IntStream.range(0, type.fields().size()).mapToObj(i -> { SqlType.Field field = type.fields().get(i); return List.of(text(type.name()), text(field.name()), ordinal(i + 1), text(field.declaredType().declared()), bool(field.notNull())); }));
             case "jed_views" -> views().map(view -> List.of(text(view.name()), text(view.definition()), strings(view.columns().stream().map(Engine.ViewColumn::name).toList()), text(switch(view.checkOption()) { case 0 -> "NONE"; case 1 -> "LOCAL"; case 2 -> "CASCADED"; default -> throw new IllegalStateException("view check option"); }), bool((view.flags() & 1) != 0), bool((view.flags() & 2) != 0)));
             case "jed_statistics" -> tables().flatMap(table -> table.statistics().entrySet().stream().map(entry -> {
                 ColumnStatistics value = entry.getValue(); return List.of(text(table.name()), text(table.columns().get(entry.getKey()).name()), integer(value.analyzedRows()), bool(value.stale()), integer(value.nullCount()), value.distinctCount() == null ? SqlValue.nullValue(SqlType.I64) : integer(value.distinctCount()), integer(value.sampleRows()), value.averageWidth() == null ? SqlValue.nullValue(SqlType.I64) : integer(value.averageWidth()), ordinal(value.mcv().size()), ordinal(value.histogram().size()), value.terms() == null ? SqlValue.nullValue(SqlType.I32) : ordinal(value.terms().entries().size()));
@@ -87,7 +87,7 @@ final class CatalogRelation implements RelationPlan {
         return java.util.stream.IntStream.range(0, table.columns().size()).mapToObj(i -> {
             Engine.Column column = table.columns().get(i); int key = -1;
             for (int k = 0; k < table.primaryKey().length; k++) if (table.primaryKey()[k] == i) key = k;
-            return List.of(text(table.name()), text(column.name()), ordinal(i + 1), text(column.type().toString()), bool(column.notNull()), key < 0 ? SqlValue.nullValue(SqlType.I32) : ordinal(key + 1), text(defaultText(column)), text(column.identity() == 2 ? "ALWAYS" : column.identity() == 1 ? "BY DEFAULT" : null), text(column.isGenerated() ? column.generated().text() : null), text(!column.isGenerated() ? null : column.isVirtual() ? "VIRTUAL" : "STORED"));
+            return List.of(text(table.name()), text(column.name()), ordinal(i + 1), text(column.declaredType().declared()), bool(column.notNull()), key < 0 ? SqlValue.nullValue(SqlType.I32) : ordinal(key + 1), text(defaultText(column)), text(column.identity() == 2 ? "ALWAYS" : column.identity() == 1 ? "BY DEFAULT" : null), text(column.isGenerated() ? column.generated().text() : null), text(!column.isGenerated() ? null : column.isVirtual() ? "VIRTUAL" : "STORED"));
         });
     }
     private Stream<List<SqlValue>> viewColumns(Engine.View view) {

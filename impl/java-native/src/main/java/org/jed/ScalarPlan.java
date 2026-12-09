@@ -454,7 +454,7 @@ final class ScalarPlan implements QueryPlan {
             }
             throw new SqlException("0A000", "expression is not implemented yet");
         }
-        /** The enum type of a unified list's first enum member, which its bare literals and parameters take (enum.md §6). */
+        /** The enum type of a unified list's first enum member, which its bind parameters take (enum.md §6). */
         SqlType enumHint(List<SqlParser.Expr> members) {
             for (SqlParser.Expr member : members) {
                 if (member == null || member instanceof SqlParser.Literal || member instanceof SqlParser.Parameter) continue;
@@ -722,7 +722,6 @@ final class ScalarPlan implements QueryPlan {
             }
             if (result.kind() == SqlType.Kind.INTERVAL) {
                 if (type.intervalFields() != 0 || type.precision() >= 0) result = SqlType.interval(type.intervalFields(), type.precision());
-                if (type.dimensions() != 0 && type.intervalFields() != 0) throw new SqlException("0A000", "qualified interval arrays are not supported");
                 return type.dimensions() == 0 ? result : SqlType.array(result);
             }
             if (type.precision() != -1) {

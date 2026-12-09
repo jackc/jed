@@ -43,10 +43,6 @@ final class ArrayExpressions {
             args.set(i, arg);
         }
         if (element == null || element == SqlType.UNKNOWN) element = hint == null ? SqlType.TEXT : hint;
-        if (context == null || context.kind() != SqlType.Kind.ARRAY) element = switch (element.kind()) {
-            case TEXT -> SqlType.TEXT; case DECIMAL -> SqlType.DECIMAL; case TIMESTAMP -> SqlType.TIMESTAMP;
-            case TIMESTAMPTZ -> SqlType.TIMESTAMPTZ; case INTERVAL -> SqlType.INTERVAL; default -> element;
-        };
         SqlType type = SqlType.array(element); boolean stack = Boolean.TRUE.equals(nested); boolean constant = args.stream().allMatch(ScalarPlan.Expression::constant);
         return new ScalarPlan.Expression(type, meter -> {
             meter.operation();

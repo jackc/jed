@@ -117,13 +117,16 @@ final class ArrayFunctions {
             else if (!element.equals(type)) throw missing();
         }
         if (element == null) throw new SqlException("42P18", "cannot determine array element type");
+        // A function's array result has no element typmod (array.md §13).
+        element = Engine.unmodified(element);
         SqlType arrayType = SqlType.array(element);
         SqlType result = switch (fact.result()) { case "anyarray", "anycompatiblearray" -> arrayType; case "i32[]" -> SqlType.array(SqlType.I32); default -> SqlType.named(fact.result()); };
         List<ScalarPlan.Expression> converted = new ArrayList<>();
         for (int i = 0; i < args.size(); i++) {
             String family = fact.families().get(i); ScalarPlan.Expression arg = args.get(i);
             SqlType target = family.startsWith("any") ? family.endsWith("array") ? arrayType : element : arg.type() == SqlType.UNKNOWN ? SqlType.I64 : arg.type();
-            boolean cost = !arg.type().equals(target) && arg.type() != SqlType.UNKNOWN && !(arg.type().isInteger() && target.isInteger())
+            SqlType bare = arg.type().kind() == SqlType.Kind.ARRAY ? SqlType.array(Engine.unmodified(arg.type().element())) : Engine.unmodified(arg.type());
+            boolean cost = !bare.equals(target) && arg.type() != SqlType.UNKNOWN && !(arg.type().isInteger() && target.isInteger())
                 && !(arg.type().kind() == SqlType.Kind.ARRAY && arg.type().element().isInteger() && target.element().isInteger());
             converted.add(new ScalarPlan.Expression(target, meter -> { if (cost) meter.operation(); return SqlCasts.cast(arg.run(meter), target, meter); }, arg.constant()));
         }
