@@ -6,7 +6,7 @@
 # binds signatures to them, a database's enum, composite and domain types included, checked against
 # each kernel's contract and declared shape. Disk mode reopens before every record, so every call
 # below reads its definition back from the file. jed-only (the kernels are the extension's).
-# requires: ddl.create_function, host.types, host.typed_kernels, ddl.create_table, dml.insert, query.select, query.select_no_from, types.i16, types.i32, types.i64, types.text, types.array, types.enum, types.composite, types.domain, ddl.secondary_index
+# requires: ddl.create_function, host.types, host.typed_kernels, ddl.create_table, dml.insert, query.select, query.select_no_from, types.i16, types.i32, types.i64, types.text, types.array, types.enum, types.composite, types.domain, ddl.secondary_index, ddl.alter_table, ddl.drop_table, query.whole_row, query.aggregates
 # load-extension: layouts
 
 statement ok
@@ -165,6 +165,121 @@ query T nosort
 SELECT describe(1::i32)
 ----
 i32
+
+# ---- domain arguments ------------------------------------------------------------------------------
+
+# An argument is coerced to a domain parameter with the domain's CHECKs (23514), as PostgreSQL
+# coerces it; for an array of a domain, each element.
+# types: i64
+query I nosort
+SELECT twice(4)
+----
+8
+
+statement error 23514
+SELECT twice(0)
+
+statement ok
+CREATE DOMAIN shortt AS text CHECK (length(VALUE) < 3)
+
+statement ok
+CREATE FUNCTION pre(p text, VARIADIC xs shortt[]) RETURNS text LANGUAGE internal AS 'jed.example/layouts.prefix_all'
+
+statement ok
+CREATE FUNCTION pre_arr(text, shortt[]) RETURNS text LANGUAGE internal AS 'jed.example/layouts.prefix_all'
+
+# types: text, text
+query TT nosort
+SELECT pre('>', 'a', 'bb'), pre_arr('=', ARRAY['c'])
+----
+>{a,bb}
+={c}
+
+statement error 23514
+SELECT pre('>', 'a', 'abc')
+
+statement error 23514
+SELECT pre_arr('=', ARRAY['ok', 'long'])
+
+# ---- a table's row type -----------------------------------------------------------------------------
+
+# A table's name is its row type in a signature (D12 item 1): a composite of its columns, met by a
+# whole-row reference, and checked against a kernel's declared shape by field name and type.
+statement ok
+CREATE TABLE users (x i32 PRIMARY KEY, y text)
+
+statement ok
+INSERT INTO users VALUES (1, 'a'), (2, 'b')
+
+statement ok
+CREATE FUNCTION user_text(users) RETURNS text LANGUAGE internal AS 'jed.example/layouts.pair_text'
+
+statement ok
+CREATE FUNCTION describe_user(users) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe'
+
+# types: text, text
+query TT rowsort
+SELECT user_text(u), describe_user(u) FROM users u
+----
+(1,a)
+record(x i32, y text)
+(2,b)
+record(x i32, y text)
+
+statement ok
+CREATE TABLE other (a i64 PRIMARY KEY)
+
+statement error 22023
+CREATE FUNCTION bad(other) RETURNS text LANGUAGE internal AS 'jed.example/layouts.pair_text'
+
+statement error 0A000
+CREATE FUNCTION bad(users[]) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe'
+
+# An ALTER TABLE that breaks pair_text's declared fields is 2BP01; renaming the table is 0A000 (the
+# signature names it).
+statement error 2BP01
+ALTER TABLE users ADD COLUMN z i32
+
+statement error 2BP01
+ALTER TABLE users RENAME COLUMN y TO w
+
+statement error 2BP01
+ALTER TABLE users ALTER COLUMN x TYPE i64
+
+statement error 0A000
+ALTER TABLE users RENAME TO people
+
+# A kernel over anyelement declares no fields, so its table may change.
+statement ok
+CREATE TABLE logs (id i32 PRIMARY KEY)
+
+statement ok
+CREATE FUNCTION describe_log(logs) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe'
+
+statement ok
+ALTER TABLE logs ADD COLUMN msg text
+
+statement ok
+INSERT INTO logs VALUES (1, 'm')
+
+# types: text
+query T nosort
+SELECT describe_log(l) FROM logs l
+----
+record(id i32, msg text)
+
+# DROP TABLE while a signature names the row type is 2BP01; CASCADE drops the functions.
+statement error 2BP01
+DROP TABLE users
+
+statement ok
+DROP TABLE users CASCADE
+
+# types: i64
+query I nosort
+SELECT count(*) FROM jed_functions WHERE name IN ('user_text', 'describe_user')
+----
+0
 
 # ---- dependencies on types --------------------------------------------------------------------------
 

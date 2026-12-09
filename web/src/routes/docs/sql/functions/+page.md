@@ -37,8 +37,11 @@ CREATE FUNCTION mood_label(mood) RETURNS text LANGUAGE internal AS 'myapp.mood_l
 ```
 
 A type is any built-in or host type (`i64`, `text`, `numeric`, `inet`, arrays of them), a database's
-enum, composite or domain type, or a polymorphic pseudo-type (`anyelement`, `anyarray`, …). A
-definition is checked when it is created, which PostgreSQL does not do for `internal` functions:
+enum, composite or domain type, a table's name (its row type: a whole-row reference such as
+`f(u) FROM users u` passes a row), or a polymorphic pseudo-type (`anyelement`, `anyarray`, …). An
+argument passed to a domain-typed parameter is checked against the domain's constraints (`23514`),
+as in PostgreSQL; a domain-typed result is not. A definition is checked when it is created, which
+PostgreSQL does not do for `internal` functions:
 
 - every named type exists (`42704`), and the kernel exists (`42883`);
 - the signature meets the kernel's **contract** (`22023`): its arity, the types or classes each
@@ -76,8 +79,9 @@ is `42883`. A function a `CHECK` constraint, an index, a column default, a gener
 or another function's default uses cannot be dropped (`2BP01`). `CASCADE` drops the views and
 functions that use it, but not a table's constraint, index or default (`0A000`: drop those first),
 as for `DROP TYPE`. `DROP TYPE` and `DROP DOMAIN` of a type a function's signature names are
-`2BP01`, and `CASCADE` drops those functions; adding a label to an enum whose shape a function's
-kernel declares is `2BP01`.
+`2BP01`, and `CASCADE` drops those functions; so is `DROP TABLE` of a table whose row type a signature
+names. Adding a label to an enum, or an `ALTER TABLE` that changes the columns of a table, whose shape
+a function's kernel declares is `2BP01`, and renaming such a table is `0A000`.
 
 `RENAME TO` is refused (`0A000`) while anything stored uses the function, and is `42723` when the new
 name already has a definition with the same argument types. `SET SCHEMA` is `0A000`. Function DDL is

@@ -391,7 +391,7 @@ func (c kernelContractSlot) admits(t funcBoundType) bool {
 		}
 		return true
 	case kernelSlotComposite:
-		if t.pseudo || t.rt.kind != rtComposite || t.rt.comp == nil || !t.rt.comp.named || len(t.rt.comp.fields) != len(c.fields) {
+		if t.pseudo || t.rt.kind != rtComposite || t.rt.comp == nil || (!t.rt.comp.named && t.table == "") || len(t.rt.comp.fields) != len(c.fields) {
 			return false
 		}
 		for i, f := range t.rt.comp.fields {
@@ -401,7 +401,7 @@ func (c kernelContractSlot) admits(t funcBoundType) bool {
 		}
 		return true
 	case kernelSlotDomain:
-		return t.domain != "" && !t.pseudo && resolvedTypeEqual(t.rt, slotType(c.slot))
+		return t.domain != "" && !t.domainArray && !t.pseudo && resolvedTypeEqual(t.rt, slotType(c.slot))
 	}
 	return false
 }

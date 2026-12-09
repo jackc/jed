@@ -149,8 +149,13 @@ type funcBoundType struct {
 	poly   hostSlotKind
 	// rt is a concrete type (a domain's erased base).
 	rt resolvedType
-	// domain is the domain the type names, or "".
-	domain string
+	// domain is the domain the type names (or, with domainArray, the element domain of the array it
+	// names), or "".
+	domain      string
+	domainArray bool
+	// table is the table whose row type the type names (D12 item 1: a table's row type is a
+	// composite of its columns), or "".
+	table string
 }
 
 // class is the layout class of a concrete scalar or host type.
@@ -216,7 +221,24 @@ func (s *snapshot) funcTypeSpelling(name string, array bool) (string, error) {
 	if _, ok := s.userType(name); ok {
 		return name + suffix, nil
 	}
+	if _, ok := s.table(name); ok {
+		// A table's row type (D12 item 1), a composite of the table's columns.
+		if array {
+			return "", newError(FeatureNotSupported, "an array of table "+name+"'s row type in a function signature is not supported")
+		}
+		return name, nil
+	}
 	return "", newError(UndefinedObject, fmt.Sprintf("type %s does not exist", name))
+}
+
+// tableRowType is the row type of table t: an anonymous record of its columns, by name and type,
+// as a whole-row reference of t is typed (composite.md §10.4).
+func tableRowType(t *catTable) dataType {
+	fields := make([]recordField, len(t.Columns))
+	for i, c := range t.Columns {
+		fields[i] = recordField{Name: c.Name, Type: c.Type}
+	}
+	return recordT(fields)
 }
 
 // funcType resolves a stored spelling against the database (42704 for a type that no longer
@@ -235,10 +257,7 @@ func (s *snapshot) funcType(text string) (funcBoundType, error) {
 	missing := newError(UndefinedObject, fmt.Sprintf("type %s does not exist", base))
 	var dt dataType
 	if d := s.domains[base]; d != nil {
-		if array {
-			return out, newError(FeatureNotSupported, "an array of domain "+base+" in a function signature is not supported")
-		}
-		out.domain = base
+		out.domain, out.domainArray = base, array
 		dt = d.Type
 	} else if st, ok := scalarTypeFromName(base); ok {
 		dt = scalarT(st)
@@ -246,6 +265,9 @@ func (s *snapshot) funcType(text string) (funcBoundType, error) {
 		dt = rangeT(scalarT(elementScalar(r)))
 	} else if ut, ok := s.userType(base); ok {
 		dt = ut
+	} else if t, ok := s.table(base); ok && !array {
+		out.table = base
+		dt = tableRowType(t)
 	} else {
 		return out, missing
 	}
@@ -515,6 +537,42 @@ func (s *snapshot) funcRegistry(base *hostRegistry) *hostRegistry {
 
 // fnRegHolder holds a snapshot's funcRegCache; never copied by clone.
 type fnRegHolder = atomic.Pointer[funcRegCache]
+
+// coerceDomainArgs wraps each argument out[p] of a definition's domain-typed parameter p in the
+// coercion to that domain (or, for an array of a domain, to each element's domain): the argument is
+// converted to the domain's base, and the domain's NOT NULL and CHECKs applied, as PostgreSQL's
+// coercion of a function argument to a domain parameter does (a literal 0 into posint is 23514).
+// A domain-typed result is not checked: PostgreSQL does not check what an internal function
+// returns (ExecInterpExpr's function call has no domain step). A nil out[p] is skipped.
+func coerceDomainArgs(s *scope, fn *hostFuncEntry, out []*rExpr, params *paramTypes) error {
+	if fn.def == nil {
+		return nil
+	}
+	snap := s.catalog.readSnap()
+	for p, a := range out {
+		if a == nil || p >= len(fn.def.Params) {
+			continue
+		}
+		base, array := cutArraySuffix(fn.def.Params[p].Type)
+		d := snap.domains[base]
+		if d == nil {
+			continue
+		}
+		du := domainUse{Name: base, Element: array}
+		plan, err := s.catalog.domainPlanFor(dataType{}, &du, params)
+		if err != nil {
+			return err
+		}
+		ty := d.Type
+		tm := typmod{Decimal: d.Decimal, VarcharLen: d.VarcharLen, Temporal: d.Temporal, Host: hostTypmodOf(d.Type)}
+		if array {
+			ty = arrayT(d.Type)
+		}
+		ct := resolveColType(ty, snap.types, snap.enums)
+		out[p] = &rExpr{kind: reDomainCoerce, operand: a, domPlan: plan, assignTy: &ct, assignTm: tm, result: a.result}
+	}
+	return nil
+}
 
 // fileDefCall reports whether call node n calls a function definition of the database (whose
 // persisted uses name the definition, never record a host dependency).

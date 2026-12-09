@@ -920,10 +920,17 @@ weakens the first and third.
        (`42723`) or `OR REPLACE`'s rules (`42P13`: the result type, input names and defaults
        stay), the result and parameter list (`42P13`), the kernel (`42883`), the contract
        (`22023`), the restated facts (`22023`) and the defaults (`42804` not convertible, `0A000` a
-       column reference, `42803` an aggregate). A table row type is not a type in jed (`42704`);
-       an array of a domain in a signature is `0A000`. Domain-typed parameters and results are
-       bound through their base: a domain's constraints are not checked on a call's argument or
-       result (PostgreSQL checks neither for an `internal` function's arguments).
+       column reference, `42803` an aggregate).
+     - **Types in a signature.** A **table's name is its row type** (item 1): a composite of its
+       columns by name and type, met by a whole-row reference of the table (an anonymous record,
+       composite.md §10.4, matched by its field types) and checked against a `KernelComposite`
+       shape by field name and type; an array of it is `0A000`. A type or domain of the same name
+       shadows the table. A **domain-typed parameter** coerces its argument as PostgreSQL does:
+       to the domain's base (with its typmod), then the domain's `NOT NULL` and `CHECK`s (`23514`),
+       whether the argument is a literal, a column or the parameter's `DEFAULT`; an array of a
+       domain checks each element. A **domain-typed result is not checked**, as PostgreSQL does not
+       check what an `internal` or C function returns (its function-call step has no domain
+       coercion; checked against PostgreSQL 18: `int4um` declared `RETURNS posint` returns `-5`).
      - **Persisted uses.** A use is matched by the function's name across its overloads
        (conservative): a `CHECK`, index, column default or generated column naming it makes `DROP
        FUNCTION` `2BP01` and its `CASCADE` `0A000` (DROP TYPE's precedent, composite.md §7: a
@@ -932,7 +939,21 @@ weakens the first and third.
        names the function (persisted uses name it by text). A virtual generated column may not
        call a definition (`0A000`). `DROP TYPE` / `DROP DOMAIN` of a type a signature names is
        `2BP01`, `CASCADE` dropping the functions; `ALTER TYPE … ADD VALUE` on an enum a kernel
-       declares by shape is `2BP01`.
+       declares by shape is `2BP01`. `DROP TABLE` of a table whose row type a signature names is
+       `2BP01` ("function f(users) depends on type users", as PostgreSQL 18), `CASCADE` dropping the
+       functions; an `ALTER TABLE` (`ADD` / `DROP` / `RENAME COLUMN`, `ALTER COLUMN … TYPE`) that
+       leaves the row type outside a naming definition's kernel contract (a `KernelComposite`
+       shape) is `2BP01`, and one a kernel over `anyelement` takes is allowed.
+     - **Divergences from PostgreSQL** (ledgered in `oracle_overrides.toml`). Persisted uses and
+       signatures name a function or a table **by text**, not by an object id, so jed refuses what
+       would leave that text stale: (1) `DROP FUNCTION … CASCADE` is `0A000` when a `CHECK`,
+       index, column default or generated column calls the function, where PostgreSQL drops them
+       (DROP TYPE's precedent, composite.md §7); (2) `ALTER FUNCTION … RENAME TO` is `0A000` while
+       any use names the function, where PostgreSQL renames it under its uses; (3) `ALTER TABLE …
+       RENAME TO` is `0A000` while a signature names the table's row type, where PostgreSQL's
+       signature follows the rename. A table row type is also matched by its field types, so a
+       whole-row reference of another table with the same column types is accepted where
+       PostgreSQL's distinct row types would not be.
      - **Tiers.** The file's definitions follow the preloaded functions in the registry; a tie
        between a preloaded candidate and a file one goes to the preloaded one (D1), and a file
        definition with a preloaded call form's exact slots is masked by it.

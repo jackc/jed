@@ -488,6 +488,74 @@ func (db *engine) dropTypeFunctions(typeName string, cascade bool) error {
 	return db.dropFunctions(defs, true)
 }
 
+// tableRowTypeFunctions is the definitions naming table name's row type: those naming the name,
+// when no type or domain of the name shadows the table (funcTypeSpelling's order).
+func (s *snapshot) tableRowTypeFunctions(name string) []*funcDef {
+	if _, ok := s.table(name); !ok || s.domains[name] != nil {
+		return nil
+	}
+	if _, ok := s.userType(name); ok {
+		return nil
+	}
+	return s.functionsNamingType(name)
+}
+
+// dropTableFunctions handles the definitions naming the row type of a table DROP TABLE drops:
+// 2BP01 under RESTRICT, dropped with their users under CASCADE (PostgreSQL: "function f(t) depends
+// on type t").
+func (db *engine) dropTableFunctions(tables []string, cascade bool) error {
+	var defs []*funcDef
+	var lines []string
+	first := ""
+	seen := map[string]bool{}
+	for _, name := range tables {
+		for _, d := range db.readSnap().tableRowTypeFunctions(name) {
+			if seen[d.key()] {
+				continue
+			}
+			seen[d.key()] = true
+			if first == "" {
+				first = name
+			}
+			defs = append(defs, d)
+			lines = append(lines, "function "+d.display()+" depends on type "+name)
+		}
+	}
+	if len(defs) == 0 {
+		return nil
+	}
+	if !cascade {
+		return newError(DependentObjectsStillExist, "cannot drop table "+first+" because other objects depend on it").
+			withDetail(strings.Join(lines, "\n")).hinted(hintDropCascade)
+	}
+	return db.dropFunctions(defs, true)
+}
+
+// checkTableShapeUse refuses (2BP01) an ALTER TABLE that leaves table name's row type no longer
+// meeting the contract of a definition's kernel naming it — a KernelComposite shape whose fields
+// the table's columns no longer are (D12 item 3: an ALTER that breaks a declared shape). A
+// definition whose kernel takes the row type through a polymorphic slot, or whose kernel the
+// environment lacks, does not constrain the table.
+func (db *engine) checkTableShapeUse(name string) error {
+	snap := db.readSnap()
+	base := db.session.env.hosts
+	for _, d := range snap.tableRowTypeFunctions(name) {
+		k := lookupKernel(base, d.Kernel)
+		if k.host == nil {
+			continue
+		}
+		args, result, err := snap.boundSignature(d)
+		if err == nil {
+			err = k.checkContract(d.Kernel, args, result)
+		}
+		if err != nil {
+			return newError(DependentObjectsStillExist, "cannot alter table "+name+" because function "+d.display()+" depends on its row type").
+				withDetail("Kernel " + d.Kernel + " declares the fields of the composite it takes.")
+		}
+	}
+	return nil
+}
+
 // checkEnumShapeUse refuses (2BP01) a change to enum typeName's labels while a definition's kernel
 // declares the enum's labels as its shape (D12 item 3: an ALTER that breaks a declared shape).
 func (db *engine) checkEnumShapeUse(typeName string) error {

@@ -6,7 +6,7 @@
 # routines have other names (int8pl), so the DDL has no oracle; the call blocks marked
 # "oracle-checkable" give PostgreSQL 18's rows for the same definition over int8pl / upper (checked by hand
 # against the jed_oracle cluster, 2026-12-09: each block's rows match).
-# requires: ddl.create_function, ddl.create_table, ddl.check, ddl.secondary_index, ddl.view, dml.insert, query.select, query.select_no_from, types.i32, types.i64, types.text
+# requires: ddl.create_function, ddl.create_table, ddl.check, ddl.secondary_index, ddl.view, dml.insert, query.select, query.select_no_from, types.i32, types.i64, types.text, types.domain
 
 statement ok
 CREATE FUNCTION my_add(a i64, b i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
@@ -217,6 +217,58 @@ query I nosort
 SELECT count(*) FROM jed_functions
 ----
 6
+
+# ---- domain-typed parameters and results ----------------------------------------------------------
+
+# An argument is coerced to a domain parameter as PostgreSQL coerces it: to the domain's base, then
+# the domain's constraints (23514), whether a literal, a column or a DEFAULT. A domain-typed result
+# is not checked, as PostgreSQL does not check what an internal function returns.
+statement ok
+CREATE DOMAIN dpos AS i64 CHECK (VALUE > 0)
+
+statement ok
+CREATE FUNCTION dpos_abs(dpos) RETURNS i64 LANGUAGE internal AS 'int64_abs'
+
+statement ok
+CREATE FUNCTION dpos_neg(i64) RETURNS dpos LANGUAGE internal AS 'int64_neg'
+
+statement ok
+CREATE FUNCTION dpos_abs2(a dpos DEFAULT 0) RETURNS i64 LANGUAGE internal AS 'int64_abs'
+
+# oracle-checkable (CREATE DOMAIN dpos AS int8 CHECK (VALUE > 0); dpos_abs over int8abs, dpos_neg
+# over int8um).
+# types: i64, i64, i64
+query III nosort
+SELECT dpos_abs(3), dpos_neg(5), dpos_abs2(4)
+----
+3
+-5
+4
+
+statement error 23514
+SELECT dpos_abs(0)
+
+statement error 23514
+SELECT dpos_abs2()
+
+statement ok
+CREATE TABLE dsrc (id i32 PRIMARY KEY, x i64)
+
+statement ok
+INSERT INTO dsrc VALUES (1, 0)
+
+statement error 23514
+SELECT dpos_abs(x) FROM dsrc
+
+# A strict kernel's NULL argument passes the domain's CHECK (unknown is not false).
+# types: i64
+query I nosort
+SELECT dpos_abs(NULL)
+----
+NULL
+
+statement ok
+DROP TABLE dsrc
 
 # ---- uses and dependencies ------------------------------------------------------------------------
 

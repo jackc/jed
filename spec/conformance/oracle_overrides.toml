@@ -2501,3 +2501,21 @@ reason = "jed: a bare integer literal with no context is i64 (types.md §6), so 
 file = "cte/recursive_errors.test"
 sql = "WITH RECURSIVE c(x, n) AS (SELECT 1.5::f64, 1 UNION ALL SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c"
 reason = "jed: a bare integer literal with no context is i64 (types.md §6), and f64 and i64 have no common type (no implicit int→float promotion, float.md §6), so the UNION of the two terms is 42804, as SELECT 1.5::f64 UNION SELECT 2 is. PostgreSQL types the literal int4, unifies it to float8 and returns rows."
+
+
+# --- Function definitions (builtin-registration.md D12, step D12a): a persisted use names the
+# function, and a signature names a table, by text, so jed refuses what would leave that text stale.
+[[override]]
+file = "ddl/create_function_jed.test"
+sql = "DROP FUNCTION my_add(i64, i64) CASCADE"
+reason = "jed: DROP FUNCTION … CASCADE does not drop a CHECK constraint, index, column default or generated column that calls the function (0A000; drop those first), as DROP TYPE … CASCADE does not drop the columns and expressions that use a type (composite.md §7). PostgreSQL drops them. CASCADE still drops the views and other definitions that use the function. builtin-registration.md D12 item 7."
+
+[[override]]
+file = "ddl/create_function_jed.test"
+sql = "ALTER FUNCTION my_len RENAME TO my_length"
+reason = "jed: a stored expression, view or other definition's default names a function by its text (persisted uses are text, views.md §3), so ALTER FUNCTION … RENAME TO is 0A000 while one uses the function, as renaming a domain a stored expression names is (domain.md §5). PostgreSQL's uses reference the function's oid, so the rename succeeds. builtin-registration.md D12 item 7."
+
+[[override]]
+file = "types/create_function_kernels_jed.test"
+sql = "ALTER TABLE users RENAME TO people"
+reason = "jed: a function definition's signature names a table's row type by the table's name (format.md *Function entry*), so renaming a table whose row type a definition names is 0A000. PostgreSQL's signature references the row type's oid, so the rename succeeds and the signature follows it. builtin-registration.md D12 item 7."

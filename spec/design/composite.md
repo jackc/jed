@@ -359,7 +359,11 @@ and are recorded in [../conformance/oracle_overrides.toml](../conformance/oracle
    the table and type catalogs would complicate `DROP` dependency tracking. A whole-row reference
    (`row_to_json(t)`, [grammar.md](grammar.md) §15) needs no such type. It is an anonymous record
    (§13) whose fields carry the column names, so the value is PostgreSQL's. What is lost is only
-   the type's name (`pg_typeof` would say `record`) and storing it (`42P16`).
+   the type's name (`pg_typeof` would say `record`) and storing it (`42P16`). One place names a
+   table as a type: a function definition's signature (`CREATE FUNCTION f(users) …`,
+   [builtin-registration.md](builtin-registration.md) D12 item 1), where `users` is the record of
+   the table's columns that a whole-row reference of it has; a signature naming it makes `DROP
+   TABLE` `2BP01`.
 5. **`ROW(…)` only**, bare `(a,b)` deferred `0A000` (§1).
 6. **Array vs. composite sequencing** — composite ships first; the open-`Type` plumbing here is
    the shared "containers" foundation the future `array` axis reuses ([TODO.md](../../TODO.md)).

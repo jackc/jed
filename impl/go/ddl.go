@@ -2289,6 +2289,11 @@ func (db *engine) executeDropTable(dt *dropTable) (outcome, error) {
 	if err != nil {
 		return outcome{}, withDependentsDetail(err, func() string { return db.dropTablesDetail(allTargets) })
 	}
+	// A function definition naming a dropped table's row type (builtin-registration.md D12 item 3):
+	// 2BP01, or dropped under CASCADE, as PostgreSQL's dependency on the table's type.
+	if err := db.dropTableFunctions(persistent, dt.Cascade); err != nil {
+		return outcome{}, err
+	}
 	mainDeps := db.readSnap().foreignKeyDependentsExcluding(persistentSeen)
 	tempDeps := db.tempSnap().foreignKeyDependentsExcluding(tempSeen)
 	var cascadeRemovals, tempCascadeRemovals []fkDependent
@@ -2367,6 +2372,26 @@ func alterTableViewEdits(actions []alterTableEdit) []viewEdit {
 }
 
 func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
+	// A table whose row type a function definition names (builtin-registration.md D12 item 1): its
+	// signature names the table, so a rename is refused, and a change that breaks the shape a
+	// kernel declares is 2BP01 (funcdef_ddl.go).
+	rowTyped := at.DB == nil || *at.DB == "main"
+	rowTyped = rowTyped && !db.isTempTable(at.Name) && !db.matviewFill
+	if rowTyped && len(db.readSnap().tableRowTypeFunctions(at.Name)) > 0 && at.RenameTable != "" {
+		return outcome{}, newError(FeatureNotSupported, "renaming table "+at.Name+" is not supported while function "+
+			db.readSnap().tableRowTypeFunctions(at.Name)[0].display()+" names its row type")
+	}
+	out, err := db.executeAlterTableBody(at)
+	if err != nil || !rowTyped {
+		return out, err
+	}
+	if err := db.checkTableShapeUse(at.Name); err != nil {
+		return outcome{}, err
+	}
+	return out, nil
+}
+
+func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 	if err := checkCatalogRelWrite(at.Name); err != nil {
 		return outcome{}, err
 	}

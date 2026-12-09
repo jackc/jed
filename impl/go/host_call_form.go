@@ -499,6 +499,12 @@ func buildHostCall(s *scope, fc *funcCallExpr, form *hostCallForm, rargs []*rExp
 	if form.identity() || (fn.variadicAny && form.nvargs > 0) {
 		// The arguments are the parameters as declared, or a VARIADIC "any" spread, each its own
 		// argument of its own type.
+		if fn.def != nil && !fn.variadicAny {
+			rargs = append([]*rExpr(nil), rargs...)
+			if err := coerceDomainArgs(s, fn, rargs, params); err != nil {
+				return nil, resolvedType{}, err
+			}
+		}
 		if call != nil {
 			r, t := genericHostCallNode(reg, id, fc.Name, rargs, call.sigs, call.ctys, call.result)
 			return r, t, nil
@@ -542,6 +548,9 @@ func buildHostCall(s *scope, fc *funcCallExpr, form *hostCallForm, rargs []*rExp
 				types[arity-1] = at
 			}
 		}
+	}
+	if err := coerceDomainArgs(s, fn, out, params); err != nil {
+		return nil, resolvedType{}, err
 	}
 	firstDefault := arity - len(fn.defaults)
 	for p := range out {

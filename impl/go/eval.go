@@ -1714,6 +1714,13 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		if e.domLabeled {
 			m.Charge(costs.OperatorEval)
 		}
+		if e.assignTy != nil && v.kind != ValNull {
+			// A function argument coerced to a domain parameter (coerceDomainArgs): first to the
+			// domain's base, with its typmod.
+			if v, err = coerceForStore(v, *e.assignTy, e.assignTm, false, "", env.exec.meteredInputZone(m)); err != nil {
+				return Value{}, err
+			}
+		}
 		if err := env.exec.applyDomainPlan(e.domPlan, v, env.rng, m); err != nil {
 			return Value{}, err
 		}
