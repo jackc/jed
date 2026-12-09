@@ -22,6 +22,16 @@ public final class ImageWriterTest {
         if (names.size() < 80) throw new AssertionError("too few from-scratch goldens: " + names.size());
         for (String name : names) {
             byte[] expected = Files.readAllBytes(fixtures.resolve(name + ".jed"));
+            try { image(fixtures, name, expected); } catch (Exception failure) { throw new AssertionError(name + ": " + failure, failure); }
+        }
+        compact(false); compact(true); memory();
+        System.out.println("ImageWriterTest passed (" + names.size() + " exact shared images, plain/encrypted compaction, memory compaction)");
+    }
+    private static void image(Path fixtures, String name, byte[] expected) throws Exception {
+        // The goldens' writers register the example extensions (a host GiST union needs its opclass).
+        Environment.Builder extensions = Environment.builder(); org.jed.hostext.Inet.register(extensions); org.jed.hostext.Layouts.register(extensions);
+        Environment prior = TypeDirectory.OPENING.get(); TypeDirectory.OPENING.set(extensions.build());
+        try {
             try (var original = FileBlockStore.open(fixtures.resolve(name + ".jed"), false)) {
                 var selected = PlaintextRecovery.recover(original);
                 try (var pager = new Pager(original, selected.meta().pageSize(), 256, false); var output = new MemoryBlockStore()) {
@@ -33,9 +43,7 @@ public final class ImageWriterTest {
                     if (!Arrays.equals(expected, actual)) throw new AssertionError(name + " full image mismatch at " + Arrays.mismatch(expected, actual));
                 }
             }
-        }
-        compact(false); compact(true); memory();
-        System.out.println("ImageWriterTest passed (" + names.size() + " exact shared images, plain/encrypted compaction, memory compaction)");
+        } finally { TypeDirectory.OPENING.set(prior); }
     }
     private static void compact(boolean encrypted) throws Exception {
         Path directory = Files.createTempDirectory("jed-compact-host-"); Path path = directory.resolve("db.jed");

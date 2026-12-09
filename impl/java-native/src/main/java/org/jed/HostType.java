@@ -75,6 +75,10 @@ public final class HostType {
     TypeDirectory.Identity unavailable;
     List<TypeDirectory.Pair> unavailablePairs;
     String unavailableReason;
+    static HostClass classOf(int code, int width) {
+        for (var lc : LayoutCatalog.CLASSES) if (lc.code() == code) return new HostClass(lc.id(), lc.id().equals("bytes") ? width : switch (lc.id()) { case "int16" -> 2; case "int32" -> 4; case "int64" -> 8; case "bool" -> 1; default -> 0; });
+        return null;
+    }
     static HostType unavailable(TypeDirectory.Identity identity, List<TypeDirectory.Pair> pairs, String reason) {
         HostClass c = null;
         for (var lc : LayoutCatalog.CLASSES) if (lc.code() == identity.classCode()) c = new HostClass(lc.id(), lc.id().equals("bytes") ? identity.width() : switch (lc.id()) { case "int16" -> 2; case "int32" -> 4; case "int64" -> 8; case "bool" -> 1; default -> 0; });
@@ -195,6 +199,8 @@ public final class HostType {
 
     /** The class a use with {@code typmod} stores in (§2.5 class rule); 22023 for a class the rule may not name. */
     HostClass useClass(int typmod) {
+        // An unavailable placeholder keeps each use's recorded class (format v73 pairs, host-types.md §9).
+        if (typmod >= 0 && unavailablePairs != null) for (TypeDirectory.Pair pair : unavailablePairs) if (pair.typmod() == typmod) return classOf(pair.classCode(), pair.width());
         if (typmod < 0 || classRule == null) return hostClass;
         HostClass c;
         try { c = classRule.classOf(typmod); } catch (RuntimeException failure) { c = null; }

@@ -223,11 +223,13 @@ final class CatalogCodec {
             }
             int flags = in.u8(), kind = in.u8();
             if ((flags & 192) != 0 || (flags & 32) != 0 && (flags & 1) == 0 || kind > 2 || kind != 0 && (flags & 17) != 0) throw corrupt("invalid index flags or kind");
-            if (kind == 2) for (var key : keys) { if (key.column() < 0) throw corrupt("GiST expression key"); try { GistIndex.validateType(key.type()); } catch (SqlException failure) { throw corrupt("invalid GiST key type"); } }
+            // An unavailable host type's GiST index is kept as recorded (host-types.md §9).
+            if (kind == 2) for (var key : keys) { if (key.column() < 0) throw corrupt("GiST expression key"); if (key.type().kind() == SqlType.Kind.HOST && key.type().hostType().unavailable != null) continue; try { GistIndex.validateType(key.type()); } catch (SqlException failure) { throw corrupt("invalid GiST key type"); } }
             if (kind == 1) {
                 if (keyCount > 32) throw corrupt("too many GIN keys");
                 for (var key : keys) {
                     if (key.column() < 0) throw corrupt("GIN expression key");
+                    if (key.type().kind() == SqlType.Kind.ARRAY && key.type().element().kind() == SqlType.Kind.HOST && key.type().element().hostType().unavailable != null) continue;
                     try { GinIndex.validateType(key.type()); } catch (SqlException failure) { throw corrupt("invalid GIN key type"); }
                 }
             }

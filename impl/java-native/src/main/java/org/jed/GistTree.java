@@ -19,6 +19,10 @@ final class GistTree {
     /** The host GiST opclass a key type carries, or null for the built-in opclasses. */
     static HostGistOpclass opclass(SqlType type) { return type.kind() == SqlType.Kind.HOST && type.hostType().hasGist() ? type.hostType().gist : null; }
     static final int MAX_HOST_BOUND = 1024;
+    /** A key of a type with its own opclass bounds as host bytes, an unavailable one's too (it keeps its recorded tree, host-types.md §9). */
+    static boolean hostBounds(SqlType type) {
+        return opclass(type) != null || type.kind() == SqlType.Kind.HOST && type.hostType().unavailable != null && (type.hostType().unavailable.flags() & TypeDirectory.FLAG_OWN_GIST) != 0;
+    }
     record Entry(List<Component> bound, byte[] key, Node child) {}
     private static final class Node {
         final boolean leaf; final List<Entry> entries = new ArrayList<>();
@@ -123,6 +127,8 @@ final class GistTree {
         return List.copyOf(result);
     }
     private static byte[] hostUnion(Component x, Component y) {
+        // An unavailable type's placeholder opclass has no routines: its union is empty, as in every core (host-types.md §9).
+        if (x.opclass == null) return new byte[0];
         byte[] merged = x.opclass.union().union(x.host.clone(), y.host.clone());
         if (merged == null) throw new SqlException("22000", "GiST union returned no bound");
         return merged;
@@ -139,7 +145,7 @@ final class GistTree {
         List<Component> result = new ArrayList<>(types.size());
         for (SqlType type : types) {
             if (type.kind() == SqlType.Kind.RANGE) result.add(new Component(Encoding.readBody(in, type).asRange(), null, null));
-            else if (opclass(type) != null) result.add(new Component(null, null, null, in.raw(in.u16()), opclass(type)));
+            else if (hostBounds(type)) result.add(new Component(null, null, null, in.raw(in.u16()), opclass(type)));
             else { byte[] min = in.raw(in.u16()), max = in.raw(in.u16());
                 if (min.length == 0 || max.length != min.length || Arrays.compareUnsigned(min, max) > 0) throw corrupt("invalid scalar GiST bound");
                 result.add(new Component(null, min, max)); }
