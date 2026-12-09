@@ -28,7 +28,9 @@ public final class HostFunctionsTest {
                 Row row = rows.next(); check(row.values().get(0).asInteger() == 6 && row.values().get(1).asDecimal().equals(Decimal.of(3)) && row.values().get(2).asInteger() == 2 && row.values().get(3).asText().equals("host:x") && row.values().get(4).asInteger() == 7 && row.values().get(5).asInteger() == 8, "host results and builtin preference");
             }
             int before = calls.get(); execute(session, "SELECT host_plus(NULL::i64, 4)"); check(calls.get() == before, "strict NULL called host");
-            expect("42883", () -> execute(session, "SELECT host_plus(NULL, 4)")); expect("42883", () -> execute(session, "SELECT hostcase()")); expect("42883", () -> execute(session, "SELECT later()"));
+            // A bare NULL is unknown-typed and fits any slot (extensibility.md §4.2); the strict call returns NULL uncalled.
+            before = calls.get(); try (Rows rows = session.query("SELECT host_plus(NULL, 4)")) { check(rows.next().values().getFirst().isNull(), "host_plus(NULL, 4) is NULL"); } check(calls.get() == before, "strict bare NULL called host");
+            expect("42883", () -> execute(session, "SELECT hostcase()")); expect("42883", () -> execute(session, "SELECT later()"));
             expect("22000", () -> execute(session, "SELECT host_bad()")); expect("22003", () -> execute(session, "SELECT host_wide()")); expect("38000", () -> execute(session, "SELECT host_throw()"));
             for (String name : List.of("host_short", "host_long", "host_error_after")) expect("22000", () -> execute(session, "SELECT " + name + "(1)"));
             session.setMaxCost(3); before = calls.get(); expect("54P01", () -> execute(session, "SELECT host_plus(2,4)")); check(calls.get() == before, "cost guard ran after host");

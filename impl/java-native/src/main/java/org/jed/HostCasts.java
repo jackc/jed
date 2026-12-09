@@ -9,7 +9,11 @@ final class HostCasts {
 
     static HostRegistry registry(ScalarPlan.Resolver resolver) {
         CostMeter meter = resolver.meter();
-        return meter == null || meter.environment() == null ? null : meter.environment().hosts();
+        if (meter != null && meter.environment() != null) return meter.environment().hosts();
+        // A persisted expression resolved as a file opens: the opening environment's casts.
+        Environment opening = TypeDirectory.OPENING.get();
+        if (opening == null) opening = HostTypes.CURRENT.get();
+        return opening == null ? null : opening.hosts();
     }
 
     /** The registered cast from {@code source} to {@code target} usable in {@code context} (or a wider one), ignoring typmods; null for none. */

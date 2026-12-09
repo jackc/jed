@@ -242,7 +242,11 @@ final class CatalogCodec {
             ScalarPlan.Resolver schemaResolver = new ScalarPlan.Resolver(new SqlValue[0], bindings, new ScalarPlan.Frame(), typeScope, null).persisted().schemaFunctions(hostDependencies.stream().map(HostDependencies.Dependency::schemaFunction).toList());
             for (int k = 0; k < keys.size(); k++) {
                 var key = keys.get(k);
-                if (key.expression() != null) keys.set(k, new Engine.IndexKey(-1, key.expression(), StoredDefinitions.parsed(key.expression()) ? schemaResolver.resolve(key.expression(), null).type() : SqlType.UNKNOWN, false, false, key.collation()));
+                if (key.expression() == null) continue;
+                SqlType keyType = SqlType.UNKNOWN;
+                // An expression over a host cast the opening environment lacks is unusable, not corrupt (host-types.md §9).
+                if (StoredDefinitions.parsed(key.expression())) try { keyType = schemaResolver.resolve(key.expression(), null).type(); } catch (SqlException failure) { if (hostDependencies.isEmpty()) throw failure; }
+                keys.set(k, new Engine.IndexKey(-1, key.expression(), keyType, false, false, key.collation()));
             }
             IndexDependencies.TimeZones zones = IndexDependencies.TimeZones.none();
             if ((flags & 8) != 0) {
