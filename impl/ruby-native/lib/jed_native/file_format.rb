@@ -2049,34 +2049,54 @@ module JedNative
     def fixed_decimal_width(col)
       mod = col[:type_mod] || col[:typmod]
       p = col[:precision] || (mod.is_a?(Array) ? mod[0] : mod&.dig(:precision))
-      return nil unless col[:type] == "decimal" && p && p.between?(1, 18)
+      return nil unless col[:type] == "decimal" && p && p.between?(1, 38)
 
-      p <= 4 ? 2 : (p <= 9 ? 4 : 8)
+      if p <= 4 then 2
+      elsif p <= 9 then 4
+      elsif p <= 18 then 8
+      else 16
+      end
+    end
+
+    def fixed_decimal_scale(col)
+      col[:scale] || (col[:type_mod].is_a?(Array) ? col[:type_mod][1] : col[:type_mod]&.dig(:scale)) || 0
     end
 
     # A fixed-width decimal slot: the value's unscaled integer `value * 10^s` in the integer body of
-    # the slot's width (big-endian, sign bit flipped). The value must already be at the column's scale
-    # or a lower one (a constrained column stores only coerced values).
+    # the slot's width (big-endian, sign bit flipped; 16 bytes = a 128-bit integer, format v61). The
+    # value must already be coerced to the column's scale: at most s fractional digits, and for a
+    # negative scale an integer multiple of 10^-s.
     def encode_fixed_decimal(col, s)
       d = parse_decimal(s)
-      scale = (col[:scale] || (col[:type_mod].is_a?(Array) ? col[:type_mod][1] : col[:type_mod]&.dig(:scale)) || 0)
-      raise "decimal #{s} has more than #{scale} fractional digits" if d[:scale] > scale
+      scale = fixed_decimal_scale(col)
+      raise "decimal #{s} has more than #{[scale, 0].max} fractional digits" if d[:scale] > [scale, 0].max
 
-      u = d[:coeff] * 10**(scale - d[:scale])
+      u = if scale >= d[:scale]
+            d[:coeff] * 10**(scale - d[:scale])
+          else
+            q, r = d[:coeff].divmod(10**(d[:scale] - scale))
+            raise "decimal #{s} is not a multiple of 10^#{-scale}" unless r.zero?
+
+            q
+          end
       w = fixed_decimal_width(col)
       # A magnitude of 10^p or more still fits the slot's integer range: a typmod violation, which the
       # integrity fixtures build on purpose, never a different byte form.
       raise "decimal #{s} does not fit a #{w}-byte slot" if u >= (1 << (8 * w - 1))
 
       u = -u if d[:neg]
-      [u + (1 << (8 * w - 1))].pack(w == 8 ? "Q>" : (w == 4 ? "N" : "n"))
+      be_bytes(u + (1 << (8 * w - 1)), w)
     end
 
-    # Inverse of encode_fixed_decimal: the slot's unscaled integer rendered at the column's scale.
+    # Inverse of encode_fixed_decimal: the slot's unscaled integer `u` read as `u * 10^-s` at display
+    # scale max(s, 0) (v61: a negative scale reads the integer u * 10^|s|).
     def decode_fixed_decimal(col, bytes)
       w = fixed_decimal_width(col)
-      u = bytes.unpack1(w == 8 ? "Q>" : (w == 4 ? "N" : "n")) - (1 << (8 * w - 1))
-      render_decimal(u.negative?, (col[:scale] || (col[:type_mod].is_a?(Array) ? col[:type_mod][1] : col[:type_mod]&.dig(:scale)) || 0), u.abs)
+      u = be_uint(bytes) - (1 << (8 * w - 1))
+      scale = fixed_decimal_scale(col)
+      return render_decimal(u.negative?, scale, u.abs) if scale >= 0
+
+      render_decimal(u.negative?, 0, u.abs * 10**-scale)
     end
 
     # --- the compact leaf (format.md v52 "Leaf node" / "Fan-out") ---------------
@@ -2134,7 +2154,7 @@ module JedNative
     end
 
     def string_col?(c) = STRING_TYPES.include?(c[:type])
-    def offset_col?(c) = !c[:key_at] && (OFFSET_TYPES.include?(c[:type]) || !fixed_decimal_width(c).nil?)
+    def offset_col?(c) = !c[:key_at] && (OFFSET_TYPES.include?(c[:type]) || [2, 4, 8].include?(fixed_decimal_width(c)))
     def packed_width(c) = c[:type].is_a?(String) ? PACKED_ARRAY_WIDTH[c[:type]] : nil
     # A stored column of class bool (boolean, a bool-class host type, a domain over either): its region
     # is kind 7 from two records on (format.md "Leaf node", v72).

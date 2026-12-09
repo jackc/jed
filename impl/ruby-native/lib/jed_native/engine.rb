@@ -355,8 +355,7 @@ module JedNative
       mod = column[:type_mod] || column[:typmod]
       if mod && target == 'decimal' && result.respond_to?(:round)
         precision, scale = mod.is_a?(Hash) ? [mod[:precision], mod[:scale]] : Array(mod)
-        result = result.round(scale || 0)
-        raise Error.new('22003', 'numeric field overflow') if result.abs >= 10**(precision - (scale || 0))
+        result = Types.coerce_decimal(result, precision, scale)
       elsif mod && target == 'text'
         max = mod.is_a?(Hash) ? mod[:precision] : Array(mod).first
         raise Error.new('22001', 'string too long') if result.rstrip.length > max
@@ -377,7 +376,7 @@ module JedNative
       scale = modifier.is_a?(Hash) ? modifier[:scale] : modifier[1]
       case type
       when 'decimal'
-        raise Error.new('22023', 'invalid decimal precision') unless precision && precision.between?(1, 1000) && (scale || 0).between?(0, precision)
+        Types.check_decimal_typmod(precision, scale)
       when 'text'
         raise Error.new('22023', 'invalid text length') unless precision && precision.between?(1, 10_485_760)
       when 'timestamp', 'timestamptz', 'interval'

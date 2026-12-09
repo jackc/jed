@@ -592,11 +592,8 @@ end
         check_integer(number, type)
       when 'decimal'
         number = Decimal.parse(value)
-        if (mod = /\((\d+)(?:,(\d+))?\)/.match(type))
-          precision, scale = mod[1].to_i, mod[2].to_i
-          raise Error.new('22023', 'invalid numeric precision or scale') unless (1..1000).cover?(precision) && scale <= precision
-          number = number.round(scale)
-          raise Error.new('22003', 'numeric field overflow') if number.coefficient.abs >= 10**precision
+        if (mod = /\((-?\d+)(?:,(-?\d+))?\)/.match(type))
+          number = coerce_decimal(number, mod[1].to_i, mod[2].to_i)
         end
         number
       when 'f32', 'f64'
@@ -701,6 +698,24 @@ end
         return value if value.is_a?(CompositeValue) && value.type_name == type
         raise Error.new('42704', "type #{type} does not exist in experimental Ruby core")
       end
+    end
+    # numeric(p,s): 1 <= p <= 1000, -1000 <= s <= 1000 (decimal.md §2, PostgreSQL 15+).
+    def check_decimal_typmod(precision, scale)
+      unless precision.is_a?(Integer) && precision.between?(1, 1000)
+        raise Error.new('22023', "NUMERIC precision #{precision} must be between 1 and 1000")
+      end
+      scale ||= 0
+      raise Error.new('22023', "NUMERIC scale #{scale} must be between -1000 and 1000") unless scale.between?(-1000, 1000)
+    end
+    # Store a value into numeric(p,s): round to s (half away from zero; a negative s rounds left of
+    # the point and displays at scale 0), then |value x 10^s| < 10^p (decimal.md §2).
+    def coerce_decimal(number, precision, scale)
+      scale ||= 0
+      check_decimal_typmod(precision, scale)
+      number = number.round(scale)
+      unscaled = scale >= number.scale ? number.coefficient * 10**(scale - number.scale) : number.coefficient / 10**(number.scale - scale)
+      raise Error.new('22003', 'numeric field overflow') if unscaled.abs >= 10**precision
+      number
     end
     def check_integer(value, type = 'i64')
       bounds = INTEGER_BOUNDS[type] || INTEGER_BOUNDS.fetch(base(type), INTEGER_BOUNDS['i64'])

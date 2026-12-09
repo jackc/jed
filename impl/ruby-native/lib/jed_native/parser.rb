@@ -1143,8 +1143,8 @@ module JedNative
       end
       modifier = nil
       if accept('(')
-        precision = signed_integer
-        scale = accept(',') ? signed_integer : nil
+        precision = typmod_integer
+        scale = accept(',') ? typmod_integer : nil
         expect(')')
         modifier = { precision: precision, scale: scale }
       end
@@ -1179,6 +1179,13 @@ module JedNative
         expect(')')
       end
       { fields: last ? "#{first} to #{last}" : first, precision: precision }
+    end
+
+    # A type modifier argument: an integer, optionally with a leading '-' (grammar.md §14); a '+'
+    # is not a simple constant.
+    def typmod_integer
+      syntax('type modifiers must be simple constants or identifiers') if at?('+')
+      signed_integer
     end
 
     def signed_integer
