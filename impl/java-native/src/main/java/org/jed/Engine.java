@@ -1064,7 +1064,17 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                     ScalarPlan.Expression conversion = old.isVirtual() ? ScalarPlan.constant(SqlValue.nullValue(type)) : resolver.resolve(new SqlParser.Cast(input, action.type()), type);
                     SqlParser.Expr defaultExpression = old.defaultValue();
                     if (defaultExpression instanceof SqlParser.StoredValue value) defaultExpression = new SqlParser.StoredValue(environment.resolver().resolve(new SqlParser.Cast(value, action.type()), type).run(environment.meter()));
-                    else if (defaultExpression != null) defaultExpression = defaultValue(defaultExpression, type, environment);
+                    else if (defaultExpression != null) {
+                        defaultExpression = defaultValue(defaultExpression, type, environment);
+                        // An expression default is kept as cast ( old as type ), in the canonical token
+                        // rendering a DEFAULT written that way stores (alter.md §2.4).
+                        if (old.identity() == 0 && defaultExpression instanceof SqlParser.StoredExpression stored) {
+                            SqlParser.TypeName target = action.type();
+                            String typeText = target.name() + (target.precision() < 0 ? "" : "(" + target.precision() + (target.scale() > 0 ? "," + target.scale() : "") + ")") + "[]".repeat(Math.max(0, target.dimensions()));
+                            String text = SqlTokens.render(new Lexer("CAST ( " + stored.text() + " AS " + typeText + " )").scan().stream().filter(token -> token.kind() != Lexer.Kind.END).toList());
+                            defaultExpression = new SqlParser.StoredExpression(text, new SqlParser.Cast(stored.expression(), target), 0);
+                        }
+                    }
                     columns.set(index, old.isGenerated() ? old.withType(type) : new Column(old.name(), type, old.notNull(), defaultExpression, old.identity(), old.collation()));
                     if (old.identity() != 0) {
                         SqlParser.Call call = (SqlParser.Call)DefaultExpression.unwrap(old.defaultValue());
