@@ -27,14 +27,17 @@ final class QueryEnvironment implements AutoCloseable {
         SqlValue value;
         RowSpool rows;
         boolean done;
+        private boolean evaluating;
         Init(QueryPlan plan, java.util.function.Supplier<QueryPlan> factory, List<Init> ran, boolean exists, SqlType type, boolean membership) { this.plan = plan; this.factory = factory; this.ran = ran; this.exists = exists; this.type = type; this.membership = membership; this.collation = exists ? CollationDerivation.NONE : plan.collations().getFirst().asColumn(); }
         void evaluate(CostMeter meter) {
-            if (done) return;
+            // A body's block may reach the same fold through another body's initializers while it runs.
+            if (done || evaluating) return;
             if (plan == null) plan = factory.get();
             RowSpool collected = null;
             QueryPlan source = plan;
+            evaluating = true;
             try { collected = meter.metered(() -> collect(source, meter)); if (!membership) value = consume(collected, exists, type); rows = collected; collected = null; done = true; ran.add(this); }
-            finally { if (collected != null) collected.close(); plan.close(); plan = null; }
+            finally { evaluating = false; if (collected != null) collected.close(); source.close(); plan = null; }
         }
         void reset() { if (rows != null) rows.close(); rows = null; value = null; done = false; }
     }
@@ -84,6 +87,8 @@ final class QueryEnvironment implements AutoCloseable {
     QueryEnvironment runtimeBody() { QueryEnvironment child = fork(); child.runtimeBody = true; return child; }
     /** A derived, view, LATERAL or CTE body: its uncorrelated subqueries fold once per statement, run when the body's block is set up (cost.md §3). */
     QueryEnvironment body() { QueryEnvironment child = fork(); child.initializers = new Initializers(); return child; }
+    /** A re-planned body reuses the statement's fold; its block setup still binds a key set from it. */
+    private void attach(Init init) { if (!initializers.ordered.contains(init)) initializers.ordered.add(init); }
     private boolean shapeOnly;
     boolean shapeOnly() { return shapeOnly; }
     QueryEnvironment shape() { QueryEnvironment child = fork(); child.shapeOnly = true; return child; }
@@ -282,7 +287,7 @@ final class QueryEnvironment implements AutoCloseable {
                 init.attemptSafe = attemptSafe(syntax.query());
                 init.keyBound = shared.keySources.containsKey(syntax) && !syntax.negated() && rowWidth < 0 && bareColumn(syntax.subject()) && pointCapable(subject.type(), element);
                 register(syntax, init);
-            }
+            } else attach(init);
             Init folded = init;
             return new ScalarPlan.Expression(SqlType.BOOLEAN, meter -> {
                 folded.evaluate(meter);
@@ -316,7 +321,7 @@ final class QueryEnvironment implements AutoCloseable {
                 init.attemptSafe = attemptSafe(syntax.query());
                 init.keyBound = shared.keySources.containsKey(syntax) && syntax.operator().equals("=") && !syntax.quantifier().equals("all") && rowWidth < 0 && bareColumn(syntax.subject()) && pointCapable(subject.type(), element);
                 register(syntax, init);
-            }
+            } else attach(init);
             Init folded = init;
             return new ScalarPlan.Expression(SqlType.BOOLEAN, meter -> {
                 folded.evaluate(meter); meter.operation();
