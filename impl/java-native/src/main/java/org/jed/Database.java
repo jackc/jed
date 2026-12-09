@@ -847,7 +847,7 @@ public final class Database implements AutoCloseable {
             Database target = event.database().equals("main") ? this : domainDatabase(session, event.database());
             long txid = target.committed.version();
             notifier.committed(event, txid);
-            if (target.pageService != null) target.pageService.notifyCommit(txid, event.wire(), null);
+            if (target.pageService != null) { target.pageService.notifyCommit(txid, event.wire(), null); target.pageService.writeQueuedNotices(); }
         }
     }
     /** change-notifications.md §2.3: the committing call delivers once it released every lock. */
@@ -920,6 +920,10 @@ public final class Database implements AutoCloseable {
     /** A commit no one reports (a maintenance commit) moved main to txid. */
     void unreportedCommit(long txid) { notifier.advanced("main", txid); }
     void deliverCommitEventsAsync() { notifier.deliverAsync(); }
+    /** Simulator seam (simulation-testing.md §5 `revoke`): this owner revokes every client write transaction. */
+    void revokeClientWritersForTesting() { PageService service; synchronized (this) { service = pageService; } if (service != null) service.revokeClientWriters(); }
+    /** Simulator seam: a page client's buffer pool is emptied. */
+    synchronized void dropClientCacheForTesting() { if (file != null && file.client()) file.invalidateCacheForTesting(); }
     private static SqlException domainLimit(SqlException failure, String name) {
         return failure.sqlState().equals("54P06") && !name.equals("main")
             ? new SqlException("54P06", failure.getMessage().replace("\"main\"", "\"" + name + "\"")) : failure;

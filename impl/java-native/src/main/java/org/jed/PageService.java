@@ -33,7 +33,7 @@ final class PageService implements AutoCloseable {
     private Connection yieldRequester;
     PageService(Database database, FileDatabase file) throws IOException { this(database, file, false); }
     PageService(Database database, FileDatabase file, boolean injected) throws IOException {
-        this.database = database; this.file = file; file.serviceWindows();
+        this.database = database; this.file = file; file.serviceWindows(); inlineNotices = injected;
         endpoint = injected ? null : PageEndpoint.bind(file.ownership());
         if (endpoint != null) Thread.ofVirtual().name("jed-page-accept").start(this::accept);
     }
@@ -56,7 +56,7 @@ final class PageService implements AutoCloseable {
         private final Object sending=new Object();
         private final long id;
         private final Map<Long,Pin> pins=new HashMap<>();
-        private boolean active=true,readOnly,waiting,writing,accepted,revoked,relaxed,watching;
+        private boolean active=true,readOnly,waiting,writing,accepted,revoked,relaxed,watching,finishingCommit;
         private final java.util.ArrayDeque<CommitNotice> notices=new java.util.ArrayDeque<>();
         private long lastFrame=System.nanoTime(), revokedTxid;
         private long writeTxid;
@@ -128,12 +128,14 @@ final class PageService implements AutoCloseable {
                         try{delta.complete();checkTableSet(value);txid=file.serviceCommit(delta,relaxed);}catch(Violation|org.jed.storage.CorruptStorageException failure){releaseWrite();throw new Violation(failure.getMessage());}
                         catch(IOException failure){close();PageService.this.close();throw failure;}
                         // Published: the owner's hook and every other watcher hear of it before any begin pins it.
-                        finishing++;notifyCommit(txid,value,this);database.clientCommitPublished(txid,value);}
+                        finishing++;finishingCommit=true;notifyCommit(txid,value,this);database.clientCommitPublished(txid,value);}
                     // Publication is irrevocable before the acknowledgement. Cleanup still releases on EOF.
                     try {
                         int fault; synchronized (database) { fault = acknowledgementFault; acknowledgementFault = 0; }
                         if (fault == 2) Runtime.getRuntime().halt(0);
                         if (fault == 1) channel.close(); else send(request,new Committed(txid));
+                        // simulation-testing.md S8: the simulator's notices are written right after the acknowledgement.
+                        writeQueuedNotices();
                     }
                     finally { synchronized(database) {
                         if (writing) { file.serviceUnpin(writeTxid); writeMeta=null; writing=false; }
@@ -141,7 +143,7 @@ final class PageService implements AutoCloseable {
                         try { file.serviceMaintenance(); }
                         catch (SqlException unsupported) { /* Durable foreign SQL may be unavailable to this owner. */ }
                         catch (IOException failure) { PageService.this.close(); throw failure; }
-                        finally { database.unreportedCommit(file.serviceMeta().txid()); database.releaseServiceWriter(this); finishing--; database.notifyAll(); }
+                        finally { database.unreportedCommit(file.serviceMeta().txid()); database.releaseServiceWriter(this); finishing--; finishingCommit=false; database.notifyAll(); }
                     } database.deliverCommitEventsAsync(); }
                 }
                 case Abort value -> {synchronized(database){requireWriter();releaseWrite();}}
@@ -172,7 +174,7 @@ final class PageService implements AutoCloseable {
                 synchronized (database) {
                     if (!active) return;
                     long elapsed = (System.nanoTime() - lastFrame) / 1_000_000;
-                    if (writing && database.fileOptions().idleTransactionMillis() != 0 && elapsed >= database.fileOptions().idleTransactionMillis()) {
+                    if (writing && !finishingCommit && database.fileOptions().idleTransactionMillis() != 0 && elapsed >= database.fileOptions().idleTransactionMillis()) {
                         revokedTxid = writeTxid; releaseWrite(); revoked = true;
                     }
                     if (!writing && !waiting && pins.isEmpty() && deferredBegins.isEmpty() && database.fileOptions().idleSessionMillis() != 0 && elapsed >= database.fileOptions().idleSessionMillis()) { close(); return; }
@@ -203,8 +205,11 @@ final class PageService implements AutoCloseable {
         }
         private void queueNotice(CommitNotice notice){
             synchronized(notices){notices.addLast(notice);if(notices.size()>MAX_QUEUED_NOTICES){notices.clear();notices.addLast(new CommitNotice(notice.txid(),3,java.util.List.of()));}}
-            Thread.ofVirtual().name("jed-page-notices").start(()->{try{synchronized(sending){writeNotices();}}catch(IOException failure){close();}});
+            if(!inlineNotices)Thread.ofVirtual().name("jed-page-notices").start(this::flushNotices);
         }
+        void flushNotices(){try{synchronized(sending){writeNotices();}}catch(IOException failure){close();}}
+        /** The owner revokes this connection's write transaction, as its idle-in-transaction timeout would. */
+        void revoke(){synchronized(database){if(!active||!writing||finishingCommit)return;revokedTxid=writeTxid;releaseWrite();revoked=true;}}
         private void error(long request,String state,String message,boolean fatal)throws IOException{send(request,new PageProtocol.Error(state,message,"",fatal?1:0));}
         public void close(){
             synchronized(database){if(!active)return;active=false;watching=false;synchronized(notices){notices.clear();}if(gateWait!=null)gateWait.interrupt();if(writing)releaseWrite();for(var pin:pins.entrySet())for(int i=0;i<pin.getValue().count();i++)file.serviceUnpin(pin.getKey());pins.clear();connections.remove(this);if(accepted){accepted=false;admitted--;}database.notifyAll();}
@@ -228,6 +233,21 @@ final class PageService implements AutoCloseable {
         synchronized (database) { for (Connection connection : connections) if (connection.watching && connection.active && connection != except) watchers.add(connection); }
         watchers.sort(java.util.Comparator.comparingLong(connection -> connection.id));
         for (Connection connection : watchers) connection.queueNotice(new CommitNotice(txid, end.flags(), end.tables()));
+    }
+    /** The deterministic simulator writes notices on the publishing thread, in connection-id order (simulation-testing.md S8). */
+    private final boolean inlineNotices;
+    void writeQueuedNotices() {
+        if (!inlineNotices) return;
+        java.util.List<Connection> active;
+        synchronized (database) { active = new java.util.ArrayList<>(connections); }
+        active.sort(java.util.Comparator.comparingLong(connection -> connection.id));
+        for (Connection connection : active) connection.flushNotices();
+    }
+    /** Simulator seam (simulation-testing.md §5 `revoke`): every client write transaction is revoked. */
+    void revokeClientWriters() {
+        java.util.List<Connection> active;
+        synchronized (database) { active = new java.util.ArrayList<>(connections); }
+        for (Connection connection : active) connection.revoke();
     }
     private void broadcast(Notice notice) {
         Connection[] active; synchronized (database) { active = connections.toArray(Connection[]::new); }

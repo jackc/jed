@@ -165,6 +165,7 @@ final class FileDatabase implements AutoCloseable {
     org.jed.host.PageConnection pageConnection() { return remote == null ? null : remote.connection(); }
     void stageCommit(org.jed.host.PageProtocol.CommitEnd end, java.util.function.LongConsumer onCommitted) { if (remote != null) remote.stageCommit(end, onCommitted); }
     void enableReadAhead() { if (remote != null) remote.enableReadAhead(); }
+    synchronized void invalidateCacheForTesting() { pager.invalidateAll(); }
     boolean connected() { return !closed && (remote == null || remote.connected()); }
     int commitStatus(long txid,long digest) throws IOException { return remote == null ? serviceWindows().status(txid,digest) : remote.commitStatus(txid,digest); }
     ExclusiveFileLock.Claim detachClientClaim() { var result = clientClaim; clientClaim = null; return result; }
@@ -613,6 +614,9 @@ final class FileDatabase implements AutoCloseable {
         var plannedMeta = PlaintextRecovery.parseMeta(publication.meta);
         Map<String, Engine.Table> tables = new HashMap<>();
         PersistentTree publishedCatalog;
+        // Simulator seam (simulation-testing.md §5 `revoke commit`): a page client's commit has planned.
+        Runnable planned = clientCommitPlannedHook;
+        if (remote != null && planned != null) planned.run();
         // Build the committed skeleton while the writer pin still protects the base.
         // After a client's commit_end the owner may reclaim immediately, so adoption
         // must perform no further page reads under the released writer generation.
@@ -632,6 +636,7 @@ final class FileDatabase implements AutoCloseable {
         }
         publishedCatalog = CatalogTree.published(plannedPager, new PagePointer(catalog.prepared().root(), catalog.prepared().rootTag()), catalog.entries().size(),
             plannedMeta.pageCount(), plannedMeta.remaps(), pager);
+        if (verifyLiveForTesting) verifyLive(plannedPager, plan, catalog, plannedMeta, next, live);
         }
         var published = committer.commit(publication.meta, publication.writes,
             id -> remote != null ? remote.reuse() : Long.compareUnsigned(retiredAt.getOrDefault(id, 0L), safeWatermark) <= 0, remote != null || options.synchronous());
@@ -645,6 +650,25 @@ final class FileDatabase implements AutoCloseable {
         return snapshot;
     }
 
+    /** Test and simulator seam, null otherwise: fires in a page client's commit after its plan, before its delta is sent. */
+    static volatile Runnable clientCommitPlannedHook;
+    /** Test tooling (simulation-testing.md `verify_live`): every commit recounts its live pages by a reachability walk. */
+    static volatile boolean verifyLiveForTesting;
+    private void verifyLive(Pager planned, Plan plan, CatalogPlan catalog, PlaintextRecovery.Meta meta, Engine.Snapshot next, long live) throws IOException {
+        Set<Long> reachable = new HashSet<>(PersistentTree.open(planned, catalog.prepared().root(), catalog.entries().size(), meta.pageCount(), meta.remaps(),
+            CatalogTree.codec(pager, meta.pageCount()), catalog.prepared().rootTag()).physicalPages());
+        for (Engine.Table table : next.tables().values()) {
+            var root = plan.roots.get(table.name());
+            reachable.addAll(PersistentTree.open(planned, root.page(), table.rows().size(), meta.pageCount(), meta.remaps(),
+                new TableLeafCodec(table.types(), table.primaryKey(), pager, meta.pageCount()), root.tag()).physicalPages());
+            for (Engine.Index index : table.indexes()) {
+                var pointer = plan.roots.get(index.name());
+                if (index.kind() == 2) reachable.addAll(GistTree.open(planned, pointer, meta.pageCount(), index.keys().stream().map(Engine.IndexKey::type).toList()).tree().physicalPages());
+                else reachable.addAll(PersistentTree.openIndex(planned, pointer.page(), meta.pageCount(), meta.remaps(), TableLeafCodec.index(), pointer.tag()).physicalPages());
+            }
+        }
+        if (reachable.size() != live) throw new CorruptStorageException("planned live-page count " + live + " differs from reachability " + reachable.size());
+    }
     private Pager plannedPager(List<ManifestEncoder.Write> writes, long count) throws IOException {
         Map<Long,byte[]> staged = new HashMap<>(); for (var write : writes) staged.put(write.page(), write.bytes());
         BlockStore view = new BlockStore() {

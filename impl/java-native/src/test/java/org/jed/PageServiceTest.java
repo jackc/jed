@@ -18,7 +18,7 @@ public final class PageServiceTest {
         Path directory=Files.createTempDirectory("jed-page-service-");Path path=directory.resolve("db.jed");
         try(Database database=Database.createExclusive(path,256,512);Session session=database.session()){
             Path endpoint=database.startPageService();check(endpoint!=null,"serving endpoint");
-            try(PageConnection client=PageConnection.connect(endpoint,53,false,n->{})){
+            try(PageConnection client=PageConnection.connect(endpoint,org.jed.storage.PageFormat.VERSION,false,n->{})){
                 ReadBegun first=(ReadBegun)client.request(new BeginRead(new byte[16],0));var firstMeta=PlaintextRecovery.parseMeta(first.meta());
                 check(first.invalidate()==1,"cold invalidation");byte[] catalog=((Pages)client.request(new ReadPages(first.txid(),new long[]{firstMeta.root()}))).pages().getFirst();
                 check(PageFormat.parseBody(catalog).type()==1,"raw page reply");
@@ -42,14 +42,14 @@ public final class PageServiceTest {
                 client.request(new BeginWrite(adopted.incarnation(),adopted.txid(),0,0));
             }
             execute(session,"INSERT INTO adopted VALUES (7)");
-            try (PageConnection invalid = PageConnection.connect(endpoint, 53, false, n -> { })) {
+            try (PageConnection invalid = PageConnection.connect(endpoint,org.jed.storage.PageFormat.VERSION, false, n -> { })) {
                 expectProtocolFailure(invalid, new ReadPages(1, new long[]{2}));
             }
-            try (PageConnection invalid = PageConnection.connect(endpoint, 53, false, n -> { })) {
+            try (PageConnection invalid = PageConnection.connect(endpoint,org.jed.storage.PageFormat.VERSION, false, n -> { })) {
                 ReadBegun held = (ReadBegun) invalid.request(new BeginRead(new byte[16], 0));
                 expectProtocolFailure(invalid, new ReadPages(held.txid(), new long[]{PlaintextRecovery.parseMeta(held.meta()).pageCount()}));
             }
-            try(PageConnection readOnly=PageConnection.connect(endpoint,53,true,n->{})){
+            try(PageConnection readOnly=PageConnection.connect(endpoint,org.jed.storage.PageFormat.VERSION,true,n->{})){
                 try{readOnly.request(new BeginWrite(new byte[16],0,0,0));throw new AssertionError("read-only writer accepted");}
                 catch(PageConnection.RemoteFailure failure){check(failure.sqlState().equals("25006")&&!failure.fatal(),"read-only classification");}
                 ReadBegun pin=(ReadBegun)readOnly.request(new BeginRead(new byte[16],0));readOnly.send(new EndRead(pin.txid()));
@@ -69,7 +69,7 @@ public final class PageServiceTest {
             execute(pinned, "BEGIN READ ONLY");
             Path endpoint = owner.startPageService();
             var noticed = new java.util.concurrent.atomic.AtomicInteger();
-            try (PageConnection requester = PageConnection.connect(endpoint,53,false,n->{ }); PageConnection observer = PageConnection.connect(endpoint,53,false,n->noticed.set(n.kind()))) {
+            try (PageConnection requester = PageConnection.connect(endpoint,org.jed.storage.PageFormat.VERSION,false,n->{ }); PageConnection observer = PageConnection.connect(endpoint,org.jed.storage.PageFormat.VERSION,false,n->noticed.set(n.kind()))) {
                 check(((OwnershipReply)requester.request(new RequestOwnership())).status()==0,"yield accepted");
                 var begin = CompletableFuture.supplyAsync(()->{try{return(ReadBegun)observer.request(new BeginRead(new byte[16],0));}catch(Exception failure){throw new RuntimeException(failure);}});
                 Thread.sleep(50); check(!begin.isDone(),"yield leaves new begin unanswered"); requester.close();
@@ -85,8 +85,8 @@ public final class PageServiceTest {
         var options = FileOptions.builder().pageSize(256).maxConnections(1).idleTransactionMillis(75).shutdownGraceMillis(100).build();
         try {
             Database owner = Database.create(path, options); Path endpoint = owner.startPageService();
-            try (PageConnection client = PageConnection.connect(endpoint, 53, false, n -> { }); Session session = owner.session()) {
-                try { PageConnection.connect(endpoint, 53, false, n -> { }).close(); throw new AssertionError("connection limit ignored"); }
+            try (PageConnection client = PageConnection.connect(endpoint,org.jed.storage.PageFormat.VERSION, false, n -> { }); Session session = owner.session()) {
+                try { PageConnection.connect(endpoint,org.jed.storage.PageFormat.VERSION, false, n -> { }).close(); throw new AssertionError("connection limit ignored"); }
                 catch (PageConnection.RemoteFailure failure) { check(failure.sqlState().equals("53300"), "connection limit classification"); }
                 client.request(new BeginWrite(new byte[16], 0, 0, 0)); Thread.sleep(200);
                 execute(session, "CREATE TABLE idle_release(id i32)");

@@ -246,7 +246,7 @@ public final class DurableCommitter {
             pager.writePage(slot, next.encoded());
             if (durable) pager.sync();
         } catch (IOException | RuntimeException | Error failure) {
-            pager.poison();
+            if (!(failure instanceof BlockStore.Refusal)) pager.poison();
             throw failure;
         }
         published(published, nextFree, identities, durable, true);

@@ -55,12 +55,16 @@ public final class Simulation {
     }
     private void execute() throws Exception {
         // Explicit admission until each driver surface is implemented; never report a partial trace as passing.
-        for (var step : trace.steps()) if (!Set.of("open", "on", "commit", "rollback", "close", "fault", "crash", "reopen", "compact", "check", "clock", "change_key", "rekey", "attach", "spawn", "backup", "exit", "kill", "disconnect", "corrupt", "restore", "replay").contains(step.operation())) throw new UnsupportedOperationException("simulation operation " + step.operation());
-        database = Database.create(Path.of("sim.jed"), options()); database.close(); database = Database.open(Path.of("sim.jed"), processOptions = options());
+        for (var step : trace.steps()) if (!Set.of("open", "on", "commit", "rollback", "close", "fault", "crash", "reopen", "compact", "check", "clock", "change_key", "rekey", "attach", "spawn", "backup", "exit", "kill", "disconnect", "corrupt", "restore", "replay", "revoke").contains(step.operation())) throw new UnsupportedOperationException("simulation operation " + step.operation());
+        FileDatabase.verifyLiveForTesting = trace.verifyLive(); FileDatabase.clientCommitPlannedHook = null;
+        try { run(); } finally { FileDatabase.verifyLiveForTesting = false; FileDatabase.clientCommitPlannedHook = null; }
+    }
+    private void run() throws Exception {
+        database = Database.create(Path.of("sim.jed"), options()); database.close(); database = track(Database.open(Path.of("sim.jed"), processOptions = options()));
         if (trace.service()) { processes.put(0, new Process(database, processOptions)); network.settle(); }
         version = floor = attempted = database.processTxid(); committed = digest(); remember(version, committed); growth.reset(storageDatabase());
         for (var step : trace.steps()) {
-            try { step(step); }
+            try { step(step); checkEvents(); }
             catch (Throwable failure) {
                 Path path = Path.of("/tmp/java-simulation-" + trace.name()); Files.write(Path.of(path + ".img"), fs.image("sim.jed")); Files.write(Path.of(path + ".jsonl"), transcript);
                 throw new IllegalStateException(trace.name() + ":" + step.line() + " step " + step.index() + " " + step.operation() + ": " + failure.getMessage(), failure);
@@ -89,6 +93,7 @@ public final class Simulation {
             emit(event(step).put("kind", kind)); return;
         }
         keyAttempt = null; attachmentKeyAttempts.clear();
+        if (operation.equals("revoke")) { revoke(step); return; }
         if (Set.of("corrupt", "restore", "replay").contains(operation)) { fs.begin(step.index(), null); if (operation.equals("corrupt")) corrupt(step); else if (operation.equals("restore")) restore(step); else replay(step); return; }
         if (trace.service() && Set.of("kill", "exit", "disconnect").contains(operation)) {
             int pid = processNumber(args.getFirst()); Event event = event(step).put("pid", pid); Process process = processes.get(pid);
@@ -141,7 +146,9 @@ public final class Simulation {
                         try { if (handle.write) { pending = SimulationRows.digest(handle.session, fs); domains.pending(handle.session); } } catch (SqlException failure) { if (failure.sqlState().equals("XX001")) throw failure; }
                         long before = database.publishedVersionForTesting(); var beforeStorage = trace.service() ? null : inspection();
                         try { if (handle.write) handle.session.execute("COMMIT"); } catch (RuntimeException failure) { require(database.publishedVersionForTesting() == before, "failed commit published a generation"); require(domains.versions().equals(domainStarts), "failed commit published an attachment"); throw failure; }
-                        acknowledged = true; version = database.publishedVersionForTesting(); require(version == start || version == start + 1, "invalid commit generation transition");
+                        acknowledged = true; version = database.publishedVersionForTesting();
+                        if (resolvedPastMaintenance(start)) version = start + 1;
+                        require(version == start || version == start + 1, "invalid commit generation transition");
                         String result = version == start ? committed : pending; require(result != null, "published commit missing in-flight digest");
                         if (!fs.dead && version != start) {
                             try { String read = digest(); require(result.equals(read), "acknowledged commit differs from pending values"); }
@@ -164,7 +171,7 @@ public final class Simulation {
                     } finally { handle.session.close(); }
                 }
                 case "clock" -> clock = Math.addExact(clock, Long.parseLong(args.getFirst()));
-                case "reopen" -> { cleanClose(); selectedProcess = 0; database = Database.open(Path.of("sim.jed"), processOptions = options()); if (trace.service()) { processes.put(0, new Process(database, processOptions)); network.settle(); } domains.reattach(database, processOptions); version = database.processTxid(); resetGrowth(); committed = digest(); require(history.get(version).contains(committed), "clean reopen changed contents"); event.put("version", version).put("digest", committed); domainFields(event, false, true); }
+                case "reopen" -> { cleanClose(); selectedProcess = 0; database = track(Database.open(Path.of("sim.jed"), processOptions = options())); if (trace.service()) { processes.put(0, new Process(database, processOptions)); network.settle(); } domains.reattach(database, processOptions); version = database.processTxid(); resetGrowth(); committed = digest(); require(history.get(version).contains(committed), "clean reopen changed contents"); event.put("version", version).put("digest", committed); domainFields(event, false, true); }
                 case "check" -> { if (trace.service()) observe(); fields(event, false, fs.image("sim.jed")); domainFields(event, false, false); }
                 case "change_key" -> {
                     if (args.size() > 1 && !args.get(1).equals("main")) { attachmentMaintenance(step, event, args.get(1)); break; }
@@ -221,6 +228,51 @@ public final class Simulation {
             recover(step.index(), fs.fired);
         }
     }
+    /**
+     * A page client's commit of main whose acknowledgement this step's disconnect lost, resolved as
+     * committed after the owner followed it with a maintenance commit: the client reconnected at the
+     * owner's version, one past its own commit's (simulation-testing.md S8, README.md §3.1).
+     */
+    private boolean resolvedPastMaintenance(long start) {
+        if (!trace.service() || !network.disconnected || database.publishedVersionForTesting() != start + 2 || !database.cachedRoleForTesting().equals("client")) return false;
+        Database owner = storageDatabase();
+        return owner != null && owner != database && owner.processTxid() == start + 2;
+    }
+    /** simulation-testing.md §5 `revoke [commit]`: main's owner revokes every client write transaction. */
+    private void revoke(SimulationTrace.Step step) throws IOException {
+        Event event = event(step); Database owner = trace.service() ? roles.database("sim.jed") : null;
+        if (owner == null) { emit(event.put("skip", true)); return; }
+        if (!step.arguments().isEmpty() && step.arguments().getFirst().equals("commit")) {
+            FileDatabase.clientCommitPlannedHook = () -> { FileDatabase.clientCommitPlannedHook = null; owner.revokeClientWritersForTesting(); };
+            emit(event.put("at", "commit")); return;
+        }
+        owner.revokeClientWritersForTesting();
+        // Every page client's pool is emptied, so its next page read reaches the owner whatever it held.
+        for (Process process : processes.values()) process.database.dropClientCacheForTesting();
+        network.settle(); emit(event);
+    }
+    /** simulation-testing.md §8.3 commit events: every process records them; per database strictly increasing, none past the latest attempted. */
+    private final Map<Database,List<CommitEvent>> hooked = new IdentityHashMap<>();
+    private final Map<Database,Map<String,Long>> reported = new IdentityHashMap<>();
+    private Database track(Database opened) {
+        List<CommitEvent> log = new ArrayList<>(); synchronized (hooked) { hooked.put(opened, log); }
+        opened.setCommitHook(event -> { synchronized (hooked) { log.add(event); } });
+        return opened;
+    }
+    private void checkEvents() {
+        synchronized (hooked) {
+            for (var entry : hooked.entrySet()) {
+                var last = reported.computeIfAbsent(entry.getKey(), ignored -> new HashMap<>());
+                for (CommitEvent event : entry.getValue()) {
+                    Long previous = last.get(event.database());
+                    require(previous == null || event.txid() > previous, "commit events of " + event.database() + " not strictly increasing: " + previous + " then " + event.txid());
+                    if (event.database().equals("main")) require(event.txid() <= attempted, "commit event " + event.txid() + " past the latest attempted version " + attempted);
+                    last.put(event.database(), event.txid());
+                }
+                entry.getValue().clear();
+            }
+        }
+    }
     private void settleKey(int step) throws IOException {
         byte[] image = fs.image("sim.jed"); boolean oldWorks = unlocks(image, keyAttempt.oldKey), newWorks = unlocks(image, keyAttempt.newKey);
         require(keyAttempt.oldKey == keyAttempt.newKey ? oldWorks : oldWorks && !newWorks && !keyAttempt.acknowledged || !oldWorks && newWorks || keyAttempt.entryPending && !oldWorks && !newWorks,
@@ -239,7 +291,7 @@ public final class Simulation {
         }
         for (int candidate : new LinkedHashSet<>(List.of(key, -1, 0, 1, 2, 3))) {
             if (!trace.encrypted() && candidate != -1) continue; key = candidate;
-            try { database = Database.open(Path.of("sim.jed"), opening.toBuilder().credential(key < 0 ? null : credentials[key]).build()); opened = true; break; }
+            try { database = track(Database.open(Path.of("sim.jed"), opening.toBuilder().credential(key < 0 ? null : credentials[key]).build())); opened = true; break; }
             catch (SqlException failure) { if (!Set.of("28P01", "28P02", "28P03").contains(failure.sqlState())) throw failure; }
         }
         if (trace.service()) { processes.put(0, new Process(database, processOptions)); network.settle(); }
@@ -263,7 +315,7 @@ public final class Simulation {
         String output = System.getenv("JED_SIM_OUT"); if (output != null && !output.isEmpty()) { Files.createDirectories(Path.of(output)); Files.write(Path.of(output, trace.name().replace(".sim", "") + ".java-native.step" + fs.step + ".img"), image); }
     }
     private void spawn(int pid) throws IOException {
-        selectedProcess = pid; processOptions = options(); database = Database.open(Path.of("sim.jed"), processOptions);
+        selectedProcess = pid; processOptions = options(); database = track(Database.open(Path.of("sim.jed"), processOptions));
         processes.put(pid, new Process(database, processOptions)); domains.bindExisting(database, processOptions); network.settle(); observe();
     }
     private void observe() {
@@ -300,7 +352,7 @@ public final class Simulation {
         String output = System.getenv("JED_SIM_OUT"); if (output != null && !output.isEmpty()) Files.write(Path.of(output, trace.name().replace(".sim", "") + ".java-native.step" + step.index() + ".backup.img"), image);
     }
     private void reopenAll() throws IOException {
-        selectedProcess = 0; database = Database.open(Path.of("sim.jed"), processOptions = options());
+        selectedProcess = 0; database = track(Database.open(Path.of("sim.jed"), processOptions = options()));
         if (trace.service()) { processes.put(0, new Process(database, processOptions)); network.settle(); }
         domains.reattach(database, processOptions); resetGrowth();
     }
@@ -314,7 +366,7 @@ public final class Simulation {
         var changed = fs.corrupt("sim.jed", parameter(step.arguments(), "flips", 0), pages, reseal);
         String opened = "ok", read = "-"; boolean active = false;
         try {
-            try { selectedProcess = 0; database = Database.open(Path.of("sim.jed"), processOptions = options()); active = true; if (trace.service()) processes.put(0, new Process(database, processOptions)); }
+            try { selectedProcess = 0; database = track(Database.open(Path.of("sim.jed"), processOptions = options())); active = true; if (trace.service()) processes.put(0, new Process(database, processOptions)); }
             catch (SqlException error) { require(reseal || error.sqlState().equals("XX001"), "corrupt open returned " + error.sqlState()); opened = error.sqlState(); }
             if (active) {
                 try { String value = digest(); long recovered = database.processTxid(); read = "ok";
@@ -339,7 +391,7 @@ public final class Simulation {
         var replaced = fs.replace("sim.jed", candidate.page, older); String outcome = "XX001"; long recovered = 0; boolean active = false;
         try {
             try {
-                selectedProcess = 0; database = Database.open(Path.of("sim.jed"), processOptions = options()); active = true;
+                selectedProcess = 0; database = track(Database.open(Path.of("sim.jed"), processOptions = options())); active = true;
                 if (trace.service()) processes.put(0, new Process(database, processOptions));
                 recovered = database.processTxid(); String value = digest();
                 if (recovered == pointers.otherVersion() && recovered < version && pointers.dependencies().contains(candidate.page) && history.getOrDefault(recovered, Set.of()).contains(value)) {

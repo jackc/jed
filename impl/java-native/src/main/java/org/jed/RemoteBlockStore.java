@@ -128,7 +128,12 @@ final class RemoteBlockStore implements BlockStore {
         // This preflight happens before any frame is sent, including the manifest size limit.
         PageProtocol.encode(new Frame(1,new CommitBegin(next.txid(),encoded,manifests)),pageSize);
         CommitEnd end=stagedEnd==null?CommitEnd.unknown():stagedEnd;var onCommitted=stagedCommitted;stagedEnd=null;stagedCommitted=null;
-        Committed reply=expect(connection.commit(new CommitBegin(next.txid(),encoded,manifests),batches,end,onCommitted),Committed.class);
+        Committed reply;
+        try{reply=expect(connection.commit(new CommitBegin(next.txid(),encoded,manifests),batches,end,onCommitted),Committed.class);}
+        catch(PageConnection.RemoteFailure refused){
+            // The owner refused the delta and ended the write transaction (README.md §3.5): no abort may follow.
+            writeMeta=null;staged.clear();throw refused;
+        }
         if(reply.txid()!=next.txid())throw new Violation("wrong committed generation");
         writeMeta=null;meta=next;staged.clear();
     }

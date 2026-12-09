@@ -246,7 +246,7 @@ public final class Pager implements AutoCloseable {
     public synchronized void sync() throws IOException {
         ensureWritable();
         try { store.sync(); }
-        catch (IOException e) { poisoned = true; throw e; }
+        catch (IOException e) { if (!(e instanceof BlockStore.Refusal)) poisoned = true; throw e; }
     }
 
     /**

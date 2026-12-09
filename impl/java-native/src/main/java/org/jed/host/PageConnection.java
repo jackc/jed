@@ -20,7 +20,8 @@ public final class PageConnection implements AutoCloseable {
         private static final long serialVersionUID = 1L;
         public ConnectionLost(IOException cause) { super(cause.getMessage(), cause); }
     }
-    public static final class RemoteFailure extends IOException {
+    /** An owner error reply. At commit_end it means the delta was refused, never published. */
+    public static final class RemoteFailure extends IOException implements org.jed.storage.BlockStore.Refusal {
         private static final long serialVersionUID = 1L;
         private final String state, detail;
         private final boolean fatal;

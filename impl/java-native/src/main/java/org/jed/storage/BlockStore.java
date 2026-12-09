@@ -24,6 +24,11 @@ public interface BlockStore extends AutoCloseable {
         return result;
     }
     @Override void close() throws IOException;
+    /**
+     * Marks a sync failure that certainly published nothing (a page owner refused the delta): the
+     * writer stays usable, so the pager is not poisoned (deferred-interior.md §9.11).
+     */
+    interface Refusal { }
 
     static long checkedEnd(long offset, int length) throws IOException {
         if (offset < 0 || length < 0 || offset > Long.MAX_VALUE - length) {
