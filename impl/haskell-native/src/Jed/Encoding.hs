@@ -125,6 +125,8 @@ keyB v = case vDatum v of
   DInt n -> Right (putSigned (toInteger n) (fixedWidth (vType v)))
   DBool b -> Right (BB.word8 (if b then 1 else 0))
   DUuid h l -> Right (BB.word64BE h <> BB.word64BE l)
+  -- enum-sortkey-terminated (encoding.md §2.17)
+  DEnum _ k -> Right (BB.string8 k <> BB.word8 0)
   DDate d -> Right (putSigned (toInteger d) 4)
   DTs u -> Right (putSigned (toInteger u) 8)
   DInterval i -> Right (putSigned (intervalSpan i) 16)
@@ -244,6 +246,7 @@ bodyB v = case vDatum v of
   DInt n -> Right (putSigned (toInteger n) (fixedWidth (vType v)))
   DBool b -> Right (BB.word8 (if b then 1 else 0))
   DUuid h l -> Right (BB.word64BE h <> BB.word64BE l)
+  DEnum _ k -> Right (BB.word8 (fromIntegral (length k)) <> BB.string8 k)
   DDate d -> Right (putSigned (toInteger d) 4)
   DTs u -> Right (putSigned (toInteger u) 8)
   DInterval (Interval m d u) -> Right (putUnsigned (toInteger m `mod` 2 ^ (32 :: Int)) 4 <> putUnsigned (toInteger d `mod` 2 ^ (32 :: Int)) 4 <> putUnsigned (toInteger u `mod` 2 ^ (64 :: Int)) 8)
@@ -370,6 +373,12 @@ decodeBody t = case tKind t of
     h <- rUnsigned 8
     l <- rUnsigned 8
     pure (Value t (DUuid (fromInteger h) (fromInteger l)))
+  KEnum -> do
+    k <- rU8 >>= rRaw
+    let key = map (toEnum . fromIntegral) (B.unpack k)
+    case [l | (l, sk) <- tLabels t, sk == key] of
+      (l : _) -> pure (Value t (DEnum l key))
+      [] -> failR (corrupt "enum value names no label of its type")
   KDate -> Value t . DDate . fromInteger <$> rSigned 4
   KTimestamp -> Value t . DTs . fromInteger <$> rSigned 8
   KTimestamptz -> Value t . DTs . fromInteger <$> rSigned 8

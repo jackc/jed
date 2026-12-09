@@ -45,7 +45,7 @@ import qualified Data.Map.Strict as MS
 import qualified Data.IntSet as IS
 import qualified Data.IntMap.Strict as IM
 import Data.Int (Int64)
-import Data.List (findIndex, isPrefixOf, sortBy)
+import Data.List (findIndex, intercalate, isPrefixOf, sortBy)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Ord (comparing)
 import GHC.Float (float2Double)
@@ -356,7 +356,7 @@ literal r k text context = case k of
       _ -> pure (constExpr (vDec d))
   LString -> case context of
     Just t | tKind t == KDate && isClockDate text -> pure (dateLiteralExpr text)
-    Just t | tKind t `elem` [KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KJson, KJsonb, KJsonpath, KArray, KRange, KComposite] ->
+    Just t | tKind t `elem` [KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KJson, KJsonb, KJsonpath, KArray, KRange, KComposite, KEnum] ->
       constExpr <$> literalValue (rMeter r) text t
     _ -> pure (constExpr (vText text))
   LWord -> pure . constExpr $ case text of
@@ -691,7 +691,8 @@ castExpr r value tn = do
             then pure operand
             else do
               let from = exType operand
-              when ((tKind from == KRecord && tKind target == KComposite) || (not (castAllowed from target) && (isComposite from || isComposite target))) $
+              let enumish t = tKind t == KEnum || maybe False enumish (tElement t)
+              when ((tKind from == KRecord && tKind target == KComposite) || (not (castAllowed from target) && (isComposite from || isComposite target || enumish from || enumish target))) $
                 throwIO (sqlError "42846" ("cannot cast type " ++ typeName from ++ " to " ++ typeName target))
               unless (castAllowed from target) $
                 throwIO (sqlError (if tKind target == KJsonpath then "42846" else "42804") ("cannot cast type " ++ typeName from ++ " to " ++ typeName target))
@@ -1337,6 +1338,8 @@ compatible :: SqlType -> SqlType -> Result ()
 compatible a b
   | tKind a `elem` [KJson, KJsonpath] || tKind b `elem` [KJson, KJsonpath] = Left (undefinedFunction ("operator does not exist: " ++ typeName a ++ " = " ++ typeName b))
   | tKind a == KUnknown || tKind b == KUnknown = Right ()
+  -- an enum compares with its own type only (enum.md §6)
+  | tKind a == KEnum || tKind b == KEnum = if a == b then Right () else Left (undefinedFunction ("operator does not exist: " ++ typeName a ++ " = " ++ typeName b))
   | tKind a == KRange || tKind b == KRange = if a == b then Right () else Left (typeMismatch "different range types")
   | isComposite a || isComposite b =
       if isComposite a && isComposite b && length (tFields a) == length (tFields b)
@@ -1516,6 +1519,41 @@ conditional r input arms otherwise' context = do
      modifyIORef armTs (++ [d])
      go armTs rest rt' (c : cs) (result : rs)
 
+-- | The enum support functions (enum.md §6): stable, not strict, never folded.
+enumFunction :: Resolver -> FuncCall -> IO Expression
+enumFunction r f = do
+  args <- mapM (\a -> resolve r a Nothing) (fArgs f)
+  let name = fName f
+      notEnum = undefinedFunction ("function " ++ name ++ "(" ++ intercalate ", " (map (typeName . exType) args) ++ ") does not exist")
+  et <- case (name, args) of
+    ("enum_range", [a, b])
+      | tKind (exType a) == KEnum && (tKind (exType b) == KEnum || isNullLit (fArgs f !! 1)) && (exType a == exType b || isNullLit (fArgs f !! 1)) -> pure (exType a)
+      | tKind (exType b) == KEnum && isNullLit (head (fArgs f)) -> pure (exType b)
+      | otherwise -> throwIO notEnum
+    (_, [a]) | tKind (exType a) == KEnum -> pure (exType a)
+    _ -> throwIO notEnum
+  -- the label table is the statement snapshot's (a stable function)
+  current <- maybe (pure et) (fmap (fromMaybe et) . hkNamedType (rHooks r)) (tName et)
+  let labels = tLabels current
+      value (l, k) = Value et (DEnum l k)
+      emptyEnum = sqlError "55000" ("enum " ++ typeName et ++ " contains no values")
+  args' <- forM args $ \a -> pure (if exType a /= et && tKind (exType a) == KUnknown then a {exType = et} else a)
+  pure . (\e -> e {exNode = NAdmitted name args'}) . mkExpr (if name == "enum_range" then tArray et else et) $ \m -> do
+    operation m
+    vs <- mapM (\a -> exRun a m) args'
+    case name of
+      "enum_first" -> if null labels then throwIO emptyEnum else pure (value (head labels))
+      "enum_last" -> if null labels then throwIO emptyEnum else pure (value (last labels))
+      _ -> do
+        let keyOf v = case vDatum v of
+              DEnum _ k -> Just k
+              _ -> Nothing
+            (lo, hi) = case vs of
+              [a, b] -> (keyOf a, keyOf b)
+              _ -> (Nothing, Nothing)
+            picked = [lk | lk@(_, k) <- labels, maybe True (<= k) lo, maybe True (k <=) hi]
+        pure (Value (tArray et) (DArray (if null picked then arrayEmpty else arrayVector (map value picked))))
+
 -- | A bare string literal: at a common-type site it takes the type the other inputs choose.
 isBareString :: Expr -> Bool
 isBareString e = case e of
@@ -1525,7 +1563,7 @@ isBareString e = case e of
 -- | A common type a bare string literal is read as (types.md §5): string-native (category U, D, T),
 -- an enum, an array or a range; numbers, boolean and text keep it text.
 literalAdapts :: SqlType -> Bool
-literalAdapts t = tKind t `elem` [KBytea, KUuid, KDate, KTime, KTimestamp, KTimestamptz, KInterval, KJson, KJsonb, KJsonpath, KArray, KRange]
+literalAdapts t = tKind t `elem` [KEnum, KBytea, KUuid, KDate, KTime, KTimestamp, KTimestamptz, KInterval, KJson, KJsonb, KJsonpath, KArray, KRange]
 
 -- | COALESCE argument pruning (planner.md §3.7): constant NULLs drop, the first non-NULL constant
 -- ends the list.
@@ -1553,6 +1591,7 @@ callExpr r f = do
   case fam of
     Just e -> foldWith r e
     Nothing
+      | fName f `elem` ["enum_first", "enum_last", "enum_range"] -> enumFunction r f
       | fName f == "coalesce" -> do
           when (null (fArgs f)) $ throwIO (syntaxError "COALESCE requires at least one argument")
           -- bare string literals resolve after the other inputs choose the type (types.md §5)

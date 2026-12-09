@@ -132,6 +132,8 @@ kindId = \case
 castAllowed :: SqlType -> SqlType -> Bool
 castAllowed from to
   | tKind from == KUnknown = True
+  -- an enum casts to and from text (varchar) and to itself only (enum.md §2)
+  | tKind from == KEnum || tKind to == KEnum = from == to || (tKind from == KText && tKind to == KEnum) || (tKind from == KEnum && tKind to == KText)
   | tKind to == KJsonpath = tKind from == KText || tKind from == KJsonpath
   | tKind to `elem` [KJson, KJsonb] = tKind from `elem` [KText, KJson, KJsonb] && (tKind from /= KText || tMaxLength from < 0 || True)
   | tKind to == KRange = from == to || tKind from == KText
@@ -148,9 +150,16 @@ castAllowed from to
   where
     elemOf t = fromMaybe tUnknown (tElement t)
 
+-- | enum_in: exactly an existing label, else 22P02 (enum.md §2).
+enumIn :: SqlType -> String -> IO Value
+enumIn t text = case lookup text (tLabels t) of
+  Just k -> pure (Value t (DEnum text k))
+  Nothing -> throwIO (invalidText ("invalid input value for enum " ++ typeName t ++ ": \"" ++ text ++ "\""))
+
 -- | A string literal coerced to a named type (folded at resolve).
 literalValue :: Maybe Meter -> String -> SqlType -> IO Value
 literalValue meter text target = case tKind target of
+  KEnum -> enumIn target text
   KRange -> do
     r <- parseRange meter text (fromMaybe tUnknown (tElement target))
     pure (Value target (DRange r))
@@ -187,6 +196,10 @@ castValue meter source target = do
 
 castNonNull :: Maybe Meter -> Value -> SqlType -> IO Value
 castNonNull meter source target = case tKind target of
+  KEnum -> case vDatum source of
+    DEnum _ _ -> pure source {vType = target}
+    DText t -> enumIn target t
+    _ -> bad
   KJsonpath -> case vDatum source of
     DJsonpath _ -> pure source
     DText t -> do

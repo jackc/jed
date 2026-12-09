@@ -37,6 +37,7 @@ renderValue zone v = case vDatum v of
   DDec d -> decRender d
   DBytes b -> renderBytea b
   DUuid h l -> renderUuid h l
+  DEnum l _ -> l
   DDate d -> renderDate d
   DTs u
     | tKind (vType v) == KTimestamptz -> renderTstz zone u

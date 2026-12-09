@@ -52,7 +52,7 @@ import Jed.Pages (PageModel, commitPages)
 import Jed.Storage.Leaf
 import Jed.Storage.Tree
 import Jed.Types
-import Jed.Utf8 (encode)
+import Jed.Utf8 (encode, utf8Length)
 import Jed.Value
 import Jed.ViewWrite
 import Jed.ViewRewrite
@@ -165,6 +165,9 @@ executeStatement pages committed tx hooksFor meter stmt args = case stmt of
         mapM_ (checkQualifier base) names
         (,) noRows <$> dropViews base (map last names) ifExists cascade
       SCreateType qn fields -> (,) noRows <$> createType ctx base (last qn) fields
+      SCreateEnum qn _ | Just _ <- attachedOf base qn -> throwIO (featureNotSupported "a type in an attached database is not supported")
+      SCreateEnum qn labels -> (,) noRows <$> createEnum base (last qn) labels
+      SAlterTypeAddValue qn ine new pos -> (,) noRows <$> addEnumValue base (last qn) ine new pos
       SDropType names ifExists cascade -> (,) noRows <$> dropTypes base (map last names) ifExists cascade
       SDropIndex names ifExists cascade -> foldScoped ctx names $ \sn qns -> dropIndexes sn qns ifExists cascade
       SAnalyze qn0 cols -> scoped ctx qn0 $ \c sn qn -> analyzeTable c sn qn cols
@@ -331,6 +334,8 @@ writes = \case
   SCreateView {} -> True
   SDropView {} -> True
   SCreateType {} -> True
+  SCreateEnum {} -> True
+  SAlterTypeAddValue {} -> True
   SDropType {} -> True
   SAnalyze {} -> True
   SReindex {} -> True
@@ -2030,6 +2035,103 @@ createType ctx snap name defs = do
   when (compositeDepth t > 32) $ throwIO (sqlError "54001" "composite type nesting exceeds 32 levels")
   pure snap {snTypes = M.insert name t (snTypes snap)}
 
+-- Enum types (enum.md) ----------------------------------------------------------------------------
+
+createEnum :: Snapshot -> Name -> [String] -> IO Snapshot
+createEnum snap name labels = do
+  when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("type name \"" ++ name ++ "\" is reserved"))
+  let builtin = either (const False) (const True) (namedType name)
+  when (M.member name (snTypes snap) || builtin) $ throwIO (sqlError "42710" ("type \"" ++ name ++ "\" already exists"))
+  forM_ (zip [0 :: Int ..] labels) $ \(i, l) -> do
+    checkEnumLabel l
+    when (l `elem` take i labels) $ throwIO (sqlError "42710" ("enum label \"" ++ l ++ "\" already exists"))
+  let keys = take (length labels) (iterate enumAfter [0x80])
+  pure snap {snTypes = M.insert name (tEnum name [(l, keyString k) | (l, k) <- zip labels keys]) (snTypes snap)}
+
+checkEnumLabel :: String -> IO ()
+checkEnumLabel l = when (utf8Length l > 63) $ throwIO (sqlError "42602" ("invalid enum label \"" ++ l ++ "\""))
+
+keyString :: [Int] -> String
+keyString = map toEnum
+
+keyBytes :: String -> [Int]
+keyBytes = map fromEnum
+
+-- | The sort-key algorithm of enum.md §3 (a compatibility pin).
+enumAfter :: [Int] -> [Int]
+enumAfter k = case k of
+  (b : rest)
+    | b < 0xFF -> [b + 1]
+    | otherwise -> 0xFF : (if null rest then [0x80] else enumAfter rest)
+  [] -> [0x80]
+
+enumBefore :: [Int] -> [Int]
+enumBefore k = case k of
+  (b : rest)
+    | b >= 0x03 -> [b - 1]
+    | b == 0x02 -> [0x01, 0x80]
+    | otherwise -> 0x01 : enumBefore rest
+  [] -> [0x80]
+
+enumMidpoint :: [Int] -> [Int] -> [Int]
+enumMidpoint lo hi =
+  let pad i = if i < length lo then lo !! i else 0x01
+      n = head [i | i <- [0 ..], pad i /= hi !! i]
+      a = pad n
+      b = hi !! n
+   in if b - a >= 2
+        then take n hi ++ [(a + b) `div` 2]
+        else
+          if length hi > n + 1
+            then take (n + 1) hi
+            else take n hi ++ [a] ++ (if n + 1 < length lo then enumAfter (drop (n + 1) lo) else [0x80])
+
+enumKeyBetween :: Maybe [Int] -> Maybe [Int] -> [Int]
+enumKeyBetween lo hi = case (lo, hi) of
+  (Nothing, Nothing) -> [0x80]
+  (Just l, Nothing) -> enumAfter l
+  (Nothing, Just h) -> enumBefore h
+  (Just l, Just h) -> enumMidpoint l h
+
+addEnumValue :: Snapshot -> Name -> Bool -> String -> Maybe (Bool, String) -> IO Snapshot
+addEnumValue snap name ine new pos = do
+  t <- case M.lookup name (snTypes snap) of
+    Nothing -> throwIO (sqlError "42704" ("type \"" ++ name ++ "\" does not exist"))
+    Just t
+      | tKind t /= KEnum -> throwIO (sqlError "42809" ("\"" ++ name ++ "\" is not an enum"))
+      | otherwise -> pure t
+  checkEnumLabel new
+  let ls = tLabels t
+  if new `elem` map fst ls
+    then if ine then pure snap else throwIO (sqlError "42710" ("enum label \"" ++ new ++ "\" already exists"))
+    else do
+      let keys = map (keyBytes . snd) ls
+          idxOf l = lookup l (zip (map fst ls) [0 :: Int ..])
+      (lo, hi, at) <- case pos of
+        Nothing -> pure (if null keys then Nothing else Just (last keys), Nothing, length ls)
+        Just (before, nb) -> case idxOf nb of
+          Nothing -> throwIO (sqlError "22023" ("\"" ++ nb ++ "\" is not an existing enum label"))
+          Just i
+            | before -> pure (if i > 0 then Just (keys !! (i - 1)) else Nothing, Just (keys !! i), i)
+            | otherwise -> pure (Just (keys !! i), if i + 1 < length keys then Just (keys !! (i + 1)) else Nothing, i + 1)
+      let k = enumKeyBetween lo hi
+      when (length k > 255) $ throwIO (sqlError "54000" ("enum \"" ++ name ++ "\" has no room for a new label here"))
+      let t' = t {tLabels = take at ls ++ [(new, keyString k)] ++ drop at ls}
+      pure (refreshEnumType t' snap)
+
+-- | Re-resolve every column, field and type that uses an enum after its label table changes
+-- (enum.md §4).
+refreshEnumType :: SqlType -> Snapshot -> Snapshot
+refreshEnumType e snap =
+  snap
+    { snTypes = M.map (\t -> if tKind t == KEnum && tName t == tName e then e else swap t) (snTypes snap)
+    , snTables = M.map (\tb -> tb {tblColumns = [c {colType = swap (colType c)} | c <- tblColumns tb]}) (snTables snap)
+    }
+  where
+    swap t
+      | tKind t == KEnum && tName t == tName e = e
+      | otherwise = t {tElement = fmap swap (tElement t), tFields = [f {fieldType = swap (fieldType f)} | f <- tFields t]}
+
 compositeDepth :: SqlType -> Int
 compositeDepth t = case tKind t of
   KArray -> maybe 0 compositeDepth (tElement t)
@@ -2040,6 +2142,7 @@ typeDependsOn :: Name -> SqlType -> Bool
 typeDependsOn n t = case tKind t of
   KArray -> maybe False (typeDependsOn n) (tElement t)
   KComposite -> tName t == Just n || any (typeDependsOn n . fieldType) (tFields t)
+  KEnum -> tName t == Just n
   _ -> False
 
 dropTypes :: Snapshot -> [Name] -> Bool -> Bool -> IO Snapshot

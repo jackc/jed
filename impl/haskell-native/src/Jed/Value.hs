@@ -90,6 +90,7 @@ data Datum
   | DArray SqlArr
   | DRange SqlRange
   | DRow [Value]
+  | DEnum String String -- ^ an enum value: (label, sort key) (enum.md §3)
   | DRawKey !B.ByteString -- ^ a key component already in key form (a collated text's sort key)
   deriving (Show)
 

@@ -1145,10 +1145,16 @@ create = do
                 then do
                   n <- qualifiedName
                   expect "as"
+                  en <- take' "enum"
                   expect "("
                   e <- take' ")"
-                  fs <- if e then pure [] else sepBy1 column <* expect ")"
-                  pure (SCreateType n fs)
+                  if en
+                    then do
+                      ls <- if e then pure [] else sepBy1 stringToken <* expect ")"
+                      pure (SCreateEnum n ls)
+                    else do
+                      fs <- if e then pure [] else sepBy1 column <* expect ")"
+                      pure (SCreateType n fs)
                 else do
                   unique <- take' "unique"
                   i <- take' "index"
@@ -1908,6 +1914,36 @@ createIndex unique = do
 
 alter :: P Statement
 alter = do
+  ty <- take' "type"
+  if ty then alterType else alter'
+
+-- | ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'new' [BEFORE | AFTER 'existing'] (enum.md §1.1); every
+-- other ALTER TYPE form is 0A000.
+alterType :: P Statement
+alterType = do
+  n <- qualifiedName
+  a <- take' "add"
+  v <- if a then take' "value" else pure False
+  unless (a && v) $ failP (featureNotSupported "this ALTER TYPE form is not supported")
+  ine <- do
+    i <- take' "if"
+    when i (expect "not" >> expect "exists")
+    pure i
+  new <- stringToken
+  b <- take' "before"
+  af <- if b then pure False else take' "after"
+  pos <- if b || af then (\x -> Just (b, x)) <$> stringToken else pure Nothing
+  pure (SAlterTypeAddValue n ine new pos)
+
+stringToken :: P String
+stringToken = do
+  t <- peek
+  unless (tKind t == TString) $ syntax ("syntax error at or near \"" ++ tText t ++ "\"")
+  _ <- advance
+  pure (tText t)
+
+alter' :: P Statement
+alter' = do
   s <- take' "sequence"
   if s
     then do

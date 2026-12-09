@@ -55,6 +55,7 @@ compareValues a b = case (vDatum a, vDatum b) of
   (DTs x, DTs y) -> compare x y
   (DText x, DText y) -> compare x y
   (DBytes x, DBytes y) -> compare x y
+  (DEnum _ x, DEnum _ y) -> compare x y
   (DNull, DNull) -> EQ
   (DNull, _) -> GT
   (_, DNull) -> LT

@@ -26,6 +26,7 @@ module Jed.Types
   , tRange
   , tRecord
   , tComposite
+  , tEnum
   , tDecimalMod
   , tVarchar
   , tTimestampP
@@ -69,6 +70,7 @@ data Kind
   | KUnknown
   | KRecord
   | KTime
+  | KEnum
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 data Field = TField {fieldName :: String, fieldType :: SqlType, fieldNotNull :: Bool}
@@ -82,11 +84,26 @@ data SqlType = SqlType
   , tElement :: Maybe SqlType
   , tName :: Maybe String -- ^ composite type name
   , tFields :: [Field]
+  , tLabels :: [(String, String)] -- ^ an enum's (label, sort key) table in sort-key order (enum.md §3)
   }
-  deriving (Eq, Ord, Show)
+  deriving (Show)
+
+-- | An enum type is identified by its name; its label table is the catalog's current one.
+instance Eq SqlType where
+  a == b = identity a == identity b
+
+instance Ord SqlType where
+  compare a b = compare (identity a) (identity b)
+
+identity :: SqlType -> (Kind, Int, Int, Int, Maybe SqlType, Maybe String, [Field])
+identity t = (tKind t, tPrecision t, tScale t, tMaxLength t, tElement t, tName t, tFields t)
 
 scalar :: Kind -> SqlType
-scalar k = SqlType k (-1) (-1) (-1) Nothing Nothing []
+scalar k = SqlType k (-1) (-1) (-1) Nothing Nothing [] []
+
+-- | An enum type (enum.md): its name and label table.
+tEnum :: String -> [(String, String)] -> SqlType
+tEnum n ls = (scalar KEnum) {tName = Just n, tLabels = ls}
 
 tUnknown, tBool, tI16, tI32, tI64, tF32, tF64, tText, tDecimal, tBytea, tUuid, tDate, tTimestamp, tTimestamptz, tInterval, tJson, tJsonb, tJsonpath :: SqlType
 tUnknown = scalar KUnknown
@@ -200,6 +217,8 @@ kindName = \case
   KRange -> "range"
   KUnknown -> "unknown"
   KRecord -> "record"
+  KTime -> "time"
+  KEnum -> "enum"
 
 -- | Display name with modifiers (error messages, catalog).
 typeName :: SqlType -> String
@@ -222,6 +241,7 @@ typeName t = case tKind t of
     Just KTimestamptz -> "tstzrange"
     _ -> "range"
   KComposite -> maybe "record" id (tName t)
+  KEnum -> maybe "enum" id (tName t)
   k -> kindName k
   where
     prec = if tPrecision t < 0 then "" else "(" ++ show (tPrecision t) ++ ")"

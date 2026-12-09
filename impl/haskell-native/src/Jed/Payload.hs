@@ -22,6 +22,7 @@ payload :: Value -> Int64
 payload v = case vDatum v of
   DNull -> 0
   DText s -> fromIntegral (utf8Length s)
+  DEnum l _ -> fromIntegral (utf8Length l)
   DJson s -> fromIntegral (utf8Length s)
   DJsonpath p -> fromIntegral (utf8Length (jpCanonical p))
   DBytes b -> fromIntegral (B.length b)

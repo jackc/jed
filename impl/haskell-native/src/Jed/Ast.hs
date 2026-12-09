@@ -302,6 +302,8 @@ data Statement
   | SDropSequence [QName] Bool Bool
   | SCreateType QName [ColumnDef]
   | SDropType [QName] Bool Bool
+  | SCreateEnum QName [String] -- ^ CREATE TYPE … AS ENUM (enum.md §1)
+  | SAlterTypeAddValue QName Bool String (Maybe (Bool, String)) -- ^ IF NOT EXISTS, new label, BEFORE (True) / AFTER the label
   | SInsert
       { insTable :: QName
       , insColumns :: [Name]
