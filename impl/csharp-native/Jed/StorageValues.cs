@@ -63,9 +63,9 @@ internal static class StoredValues
         18 => SqlType.Json, 19 => SqlType.Jsonb, 20 => SqlType.Jsonpath, 23 => SqlType.Bpchar, 24 => SqlType.Time,
         _ => throw StorageFormat.Corrupt("invalid scalar type code")
     };
-    internal static int Width(TypeSpec spec) => spec.Type.Kind == SqlKind.Decimal && spec.Precision is > 0 and <= 38
+    internal static int Width(TypeSpec spec) => spec.Type.IsHost ? HostCarrier.Width(HostCarrier.UseClass(spec)) : spec.Type.Kind == SqlKind.Decimal && spec.Precision is > 0 and <= 38
         ? spec.Precision <= 4 ? 2 : spec.Precision <= 9 ? 4 : spec.Precision <= 18 ? 8 : 16 : ScalarWidth(spec.Type);
-    internal static int ScalarWidth(SqlType type) => type.Kind switch
+    internal static int ScalarWidth(SqlType type) => type.Host is { } host ? HostCarrier.Width(host.Class) : type.Kind switch
     {
         SqlKind.I16 => 2, SqlKind.I32 or SqlKind.Date or SqlKind.F32 => 4,
         SqlKind.I64 or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.F64 or SqlKind.Time => 8,
@@ -81,6 +81,7 @@ internal static class StoredValues
     }
     internal static void WriteBody(WireWriter writer, SqlValue value, int depth = 0)
     {
+        if (value.Type.IsHost) value = HostCarrier.Of(value);
         if (value.Type.IsInteger()) { writer.Bytes(KeyEncoding.Integer(value.AsInteger(), ScalarWidth(value.Type))); return; }
         switch (value.Type.Kind)
         {
@@ -125,6 +126,9 @@ internal static class StoredValues
     }
     internal static SqlValue ReadBody(ref WireReader reader, SqlType type, int depth = 0)
     {
+        if (type.Host is { } host)
+            return host.Class.Kind == HostClassKind.Bytes ? SqlValue.OwnedBytes(reader.Bytes(host.Class.Width).ToArray(), type)
+                : HostCarrier.Back(host, ReadBody(ref reader, HostCarrier.Type(host.Class), depth));
         if (type.IsInteger()) return SqlValue.Integer(KeyEncoding.ReadInteger(reader.Bytes(ScalarWidth(type))), type);
         switch (type.Kind)
         {
@@ -166,6 +170,13 @@ internal static class StoredValues
     internal static byte[]? Leaf(SqlValue value, TypeSpec spec)
     {
         if (value.IsNull) return null;
+        if (spec.Type.IsHost)
+        {
+            var useClass = HostCarrier.UseClass(spec);
+            var carrier = HostCarrier.Of(value, useClass);
+            if (useClass.Kind == HostClassKind.Bytes) return carrier.ByteSpan.ToArray();
+            return Leaf(carrier, new TypeSpec(carrier.Type));
+        }
         if (spec.Type == SqlType.Decimal && Width(spec) > 0)
         {
             var number = value.AsDecimal().Coerce(spec.Precision!.Value, spec.Scale!.Value);
@@ -187,6 +198,12 @@ internal static class StoredValues
     }
     internal static SqlValue FromLeafBytes(ReadOnlySpan<byte> bytes, TypeSpec spec)
     {
+        if (spec.Type.Host is { } host)
+        {
+            var useClass = HostCarrier.UseClass(spec);
+            if (useClass.Kind == HostClassKind.Bytes) return SqlValue.OwnedBytes(bytes.ToArray(), spec.Type);
+            return HostCarrier.Back(host, FromLeafBytes(bytes, new TypeSpec(HostCarrier.Type(useClass))));
+        }
         if (spec.Type == SqlType.Decimal && Width(spec) > 0)
             return SqlValue.Decimal(bytes.Length == 16 ? ExactDecimal.FromUnscaled(KeyEncoding.ReadInteger128(bytes), spec.Scale!.Value) : ExactDecimal.FromUnscaled(KeyEncoding.ReadInteger(bytes), spec.Scale!.Value));
         if (spec.Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Json && bytes.Length > 0 && bytes[0] == 5)
@@ -242,6 +259,10 @@ internal static class KeyEncoding
     };
     internal static byte[] Encode(SqlValue value, bool nullable = false, bool descending = false, Collation? collation = null)
     {
+        // host-types.md §2.3, §8: a host key is its class's key image; a custom key is the key
+        // under the bytea framing.
+        if (!value.IsNull && value.Type.Host is { } host)
+            value = host.CustomKey is { } key ? SqlValue.OwnedBytes(key(value.ByteSpan.ToArray())) : HostCarrier.Of(value);
         if (!nullable && !descending && !value.IsNull && value.Type.IsInteger())
             return Integer(value.AsInteger(), StoredValues.ScalarWidth(value.Type));
         var writer = new WireWriter();

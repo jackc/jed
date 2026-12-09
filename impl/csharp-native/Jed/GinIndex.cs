@@ -113,7 +113,7 @@ internal static partial class StatementExecution
         {
             ValidateStoredExpression(predicate, immutable: true);
             var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(predicate, pending.Catalog, meter.Temporal), Columns(table)));
-            if (resolved.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("index predicate requires boolean");
+            if (!resolved.Type.IsBooleanContext()) throw Errors.Type("index predicate requires boolean");
             ValidateIndexDependencies(resolved); PinExpressionCollations(pending, resolved, meter);
         }
         if (create.Name is { } explicitName && (create.Attached ? RelationExists(pending.Catalog, explicitName) : RelationExistsAnywhere(pending.Catalog, explicitName)))

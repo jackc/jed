@@ -86,7 +86,7 @@ internal sealed partial class Lexer
             return new(TokenKind.Word, TextEncoding.FoldName(sql[start..position]));
         }
         if (c is '\'' or '"') return Quoted(c, false);
-        if (position + 2 < sql.Length && sql.Substring(position, 3) is "-|-" or "->>" or "#>>" or "!~*")
+        if (position + 2 < sql.Length && sql.Substring(position, 3) is "-|-" or "->>" or "#>>" or "!~*" or "<<=" or ">>=")
         { var triple = sql.Substring(position, 3); position += 3; return new(TokenKind.Symbol, triple); }
         if (position + 1 < sql.Length)
         {

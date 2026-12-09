@@ -264,7 +264,7 @@ internal static class ExplainPlanning
                 (left, right) = (right, left);
                 operation = operation switch { "<" => ">", "<=" => ">=", ">" => "<", ">=" => "<=", _ => operation };
             }
-            if (left.Op == "column") bounds.Add(table.Columns[left.Slot].Name + " " + operation + " " + (right.ParameterIndex > 0 ? ExplainExpression.Print(right) : right.BoundSource ? "join" : right.Op == "outer" ? "outer" : right.Op == "constant" && !right.ParameterUnbound && right.Constant.IsNull ? "<value>" : ExplainExpression.Print(right)));
+            if (left.Op == "column") bounds.Add(table.Columns[left.Slot].Name + " " + operation + " " + (right.ParameterIndex > 0 ? ExplainExpression.Print(right) : right.BoundSource ? "join" : right.Op == "outer" ? "outer" : right.Op == "constant" && !right.ParameterUnbound && (right.Constant.IsNull || right.Type.IsHost) ? "<value>" : ExplainExpression.Print(right)));
         }
         return bounds.Count == 0 ? "-" : string.Join(" and ", bounds);
     }

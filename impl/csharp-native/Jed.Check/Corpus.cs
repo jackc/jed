@@ -11,7 +11,7 @@ internal static partial class Corpus
     private static readonly HashSet<string> DirectiveNames = new(StringComparer.Ordinal)
     {
         "requires", "cost", "types", "names", "max_cost", "lifetime_max_cost", "params", "fixture", "skip",
-        "load-collation", "load-timezone", "upgrade-collations", "timezone", "attach",
+        "load-collation", "load-timezone", "load-extension", "upgrade-collations", "timezone", "attach",
         "max_scalar_bytes", "max_query_memory_bytes", "max_sql_length", "max_storage_bytes", "max_temp_storage_bytes",
         "default_privileges", "grant", "revoke", "allow_ddl", "allow_temp_ddl", "work_mem", "set", "seed", "clock", "clock_advance"
     };
@@ -30,7 +30,7 @@ internal static partial class Corpus
                 if (match.Success)
                 {
                     var key = match.Groups[1].Value;
-                    if (key is "load-timezone" or "load-collation" or "fixture" or "attach") { i++; continue; }
+                    if (key is "load-timezone" or "load-collation" or "load-extension" or "fixture" or "attach") { i++; continue; }
                     if (key == "skip" && match.Groups[2].Value.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() is "disk" or "memory" or "encrypted")
                     { i++; continue; } // Backend declarations select the applicable host; no SQL records are omitted.
                     if (key != "requires" && DirectiveNames.Contains(key))
@@ -98,10 +98,10 @@ internal static partial class Corpus
         }
         var attachmentNames = File.ReadLines(file).Select(line => Regex.Match(line, "^#\\s*attach:\\s*(\\S+)\\s*$", RegexOptions.CultureInvariant)).Where(match => match.Success).Select(match => match.Groups[1].Value).ToArray();
         var sessionOptions = new SessionOptions { TimeZones = timeZones, UnicodeData = unicodeData };
-        var environment = DatabaseEnvironment.Builder().WithLoadedData(unicodeData, timeZones).Build();
+        var environment = Environment(file, unicodeData, timeZones);
         if (fileBacked && fixture is null)
         {
-            await RunDisk(file, records, sessionOptions, transcript).ConfigureAwait(false);
+            await RunDisk(file, records, sessionOptions, transcript, environment).ConfigureAwait(false);
             Console.WriteLine($"PASS {file}: {records.Count} records, reopened before every record"); return records.Count;
         }
         using var backing = fixture is not null ? new CorpusFile() : null;
@@ -144,6 +144,22 @@ internal static partial class Corpus
             result = new(parts[0], parts.Length == 3 ? parts[2] : null);
         }
         return result;
+    }
+    // conformance.md §1: `# load-extension: <name>` registers an example host extension on the
+    // file's environment, found by the same pre-scan as `# load-collation:`.
+    private static DatabaseEnvironment Environment(string file, UnicodeData? unicodeData, TimeZoneData? timeZones)
+    {
+        var builder = DatabaseEnvironment.Builder().WithLoadedData(unicodeData, timeZones);
+        foreach (var name in File.ReadLines(file).Select(line => Regex.Match(line, "^#\\s*load-extension:\\s*(\\S+)\\s*$", RegexOptions.CultureInvariant)).Where(match => match.Success).Select(match => match.Groups[1].Value).Distinct())
+        {
+            _ = name switch
+            {
+                "inet" => Jed.HostExtensions.Inet.Register(builder),
+                "layouts" => Jed.HostExtensions.Layouts.Register(builder),
+                _ => throw new InvalidDataException($"unknown extension {name}")
+            };
+        }
+        return builder.Build();
     }
     private static async Task<Database?> OpenFixture(string file, FixtureSpec fixture, string backing, DatabaseEnvironment environment)
     {

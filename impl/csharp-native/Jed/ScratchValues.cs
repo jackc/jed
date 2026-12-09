@@ -35,6 +35,8 @@ internal static class ScratchValues
         var present = reader.Byte();
         if (present == 0) return SqlValue.Null(type);
         if (present != 1) throw StorageFormat.Corrupt("invalid scratch NULL tag");
+        if (type.Host is { } host)
+            return host.Class.Kind == HostClassKind.Varbytes ? SqlValue.OwnedBytes(Blob(ref reader).ToArray(), type) : StoredValues.ReadBody(ref reader, type);
         switch (type.Kind)
         {
             case SqlKind.Text: return SqlValue.Text(WireReader.Utf8(Blob(ref reader)));

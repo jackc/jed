@@ -52,7 +52,7 @@ internal static partial class StatementExecution
         {
             ValidateReturning([new(expression, null)]);
             var value = SubqueryExecution.MarkKeyBound(Resolve.Expr(binding.Bind(expression), SqlType.Boolean))!;
-            if (value.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("MERGE condition requires boolean");
+            if (!value.Type.IsBooleanContext()) throw Errors.Type("MERGE condition requires boolean");
             return reorder ? PredicatePlan.Order(value)! : value;
         }
         void Ambiguous(Expression expression, bool both)

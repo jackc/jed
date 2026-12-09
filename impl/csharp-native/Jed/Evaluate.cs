@@ -215,6 +215,14 @@ internal static partial class Evaluate
 
     internal static int Compare(SqlValue left, SqlValue right, Meter? meter = null)
     {
+        // host-types.md §2.3, §3: a host value compares as its class's carrier, or by its custom key
+        // charged as bytea over the bodies.
+        if (left.Type.Host is { } host)
+        {
+            if (host.CustomKey is not { } key) return Compare(HostCarrier.Of(left), HostCarrier.Of(right), meter);
+            meter?.Charge(Math.Max(0, Math.Min(left.ByteSpan.Length, right.ByteSpan.Length) - 1)); meter?.Guard();
+            return key(left.ByteSpan.ToArray()).AsSpan().SequenceCompareTo(key(right.ByteSpan.ToArray()));
+        }
         if (left.Type.IsInteger() && right.Type.IsInteger()) return left.AsInteger().CompareTo(right.AsInteger());
         if (left.Type == SqlType.Jsonb) return JsonOps.Compare(left.AsJsonb(), right.AsJsonb());
         if (left.Type.Kind == SqlKind.Enum) return left.AsEnum().Key.AsSpan().SequenceCompareTo(right.AsEnum().Key);

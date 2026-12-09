@@ -19,6 +19,7 @@ module CSharpNativeTasks
 
   def source_digest
     paths = Dir.glob("impl/csharp-native/{Jed,Jed.Check}/*.cs", base: ROOT) +
+            Dir.glob("impl/csharp-native/Jed/HostExtensions/*.cs", base: ROOT) +
             Dir.glob("impl/csharp-native/{Jed,Jed.Check}/*.csproj", base: ROOT) +
             Dir.glob("impl/csharp-native/{Jed,Jed.Check}/packages*.lock.json", base: ROOT) +
             Dir.glob("impl/csharp-native/Tools/*.rb", base: ROOT) +

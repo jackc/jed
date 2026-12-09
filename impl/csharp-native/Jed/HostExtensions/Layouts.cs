@@ -1,0 +1,233 @@
+using System.Globalization;
+using System.Text;
+
+namespace Jed.HostExtensions;
+
+/// <summary>
+/// jed's test extension for host layout classes (host-types.md §11.1): one host type of each class a
+/// host may claim, the custom-key and not-comparable kinds, a string-category type with an implicit
+/// cast to text, typmods and class rules, lane kernels and aggregates. No PostgreSQL counterpart.
+/// </summary>
+public static class Layouts
+{
+    public const string ComponentId = "jed.example/layouts";
+    private sealed class InputError : Exception;
+
+    public static DatabaseEnvironmentBuilder Register(DatabaseEnvironmentBuilder builder)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        var ord16 = HostType.Integer("ord16", ComponentId, HostClass.Int16, OrdInput, OrdOutput);
+        var ord32 = HostType.Integer("ord32", ComponentId, HostClass.Int32, OrdInput, OrdOutput);
+        var ord64 = HostType.Integer("ord64", ComponentId, HostClass.Int64, OrdInput, OrdOutput);
+        var hex3 = HostType.Bytes("hex3", ComponentId, 3, HexInput(3), HexOutput);
+        var hex8 = HostType.Bytes("hex8", ComponentId, 8, HexInput(8), HexOutput);
+        var hex16 = HostType.Bytes("hex16", ComponentId, 16, HexInput(16), HexOutput);
+        var icase = HostType.Varbytes("icase", ComponentId, TextInput, TextOutput).WithKey(IcaseKey);
+        var opaque = HostType.Varbytes("opaque", ComponentId, TextInput, TextOutput).NotComparable();
+        var label = HostType.Varbytes("label", ComponentId, TextInput, TextOutput).WithCategory('S');
+        var bounded = HostType.Varbytes("bounded", ComponentId, TextInput, TextOutput).WithTypmod(BoundedTypmodIn, ParenTypmodOut, BoundedApply);
+        var step64 = HostType.Integer("step64", ComponentId, HostClass.Int64, OrdInput, OrdOutput).WithIntTypmod(Step64TypmodIn, ParenTypmodOut, (v, n, _) => v - v % n);
+        var flag = HostType.Boolean("flag", ComponentId, FlagInput, v => v ? "yes" : "no");
+        var tag = HostType.Varbytes("tag", ComponentId, TagInput, TextOutput).WithTypmod(TagTypmodIn, ParenTypmodOut, TagApply).WithClassRule(n => HostClass.Bytes(n));
+        var scaled = HostType.Integer("scaled", ComponentId, HostClass.Int64, OrdInput, OrdOutput).WithIntTypmod(ScaledTypmodIn, ParenTypmodOut, ScaledApply)
+            .WithClassRule(p => p <= 4 ? HostClass.Int16 : p <= 9 ? HostClass.Int32 : HostClass.Int64);
+        var all = new[] { ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled };
+        foreach (var type in all) builder.RegisterType(type);
+        SqlType T(string name) => all.FirstOrDefault(t => t.Name == name)?.Type
+            ?? ScalarCatalog.Facts.First(f => f.Aliases.Contains(name, StringComparer.Ordinal)).Type;
+        static string Component(string name, string[] args) => $"{ComponentId}/{name}({string.Join(",", args)})";
+        void Function(string name, string[] args, string result, Func<IReadOnlyList<SqlValue>, SqlValue> kernel)
+            => builder.RegisterFunction(new HostFunction(name, args.Select(T), T(result), a => kernel(a))
+            { Volatility = FunctionVolatility.Immutable, CrossCoreDeterministic = true, ComponentId = Component(name, args) });
+
+        foreach (var type in new[] { ord16, ord32, ord64 })
+        {
+            Function(type.Name, ["i64"], type.Name, a => type.IntValue(a[0].AsInteger()));
+            Function("ord_value", [type.Name], "i64", a => SqlValue.Integer(a[0].HostInteger!.Value));
+        }
+        Function("ord_add", ["ord64", "i64"], "ord64", a =>
+        {
+            var x = a[0].HostInteger!.Value; var y = a[1].AsInteger();
+            long sum;
+            try { sum = checked(x + y); } catch (OverflowException) { throw new SqlException(SqlStates.NumericValueOutOfRange, "ord64 out of range"); }
+            return ord64.IntValue(sum);
+        });
+        foreach (var type in new[] { hex3, hex8, hex16 })
+        {
+            Function(type.Name, ["bytea"], type.Name, a => type.Value(a[0].AsBytes()));
+            Function("hex_bytes", [type.Name], "bytea", a => SqlValue.Bytes(a[0].HostBody!));
+        }
+        Function("label_text", ["label"], "text", a => SqlValue.Text(Encoding.UTF8.GetString(a[0].HostBody!)));
+        Function("step64", ["i64"], "step64", a => step64.IntValue(a[0].AsInteger()));
+        Function("step_value", ["step64"], "i64", a => SqlValue.Integer(a[0].HostInteger!.Value));
+        Function("flag", ["bool"], "flag", a => flag.BoolValue(a[0].AsBoolean()));
+        Function("flag_value", ["flag"], "bool", a => SqlValue.Boolean(a[0].HostBoolean!.Value));
+        Function("flag_from_int", ["i64"], "flag", a => SqlValue.HostInt("flag", a[0].AsInteger()));
+        Function("ord_from_bool", ["bool"], "ord64", a => SqlValue.HostBool("ord64", a[0].AsBoolean()));
+        Function("bool_to_decimal", ["bool"], "decimal", a => SqlValue.Decimal(ExactDecimal.Parse(a[0].AsBoolean() ? "1" : "0")));
+        Function("i16_to_bool", ["i16"], "bool", a => SqlValue.Boolean(a[0].AsInteger() != 0));
+        Function("json_size", ["json"], "i64", a => SqlValue.Integer(Encoding.UTF8.GetByteCount(a[0].AsJsonText())));
+        Function("jsonb_count", ["jsonb"], "i64", a =>
+        {
+            var node = a[0].AsJsonb();
+            return SqlValue.Integer(node.Kind switch { SqlJsonKind.Object => node.Members!.Count, SqlJsonKind.Array => node.Elements!.Count, _ => 0 });
+        });
+        Function("path_size", ["jsonpath"], "i64", a => SqlValue.Integer(Encoding.UTF8.GetByteCount(a[0].AsJsonpath().Text)));
+
+        builder.RegisterCast("i64", "ord64", "ord64", HostCastContext.Assignment)
+            .RegisterCast("ord64", "i64", "ord_value", HostCastContext.Explicit)
+            .RegisterCast("label", "text", "label_text", HostCastContext.Implicit)
+            .RegisterOperator("+", "ord_add", "ord64", "i64")
+            .RegisterCast("i64", "step64", "step64", HostCastContext.Assignment)
+            .RegisterCast("step64", "i64", "step_value", HostCastContext.Explicit)
+            .RegisterCast("bool", "flag", "flag", HostCastContext.Assignment)
+            .RegisterCast("flag", "bool", "flag_value", HostCastContext.Explicit)
+            .RegisterCast("bool", "decimal", "bool_to_decimal", HostCastContext.Explicit)
+            .RegisterCast("i16", "bool", "i16_to_bool", HostCastContext.Assignment);
+
+        void Lane(string name, string[] args, string result, HostLaneKernel kernel)
+            => builder.RegisterFunction(HostFunction.Lanes(name, args.Select(T), T(result), kernel,
+                FunctionVolatility.Immutable, componentId: Component(name, args), crossCoreDeterministic: true));
+        static HostLaneException Fail(int row, string state, string message) => new(row, new SqlException(state, message));
+        Lane("lane_scale", ["i64", "i32"], "i64", (a, o) =>
+        {
+            for (var i = 0; i < a[0].Count; i++)
+            {
+                long x = a[0].Int64[i], y = a[1].Int32[i];
+                try { o.Int64[i] = checked(x * y); } catch (OverflowException) { throw Fail(i, SqlStates.NumericValueOutOfRange, "lane_scale out of range"); }
+            }
+        });
+        Lane("lane_ord", ["ord16"], "i16", (a, o) =>
+        {
+            for (var i = 0; i < a[0].Count; i++)
+            {
+                var v = a[0].Int16[i];
+                if (v == short.MinValue) throw Fail(i, SqlStates.NumericValueOutOfRange, "lane_ord out of range");
+                o.Int16[i] = (short)-v;
+            }
+        });
+        Lane("lane_flip", ["hex8"], "hex8", (a, o) =>
+        {
+            var s = a[0].Stride;
+            for (var i = 0; i < a[0].Bytes.Length; i += s)
+                for (var k = 0; k < s; k++) o.Bytes[i + k] = a[0].Bytes[i + s - 1 - k];
+        });
+        Lane("lane_tag", ["label", "bool"], "label", (a, o) =>
+        {
+            for (var i = 0; i < a[0].Count; i++)
+            {
+                var upper = a[1].Bool[i]; var t = a[0].Row(i).ToArray();
+                for (var k = 0; k < t.Length; k++)
+                    if (upper && t[k] is >= (byte)'a' and <= (byte)'z') t[k] -= 'a' - 'A';
+                    else if (!upper && t[k] is >= (byte)'A' and <= (byte)'Z') t[k] += 'a' - 'A';
+                o.Var[i] = t;
+            }
+        });
+        Lane("lane_flag_not", ["flag"], "flag", (a, o) => { for (var i = 0; i < a[0].Count; i++) o.Bool[i] = !a[0].Bool[i]; });
+        Lane("lane_ratio", ["f32", "f64"], "f64", (a, o) =>
+        {
+            for (var i = 0; i < a[0].Count; i++)
+            {
+                var b = a[1].Float64[i];
+                if (b == 0) throw Fail(i, SqlStates.DivisionByZero, "division by zero");
+                o.Float64[i] = a[0].Float32[i] / b;
+            }
+        });
+
+        SqlValue OrdStep(SqlValue state, IReadOnlyList<SqlValue> args)
+        {
+            var x = state.HostInteger!.Value; var y = args[0].HostInteger!.Value;
+            try { return ord64.IntValue(checked(x + y)); }
+            catch (OverflowException) { throw new SqlException(SqlStates.NumericValueOutOfRange, "ord64 out of range"); }
+        }
+        HostAggregate Row(string name, string[] args, string state, string result, HostAggregateStep step, SqlValue? initial = null,
+            HostAggregateFinal? final = null, bool orderDependent = false)
+            => new(name, args.Select(T), T(state), T(result), step)
+            { ComponentId = Component(name, args), Initial = initial, Final = final, OrderDependent = orderDependent };
+        HostAggregate LaneAggregate(string name, string[] args, string state, string result, HostAggregateLaneStep step, SqlValue? initial = null)
+            => HostAggregate.Lanes(name, args.Select(T), T(state), T(result), step, Component(name, args), initial);
+        builder.RegisterAggregate(Row("ord_sum", ["ord64"], "ord64", "ord64", OrdStep));
+        builder.RegisterAggregate(Row("sum", ["ord32"], "ord64", "ord64", OrdStep, ord64.IntValue(0)));
+        builder.RegisterAggregate(LaneAggregate("lane_sumsq", ["i64"], "i64", "i64", (state, a) =>
+        {
+            var acc = state.AsInteger();
+            for (var i = 0; i < a[0].Count; i++)
+            {
+                var v = a[0].Int64[i];
+                try { acc = checked(acc + checked(v * v)); }
+                catch (OverflowException) { throw Fail(i, SqlStates.NumericValueOutOfRange, "lane_sumsq out of range"); }
+            }
+            return SqlValue.Integer(acc);
+        }, SqlValue.Integer(0)));
+        builder.RegisterAggregate(LaneAggregate("hex_xor", ["hex8"], "hex8", "hex8", (state, a) =>
+        {
+            var acc = state.HostBody!.ToArray(); var n = a[0].Stride;
+            for (var i = 0; i < a[0].Bytes.Length; i += n)
+                for (var k = 0; k < n; k++) acc[k] ^= a[0].Bytes[i + k];
+            return hex8.Value(acc);
+        }));
+        builder.RegisterAggregate(Row("label_join", ["label"], "label", "text", (state, a) =>
+        {
+            var acc = state.HostBody!.ToList();
+            if (acc.Count > 0) acc.Add((byte)',');
+            acc.AddRange(a[0].HostBody!);
+            return label.Value(acc.ToArray());
+        }, label.Value([]), state => SqlValue.Text("[" + Encoding.UTF8.GetString(state.HostBody!) + "]"), orderDependent: true));
+        builder.RegisterAggregate(Row("sum_until_neg", ["i64"], "i64", "i64", (state, a) =>
+        {
+            var v = a[0].AsInteger();
+            if (v < 0) return SqlValue.Null(SqlType.I64);
+            try { return SqlValue.Integer(checked(state.AsInteger() + v)); }
+            catch (OverflowException) { throw new SqlException(SqlStates.NumericValueOutOfRange, "sum_until_neg out of range"); }
+        }, SqlValue.Integer(0)));
+        return builder;
+    }
+
+    private static long OrdInput(string text)
+    {
+        if (!text.StartsWith('#')) throw new InputError();
+        var rest = text[1..]; var digits = rest.StartsWith('-') ? rest[1..] : rest;
+        if (digits.Length == 0 || digits.Any(c => c is < '0' or > '9')) throw new InputError();
+        return long.TryParse(rest, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n) ? n : throw new InputError();
+    }
+    private static string OrdOutput(long value) => "#" + value.ToString(CultureInfo.InvariantCulture);
+    private static HostBytesInput HexInput(int n) => text =>
+    {
+        if (text.Length != 2 * n || text.Any(c => !Uri.IsHexDigit(c))) throw new InputError();
+        return Convert.FromHexString(text);
+    };
+    private static string HexOutput(byte[] body) => Convert.ToHexStringLower(body);
+    private static byte[] TextInput(string text) => Encoding.UTF8.GetBytes(text);
+    private static string TextOutput(byte[] body) => Encoding.UTF8.GetString(body);
+    private static byte[] IcaseKey(byte[] body) => body.Select(c => c is >= (byte)'A' and <= (byte)'Z' ? (byte)(c + ('a' - 'A')) : c).ToArray();
+    private static bool FlagInput(string text) => text switch { "yes" => true, "no" => false, _ => throw new InputError() };
+    private static byte[] TagInput(string text) => text.Any(c => c is < (char)0x20 or > (char)0x7E) ? throw new InputError() : Encoding.ASCII.GetBytes(text);
+    private static int OneModifier(IReadOnlyList<long> mods, long lo, long hi, string message)
+        => mods.Count != 1 || mods[0] < lo || mods[0] > hi ? throw new SqlException(SqlStates.InvalidParameterValue, message) : (int)mods[0];
+    private static int TagTypmodIn(IReadOnlyList<long> mods) => OneModifier(mods, 1, 255, "length for type tag must be between 1 and 255");
+    private static int BoundedTypmodIn(IReadOnlyList<long> mods) => OneModifier(mods, 1, 1000, "length for type bounded must be between 1 and 1000");
+    private static int Step64TypmodIn(IReadOnlyList<long> mods) => OneModifier(mods, 1, 1000000, "step for type step64 must be between 1 and 1000000");
+    private static int ScaledTypmodIn(IReadOnlyList<long> mods) => OneModifier(mods, 1, 18, "precision for type scaled must be between 1 and 18");
+    private static string ParenTypmodOut(int typmod) => "(" + typmod.ToString(CultureInfo.InvariantCulture) + ")";
+    private static byte[] TagApply(byte[] body, int n, bool explicitContext)
+    {
+        if (body.Length <= n) { var output = new byte[n]; body.CopyTo(output, 0); for (var i = body.Length; i < n; i++) output[i] = (byte)' '; return output; }
+        if (!explicitContext && body.Skip(n).Any(c => c != ' '))
+            throw new SqlException(SqlStates.StringDataRightTruncation, $"value too long for type tag({n})");
+        return body[..n];
+    }
+    private static long ScaledApply(long value, int p, bool explicitContext)
+    {
+        long limit = 1; for (var i = 0; i < p; i++) limit *= 10;
+        if (value <= -limit || value >= limit) throw new SqlException(SqlStates.NumericValueOutOfRange, $"value out of range for type scaled({p})");
+        return value;
+    }
+    private static byte[] BoundedApply(byte[] body, int n, bool explicitContext)
+    {
+        var text = Encoding.UTF8.GetString(body);
+        var runes = text.EnumerateRunes().ToArray();
+        if (runes.Length <= n) return body;
+        if (!explicitContext) throw new SqlException(SqlStates.StringDataRightTruncation, $"value too long for type bounded({n})");
+        return Encoding.UTF8.GetBytes(string.Concat(runes.Take(n).Select(r => r.ToString())));
+    }
+}

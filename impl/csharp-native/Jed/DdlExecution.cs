@@ -71,6 +71,12 @@ internal static partial class StatementExecution
     }
     internal static void Assignable(SqlType source, SqlType target)
     {
+        // host-types.md §5.2: an assignment-or-implicit registered cast stores into a host column.
+        if (source != target && source != SqlType.Unknown && (source.IsHost || target.IsHost))
+        {
+            if (HostRegistry.Find(source, target, HostCastContext.Assignment) is not null) return;
+            throw Errors.Type($"cannot assign {source.Name()} to {target.Name()}");
+        }
         if (source != target && source.Kind == SqlKind.Composite && target.Kind == SqlKind.Composite)
             throw new SqlException(SqlStates.CannotCoerce, "record value cannot be assigned to this composite type");
         if (source != target && source != SqlType.Unknown && !(source == SqlType.F32 && target == SqlType.F64) &&
@@ -253,7 +259,7 @@ internal static partial class StatementExecution
         {
             ValidateStoredExpression(definition.Expression!);
             var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(definition.Expression!, catalog, meter.Temporal), Columns(table)));
-            if (resolved.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("CHECK must be boolean");
+            if (!resolved.Type.IsBooleanContext()) throw Errors.Type("CHECK must be boolean");
         }
         var checks = (table.Checks ?? []).ToList(); var indexes = (table.Indexes ?? []).ToList(); var foreignKeys = (table.ForeignKeys ?? []).ToList(); var exclusions = (table.Exclusions ?? []).ToList();
         var names = ConstraintNames(table).ToHashSet(StringComparer.Ordinal);
@@ -319,7 +325,7 @@ internal static partial class StatementExecution
                     {
                         ValidateStoredExpression(predicate, immutable: true);
                         var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(predicate, catalog, meter.Temporal), Columns(table)));
-                        if (resolved.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("exclusion predicate must be boolean");
+                        if (!resolved.Type.IsBooleanContext()) throw Errors.Type("exclusion predicate must be boolean");
                         ValidateIndexDependencies(resolved); dependencies.Add(resolved);
                     }
                     var backing = PinIndexDependencies(new(name, ordinals.Select(ordinal => new CatalogIndexKey(ordinal)).ToArray(), Kind: exclusion.Method == "gist" ? (byte)2 : (byte)0, Predicate: exclusion.PredicateText), dependencies, meter);

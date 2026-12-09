@@ -20,7 +20,7 @@ types = TomlRB.load_file(File.join(spec, "types/scalars.toml")).fetch("type")
 selected = types
 facts = selected.map do |t|
   aliases = ([t.fetch("id")] + t.fetch("aliases")).map { |a| quote.call(a) }.join(", ")
-  "        new(SqlType.#{pascal.call(t.fetch('id'))}, #{quote.call(t.fetch('id'))}, #{quote.call(t.fetch('family'))}, #{t.fetch('min', 0)}L, #{t.fetch('max', 0)}L, #{t.fetch('rank', 0)}, [#{aliases}]),"
+  "        new(SqlType.#{pascal.call(t.fetch('id'))}, #{quote.call(t.fetch('id'))}, #{quote.call(t.fetch('family'))}, #{t.fetch('min', 0)}L, #{t.fetch('max', 0)}L, #{t.fetch('rank', 0)}, [#{aliases}], '#{t.fetch('category', 'U')}', #{t.fetch('preferred', false)}),"
 end
 ids = selected.map { |t| t.fetch("id") }
 known_names = types.flat_map { |t| [t.fetch("id"), *t.fetch("aliases")] }.uniq.map { |name| quote.call(name) }.join(", ")
@@ -28,6 +28,8 @@ casts = TomlRB.load_file(File.join(spec, "types/casts.toml")).fetch("cast").sele
 pairs = casts.map { |c| "        (SqlType.#{pascal.call(c.fetch('from'))}, SqlType.#{pascal.call(c.fetch('to'))})," }
 functions = TomlRB.load_file(File.join(spec, "functions/catalog.toml")).fetch("operator").select { |o| o.fetch("kind") == "function" }
 array = ->(values) { "[#{values.map { |v| quote.call(v) }.join(', ')}]" }
+overloadable = TomlRB.load_file(File.join(spec, "functions/catalog.toml")).fetch("overloadable_operators")
+hand_resolved = TomlRB.load_file(File.join(spec, "functions/catalog.toml")).fetch("hand_resolved_functions")
 function_facts = functions.map do |f|
   "        new(#{quote.call(f.fetch('name'))}, #{array.call(f.fetch('arg_families'))}, #{quote.call(f.fetch('result'))}, #{quote.call(f.fetch('null'))}, #{f.fetch('cost', 1)}, #{f.fetch('variadic', false)}, #{array.call(f.fetch('arg_names', []))}, #{array.call(f.fetch('arg_defaults', []))}, #{quote.call(f.fetch('volatility', 'immutable'))}),"
 end
@@ -40,7 +42,7 @@ qualifier_rows = datetime.fetch("interval_qualifier").map { |entry| "        (#{
 datetime_tables << "    internal static readonly (byte Code, string Name, string Least, bool MinuteSecond)[] Qualifiers =\n    [\n#{qualifier_rows.join("\n")}\n    ];"
 outputs = {
   "DatetimeUnits.g.cs" => header + "internal static class DatetimeUnits\n{\n    internal const int TokenMaxLength = #{datetime.fetch('token_max_len')};\n#{datetime_tables.join("\n")}\n}\n",
-  "FunctionCatalog.g.cs" => header + "internal static class FunctionCatalog\n{\n    internal static readonly FunctionFact[] Facts =\n    [\n#{function_facts.join("\n")}\n    ];\n}\n",
+  "FunctionCatalog.g.cs" => header + "internal static class FunctionCatalog\n{\n    internal static readonly string[] OverloadableOperators = #{array.call(overloadable)};\n    internal static readonly string[] HandResolved = #{array.call(hand_resolved)};\n    internal static readonly FunctionFact[] Facts =\n    [\n#{function_facts.join("\n")}\n    ];\n}\n",
   "CastCatalog.g.cs" => header + "internal static class CastCatalog\n{\n    internal static readonly (SqlType, SqlType)[] Pairs =\n    [\n#{pairs.join("\n")}\n    ];\n}\n",
   "Costs.g.cs" => header + "internal static class Costs\n{\n#{costs.join("\n")}\n}\n",
   "SqlStates.g.cs" => header + "public static class SqlStates\n{\n#{states.join("\n")}\n}\n",

@@ -5,6 +5,12 @@ internal static class OpenValue
     internal static SqlType Common(SqlType left, SqlType right)
     {
         if (left == right) return left;
+        // host-types.md §5.3: arrays of host types unify by their elements' implicit casts.
+        if (left.Kind == SqlKind.Array && right.Kind == SqlKind.Array && (left.Element!.IsHost || right.Element!.IsHost))
+        {
+            try { return SqlType.Array(Resolve.Common(left.Element!, right.Element!)); }
+            catch (SqlException) { throw new SqlException(SqlStates.CannotCoerce, $"could not convert type {right.Name()} to {left.Name()}"); }
+        }
         if (left.Kind == SqlKind.Array && right.Kind == SqlKind.Array && left.Element!.IsInteger() && right.Element!.IsInteger()) return SqlType.Array(Resolve.Common(left.Element!, right.Element!));
         if (left.Kind == SqlKind.Composite && right.Kind == SqlKind.Composite && left.Identity == "record" && right.Identity == "record" && left.Fields.Count == right.Fields.Count)
             return SqlType.Record(left.Fields.Select((field, index) => new SqlField(field.Name, Resolve.Common(field.Type, right.Fields[index].Type))));
@@ -18,6 +24,7 @@ internal static class OpenValue
         {
             if (from.Element!.Kind is SqlKind.Composite or SqlKind.Range or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath || to.Element!.Kind is SqlKind.Composite or SqlKind.Range or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath)
                 throw Errors.Unsupported("container element array cast");
+            if (from.Element!.IsHost || to.Element!.IsHost) return Resolve.CanCast(from.Element!, to.Element!);
             return CastCatalog.Pairs.Contains((from.Element!, to.Element!));
         }
         if (from.Kind == SqlKind.Composite && to.Kind == SqlKind.Composite) throw new SqlException(SqlStates.CannotCoerce, "composite cast requires a row constructor");

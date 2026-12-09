@@ -57,7 +57,7 @@ internal static partial class StatementExecution
             {
                 var expression = StoredExpression(predicate); ValidateStoredExpression(expression, immutable: true);
                 var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(expression, pending.Catalog, meter.Temporal), Columns(table)));
-                if (resolved.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("index predicate requires boolean");
+                if (!resolved.Type.IsBooleanContext()) throw Errors.Type("index predicate requires boolean");
                 ValidateIndexDependencies(resolved); PinExpressionCollations(pending, resolved, meter); dependencies.Add(resolved);
             }
             var old = database.IndexTree(index, pending, pending.Before);

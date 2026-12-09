@@ -6,7 +6,9 @@ internal sealed record GroupPlan(Resolved[] Keys, AggregatePlan[] Aggregates, Re
 internal static class AggregateResolve
 {
     internal static bool IsAggregate(Expression expression) => expression.Window is null && (expression.Op == "ordered_aggregate" || expression.Op is "call" or "call_distinct" &&
-        (AggregateMoments.Single(expression.Text) || AggregateMoments.Pair(expression.Text) || AggregateJson.IsJson(expression.Text) || expression.Text is "count" or "sum" or "avg" or "min" or "max" or "bool_and" or "bool_or" or "every" or "array_agg" or "string_agg" or "bit_and" or "bit_or" or "bit_xor"));
+        (IsBuiltinPlainAggregate(expression.Text) || expression.Context?.Environment?.Aggregates.Any(aggregate => aggregate.Name == expression.Text) == true));
+    internal static bool IsBuiltinPlainAggregate(string name) => AggregateMoments.Single(name) || AggregateMoments.Pair(name) || AggregateJson.IsJson(name)
+        || name is "count" or "sum" or "avg" or "min" or "max" or "bool_and" or "bool_or" or "every" or "array_agg" or "string_agg" or "bit_and" or "bit_or" or "bit_xor";
     private static bool Contains(Expression expression) => IsAggregate(expression) || expression.Op == "call" && expression.Text == "grouping" || expression.Args.Any(Contains) || expression.Window is { } window && (window.Partition.Any(Contains) || window.Order.Any(key => Contains(key.Expression)));
     internal static (SelectSyntax Syntax, GroupPlan? Plan) Prepare(SelectSyntax syntax, BoundColumn[] columns)
     {
@@ -126,7 +128,7 @@ internal static class AggregateResolve
                         if (direct[0].Type.Kind == SqlKind.Array) resultType = SqlType.Array(resultType);
                     }
                     var orderedFilter = expression.Predicate is null ? null : Resolve.Expr(expression.Predicate);
-                    if (orderedFilter is not null && orderedFilter.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("aggregate FILTER requires boolean");
+                    if (orderedFilter is not null && !orderedFilter.Type.IsBooleanContext()) throw Errors.Type("aggregate FILTER requires boolean");
                     var orderedSlot = keys.Length + groupingCalls.Count + aggregates.Count;
                     var orderedCollation = CollationRules.Collatable(resultType) ? within[0].Expression.Collation : null;
                     aggregates.Add(new(orderedName, null, resultType, false, orderedFilter, WithinOrder: within, Direct: direct, Collation: orderedCollation));
@@ -174,7 +176,7 @@ internal static class AggregateResolve
                     _ => type
                 };
                 var filter = expression.Predicate is null ? null : Resolve.Expr(expression.Predicate);
-                if (filter is not null && filter.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("aggregate FILTER requires boolean");
+                if (filter is not null && !filter.Type.IsBooleanContext()) throw Errors.Type("aggregate FILTER requires boolean");
                 var localColumn = false; var outerColumn = false;
                 void References(Resolved node)
                 {
@@ -216,7 +218,7 @@ internal static class AggregateResolve
         }
         var items = syntax.Items.Select(item => item with { Expression = Rewrite(item.Expression) }).ToArray();
         var having = syntax.Having is null ? null : PredicatePlan.Order(ConstantFold.Fold(Resolve.Expr(Rewrite(Resolve.Bind(syntax.Having, columns)))));
-        if (having is not null && having.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("HAVING requires boolean");
+        if (having is not null && !having.Type.IsBooleanContext()) throw Errors.Type("HAVING requires boolean");
         var order = (syntax.Order ?? []).Select(item =>
         {
             // A computed output used as an ORDER key is independently resolved;

@@ -110,6 +110,26 @@ public readonly partial struct SqlValue
     }
     public static SqlValue Bytes(ReadOnlySpan<byte> value) => new(SqlType.Bytea, true, payload: value.ToArray());
     internal static SqlValue OwnedBytes(byte[] value, SqlType? type = null) => new(type ?? SqlType.Bytea, true, payload: value);
+    // host-types.md §3: a host value of an integer or bool class keeps its lane value inline.
+    internal static SqlValue HostInline(SqlType type, long value) => new(type, true, value);
+    // A value built in another class's form than its type's (a kernel's result, checked at entry).
+    internal static SqlValue HostMisbuilt(SqlType type, HostMisbuiltForm form) => new(type, true, payload: form);
+    internal HostMisbuiltForm? Misbuilt => payload as HostMisbuiltForm;
+    internal long RawInteger => integer;
+    /// <summary>A host value of a varbytes or bytes(n) type, built by type name (host-types.md §3).</summary>
+    public static SqlValue Host(string typeName, byte[] body) => HostType.NameOnlyType(typeName).Value(body);
+    /// <summary>A host value of an integer-class type, built by type name.</summary>
+    public static SqlValue HostInt(string typeName, long value) => HostType.NameOnlyType(typeName).IntValue(value);
+    /// <summary>A host value of a bool-class type, built by type name.</summary>
+    public static SqlValue HostBool(string typeName, bool value) => HostType.NameOnlyType(typeName).BoolValue(value);
+    /// <summary>The host type's name, or empty for a built-in value.</summary>
+    public string HostTypeName => type?.Host is { } host ? host.Name : "";
+    /// <summary>A varbytes or bytes(n) host value's body.</summary>
+    public byte[]? HostBody => type?.Host is { Class.IsBytes: true } && payload is byte[] body ? body : null;
+    /// <summary>An integer-class host value's lane value.</summary>
+    public long? HostInteger => type?.Host is { Class.IsInteger: true } && !IsNull && payload is null ? integer : null;
+    /// <summary>A bool-class host value's lane value.</summary>
+    public bool? HostBoolean => type?.Host is { Class.Kind: HostClassKind.Bool } && !IsNull && payload is null ? integer != 0 : null;
     public ExactDecimal AsDecimal()
     {
         RequireValue();
@@ -166,7 +186,7 @@ public readonly partial struct SqlValue
         if (IsDeferred) throw new InvalidOperationException("deferred SQL value must be resolved before access");
         if (IsNull) throw new SqlException(SqlStates.NullValueNotAllowed, "cannot read SQL NULL as a nonnullable value");
     }
-    public override string ToString() => IsNull ? "NULL" : Type.Kind switch
+    public override string ToString() => IsNull ? "NULL" : Type.Host is not null ? HostValues.Output(this) : Type.Kind switch
     {
         SqlKind.Boolean => integer == 0 ? "false" : "true",
         SqlKind.Text or SqlKind.Bpchar or SqlKind.Json => (string)payload!,

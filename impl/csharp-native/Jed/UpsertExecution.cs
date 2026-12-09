@@ -137,7 +137,7 @@ internal static partial class StatementExecution
             }
         }
         var filter = conflict.Filter is null ? null : ConstantFold.Fold(Resolve.Expr(binder.Bind(conflict.Filter)));
-        if (filter is not null && filter.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("conflict WHERE requires boolean");
+        if (filter is not null && !filter.Type.IsBooleanContext()) throw Errors.Type("conflict WHERE requires boolean");
         var returnTable = insert.Alias is { } alias ? table with { Name = alias } : table;
         var returnBinder = new SubqueryBinder(insert.ViewBinding?.Returning ?? ReturningColumns(returnTable, insert.ReturningAliases), database, pending.Before, readState, readState.Catalog, meter, token, context?.Scope);
         var returning = Returning(returnTable, insert.Returning, pending.Catalog, meter, returnBinder, insert.ReturningAliases);

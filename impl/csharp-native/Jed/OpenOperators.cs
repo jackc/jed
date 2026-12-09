@@ -39,7 +39,10 @@ internal static class OpenOperators
     }
     internal static Resolved Quantified(Expression expression)
     {
+        static bool BareElements(Expression value) => value.Op == "array" && value.Args.Length != 0 && value.Args.All(element => element.Op is "text" or "null" || BareElements(element)) && value.Args.Any(element => element.Op != "null");
         var hint = expression.Args[1].Parameter is not null || expression.Args[1].Op == "text" ? Resolve.Expr(expression.Args[0]).Type : SqlType.Unknown;
+        // types.md §5: the bare string elements of an ARRAY[…] beside a string-read type take that type.
+        if (hint == SqlType.Unknown && BareElements(expression.Args[1]) && Resolve.Expr(expression.Args[0]).Type is var left && Resolve.AdaptsBareLiteral(left)) hint = left;
         var array = Resolve.Expr(expression.Args[1], hint == SqlType.Unknown ? SqlType.Unknown : SqlType.Array(hint));
         if (array.Type.Kind != SqlKind.Array) throw new SqlException("42809", "ANY/ALL requires an array");
         var operand = Resolve.Expr(expression.Args[0], array.Type.Element);

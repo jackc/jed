@@ -8,7 +8,8 @@ internal static class HostFunctionResolve
             function.Name == expression.Text && function.Arguments.Count == expression.Args.Length).ToArray() ?? [];
         if (functions.Length == 0 || expression.Args.Any(argument => argument.Op is "named" or "variadic")) return builtin(expression);
         var operands = expression.Args.Select(argument => Resolve.Expr(argument)).ToArray();
-        if (operands.Any(argument => argument.Type == SqlType.Unknown)) return builtin(expression);
+        if (operands.Any(argument => argument.Type == SqlType.Unknown) || expression.Args.Any(argument => argument.Op == "text" && functions.Any(function => function.Arguments.Any(type => type.IsHost))))
+            return UnknownArguments(expression, functions, builtin);
         Resolved? native = null; SqlException? nativeError = null;
         try { native = builtin(expression); }
         catch (SqlException error) when (error.SqlState is SqlStates.UndefinedFunction or SqlStates.DatatypeMismatch) { nativeError = error; }
@@ -37,13 +38,61 @@ internal static class HostFunctionResolve
             var target = chosen.Arguments[i];
             if (expression.Args[i].Op is "integer" or "decimal" && target != SqlType.Decimal)
                 operands[i] = Resolve.Expr(expression.Args[i], target);
-            else if (operands[i].Type != target) operands[i] = new("promote", target, default, [operands[i]]);
+            else if (operands[i].Type != target) operands[i] = HostRegistry.Find(operands[i].Type, target, HostCastContext.Implicit) is { } cast ? HostCasts.Node(cast, operands[i]) : new("promote", target, default, [operands[i]]);
         }
         return new("host", chosen.Result, default, operands, chosen.Name, HostFunction: chosen);
     }
-    private static int? Coercion(Expression syntax, Resolved value, SqlType target)
+    // host-types.md §6.2, functions.md §9.1: unknown arguments (a bare string literal, NULL, an
+    // untyped $N) fill any slot; several host candidates narrow by category, then preference.
+    private static Resolved UnknownArguments(Expression expression, HostFunction[] functions, Func<Expression, Resolved> builtin)
+    {
+        static bool IsUnknown(Expression argument) => argument.Op is "text" or "null" or "parameter";
+        SqlException? nativeError = null;
+        try { return builtin(expression); }
+        catch (SqlException error) when (error.SqlState is SqlStates.UndefinedFunction or SqlStates.DatatypeMismatch) { nativeError = error; }
+        var raw = expression.Args.Select(argument => IsUnknown(argument) ? null : Resolve.Expr(argument)).ToArray();
+        var scored = new List<(HostFunction Function, int Score)>();
+        foreach (var function in functions)
+        {
+            var score = 0;
+            for (var i = 0; i < raw.Length && score < int.MaxValue; i++)
+            {
+                if (raw[i] is null) continue;
+                var cost = raw[i]!.Type == function.Arguments[i] ? 0 : HostRegistry.Find(raw[i]!.Type, function.Arguments[i], HostCastContext.Implicit) is not null ? 10
+                    : raw[i]!.Type.IsHost || function.Arguments[i].IsHost ? null : Coercion(expression.Args[i], raw[i]!, function.Arguments[i]);
+                score = cost is null ? int.MaxValue : score + cost.Value;
+            }
+            if (score < int.MaxValue) scored.Add((function, score));
+        }
+        if (scored.Count == 0) throw nativeError!;
+        var best = scored.Min(item => item.Score);
+        var winners = scored.Where(item => item.Score == best).Select(item => item.Function).ToList();
+        for (var position = 0; position < raw.Length && winners.Count > 1; position++)
+        {
+            if (raw[position] is not null) continue;
+            var categories = winners.Select(function => SqlTypes.Fact(function.Arguments[position]).Category).Distinct().ToArray();
+            var category = categories.Contains('S') ? 'S' : categories.Length == 1 ? categories[0]
+                : throw new SqlException(SqlStates.AmbiguousFunction, $"function {expression.Text} is not unique");
+            winners = winners.Where(function => SqlTypes.Fact(function.Arguments[position]).Category == category).ToList();
+            if (winners.Any(function => SqlTypes.Fact(function.Arguments[position]).Preferred))
+                winners = winners.Where(function => SqlTypes.Fact(function.Arguments[position]).Preferred).ToList();
+        }
+        if (winners.Count != 1) throw new SqlException(SqlStates.AmbiguousFunction, $"function {expression.Text} is not unique");
+        var chosen = winners[0];
+        var operands = new Resolved[raw.Length];
+        for (var i = 0; i < raw.Length; i++)
+        {
+            var target = chosen.Arguments[i];
+            operands[i] = raw[i] is null || expression.Args[i].Op is "integer" or "decimal" && target != SqlType.Decimal ? Resolve.Expr(expression.Args[i], target)
+                : raw[i]!.Type == target ? raw[i]! : HostRegistry.Find(raw[i]!.Type, target, HostCastContext.Implicit) is { } cast ? HostCasts.Node(cast, raw[i]!)
+                : new("promote", target, default, [raw[i]!]);
+        }
+        return new("host", chosen.Result, default, operands, chosen.Name, HostFunction: chosen);
+    }
+    internal static int? Coercion(Expression syntax, Resolved value, SqlType target)
     {
         if (value.Type == target) return 0;
+        if (value.Type.IsHost || target.IsHost) return HostRegistry.Find(value.Type, target, HostCastContext.Implicit) is not null ? 10 : null;
         var literal = syntax.Op == "integer" ? "integer_literal" : syntax.Op == "decimal" ? "decimal_literal" : null;
         var scores = ArgCoercionFacts.Rows.Where(row => row.To == target && (row.From == value.Type.Name() || row.From == literal)).Select(row => row.Cost).ToArray();
         if (scores.Length == 0) return null;

@@ -450,7 +450,7 @@ internal sealed partial class Parser
             {
                 "or" => 10, "and" => 20,
                 "~" or "~*" or "!~" or "!~*" => 40,
-                "=" or "<>" or "!=" or "<" or "<=" or ">" or ">=" or "@>" or "<@" or "&&" or "-|-" or "<<" or ">>" or "&<" or "&>" or "?" or "?|" or "?&" or "@?" or "@@" => 40,
+                "=" or "<>" or "!=" or "<" or "<=" or ">" or ">=" or "@>" or "<@" or "&&" or "-|-" or "<<" or ">>" or "<<=" or ">>=" or "&<" or "&>" or "?" or "?|" or "?&" or "@?" or "@@" => 40,
                 "->" or "->>" or "#>" or "#>>" or "#-" => 45,
                 "||" => 45, "+" or "-" => 50, "*" or "/" or "%" => 60, "^" => 65,
                 _ => -1

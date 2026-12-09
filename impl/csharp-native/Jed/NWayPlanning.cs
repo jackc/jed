@@ -87,7 +87,7 @@ internal static class NWayPlanning
                 merged.Add(new(name, common, Projection: projection));
             }
             outputColumns = precedingColumns.Concat(merged).Concat(visible.Select(column => column with { Hidden = column.Hidden || usingNames.Contains(column.Name, StringComparer.Ordinal) })).ToArray();
-            if (authored is not null && authored.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("JOIN ON requires boolean");
+            if (authored is not null && !authored.Type.IsBooleanContext()) throw Errors.Type("JOIN ON requires boolean");
             if (authored is not null && ContainsOuter(authored)) return null;
             var dependencies = (authored is null ? Enumerable.Empty<int>() : PredicatePlan.Slots(authored).Select(Source)).Append(i + 1).Distinct().ToArray();
             var residual = new List<Resolved>();

@@ -36,6 +36,16 @@ public sealed class HostFunction
         FunctionVolatility volatility = FunctionVolatility.Volatile, long cost = 1, string? componentId = null, uint? semanticVersion = null, bool crossCoreDeterministic = false)
         => new(name, arguments, result, kernel, true)
         { Volatility = volatility, Cost = cost, ComponentId = componentId, SemanticVersion = semanticVersion, CrossCoreDeterministic = crossCoreDeterministic };
+    /// <summary>A function with a lane kernel only (extensibility.md §4.2.1 *Lane kernels*).</summary>
+    public static HostFunction Lanes(string name, IEnumerable<SqlType> arguments, SqlType result, HostLaneKernel kernel,
+        FunctionVolatility volatility = FunctionVolatility.Volatile, long cost = 1, string? componentId = null, uint? semanticVersion = null, bool crossCoreDeterministic = false)
+    {
+        var types = arguments.ToArray();
+        foreach (var type in types.Append(result))
+            if (!HostLanes.HasLane(type)) throw new SqlException(SqlStates.InvalidParameterValue, $"host function {name}: a lane kernel cannot take type {type.Name()}");
+        return new(name, types, result, HostLanes.Adapt(types, result, kernel), true)
+        { Volatility = volatility, Cost = cost, ComponentId = componentId, SemanticVersion = semanticVersion, CrossCoreDeterministic = crossCoreDeterministic };
+    }
     internal void Validate()
     {
         if (Name.Length == 0 || Name.Contains('\0') || Cost < 0 || !Enum.IsDefined(Volatility))

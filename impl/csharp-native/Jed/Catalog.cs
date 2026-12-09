@@ -116,7 +116,9 @@ internal sealed partial record Catalog(CatalogTable[] Tables, CatalogComposite[]
     // A domain name read as its erased base spec (no use recorded); null for any other name.
     internal TypeSpec? DomainSpec(string name) => FindDomain(name) is { } domain ? domain.Base with { Domain = null, Plan = null } : null;
     internal TypeSpec ParseType(string text) => SqlTypes.ParseSpec(text, NamedType, name => DomainSpec(name) ??
-        (AttachedMain?.FindDomain(name) is not null ? throw Errors.Unsupported("a domain in an attached database") : null));
+        (AttachedMain?.FindDomain(name) is not null ? throw Errors.Unsupported("a domain in an attached database") : null), FindHostType);
+    // host-types.md §2: a host type is found after the built-in types, before the database's own.
+    internal HostType? FindHostType(string name) => BoundEnvironment?.Hosts.Find(name);
     // A cast target: its spec plus the compiled domain check plan (domain.md §3, §4.6).
     internal TypeSpec CastType(string text, TemporalContext? context)
     {

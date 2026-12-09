@@ -241,7 +241,7 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                     var equal = new Resolved("=", SqlType.Boolean, default, [a, b]);
                     predicate = predicate is null ? equal : new("and", SqlType.Boolean, default, [predicate, equal]);
                 }
-                if (predicate is not null && predicate.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("JOIN ON requires boolean");
+                if (predicate is not null && !predicate.Type.IsBooleanContext()) throw Errors.Type("JOIN ON requires boolean");
                 var authoredPredicate = predicate;
                 if (predicate is not null)
                 {

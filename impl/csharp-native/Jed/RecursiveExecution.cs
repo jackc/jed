@@ -41,7 +41,9 @@ internal static class RecursiveExecution
         if (step.Columns.Length != workingColumns.Length) throw Errors.Syntax("recursive term has different column count");
         for (var i = 0; i < columns.Length; i++)
         {
-            if (Resolve.Common(columns[i].Type, step.Columns[i].Type) != columns[i].Type)
+            // recursive-cte.md §2: a bare string literal adapts to the anchor type, read once now.
+            if (step.Columns[i].Literal is { } literal && Resolve.AdaptsBareLiteral(columns[i].Type)) _ = Resolve.Cast(literal.Constant, columns[i].Type);
+            else if (Resolve.Common(columns[i].Type, step.Columns[i].Type) != columns[i].Type)
                 throw Errors.Type("recursive term widens its anchor column type");
             if (!set.All) Resolve.RequireOrderable(columns[i].Type);
             var common = CollationRules.Merge(new[] { columns[i].Collation, step.Columns[i].Collation })?.Implicit();

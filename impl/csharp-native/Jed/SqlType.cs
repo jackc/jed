@@ -21,6 +21,14 @@ public sealed record SqlType
     // enum.md §3: the label table of an enum type. Not part of type identity:
     // ADD VALUE rebinds the table without changing the type.
     internal EnumDefinition? EnumLabels { get; private init; }
+    // host-types.md §2: a host-registered type. Its Kind is its layout class's carrier (varbytes
+    // as bytea, int* as the integer of that width, bool as boolean, bytes(n) as uuid's fixed
+    // bytes), so every byte rule follows the class; its Identity is its name.
+    internal HostType? Host { get; private init; }
+    internal static SqlType HostOf(HostType host) => new(host.Class.Carrier, identity: host.Name) { Host = host };
+    // A WHERE / CHECK / ON / logical operand: boolean or unknown, never a bool-class host type.
+    internal bool IsBooleanContext() => Kind is SqlKind.Boolean or SqlKind.Unknown && Host is null;
+    internal bool IsHost => Host is not null;
     private SqlType(SqlKind kind, SqlType? element = null, string? identity = null, IEnumerable<SqlField>? fields = null)
     {
         Kind = kind; Element = element; Identity = identity; Fields = System.Array.AsReadOnly(fields?.ToArray() ?? []);
@@ -80,10 +88,12 @@ public sealed record SqlType
     public override string ToString() => this.Name();
 }
 
-internal sealed record ScalarFact(SqlType Type, string Name, string Family, long Min, long Max, int Rank, string[] Aliases);
+internal sealed record ScalarFact(SqlType Type, string Name, string Family, long Min, long Max, int Rank, string[] Aliases, char Category = 'U', bool Preferred = false);
 internal sealed record RangeFact(string Name, SqlType Element, string[] Aliases, bool Discrete);
 internal sealed record TypeSpec(SqlType Type, int? Precision = null, int? Scale = null, int? Length = null, byte IntervalFields = 0)
 {
+    // host-types.md §2.5: a host type's typmod (what typmod_in returned), on the type or its array element.
+    internal int? Typmod { get; init; }
     internal DomainUse? Domain { get; init; }
     // A cast target's compiled domain check plan (domain.md §3), bound with the catalog.
     internal DomainPlan? Plan { get; init; }
@@ -96,6 +106,7 @@ public static class SqlTypes
         SqlKind.Unknown => "unknown",
         SqlKind.Array => type.Element!.Name() + "[]",
         SqlKind.Range or SqlKind.Composite or SqlKind.Enum => type.Identity!,
+        _ when type.Host is not null => type.Identity!,
         _ => Fact(type).Name
     };
     // Derive the hot lookup from the canonical catalog once. Value construction
@@ -107,13 +118,18 @@ public static class SqlTypes
         foreach (var fact in ScalarCatalog.Facts) facts[(int)fact.Type.Kind] = fact;
         return facts;
     }
-    internal static ScalarFact Fact(SqlType type) => ScalarFacts[(int)type.Kind] ?? throw new InvalidOperationException("type has no scalar fact");
+    internal static ScalarFact Fact(SqlType type) => type.Host is { } host ? HostFact(type, host)
+        : ScalarFacts[(int)type.Kind] ?? throw new InvalidOperationException("type has no scalar fact");
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<HostType, ScalarFact> HostFacts = new();
+    // A host type is a family of its own (its name: no built-in family shares a host type's name).
+    private static ScalarFact HostFact(SqlType type, HostType host) => HostFacts.GetValue(host, h =>
+        new(type, h.Name, h.Name, h.Class.Range.Min, h.Class.Range.Max, 0, [], h.Category, h.IsPreferred));
 
-    internal static bool IsInteger(this SqlType type) => type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64;
+    internal static bool IsInteger(this SqlType type) => type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 && type.Host is null;
     internal static bool IsFloat(this SqlType type) => type.Kind is SqlKind.F32 or SqlKind.F64;
     internal static bool IsNumeric(this SqlType type) => type.IsInteger() || type.IsFloat() || type == SqlType.Decimal;
     internal static SqlType Parse(string name, Func<string, SqlType?>? namedType = null, Func<string, TypeSpec?>? domain = null) => ParseSpec(name, namedType, domain).Type;
-    internal static TypeSpec ParseSpec(string name, Func<string, SqlType?>? namedType = null, Func<string, TypeSpec?>? domain = null)
+    internal static TypeSpec ParseSpec(string name, Func<string, SqlType?>? namedType = null, Func<string, TypeSpec?>? domain = null, Func<string, HostType?>? host = null)
     {
         if (name.StartsWith("interval", StringComparison.Ordinal) && name.EndsWith("[]", StringComparison.Ordinal))
         {
@@ -150,8 +166,9 @@ public static class SqlTypes
                 return elementDomain with { Type = SqlType.Array(elementDomain.Type), Domain = new(elementName, true), Plan = null };
             }
             // array.md §13: an element typmod rides the array's spec.
-            var element = ParseSpec(elementName, namedType, domain);
+            var element = ParseSpec(elementName, namedType, domain, host);
             if (element.Domain is not null || element.Type.Kind is SqlKind.Array) return new(SqlType.Array(element.Type));
+            if (element.Type.IsHost) return new(SqlType.Array(element.Type)) { Typmod = element.Typmod };
             if (elementOpen >= 0 && element.Type.Kind is SqlKind.Composite or SqlKind.Enum or SqlKind.Range) throw Errors.Unsupported("type modifier on this array element");
             return new(SqlType.Array(element.Type), element.Precision, element.Scale, element.Length, element.IntervalFields);
         }
@@ -164,6 +181,18 @@ public static class SqlTypes
             return new(SqlType.Range(range.Element));
         }
         var fact = ScalarCatalog.Facts.FirstOrDefault(f => f.Aliases.Contains(baseName, StringComparer.Ordinal));
+        if (fact is null && host?.Invoke(baseName) is { } hostType)
+        {
+            if (open < 0) return new(hostType.Type);
+            if (!hostType.HasTypmod) throw new SqlException(SqlStates.FeatureNotSupported, $"a type modifier is not supported for type {baseName}");
+            var parts = name[(open + 1)..^1].Split(',');
+            if (parts.Length > 2) throw Errors.Syntax("syntax error at or near \",\"");
+            var mods = new long[parts.Length];
+            for (var i = 0; i < parts.Length; i++)
+                if (!long.TryParse(parts[i].Trim(), System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out mods[i]))
+                    throw Errors.Syntax("syntax error in type modifier");
+            return new(hostType.Type) { Typmod = HostTypmods.In(hostType, mods) };
+        }
         if (fact is null)
         {
             if (domain?.Invoke(baseName) is { } domainBase)

@@ -25,6 +25,7 @@ internal static class HostFunctionExecution
     internal static SqlValue CheckResult(HostFunction function, SqlValue value)
     {
         if (value.IsNull) return SqlValue.Null(function.Result);
+        if (function.Result.Host is { } host) return HostValues.Check(host, value);
         if (function.Result.IsInteger() && value.Type.IsInteger()) return Resolve.Cast(value, function.Result);
         if (value.Type != function.Result) throw new SqlException(SqlStates.DataException, "host function returned the wrong type");
         return value;

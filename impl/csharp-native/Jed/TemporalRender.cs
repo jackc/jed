@@ -17,6 +17,7 @@ internal static class TemporalRender
     internal static string Value(SqlValue value, TemporalContext context, bool element = false)
     {
         if (value.IsNull) return "NULL";
+        if (value.Type.IsHost) return value.ToString();
         string Child(SqlValue field) => Value(field, context, true);
         return value.Type.Kind switch
         {

@@ -5,7 +5,7 @@ internal static partial class StatementExecution
     private sealed record IndexedRecord(StorageRecord Record, byte[] Prefix, bool HasNull);
     private static void Keyable(SqlType type)
     {
-        if (type.Kind is SqlKind.Unknown or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath)
+        if (type.Kind is SqlKind.Unknown or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath || type.Host is { IsNotComparable: true })
             throw Errors.Unsupported($"index key type {type.Name()}");
         if (type.Kind == SqlKind.Array)
         {
@@ -215,7 +215,7 @@ internal static partial class StatementExecution
         if (create.Predicate is { } predicate)
         {
             ValidateStoredExpression(predicate, immutable: true); var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(predicate, pending.Catalog, meter.Temporal), Columns(table)));
-            if (resolved.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("index predicate requires boolean");
+            if (!resolved.Type.IsBooleanContext()) throw Errors.Type("index predicate requires boolean");
             ValidateIndexDependencies(resolved); PinExpressionCollations(pending, resolved, meter); dependencies.Add(resolved);
         }
         if (create.Method != "btree") throw Errors.Unsupported($"index access method {create.Method}");
