@@ -63,13 +63,15 @@ func TestHostTypeRegistrationErrors(t *testing.T) {
 	if got := stateOf(b.RegisterType(blobType(0))); got != "42710" {
 		t.Errorf("duplicate type: got %s", got)
 	}
-	ident := func(a []jed.Value) (jed.Value, error) { return a[0], nil }
-	both := func(a []jed.Value) (jed.Value, error) { return jed.BoolValue(true), nil }
+	ident := func(_ *jed.HostContext, a []jed.Value) (jed.Value, error) { return a[0], nil }
+	both := func(_ *jed.HostContext, a []jed.Value) (jed.Value, error) { return jed.BoolValue(true), nil }
 	for _, f := range []*jed.HostFunction{
-		jed.NewHostFunction("blob_text", []string{"blob"}, "text", func(a []jed.Value) (jed.Value, error) { return jed.TextValue(string(a[0].HostBody())), nil }),
+		jed.NewHostFunction("blob_text", []string{"blob"}, "text", func(_ *jed.HostContext, a []jed.Value) (jed.Value, error) {
+			return jed.TextValue(string(a[0].HostBody())), nil
+		}),
 		jed.NewHostFunction("blob_id", []string{"blob"}, "blob", ident),
 		jed.NewHostFunction("blob_has", []string{"blob", "blob"}, "bool", both),
-		jed.NewHostFunction("blob_bad", []string{"blob"}, "blob", func(a []jed.Value) (jed.Value, error) { return jed.TextValue("x"), nil }),
+		jed.NewHostFunction("blob_bad", []string{"blob"}, "blob", func(_ *jed.HostContext, a []jed.Value) (jed.Value, error) { return jed.TextValue("x"), nil }),
 		jed.NewHostFunction("bytea_cat", []string{"bytea", "bytea"}, "bytea", ident),
 		jed.NewHostFunction("bytea_has", []string{"bytea", "bytea"}, "bool", both),
 		jed.NewHostFunction("i32_add", []string{"i32", "i32"}, "i32", ident),
@@ -631,7 +633,7 @@ func TestHostTypeCategory(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	toInt := func(args []jed.Value) (jed.Value, error) {
+	toInt := func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		n, err := strconv.ParseInt(string(args[0].HostBody()), 10, 64)
 		return jed.IntValue(n), err
 	}

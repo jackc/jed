@@ -199,7 +199,7 @@ func TestCallbackContextCanceledBeforeCommit(t *testing.T) {
 func TestScriptContextCancellationRollback(t *testing.T) {
 	for _, existing := range []bool{false, true} {
 		ctx, cancel := context.WithCancel(t.Context())
-		gate := NewHostFunction("cancel_script", []string{"i64"}, "i64", func(a []Value) (Value, error) {
+		gate := NewHostFunction("cancel_script", []string{"i64"}, "i64", func(_ *HostContext, a []Value) (Value, error) {
 			cancel()
 			return a[0], nil
 		})

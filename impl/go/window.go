@@ -839,7 +839,7 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 						}
 						// Snapshot the running accumulator for this peer group's frame [0, end) — the
 						// clone keeps the running acc going (deep-copied float buffer).
-						out, err := a.clone().finalize()
+						out, err := a.clone().finalize(meter)
 						if err != nil {
 							return err
 						}
@@ -927,7 +927,7 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 								return err
 							}
 							meter.Charge(costs.WindowResult)
-							out, err := a.finalize()
+							out, err := a.finalize(meter)
 							if err != nil {
 								return err
 							}
@@ -999,7 +999,7 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 								return err
 							}
 							meter.Charge(costs.WindowResult)
-							out, err := a.clone().finalize()
+							out, err := a.clone().finalize(meter)
 							if err != nil {
 								return err
 							}

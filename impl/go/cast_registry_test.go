@@ -90,7 +90,7 @@ func TestCastRegistryMatchesTheEngine(t *testing.T) {
 func TestCastRegistryHoldsRegisteredCasts(t *testing.T) {
 	t.Parallel()
 	b := NewEnvironmentBuilder()
-	if err := b.RegisterFunction(NewHostFunction("b2d", []string{"bool"}, "decimal", func(a []Value) (Value, error) { return DecimalValue(Decimal{}), nil })); err != nil {
+	if err := b.RegisterFunction(NewHostFunction("b2d", []string{"bool"}, "decimal", func(_ *HostContext, a []Value) (Value, error) { return DecimalValue(Decimal{}), nil })); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.RegisterCast("boolean", "numeric", "b2d", CastExplicit); err != nil {

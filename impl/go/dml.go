@@ -1834,7 +1834,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 		// RETURNING projection; storing the rows themselves stays unmetered. One meter keeps
 		// one ceiling over the whole statement.
 		meter.Charge(q.cost)
-		if err := applyHostStoreCasts(db.session.env.hosts, storeCasts, q.rows, meter); err != nil {
+		if err := applyHostStoreCasts(db, storeCasts, q.rows, meter); err != nil {
 			return outcome{}, err
 		}
 		affected, returned, err := db.runInsertRows(table, store, ins.DB, pk, checks, viewChecks, defaultExprs, stmtRng, provided, q.rows, cplan, retNodes, bound, ctx, meter)

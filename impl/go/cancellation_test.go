@@ -127,7 +127,7 @@ func TestCursorCancellationInFlight(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/prepared=%v/%s", handle, prepared, shape), func(t *testing.T) {
 					entered, release := make(chan struct{}), make(chan struct{})
 					var once sync.Once
-					gate := NewHostFunction("cancel_gate", []string{"i32"}, "i32", func(a []Value) (Value, error) {
+					gate := NewHostFunction("cancel_gate", []string{"i32"}, "i32", func(_ *HostContext, a []Value) (Value, error) {
 						once.Do(func() { close(entered); <-release })
 						return a[0], nil
 					})

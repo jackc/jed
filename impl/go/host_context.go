@@ -1,0 +1,302 @@
+package jed
+
+import (
+	"errors"
+	"math"
+)
+
+// The host kernel call context (spec/design/builtin-registration.md §3.2 item 1, D4;
+// extensibility.md §4.2.4): one HostContext is passed as the first parameter of every host kernel —
+// a host function's row, batch and lane kernels (and so a host operator's and a registered cast's),
+// and a host aggregate's row step, lane step and final. It reaches the inputs jed's own kernels
+// read: the statement's deterministic meter and scalar-byte allowance, the cancellation check, and,
+// gated by the registration's declared volatility, the session time zone, the call's input
+// collation, the transaction clock and the environment's random source. It offers no catalog access.
+//
+// A context lives in storage the evaluation already reuses — the batch-of-one call scratch of an
+// evalEnv, a prefetch slot, a value run, a host aggregate's accumulator — and is rebound before each
+// kernel call, so a call allocates nothing for it.
+
+// HostContext is the call context a host kernel receives as its first parameter. It meters the
+// kernel's own work against the statement's deterministic cost meter and scalar-byte allowance,
+// checks cancellation, and reads the session inputs the registration's volatility permits. A
+// HostContext is valid only during the call: the engine reuses it, so a kernel must not keep it.
+//
+// Every method that fails returns an error the kernel must return (a [LaneError]'s Err for a lane
+// kernel failing at a row), so the statement fails with it. A kernel that ignores such an error and
+// returns a result is still failed: the engine checks the context after the call.
+type HostContext struct {
+	meter *costMeter
+	db    *engine
+	rng   *stmtRng
+	// fn is the called host function, or agg the host aggregate (one is set): they name the
+	// registration in messages and give the session inputs it may read (level).
+	fn  *hostFuncEntry
+	agg *hostAggEntry
+	// coll is the call's input collation, recorded on the call node at resolve; nil for none.
+	coll *hostInputColl
+	// speculative marks a call the batch prefetch makes ahead of replay (extensibility.md §4.2.1):
+	// a charge, a reservation, a time-zone read (which charges) or a first transaction-clock read
+	// would happen at a different point than in the one-row evaluation, so it abandons the
+	// prefetch instead, and the engine calls the kernel row by row at replay.
+	speculative bool
+	abandoned   bool
+	// failed is the first error a method returned, which fails the call even when the kernel
+	// returns a result.
+	failed error
+}
+
+// The session-input levels of HostContext.level.
+const (
+	hostReadsNone uint8 = iota
+	hostReadsStable
+	hostReadsVolatile
+)
+
+// hostInputColl is a host call's input collation (PostgreSQL's fncollation, collation.md §1),
+// derived at resolve from the call's collatable arguments: a collation name, or indeterminate (two
+// implicit collations met), which is 42P22 when the kernel reads it.
+type hostInputColl struct {
+	name          string
+	indeterminate bool
+}
+
+// errHostSpeculation is what a speculative call's metering method returns: the engine discards the
+// prefetch, whatever the kernel does with it.
+var errHostSpeculation = errors.New("jed: a speculative host call used its context; it is replayed row by row")
+
+// readsFor is the session-input level a host function of volatility v may read.
+func readsFor(v Volatility) uint8 {
+	switch v {
+	case VolatilityStable:
+		return hostReadsStable
+	case VolatilityVolatile:
+		return hostReadsVolatile
+	}
+	return hostReadsNone
+}
+
+// bindFunc readies c for one call of host function f under meter m.
+func (c *HostContext) bindFunc(f *hostFuncEntry, db *engine, rng *stmtRng, m *costMeter, coll *hostInputColl, speculative bool) {
+	*c = HostContext{meter: m, db: db, rng: rng, fn: f, coll: coll, speculative: speculative}
+}
+
+// bindAgg readies c for one step or final call of host aggregate h under meter m. An aggregate
+// declares no volatility, so it reads no session input.
+func (c *HostContext) bindAgg(h *hostAggEntry, m *costMeter) {
+	*c = HostContext{meter: m, agg: h}
+}
+
+// level is the session inputs the registration may read: hostReadsNone (an immutable function,
+// and every aggregate, which declares no volatility), hostReadsStable (the time zone, the input
+// collation and the transaction clock) or hostReadsVolatile (the random source too).
+func (c *HostContext) level() uint8 {
+	if c.fn == nil {
+		return hostReadsNone
+	}
+	return readsFor(c.fn.volatility)
+}
+
+// who names the registration in messages ("host function f").
+func (c *HostContext) who() string {
+	switch {
+	case c.fn != nil:
+		return "host function " + c.fn.name
+	case c.agg != nil:
+		return "host aggregate " + c.agg.name
+	}
+	return "host kernel"
+}
+
+// fail records err as the call's failure and returns it. A failure in a speculative call abandons
+// it too: replay then calls the kernel row by row, and the error surfaces at its own row.
+func (c *HostContext) fail(err error) error {
+	if c.speculative {
+		c.abandoned = true
+	}
+	if c.failed == nil {
+		c.failed = err
+	}
+	return err
+}
+
+// abandon marks a speculative call abandoned (see speculative).
+func (c *HostContext) abandon() error {
+	c.abandoned = true
+	return errHostSpeculation
+}
+
+// unreported is the failure a one-row call raises although its kernel returned success: a context
+// method failed and the kernel did not return the error. nil otherwise, and for a speculative call,
+// whose abandonment its caller handles.
+func (c *HostContext) unreported() error {
+	if c.speculative {
+		return nil
+	}
+	return c.failed
+}
+
+// Charge adds units to the statement's deterministic cost meter and then checks the statement's
+// cost ceiling and the session's lifetime budget, as jed's own kernels charge their work: past a
+// ceiling it returns the meter's error (SQLSTATE 54P01 or 54P02). Charge as the work proceeds, so a
+// long call stops part-way. The units must be a deterministic function of the arguments, never of
+// time or memory addresses, so every core charges the same. A negative count fails with SQLSTATE
+// 22023.
+func (c *HostContext) Charge(units int64) error {
+	if units < 0 {
+		return c.fail(newError(InvalidParameterValue, c.who()+": a charge must be non-negative"))
+	}
+	if c.speculative {
+		return c.abandon()
+	}
+	if c.meter == nil {
+		return nil
+	}
+	c.meter.Charge(units)
+	if err := c.meter.Guard(); err != nil {
+		return c.fail(err)
+	}
+	return nil
+}
+
+// ReserveScalar reserves bytes against the statement's scalar allocation allowance (the session's
+// max_scalar_bytes), as jed's amplifying kernels reserve the size of a result before building it:
+// past the allowance it returns SQLSTATE 54P04. Reserve before allocating. A negative count fails
+// with SQLSTATE 22023.
+func (c *HostContext) ReserveScalar(bytes int64) error {
+	if bytes < 0 {
+		return c.fail(newError(InvalidParameterValue, c.who()+": a reservation must be non-negative"))
+	}
+	if c.speculative {
+		return c.abandon()
+	}
+	if c.meter == nil {
+		return nil
+	}
+	if err := c.meter.ReserveScalar(bytes); err != nil {
+		return c.fail(err)
+	}
+	return nil
+}
+
+// CheckCancel returns the statement's cancellation error (SQLSTATE 57014) once its context has been
+// canceled, else nil. Call it in long loops, as jed's own kernels do.
+func (c *HostContext) CheckCancel() error {
+	if c.meter == nil {
+		return nil
+	}
+	if err := c.meter.Poll(); err != nil {
+		return c.fail(err)
+	}
+	return nil
+}
+
+// needs refuses a session input the registration's volatility does not permit (SQLSTATE 38004).
+func (c *HostContext) needs(level uint8, input string) error {
+	if c.level() >= level {
+		return nil
+	}
+	decl := "STABLE or VOLATILE"
+	if level == hostReadsVolatile {
+		decl = "VOLATILE"
+	}
+	return c.fail(newError(ReadingSQLDataNotPermitted, c.who()+" reads "+input+", which only a "+decl+" registration may read"))
+}
+
+// TimeZoneOffset returns the session time zone's offset from UTC, in seconds east, at the instant
+// micros (microseconds since 1970-01-01 00:00:00 UTC, a timestamptz's value), as jed reads it to
+// render a timestamptz. It charges one timezone unit, as a built-in's session-zone lookup does. Only
+// a STABLE or VOLATILE function may read it: from any other registration it fails with SQLSTATE
+// 38004.
+func (c *HostContext) TimeZoneOffset(micros int64) (int32, error) {
+	if err := c.needs(hostReadsStable, "the session time zone"); err != nil {
+		return 0, err
+	}
+	if err := c.Charge(costs.Timezone); err != nil {
+		return 0, err
+	}
+	return offsetAtRef(c.db.session.timeZone, floorDiv(micros, 1_000_000)).Utoff, nil
+}
+
+// Collation returns the name of the call's input collation: the collation its collatable (text)
+// arguments derive, "C" when they derive none, and "" when no argument is collatable. Arguments of
+// two different implicit collations fail with SQLSTATE 42P22, as a comparison of them does. Only a
+// STABLE or VOLATILE function may read it: from any other registration it fails with SQLSTATE 38004.
+func (c *HostContext) Collation() (string, error) {
+	if err := c.needs(hostReadsStable, "the input collation"); err != nil {
+		return "", err
+	}
+	switch {
+	case c.coll == nil:
+		return "", nil
+	case c.coll.indeterminate:
+		return "", c.fail(newError(IndeterminateCollation,
+			"could not determine which collation to use for string comparison").hinted(hintIndeterminateCollation))
+	}
+	return c.coll.name, nil
+}
+
+// TransactionTime returns the transaction clock, in microseconds since 1970-01-01 00:00:00 UTC: the
+// instant now() returns, read from the environment's clock source once per transaction. Only a
+// STABLE or VOLATILE function may read it: from any other registration it fails with SQLSTATE 38004.
+func (c *HostContext) TransactionTime() (int64, error) {
+	if err := c.needs(hostReadsStable, "the transaction clock"); err != nil {
+		return 0, err
+	}
+	rng := c.rng
+	if rng == nil {
+		rng = c.db.session.statementRng()
+	}
+	if c.speculative && !rng.tx.resolved {
+		return 0, c.abandon()
+	}
+	return rng.transactionClockMicros(c.db.session.env), nil
+}
+
+// RandomFill fills buf from the environment's random source, the source uuidv4 draws from, so a
+// seeded source makes the call reproducible. Only a VOLATILE function may read it: from any other
+// registration it fails with SQLSTATE 38004.
+func (c *HostContext) RandomFill(buf []byte) error {
+	if err := c.needs(hostReadsVolatile, "the random source"); err != nil {
+		return err
+	}
+	if c.speculative {
+		return c.abandon()
+	}
+	if err := c.db.session.env.fill(buf); err != nil {
+		return c.fail(err)
+	}
+	return nil
+}
+
+// sizeCharge is a size-scaled function's argument charge (extensibility.md §9 design (b)): its
+// declared units per byte times the arguments' payload bytes (memory.md §3's payload, the measure
+// scalar_byte charges), saturating. A NULL argument has no payload.
+func (f *hostFuncEntry) sizeCharge(args []Value) int64 {
+	var bytes int64
+	for _, a := range args {
+		bytes = saturatingCostAdd(bytes, memPayloadBytes(a))
+	}
+	return saturatingCostMul(f.perByte, bytes)
+}
+
+// saturatingCostMul is a × b for non-negative a and b, saturating at the i64 maximum.
+func saturatingCostMul(a, b int64) int64 {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	if b > math.MaxInt64/a {
+		return math.MaxInt64
+	}
+	return a * b
+}
+
+// chargeSize charges a size-scaled function's argument charge for one call and guards (no-op for a
+// function without one).
+func (f *hostFuncEntry) chargeSize(m *costMeter, args []Value) error {
+	if f.perByte == 0 {
+		return nil
+	}
+	m.Charge(f.sizeCharge(args))
+	return m.Guard()
+}

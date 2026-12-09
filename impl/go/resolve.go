@@ -3164,7 +3164,12 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return nil, resolvedType{}, newError(WrongObjectType,
 				fmt.Sprintf("window function %s requires an OVER clause", e.FuncCall.Name))
 		}
-		return resolveFuncCall(s, e.FuncCall, ag, params)
+		r, t, err := resolveFuncCall(s, e.FuncCall, ag, params)
+		if err == nil {
+			// A host call's input collation (HostContext.Collation), from its arguments as written.
+			err = noteHostInputCollation(s, r, e.FuncCall.Args)
+		}
+		return r, t, err
 	case exprLiteral:
 		switch e.Literal.Kind {
 		case literalNull:

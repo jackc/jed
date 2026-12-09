@@ -504,6 +504,19 @@ name = "external_routine_exception"
 class = "external routine exception"
 template = "host function {name} raised {detail}"
 
+# 38004 reading_sql_data_not_permitted — a host kernel read a session input through its call
+# context that its registration's declared volatility does not permit (builtin-registration.md
+# §3.2 item 1, D4; extensibility.md §4.2.4): the session time zone, the input collation or the
+# transaction clock from an IMMUTABLE function or an aggregate, the random source from anything
+# but a VOLATILE function. PostgreSQL's code for a routine reading what its declared data access
+# forbids; raised at the read, so index admission and folding, which trust the declared
+# volatility, stay correct without trusting the kernel. The built-in surface never raises it.
+[[error]]
+code = "38004"
+name = "reading_sql_data_not_permitted"
+class = "external routine exception"
+template = "{detail}"
+
 # --- syntax error / access rule violation (class 42) ------------------------
 [[error]]
 code = "42601"

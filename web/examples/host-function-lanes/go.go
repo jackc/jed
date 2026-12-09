@@ -17,7 +17,7 @@ func main() {
 	// Value per row. A NULL argument never reaches it (the row's result is NULL).
 	err := builder.RegisterFunction(
 		jed.NewHostLaneFunction("line_total", []string{"i64", "i32"}, "i64",
-			func(args []jed.Lane, out *jed.LaneOut) error {
+			func(_ *jed.HostContext, args []jed.Lane, out *jed.LaneOut) error {
 				prices, qtys := args[0].Int64, args[1].Int32
 				for i, price := range prices {
 					total := price * int64(qtys[i])
@@ -41,7 +41,7 @@ func main() {
 	// row back to back, with Ends[i] where row i stops; a text result is one byte slice per row.
 	err = builder.RegisterFunction(
 		jed.NewHostLaneFunction("shout", []string{"text"}, "text",
-			func(args []jed.Lane, out *jed.LaneOut) error {
+			func(_ *jed.HostContext, args []jed.Lane, out *jed.LaneOut) error {
 				blob, start := args[0].Bytes, uint32(0)
 				for i, end := range args[0].Ends {
 					s := make([]byte, end-start)

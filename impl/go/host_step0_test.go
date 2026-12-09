@@ -30,15 +30,15 @@ func stepEnv(t *testing.T, funcs ...*HostFunction) *Environment {
 		}
 	}
 	all := append([]*HostFunction{
-		NewHostFunction("m2_num", []string{"money2"}, "numeric", func(a []Value) (Value, error) {
+		NewHostFunction("m2_num", []string{"money2"}, "numeric", func(_ *HostContext, a []Value) (Value, error) {
 			d, err := ParseDecimal(string(a[0].HostBody()))
 			return DecimalValue(d), err
 		}).WithVolatility(VolatilityImmutable),
 		// 1.5 seconds after the timestamp epoch, whatever the body.
-		NewHostFunction("m2_ts", []string{"money2"}, "timestamp", func(a []Value) (Value, error) {
+		NewHostFunction("m2_ts", []string{"money2"}, "timestamp", func(_ *HostContext, a []Value) (Value, error) {
 			return TimestampValue(1_500_000), nil
 		}).WithVolatility(VolatilityImmutable),
-		NewHostFunction("to_lo", []string{"up"}, "lo", func(a []Value) (Value, error) {
+		NewHostFunction("to_lo", []string{"up"}, "lo", func(_ *HostContext, a []Value) (Value, error) {
 			return HostValue("lo", []byte(strings.ToLower(string(a[0].HostBody())))), nil
 		}).WithVolatility(VolatilityImmutable),
 	}, funcs...)
@@ -104,7 +104,7 @@ func TestHostCastTypmod(t *testing.T) {
 
 // countingFn is h(i64) -> i64 = a + 1 with the given name and volatility, counting its kernel calls.
 func countingFn(name string, v Volatility, calls *atomic.Int64) *HostFunction {
-	return NewHostFunction(name, []string{"i64"}, "i64", func(a []Value) (Value, error) {
+	return NewHostFunction(name, []string{"i64"}, "i64", func(_ *HostContext, a []Value) (Value, error) {
 		calls.Add(1)
 		return IntValue(a[0].num + 1), nil
 	}).WithVolatility(v)

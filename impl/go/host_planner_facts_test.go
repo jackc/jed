@@ -12,9 +12,11 @@ import (
 
 func TestHostPlannerFactsDefaultsAndSetters(t *testing.T) {
 	t.Parallel()
-	row := func(args []Value) (Value, error) { return args[0], nil }
-	batch := func(args [][]Value, out []Value) ([]Value, error) { return append(out, args[0]...), nil }
-	lane := func(args []Lane, out *LaneOut) error { copy(out.Int64, args[0].Int64); return nil }
+	row := func(_ *HostContext, args []Value) (Value, error) { return args[0], nil }
+	batch := func(_ *HostContext, args [][]Value, out []Value) ([]Value, error) {
+		return append(out, args[0]...), nil
+	}
+	lane := func(_ *HostContext, args []Lane, out *LaneOut) error { copy(out.Int64, args[0].Int64); return nil }
 	for name, f := range map[string]*HostFunction{
 		"row":   NewHostFunction("f", []string{"i64"}, "i64", row),
 		"batch": NewHostBatchFunction("f", []string{"i64"}, "i64", batch),
@@ -82,7 +84,7 @@ func scanFilterHas(t *testing.T, s *Session, sql, rel, call string) bool {
 
 func TestHostDeclaredTrapsMovesAConjunct(t *testing.T) {
 	t.Parallel()
-	id := func(args []Value) (Value, error) { return args[0], nil }
+	id := func(_ *HostContext, args []Value) (Value, error) { return args[0], nil }
 	fn := func(name string, v Volatility) *HostFunction {
 		return NewHostFunction(name, []string{"i64"}, "i64", id).WithVolatility(v)
 	}

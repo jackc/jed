@@ -340,7 +340,7 @@ func ExampleEnvironmentBuilder_RegisterFunction() {
 	b := jed.NewEnvironmentBuilder()
 	// discount(cents, pct) is strict: a NULL argument returns NULL without calling the kernel.
 	discount := jed.NewHostFunction("discount", []string{"i64", "i64"}, "i64",
-		func(args []jed.Value) (jed.Value, error) {
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 			var cents, pct int64
 			if err := args[0].Scan(&cents); err != nil {
 				return jed.Value{}, err

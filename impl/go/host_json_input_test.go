@@ -24,16 +24,16 @@ func TestHostJSONResultIsReadThroughJSONIn(t *testing.T) {
 	}
 	b := NewEnvironmentBuilder()
 	for _, f := range []*HostFunction{
-		NewHostFunction("row_doc", []string{"text"}, "json", func(args []Value) (Value, error) {
+		NewHostFunction("row_doc", []string{"text"}, "json", func(_ *HostContext, args []Value) (Value, error) {
 			return JSONValue(doc(args[0].String())), nil
 		}),
-		NewHostBatchFunction("batch_doc", []string{"text"}, "json", func(args [][]Value, out []Value) ([]Value, error) {
+		NewHostBatchFunction("batch_doc", []string{"text"}, "json", func(_ *HostContext, args [][]Value, out []Value) ([]Value, error) {
 			for _, v := range args[0] {
 				out = append(out, JSONValue(doc(v.String())))
 			}
 			return out, nil
 		}),
-		NewHostLaneFunction("lane_doc", []string{"text"}, "json", func(args []Lane, out *LaneOut) error {
+		NewHostLaneFunction("lane_doc", []string{"text"}, "json", func(_ *HostContext, args []Lane, out *LaneOut) error {
 			for i, v := range laneStrings(args[0]) {
 				out.Var[i] = []byte(doc(v))
 			}
@@ -73,10 +73,10 @@ func TestHostJSONPathResultIsCanonical(t *testing.T) {
 	t.Parallel()
 	b := NewEnvironmentBuilder()
 	for _, f := range []*HostFunction{
-		NewHostFunction("row_path", []string{"text"}, "jsonpath", func(args []Value) (Value, error) {
+		NewHostFunction("row_path", []string{"text"}, "jsonpath", func(_ *HostContext, args []Value) (Value, error) {
 			return JSONPathValue(args[0].String()), nil
 		}),
-		NewHostLaneFunction("lane_path", []string{"text"}, "jsonpath", func(args []Lane, out *LaneOut) error {
+		NewHostLaneFunction("lane_path", []string{"text"}, "jsonpath", func(_ *HostContext, args []Lane, out *LaneOut) error {
 			for i, v := range laneStrings(args[0]) {
 				out.Var[i] = []byte(v)
 			}

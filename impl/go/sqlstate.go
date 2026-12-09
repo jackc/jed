@@ -136,6 +136,8 @@ const (
 	InvalidSavepointSpecification
 	// ExternalRoutineException is 38000 — host function {name} raised {detail}.
 	ExternalRoutineException
+	// ReadingSQLDataNotPermitted is 38004 — {detail}.
+	ReadingSQLDataNotPermitted
 	// SyntaxError is 42601 — syntax error: {detail}.
 	SyntaxError
 	// InvalidName is 42602 — invalid name syntax.
@@ -376,6 +378,8 @@ func (s SQLState) Code() string {
 		return "3B001"
 	case ExternalRoutineException:
 		return "38000"
+	case ReadingSQLDataNotPermitted:
+		return "38004"
 	case SyntaxError:
 		return "42601"
 	case InvalidName:
@@ -564,6 +568,7 @@ var errorDescs = []errorDesc{
 	{Code: "28P04", Name: "stale_key", Class: "invalid authorization specification"},
 	{Code: "3B001", Name: "invalid_savepoint_specification", Class: "invalid savepoint specification"},
 	{Code: "38000", Name: "external_routine_exception", Class: "external routine exception"},
+	{Code: "38004", Name: "reading_sql_data_not_permitted", Class: "external routine exception"},
 	{Code: "42601", Name: "syntax_error", Class: "syntax error or access rule violation"},
 	{Code: "42602", Name: "invalid_name", Class: "syntax error or access rule violation"},
 	{Code: "42P01", Name: "undefined_table", Class: "syntax error or access rule violation"},

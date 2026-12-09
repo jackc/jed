@@ -130,14 +130,14 @@ func benchEnvironment() (*jed.Environment, error) {
 		return nil, err
 	}
 	err := b.RegisterFunction(jed.NewHostFunction("bench_mix_row", []string{"i32"}, "i64",
-		func(args []jed.Value) (jed.Value, error) {
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 			return benchMix(args[0]), nil
 		}).WithVolatility(jed.VolatilityImmutable))
 	if err != nil {
 		return nil, err
 	}
 	err = b.RegisterFunction(jed.NewHostBatchFunction("bench_mix_batch", []string{"i32"}, "i64",
-		func(args [][]jed.Value, out []jed.Value) ([]jed.Value, error) {
+		func(_ *jed.HostContext, args [][]jed.Value, out []jed.Value) ([]jed.Value, error) {
 			for _, v := range args[0] {
 				out = append(out, benchMix(v))
 			}
@@ -147,7 +147,7 @@ func benchEnvironment() (*jed.Environment, error) {
 		return nil, err
 	}
 	err = b.RegisterFunction(jed.NewHostLaneFunction("bench_mix_lane", []string{"i32"}, "i64",
-		func(args []jed.Lane, out *jed.LaneOut) error {
+		func(_ *jed.HostContext, args []jed.Lane, out *jed.LaneOut) error {
 			for i, x := range args[0].Int32 {
 				out.Int64[i] = int64(x) * 2654435761 % 1000003
 			}
@@ -157,14 +157,14 @@ func benchEnvironment() (*jed.Environment, error) {
 		return nil, err
 	}
 	err = b.RegisterFunction(jed.NewHostFunction("bench_value_row", []string{"i32"}, "bench_value",
-		func(args []jed.Value) (jed.Value, error) {
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 			return benchValue(args[0]), nil
 		}).WithVolatility(jed.VolatilityImmutable))
 	if err != nil {
 		return nil, err
 	}
 	err = b.RegisterFunction(jed.NewHostBatchFunction("bench_value_batch", []string{"i32"}, "bench_value",
-		func(args [][]jed.Value, out []jed.Value) ([]jed.Value, error) {
+		func(_ *jed.HostContext, args [][]jed.Value, out []jed.Value) ([]jed.Value, error) {
 			for _, v := range args[0] {
 				out = append(out, benchValue(v))
 			}

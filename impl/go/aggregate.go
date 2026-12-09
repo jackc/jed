@@ -413,6 +413,18 @@ type acc struct {
 	ordRows [][]Value
 	// host is a host aggregate's entry (planHostAgg); its state is cur, begun when seen.
 	host *hostAggEntry
+	// hostCtx is a host aggregate's call context, made on its first step or final and rebound for
+	// each (host_context.go), so a step allocates nothing for it. A clone shares it, which is safe:
+	// a call holds it only while its step runs.
+	hostCtx *HostContext
+}
+
+// hostContext is the host aggregate's call context, made on first use.
+func (a *acc) hostContext() *HostContext {
+	if a.hostCtx == nil {
+		a.hostCtx = &HostContext{}
+	}
+	return a.hostCtx
 }
 
 // objAggPair is one (key, value) pair accumulated by json[b]_object_agg: the key's text and the
@@ -750,7 +762,7 @@ func (a *acc) fold(v Value, m *costMeter) error {
 	case planHostAgg:
 		// PostgreSQL's strict transition (extensibility.md §4.2.3): skip a NULL argument, adopt the
 		// first value, keep a NULL state, else charge the declared cost and step.
-		cur, started, err := a.host.fold(a.cur, a.seen, v, m)
+		cur, started, err := a.host.fold(a.cur, a.seen, v, m, a.hostContext())
 		if err != nil {
 			return err
 		}
@@ -865,7 +877,7 @@ func (a *acc) unfold(v Value, _ *costMeter) {
 
 // finalize produces the aggregate's final value over the group. COUNT → its count (0 over
 // empty); SUM/MIN/MAX → NULL over an empty/all-NULL group; AVG → sum/count (NULL if count 0).
-func (a *acc) finalize() (Value, error) {
+func (a *acc) finalize(m *costMeter) (Value, error) {
 	switch a.plan {
 	case planCountStar, planCount, planRegrCount:
 		return IntValue(a.count), nil
@@ -1009,7 +1021,7 @@ func (a *acc) finalize() (Value, error) {
 	case planHostAgg:
 		// NULL for a NULL state (no row passed and no initial state, or a step returned NULL);
 		// otherwise final(state), or the state (extensibility.md §4.2.3).
-		return a.host.finalize(a.cur)
+		return a.host.finalize(a.cur, m, a.hostContext())
 	default: // planMin, planMax, planBoolAnd, planBoolOr, and the bit plans
 		if a.hasCur {
 			return a.cur, nil
@@ -1408,7 +1420,7 @@ func (a *acc) finalizeMetered(meter *costMeter) (Value, error) {
 	case planMode, planPercentileDisc, planPercentileCont, planPercentileContInterval:
 		return a.finalizeOrderedSet(meter)
 	}
-	return a.finalize()
+	return a.finalize(meter)
 }
 
 // finalizeHypothetical computes a hypothetical-set aggregate's value (aggregates.md §19): given the

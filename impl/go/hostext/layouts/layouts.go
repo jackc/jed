@@ -11,8 +11,10 @@
 // kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane form — six aggregates
 // (extensibility.md §4.2.3) covering the folding rules — and lower(icase), mod(ord64, ord64) and
 // twice(text): overloads of names dedicated resolvers own and a collatable host result
-// (builtin-registration.md §3.8, §3.3 item 8) — and declared planner facts on ord_value and
-// flag_value (builtin-registration.md §3.3 item 1). It has no PostgreSQL counterpart.
+// (builtin-registration.md §3.8, §3.3 item 8) — declared planner facts on ord_value and
+// flag_value (builtin-registration.md §3.3 item 1) — and seven functions over the kernel context,
+// non-strict registration and size-scaled cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3;
+// extensibility.md §4.2.4). It has no PostgreSQL counterpart.
 package layouts
 
 import (
@@ -22,6 +24,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	jed "github.com/jackc/jed/impl/go"
@@ -269,16 +272,16 @@ func functions() []function {
 		name string
 	}{{ord16, "ord16"}, {ord32, "ord32"}, {ord64, "ord64"}} {
 		t, name := tn.t, tn.name
-		add(name, []string{"i64"}, name, func(args []jed.Value) (jed.Value, error) {
+		add(name, []string{"i64"}, name, func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 			n := intArg(args[0])
 			return t.IntValue(n), nil
 		})
-		add("ord_value", []string{name}, "i64", func(args []jed.Value) (jed.Value, error) {
+		add("ord_value", []string{name}, "i64", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 			n, _ := args[0].HostInt()
 			return jed.IntValue(n), nil
 		})
 	}
-	add("ord_add", []string{"ord64", "i64"}, "ord64", func(args []jed.Value) (jed.Value, error) {
+	add("ord_add", []string{"ord64", "i64"}, "ord64", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		a, _ := args[0].HostInt()
 		b := intArg(args[1])
 		s := a + b
@@ -287,7 +290,7 @@ func functions() []function {
 		}
 		return ord64.IntValue(s), nil
 	})
-	add("ord_distance", []string{"ord64", "ord64"}, "i64", func(args []jed.Value) (jed.Value, error) {
+	add("ord_distance", []string{"ord64", "ord64"}, "i64", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		a, _ := args[0].HostInt()
 		b, _ := args[1].HostInt()
 		d := a - b
@@ -301,7 +304,7 @@ func functions() []function {
 	})
 	// ord_near(a, b): whether two ords are at most 1 apart. Bound to the operator `##`, which declares
 	// itself its commutator and PostgreSQL's match selectivity (builtin-registration.md §3.3 items 5, 6).
-	add("ord_near", []string{"ord64", "ord64"}, "bool", func(args []jed.Value) (jed.Value, error) {
+	add("ord_near", []string{"ord64", "ord64"}, "bool", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		a, _ := args[0].HostInt()
 		b, _ := args[1].HostInt()
 		if a > b {
@@ -311,7 +314,7 @@ func functions() []function {
 	})
 	// ord_heavy(a): ord_value with a declared cost of 25 per call, which the estimator and the
 	// conjunct order count (builtin-registration.md §3.3 item 5).
-	add("ord_heavy", []string{"ord64"}, "i64", func(args []jed.Value) (jed.Value, error) {
+	add("ord_heavy", []string{"ord64"}, "i64", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		n, _ := args[0].HostInt()
 		return jed.IntValue(n), nil
 	})
@@ -320,40 +323,40 @@ func functions() []function {
 		name string
 	}{{hex3, "hex3"}, {hex8, "hex8"}, {hex16, "hex16"}} {
 		t, name := tn.t, tn.name
-		add(name, []string{"bytea"}, name, func(args []jed.Value) (jed.Value, error) {
+		add(name, []string{"bytea"}, name, func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 			var b []byte
 			_ = args[0].Scan(&b)
 			return t.Value(b), nil
 		})
-		add("hex_bytes", []string{name}, "bytea", func(args []jed.Value) (jed.Value, error) {
+		add("hex_bytes", []string{name}, "bytea", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 			return jed.ByteaValue(args[0].HostBody()), nil
 		})
 	}
-	add("label_text", []string{"label"}, "text", func(args []jed.Value) (jed.Value, error) {
+	add("label_text", []string{"label"}, "text", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		return jed.TextValue(string(args[0].HostBody())), nil
 	})
-	add("step64", []string{"i64"}, "step64", func(args []jed.Value) (jed.Value, error) {
+	add("step64", []string{"i64"}, "step64", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		return step64.IntValue(intArg(args[0])), nil
 	})
-	add("step_value", []string{"step64"}, "i64", func(args []jed.Value) (jed.Value, error) {
+	add("step_value", []string{"step64"}, "i64", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		n, _ := args[0].HostInt()
 		return jed.IntValue(n), nil
 	})
-	add("flag", []string{"bool"}, "flag", func(args []jed.Value) (jed.Value, error) {
+	add("flag", []string{"bool"}, "flag", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		var b bool
 		_ = args[0].Scan(&b)
 		return flag.BoolValue(b), nil
 	})
-	add("flag_value", []string{"flag"}, "bool", func(args []jed.Value) (jed.Value, error) {
+	add("flag_value", []string{"flag"}, "bool", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		b, _ := args[0].HostBool()
 		return jed.BoolValue(b), nil
 	})
 	// flag_from_int and ord_from_bool build their result in another class's form, so the engine's
 	// 22000 applies (host-types.md §2.1).
-	add("flag_from_int", []string{"i64"}, "flag", func(args []jed.Value) (jed.Value, error) {
+	add("flag_from_int", []string{"i64"}, "flag", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		return jed.HostIntValue("flag", intArg(args[0])), nil
 	})
-	add("ord_from_bool", []string{"bool"}, "ord64", func(args []jed.Value) (jed.Value, error) {
+	add("ord_from_bool", []string{"bool"}, "ord64", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		var b bool
 		_ = args[0].Scan(&b)
 		return jed.HostBoolValue("ord64", b), nil
@@ -361,7 +364,7 @@ func functions() []function {
 	// bool_to_decimal and i16_to_bool back the casts between two built-in types (host-types.md §11.1,
 	// layout-classes.md §13.9): boolean → decimal explicit and i16 → boolean assignment, pairs with
 	// no cast in jed or PostgreSQL.
-	add("bool_to_decimal", []string{"bool"}, "decimal", func(args []jed.Value) (jed.Value, error) {
+	add("bool_to_decimal", []string{"bool"}, "decimal", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		var b bool
 		_ = args[0].Scan(&b)
 		n := "0"
@@ -374,16 +377,16 @@ func functions() []function {
 		}
 		return jed.DecimalValue(d), nil
 	})
-	add("i16_to_bool", []string{"i16"}, "bool", func(args []jed.Value) (jed.Value, error) {
+	add("i16_to_bool", []string{"i16"}, "bool", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		return jed.BoolValue(intArg(args[0]) != 0), nil
 	})
 	// json_size, jsonb_count and path_size take the json types (host-types.md §2.2, §11.1): any
 	// preloaded type may be a host function's parameter.
-	add("json_size", []string{"json"}, "i64", func(args []jed.Value) (jed.Value, error) {
+	add("json_size", []string{"json"}, "i64", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		// A json value's text, as stored.
 		return jed.IntValue(int64(len(args[0].String()))), nil
 	})
-	add("jsonb_count", []string{"jsonb"}, "i64", func(args []jed.Value) (jed.Value, error) {
+	add("jsonb_count", []string{"jsonb"}, "i64", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		var n jed.JSONNode
 		if err := args[0].Scan(&n); err != nil {
 			return jed.Value{}, err
@@ -396,17 +399,17 @@ func functions() []function {
 		}
 		return jed.IntValue(0), nil
 	})
-	add("path_size", []string{"jsonpath"}, "i64", func(args []jed.Value) (jed.Value, error) {
+	add("path_size", []string{"jsonpath"}, "i64", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		// A jsonpath value's canonical text.
 		return jed.IntValue(int64(len(args[0].String()))), nil
 	})
 	// lower(icase) → icase and mod(ord64, ord64) → ord64 overload names a dedicated resolver owns
 	// (lower/upper's, and mod's among hand_resolved_functions): each is called once the resolver
 	// declines the call (extensibility.md §4.2 "A name a dedicated resolver owns").
-	add("lower", []string{"icase"}, "icase", func(args []jed.Value) (jed.Value, error) {
+	add("lower", []string{"icase"}, "icase", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		return icase.Value(icaseKey(args[0].HostBody())), nil
 	})
-	add("mod", []string{"ord64", "ord64"}, "ord64", func(args []jed.Value) (jed.Value, error) {
+	add("mod", []string{"ord64", "ord64"}, "ord64", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		a, _ := args[0].HostInt()
 		b, _ := args[1].HostInt()
 		if b == 0 {
@@ -419,7 +422,7 @@ func functions() []function {
 	})
 	// twice(text) → text: the text written twice, a host function with a collatable result, so the
 	// call carries its argument's collation (collation.md §1 "Function results").
-	add("twice", []string{"text"}, "text", func(args []jed.Value) (jed.Value, error) {
+	add("twice", []string{"text"}, "text", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		t := args[0].String()
 		return jed.TextValue(t + t), nil
 	})
@@ -443,7 +446,7 @@ func laneFail(i int, state jed.SQLState, msg string) error {
 func laneFunctions() []laneFunction {
 	return []laneFunction{
 		// lane_scale(i64, i32) → i64: the product; overflow fails at its row.
-		{"lane_scale", []string{"i64", "i32"}, "i64", func(args []jed.Lane, out *jed.LaneOut) error {
+		{"lane_scale", []string{"i64", "i32"}, "i64", func(_ *jed.HostContext, args []jed.Lane, out *jed.LaneOut) error {
 			for i, a := range args[0].Int64 {
 				b := int64(args[1].Int32[i])
 				p := a * b
@@ -455,7 +458,7 @@ func laneFunctions() []laneFunction {
 			return nil
 		}},
 		// lane_ord(ord16) → i16: the value negated; -32768 has no negation in an i16.
-		{"lane_ord", []string{"ord16"}, "i16", func(args []jed.Lane, out *jed.LaneOut) error {
+		{"lane_ord", []string{"ord16"}, "i16", func(_ *jed.HostContext, args []jed.Lane, out *jed.LaneOut) error {
 			for i, v := range args[0].Int16 {
 				if v == math.MinInt16 {
 					return laneFail(i, jed.NumericValueOutOfRange, "lane_ord out of range")
@@ -465,7 +468,7 @@ func laneFunctions() []laneFunction {
 			return nil
 		}},
 		// lane_flip(hex8) → hex8: the eight bytes in reverse order.
-		{"lane_flip", []string{"hex8"}, "hex8", func(args []jed.Lane, out *jed.LaneOut) error {
+		{"lane_flip", []string{"hex8"}, "hex8", func(_ *jed.HostContext, args []jed.Lane, out *jed.LaneOut) error {
 			in, s := args[0].Bytes, args[0].Stride
 			for i := 0; i < len(in); i += s {
 				for k := range s {
@@ -475,7 +478,7 @@ func laneFunctions() []laneFunction {
 			return nil
 		}},
 		// lane_tag(label, bool) → label: ASCII letters raised when the flag is true, lowered when false.
-		{"lane_tag", []string{"label", "bool"}, "label", func(args []jed.Lane, out *jed.LaneOut) error {
+		{"lane_tag", []string{"label", "bool"}, "label", func(_ *jed.HostContext, args []jed.Lane, out *jed.LaneOut) error {
 			blob, ends := args[0].Bytes, args[0].Ends
 			start := uint32(0)
 			for i, end := range ends {
@@ -496,14 +499,14 @@ func laneFunctions() []laneFunction {
 			return nil
 		}},
 		// lane_flag_not(flag) → flag: the flag negated, over a bool lane.
-		{"lane_flag_not", []string{"flag"}, "flag", func(args []jed.Lane, out *jed.LaneOut) error {
+		{"lane_flag_not", []string{"flag"}, "flag", func(_ *jed.HostContext, args []jed.Lane, out *jed.LaneOut) error {
 			for i, v := range args[0].Bool {
 				out.Bool[i] = !v
 			}
 			return nil
 		}},
 		// lane_ratio(f32, f64) → f64: the first divided by the second, in f64; a zero divisor fails.
-		{"lane_ratio", []string{"f32", "f64"}, "f64", func(args []jed.Lane, out *jed.LaneOut) error {
+		{"lane_ratio", []string{"f32", "f64"}, "f64", func(_ *jed.HostContext, args []jed.Lane, out *jed.LaneOut) error {
 			for i, a := range args[0].Float32 {
 				b := args[1].Float64[i]
 				if b == 0 {
@@ -534,7 +537,7 @@ func aggregates() []*jed.HostAggregate {
 	lane := func(name string, args []string, state, result string, step jed.HostAggregateLaneStep) *jed.HostAggregate {
 		return jed.NewHostLaneAggregate(name, args, state, result, step).WithComponentID(componentOf(name, args))
 	}
-	ordStep := func(state jed.Value, args []jed.Value) (jed.Value, error) {
+	ordStep := func(_ *jed.HostContext, state jed.Value, args []jed.Value) (jed.Value, error) {
 		a, _ := state.HostInt()
 		b, _ := args[0].HostInt()
 		s, err := ordSum(a, b)
@@ -550,7 +553,7 @@ func aggregates() []*jed.HostAggregate {
 		row("sum", []string{"ord32"}, "ord64", "ord64", ordStep).
 			WithInitial(ord64.IntValue(0)),
 		// lane_sumsq(i64) → i64: the sum of squares over an int64 lane.
-		lane("lane_sumsq", []string{"i64"}, "i64", "i64", func(state jed.Value, args []jed.Lane) (jed.Value, error) {
+		lane("lane_sumsq", []string{"i64"}, "i64", "i64", func(_ *jed.HostContext, state jed.Value, args []jed.Lane) (jed.Value, error) {
 			acc := intArg(state)
 			for i, v := range args[0].Int64 {
 				sq := v * v
@@ -566,7 +569,7 @@ func aggregates() []*jed.HostAggregate {
 			return jed.IntValue(acc), nil
 		}).WithInitial(jed.IntValue(0)),
 		// hex_xor(hex8) → hex8: the bytewise XOR over a bytes(8) lane; the first value is the state.
-		lane("hex_xor", []string{"hex8"}, "hex8", "hex8", func(state jed.Value, args []jed.Lane) (jed.Value, error) {
+		lane("hex_xor", []string{"hex8"}, "hex8", "hex8", func(_ *jed.HostContext, state jed.Value, args []jed.Lane) (jed.Value, error) {
 			acc := state.HostBody()
 			in, n := args[0].Bytes, args[0].Stride
 			for i := 0; i < len(in); i += n {
@@ -577,19 +580,19 @@ func aggregates() []*jed.HostAggregate {
 			return hex8.Value(acc), nil
 		}),
 		// label_join(label) → text: the labels joined with ',' in fold order, bracketed by the final.
-		row("label_join", []string{"label"}, "label", "text", func(state jed.Value, args []jed.Value) (jed.Value, error) {
+		row("label_join", []string{"label"}, "label", "text", func(_ *jed.HostContext, state jed.Value, args []jed.Value) (jed.Value, error) {
 			acc := state.HostBody()
 			if len(acc) > 0 {
 				acc = append(acc, ',')
 			}
 			return label.Value(append(acc, args[0].HostBody()...)), nil
 		}).WithInitial(label.Value(nil)).
-			WithFinal(func(state jed.Value) (jed.Value, error) {
+			WithFinal(func(_ *jed.HostContext, state jed.Value) (jed.Value, error) {
 				return jed.TextValue("[" + string(state.HostBody()) + "]"), nil
 			}).
 			OrderDependent(),
 		// sum_until_neg(i64) → i64: the sum, until a negative value makes the state NULL for good.
-		row("sum_until_neg", []string{"i64"}, "i64", "i64", func(state jed.Value, args []jed.Value) (jed.Value, error) {
+		row("sum_until_neg", []string{"i64"}, "i64", "i64", func(_ *jed.HostContext, state jed.Value, args []jed.Value) (jed.Value, error) {
 			v := intArg(args[0])
 			if v < 0 {
 				return jed.NullValue(), nil
@@ -604,6 +607,127 @@ func aggregates() []*jed.HostAggregate {
 	}
 }
 
+// contextFunction is one of the functions registered last, each with its own volatility,
+// strictness and size-scaled cost (contextFunctions), and one kernel form: row, batch or lane.
+type contextFunction struct {
+	name       string
+	args       []string
+	result     string
+	volatility jed.Volatility
+	strict     bool
+	perByte    int64
+	row        jed.HostKernel
+	batch      jed.HostBatchKernel
+	lane       jed.HostLaneKernel
+}
+
+// contextFunctions exercise the kernel context, a non-strict registration and a size-scaled cost
+// (host-types.md §11.1), registered in this order after the aggregates. ord_or_zero is a lane
+// kernel and ctx_burn, zone_offset, zone_offset_immutable and sized_len are batch kernels, so the
+// prefetch sites (extensibility.md §4.2.1) see a NULL lane row, a speculative charge, a speculative
+// zone read, a speculative gating failure and a prefetched size charge.
+func contextFunctions() []contextFunction {
+	return []contextFunction{
+		// ord_or_zero(ord64) → ord64: its argument, or #0 for NULL — CALLED ON NULL INPUT, a lane
+		// kernel reading the lane's Nulls.
+		{
+			name: "ord_or_zero", args: []string{"ord64"}, result: "ord64", volatility: jed.VolatilityImmutable,
+			lane: func(_ *jed.HostContext, args []jed.Lane, out *jed.LaneOut) error {
+				for i, v := range args[0].Int64 {
+					if args[0].Nulls != nil && args[0].Nulls[i] {
+						v = 0
+					}
+					out.Int64[i] = v
+				}
+				return nil
+			},
+		},
+		// ctx_burn(i64) → i64: charges one unit per step for n steps, each charge guarded, and
+		// returns n.
+		{
+			name: "ctx_burn", args: []string{"i64"}, result: "i64", volatility: jed.VolatilityImmutable, strict: true,
+			batch: func(ctx *jed.HostContext, args [][]jed.Value, out []jed.Value) ([]jed.Value, error) {
+				for _, v := range args[0] {
+					n := intArg(v)
+					for range n {
+						if err := ctx.Charge(1); err != nil {
+							return out, err
+						}
+					}
+					out = append(out, jed.IntValue(n))
+				}
+				return out, nil
+			},
+		},
+		// ctx_reserve(i64) → i64: reserves n scalar bytes and returns n.
+		{
+			name: "ctx_reserve", args: []string{"i64"}, result: "i64", volatility: jed.VolatilityImmutable, strict: true,
+			row: func(ctx *jed.HostContext, args []jed.Value) (jed.Value, error) {
+				n := intArg(args[0])
+				if err := ctx.ReserveScalar(n); err != nil {
+					return jed.Value{}, err
+				}
+				return jed.IntValue(n), nil
+			},
+		},
+		// zone_offset(timestamptz) → i64: the session time zone's UTC offset, in seconds, at the
+		// instant — STABLE, so it may read the zone.
+		{
+			name: "zone_offset", args: []string{"timestamptz"}, result: "i64", volatility: jed.VolatilityStable, strict: true,
+			batch: zoneOffsets,
+		},
+		// random_i64() → i64: eight bytes of the random source, big-endian — VOLATILE.
+		{
+			name: "random_i64", result: "i64", volatility: jed.VolatilityVolatile, strict: true,
+			row: func(ctx *jed.HostContext, _ []jed.Value) (jed.Value, error) {
+				var b [8]byte
+				if err := ctx.RandomFill(b[:]); err != nil {
+					return jed.Value{}, err
+				}
+				var n int64
+				for _, x := range b {
+					n = n<<8 | int64(x)
+				}
+				return jed.IntValue(n), nil
+			},
+		},
+		// zone_offset_immutable(timestamptz) → i64: zone_offset misdeclared IMMUTABLE, so its read
+		// of the zone fails with 38004.
+		{
+			name: "zone_offset_immutable", args: []string{"timestamptz"}, result: "i64", volatility: jed.VolatilityImmutable,
+			strict: true, batch: zoneOffsets,
+		},
+		// sized_len(text) → i64: the text's length in bytes, declaring a size-scaled cost of one
+		// unit per argument byte.
+		{
+			name: "sized_len", args: []string{"text"}, result: "i64", volatility: jed.VolatilityImmutable, strict: true,
+			perByte: 1,
+			batch: func(_ *jed.HostContext, args [][]jed.Value, out []jed.Value) ([]jed.Value, error) {
+				for _, v := range args[0] {
+					out = append(out, jed.IntValue(int64(len(v.String()))))
+				}
+				return out, nil
+			},
+		},
+	}
+}
+
+// zoneOffsets is zone_offset's kernel: the session zone's offset at each timestamptz argument.
+func zoneOffsets(ctx *jed.HostContext, args [][]jed.Value, out []jed.Value) ([]jed.Value, error) {
+	for _, v := range args[0] {
+		var t time.Time
+		if err := v.Scan(&t); err != nil {
+			return out, err
+		}
+		off, err := ctx.TimeZoneOffset(t.UnixMicro())
+		if err != nil {
+			return out, err
+		}
+		out = append(out, jed.IntValue(int64(off)))
+	}
+	return out, nil
+}
+
 // componentOf is a function's component identity: the extension's, its name and its argument types.
 func componentOf(name string, args []string) string {
 	return ComponentID + "/" + name + "(" + strings.Join(args, ",") + ")"
@@ -614,7 +738,7 @@ func componentOf(name string, args []string) string {
 // i64/ord64, i64/step64 and boolean/flag casts, the implicit label → text cast, the boolean →
 // decimal and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`,
 // `ord64 ^ ord64`, `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six
-// lane-kernel functions and the six aggregates to b.
+// lane-kernel functions, the six aggregates and the seven context functions to b.
 func Register(b *jed.EnvironmentBuilder) error {
 	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled} {
 		if err := b.RegisterType(t); err != nil {
@@ -694,6 +818,24 @@ func Register(b *jed.EnvironmentBuilder) error {
 	}
 	for _, a := range aggregates() {
 		if err := b.RegisterAggregate(a); err != nil {
+			return err
+		}
+	}
+	for _, f := range contextFunctions() {
+		var hf *jed.HostFunction
+		switch {
+		case f.batch != nil:
+			hf = jed.NewHostBatchFunction(f.name, f.args, f.result, f.batch)
+		case f.lane != nil:
+			hf = jed.NewHostLaneFunction(f.name, f.args, f.result, f.lane)
+		default:
+			hf = jed.NewHostFunction(f.name, f.args, f.result, f.row)
+		}
+		hf.WithVolatility(f.volatility).
+			WithStrict(f.strict).
+			WithSizeCost(f.perByte).
+			WithComponentID(componentOf(f.name, f.args))
+		if err := b.RegisterFunction(hf); err != nil {
 			return err
 		}
 	}

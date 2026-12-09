@@ -17,7 +17,7 @@ import (
 // is failAt with a LaneError naming it. failAt < 0 never fails.
 func twiceLane(calls *hostCalls, failAt int64) *HostFunction {
 	return NewHostLaneFunction("host_twice", []string{"i64"}, "i64",
-		func(args []Lane, out *LaneOut) error {
+		func(_ *HostContext, args []Lane, out *LaneOut) error {
 			calls.record(len(args[0].Int64))
 			for i, v := range args[0].Int64 {
 				if v == failAt {
@@ -104,7 +104,7 @@ func TestHostLanePlainErrorRaisesAtTheBatchsFirstRow(t *testing.T) {
 	// A plain error names no row: it is raised at the batch's first row, so here (the batch spans rows
 	// 1…) it beats the division by zero at id = 40 that a LaneError at a = 57 would lose to.
 	plain := NewHostLaneFunction("host_twice", []string{"i64"}, "i64",
-		func(args []Lane, out *LaneOut) error {
+		func(_ *HostContext, args []Lane, out *LaneOut) error {
 			for i, v := range args[0].Int64 {
 				if v == 57 {
 					return newError(InvalidParameterValue, "plain refusal")
@@ -140,7 +140,7 @@ func TestHostLaneOutOfRangeRowIs22000(t *testing.T) {
 		func(int) int { return -1 },
 	} {
 		bad := NewHostLaneFunction("host_bad", []string{"i64"}, "i64",
-			func(args []Lane, out *LaneOut) error {
+			func(_ *HostContext, args []Lane, out *LaneOut) error {
 				return &LaneError{Row: row(len(args[0].Int64)), Err: newError(InvalidParameterValue, "never raised")}
 			}).WithVolatility(VolatilityImmutable)
 		for _, sql := range []string{"SELECT host_bad(a) FROM t", "SELECT host_bad(a) FROM t ORDER BY id", "SELECT host_bad(3)"} {
@@ -153,13 +153,13 @@ func TestHostLaneOutOfRangeRowIs22000(t *testing.T) {
 	}
 	// A kernel that swaps its output lane for a shorter one is caught, not read past.
 	short := NewHostLaneFunction("host_short", []string{"i64"}, "i64",
-		func(args []Lane, out *LaneOut) error { out.Int64 = out.Int64[:0]; return nil }).WithVolatility(VolatilityImmutable)
+		func(_ *HostContext, args []Lane, out *LaneOut) error { out.Int64 = out.Int64[:0]; return nil }).WithVolatility(VolatilityImmutable)
 	if _, err := queryOutcome(batchDB(t, short, 5), "SELECT host_short(a) FROM t", nil); errCodeOf(err) != "22000" {
 		t.Fatalf("shortened output lane: %v, want 22000", err)
 	}
 	// A LaneError with no Err names nothing to raise either.
 	empty := NewHostLaneFunction("host_empty", []string{"i64"}, "i64",
-		func(args []Lane, out *LaneOut) error { return &LaneError{Row: 0} }).WithVolatility(VolatilityImmutable)
+		func(_ *HostContext, args []Lane, out *LaneOut) error { return &LaneError{Row: 0} }).WithVolatility(VolatilityImmutable)
 	s := batchDB(t, empty, 5)
 	if _, err := queryOutcome(s, "SELECT host_empty(a) FROM t", nil); errCodeOf(err) != "22000" {
 		t.Fatalf("LaneError without Err: %v, want 22000", err)
@@ -168,7 +168,7 @@ func TestHostLaneOutOfRangeRowIs22000(t *testing.T) {
 
 func TestHostLaneRegistrationRefusesTypesWithoutALane(t *testing.T) {
 	t.Parallel()
-	noop := func([]Lane, *LaneOut) error { return nil }
+	noop := func(*HostContext, []Lane, *LaneOut) error { return nil }
 	for _, c := range []struct {
 		args   []string
 		result string
@@ -213,7 +213,7 @@ func laneTypes() []*HostType {
 // copyLane copies its one argument lane to the output, sharing varbytes storage with the argument
 // (the engine copies a varbytes result after the call).
 func copyLane(calls *hostCalls) HostLaneKernel {
-	return func(args []Lane, out *LaneOut) error {
+	return func(_ *HostContext, args []Lane, out *LaneOut) error {
 		in := args[0]
 		n := copy(out.Bool, in.Bool) + copy(out.Int16, in.Int16) + copy(out.Int32, in.Int32) +
 			copy(out.Int64, in.Int64) + copy(out.Float32, in.Float32) + copy(out.Float64, in.Float64)
@@ -332,14 +332,14 @@ func TestHostLaneCarriesTheClassValue(t *testing.T) {
 	// 1970-01-01, a timestamp and a time their microseconds, an integer host type its value, a uuid
 	// its 16 bytes, text its UTF-8, a host type its body.
 	toI64 := func(read func(l Lane, i int) int64) HostLaneKernel {
-		return func(args []Lane, out *LaneOut) error {
+		return func(_ *HostContext, args []Lane, out *LaneOut) error {
 			for i := range out.Int64 {
 				out.Int64[i] = read(args[0], i)
 			}
 			return nil
 		}
 	}
-	toBytea := func(args []Lane, out *LaneOut) error {
+	toBytea := func(_ *HostContext, args []Lane, out *LaneOut) error {
 		in := args[0]
 		for i := range out.Var {
 			if in.Stride > 0 {
@@ -408,7 +408,7 @@ func TestHostLaneCarriesTheClassValue(t *testing.T) {
 // is not checked.
 func TestHostLaneTextResultIsUTF8Checked(t *testing.T) {
 	t.Parallel()
-	bad := func(args []Lane, out *LaneOut) error {
+	bad := func(_ *HostContext, args []Lane, out *LaneOut) error {
 		for i := range args[0].Int64 {
 			switch args[0].Int64[i] {
 			case 3:

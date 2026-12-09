@@ -50,10 +50,53 @@ func noteHostCall(params *paramTypes, reg *hostRegistry, id int) {
 	}
 }
 
-// hostCastNode wraps arg in the registered cast's function call.
+// hostCastNode wraps arg in the registered cast's function call, which is strict whatever the
+// function declares (HostFunction.WithStrict).
 func hostCastNode(reg *hostRegistry, c *hostCastEntry, arg *rExpr) *rExpr {
 	n, _ := hostCallNode(reg, c.fn, reg.function(c.fn).name, []*rExpr{arg}, false)
+	n.hostCast = true
 	return n
+}
+
+// hostStrict reports whether host call node e returns NULL for a NULL argument without calling
+// function hf: a strict function, or a registered cast's call.
+func (e *rExpr) hostStrict(hf *hostFuncEntry) bool { return hf.strict || e.hostCast }
+
+// noteHostInputCollation records host call node r's input collation (HostContext.Collation): the
+// derivation its collatable arguments combine to, as a built-in call's (collation.md §1). An explicit
+// conflict is the derivation's own error; two implicit collations are recorded indeterminate, an
+// error only when the kernel reads it (PostgreSQL's rule for a function's input collation).
+func noteHostInputCollation(s *scope, r *rExpr, args []*exprNode) error {
+	if r == nil || r.kind != reHostFunc || len(args) != len(r.hostArgs) {
+		return nil
+	}
+	collatable := false
+	d := deriv{}
+	for i := range args {
+		if !r.hostArgs[i].collatable() {
+			continue
+		}
+		collatable = true
+		ad, err := deriveCollation(s, *args[i])
+		if err != nil {
+			return err
+		}
+		if d, err = combineDeriv(d, ad); err != nil {
+			return err
+		}
+	}
+	if !collatable {
+		return nil
+	}
+	switch d.kind {
+	case derivIndeterminate, derivConflicted:
+		r.hostColl = &hostInputColl{indeterminate: true}
+	case derivImplicit, derivExplicit:
+		r.hostColl = &hostInputColl{name: d.name}
+	default:
+		r.hostColl = &hostInputColl{name: "C"}
+	}
+	return nil
 }
 
 // hostExactMatch is the first host candidate whose declared types equal the argument types exactly.
@@ -116,6 +159,15 @@ func adoptHostSlot(s *scope, arg exprNode, literal bool, slot hostSigType, r **r
 // symbol, as host functions are matched (extensibility.md §4.2.2 step 2). ok=false when none
 // matches.
 func resolveHostOperator(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	r, t, ok, err := resolveHostOperatorCall(s, sym, lhs, rhs, ag, params)
+	if ok && err == nil {
+		err = noteHostInputCollation(s, r, []*exprNode{&lhs, &rhs})
+	}
+	return r, t, ok, err
+}
+
+// resolveHostOperatorCall is resolveHostOperator before the call's input collation is recorded.
+func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
 	reg := hostRegistryOf(s)
 	var ids []int
 	for _, o := range reg.operatorsFor(sym) {
@@ -907,10 +959,11 @@ func hostStoreCast(reg *hostRegistry, from, to resolvedType) *hostCastEntry {
 // applyHostStoreCasts runs each column's cast function over the materialized source rows, charging
 // the function's declared cost per non-NULL value, as a call would. The rows are in hand, so each
 // column's run prefetches in chunks (extensibility.md §4.2.1 "per-value cast loops").
-func applyHostStoreCasts(reg *hostRegistry, casts []hostStoreCastAt, rows [][]Value, m *costMeter) error {
+func applyHostStoreCasts(db *engine, casts []hostStoreCastAt, rows [][]Value, m *costMeter) error {
+	reg := db.session.env.hosts
 	for _, c := range casts {
 		hf := reg.function(c.cast.fn)
-		run := newHostValueRun(hf)
+		run := newHostValueRun(hf, db)
 		pos := c.pos
 		at := func(k int) Value { return rows[k][pos] }
 		for k, row := range rows {
@@ -921,7 +974,10 @@ func applyHostStoreCasts(reg *hostRegistry, casts []hostStoreCastAt, rows [][]Va
 			if err := m.Checkpoint(); err != nil {
 				return err
 			}
-			out, err := run.call(k, len(rows), at, m)
+			if err := hf.chargeSize(m, row[pos:pos+1]); err != nil {
+				return err
+			}
+			out, err := run.call(k, len(rows), at, m, true)
 			if err != nil {
 				return err
 			}
@@ -934,30 +990,32 @@ func applyHostStoreCasts(reg *hostRegistry, casts []hostStoreCastAt, rows [][]Va
 // convertMembershipValues converts the values a membership subquery's body produced to the left
 // operand's type by the implicit cast reconciling them (reconcileHostMembership: e.hostElemFn when
 // e.hostElemMode is hostElemCall), in place, prefetching the run in chunks (extensibility.md
-// §4.2.1). Each non-NULL value charges the cast function's declared cost, which is returned. A node
-// with no conversion returns 0.
-func convertMembershipValues(reg *hostRegistry, e *rExpr, vals []Value) (int64, error) {
+// §4.2.1). Each non-NULL value charges the cast function's declared cost and size-scaled cost, and
+// what its kernel charges through its context, all of which is returned. A node with no conversion
+// returns 0.
+func convertMembershipValues(db *engine, e *rExpr, vals []Value) (int64, error) {
 	if e.hostElemMode != hostElemCall {
 		return 0, nil
 	}
-	hf := reg.function(e.hostElemFn)
-	run := newHostValueRun(hf)
+	hf := db.session.env.hosts.function(e.hostElemFn)
+	run := newHostValueRun(hf, db)
 	at := func(k int) Value { return vals[k] }
-	var cost int64
+	// The summed cost is charged by the caller, so nothing here can abort mid-run: the run's meter
+	// has no ceiling, and a kernel's own charges accrue into it.
+	m := db.session.scratchMeter()
 	for i, v := range vals {
 		if v.kind == ValNull {
 			continue
 		}
-		cost += hf.cost
-		// The summed cost is charged by the caller, so nothing here can abort mid-run: the run is
-		// unmetered.
-		out, err := run.call(i, len(vals), at, nil)
+		m.Charge(hf.cost)
+		m.Charge(hf.sizeCharge(vals[i : i+1]))
+		out, err := run.call(i, len(vals), at, m, false)
 		if err != nil {
-			return cost, err
+			return m.Accrued, err
 		}
 		vals[i] = out
 	}
-	return cost, nil
+	return m.Accrued, nil
 }
 
 // The element conversions of a host array cast (rExpr.hostElemMode).
@@ -1012,10 +1070,10 @@ func setHostElemCall(node *rExpr, reg *hostRegistry, fn int, params *paramTypes)
 // hf, each charged hf's declared cost before its call (host-types.md §5.2); a NULL element stays
 // NULL and the dimensions and bounds are kept. The elements are in hand, so the run prefetches them
 // in chunks (extensibility.md §4.2.1).
-func hostCallElements(hf *hostFuncEntry, v Value, m *costMeter) (Value, error) {
+func hostCallElements(db *engine, hf *hostFuncEntry, v Value, m *costMeter) (Value, error) {
 	src := v.arrayVal()
 	out := make([]Value, len(src.Elements))
-	run := newHostValueRun(hf)
+	run := newHostValueRun(hf, db)
 	at := func(k int) Value { return src.Elements[k] }
 	for i, el := range src.Elements {
 		if el.kind == ValNull {
@@ -1026,7 +1084,10 @@ func hostCallElements(hf *hostFuncEntry, v Value, m *costMeter) (Value, error) {
 		if err := m.Checkpoint(); err != nil {
 			return Value{}, err
 		}
-		r, err := run.call(i, len(src.Elements), at, m)
+		if err := hf.chargeSize(m, src.Elements[i:i+1]); err != nil {
+			return Value{}, err
+		}
+		r, err := run.call(i, len(src.Elements), at, m, true)
 		if err != nil {
 			return Value{}, err
 		}
@@ -1038,7 +1099,7 @@ func hostCallElements(hf *hostFuncEntry, v Value, m *costMeter) (Value, error) {
 // evalHostArrayCast converts every present element of an array by the node's host element mode.
 func (e *rExpr) evalHostArrayCast(v Value, env *evalEnv, m *costMeter) (Value, error) {
 	if e.hostElemMode == hostElemCall {
-		return hostCallElements(env.exec.session.env.hosts.function(e.hostElemFn), v, m)
+		return hostCallElements(env.exec, env.exec.session.env.hosts.function(e.hostElemFn), v, m)
 	}
 	src := v.arrayVal()
 	out := make([]Value, len(src.Elements))

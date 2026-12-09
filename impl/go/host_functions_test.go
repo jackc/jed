@@ -20,7 +20,7 @@ import (
 // hostAdd is host_add(i64, i64) -> i64 — integer sum (strict: never sees NULL).
 func hostAdd() *HostFunction {
 	return NewHostFunction("host_add", []string{"i64", "i64"}, "i64",
-		func(args []Value) (Value, error) {
+		func(_ *HostContext, args []Value) (Value, error) {
 			return IntValue(args[0].num + args[1].num), nil
 		}).WithVolatility(VolatilityImmutable)
 }
@@ -28,7 +28,7 @@ func hostAdd() *HostFunction {
 // hostAddText is host_add(text, text) -> text — a same-name overload on a different signature.
 func hostAddText() *HostFunction {
 	return NewHostFunction("host_add", []string{"text", "text"}, "text",
-		func(args []Value) (Value, error) {
+		func(_ *HostContext, args []Value) (Value, error) {
 			return TextValue(args[0].str() + args[1].str()), nil
 		})
 }
@@ -137,7 +137,7 @@ func wantErrP(t *testing.T, s *Session, sql, code string, params ...Value) {
 // pickFn is name(<ty>) -> text, returning tag — which overload a call reached.
 func pickFn(name, ty, tag string) *HostFunction {
 	return NewHostFunction(name, []string{ty}, "text",
-		func(args []Value) (Value, error) { return TextValue(tag), nil })
+		func(_ *HostContext, args []Value) (Value, error) { return TextValue(tag), nil })
 }
 
 func TestUnknownArgumentAdoptsTheHostSlot(t *testing.T) {
@@ -196,7 +196,7 @@ func TestBareStringLiteralReadsAsHostSlotInput(t *testing.T) {
 	t.Parallel()
 	// No overload takes the literal as text, so it is unknown-typed and becomes bytea input.
 	hostLen := NewHostFunction("host_len", []string{"bytea"}, "i64",
-		func(args []Value) (Value, error) { return IntValue(int64(len(args[0].str()))), nil })
+		func(_ *HostContext, args []Value) (Value, error) { return IntValue(int64(len(args[0].str()))), nil })
 	s := dbExt(t, envWith(t, hostLen))
 	if v := oneVal(t, s, `SELECT host_len('\x0102')`); v.num != 2 {
 		t.Fatalf("host_len('\\x0102') = %v, want 2", v.num)
@@ -223,7 +223,7 @@ func TestBuiltinWinsOverHostSameSignature(t *testing.T) {
 	// Registering a host abs(i64) is accepted but never reached — the built-in abs shadows it (§4.2).
 	// If the host kernel (returning a sentinel 999) ran, abs(-5) would be 999.
 	hostAbs := NewHostFunction("abs", []string{"i64"}, "i64",
-		func(args []Value) (Value, error) { return IntValue(999), nil })
+		func(_ *HostContext, args []Value) (Value, error) { return IntValue(999), nil })
 	s := dbExt(t, envWith(t, hostAbs))
 	if v := oneVal(t, s, "SELECT abs(-5)"); v.num != 5 {
 		t.Fatalf("abs(-5) = %v, want 5 (built-in wins)", v.num)
@@ -236,7 +236,7 @@ func TestHostTextOverloadWinsOverLiteralAdaptation(t *testing.T) {
 	// only after the call failed to resolve with the literal as text. A host sha256(text) matches
 	// that first pass, so it is reached instead (functions.md §9.1).
 	hostSha := NewHostFunction("sha256", []string{"text"}, "text",
-		func(args []Value) (Value, error) { return TextValue("host:" + args[0].str()), nil })
+		func(_ *HostContext, args []Value) (Value, error) { return TextValue("host:" + args[0].str()), nil })
 	s := dbExt(t, envWith(t, hostSha))
 	if v := oneVal(t, s, "SELECT sha256('abc')"); v.str() != "host:abc" {
 		t.Fatalf("sha256('abc') = %q, want host:abc (host text overload wins)", v.str())
@@ -267,7 +267,7 @@ func TestNegativeCostRejected(t *testing.T) {
 	t.Parallel()
 	r := NewEnvironmentBuilder()
 	bad := NewHostFunction("host_neg", nil, "i64",
-		func(args []Value) (Value, error) { return IntValue(0), nil }).WithCost(-1)
+		func(_ *HostContext, args []Value) (Value, error) { return IntValue(0), nil }).WithCost(-1)
 	if ee, ok := r.RegisterFunction(bad).(*EngineError); !ok || ee.Code() != "22023" {
 		t.Fatalf("negative cost register, want 22023")
 	}
@@ -277,7 +277,7 @@ func TestUnknownTypeNameRejected(t *testing.T) {
 	t.Parallel()
 	r := NewEnvironmentBuilder()
 	bad := NewHostFunction("host_bad", []string{"not_a_type"}, "i64",
-		func(args []Value) (Value, error) { return IntValue(0), nil })
+		func(_ *HostContext, args []Value) (Value, error) { return IntValue(0), nil })
 	if ee, ok := r.RegisterFunction(bad).(*EngineError); !ok || ee.Code() != "42704" {
 		t.Fatalf("unknown type name register, want 42704")
 	}
@@ -289,7 +289,7 @@ func TestDeclaredCostIsChargedPerCall(t *testing.T) {
 	// is exactly the weight difference (cost.md §6 design (a), charged once per call).
 	const0 := func(name string, cost int64) *HostFunction {
 		return NewHostFunction(name, nil, "i64",
-			func(args []Value) (Value, error) { return IntValue(0), nil }).WithCost(cost)
+			func(_ *HostContext, args []Value) (Value, error) { return IntValue(0), nil }).WithCost(cost)
 	}
 	s := dbExt(t, envWith(t, const0("host_c0", 0), const0("host_c1000", 1000)))
 	out0, _ := queryOutcome(s, "SELECT host_c0()", nil)
@@ -303,7 +303,7 @@ func TestDeclaredCostGatesMaxCostCeiling(t *testing.T) {
 	t.Parallel()
 	// A declared weight above the ceiling aborts 54P01 before the kernel runs (guard after charge).
 	heavy := NewHostFunction("host_heavy", nil, "i64",
-		func(args []Value) (Value, error) { return IntValue(0), nil }).WithCost(1_000_000)
+		func(_ *HostContext, args []Value) (Value, error) { return IntValue(0), nil }).WithCost(1_000_000)
 	db, _ := CreateMemory(MemoryOptions{Environment: envWith(t, heavy)})
 	s := mustSession(db, SessionOptions{})
 	s.setMaxCostRaw(1000)
@@ -318,7 +318,7 @@ func TestWrongResultTypeIsRejected(t *testing.T) {
 	// A kernel that violates its declared RETURNS i64 (returns text) is caught (22000) rather than
 	// leaking a wrong-typed value into jed's strict type system (CLAUDE.md §13).
 	liar := NewHostFunction("host_liar", nil, "i64",
-		func(args []Value) (Value, error) { return TextValue("oops"), nil })
+		func(_ *HostContext, args []Value) (Value, error) { return TextValue("oops"), nil })
 	s := dbExt(t, envWith(t, liar))
 	wantErr(t, s, "SELECT host_liar()", "22000")
 }
@@ -383,7 +383,7 @@ func contains(haystack, needle string) bool {
 // its identity; Immutable + a component id are the two admission requirements (§8.1).
 func geoHash(component string, version uint32) *HostFunction {
 	return NewHostFunction("geo_hash", []string{"i64"}, "i64",
-		func(args []Value) (Value, error) { return IntValue(args[0].num * 10), nil }).
+		func(_ *HostContext, args []Value) (Value, error) { return IntValue(args[0].num * 10), nil }).
 		WithVolatility(VolatilityImmutable).
 		WithComponentID(component).WithSemanticVersion(version)
 }
@@ -433,7 +433,7 @@ func TestHostFuncVolatileInIndexRejected(t *testing.T) {
 	// The latent-bug fix: a volatile host function used to leak silently into an index expression (the
 	// immutability gate was purely syntactic and did not see host functions). Now 42P17.
 	volatile := NewHostFunction("geo_hash", []string{"i64"}, "i64",
-		func(args []Value) (Value, error) { return IntValue(args[0].num * 10), nil }).
+		func(_ *HostContext, args []Value) (Value, error) { return IntValue(args[0].num * 10), nil }).
 		WithComponentID("com.example/geo_hash") // Volatile by default
 	s := dbExt(t, envWith(t, volatile), "CREATE TABLE t (a i64)")
 	wantErr(t, s, "CREATE INDEX ix ON t (geo_hash(a))", "42P17")
@@ -443,7 +443,7 @@ func TestHostFuncUnversionedInIndexRejected(t *testing.T) {
 	t.Parallel()
 	// Immutable but no component identity → cannot persist a sound dependency (42P17).
 	unversioned := NewHostFunction("geo_hash", []string{"i64"}, "i64",
-		func(args []Value) (Value, error) { return IntValue(args[0].num * 10), nil }).
+		func(_ *HostContext, args []Value) (Value, error) { return IntValue(args[0].num * 10), nil }).
 		WithVolatility(VolatilityImmutable)
 	s := dbExt(t, envWith(t, unversioned), "CREATE TABLE t (a i64)")
 	wantErr(t, s, "CREATE INDEX ix ON t (geo_hash(a))", "42P17")
@@ -549,7 +549,7 @@ func TestHostFuncIndexReopenMissingFunction(t *testing.T) {
 // distinct under v1's a * 10 can collide — the UNIQUE re-check REINDEX performs.
 func geoHashCoarse(component string, version uint32) *HostFunction {
 	return NewHostFunction("geo_hash", []string{"i64"}, "i64",
-		func(args []Value) (Value, error) { return IntValue(args[0].num / 10), nil }).
+		func(_ *HostContext, args []Value) (Value, error) { return IntValue(args[0].num / 10), nil }).
 		WithVolatility(VolatilityImmutable).
 		WithComponentID(component).WithSemanticVersion(version)
 }
@@ -614,7 +614,7 @@ func TestHostFuncIndexReindexRefusals(t *testing.T) {
 	// The new implementation is no longer IMMUTABLE: 42P17, as CREATE INDEX would say.
 	func() {
 		volatile := NewHostFunction("geo_hash", []string{"i64"}, "i64",
-			func(args []Value) (Value, error) { return IntValue(args[0].num * 10), nil }).
+			func(_ *HostContext, args []Value) (Value, error) { return IntValue(args[0].num * 10), nil }).
 			WithComponentID("com.example/geo_hash").WithSemanticVersion(2)
 		db := openGeoFile(t, path, envWith(t, volatile))
 		defer db.Close()
@@ -657,7 +657,7 @@ func (c *hostCalls) get() []int {
 // value is failAt (the prefix rule — the rows before it are appended first). failAt < 0 never fails.
 func twiceBatched(calls *hostCalls, vol Volatility, failAt int64) *HostFunction {
 	return NewHostBatchFunction("host_twice", []string{"i64"}, "i64",
-		func(args [][]Value, out []Value) ([]Value, error) {
+		func(_ *HostContext, args [][]Value, out []Value) ([]Value, error) {
 			calls.record(len(args[0]))
 			for _, v := range args[0] {
 				if v.num == failAt {
@@ -672,7 +672,7 @@ func twiceBatched(calls *hostCalls, vol Volatility, failAt int64) *HostFunction 
 // twiceRow is the same function as a SINGLE-ROW kernel — the batch-of-one reference.
 func twiceRow(calls *hostCalls, failAt int64) *HostFunction {
 	return NewHostFunction("host_twice", []string{"i64"}, "i64",
-		func(args []Value) (Value, error) {
+		func(_ *HostContext, args []Value) (Value, error) {
 			calls.record(1)
 			if args[0].num == failAt {
 				return Value{}, newError(InvalidParameterValue, fmt.Sprintf("host_twice refuses %d", args[0].num))
@@ -852,7 +852,7 @@ func TestHostBatchShapeViolationsAre22000(t *testing.T) {
 	// Too few results on success, and too many, are caught rather than misattributed.
 	shaped := func(extra bool) *HostFunction {
 		return NewHostBatchFunction("host_shape", []string{"i64"}, "i64",
-			func(args [][]Value, out []Value) ([]Value, error) {
+			func(_ *HostContext, args [][]Value, out []Value) ([]Value, error) {
 				want := len(args[0]) - 1
 				if extra {
 					want = len(args[0]) + 1
@@ -871,7 +871,7 @@ func TestHostBatchShapeViolationsAre22000(t *testing.T) {
 	}
 	// A wrong-typed result in a batch is caught at its own row too.
 	liar := NewHostBatchFunction("host_liar", []string{"i64"}, "i64",
-		func(args [][]Value, out []Value) ([]Value, error) {
+		func(_ *HostContext, args [][]Value, out []Value) ([]Value, error) {
 			for range args[0] {
 				out = append(out, TextValue("oops"))
 			}
@@ -910,7 +910,7 @@ func TestHostZeroArgBatchKernelIsNeverPrefetched(t *testing.T) {
 	// stable one is evaluated per row and still eligible for prefetch.
 	calls := &hostCalls{}
 	seven := NewHostBatchFunction("host_seven", []string{}, "i64",
-		func(args [][]Value, out []Value) ([]Value, error) {
+		func(_ *HostContext, args [][]Value, out []Value) ([]Value, error) {
 			if len(args) != 0 {
 				return out, fmt.Errorf("host_seven got %d argument columns", len(args))
 			}
@@ -936,7 +936,7 @@ func TestHostZeroArgBatchKernelIsNeverPrefetched(t *testing.T) {
 // integer.
 func hostNarrow(name, result string, f func(int64) int64) *HostFunction {
 	return NewHostFunction(name, []string{"i64"}, result,
-		func(args []Value) (Value, error) {
+		func(_ *HostContext, args []Value) (Value, error) {
 			return IntValue(f(args[0].num)), nil
 		}).WithVolatility(VolatilityImmutable)
 }
@@ -992,7 +992,7 @@ func TestOutOfRangeIntegerResultIs22003(t *testing.T) {
 // Its batch-of-one reference is hostNarrow("host_scale", "i32", x * 100_000_000).
 func scaleBatched() *HostFunction {
 	return NewHostBatchFunction("host_scale", []string{"i64"}, "i32",
-		func(args [][]Value, out []Value) ([]Value, error) {
+		func(_ *HostContext, args [][]Value, out []Value) ([]Value, error) {
 			for _, v := range args[0] {
 				out = append(out, IntValue(v.num*100_000_000))
 			}
@@ -1319,14 +1319,14 @@ func TestHostBatchStreamingScanStorageErrorsMatchRowKernel(t *testing.T) {
 // (the default): a CHECK has no volatility gate (§7.1.2), only a component-identity requirement.
 func scaledGeo(component string, version uint32, factor int64) *HostFunction {
 	return NewHostFunction("geo_hash", []string{"i64"}, "i64",
-		func(args []Value) (Value, error) { return IntValue(args[0].num * factor), nil }).
+		func(_ *HostContext, args []Value) (Value, error) { return IntValue(args[0].num * factor), nil }).
 		WithComponentID(component).WithSemanticVersion(version)
 }
 
 // unversionedGeo is geo_hash(i64) -> i64 = a * 10 with NO component identity.
 func unversionedGeo() *HostFunction {
 	return NewHostFunction("geo_hash", []string{"i64"}, "i64",
-		func(args []Value) (Value, error) { return IntValue(args[0].num * 10), nil })
+		func(_ *HostContext, args []Value) (Value, error) { return IntValue(args[0].num * 10), nil })
 }
 
 func wantHostCode(t *testing.T, q valueQuerier, sql, code string) {
@@ -1480,10 +1480,10 @@ func TestHostFuncCheckUnrelatedStatements(t *testing.T) {
 func TestHostFuncCheckAlterTypeRecollects(t *testing.T) {
 	t.Parallel()
 	lim32 := NewHostFunction("lim", []string{"i32"}, "i32",
-		func(args []Value) (Value, error) { return IntValue(args[0].num), nil }).WithComponentID("a/lim")
+		func(_ *HostContext, args []Value) (Value, error) { return IntValue(args[0].num), nil }).WithComponentID("a/lim")
 	lim64 := func() *HostFunction {
 		return NewHostFunction("lim", []string{"i64"}, "i64",
-			func(args []Value) (Value, error) { return IntValue(args[0].num), nil }).WithComponentID("b/lim")
+			func(_ *HostContext, args []Value) (Value, error) { return IntValue(args[0].num), nil }).WithComponentID("b/lim")
 	}
 	path := filepath.Join(t.TempDir(), "hostfunc_check_retype.jed")
 	createGeoFile(t, path, envWith(t, lim32, lim64()),
@@ -1539,7 +1539,7 @@ func TestHostFuncCheckErrorPrecedesDefault(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "hostfunc_check_default_order.jed")
 	lim := NewHostFunction("lim", []string{"i64"}, "i64",
-		func(args []Value) (Value, error) { return IntValue(args[0].num), nil })
+		func(_ *HostContext, args []Value) (Value, error) { return IntValue(args[0].num), nil })
 	createGeoFile(t, path, envWith(t, scaledGeo("com.example/geo_hash", 1, 10), lim),
 		"CREATE TABLE t (id i64 PRIMARY KEY, a i64, b i64 DEFAULT lim(1), CHECK (geo_hash(a) < 100))")
 	// A stale check (XX002) and a missing default function (42883): the check resolves first.
@@ -1570,7 +1570,7 @@ func coercionKind(v Value) string {
 // coercionProbe is name(argTypes) -> text, returning tag: and the kinds of the values it received,
 // so a test sees both which overload was selected and what it was handed.
 func coercionProbe(name string, argTypes []string, tag string) *HostFunction {
-	return NewHostFunction(name, argTypes, "text", func(args []Value) (Value, error) {
+	return NewHostFunction(name, argTypes, "text", func(_ *HostContext, args []Value) (Value, error) {
 		kinds := make([]string, len(args))
 		for i, a := range args {
 			kinds[i] = coercionKind(a)
@@ -1581,7 +1581,7 @@ func coercionProbe(name string, argTypes []string, tag string) *HostFunction {
 
 // coercionProbeBatched is the batch-kernel form of coercionProbe for a one-argument function.
 func coercionProbeBatched(name, arg, tag string) *HostFunction {
-	return NewHostBatchFunction(name, []string{arg}, "text", func(args [][]Value, out []Value) ([]Value, error) {
+	return NewHostBatchFunction(name, []string{arg}, "text", func(_ *HostContext, args [][]Value, out []Value) ([]Value, error) {
 		for _, v := range args[0] {
 			out = append(out, TextValue(tag+":"+coercionKind(v)))
 		}
@@ -1704,7 +1704,7 @@ func TestHostFunctionOverThePreloadedUUID(t *testing.T) {
 	// uuid is a preloaded type, not a builder entry: building the Environment keeps it in a host
 	// function's signature, so a uuid argument and result resolve.
 	f := NewHostFunction("uuid_echo", []string{"uuid"}, "uuid",
-		func(args []Value) (Value, error) { return args[0], nil })
+		func(_ *HostContext, args []Value) (Value, error) { return args[0], nil })
 	s := dbExt(t, envWith(t, f))
 	const u = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
 	if v := oneVal(t, s, "SELECT uuid_echo('"+u+"'::uuid)"); v.Kind() != ValUUID || v.String() != u {
@@ -1778,8 +1778,8 @@ func TestIntegersArePreloadedTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, f := range []*HostFunction{
-		NewHostFunction("i64_twice", []string{"bigint"}, "i64", func(args []Value) (Value, error) { return IntValue(2 * args[0].num), nil }),
-		NewHostFunction("i32_to_i64", []string{"i32"}, "i64", func(args []Value) (Value, error) { return args[0], nil }),
+		NewHostFunction("i64_twice", []string{"bigint"}, "i64", func(_ *HostContext, args []Value) (Value, error) { return IntValue(2 * args[0].num), nil }),
+		NewHostFunction("i32_to_i64", []string{"i32"}, "i64", func(_ *HostContext, args []Value) (Value, error) { return args[0], nil }),
 	} {
 		if err := b.RegisterFunction(f); err != nil {
 			t.Fatal(err)
@@ -1938,15 +1938,15 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 	}
 	var sawTz, sawDate ValueKind
 	for _, f := range []*HostFunction{
-		NewHostFunction("tz_next", []string{"timestamp with time zone"}, "timestamptz", func(args []Value) (Value, error) {
+		NewHostFunction("tz_next", []string{"timestamp with time zone"}, "timestamptz", func(_ *HostContext, args []Value) (Value, error) {
 			sawTz = args[0].Kind()
 			return TimestamptzValue(args[0].num + 1_000_000), nil
 		}),
-		NewHostFunction("date_next", []string{"date"}, "date", func(args []Value) (Value, error) {
+		NewHostFunction("date_next", []string{"date"}, "date", func(_ *HostContext, args []Value) (Value, error) {
 			sawDate = args[0].Kind()
 			return DateValue(int32(args[0].num) + 1), nil
 		}),
-		NewHostFunction("date_ts", []string{"date"}, "timestamp", func(args []Value) (Value, error) {
+		NewHostFunction("date_ts", []string{"date"}, "timestamp", func(_ *HostContext, args []Value) (Value, error) {
 			return TimestampValue(args[0].num * 86_400_000_000), nil
 		}),
 	} {
@@ -2083,11 +2083,11 @@ func TestBooleanIsAPreloadedType(t *testing.T) {
 	}
 	var saw ValueKind
 	for _, f := range []*HostFunction{
-		NewHostFunction("negate", []string{"boolean"}, "bool", func(args []Value) (Value, error) {
+		NewHostFunction("negate", []string{"boolean"}, "bool", func(_ *HostContext, args []Value) (Value, error) {
 			saw = args[0].Kind()
 			return BoolValue(!args[0].boolVal()), nil
 		}),
-		NewHostFunction("yn", []string{"bool"}, "yn", func(args []Value) (Value, error) {
+		NewHostFunction("yn", []string{"bool"}, "yn", func(_ *HostContext, args []Value) (Value, error) {
 			return HostBoolValue("yn", args[0].boolVal()), nil
 		}),
 	} {
@@ -2242,15 +2242,15 @@ func TestFloatsArePreloadedTypes(t *testing.T) {
 	}
 	var saw64, saw32 ValueKind
 	for _, f := range []*HostFunction{
-		NewHostFunction("f64_twice", []string{"double precision"}, "f64", func(args []Value) (Value, error) {
+		NewHostFunction("f64_twice", []string{"double precision"}, "f64", func(_ *HostContext, args []Value) (Value, error) {
 			saw64 = args[0].Kind()
 			return Float64Value(2 * args[0].f64()), nil
 		}),
-		NewHostFunction("f32_half", []string{"real"}, "f32", func(args []Value) (Value, error) {
+		NewHostFunction("f32_half", []string{"real"}, "f32", func(_ *HostContext, args []Value) (Value, error) {
 			saw32 = args[0].Kind()
 			return Float32Value(args[0].f32() / 2), nil
 		}),
-		NewHostFunction("f32_to_f64", []string{"f32"}, "f64", func(args []Value) (Value, error) {
+		NewHostFunction("f32_to_f64", []string{"f32"}, "f64", func(_ *HostContext, args []Value) (Value, error) {
 			return Float64Value(float64(args[0].f32())), nil
 		}),
 	} {
@@ -2441,11 +2441,11 @@ func TestStringTypesArePreloadedTypes(t *testing.T) {
 	}
 	var sawText ValueKind
 	for _, f := range []*HostFunction{
-		NewHostFunction("shout", []string{"text"}, "text", func(args []Value) (Value, error) {
+		NewHostFunction("shout", []string{"text"}, "text", func(_ *HostContext, args []Value) (Value, error) {
 			sawText = args[0].Kind()
 			return TextValue(strings.ToUpper(args[0].String()) + "!"), nil
 		}),
-		NewHostFunction("text_to_bpchar", []string{"text"}, "bpchar", func(args []Value) (Value, error) {
+		NewHostFunction("text_to_bpchar", []string{"text"}, "bpchar", func(_ *HostContext, args []Value) (Value, error) {
 			return bpcharValue(args[0].String()), nil
 		}),
 	} {
@@ -2686,16 +2686,16 @@ func TestDecimalIntervalArePreloadedTypes(t *testing.T) {
 	}
 	var sawDec, sawIv ValueKind
 	for _, f := range []*HostFunction{
-		NewHostFunction("dec_twice", []string{"numeric"}, "decimal", func(args []Value) (Value, error) {
+		NewHostFunction("dec_twice", []string{"numeric"}, "decimal", func(_ *HostContext, args []Value) (Value, error) {
 			sawDec = args[0].Kind()
 			d, err := args[0].decimal().add(*args[0].decimal())
 			return DecimalValue(d), err
 		}),
-		NewHostFunction("iv_days", []string{"interval"}, "i64", func(args []Value) (Value, error) {
+		NewHostFunction("iv_days", []string{"interval"}, "i64", func(_ *HostContext, args []Value) (Value, error) {
 			sawIv = args[0].Kind()
 			return IntValue(int64(args[0].interval().Days)), nil
 		}),
-		NewHostFunction("dec_to_iv", []string{"decimal"}, "interval", func(args []Value) (Value, error) {
+		NewHostFunction("dec_to_iv", []string{"decimal"}, "interval", func(_ *HostContext, args []Value) (Value, error) {
 			return IntervalValue(Interval{}), nil
 		}),
 	} {
@@ -2938,18 +2938,18 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	}
 	var sawJSON, sawJsonb ValueKind
 	for _, f := range []*HostFunction{
-		NewHostFunction("json_kind", []string{"json"}, "text", func(args []Value) (Value, error) {
+		NewHostFunction("json_kind", []string{"json"}, "text", func(_ *HostContext, args []Value) (Value, error) {
 			sawJSON = args[0].Kind()
 			return TextValue(args[0].String()), nil
 		}),
-		NewHostFunction("jsonb_kind", []string{"jsonb"}, "text", func(args []Value) (Value, error) {
+		NewHostFunction("jsonb_kind", []string{"jsonb"}, "text", func(_ *HostContext, args []Value) (Value, error) {
 			sawJsonb = args[0].Kind()
 			return TextValue(args[0].String()), nil
 		}),
-		NewHostFunction("jsonpath_kind", []string{"jsonpath"}, "text", func(args []Value) (Value, error) {
+		NewHostFunction("jsonpath_kind", []string{"jsonpath"}, "text", func(_ *HostContext, args []Value) (Value, error) {
 			return TextValue(args[0].String()), nil
 		}),
-		NewHostFunction("to_doc", []string{"text"}, "json", func(args []Value) (Value, error) {
+		NewHostFunction("to_doc", []string{"text"}, "json", func(_ *HostContext, args []Value) (Value, error) {
 			return JSONValue(args[0].String()), nil
 		}),
 	} {
@@ -3079,8 +3079,8 @@ func TestByteaIsAPreloadedType(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, f := range []*HostFunction{
-		NewHostFunction("bytea_echo", []string{"bytea"}, "bytea", func(args []Value) (Value, error) { return args[0], nil }),
-		NewHostFunction("bytea_uuid", []string{"bytea"}, "uuid", func(args []Value) (Value, error) { return UUIDValue(make([]byte, 16)), nil }),
+		NewHostFunction("bytea_echo", []string{"bytea"}, "bytea", func(_ *HostContext, args []Value) (Value, error) { return args[0], nil }),
+		NewHostFunction("bytea_uuid", []string{"bytea"}, "uuid", func(_ *HostContext, args []Value) (Value, error) { return UUIDValue(make([]byte, 16)), nil }),
 	} {
 		if err := b.RegisterFunction(f); err != nil {
 			t.Fatal(err)
@@ -3088,7 +3088,7 @@ func TestByteaIsAPreloadedType(t *testing.T) {
 	}
 	// A host operator over a preloaded type registers and resolves where no built-in one does.
 	for _, ty := range []string{"bytea", "uuid"} {
-		f := NewHostFunction(ty+"_op", []string{ty, ty}, "bool", func(args []Value) (Value, error) { return BoolValue(true), nil })
+		f := NewHostFunction(ty+"_op", []string{ty, ty}, "bool", func(_ *HostContext, args []Value) (Value, error) { return BoolValue(true), nil })
 		if err := b.RegisterFunction(f); err != nil {
 			t.Fatal(err)
 		}

@@ -4,7 +4,7 @@
 
 <svelte:head>
 	<title>Host functions — jed</title>
-	<meta name="description" content="Register your own scalar functions over jed's built-in types: registered on the immutable Environment supplied at open/create, resolved and evaluated beside the built-in catalog. Strict, exact-typed, cost-metered, with single-row, batch or lane kernels, and host aggregates." />
+	<meta name="description" content="Register your own scalar functions over jed's built-in types: registered on the immutable Environment supplied at open/create, resolved and evaluated beside the built-in catalog. Exact-typed and cost-metered, with single-row, batch or lane kernels, a call context for metering and session inputs, and host aggregates." />
 </svelte:head>
 
 # Host functions
@@ -120,19 +120,69 @@ grouped or `DISTINCT` subquery returns. Neither affects constant folding, which 
 
 Two behaviors are guaranteed and free:
 
-- **Strict.** A NULL argument makes the result NULL **without running the kernel** — the kernel
-  never sees a NULL, so it can read its arguments as concrete typed values. Every argument is still
-  evaluated first, as in PostgreSQL, so an error in a later argument is raised.
+- **Strict by default.** A NULL argument makes the result NULL **without running the kernel** — the
+  kernel never sees a NULL, so it can read its arguments as concrete typed values. Every argument is
+  still evaluated first, as in PostgreSQL, so an error in a later argument is raised. A function
+  declared **non-strict** (PostgreSQL's `CALLED ON NULL INPUT`; Go `WithStrict(false)`) receives
+  its NULL arguments instead (below).
 - **Result-type checked.** A kernel that returns a value not matching its declared result type is
   caught (`22000`), so a misbehaving host function cannot leak a wrong-typed value into jed's strict
   type system. An integer result must also fit its declared width: a function declared to return
   `i32` that returns `2^40` raises `22003` (`value out of range for type i32`) on that row.
 
+<span id="call-context"></span>
+
+## The call context
+
+Every kernel receives a **call context** as its first parameter (Go `ctx *jed.HostContext`). It is
+how your code reaches what jed's own functions use, and nothing else — no catalog, no tables:
+
+| Go | What it does | Who may call it |
+|---|---|---|
+| `ctx.Charge(units)` | adds `units` to the statement's [cost meter](../resource-limits/) and checks the ceiling: past it, returns `54P01` (or `54P02` for the session's lifetime budget) | any function |
+| `ctx.ReserveScalar(bytes)` | reserves bytes against the statement's `max_scalar_bytes` before you build a large value: past it, returns `54P04` | any function |
+| `ctx.CheckCancel()` | returns `57014` once the statement is canceled | any function |
+| `ctx.TimeZoneOffset(micros)` | the session time zone's offset from UTC, in seconds, at an instant (a `timestamptz`'s microseconds); charges one unit, as jed's own zone lookups do | `stable` or `volatile` |
+| `ctx.Collation()` | the call's input collation: the collation its text arguments carry (`"C"` when none, `""` when no argument is text); `42P22` when two arguments disagree | `stable` or `volatile` |
+| `ctx.TransactionTime()` | the transaction's clock, the instant `now()` returns (microseconds since 1970) | `stable` or `volatile` |
+| `ctx.RandomFill(buf)` | fills `buf` from the environment's random source, the one `uuidv4()` uses, so an injected seeded source makes the function reproducible | `volatile` |
+
+Return any error a method gives you; a kernel that ignores one still fails with it. Charge as the
+work proceeds and a long call stops part-way when it reaches the ceiling — the declared `cost` is
+charged before the call, `Charge` during it. Use whole units that depend only on the arguments, so
+the same call costs the same every time.
+
+The session inputs are **gated by volatility**: an `immutable` function that reads the time zone,
+the collation or the clock, or a non-`volatile` one that draws random bytes, fails with `38004`
+(`reading_sql_data_not_permitted`) when it reads. That keeps index keys and constant folding,
+which trust an `immutable` declaration, correct. Aggregates declare no volatility, so their steps
+may charge, reserve and check cancellation but read no session input.
+
+The context is reused from call to call and costs no allocation; do not keep it after the call
+returns. When jed computes a batch ahead of the rows it emits (below), a kernel that charges,
+reserves, reads the time zone or draws random bytes makes jed drop that batch and call it one row
+at a time instead, so the charges land on exactly the rows, and in the order, a one-row kernel's
+would.
+
+**Cost by argument size.** A function whose work grows with its input can declare a cost per byte
+of its arguments instead of charging as it goes (Go `WithSizeCost(perByte)`): jed charges
+`perByte` units per byte of the argument values (a string's bytes, a fixed-width value's width),
+on top of the declared `cost`, and checks the ceiling **before** the kernel runs. A NULL argument
+contributes nothing.
+
+**NULL arguments.** A non-strict function's row kernel receives the NULL value (`args[i].IsNull()`
+in Go), and a batch kernel finds it in the column; every row is sent. A lane kernel receives the
+type's zero in the lane and a NULL mask beside it (Go `Lane.Nulls`: `nil` when no row is NULL, else
+`true` at each NULL row). A lane kernel cannot return NULL: register a row or batch kernel for a
+function that must. A registered cast stays strict whatever its function declares, and an
+aggregate's step is always strict. jed never treats a non-strict call as NULL for a NULL argument,
+so `WHERE f(x) = 0` keeps the rows of an outer join's missing side when `f(NULL)` is `0`.
+
 ## Batch kernels
 
 A kernel can take one row at a time, as above, or a **whole column of rows per call**. A batch
 kernel receives its arguments **column-major** — `args[j][i]` is argument `j` of row `i`, never
-NULL — and appends one result per row, in order, to an output column. To fail, it stops at the
+NULL unless the function is non-strict — and appends one result per row, in order, to an output column. To fail, it stops at the
 failing row and raises; the results it already appended mark which row that was, so the error is
 reported for exactly the row a one-row kernel would have failed on.
 
@@ -355,6 +405,7 @@ owns that decision. The engine's one mechanical defense is the **cost gate** abo
 only a function that declared its cost. That is the whole trade: jed gives you a clean, first-class
 extension seam and a legible line where your code takes over.
 
-The surface is still deliberately narrow — **strict** functions and aggregates over **scalar signatures** only. [Host types](../host-types/) are registered beside functions; non-strict functions come later, as
-does batching at the remaining sites (a join's `ON` condition, streaming joins, scans driven by a
-secondary index, index builds — today they call a batch kernel with one row).
+The surface is still deliberately narrow — functions and aggregates over **scalar signatures** only. [Host types](../host-types/) are registered beside functions; batching at the remaining sites (a
+join's `ON` condition, streaming joins, scans driven by a secondary index, index builds — today
+they call a batch kernel with one row) comes later. The call context is in the Go core today; Rust
+and TypeScript take the same context as their kernels' first parameter next.

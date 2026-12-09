@@ -16,7 +16,7 @@ func main() {
 	// never sees one, and a group with no rows ends in the initial state.
 	err := builder.RegisterAggregate(
 		jed.NewHostAggregate("sum_sq", []string{"i64"}, "i64", "i64",
-			func(state jed.Value, args []jed.Value) (jed.Value, error) {
+			func(_ *jed.HostContext, state jed.Value, args []jed.Value) (jed.Value, error) {
 				var acc, x int64
 				if err := state.Scan(&acc); err != nil {
 					return jed.Value{}, err
@@ -36,7 +36,7 @@ func main() {
 	// it an order with ORDER BY inside the call.
 	err = builder.RegisterAggregate(
 		jed.NewHostAggregate("tags", []string{"text"}, "text", "text",
-			func(state jed.Value, args []jed.Value) (jed.Value, error) {
+			func(_ *jed.HostContext, state jed.Value, args []jed.Value) (jed.Value, error) {
 				var acc, x string
 				if err := state.Scan(&acc); err != nil {
 					return jed.Value{}, err
@@ -50,7 +50,7 @@ func main() {
 				return jed.TextValue(acc + x), nil
 			}).
 			WithInitial(jed.TextValue("")).
-			WithFinal(func(state jed.Value) (jed.Value, error) {
+			WithFinal(func(_ *jed.HostContext, state jed.Value) (jed.Value, error) {
 				var s string
 				if err := state.Scan(&s); err != nil {
 					return jed.Value{}, err

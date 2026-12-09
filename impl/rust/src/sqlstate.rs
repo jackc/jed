@@ -132,6 +132,8 @@ pub enum SqlState {
     InvalidSavepointSpecification,
     /// 38000 — host function {name} raised {detail}
     ExternalRoutineException,
+    /// 38004 — {detail}
+    ReadingSqlDataNotPermitted,
     /// 42601 — syntax error: {detail}
     SyntaxError,
     /// 42602 — invalid name syntax
@@ -310,6 +312,7 @@ impl SqlState {
             SqlState::StaleKey => "28P04",
             SqlState::InvalidSavepointSpecification => "3B001",
             SqlState::ExternalRoutineException => "38000",
+            SqlState::ReadingSqlDataNotPermitted => "38004",
             SqlState::SyntaxError => "42601",
             SqlState::InvalidName => "42602",
             SqlState::UndefinedTable => "42P01",
@@ -434,6 +437,7 @@ impl SqlState {
             "28P04" => Some(SqlState::StaleKey),
             "3B001" => Some(SqlState::InvalidSavepointSpecification),
             "38000" => Some(SqlState::ExternalRoutineException),
+            "38004" => Some(SqlState::ReadingSqlDataNotPermitted),
             "42601" => Some(SqlState::SyntaxError),
             "42602" => Some(SqlState::InvalidName),
             "42P01" => Some(SqlState::UndefinedTable),
@@ -567,6 +571,7 @@ pub const ERRORS: &[ErrorDesc] = &[
     ErrorDesc { code: "28P04", name: "stale_key", class: "invalid authorization specification" },
     ErrorDesc { code: "3B001", name: "invalid_savepoint_specification", class: "invalid savepoint specification" },
     ErrorDesc { code: "38000", name: "external_routine_exception", class: "external routine exception" },
+    ErrorDesc { code: "38004", name: "reading_sql_data_not_permitted", class: "external routine exception" },
     ErrorDesc { code: "42601", name: "syntax_error", class: "syntax error or access rule violation" },
     ErrorDesc { code: "42602", name: "invalid_name", class: "syntax error or access rule violation" },
     ErrorDesc { code: "42P01", name: "undefined_table", class: "syntax error or access rule violation" },

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 
 	jed "github.com/jackc/jed/impl/go"
 )
@@ -21,7 +22,7 @@ func main() {
 	// inside the untrusted-query bound.
 	err := builder.RegisterFunction(
 		jed.NewHostFunction("discount", []string{"i64", "i64"}, "i64",
-			func(args []jed.Value) (jed.Value, error) {
+			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 				var cents, pct int64
 				if err := args[0].Scan(&cents); err != nil {
 					return jed.Value{}, err
@@ -47,7 +48,7 @@ func main() {
 	// errors either way.
 	err = builder.RegisterFunction(
 		jed.NewHostBatchFunction("with_tax", []string{"i64"}, "i64",
-			func(args [][]jed.Value, out []jed.Value) ([]jed.Value, error) {
+			func(_ *jed.HostContext, args [][]jed.Value, out []jed.Value) ([]jed.Value, error) {
 				for _, v := range args[0] {
 					var cents int64
 					if err := v.Scan(&cents); err != nil {
@@ -56,6 +57,26 @@ func main() {
 					out = append(out, jed.IntValue(cents+cents*8/100))
 				}
 				return out, nil
+			}).
+			WithVolatility(jed.VolatilityImmutable))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// shout(text) -> the text upper-cased, metering its own work through the call context every
+	// kernel receives first: one unit per 64 bytes against the statement's cost ceiling (54P01 past
+	// it), and the result's size reserved against max_scalar_bytes (54P04) before it is built.
+	err = builder.RegisterFunction(
+		jed.NewHostFunction("shout", []string{"text"}, "text",
+			func(ctx *jed.HostContext, args []jed.Value) (jed.Value, error) {
+				s := args[0].String()
+				if err := ctx.Charge(int64(len(s)/64 + 1)); err != nil {
+					return jed.Value{}, err
+				}
+				if err := ctx.ReserveScalar(int64(len(s))); err != nil {
+					return jed.Value{}, err
+				}
+				return jed.TextValue(strings.ToUpper(s)), nil
 			}).
 			WithVolatility(jed.VolatilityImmutable))
 	if err != nil {
@@ -79,14 +100,14 @@ func main() {
 
 	// Call it by name from SQL, exactly like a built-in.
 	rows, err := db.Query(ctx,
-		"SELECT name, discount(price_cents, 15) AS sale, with_tax(price_cents) AS total FROM product ORDER BY id")
+		"SELECT shout(name), discount(price_cents, 15) AS sale, with_tax(price_cents) AS total FROM product ORDER BY id")
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		r := rows.Row()
-		// Mug -> 1063 / 1350, Notebook -> 340 / 432
+		// MUG -> 1063 / 1350, NOTEBOOK -> 340 / 432
 		fmt.Printf("%s -> %s / %s\n", r[0], r[1], r[2])
 	}
 	if err := rows.Err(); err != nil {

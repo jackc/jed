@@ -11,7 +11,7 @@ import (
 // sumSqRow is a host aggregate summing squares of i64, stepping one row at a time.
 func sumSqRow(name string) *HostAggregate {
 	return NewHostAggregate(name, []string{"i64"}, "i64", "i64",
-		func(state Value, args []Value) (Value, error) {
+		func(_ *HostContext, state Value, args []Value) (Value, error) {
 			x := args[0].num
 			if x == 9999 {
 				return Value{}, newError(InvalidParameterValue, "step refuses 9999")
@@ -23,7 +23,7 @@ func sumSqRow(name string) *HostAggregate {
 // sumSqLane is sumSqRow with a lane step: the engine hands it one-row lanes.
 func sumSqLane(name string) *HostAggregate {
 	return NewHostLaneAggregate(name, []string{"i64"}, "i64", "i64",
-		func(state Value, args []Lane) (Value, error) {
+		func(_ *HostContext, state Value, args []Lane) (Value, error) {
 			if len(args[0].Int64) != 1 {
 				return Value{}, fmt.Errorf("lane of %d rows", len(args[0].Int64))
 			}
@@ -48,9 +48,9 @@ func aggEnv(t *testing.T, aggs ...*HostAggregate) *Environment {
 
 func TestHostAggregateRegistrationErrors(t *testing.T) {
 	t.Parallel()
-	step := func(state Value, args []Value) (Value, error) { return state, nil }
-	laneStep := func(state Value, args []Lane) (Value, error) { return state, nil }
-	final := func(state Value) (Value, error) { return state, nil }
+	step := func(_ *HostContext, state Value, args []Value) (Value, error) { return state, nil }
+	laneStep := func(_ *HostContext, state Value, args []Lane) (Value, error) { return state, nil }
+	final := func(_ *HostContext, state Value) (Value, error) { return state, nil }
 	cases := []struct {
 		name string
 		agg  *HostAggregate
@@ -100,7 +100,7 @@ func TestHostAggregateRegistrationErrors(t *testing.T) {
 	}
 
 	// 42723 both ways between host functions and host aggregates.
-	fn := NewHostFunction("both", []string{"i64"}, "i64", func(args []Value) (Value, error) { return args[0], nil })
+	fn := NewHostFunction("both", []string{"i64"}, "i64", func(_ *HostContext, args []Value) (Value, error) { return args[0], nil })
 	b = NewEnvironmentBuilder()
 	if err := b.RegisterFunction(fn); err != nil {
 		t.Fatal(err)
@@ -119,7 +119,7 @@ func TestHostAggregateRegistrationErrors(t *testing.T) {
 
 func TestHostAggregateOrderDependentRecorded(t *testing.T) {
 	t.Parallel()
-	step := func(state Value, args []Value) (Value, error) { return state, nil }
+	step := func(_ *HostContext, state Value, args []Value) (Value, error) { return state, nil }
 	env := aggEnv(t,
 		NewHostAggregate("plain_agg", []string{"i64"}, "i64", "i64", step),
 		NewHostAggregate("ordered_agg", []string{"i64"}, "i64", "i64", step).OrderDependent().WithCost(7))
@@ -166,16 +166,16 @@ func TestHostLaneAggregateMatchesRowAggregate(t *testing.T) {
 // when its group table spills under a tiny work_mem.
 func TestHostAggregateSpillMatchesResident(t *testing.T) {
 	t.Parallel()
-	step := func(state Value, args []Value) (Value, error) {
+	step := func(_ *HostContext, state Value, args []Value) (Value, error) {
 		if args[0].num < 0 {
 			return NullValue(), nil
 		}
 		return TextValue(state.str() + fmt.Sprintf(",%d", args[0].num)), nil
 	}
 	joinAgg := NewHostAggregate("join_agg", []string{"i64"}, "text", "text", step).WithInitial(TextValue("")).
-		WithFinal(func(state Value) (Value, error) { return TextValue("[" + state.str() + "]"), nil }).OrderDependent()
+		WithFinal(func(_ *HostContext, state Value) (Value, error) { return TextValue("[" + state.str() + "]"), nil }).OrderDependent()
 	firstAgg := NewHostAggregate("first_sum", []string{"i64"}, "i64", "i64",
-		func(state Value, args []Value) (Value, error) {
+		func(_ *HostContext, state Value, args []Value) (Value, error) {
 			if args[0].num < 0 {
 				return NullValue(), nil
 			}

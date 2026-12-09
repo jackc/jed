@@ -806,6 +806,9 @@ var supportedCapabilities = []string{
 	"host.json_args",
 	// A host registration behaves as jed's own (builtin-registration.md §7 step 0).
 	"host.registration_consistency",
+	// The host kernel context, non-strict registration and size-scaled cost
+	// (builtin-registration.md §3.2 items 1–2, §3.1 item 3).
+	"host.kernel_context",
 	"func.local_clock",
 	"grammar.datetime_typmod_zone_literal",
 	// interval ± interval → interval and unary minus (interval.md §5).

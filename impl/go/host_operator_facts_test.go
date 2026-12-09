@@ -14,7 +14,7 @@ import (
 func TestHostOperatorFactsRegistration(t *testing.T) {
 	t.Parallel()
 	b := NewEnvironmentBuilder()
-	k := func([]Value) (Value, error) { return BoolValue(true), nil }
+	k := func(*HostContext, []Value) (Value, error) { return BoolValue(true), nil }
 	for _, f := range []*HostFunction{
 		NewHostFunction("f_ti", []string{"text", "i64"}, "bool", k),
 		NewHostFunction("f_it", []string{"i64", "text"}, "bool", k),

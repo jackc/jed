@@ -14,7 +14,7 @@ import (
 
 // boolToDecimal is boolean → decimal (true 1, false 0), as the layouts extension's bool_to_decimal.
 func boolToDecimal(component string, version uint32) *HostFunction {
-	return NewHostFunction("bool_to_decimal", []string{"bool"}, "decimal", func(a []Value) (Value, error) {
+	return NewHostFunction("bool_to_decimal", []string{"bool"}, "decimal", func(_ *HostContext, a []Value) (Value, error) {
 		var b bool
 		_ = a[0].Scan(&b)
 		d, _ := ParseDecimal(map[bool]string{true: "1", false: "0"}[b])
@@ -24,7 +24,7 @@ func boolToDecimal(component string, version uint32) *HostFunction {
 
 // i16ToBool is i16 → boolean (nonzero true), as the layouts extension's i16_to_bool.
 func i16ToBool() *HostFunction {
-	return NewHostFunction("i16_to_bool", []string{"i16"}, "bool", func(a []Value) (Value, error) {
+	return NewHostFunction("i16_to_bool", []string{"i16"}, "bool", func(_ *HostContext, a []Value) (Value, error) {
 		var n int64
 		_ = a[0].Scan(&n)
 		return BoolValue(n != 0), nil
@@ -55,7 +55,7 @@ func builtinCastEnv(t *testing.T, withBoolCast bool, version uint32) *Environmen
 func TestRegisterBuiltinCastErrors(t *testing.T) {
 	t.Parallel()
 	b := NewEnvironmentBuilder()
-	ident := func(a []Value) (Value, error) { return a[0], nil }
+	ident := func(_ *HostContext, a []Value) (Value, error) { return a[0], nil }
 	for _, f := range []*HostFunction{
 		NewHostFunction("i16_i32", []string{"i16"}, "i32", ident),
 		NewHostFunction("bool_dec", []string{"bool"}, "decimal", ident),
@@ -240,7 +240,7 @@ func TestBuiltinCastIndexDependency(t *testing.T) {
 func TestBuiltinCastLiteralStores(t *testing.T) {
 	t.Parallel()
 	b := NewEnvironmentBuilder()
-	f := NewHostFunction("i64_to_bool", []string{"i64"}, "bool", func(a []Value) (Value, error) {
+	f := NewHostFunction("i64_to_bool", []string{"i64"}, "bool", func(_ *HostContext, a []Value) (Value, error) {
 		var n int64
 		_ = a[0].Scan(&n)
 		return BoolValue(n != 0), nil
@@ -350,7 +350,7 @@ func TestBuiltinCastArrayElementAdmission(t *testing.T) {
 		}
 		return b.Build()
 	}
-	kernel := func(a []Value) (Value, error) {
+	kernel := func(_ *HostContext, a []Value) (Value, error) {
 		var b bool
 		_ = a[0].Scan(&b)
 		d, _ := ParseDecimal(map[bool]string{true: "1", false: "0"}[b])
@@ -385,7 +385,7 @@ func TestBuiltinCastArrayElementAdmission(t *testing.T) {
 func TestBuiltinCastArrayElementAttempt(t *testing.T) {
 	t.Parallel()
 	volatile := NewEnvironmentBuilder()
-	if err := volatile.RegisterFunction(NewHostFunction("bool_to_decimal", []string{"bool"}, "decimal", func(a []Value) (Value, error) {
+	if err := volatile.RegisterFunction(NewHostFunction("bool_to_decimal", []string{"bool"}, "decimal", func(_ *HostContext, a []Value) (Value, error) {
 		return DecimalValue(Decimal{}), nil
 	})); err != nil {
 		t.Fatal(err)
@@ -516,17 +516,17 @@ func TestHostJSONFamilySignatures(t *testing.T) {
 	t.Parallel()
 	b := NewEnvironmentBuilder()
 	for _, f := range []*HostFunction{
-		NewHostFunction("mk_jsonb", []string{"i64"}, "jsonb", func(a []Value) (Value, error) {
+		NewHostFunction("mk_jsonb", []string{"i64"}, "jsonb", func(_ *HostContext, a []Value) (Value, error) {
 			n, err := jsonbIn(`{"a": 1, "b": [1, 2]}`)
 			return JSONBValue(n), err
 		}),
-		NewHostFunction("mk_json", []string{"i64"}, "json", func(a []Value) (Value, error) {
+		NewHostFunction("mk_json", []string{"i64"}, "json", func(_ *HostContext, a []Value) (Value, error) {
 			return JSONValue(`{"a":  1}`), nil
 		}),
-		NewHostFunction("mk_path", []string{"i64"}, "jsonpath", func(a []Value) (Value, error) {
+		NewHostFunction("mk_path", []string{"i64"}, "jsonpath", func(_ *HostContext, a []Value) (Value, error) {
 			return JSONPathValue(`$."a"`), nil
 		}),
-		NewHostFunction("jb_plus", []string{"jsonb", "i64"}, "i64", func(a []Value) (Value, error) {
+		NewHostFunction("jb_plus", []string{"jsonb", "i64"}, "i64", func(_ *HostContext, a []Value) (Value, error) {
 			var n JSONNode
 			if err := a[0].Scan(&n); err != nil {
 				return Value{}, err
@@ -541,7 +541,7 @@ func TestHostJSONFamilySignatures(t *testing.T) {
 	if err := b.RegisterOperator(NewHostOperator("+", "jb_plus", "jsonb", "i64")); err != nil {
 		t.Fatal(err)
 	}
-	agg := NewHostAggregate("jb_count", []string{"jsonb"}, "i64", "i64", func(st Value, _ []Value) (Value, error) {
+	agg := NewHostAggregate("jb_count", []string{"jsonb"}, "i64", "i64", func(_ *HostContext, st Value, _ []Value) (Value, error) {
 		return IntValue(st.num + 1), nil
 	}).WithInitial(IntValue(0))
 	if err := b.RegisterAggregate(agg); err != nil {

@@ -365,6 +365,17 @@ must carry:
 - **A cost contract** — one of the three [cost.md](cost.md) §6 designs (§9 below). Without one, the
   function is admissible **only** on a handle with `max_cost = 0` — i.e. *not* the untrusted-query
   surface (CLAUDE.md §13).
+- **NULL handling** ([builtin-registration.md](builtin-registration.md) §3.1 item 3). A function is
+  **strict** by default (PostgreSQL's `STRICT` / `RETURNS NULL ON NULL INPUT`): a NULL argument
+  gives NULL without a call. Declared non-strict (`CALLED ON NULL INPUT`; Go
+  `WithStrict(false)`), its kernel receives NULL arguments (§4.2.4 *NULL arguments*), and nothing
+  in the engine treats the call as strict: a NULL argument does not make it NULL, and a predicate
+  over it does not reject NULL. A registered cast is strict whatever its function declares — a
+  NULL casts to NULL without a call, as PostgreSQL's casts do — and a host aggregate's step stays
+  strict (§4.2.3).
+- **A kernel context** (§4.2.4): every kernel's first parameter, through which it charges the
+  meter, reserves scalar bytes, checks cancellation and reads the session inputs its volatility
+  permits.
 - **Volatility** (`immutable` / `stable` / `volatile`, PG's notion) governs planning: only an
   `immutable` function may back an index expression (§8.1) or be constant-folded
   ([planner.md §3.7](planner.md)), and any but a `volatile` one is a plan-time constant over constant
@@ -416,8 +427,9 @@ registry adapts into a batch kernel (a loop over the rows). Results never depend
 only whether the executor prefetches does (rule 1 below).
 
 **The call.** `args` is **column-major**: `args[j][i]` is argument `j` of row `i`; every column has
-the same length `n ≥ 1`, and no value is NULL (the function is strict — a row with any NULL argument
-yields NULL, after all its arguments are evaluated, and is never sent to the kernel). The kernel **appends** one result per row, in row order,
+the same length `n ≥ 1`, and no value is NULL when the function is strict (the default — a row with
+any NULL argument yields NULL, after all its arguments are evaluated, and is never sent to the
+kernel; a non-strict function's rows carry their NULLs, §4.2.4). The kernel **appends** one result per row, in row order,
 to an output column it is handed. It returns success, or an error; **on error, the number of results
 it appended is the index of the failing row** — rows before it succeeded, and their results stand.
 This prefix rule is what keeps error ordering identical to scalar evaluation without a per-row result
@@ -430,7 +442,7 @@ rule 2 below); batching buys nothing without argument columns to amortize.
 
 | | Rust | Go | TS |
 |---|---|---|---|
-| batch kernel | `Box<dyn Fn(&[Vec<Value>], &mut Vec<Value>) -> Result<()> + Send + Sync>` | `func(args [][]Value, out []Value) ([]Value, error)` (append to `out`, return it) | `(args: Value[][], out: Value[]) => void` (push to `out`, throw on error) |
+| batch kernel | `Box<dyn Fn(&mut HostContext, &[Vec<Value>], &mut Vec<Value>) -> Result<()> + Send + Sync>` | `func(ctx *HostContext, args [][]Value, out []Value) ([]Value, error)` (append to `out`, return it) | `(ctx: HostContext, args: Value[][], out: Value[]) => void` (push to `out`, throw on error) |
 | register | `HostFunction::batched(name, args, result, kernel)` | `NewHostBatchFunction(name, args, result, kernel)` | `{ …, batchKernel }` in place of `kernel` |
 
 **What the host promises.** A batch kernel is the row-wise map of a scalar function: result `i`
@@ -457,7 +469,8 @@ Rows, cost, abort points, and errors are therefore identical to batch-of-one **b
 metered or not — unlike the columnar lanes (packed-leaf.md §11), batching needs no unmetered gate. A
 call node is eligible when:
 
-1. its function was registered with a **batch kernel** and is **not `volatile`**. A single-row
+1. its function was registered with a **batch kernel** and is **not `volatile`**, and no earlier
+   prefetch of the node in this statement used its context (§4.2.4 *Speculation*). A single-row
    kernel is only ever looped per row by the registry, so prefetching it would add engine work and
    speculative calls for no saving: it stays batch-of-one, called exactly on the rows replay
    evaluates. A volatile function's call set stays exactly the scalar one. An `immutable`/`stable`
@@ -630,7 +643,7 @@ first row, as a batch kernel's shape error is.
 
 | | Rust | Go | TS |
 |---|---|---|---|
-| lane kernel | `Box<dyn Fn(&[Lane], &mut LaneOut) -> Result<(), LaneError> + Send + Sync>` | `func(args []Lane, out *LaneOut) error` | `(args: Lane[], out: LaneOut) => void` |
+| lane kernel | `Box<dyn Fn(&mut HostContext, &[Lane], &mut LaneOut) -> Result<(), LaneError> + Send + Sync>` | `func(ctx *HostContext, args []Lane, out *LaneOut) error` | `(ctx: HostContext, args: Lane[], out: LaneOut) => void` |
 | register | `HostFunction::lanes(name, args, result, kernel)` | `NewHostLaneFunction(name, args, result, kernel)` | `{ …, laneKernel }` in place of `kernel` |
 
 **How the engine calls it.** A lane kernel is a batch kernel to every rule of this section: it is
@@ -800,9 +813,9 @@ column as an extra argument).
 
 | | Rust | Go | TS |
 |---|---|---|---|
-| row step | `Fn(&Value, &[Value]) -> Result<Value>` | `func(state Value, args []Value) (Value, error)` | `(state: Value, args: Value[]) => Value` |
-| lane step | `Fn(&Value, &[Lane]) -> Result<Value, LaneError>` | `func(state Value, args []Lane) (Value, error)` | `(state: Value, args: Lane[]) => Value` |
-| final | `Fn(&Value) -> Result<Value>` | `func(state Value) (Value, error)` | `(state: Value) => Value` |
+| row step | `Fn(&mut HostContext, &Value, &[Value]) -> Result<Value>` | `func(ctx *HostContext, state Value, args []Value) (Value, error)` | `(ctx: HostContext, state: Value, args: Value[]) => Value` |
+| lane step | `Fn(&mut HostContext, &Value, &[Lane]) -> Result<Value, LaneError>` | `func(ctx *HostContext, state Value, args []Lane) (Value, error)` | `(ctx: HostContext, state: Value, args: Lane[]) => Value` |
+| final | `Fn(&mut HostContext, &Value) -> Result<Value>` | `func(ctx *HostContext, state Value) (Value, error)` | `(ctx: HostContext, state: Value) => Value` |
 | create | `HostAggregate::new(name, args, state, result, step)`, `HostAggregate::lanes(…)` | `NewHostAggregate(…)`, `NewHostLaneAggregate(…)` | `{ name, args, state, result, step \| laneStep, … }` |
 | options | `.initial(v)`, `.final_fn(f)`, `.order_dependent()`, `.cost(c)`, `.component_id(id)` | `.WithInitial(v)`, `.WithFinal(f)`, `.OrderDependent()`, `.WithCost(c)`, `.WithComponentID(id)` | `initial`, `final`, `orderDependent`, `cost`, `componentId` |
 | register | `EnvironmentBuilder::register_aggregate` | `EnvironmentBuilder.RegisterAggregate` | `registerAggregate` |
@@ -854,7 +867,106 @@ reopening environment lacks it (`42883`), as with a host function (views.md §6.
 **Deferred:** `merge` (PostgreSQL's `COMBINEFUNC`) until a site combines partial states (a striped
 fold, a parallel plan); a moving-aggregate inverse (`MSFUNC`/`MINVFUNC`); non-strict transition
 functions; polymorphic argument types; multi-row runs at the aggregate-operand sites; host
-aggregates in the columnar aggregate lane; ordered-set and hypothetical-set host aggregates.
+aggregates in the columnar aggregate lane; ordered-set and hypothetical-set host aggregates; a
+volatility declaration, so a step or final reads no session input through its context (§4.2.4).
+
+### 4.2.4 The kernel context, non-strict calls and size-scaled cost ([builtin-registration.md](builtin-registration.md) §3.2 items 1–2, §3.1 item 3, D4; step 2a, built in the Go core 2026-12-09, Rust and TypeScript following)
+
+Every host kernel — a function's row, batch and lane kernels (and so a host operator's and a
+registered cast's), a host aggregate's row step, lane step and final — takes a **context** as its
+first parameter. The context reaches what jed's own kernels read and nothing else: the statement's
+deterministic meter, its scalar-byte allowance, cancellation, and, gated by the declared
+volatility, the session inputs. It offers no catalog access. It is one pointer per call (once per
+batch for a batch or lane kernel), held in storage the evaluation already reuses and rebound per
+call, so no call allocates for it; it is valid only during the call.
+
+| | Go (`*jed.HostContext`) | Rust (`&mut HostContext`) | TS (`HostContext`) | Readable by |
+|---|---|---|---|---|
+| charge the meter | `Charge(units int64) error` | `charge(units: i64) -> Result<()>` | `charge(units: bigint): void` | every kernel |
+| reserve scalar bytes | `ReserveScalar(bytes int64) error` | `reserve_scalar(bytes: i64) -> Result<()>` | `reserveScalar(bytes: bigint): void` | every kernel |
+| cancellation | `CheckCancel() error` | `check_cancel() -> Result<()>` | `checkCancel(): void` | every kernel |
+| session zone offset | `TimeZoneOffset(micros int64) (int32, error)` | `time_zone_offset(micros: i64) -> Result<i32>` | `timeZoneOffset(micros: bigint): number` | `stable`, `volatile` |
+| input collation | `Collation() (string, error)` | `collation() -> Result<String>` | `collation(): string` | `stable`, `volatile` |
+| transaction clock | `TransactionTime() (int64, error)` | `transaction_time() -> Result<i64>` | `transactionTime(): bigint` | `stable`, `volatile` |
+| random source | `RandomFill(buf []byte) error` | `random_fill(buf: &mut [u8]) -> Result<()>` | `randomFill(buf: Uint8Array): void` | `volatile` |
+
+- **`Charge(n)`** adds `n` units to the statement's meter and then guards the statement ceiling
+  and the lifetime budget, as a built-in kernel charges its work (extensibility.md §9 design (c)):
+  past a ceiling it fails with the meter's own error (`54P01` / `54P02`), so a long call stops
+  part-way. The units must be a deterministic function of the arguments. A negative count is
+  `22023`.
+- **`ReserveScalar(n)`** reserves `n` bytes against the statement's scalar allowance
+  (`max_scalar_bytes`, cost.md §8.1) as an amplifying built-in reserves its result's size before
+  building it: past the allowance it fails with `54P04`. A negative count is `22023`. The context
+  offers no query-memory reservation: a kernel's output is a value, which the operator holding it
+  accounts (memory.md §2), as for a built-in scalar kernel.
+- **`CheckCancel()`** returns the statement's cancellation error (`57014`) once its context is
+  canceled.
+- **`TimeZoneOffset(µs)`** is the session time zone's offset from UTC, in seconds east, at an
+  instant (microseconds since the epoch, a `timestamptz`'s value), as jed reads it to render a
+  `timestamptz`; it charges one `timezone` unit, as a built-in's session-zone lookup does
+  (cost.md). The zone's name is not offered: a fixed-offset zone has no canonical one.
+- **`Collation()`** is the call's input collation, PostgreSQL's `fncollation`: the derivation its
+  collatable (text-like) arguments combine to (collation.md §1), `C` when they derive none, `""`
+  when no argument is collatable; two different implicit collations are recorded indeterminate and
+  fail with `42P22` when read, as PostgreSQL fails when a function uses an indeterminate input
+  collation. It is recorded for a call spelled as a call (a function or operator call); a
+  registered cast's call reports `""`.
+- **`TransactionTime()`** is the transaction clock now() returns, read once per transaction from
+  the environment's clock seam (entropy.md).
+- **`RandomFill(buf)`** fills `buf` from the environment's random source — the seam `uuidv4` draws
+  from — so a seeded environment makes the call reproducible (the corpus's `# seed:`).
+
+**Gating.** The time zone, the input collation and the transaction clock are readable only from a
+`stable` or `volatile` registration, the random source only from a `volatile` one. Reading an input
+the declaration does not permit is **`38004 reading_sql_data_not_permitted`** at the read —
+PostgreSQL's code for a routine reading what its declared data access forbids — with the message
+*host function F reads the session time zone, which only a STABLE or VOLATILE registration may
+read*. Index admission and folding trust the declared volatility, so they stay correct without
+trusting the kernel: an `immutable` function that reads the zone fails, it never returns a
+zone-dependent value. (Folding tries an `immutable` call over constants; the read fails, so the call
+is left unfolded and fails when it runs.) The time-zone dependency class of builtin-registration.md
+§3.3 item 9 would admit an `immutable` registration declaring it; it is unbuilt, so the gate reads
+volatility alone. A host aggregate declares no volatility and reads none of these.
+
+**A failure the kernel ignores.** Every context method that fails returns an error the kernel must
+return (a lane kernel as a `LaneError`'s cause at the row). A kernel that drops it and returns a
+result still fails: the engine checks the context after the call and raises the method's error.
+
+**Speculation.** The prefetch (§4.2.1) calls a batch or lane kernel ahead of replay. A charge, a
+reservation, a zone read (which charges), a first transaction-clock read, a random draw or any
+failing method would then happen at a different point than in the one-row evaluation — so in a
+speculative call each of these **abandons** the prefetch: the method returns an error, the engine
+discards whatever the call returns, and the call node (or per-value cast loop) is called
+batch-of-one for the rest of the statement. Rows, cost, abort points and errors therefore stay
+those of the one-row evaluation by construction; the abandoned call is wasted host work. A kernel
+that only reads the collation, a resolved transaction clock or the cancellation state stays
+batchable.
+
+**NULL arguments.** For a non-strict registration (§4.2 *NULL handling*):
+
+| Kernel | How a NULL argument arrives |
+|---|---|
+| row | the argument is the NULL value (`Value.IsNull()`) |
+| batch | the row's value in the argument column is the NULL value; every row is sent, NULLs included |
+| lane | the lane's value for the row is its class's zero (`0`, `false`, `0.0`, `n` zero bytes, empty), and the lane's NULL mask marks it: Go `Lane.Nulls` (`nil` when no row is NULL, else one `bool` per row) |
+
+A lane kernel's output has no NULL: a non-strict function that must return NULL registers a row or
+batch kernel. Rust and TypeScript carry the NULL mask in their own idiom (their lanes are an enum and
+typed arrays); the meaning — the zero value plus a per-row mask, absent when no row is NULL — is
+fixed. Every other rule (cost, checks, errors, the prefetch) is unchanged; a non-strict call is
+prefetched with its NULL rows.
+
+**Size-scaled cost** (§9 design (b)). A function may declare a cost of `perByte` units per byte of
+its arguments (Go `WithSizeCost(perByte)`, Rust `.size_cost(n)`, TS `sizeCost`; negative is
+`22023`): `perByte × Σ payload bytes`, the payload being memory.md §3's measure, which `scalar_byte`
+charges (a NULL argument has none), saturating. It is charged after the arguments are evaluated and
+guarded before the kernel runs, on top of the declared static cost (charged before the arguments,
+§9 design (a)); a strict call with a NULL argument charges no size part. At a prefetched row the
+prefetch measures it and replay charges it at the row, where the one-row call would. It applies to a
+function, and so to a host operator and a registered cast (a cast loop charges it per value). The
+estimator counts the static part only: like a built-in's size extras it is zero without value-size
+facts (estimator.md §8.2).
 
 ### 4.3 Host-defined core (scalar) types — reasonable; climb the §3 ladder, the host picks how high
 
@@ -1324,9 +1436,12 @@ cost contract, one of the [cost.md](cost.md) §6 designs, extended here from fun
   [../functions/catalog.toml](../functions/catalog.toml)). Charged once per call like `operator_eval`.
 - **(b) Declared cost-as-fn-of-args** — a *pure, deterministic* function of argument values/sizes
   (the `decimal_work` / `value_compress` model), charged **up front and guarded before** the call.
+  *Built for host functions (step 2a, Go):* units per argument payload byte (§4.2.4 *Size-scaled
+  cost*).
 - **(c) A deterministic `charge(n)` callback** — the host charges as it works, enabling a
   chunk-boundary **mid-call abort**. Must be deterministic and cross-core identical (no wall-clock,
-  no allocation/iteration-order dependence).
+  no allocation/iteration-order dependence). *Built (step 2a, Go):* `HostContext.Charge`, guarded at
+  each charge, on every host kernel (§4.2.4).
 
 **Type methods need this too:** a host `compare` inside a sort, or a host codec on a large value, or
 an opclass routine deep in a tree descent (the hottest position of all), can dominate a query's cost.

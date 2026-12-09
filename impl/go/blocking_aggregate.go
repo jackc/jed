@@ -731,7 +731,7 @@ func (db *engine) finalizeSpilledAcc(a *acc, spec aggSpec, srow storedRow, colle
 		}
 		return JSONBValue(out), nil
 	}
-	return a.finalize()
+	return a.finalize(m)
 }
 
 // blockingOrderedSet sorts a group's retained ordered-set inputs through the external sorter (a

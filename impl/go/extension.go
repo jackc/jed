@@ -18,8 +18,11 @@ import (
 //   - Functions only (no host types, no format bump).
 //   - Ephemeral — reachable from ad-hoc queries while registered; NOT persisted (no DDL, no stored
 //     index expression). The catalog-bound, versioned form is step 4.
-//   - Strict — a NULL argument yields NULL without running the kernel (every argument is still
-//     evaluated first); the kernel never sees a NULL.
+//   - Strict by default — a NULL argument yields NULL without running the kernel (every argument is
+//     still evaluated first). A function declared WithStrict(false) (PostgreSQL's CALLED ON NULL
+//     INPUT) receives NULL arguments (builtin-registration.md §3.1 item 3).
+//   - A call context — every kernel takes a *HostContext first (host_context.go,
+//     builtin-registration.md §3.2 item 1, D4).
 //   - Exact scalar signatures — (name, []scalarType) → scalarType, matched by equality (no implicit
 //     promotion). A built-in overload always wins over a host one (§4.2).
 //   - Batched kernels (§4.2.1) — every host function runs through ONE column-in → column-out batch
@@ -32,7 +35,8 @@ import (
 // `Volatility` is read by the planner (folding, index admission, plan-time constants, batch
 // prefetch); `traps` and `preservesEquality` by the safe-conjunct gate and body pushdown
 // (planner.md §3.2, §3.5; builtin-registration.md §3.3 item 1). `Cost` IS enforced: the declared static weight (cost.md §6 design (a)) is charged per
-// call. extensibility.md §10's cross-core declaration and its taint are design only, not built, so
+// call, plus a declared per-byte charge over the arguments' sizes (design (b), WithSizeCost), and a
+// kernel may charge as it works through its context (design (c)). extensibility.md §10's cross-core declaration and its taint are design only, not built, so
 // the API has no such declaration.
 
 // Volatility declares how stable a host function's results are, as PostgreSQL's function
@@ -53,26 +57,30 @@ const (
 	VolatilityVolatile
 )
 
-// HostKernel computes a host function's result for one row. args holds one value per declared
-// argument, already converted to the declared types. Host functions are strict: when any argument
-// is NULL the result is NULL and the kernel is not called, so args never contains a NULL. A
-// returned error fails the statement. args is valid only during the call: the engine reuses its
-// storage, so the kernel must not keep the slice.
-type HostKernel func(args []Value) (Value, error)
+// HostKernel computes a host function's result for one row. ctx is the call's context (see
+// [HostContext]). args holds one value per declared argument, already converted to the declared
+// types. A function is strict by default: when any argument is NULL the result is NULL and the
+// kernel is not called, so args never contains a NULL. A function declared WithStrict(false)
+// receives NULL arguments as NULL values ([Value.IsNull]). A returned error fails the statement. ctx
+// and args are valid only during the call: the engine reuses their storage, so the kernel must not
+// keep them.
+type HostKernel func(ctx *HostContext, args []Value) (Value, error)
 
-// HostBatchKernel computes a host function's results for a batch of rows in one call. args is
-// column-major: args[j][i] is argument j of row i. Every column has the same length n, at least 1,
-// and holds no NULL: as with [HostKernel], a row with a NULL argument gets a NULL result without
-// being sent. A function with no arguments is always given exactly one row.
+// HostBatchKernel computes a host function's results for a batch of rows in one call. ctx is the
+// call's context, one for the whole batch (see [HostContext]). args is column-major: args[j][i] is
+// argument j of row i. Every column has the same length n, at least 1. A strict function's columns
+// hold no NULL: as with [HostKernel], a row with a NULL argument gets a NULL result without being
+// sent. A function declared WithStrict(false) receives its NULL arguments as NULL values in the
+// columns. A function with no arguments is always given exactly one row.
 //
 // The kernel appends one result per row, in row order, to out (passed in empty) and returns it.
 // To fail, it returns the results of the rows before the failing one together with the error, so
 // the number of results returned is the index of the failing row and the statement fails at the
 // same row a one-row-at-a-time call would. Returning too few or too many results otherwise fails
-// with SQLSTATE 22000. Result i must depend only on row i's arguments. args, its columns and out
-// are valid only during the call: the engine reuses their storage, so the kernel must not keep
+// with SQLSTATE 22000. Result i must depend only on row i's arguments. ctx, args, its columns and
+// out are valid only during the call: the engine reuses their storage, so the kernel must not keep
 // them.
-type HostBatchKernel func(args [][]Value, out []Value) ([]Value, error)
+type HostBatchKernel func(ctx *HostContext, args [][]Value, out []Value) ([]Value, error)
 
 // Lane is one argument of a [HostLaneKernel]: the argument's values for every row of the call, as
 // a typed column with no per-value boxing. Which field is set follows the layout class of the
@@ -89,8 +97,13 @@ type HostBatchKernel func(args [][]Value, out []Value) ([]Value, error)
 //     Bytes[Ends[i-1]:Ends[i]] with Ends[-1] read as 0 — text and bpchar as UTF-8, a bytea's
 //     bytes, json and jsonpath as text, a varbytes host type's body.
 //
-// The interval, decimal and jsonb classes have no lane form. A Lane and its slices are valid only
-// during the call: the engine reuses their storage, so the kernel must neither keep nor modify them.
+// The interval, decimal and jsonb classes have no lane form.
+//
+// Nulls is nil when no row of the lane is NULL, which is always so for a strict function. For a
+// function declared WithStrict(false) with a NULL argument in the batch, Nulls has one element per
+// row, true for a NULL row, and the row's value is its class's zero: 0, false, n zero bytes for
+// bytes(n), and an empty string for varbytes. A Lane and its slices are valid only during the call:
+// the engine reuses their storage, so the kernel must neither keep nor modify them.
 type Lane struct {
 	Bool    []bool
 	Int16   []int16
@@ -101,6 +114,7 @@ type Lane struct {
 	Bytes   []byte
 	Stride  int
 	Ends    []uint32
+	Nulls   []bool
 }
 
 // LaneOut is the output of a [HostLaneKernel]: room for one result per row, in the layout class of
@@ -143,17 +157,19 @@ func (e *LaneError) Unwrap() error { return e.Err }
 
 // HostLaneKernel computes a host function's results for a batch of rows in one call, as
 // [HostBatchKernel] does, over typed columns instead of Values, so it can be written as a loop a
-// compiler can optimize. args holds one [Lane] per declared argument, each with the same row count
-// n, at least 1, and no NULL: as with [HostKernel], a row with a NULL argument gets a NULL result
-// without being sent. A function with no arguments is always given exactly one row.
+// compiler can optimize. ctx is the call's context, one for the whole batch (see [HostContext]).
+// args holds one [Lane] per declared argument, each with the same row count n, at least 1. A strict
+// function's lanes hold no NULL: as with [HostKernel], a row with a NULL argument gets a NULL result
+// without being sent. A function declared WithStrict(false) receives its NULL arguments marked in
+// the lane's Nulls. A function with no arguments is always given exactly one row.
 //
 // The kernel writes row i's result into element i of out's field for the result type's class and
 // returns nil. To fail at row i it returns &LaneError{Row: i, Err: err}: the results of the rows
 // before i stand and the statement fails at the same row a one-row-at-a-time call would. Any other
 // error, or a LaneError whose Row is outside [0, n), fails at the first row of the batch (the latter
-// with SQLSTATE 22000). Result i must depend only on row i's arguments. args and out are valid only
-// during the call: the engine reuses their storage, so the kernel must not keep them.
-type HostLaneKernel func(args []Lane, out *LaneOut) error
+// with SQLSTATE 22000). Result i must depend only on row i's arguments. ctx, args and out are valid
+// only during the call: the engine reuses their storage, so the kernel must not keep them.
+type HostLaneKernel func(ctx *HostContext, args []Lane, out *LaneOut) error
 
 // HostFunction describes a scalar function written in Go that SQL can call. Create one with
 // [NewHostFunction], [NewHostBatchFunction] or [NewHostLaneFunction], adjust it with the With
@@ -180,6 +196,12 @@ type HostFunction struct {
 	// (builtin-registration.md D2): see WithTraps / WithPreservesEquality.
 	traps             bool
 	preservesEquality bool
+	// strict (default true) is PostgreSQL's RETURNS NULL ON NULL INPUT: a NULL argument gives NULL
+	// without a call. WithStrict(false) is CALLED ON NULL INPUT (builtin-registration.md §3.1 item 3).
+	strict bool
+	// perByte is the declared size-scaled cost (extensibility.md §9 design (b)): units charged per
+	// payload byte of the arguments, besides the static cost. 0 declares none.
+	perByte int64
 	// componentID is the host's stable COMPONENT IDENTITY (extensibility.md §7, step 4) — a string
 	// naming this function's IMPLEMENTATION independently of its SQL name (e.g. "com.example/geo_hash").
 	// nil (the default) is fine for an ad-hoc-query-only function; it is REQUIRED to use the function in
@@ -201,8 +223,8 @@ type HostFunction struct {
 }
 
 // NewHostFunction returns a host function named name that takes arguments of argTypes, returns
-// resultType, and computes each row with kernel. It starts volatile, with cost 1, possibly
-// trapping, not preserving equality, and with no component identity. Use [NewHostBatchFunction] to process many rows per call instead.
+// resultType, and computes each row with kernel. It starts volatile, strict, with cost 1 and no
+// size-scaled cost, possibly trapping, not preserving equality, and with no component identity. Use [NewHostBatchFunction] to process many rows per call instead.
 func NewHostFunction(name string, argTypes []string, resultType string, kernel HostKernel) *HostFunction {
 	return &HostFunction{
 		name:         name,
@@ -211,6 +233,7 @@ func NewHostFunction(name string, argTypes []string, resultType string, kernel H
 		volatility:   VolatilityVolatile,
 		cost:         1,
 		traps:        true,
+		strict:       true,
 		kernel:       kernel,
 	}
 }
@@ -225,6 +248,7 @@ func NewHostBatchFunction(name string, argTypes []string, resultType string, ker
 		volatility:   VolatilityVolatile,
 		cost:         1,
 		traps:        true,
+		strict:       true,
 		batchKernel:  kernel,
 	}
 }
@@ -241,6 +265,7 @@ func NewHostLaneFunction(name string, argTypes []string, resultType string, kern
 		volatility:   VolatilityVolatile,
 		cost:         1,
 		traps:        true,
+		strict:       true,
 		laneKernel:   kernel,
 	}
 }
@@ -273,6 +298,22 @@ func (f *HostFunction) WithPreservesEquality(preserves bool) *HostFunction {
 // 1) and returns f. A negative cost fails at registration with SQLSTATE 22023.
 func (f *HostFunction) WithCost(c int64) *HostFunction { f.cost = c; return f }
 
+// WithSizeCost declares a cost that scales with the size of the arguments and returns f: each call
+// also charges perByte units for every byte of its arguments' values — a text's UTF-8 bytes, a
+// bytea's or a host type's body bytes, nothing for a fixed-width value or a NULL — as jed's own
+// kernels charge their input. The charge is made once the arguments are evaluated and is checked
+// against the cost ceiling before the kernel runs, so a call over a large value stops without
+// running it. The default, 0, declares none. A negative value fails at registration with SQLSTATE
+// 22023. A kernel can also charge as it works, through [HostContext.Charge].
+func (f *HostFunction) WithSizeCost(perByte int64) *HostFunction { f.perByte = perByte; return f }
+
+// WithStrict sets whether the function is strict (default true) and returns f. A strict function,
+// PostgreSQL's RETURNS NULL ON NULL INPUT, returns NULL for a NULL argument without calling its
+// kernel. WithStrict(false) is PostgreSQL's CALLED ON NULL INPUT: the kernel receives NULL arguments
+// and decides the result. A registered cast never calls its function for a NULL value, whatever it
+// declares: a NULL casts to NULL.
+func (f *HostFunction) WithStrict(strict bool) *HostFunction { f.strict = strict; return f }
+
 // WithComponentID sets the function's component identity and returns f. The identity is a stable
 // string naming the implementation independently of its SQL name, such as
 // "com.example/geo_hash". It is required to use the function in an index expression or a CHECK
@@ -301,6 +342,9 @@ type hostFuncEntry struct {
 	// WithPreservesEquality), read through hostTrapClass.
 	traps             bool
 	preservesEquality bool
+	// strict and perByte are HostFunction.WithStrict and WithSizeCost.
+	strict  bool
+	perByte int64
 	// componentID / semanticVersion carry the step-4 identity (extensibility.md §7/§8.1): the stable
 	// implementation id + version an index-backing function pins into the file's dependency list. nil
 	// componentID ⇒ the function may NOT back a persisted index expression (42P17 at CREATE INDEX).
@@ -334,6 +378,8 @@ type hostCallScratch struct {
 	cols  [][]Value
 	out   []Value
 	lanes hostLaneScratch
+	// ctx is the call context the batch-of-one calls are bound on (host_context.go).
+	ctx HostContext
 }
 
 // callScratch returns the evaluation's batch-of-one call storage, made on first use.
@@ -344,15 +390,21 @@ func (env *evalEnv) callScratch() *hostCallScratch {
 	return env.hostScratch
 }
 
-// callOneIn calls the kernel for ONE row (vals non-NULL, one per parameter) — the batch-of-one path
-// of every site that does not prefetch — through sc's reusable storage: vals is copied in, so the
-// caller's slice (often on its stack) never reaches the kernel. A batch kernel is handed a one-row
-// batch and a lane kernel one-row lanes, held to the same shape rules as callBatch.
-func (f *hostFuncEntry) callOneIn(sc *hostCallScratch, vals []Value) (Value, error) {
+// callOneIn calls the kernel for ONE row (vals one per parameter, non-NULL unless the function is
+// non-strict) under ctx, bound by the caller — the batch-of-one path of every site that does not
+// prefetch — through sc's reusable storage: vals is copied in, so the caller's slice (often on its
+// stack) never reaches the kernel. A batch kernel is handed a one-row batch and a lane kernel
+// one-row lanes, held to the same shape rules as callBatch. A context method's failure the kernel
+// did not return fails the call.
+func (f *hostFuncEntry) callOneIn(ctx *HostContext, sc *hostCallScratch, vals []Value) (Value, error) {
 	sc.args = append(sc.args[:0], vals...)
 	args := f.coerceRow(sc.args)
 	if f.kernel != nil {
-		return f.kernel(args)
+		v, err := f.kernel(ctx, args)
+		if err == nil {
+			err = ctx.unreported()
+		}
+		return v, err
 	}
 	if cap(sc.cols) < len(args) {
 		sc.cols = make([][]Value, len(args))
@@ -364,7 +416,7 @@ func (f *hostFuncEntry) callOneIn(sc *hostCallScratch, vals []Value) (Value, err
 	if sc.out == nil {
 		sc.out = make([]Value, 0, 1)
 	}
-	results, err := f.callBatch(cols, 1, sc.out[:0], &sc.lanes)
+	results, err := f.callBatch(ctx, cols, 1, sc.out[:0], &sc.lanes)
 	if err != nil {
 		return Value{}, err
 	}
@@ -411,15 +463,17 @@ func (f *hostFuncEntry) resultTypeError() error {
 // a successful return with too few results fails at the first unanswered row; too many results, or an
 // error after answering every row, fails at the first row. Results are NOT type-checked here — the
 // replay does that per row, so a type error surfaces at its own row. A lane kernel runs through ls,
-// the caller's reusable lane storage (callLanes).
-func (f *hostFuncEntry) callBatch(args [][]Value, n int, out []Value, ls *hostLaneScratch) ([]Value, error) {
+// the caller's reusable lane storage (callLanes). The kernel runs under ctx, bound by the caller: a
+// speculative prefetch's when n > 1 (whose abandonment the caller checks), a one-row call's
+// otherwise, where a context method's failure the kernel did not return fails the row.
+func (f *hostFuncEntry) callBatch(ctx *HostContext, args [][]Value, n int, out []Value, ls *hostLaneScratch) ([]Value, error) {
 	args = f.coerceBatch(args)
 	var err error
 	switch {
 	case f.laneKernel != nil:
-		out, err = f.callLanes(args, n, out, ls)
+		out, err = f.callLanes(ctx, args, n, out, ls)
 	case f.batchKernel != nil:
-		out, err = f.batchKernel(args, out)
+		out, err = f.batchKernel(ctx, args, out)
 	default:
 		row := make([]Value, len(args))
 		for i := 0; i < n; i++ {
@@ -427,10 +481,15 @@ func (f *hostFuncEntry) callBatch(args [][]Value, n int, out []Value, ls *hostLa
 				row[j] = col[i]
 			}
 			var v Value
-			if v, err = f.kernel(row); err != nil {
+			if v, err = f.kernel(ctx, row); err != nil {
 				break
 			}
 			out = append(out, v)
+		}
+	}
+	if err == nil {
+		if failed := ctx.unreported(); failed != nil {
+			out, err = out[:0], failed
 		}
 	}
 	got := len(out)
@@ -593,6 +652,8 @@ func resolveLaneForms(name string, argTypes []hostSigType, result hostSigType) (
 type hostLaneScratch struct {
 	args []Lane
 	out  LaneOut
+	// nulls is each argument lane's Nulls storage, reused as the lanes are.
+	nulls [][]bool
 }
 
 // reset empties every field of a lane, keeping its storage.
@@ -600,15 +661,31 @@ func (l *Lane) reset() {
 	l.Bool, l.Int16, l.Int32, l.Int64 = l.Bool[:0], l.Int16[:0], l.Int32[:0], l.Int64[:0]
 	l.Float32, l.Float64, l.Bytes, l.Ends = l.Float32[:0], l.Float64[:0], l.Bytes[:0], l.Ends[:0]
 	l.Stride = 0
+	l.Nulls = nil
 }
 
-// fill sets lane l to column col (n ≥ 1 non-NULL values of a type of form): each value as its class
-// carries it. Every integer-class value — an integer, a date, a timestamp, a time, an integer host
-// value — holds its integer in num, and every bool-class value (a boolean, a bool host value) its 0
-// or 1; a float its IEEE bits; every bytes(n) and varbytes value its
-// content as a string in ref.
-func (l *Lane) fill(form laneForm, col []Value) {
+// fill sets lane l to column col (n ≥ 1 values of a type of form): each value as its class carries
+// it. Every integer-class value — an integer, a date, a timestamp, a time, an integer host value —
+// holds its integer in num, and every bool-class value (a boolean, a bool host value) its 0 or 1; a
+// float its IEEE bits; every bytes(n) and varbytes value its content as a string in ref. A NULL (a
+// non-strict function's argument) is marked in Nulls, whose storage nulls holds, and takes its
+// class's zero.
+func (l *Lane) fill(form laneForm, col []Value, nulls *[]bool) {
 	l.reset()
+	for i, v := range col {
+		if v.kind != ValNull {
+			continue
+		}
+		if l.Nulls == nil {
+			*nulls = zeroed(*nulls, len(col))
+			l.Nulls = *nulls
+		}
+		l.Nulls[i] = true
+	}
+	if l.Nulls != nil {
+		l.fillNullable(form, col)
+		return
+	}
 	switch form.class {
 	case layoutBool:
 		for _, v := range col {
@@ -642,6 +719,55 @@ func (l *Lane) fill(form laneForm, col []Value) {
 	default: // layoutVarbytes
 		for _, v := range col {
 			l.Bytes = append(l.Bytes, v.str()...)
+			l.Ends = append(l.Ends, uint32(len(l.Bytes)))
+		}
+	}
+}
+
+// fillNullable is fill over a column holding NULLs (l.Nulls set): a NULL row takes its class's zero.
+func (l *Lane) fillNullable(form laneForm, col []Value) {
+	if form.class == layoutBytes {
+		l.Stride = form.stride
+	}
+	for i, v := range col {
+		null := l.Nulls[i]
+		num := v.num
+		if null {
+			num = 0
+		}
+		switch form.class {
+		case layoutBool:
+			l.Bool = append(l.Bool, num != 0)
+		case layoutInt16:
+			l.Int16 = append(l.Int16, int16(num))
+		case layoutInt32:
+			l.Int32 = append(l.Int32, int32(num))
+		case layoutInt64:
+			l.Int64 = append(l.Int64, num)
+		case layoutFloat32:
+			var f float32
+			if !null {
+				f = v.f32()
+			}
+			l.Float32 = append(l.Float32, f)
+		case layoutFloat64:
+			var f float64
+			if !null {
+				f = v.f64()
+			}
+			l.Float64 = append(l.Float64, f)
+		case layoutBytes:
+			if null {
+				for range form.stride {
+					l.Bytes = append(l.Bytes, 0)
+				}
+			} else {
+				l.Bytes = append(l.Bytes, v.str()...)
+			}
+		default: // layoutVarbytes
+			if !null {
+				l.Bytes = append(l.Bytes, v.str()...)
+			}
 			l.Ends = append(l.Ends, uint32(len(l.Bytes)))
 		}
 	}
@@ -774,16 +900,22 @@ func (f *hostFuncEntry) laneResultValue(o *LaneOut, i int) Value {
 // raises at the batch's first row. A Row outside [0, n), a LaneError with no Err, or an output lane
 // the kernel replaced with a shorter one breaks the shape: 22000 at the first row, as callBatch's
 // shape error.
-func (f *hostFuncEntry) callLanes(args [][]Value, n int, out []Value, ls *hostLaneScratch) ([]Value, error) {
+func (f *hostFuncEntry) callLanes(ctx *HostContext, args [][]Value, n int, out []Value, ls *hostLaneScratch) ([]Value, error) {
 	if cap(ls.args) < len(args) {
 		ls.args = append(ls.args[:cap(ls.args)], make([]Lane, len(args)-cap(ls.args))...)
 	}
+	if len(ls.nulls) < len(args) {
+		ls.nulls = append(ls.nulls, make([][]bool, len(args)-len(ls.nulls))...)
+	}
 	lanes := ls.args[:len(args)]
 	for j, col := range args {
-		lanes[j].fill(f.laneArgs[j], col)
+		lanes[j].fill(f.laneArgs[j], col, &ls.nulls[j])
 	}
 	ls.out.prepare(f.laneResult, n)
-	err := f.laneKernel(lanes, &ls.out)
+	err := f.laneKernel(ctx, lanes, &ls.out)
+	if err == nil {
+		err = ctx.unreported()
+	}
 	answered := n
 	if err != nil {
 		answered = 0
@@ -917,6 +1049,9 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 	if f.cost < 0 {
 		return hostFuncEntry{}, newError(InvalidParameterValue, "host function "+f.name+": cost must be non-negative")
 	}
+	if f.perByte < 0 {
+		return hostFuncEntry{}, newError(InvalidParameterValue, "host function "+f.name+": size cost must be non-negative")
+	}
 	if err := checkComponentID("host function", f.name, f.componentID); err != nil {
 		return hostFuncEntry{}, err
 	}
@@ -947,6 +1082,8 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 		cost:              f.cost,
 		traps:             f.traps,
 		preservesEquality: f.preservesEquality,
+		strict:            f.strict,
+		perByte:           f.perByte,
 		componentID:       f.componentID,
 		semanticVersion:   f.semanticVersion,
 		kernel:            f.kernel,

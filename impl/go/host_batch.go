@@ -51,6 +51,15 @@ type hostBatchSlot struct {
 	out []Value
 	// lanes is a lane kernel's argument and output lanes, reused from chunk to chunk as cols is.
 	lanes hostLaneScratch
+	// sizes is each batch row's size-scaled argument charge (hostFuncEntry.sizeCharge), measured
+	// when the function declares one, so replay charges it without re-evaluating the arguments.
+	sizes []int64
+	// ctx is the speculative call context the prefetch binds (host_context.go).
+	ctx HostContext
+	// disabled is set once a prefetch's kernel used its context in a way that must happen at
+	// replay's point (a charge, a reservation, a failure): the chunk is discarded and every later
+	// row of the site calls the kernel batch-of-one.
+	disabled bool
 }
 
 // hostBatch holds the prefetched host-function outcomes of one evaluation site (extensibility.md
@@ -140,9 +149,12 @@ func (b *hostBatch) setRow(i int, rows []storedRow, end int, env *evalEnv, meter
 	b.row = i
 	for k := range b.slots {
 		slot := &b.slots[k]
+		if slot.disabled {
+			continue
+		}
 		if i < slot.base || i >= slot.base+slot.valid {
 			headroom, metered := meter.headroom()
-			slot.prefetch(i, rows, end, env, &b.scratch, headroom, metered)
+			slot.prefetch(i, rows, end, env, &b.scratch, meter, headroom, metered)
 		}
 	}
 }
@@ -159,39 +171,49 @@ func (b *hostBatch) reset() {
 }
 
 // take returns the prefetched outcome of call node `node` for the current row — the kernel's value or
-// the error it reported for this row — with ok=true, or ok=false when the batch cannot answer it (the
-// caller then calls the kernel for this row alone). A hit proves the row's arguments are all non-NULL.
-// nil-safe (a site with no batch).
-func (b *hostBatch) take(node *rExpr) (v Value, ok bool, err error) {
+// the error it reported for this row — with ok=true and the row's size-scaled argument charge, or
+// ok=false when the batch cannot answer it (the caller then calls the kernel for this row alone). A
+// hit proves the row's arguments are trivially evaluable, and non-NULL for a strict call. nil-safe
+// (a site with no batch).
+func (b *hostBatch) take(node *rExpr) (v Value, ok bool, size int64, err error) {
 	if b == nil {
-		return Value{}, false, nil
+		return Value{}, false, 0, nil
 	}
 	for k := range b.slots {
 		slot := &b.slots[k]
 		if slot.node != node {
 			continue
 		}
+		if slot.disabled {
+			return Value{}, false, 0, nil
+		}
 		i := b.row - slot.base
 		if i < 0 || i >= len(slot.member) || slot.member[i] < 0 {
-			return Value{}, false, nil
+			return Value{}, false, 0, nil
 		}
 		m := int(slot.member[i])
 		slot.member[i] = -1
+		if m < len(slot.sizes) {
+			size = slot.sizes[m]
+		}
 		if m < len(slot.results) {
-			return slot.results[m], true, nil
+			return slot.results[m], true, size, nil
 		}
 		if m == len(slot.results) && slot.err != nil {
-			return Value{}, true, slot.err
+			return Value{}, true, size, slot.err
 		}
-		return Value{}, false, nil // a batch row after the one that failed: never computed
+		return Value{}, false, 0, nil // a batch row after the one that failed: never computed
 	}
-	return Value{}, false, nil
+	return Value{}, false, 0, nil
 }
 
-// prefetch fills this slot's chunk starting at site row start.
-func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, end int, env *evalEnv, scratch *costMeter, headroom int64, metered bool) {
+// prefetch fills this slot's chunk starting at site row start. The kernel runs under a speculative
+// context whose cancellation check reads meter; a call that uses the context otherwise disables the
+// slot (hostBatchSlot.disabled).
+func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, end int, env *evalEnv, scratch, meter *costMeter, headroom int64, metered bool) {
 	call := slot.node
 	hf := env.exec.session.env.hosts.function(call.index)
+	strict := call.hostStrict(hf)
 	n := min(end-start, hostBatchRows)
 	// Every replayed row charges at least the declared cost, so the kernel never runs on more rows
 	// than the remaining budget could pay for, plus the one that trips it (§4.2.1).
@@ -215,9 +237,10 @@ func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, end int, env *e
 		}
 		cols[j] = cols[j][:0]
 	}
-	// Gather the argument columns over the chunk rows whose arguments are all non-NULL and fetched;
-	// member maps each such chunk row to its batch row.
+	// Gather the argument columns over the chunk rows whose arguments are all fetched, and non-NULL
+	// for a strict call; member maps each such chunk row to its batch row.
 	batchRows := 0
+	slot.sizes = slot.sizes[:0]
 rows:
 	for k, row := range rows[start : start+n] {
 		slot.member[k] = -1
@@ -228,13 +251,20 @@ rows:
 			if !unfetched {
 				v, err = a.eval(row, env, scratch)
 			}
-			if unfetched || err != nil || v.kind == ValNull {
+			if unfetched || err != nil || (strict && v.kind == ValNull) {
 				for jj := range j { // drop this row's arguments already gathered
 					cols[jj] = cols[jj][:batchRows]
 				}
 				continue rows
 			}
 			cols[j] = append(cols[j], v)
+		}
+		if hf.perByte > 0 {
+			var size int64
+			for j := range cols {
+				size = saturatingCostAdd(size, memPayloadBytes(cols[j][batchRows]))
+			}
+			slot.sizes = append(slot.sizes, saturatingCostMul(hf.perByte, size))
 		}
 		slot.member[k] = int32(batchRows)
 		batchRows++
@@ -245,7 +275,15 @@ rows:
 		if cap(slot.out) < batchRows {
 			slot.out = make([]Value, 0, n)
 		}
-		slot.results, slot.err = hf.callBatch(cols, batchRows, slot.out[:0], &slot.lanes)
+		slot.ctx.bindFunc(hf, env.exec, env.rng, meter, call.hostColl, true)
+		slot.results, slot.err = hf.callBatch(&slot.ctx, cols, batchRows, slot.out[:0], &slot.lanes)
+		if slot.ctx.abandoned {
+			// The kernel charged, reserved or failed through its context: those must happen at
+			// replay's point, so the chunk is dropped and the site calls the kernel row by row.
+			slot.disabled = true
+			slot.results, slot.err = nil, nil
+			return
+		}
 	}
 	if slot.err != nil {
 		// The chunk settles through the failing row; a later row starts a new chunk.
@@ -416,6 +454,13 @@ func (w *hostRowWindow) setRow(i, n int, build func(k int) storedRow, env *evalE
 // call. Owned by one loop; never shared.
 type hostValueRun struct {
 	hf *hostFuncEntry
+	// db is the executing engine the kernels' contexts read the session from.
+	db *engine
+	// ctx is the call context, bound before each kernel call (host_context.go).
+	ctx HostContext
+	// noBatch is set once a prefetch's kernel used its context in a way that must happen at the
+	// value's own call (hostBatchSlot.disabled): every later value is a batch-of-one call.
+	noBatch bool
 	// base and valid are the chunk's first value and how many values it settled (all of them, or
 	// through the value the kernel reported failing).
 	base, valid int
@@ -428,25 +473,35 @@ type hostValueRun struct {
 	sc      hostCallScratch
 }
 
-func newHostValueRun(hf *hostFuncEntry) *hostValueRun {
-	return &hostValueRun{hf: hf}
+func newHostValueRun(hf *hostFuncEntry, db *engine) *hostValueRun {
+	return &hostValueRun{hf: hf, db: db}
+}
+
+// callOne answers value k with a batch-of-one call under a context on meter.
+func (r *hostValueRun) callOne(k int, at func(int) Value, meter *costMeter) (Value, error) {
+	var one [1]Value
+	one[0] = at(k)
+	r.ctx.bindFunc(r.hf, r.db, r.db.session.statementRng(), meter, nil, false)
+	out, err := r.hf.callOneIn(&r.ctx, &r.sc, one[:])
+	if err != nil {
+		return Value{}, err
+	}
+	return r.hf.checkResult(out)
 }
 
 // call returns the cast function's checked result for value k (non-NULL) of a run of n values, where
-// at(j) reads value j. A metered loop passes its meter, which caps a chunk at the values its headroom
-// could pay the declared cost for, plus the one that trips it; an unmetered loop passes nil.
-func (r *hostValueRun) call(k, n int, at func(int) Value, meter *costMeter) (Value, error) {
-	if !r.hf.batchable() {
-		var one [1]Value
-		one[0] = at(k)
-		out, err := r.hf.callOneIn(&r.sc, one[:])
-		if err != nil {
-			return Value{}, err
-		}
-		return r.hf.checkResult(out)
+// at(j) reads value j. The loop passes its meter, whose headroom caps a chunk at the values it could
+// pay the declared cost for, plus the one that trips it, when capped is set; the kernel's context
+// charges it either way.
+func (r *hostValueRun) call(k, n int, at func(int) Value, meter *costMeter, capped bool) (Value, error) {
+	if !r.hf.batchable() || r.noBatch {
+		return r.callOne(k, at, meter)
 	}
 	if k < r.base || k >= r.base+r.valid {
-		r.prefetch(k, n, at, meter)
+		r.prefetch(k, n, at, meter, capped)
+		if r.noBatch {
+			return r.callOne(k, at, meter)
+		}
 	}
 	m := int(r.member[k-r.base])
 	switch {
@@ -456,17 +511,14 @@ func (r *hostValueRun) call(k, n int, at func(int) Value, meter *costMeter) (Val
 		return Value{}, r.err
 	}
 	// Unreachable for a non-NULL value inside the settled chunk; answer it alone to be safe.
-	out, err := r.hf.callOneIn(&r.sc, []Value{at(k)})
-	if err != nil {
-		return Value{}, err
-	}
-	return r.hf.checkResult(out)
+	return r.callOne(k, at, meter)
 }
 
-// prefetch calls the kernel once over the non-NULL values of the chunk starting at value start.
-func (r *hostValueRun) prefetch(start, n int, at func(int) Value, meter *costMeter) {
+// prefetch calls the kernel once over the non-NULL values of the chunk starting at value start,
+// under a speculative context; a call that uses the context sets noBatch instead.
+func (r *hostValueRun) prefetch(start, n int, at func(int) Value, meter *costMeter, capped bool) {
 	size := min(n-start, hostBatchRows)
-	if meter != nil && r.hf.cost > 0 {
+	if capped && r.hf.cost > 0 {
 		if headroom, metered := meter.headroom(); metered {
 			if payable := max(headroom, 0) / r.hf.cost; payable < int64(size) {
 				size = int(payable) + 1
@@ -500,7 +552,13 @@ func (r *hostValueRun) prefetch(start, n int, at func(int) Value, meter *costMet
 	if cap(r.out) < len(col) {
 		r.out = make([]Value, 0, size)
 	}
-	r.results, r.err = r.hf.callBatch(r.col, len(col), r.out[:0], &r.sc.lanes)
+	r.ctx.bindFunc(r.hf, r.db, r.db.session.statementRng(), meter, nil, true)
+	r.results, r.err = r.hf.callBatch(&r.ctx, r.col, len(col), r.out[:0], &r.sc.lanes)
+	if r.ctx.abandoned {
+		r.noBatch = true
+		r.results, r.err, r.valid = nil, nil, 0
+		return
+	}
 	if r.err != nil {
 		for k, m := range r.member {
 			if int(m) == len(r.results) {

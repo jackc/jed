@@ -538,7 +538,9 @@ The following rules cover additional units:
   invocation when the corresponding built-in runs;
 - a call of a host function, host operator or registered host cast counts its function's declared
   cost in place of the call's one `operator_eval`, as the meter charges it
-  ([extensibility.md](extensibility.md) §4.2); its arguments count as usual;
+  ([extensibility.md](extensibility.md) §4.2); its arguments count as usual. A declared size-scaled
+  cost (§4.2.4) is a size extra and, like a built-in's, counts zero without value-size facts; what a
+  kernel charges through its context is not estimated;
 - a quantified comparison (`x op ANY/ALL(A)`) counts one more `operator_eval` per element of `A`
   when the estimator knows the element count — an `ARRAY[...]` constructor's elements, or a
   plan-time-readable array's flattened elements (a NULL array has none) — matching the per-element

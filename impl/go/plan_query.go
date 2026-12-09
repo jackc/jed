@@ -2525,7 +2525,7 @@ func applySetopConverts(reg *hostRegistry, conv []setopConvert, rows [][]Value, 
 				if row[pos].kind == ValNull {
 					continue
 				}
-				out, err := hostCallElements(hf, row[pos], m)
+				out, err := hostCallElements(env.exec, hf, row[pos], m)
 				if err != nil {
 					return err
 				}
@@ -2533,7 +2533,7 @@ func applySetopConverts(reg *hostRegistry, conv []setopConvert, rows [][]Value, 
 			}
 		case c.cast:
 			hf := reg.function(c.fn)
-			run := newHostValueRun(hf)
+			run := newHostValueRun(hf, env.exec)
 			at := func(k int) Value { return rows[k][pos] }
 			for k, row := range rows {
 				if row[pos].kind == ValNull {
@@ -2543,7 +2543,10 @@ func applySetopConverts(reg *hostRegistry, conv []setopConvert, rows [][]Value, 
 				if err := m.Checkpoint(); err != nil {
 					return err
 				}
-				out, err := run.call(k, len(rows), at, m)
+				if err := hf.chargeSize(m, row[pos:pos+1]); err != nil {
+					return err
+				}
+				out, err := run.call(k, len(rows), at, m, true)
 				if err != nil {
 					return err
 				}

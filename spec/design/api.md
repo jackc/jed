@@ -1702,17 +1702,24 @@ cost** — the defaults match):
 | | Rust | Go | TS |
 |---|---|---|---|
 | build | `let b = Environment::builder();` | `b := NewEnvironmentBuilder()` | `const b = Environment.builder()` |
-| register | `let b = b.register_function(HostFunction::new("f", vec![ScalarType::Int64, ScalarType::Int64], ScalarType::Int64, Box::new(\|a\| Ok(...))).cost(3))?` | `b.RegisterFunction(NewHostFunction("f", []string{"i64","i64"}, "i64", func(a []Value) (Value, error) { ... }).WithCost(3))` | `b.registerFunction({ name: "f", argTypes: ["i64","i64"], result: "i64", kernel: (a) => ..., cost: 3n })` |
-| batch kernel | `HostFunction::batched("f", vec![ScalarType::Int64], ScalarType::Int64, Box::new(\|args, out\| { out.extend(…); Ok(()) }))` | `NewHostBatchFunction("f", []string{"i64"}, "i64", func(args [][]Value, out []Value) ([]Value, error) { …; return out, nil })` | `b.registerFunction({ name: "f", argTypes: ["i64"], result: "i64", batchKernel: (args, out) => { out.push(…) } })` |
-| lane kernel | `HostFunction::lanes("f", vec![ScalarType::Int64], ScalarType::Int64, Box::new(\|args, out\| { …; Ok(()) }))` | `NewHostLaneFunction("f", []string{"i64"}, "i64", func(args []Lane, out *LaneOut) error { for i, x := range args[0].Int64 { out.Int64[i] = … }; return nil })` | `b.registerFunction({ name: "f", argTypes: ["i64"], result: "i64", laneKernel: (args, out) => { … } })` |
-| aggregate | `b.register_aggregate(HostAggregate::new("agg", vec!["i64"], "i64", "i64", Box::new(\|st, a\| …)).initial(Value::Int(0)))?` | `b.RegisterAggregate(NewHostAggregate("agg", []string{"i64"}, "i64", "i64", func(state Value, args []Value) (Value, error) { … }).WithInitial(IntValue(0)))` | `b.registerAggregate({ name: "agg", args: ["i64"], state: "i64", result: "i64", step: (st, a) => …, initial: 0n })` |
+| register | `let b = b.register_function(HostFunction::new("f", vec![ScalarType::Int64, ScalarType::Int64], ScalarType::Int64, Box::new(\|ctx, a\| Ok(...))).cost(3))?` | `b.RegisterFunction(NewHostFunction("f", []string{"i64","i64"}, "i64", func(ctx *HostContext, a []Value) (Value, error) { ... }).WithCost(3))` | `b.registerFunction({ name: "f", argTypes: ["i64","i64"], result: "i64", kernel: (ctx, a) => ..., cost: 3n })` |
+| batch kernel | `HostFunction::batched("f", vec![ScalarType::Int64], ScalarType::Int64, Box::new(\|ctx, args, out\| { out.extend(…); Ok(()) }))` | `NewHostBatchFunction("f", []string{"i64"}, "i64", func(ctx *HostContext, args [][]Value, out []Value) ([]Value, error) { …; return out, nil })` | `b.registerFunction({ name: "f", argTypes: ["i64"], result: "i64", batchKernel: (ctx, args, out) => { out.push(…) } })` |
+| lane kernel | `HostFunction::lanes("f", vec![ScalarType::Int64], ScalarType::Int64, Box::new(\|ctx, args, out\| { …; Ok(()) }))` | `NewHostLaneFunction("f", []string{"i64"}, "i64", func(ctx *HostContext, args []Lane, out *LaneOut) error { for i, x := range args[0].Int64 { out.Int64[i] = … }; return nil })` | `b.registerFunction({ name: "f", argTypes: ["i64"], result: "i64", laneKernel: (ctx, args, out) => { … } })` |
+| aggregate | `b.register_aggregate(HostAggregate::new("agg", vec!["i64"], "i64", "i64", Box::new(\|ctx, st, a\| …)).initial(Value::Int(0)))?` | `b.RegisterAggregate(NewHostAggregate("agg", []string{"i64"}, "i64", "i64", func(ctx *HostContext, state Value, args []Value) (Value, error) { … }).WithInitial(IntValue(0)))` | `b.registerAggregate({ name: "agg", args: ["i64"], state: "i64", result: "i64", step: (ctx, st, a) => …, initial: 0n })` |
+| NULL handling, size cost | `HostFunction::new(…).strict(false).size_cost(1)` | `NewHostFunction(…).WithStrict(false).WithSizeCost(1)` | `{ …, strict: false, sizeCost: 1n }` |
 | index-backing | `HostFunction::new(…).volatility(Volatility::Immutable).component_id("com.example/f").semantic_version(1)` | `NewHostFunction(…).WithVolatility(VolatilityImmutable).WithComponentID("com.example/f").WithSemanticVersion(1)` | `{ …, volatility: "immutable", componentId: "com.example/f", semanticVersion: 1 }` |
 | planner facts | `HostFunction::new(…).traps(false).preserves_equality(true)` | `NewHostFunction(…).WithTraps(false).WithPreservesEquality(true)` | `{ …, traps: false, preservesEquality: true }` |
 | install | `Database::create_memory(MemoryOptions { environment: b.build(), ..Default::default() })` | `CreateMemory(MemoryOptions{Environment: b.Build()})` | `createMemoryDatabase({ environment: b.build() })` |
 
-Then a query calls the function by name: `SELECT f(a, b) FROM t`. The kernel receives the evaluated
-argument values (never NULL) and returns a `Value` (or raises an `EngineError` — a Rust `Result`, a
-Go `error`, a TS `throw`), exactly the surrounding idiom. Because a host kernel is opaque to the
+Then a query calls the function by name: `SELECT f(a, b) FROM t`. The kernel receives its call
+context and the evaluated argument values (never NULL, unless the function is declared non-strict)
+and returns a `Value` (or raises an `EngineError` — a Rust `Result`, a Go `error`, a TS `throw`),
+exactly the surrounding idiom. Through the context ([extensibility.md](extensibility.md) §4.2.4) a
+kernel charges the statement's meter, reserves scalar bytes, checks cancellation and — if declared
+`stable` or `volatile` — reads the session time zone, its input collation and the transaction
+clock, and — if `volatile` — the random source; an undeclared read is `38004`. The Go core has the
+context (step 2a of [builtin-registration.md](builtin-registration.md)); Rust and TypeScript follow
+with the shapes above. Because a host kernel is opaque to the
 engine, host functions are **outside** the built-in untrusted-query safety guarantee (CLAUDE.md §13):
 a host that exposes them to untrusted SQL owns that decision; the cost gate is the one mechanical
 defense, and it binds only a function that declared its cost.

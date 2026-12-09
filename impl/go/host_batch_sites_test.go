@@ -202,7 +202,7 @@ func castEnv(t *testing.T, calls *hostCalls, batched bool, failAt string) *Envir
 	}
 	var f *HostFunction
 	if batched {
-		f = NewHostBatchFunction("to_lo", []string{"up"}, "lo", func(args [][]Value, out []Value) ([]Value, error) {
+		f = NewHostBatchFunction("to_lo", []string{"up"}, "lo", func(_ *HostContext, args [][]Value, out []Value) ([]Value, error) {
 			calls.record(len(args[0]))
 			for _, v := range args[0] {
 				r, err := conv(v)
@@ -214,7 +214,7 @@ func castEnv(t *testing.T, calls *hostCalls, batched bool, failAt string) *Envir
 			return out, nil
 		})
 	} else {
-		f = NewHostFunction("to_lo", []string{"up"}, "lo", func(args []Value) (Value, error) {
+		f = NewHostFunction("to_lo", []string{"up"}, "lo", func(_ *HostContext, args []Value) (Value, error) {
 			calls.record(1)
 			return conv(args[0])
 		})
@@ -336,18 +336,18 @@ func TestHostCallPathAllocatesNothingPerCall(t *testing.T) {
 	}
 	word := ty.Value([]byte("w"))
 	for name, hf := range map[string]*hostFuncEntry{
-		"row": reg(NewHostFunction("f", []string{"i64", "i64"}, "word", func(a []Value) (Value, error) { return word, nil })),
-		"batch": reg(NewHostBatchFunction("f", []string{"i64", "i64"}, "word", func(a [][]Value, out []Value) ([]Value, error) {
+		"row": reg(NewHostFunction("f", []string{"i64", "i64"}, "word", func(_ *HostContext, a []Value) (Value, error) { return word, nil })),
+		"batch": reg(NewHostBatchFunction("f", []string{"i64", "i64"}, "word", func(_ *HostContext, a [][]Value, out []Value) ([]Value, error) {
 			return append(out, word), nil
 		})),
 	} {
 		var sc hostCallScratch
 		args := []Value{IntValue(1), IntValue(2)}
-		if _, err := hf.callOneIn(&sc, args); err != nil { // the storage grows once
+		if _, err := hf.callOneIn(&sc.ctx, &sc, args); err != nil { // the storage grows once
 			t.Fatal(err)
 		}
 		allocs := testing.AllocsPerRun(100, func() {
-			out, err := hf.callOneIn(&sc, args)
+			out, err := hf.callOneIn(&sc.ctx, &sc, args)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -365,11 +365,11 @@ func TestHostCallNestedInArgumentsSharesStorageSafely(t *testing.T) {
 	t.Parallel()
 	// A host call nested in another's arguments (and a wide call past the inline arity) evaluates
 	// through the same per-evaluation storage without disturbing the outer call's arguments.
-	add := NewHostFunction("hadd", []string{"i64", "i64"}, "i64", func(a []Value) (Value, error) {
+	add := NewHostFunction("hadd", []string{"i64", "i64"}, "i64", func(_ *HostContext, a []Value) (Value, error) {
 		return IntValue(a[0].num + a[1].num), nil
 	}).WithVolatility(VolatilityStable)
 	wide := NewHostBatchFunction("hsum6", []string{"i64", "i64", "i64", "i64", "i64", "i64"}, "i64",
-		func(a [][]Value, out []Value) ([]Value, error) {
+		func(_ *HostContext, a [][]Value, out []Value) ([]Value, error) {
 			for i := range a[0] {
 				var s int64
 				for _, col := range a {
@@ -408,7 +408,7 @@ func TestHostTypeValueBuildsTheBoundValue(t *testing.T) {
 	if err := b.RegisterType(ty); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.RegisterFunction(NewHostFunction("mk", []string{"text"}, "tag", func(a []Value) (Value, error) {
+	if err := b.RegisterFunction(NewHostFunction("mk", []string{"text"}, "tag", func(_ *HostContext, a []Value) (Value, error) {
 		return ty.Value([]byte(a[0].String())), nil
 	}).WithVolatility(VolatilityImmutable)); err != nil {
 		t.Fatal(err)

@@ -27,7 +27,7 @@ func operatorSlotEnv(t *testing.T) *Environment {
 		}
 	}
 	toInt := func(fn, src, dst string) *HostFunction {
-		return NewHostFunction(fn, []string{src}, dst, func(a []Value) (Value, error) {
+		return NewHostFunction(fn, []string{src}, dst, func(_ *HostContext, a []Value) (Value, error) {
 			n, _ := a[0].HostInt()
 			if dst == "text" {
 				return TextValue(strconv.FormatInt(n, 10)), nil

@@ -15,7 +15,7 @@ import (
 // set-returning function's (42723); and one kind per name holds between host registrations too.
 func TestHostFunctionNameKind(t *testing.T) {
 	t.Parallel()
-	kernel := func(args []Value) (Value, error) { return args[0], nil }
+	kernel := func(_ *HostContext, args []Value) (Value, error) { return args[0], nil }
 	cases := []struct {
 		name string
 		code string
@@ -44,7 +44,7 @@ func TestHostFunctionNameKind(t *testing.T) {
 			}
 		})
 	}
-	step := func(state Value, args []Value) (Value, error) { return state, nil }
+	step := func(_ *HostContext, state Value, args []Value) (Value, error) { return state, nil }
 	// A host aggregate may overload a built-in plain aggregate, never take another kind's name.
 	for _, c := range []struct {
 		name string
@@ -125,12 +125,12 @@ func TestBuiltinFuncKindsDisjoint(t *testing.T) {
 // registrations, so a host function or aggregate naming it is 22023, as a host type is.
 func TestHostEmptyComponentRejected(t *testing.T) {
 	t.Parallel()
-	kernel := func(args []Value) (Value, error) { return args[0], nil }
+	kernel := func(_ *HostContext, args []Value) (Value, error) { return args[0], nil }
 	err := NewEnvironmentBuilder().RegisterFunction(NewHostFunction("f", []string{"i64"}, "i64", kernel).WithComponentID(""))
 	if errCodeOf(err) != "22023" {
 		t.Fatalf("function: got %v, want 22023", err)
 	}
-	step := func(state Value, args []Value) (Value, error) { return state, nil }
+	step := func(_ *HostContext, state Value, args []Value) (Value, error) { return state, nil }
 	err = NewEnvironmentBuilder().RegisterAggregate(NewHostAggregate("a", []string{"i64"}, "i64", "i64", step).WithComponentID(""))
 	if errCodeOf(err) != "22023" {
 		t.Fatalf("aggregate: got %v, want 22023", err)
@@ -149,7 +149,7 @@ func TestHostEmptyComponentRejected(t *testing.T) {
 // stable host call is one too (builtin-registration.md §3.3 item 2).
 func TestHostCallPlanTimeConstantByVolatility(t *testing.T) {
 	t.Parallel()
-	kernel := func(args []Value) (Value, error) { return args[0], nil }
+	kernel := func(_ *HostContext, args []Value) (Value, error) { return args[0], nil }
 	for _, c := range []struct {
 		v    Volatility
 		want bool

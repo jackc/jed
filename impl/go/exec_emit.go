@@ -1397,7 +1397,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 								return emitter{}, ferr
 							}
 						}
-						v, ferr = inner.finalize()
+						v, ferr = inner.finalize(meter)
 					} else {
 						v, ferr = a.finalizeMetered(meter)
 					}
@@ -1623,7 +1623,7 @@ func (db *engine) runInitPlan(e *rExpr, params []Value, ctes cteCtx) (int64, err
 		}
 		// A host implicit cast reconciling the body's column with the left operand converts each
 		// value (host-types.md §5.2).
-		c, err := convertMembershipValues(db.session.env.hosts, e, out)
+		c, err := convertMembershipValues(db, e, out)
 		cost += c
 		return out, err
 	}

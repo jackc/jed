@@ -1516,6 +1516,12 @@ type rExpr struct {
 	// reHostFunc: the function's declared argument types (shared with the registry entry), so a
 	// GiST match can check an operator's operand types without the registry.
 	hostArgs []hostSigType
+	// reHostFunc: the call is a registered cast's, which is strict whatever its function declares
+	// (a NULL casts to NULL without a call).
+	hostCast bool
+	// reHostFunc: the call's input collation (HostContext.Collation), derived at resolve from its
+	// collatable arguments; nil when none is collatable or the call was not spelled as a call.
+	hostColl *hostInputColl
 	// reArrayCast with a host element on either side (host-types.md §5): hostElemMode is
 	// hostElemCall (each element through registered cast function hostElemFn), hostElemInput (text
 	// elements through castElem.Host's input) or hostElemOutput (host elements to text by output).

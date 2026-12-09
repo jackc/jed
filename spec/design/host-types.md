@@ -1228,8 +1228,23 @@ with the default cost of 1:
 | `label_join(label)` → `text` | row: the state, then `,` when the state is not empty, then the value | `label`, `''` | `[` the state `]`, as `text`; order-dependent |
 | `sum_until_neg(i64)` → `i64` | row: NULL for a negative value, else the sum; on overflow `22003` *sum_until_neg out of range* | `i64`, `0` | the state |
 
-They are registered after everything else, each with the component id of the extension's
+They are registered after the lane functions, each with the component id of the extension's
 functions (`jed.example/layouts/<name>(<argument types>)`, e.g. `jed.example/layouts/sum(ord32)`).
+
+Seven **context functions** ([extensibility.md §4.2.4](extensibility.md); corpus
+`types/host_context_jed.test`) exercise the kernel context, a non-strict registration and a
+size-scaled cost. They are registered last, in this order, each with the extension's component id
+and the default static cost of 1:
+
+| Function | Kernel | Declared | Result |
+|---|---|---|---|
+| `ord_or_zero(ord64)` → `ord64` | lane | immutable, **non-strict** | the value; `#0` for NULL (read from the lane's NULL mask) |
+| `ctx_burn(i64)` → `i64` | batch | immutable | `n`, after charging the meter one unit `n` times, each charge guarded (`54P01` part-way) |
+| `ctx_reserve(i64)` → `i64` | row | immutable | `n`, after reserving `n` scalar bytes (`54P04` past `max_scalar_bytes`) |
+| `zone_offset(timestamptz)` → `i64` | batch | **stable** | the session zone's UTC offset at the instant, in seconds east (one `timezone` unit) |
+| `random_i64()` → `i64` | row | **volatile** | eight bytes of the random source, read big-endian as an `i64` |
+| `zone_offset_immutable(timestamptz)` → `i64` | batch | immutable | `zone_offset`'s kernel; its read of the zone fails with `38004` |
+| `sized_len(text)` → `i64` | batch | immutable, **size cost 1** | the text's length in bytes |
 
 ## 12. Follow-ons
 

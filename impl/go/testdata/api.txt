@@ -162,6 +162,7 @@ const QueryMemoryLimitExceeded SQLState
 const ReadOnly AccessMode
 const ReadOnlySQLTransaction SQLState
 const ReadWrite AccessMode
+const ReadingSQLDataNotPermitted SQLState
 const ReservedName SQLState
 const SQLJSONArrayNotFound SQLState
 const SQLJSONMemberNotFound SQLState
@@ -309,6 +310,7 @@ field Lane.Float64 []float64
 field Lane.Int16 []int16
 field Lane.Int32 []int32
 field Lane.Int64 []int64
+field Lane.Nulls []bool
 field Lane.Stride int
 field LaneError.Err error
 field LaneError.Row int
@@ -497,10 +499,19 @@ method (*HostAggregate) WithComponentID(string) *HostAggregate
 method (*HostAggregate) WithCost(int64) *HostAggregate
 method (*HostAggregate) WithFinal(HostAggregateFinal) *HostAggregate
 method (*HostAggregate) WithInitial(Value) *HostAggregate
+method (*HostContext) Charge(int64) error
+method (*HostContext) CheckCancel() error
+method (*HostContext) Collation() (string, error)
+method (*HostContext) RandomFill([]byte) error
+method (*HostContext) ReserveScalar(int64) error
+method (*HostContext) TimeZoneOffset(int64) (int32, error)
+method (*HostContext) TransactionTime() (int64, error)
 method (*HostFunction) WithComponentID(string) *HostFunction
 method (*HostFunction) WithCost(int64) *HostFunction
 method (*HostFunction) WithPreservesEquality(bool) *HostFunction
 method (*HostFunction) WithSemanticVersion(uint32) *HostFunction
+method (*HostFunction) WithSizeCost(int64) *HostFunction
+method (*HostFunction) WithStrict(bool) *HostFunction
 method (*HostFunction) WithTraps(bool) *HostFunction
 method (*HostFunction) WithVolatility(Volatility) *HostFunction
 method (*HostOperator) WithCommutator(string) *HostOperator
@@ -663,14 +674,15 @@ type EngineError struct
 type Environment struct
 type EnvironmentBuilder struct
 type HostAggregate struct
-type HostAggregateFinal func(Value) (Value, error)
-type HostAggregateLaneStep func(Value, []Lane) (Value, error)
-type HostAggregateStep func(Value, []Value) (Value, error)
-type HostBatchKernel func([][]Value, []Value) ([]Value, error)
+type HostAggregateFinal func(*HostContext, Value) (Value, error)
+type HostAggregateLaneStep func(*HostContext, Value, []Lane) (Value, error)
+type HostAggregateStep func(*HostContext, Value, []Value) (Value, error)
+type HostBatchKernel func(*HostContext, [][]Value, []Value) ([]Value, error)
 type HostBoolInput func(string) (bool, error)
 type HostBoolOutput func(bool) string
 type HostClass struct
 type HostClassRule func(int32) HostClass
+type HostContext struct
 type HostFunction struct
 type HostGistOpclass struct
 type HostGistOperator struct
@@ -678,8 +690,8 @@ type HostIntClass uint8
 type HostIntInput func(string) (int64, error)
 type HostIntOutput func(int64) string
 type HostIntTypmodApply func(int64, int32, bool) (int64, error)
-type HostKernel func([]Value) (Value, error)
-type HostLaneKernel func([]Lane, *LaneOut) error
+type HostKernel func(*HostContext, []Value) (Value, error)
+type HostLaneKernel func(*HostContext, []Lane, *LaneOut) error
 type HostOperator struct
 type HostType struct
 type HostTypeInput func(string) ([]byte, error)

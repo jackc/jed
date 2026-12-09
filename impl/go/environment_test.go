@@ -115,7 +115,7 @@ func TestEnvironmentDerivation(t *testing.T) {
 	if err := baseBuilder.LoadUnicodeData(readSpecFixture("collation/fixtures/unicode.jucd")); err != nil {
 		t.Fatal(err)
 	}
-	if err := baseBuilder.RegisterFunction(NewHostFunction("plus_one", []string{"i64"}, "i64", func(a []Value) (Value, error) {
+	if err := baseBuilder.RegisterFunction(NewHostFunction("plus_one", []string{"i64"}, "i64", func(_ *HostContext, a []Value) (Value, error) {
 		return IntValue(a[0].num + 1), nil
 	})); err != nil {
 		t.Fatal(err)

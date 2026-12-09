@@ -51,6 +51,12 @@ transaction clock is the transaction's **first** clock read, and `now()` is neve
 start. The random source is asked for fresh bytes per generated value, in row-evaluation order, so
 distinct rows get distinct values.
 
+**Host kernels.** A host function's kernel reads both seams only through its call context
+([extensibility.md](extensibility.md) §4.2.4): `TransactionTime` is the transaction clock above (a
+`stable` or `volatile` registration), and `RandomFill` asks the random source for bytes (a
+`volatile` one), in row-evaluation order as a generator does, so a host volatile function is as
+reproducible under an injected source as `uuidv4`.
+
 **Other clock-seam consumers — `now()` / `current_timestamp` / `clock_timestamp()`.** The clock
 seam also feeds the current-time functions ([functions.md](functions.md) §12), all returning
 `timestamptz` (the seam's micros are exactly timestamptz's internal representation). `now()` (and its

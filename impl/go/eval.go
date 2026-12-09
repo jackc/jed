@@ -4729,7 +4729,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			}
 			// The summed conversion cost is charged once every value converted; a conversion
 			// error is raised without it (host-types.md §5.2).
-			c, cerr := convertMembershipValues(env.exec.session.env.hosts, e, elems)
+			c, cerr := convertMembershipValues(env.exec, e, elems)
 			if cerr != nil {
 				m.releaseQuery(held)
 				return Value{}, cerr
@@ -4749,7 +4749,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			}
 			// The summed conversion cost is charged once every value converted; a conversion
 			// error is raised without it (host-types.md §5.2).
-			c, cerr := convertMembershipValues(env.exec.session.env.hosts, e, list)
+			c, cerr := convertMembershipValues(env.exec, e, list)
 			if cerr != nil {
 				m.releaseQuery(held)
 				return Value{}, cerr
@@ -5804,12 +5804,24 @@ func (e *rExpr) evalHostFunc(row storedRow, env *evalEnv, m *costMeter) (Value, 
 	// every argument is trivially evaluable (free, cannot raise) and non-NULL on this row, so
 	// evaluating them again here would charge nothing, raise nothing, and not short-circuit — the
 	// replay skips it.
-	out, ok, err := env.hostBatch.take(e)
-	if !ok {
-		// STRICT: every argument is evaluated, then a NULL one yields NULL before the kernel runs
-		// (§4.2), so the kernel never sees a NULL — exactly like the built-in scalar-function arm.
-		// The arguments go to local storage first: a host call nested in an argument uses the
-		// evaluation's call storage while this call is still gathering.
+	out, ok, size, err := env.hostBatch.take(e)
+	if ok {
+		// A size-scaled cost (extensibility.md §9 design (b)) is charged over the prefetched row's
+		// arguments, measured by the prefetch, before the row's outcome is used — where the
+		// batch-of-one call charges it, before its kernel.
+		if hf.perByte > 0 {
+			m.Charge(size)
+			if gerr := m.Guard(); gerr != nil {
+				return Value{}, gerr
+			}
+		}
+	} else {
+		// STRICT (the default, and every registered cast): every argument is evaluated, then a NULL
+		// one yields NULL before the kernel runs (§4.2), exactly like the built-in scalar-function
+		// arm. A function declared non-strict receives its NULL arguments
+		// (builtin-registration.md §3.1 item 3). The arguments go to local storage first: a host
+		// call nested in an argument uses the evaluation's call storage while this call is still
+		// gathering.
 		var inline [hostInlineArgs]Value
 		args := inline[:0]
 		if len(e.sargs) > hostInlineArgs {
@@ -5824,10 +5836,15 @@ func (e *rExpr) evalHostFunc(row storedRow, env *evalEnv, m *costMeter) (Value, 
 			anyNull = anyNull || v.kind == ValNull
 			args = append(args, v)
 		}
-		if anyNull {
+		if anyNull && e.hostStrict(hf) {
 			return NullValue(), nil // NULL propagates
 		}
-		out, err = hf.callOneIn(env.callScratch(), args)
+		if err := hf.chargeSize(m, args); err != nil {
+			return Value{}, err
+		}
+		sc := env.callScratch()
+		sc.ctx.bindFunc(hf, env.exec, env.rng, m, e.hostColl, false)
+		out, err = hf.callOneIn(&sc.ctx, sc, args)
 	}
 	if err != nil {
 		return Value{}, err

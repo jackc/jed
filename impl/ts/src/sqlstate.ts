@@ -70,6 +70,7 @@ export type SqlState =
   | "stale_key" // 28P04 — {detail}
   | "invalid_savepoint_specification" // 3B001 — savepoint does not exist: {name}
   | "external_routine_exception" // 38000 — host function {name} raised {detail}
+  | "reading_sql_data_not_permitted" // 38004 — {detail}
   | "syntax_error" // 42601 — syntax error: {detail}
   | "invalid_name" // 42602 — invalid name syntax
   | "undefined_table" // 42P01 — table does not exist: {name}
@@ -188,6 +189,7 @@ const CODES: Record<SqlState, string> = {
   stale_key: "28P04",
   invalid_savepoint_specification: "3B001",
   external_routine_exception: "38000",
+  reading_sql_data_not_permitted: "38004",
   syntax_error: "42601",
   invalid_name: "42602",
   undefined_table: "42P01",
@@ -322,6 +324,7 @@ export const ERRORS: readonly ErrorDesc[] = [
   { code: "28P04", name: "stale_key", class: "invalid authorization specification" },
   { code: "3B001", name: "invalid_savepoint_specification", class: "invalid savepoint specification" },
   { code: "38000", name: "external_routine_exception", class: "external routine exception" },
+  { code: "38004", name: "reading_sql_data_not_permitted", class: "external routine exception" },
   { code: "42601", name: "syntax_error", class: "syntax error or access rule violation" },
   { code: "42602", name: "invalid_name", class: "syntax error or access rule violation" },
   { code: "42P01", name: "undefined_table", class: "syntax error or access rule violation" },

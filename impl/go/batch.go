@@ -1102,7 +1102,7 @@ func finalizeGroup(keys []Value, accs []*acc) (storedRow, error) {
 	srow := make([]Value, 0, len(keys)+len(accs))
 	srow = append(srow, keys...)
 	for _, a := range accs {
-		v, ferr := a.finalize()
+		v, ferr := a.finalize(nil) // no host aggregate takes the columnar lane
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -1681,7 +1681,7 @@ func (db *engine) laneGroupFinish(spill *laneGroupSpill, specs []aggSpec, own *b
 		out := make(storedRow, 0, len(state))
 		out = append(out, key[0])
 		for si := range specs {
-			v, err := blockingAccFromRow(specs[si], *state[si+1].composite(), zone).finalize()
+			v, err := blockingAccFromRow(specs[si], *state[si+1].composite(), zone).finalize(nil) // no host aggregate takes the columnar lane
 			if err != nil {
 				return err
 			}

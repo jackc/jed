@@ -27,7 +27,7 @@ func main() {
 	if err := builder.RegisterType(slug); err != nil {
 		log.Fatal(err)
 	}
-	slugText := jed.NewHostFunction("slug_text", []string{"slug"}, "text", func(args []jed.Value) (jed.Value, error) {
+	slugText := jed.NewHostFunction("slug_text", []string{"slug"}, "text", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 		return jed.TextValue(string(args[0].HostBody())), nil
 	}).WithVolatility(jed.VolatilityImmutable)
 	if err := builder.RegisterFunction(slugText); err != nil {

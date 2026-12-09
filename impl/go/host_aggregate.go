@@ -11,26 +11,30 @@ import (
 // aggregate may be called. The state is a SQL value, so a host aggregate is one more accumulator plan
 // (planHostAgg) to every aggregation lane; it is never persisted.
 
-// HostAggregateStep folds one row into a host aggregate's state and returns the new state. state is
-// never NULL; args holds one value per declared argument, already converted to the declared types
-// and never NULL (a row with a NULL argument is skipped without a call, as PostgreSQL skips it for a
-// strict transition function). Returning NULL makes the state NULL for the rest of the group: no
-// later row is stepped. A returned error fails the statement. state and args are valid only during
-// the call: the engine reuses their storage, so the step must not keep the slice.
-type HostAggregateStep func(state Value, args []Value) (Value, error)
+// HostAggregateStep folds one row into a host aggregate's state and returns the new state. ctx is
+// the call's context (see [HostContext]); an aggregate declares no volatility, so it may charge,
+// reserve and check cancellation but reads no session input. state is never NULL; args holds one
+// value per declared argument, already converted to the declared types and never NULL (a row with a
+// NULL argument is skipped without a call, as PostgreSQL skips it for a strict transition function).
+// Returning NULL makes the state NULL for the rest of the group: no later row is stepped. A returned
+// error fails the statement. ctx, state and args are valid only during the call: the engine reuses
+// their storage, so the step must not keep them.
+type HostAggregateStep func(ctx *HostContext, state Value, args []Value) (Value, error)
 
 // HostAggregateLaneStep folds a run of rows into a host aggregate's state, in row order, and returns
-// the state after the last. args holds one [Lane] per declared argument, each with the same row
+// the state after the last. ctx is the call's context, as for [HostAggregateStep]. args holds one
+// [Lane] per declared argument, each with the same row
 // count n, at least 1, and no NULL. Folding a run in one call or in several must give the same
 // state; the engine currently passes runs of one row. Returning NULL ends the fold, as
 // [HostAggregateStep] returning NULL does. To fail at row i, return &LaneError{Row: i, Err: err}:
 // the statement fails at that row. Any other error fails at the run's first row. args are valid only
 // during the call.
-type HostAggregateLaneStep func(state Value, args []Lane) (Value, error)
+type HostAggregateLaneStep func(ctx *HostContext, state Value, args []Lane) (Value, error)
 
 // HostAggregateFinal computes a host aggregate's result from its final state, which is never NULL
-// (a NULL state gives a NULL result without a call). A returned error fails the statement.
-type HostAggregateFinal func(state Value) (Value, error)
+// (a NULL state gives a NULL result without a call). ctx is the call's context, as for
+// [HostAggregateStep]. A returned error fails the statement.
+type HostAggregateFinal func(ctx *HostContext, state Value) (Value, error)
 
 // HostAggregate describes an aggregate function written in Go that SQL can call, as PostgreSQL's
 // CREATE AGGREGATE with a strict transition function declares one. Create one with
@@ -353,9 +357,9 @@ func checkSigValue(v Value, t hostSigType, mismatch func() error) (Value, error)
 // fold folds one row's arguments (v: the argument, or a Row of them for several) into the running
 // state (cur, started), returning the new pair (extensibility.md §4.2.3 "Folding"): a row with a NULL
 // argument is skipped; without a state yet, the first argument becomes it, uncharged; a NULL state
-// stays NULL; otherwise the declared cost is charged and guarded, the step is called, and its result
-// is checked against the state type.
-func (h *hostAggEntry) fold(cur Value, started bool, v Value, m *costMeter) (Value, bool, error) {
+// stays NULL; otherwise the declared cost is charged and guarded, the step is called under ctx, and
+// its result is checked against the state type.
+func (h *hostAggEntry) fold(cur Value, started bool, v Value, m *costMeter, ctx *HostContext) (Value, bool, error) {
 	var one [1]Value
 	var args []Value
 	if len(h.argTypes) == 1 {
@@ -380,7 +384,11 @@ func (h *hostAggEntry) fold(cur Value, started bool, v Value, m *costMeter) (Val
 	if err := m.Checkpoint(); err != nil {
 		return cur, started, err
 	}
-	next, err := h.callStep(cur, args)
+	ctx.bindAgg(h, m)
+	next, err := h.callStep(ctx, cur, args)
+	if err == nil {
+		err = ctx.unreported()
+	}
 	if err != nil {
 		return cur, started, err
 	}
@@ -399,15 +407,16 @@ func (h *hostAggEntry) fold(cur Value, started bool, v Value, m *costMeter) (Val
 // callStep runs the step over one row: the row step, or the lane step over one-row lanes. A lane
 // step's *LaneError at row 0 raises its Err; any other row, or one with no Err, breaks the run's
 // shape (22000).
-func (h *hostAggEntry) callStep(state Value, args []Value) (Value, error) {
+func (h *hostAggEntry) callStep(ctx *HostContext, state Value, args []Value) (Value, error) {
 	if h.step != nil {
-		return h.step(state, args)
+		return h.step(ctx, state, args)
 	}
 	lanes := make([]Lane, len(args))
 	for j := range args {
-		lanes[j].fill(h.laneArgs[j], args[j:j+1])
+		var nulls []bool // never used: a step's arguments are never NULL
+		lanes[j].fill(h.laneArgs[j], args[j:j+1], &nulls)
 	}
-	out, err := h.laneStep(state, lanes)
+	out, err := h.laneStep(ctx, state, lanes)
 	if err != nil {
 		var le *LaneError
 		if errors.As(err, &le) {
@@ -422,12 +431,16 @@ func (h *hostAggEntry) callStep(state Value, args []Value) (Value, error) {
 }
 
 // finalize is the aggregate's result from its final state: NULL for a NULL state (no call), else
-// final(state) checked against the result type, or the state.
-func (h *hostAggEntry) finalize(state Value) (Value, error) {
+// final(state), called under a context on meter m, checked against the result type, or the state.
+func (h *hostAggEntry) finalize(state Value, m *costMeter, ctx *HostContext) (Value, error) {
 	if state.IsNull() || h.final == nil {
 		return state, nil
 	}
-	out, err := h.final(state)
+	ctx.bindAgg(h, m)
+	out, err := h.final(ctx, state)
+	if err == nil {
+		err = ctx.unreported()
+	}
 	if err != nil {
 		return Value{}, err
 	}

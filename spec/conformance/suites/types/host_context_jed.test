@@ -1,0 +1,374 @@
+# The host kernel context, non-strict registration and size-scaled cost
+# (spec/design/builtin-registration.md §3.2 items 1–2, §3.1 item 3; extensibility.md §4.2.4, §9),
+# through the `layouts` test extension's seven context functions (host-types.md §11.1):
+# ord_or_zero (CALLED ON NULL INPUT), ctx_burn (charges the meter one unit at a time), ctx_reserve
+# (reserves scalar bytes), zone_offset (STABLE, reads the session time zone), random_i64 (VOLATILE,
+# reads the random source), zone_offset_immutable (an IMMUTABLE zone reader: 38004) and sized_len
+# (one unit per argument byte). Each kernel's charges land where a built-in's would: the cost and
+# the abort point are those of a one-row call at every site. jed-only (the extension has no
+# PostgreSQL counterpart); cross-core-checked.
+# requires: host.types, host.kernel_context, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.order_by, query.join_left, types.i32, types.i64, types.text, types.timestamptz, session.timezone, resource.cost_metering, resource.cost_limit, resource.scalar_memory
+# load-extension: layouts
+# load-timezone: America/New_York
+# load-timezone: Australia/Lord_Howe
+
+statement ok
+CREATE TABLE c (id i32 PRIMARY KEY, n i64, o ord64, s text, ts timestamptz)
+
+statement ok
+INSERT INTO c VALUES
+  (1, 3, '#7', 'a', '2024-01-15 12:00:00+00'),
+  (2, 5, NULL, 'abcdefghij', '2024-07-15 12:00:00+00'),
+  (3, NULL, '#-2', NULL, NULL)
+
+statement ok
+CREATE TABLE d (id i32 PRIMARY KEY, o ord64)
+
+statement ok
+INSERT INTO d VALUES (1, '#4'), (4, '#9')
+
+# ---- the baseline: the scan alone -----------------------------------------------------------------
+
+# cost: 7
+query I nosort
+SELECT id FROM c ORDER BY id
+----
+1
+2
+3
+
+# ---- Charge: a kernel's own work, guarded as it goes ------------------------------------------------
+
+# ctx_burn charges n units per call on top of its declared cost (1 per call, charged before the
+# arguments, so the NULL row's too): 3 + 3 + 5 = 11 more than the scan. A NULL argument is NULL
+# without a kernel call (strict), so the kernel charges nothing for it.
+# cost: 18
+query II nosort
+SELECT id, ctx_burn(n) FROM c ORDER BY id
+----
+1
+3
+2
+5
+3
+NULL
+
+# The same work under a ceiling it fits (a statement's accrued cost must stay below the ceiling).
+# max_cost: 19
+query I nosort
+SELECT ctx_burn(n) FROM c ORDER BY id
+----
+3
+5
+NULL
+
+# One unit less, and the ceiling is reached; well below it, the kernel's own Charge trips it
+# part-way through a call, which stops there.
+# max_cost: 18
+statement error 54P01
+SELECT ctx_burn(n) FROM c ORDER BY id
+
+# max_cost: 12
+statement error 54P01
+SELECT ctx_burn(n) FROM c ORDER BY id
+
+# ---- ReserveScalar: the statement's scalar allowance ------------------------------------------------
+
+# max_scalar_bytes: 5
+query I nosort
+SELECT ctx_reserve(n) FROM c WHERE id = 2
+----
+5
+
+# max_scalar_bytes: 4
+statement error 54P04
+SELECT ctx_reserve(n) FROM c WHERE id = 2
+
+# The reservations of one statement add up: 3 + 5 = 8 bytes.
+# max_scalar_bytes: 7
+statement error 54P04
+SELECT ctx_reserve(n) FROM c ORDER BY id
+
+# max_scalar_bytes: 8
+query I nosort
+SELECT ctx_reserve(n) FROM c ORDER BY id
+----
+3
+5
+NULL
+
+# ---- the session time zone: a STABLE function reads it ----------------------------------------------
+
+query II nosort
+SELECT id, zone_offset(ts) FROM c ORDER BY id
+----
+1
+0
+2
+0
+3
+NULL
+
+# timezone: America/New_York
+query II nosort
+SELECT id, zone_offset(ts) FROM c ORDER BY id
+----
+1
+-18000
+2
+-14400
+3
+NULL
+
+# timezone: Australia/Lord_Howe
+query II nosort
+SELECT id, zone_offset(ts) FROM c ORDER BY id
+----
+1
+39600
+2
+37800
+3
+NULL
+
+# A zone read charges one timezone unit, as a built-in's session-zone lookup does: the row, the
+# call's declared cost and the read.
+# timezone: America/New_York
+# cost: 3
+query I nosort
+SELECT zone_offset(timestamptz '2024-01-15 12:00:00+00')
+----
+-18000
+
+# ---- an IMMUTABLE registration may not read it: 38004 at the read ----------------------------------
+
+statement error 38004
+SELECT zone_offset_immutable(ts) FROM c WHERE id = 1
+
+# A constant call is not folded (the read fails), and fails when it runs.
+statement error 38004
+SELECT zone_offset_immutable(timestamptz '2024-01-15 12:00:00+00')
+
+# No call, no read: a NULL argument never reaches the kernel.
+query I nosort
+SELECT zone_offset_immutable(ts) FROM c WHERE id = 3
+----
+NULL
+
+# ---- the random source: a VOLATILE function reads it, reproducibly under a seed ----------------------
+
+# seed: 1
+query I nosort
+SELECT random_i64()
+----
+-7995527694508729151
+
+# seed: 1
+query I nosort
+SELECT random_i64()
+----
+-7995527694508729151
+
+# seed: 2
+query I nosort
+SELECT random_i64()
+----
+-7541218347953203506
+
+# One draw per row, the first the single call's.
+# seed: 1
+query II nosort
+SELECT id, random_i64() FROM c ORDER BY id
+----
+1
+-7995527694508729151
+2
+-4689498862643123097
+3
+-534904783426661026
+
+# ---- CALLED ON NULL INPUT: the kernel receives NULL ------------------------------------------------
+
+query IT nosort
+SELECT id, ord_or_zero(o) FROM c ORDER BY id
+----
+1
+#7
+2
+#0
+3
+#-2
+
+query T nosort
+SELECT ord_or_zero(NULL)
+----
+#0
+
+# The NULLs an outer join supplies reach the kernel too: a non-strict call is never NULL for a NULL
+# argument, so a filter on it does not reduce the join.
+query ITT nosort
+SELECT c.id, d.o, ord_or_zero(d.o) FROM c LEFT JOIN d ON d.id = c.id ORDER BY c.id
+----
+1
+#4
+#4
+2
+NULL
+#0
+3
+NULL
+#0
+
+query I nosort
+SELECT c.id FROM c LEFT JOIN d ON d.id = c.id WHERE ord_or_zero(d.o) = '#0' ORDER BY c.id
+----
+2
+3
+
+# ---- the prefetch sites: a kernel's context use lands where a one-row call's would ------------------
+
+# ORDER BY a non-key column buffers the projection, whose batch kernels are prefetched in chunks
+# (extensibility.md §4.2.1). A speculative call that charges, reads the zone or fails through its
+# context is dropped and replayed one row at a time, so the rows, the cost and the abort point are
+# those of the pulled site above.
+
+# The sort alone.
+# cost: 18
+query I nosort
+SELECT id FROM c ORDER BY s
+----
+1
+2
+3
+
+# The sort, three declared costs and 3 + 5 units: the pulled site's 11 more.
+# cost: 29
+query II nosort
+SELECT id, ctx_burn(n) FROM c ORDER BY s
+----
+1
+3
+2
+5
+3
+NULL
+
+# max_cost: 30
+query I nosort
+SELECT ctx_burn(n) FROM c ORDER BY s
+----
+3
+5
+NULL
+
+# max_cost: 12
+statement error 54P01
+SELECT ctx_burn(n) FROM c ORDER BY s
+
+# An aggregate operand is an in-hand site too: the plain aggregate's cost and the same 11.
+# cost: 8
+query I nosort
+SELECT sum(n) FROM c
+----
+8
+
+# cost: 19
+query I nosort
+SELECT sum(ctx_burn(n)) FROM c
+----
+8
+
+# timezone: America/New_York
+query II nosort
+SELECT id, zone_offset(ts) FROM c ORDER BY s
+----
+1
+-18000
+2
+-14400
+3
+NULL
+
+statement error 38004
+SELECT zone_offset_immutable(ts) FROM c ORDER BY s
+
+# The size charge is measured by the prefetch and charged at each row's replay.
+# cost: 32
+query II nosort
+SELECT id, sized_len(s) FROM c ORDER BY s
+----
+1
+1
+2
+10
+3
+NULL
+
+# max_cost: 12
+statement error 54P01
+SELECT id, sized_len(s) FROM c ORDER BY s
+
+# A lane kernel registered CALLED ON NULL INPUT receives the NULL row, marked in its lane's Nulls.
+query IT nosort
+SELECT id, ord_or_zero(o) FROM c ORDER BY s
+----
+1
+#7
+2
+#0
+3
+#-2
+
+# ---- a size-scaled cost: one unit per argument byte, before the call --------------------------------
+
+# The point lookup alone.
+# cost: 4
+query T nosort
+SELECT s FROM c WHERE id = 1
+----
+a
+
+# 'a' is 1 byte: the call's declared cost and one unit.
+# cost: 6
+query I nosort
+SELECT sized_len(s) FROM c WHERE id = 1
+----
+1
+
+# 'abcdefghij' is 10 bytes: the call's declared cost and ten units.
+# cost: 15
+query I nosort
+SELECT sized_len(s) FROM c WHERE id = 2
+----
+10
+
+# max_cost: 16
+query I nosort
+SELECT sized_len(s) FROM c WHERE id = 2
+----
+10
+
+# The size charge is guarded before the kernel runs.
+# max_cost: 10
+statement error 54P01
+SELECT sized_len(s) FROM c WHERE id = 2
+
+# A NULL argument charges no size part (no call); the declared cost is charged before the
+# arguments, as for every host call.
+# cost: 5
+query I nosort
+SELECT sized_len(s) FROM c WHERE id = 3
+----
+NULL
+
+# Over every row, prefetched or not: 1 + 10 bytes, three declared costs, and the scan.
+# cost: 21
+query II nosort
+SELECT id, sized_len(s) FROM c ORDER BY id
+----
+1
+1
+2
+10
+3
+NULL
