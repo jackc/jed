@@ -384,7 +384,7 @@ internal enum FunctionResolver {
         case .subscriptValue(let child, let indices): return isConstant(child) && indices.allSatisfy { ($0.lower.map(isConstant) ?? true) && ($0.upper.map(isConstant) ?? true) }
         case .conditional(let arms, let fallback): return arms.allSatisfy { isConstant($0.0) && isConstant($0.1) } && (fallback.map(isConstant) ?? true)
         case .call(let function):
-            return function.hostID == nil && text(function.metadata.metadata, "volatility") != "volatile" && !["now", "current_date", "current_setting", "localtimestamp", "current_timestamp"].contains(function.name) && function.arguments.allSatisfy(isConstant)
+            return function.hostID == nil && text(function.metadata.metadata, "volatility") != "volatile" && !["now", "current_date", "current_setting", "localtimestamp", "localtime", "current_timestamp"].contains(function.name) && function.arguments.allSatisfy(isConstant)
         default: return false
         }
     }

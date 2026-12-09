@@ -151,7 +151,7 @@ internal struct AggregatePlan {
         guard case .scalar(let a) = argument, case .scalar(let b) = key else { return false }
         if a.integerWidth != nil && b.integerWidth != nil { return true }
         if [ScalarType.f32, .f64].contains(a) && [ScalarType.f32, .f64].contains(b) { return true }
-        return a == b && [.decimal, .text, .boolean, .bytea, .uuid, .timestamp, .timestamptz, .date, .interval].contains(a)
+        return a == b && [.decimal, .text, .boolean, .bytea, .uuid, .timestamp, .timestamptz, .date, .interval, .time].contains(a)
     }
     func makeState(context: ExpressionContext) -> AggregateState { AggregateState(plan: self, context: context) }
 }

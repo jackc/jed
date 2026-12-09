@@ -82,7 +82,7 @@ internal enum JsonScalarFunctions {
     }
     static func render(_ value: SQLValue, type: TypeDescriptor, context: ExpressionContext, meter: CostMeter, zonePrecharged: Bool = false) throws -> SQLText {
         switch value {
-        case .timestamp, .timestamptz, .date: return try Temporal.render(value, timezone: context.scalar.timezone, iso: true, meter: zonePrecharged ? nil : meter)
+        case .timestamp, .timestamptz, .date, .time: return try Temporal.render(value, timezone: context.scalar.timezone, iso: true, meter: zonePrecharged ? nil : meter)
         default:
             if let render = context.functions.render { return try render(value, type, meter) }
             var scalar = context.scalar; scalar.meter = zonePrecharged ? nil : meter

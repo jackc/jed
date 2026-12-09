@@ -126,7 +126,7 @@ internal enum PredicateImplication {
     private static func constant(_ expression: ResolvedExpression) -> SQLValue? {
         guard case .constant(let value) = expression.node else { return nil }
         switch value {
-        case .integer, .decimal, .text, .date, .timestamp, .timestamptz, .boolean, .uuid: return value
+        case .integer, .decimal, .text, .date, .timestamp, .timestamptz, .time, .boolean, .uuid: return value
         default: return nil
         }
     }
@@ -173,7 +173,7 @@ internal enum PredicateImplication {
         case (.decimal(let a), .decimal(let b)): return a.compare(to: b)
         case (.text(let a), .text(let b)): return order(a, b)
         case (.date(let a), .date(let b)): return order(a, b)
-        case (.timestamp(let a), .timestamp(let b)), (.timestamptz(let a), .timestamptz(let b)): return order(a, b)
+        case (.timestamp(let a), .timestamp(let b)), (.timestamptz(let a), .timestamptz(let b)), (.time(let a), .time(let b)): return order(a, b)
         case (.boolean(let a), .boolean(let b)): return a == b ? 0 : a ? 1 : -1
         case (.uuid(let a), .uuid(let b)): return a.bytes == b.bytes ? 0 : a.bytes.lexicographicallyPrecedes(b.bytes) ? -1 : 1
         default: return nil

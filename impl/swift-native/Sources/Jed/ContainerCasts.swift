@@ -120,7 +120,7 @@ internal enum ContainerCasts {
             switch (scalar, value) {
             case (.i16, .integer), (.i32, .integer), (.i64, .integer), (.boolean, .boolean),
                  (.text, .text), (.bpchar, .bpchar), (.decimal, .decimal), (.bytea, .bytea), (.uuid, .uuid),
-                 (.date, .date), (.timestamp, .timestamp), (.timestamptz, .timestamptz),
+                 (.date, .date), (.timestamp, .timestamp), (.timestamptz, .timestamptz), (.time, .time),
                  (.interval, .interval), (.f32, .f32), (.f64, .f64),
                  (.json, .json), (.jsonb, .jsonb), (.jsonpath, .jsonpath): matches = true
             default: matches = false

@@ -52,7 +52,6 @@ internal enum CreateTableAs {
                 throw JedError("0A000", "a \(type.type.name) column is not supported")
             default: break
             }
-            if case .array = type.type { type.decimal = nil; type.textLimit = nil; type.temporal = nil }
             if ExpressionCollation.collatable(type.type) {
                 let derived = derivations[index].name
                 type.collation = derived?.description == "C" ? nil : derived ?? snapshot.catalog.collations.first(where: \.isDefault)?.name

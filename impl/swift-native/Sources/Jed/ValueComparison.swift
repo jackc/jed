@@ -41,7 +41,7 @@ internal enum ValueComparison {
         case (.bytea(let a), .bytea(let b)): return bytes(a, b)
         case (.uuid(let a), .uuid(let b)): return bytes(a.bytes, b.bytes)
         case (.date(let a), .date(let b)): return order(a, b)
-        case (.timestamp(let a), .timestamp(let b)), (.timestamptz(let a), .timestamptz(let b)): return order(a, b)
+        case (.timestamp(let a), .timestamp(let b)), (.timestamptz(let a), .timestamptz(let b)), (.time(let a), .time(let b)): return order(a, b)
         case (.interval(let a), .interval(let b)): return order(a.comparisonSpan, b.comparisonSpan)
         case (.jsonb(let a), .jsonb(let b)): return SQLJSON.compare(a, b)
         case (.enumValue(let a), .enumValue(let b)): return bytes(a.sortKey, b.sortKey)

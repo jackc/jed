@@ -94,8 +94,8 @@ internal enum ScalarFunctions {
             }
             return try ArrayFunctions.call(name: name, args: values, element: descriptor, context: context.scalar, constant: constant, collatedKey: context.collatedKey)
         }
-        if ["now", "current_timestamp", "current_date", "localtimestamp", "make_date", "make_timestamp", "make_timestamptz", "make_interval", "justify_hours", "justify_days", "justify_interval", "age", "date_trunc", "date_part", "extract", "timezone"].contains(name) || name == "to_timestamp" && values.count == 1 {
-            let usesClock = ["now", "current_timestamp", "current_date", "localtimestamp"].contains(name) || name == "age" && values.count == 1
+        if ["now", "current_timestamp", "current_date", "localtimestamp", "localtime", "make_time", "make_date", "make_timestamp", "make_timestamptz", "make_interval", "justify_hours", "justify_days", "justify_interval", "age", "date_trunc", "date_part", "extract", "timezone"].contains(name) || name == "to_timestamp" && values.count == 1 {
+            let usesClock = ["now", "current_timestamp", "current_date", "localtimestamp", "localtime"].contains(name) || name == "age" && values.count == 1
             let clock = usesClock ? try context.now() : context.scalar.statementMicros
             return try TemporalFunctions.call(name: name, args: values, timezone: context.scalar.timezone,
                                               database: environment.timezones, statementMicros: clock, meter: meter)

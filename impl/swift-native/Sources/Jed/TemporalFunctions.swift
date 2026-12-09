@@ -9,6 +9,20 @@ internal enum TemporalFunctions {
         case "now", "current_timestamp":
             guard let statementMicros else { throw JedError("55000", "statement clock is unavailable") }
             return .timestamptz(statementMicros)
+        case "localtime":
+            guard let statementMicros else { throw JedError("55000", "statement clock is unavailable") }
+            try Temporal.chargeZone(meter)
+            return .time(Temporal.floorMod(try timezone.instantToLocal(statementMicros), Temporal.microsPerDayValue))
+        case "make_time":
+            guard args.count == 3 else { throw missing() }
+            let hour = try integer(args[0]), minute = try integer(args[1]), seconds = try floating(args[2])
+            let outOfRange = JedError("22008", "time field value out of range")
+            guard hour >= 0, hour <= 24, minute >= 0, minute <= 59, seconds.isFinite, seconds >= 0 else { throw outOfRange }
+            let micros = (seconds * 1_000_000).rounded(.toNearestOrAwayFromZero)
+            guard micros <= 60_000_000 else { throw outOfRange }
+            let total = hour * 3_600_000_000 + minute * 60_000_000 + Int64(micros)
+            guard total <= Temporal.microsPerDayValue else { throw outOfRange }
+            return .time(total)
         case "current_date", "localtimestamp":
             guard let statementMicros else { throw JedError("55000", "statement clock is unavailable") }
             try Temporal.chargeZone(meter)
@@ -269,7 +283,7 @@ internal enum TemporalFunctions {
         return ((days - firstMonday) / 7 + 1, year)
     }
     private static func typeName(_ value: SQLValue) -> String {
-        switch value { case .date: "date"; case .timestamp: "timestamp without time zone"; case .timestamptz: "timestamp with time zone"; case .interval: "interval"; default: "unknown" }
+        switch value { case .date: "date"; case .timestamp: "timestamp without time zone"; case .timestamptz: "timestamp with time zone"; case .interval: "interval"; case .time: "time without time zone"; default: "unknown" }
     }
     private static func unsupported(_ unit: SQLText, value: SQLValue) -> JedError {
         var error = JedError("0A000", "unit \"\(unit.asciiLowercased)\" not supported for type \(typeName(value))")
@@ -281,7 +295,7 @@ internal enum TemporalFunctions {
         if let decoded, decoded.kind == "units", let unit = decoded.unit { return unit }
         if !truncation, decoded?.kind == "reserv" {
             if decoded?.unit == "epoch" { return "epoch" }
-            if case .interval = value {} else { throw unsupported(name, value: value) }
+            if case .interval = value {} else if case .time = value {} else { throw unsupported(name, value: value) }
         }
         throw JedError("22023", "unit \"\(name.asciiLowercased)\" not recognized for type \(typeName(value))")
     }
@@ -354,7 +368,18 @@ internal enum TemporalFunctions {
             return .null
         }
         let decimal: SQLDecimal
-        if case .interval(let iv) = value {
+        if case .time(let t) = value {
+            // time_part_common (time.md §8).
+            switch unit {
+            case "microseconds": decimal = SQLDecimal(t % 60_000_000)
+            case "milliseconds": decimal = scaled(Int128(t % 60_000_000), 3)
+            case "second": decimal = scaled(Int128(t % 60_000_000), 6)
+            case "minute": decimal = SQLDecimal(t / 60_000_000 % 60)
+            case "hour": decimal = SQLDecimal(t / 3_600_000_000)
+            case "epoch": decimal = scaled(Int128(t), 6)
+            default: throw unsupported(name, value: value)
+            }
+        } else if case .interval(let iv) = value {
             decimal = try intervalPart(unit, iv, name: name)
         } else {
             let day: Int64, wall: Int64?, instant: Int64, offset: Int64

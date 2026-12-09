@@ -60,7 +60,7 @@ internal extension GinOpclass {
             return 128
         case .i16: width = 2
         case .i32, .f32, .date: width = 4
-        case .i64, .f64, .timestamp, .timestamptz: width = 8
+        case .i64, .f64, .timestamp, .timestamptz, .time: width = 8
         case .boolean: width = 1
         case .uuid, .interval: width = 16
         default: throw JedError.corruption("invalid GIN scalar opclass")

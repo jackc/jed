@@ -29,7 +29,13 @@ extension ExpressionResolver {
                 children[index] = ResolvedExpression(type: descriptor, node: .convert(source, descriptor), position: source.position)
             }
         }
-        return ResolvedExpression(type: TypeDescriptor(.array(element)), node: .array(children, nested: nested), position: position)
+        // ARRAY[...] has the typmod every element has (array.md §13).
+        var arrayType = TypeDescriptor(.array(element))
+        if let first = children.first?.type, children.allSatisfy({ $0.type?.type == common && $0.type?.decimal == first.decimal
+                && $0.type?.textLimit == first.textLimit && $0.type?.temporal == first.temporal }) {
+            arrayType.decimal = first.decimal; arrayType.textLimit = first.textLimit; arrayType.temporal = first.temporal
+        }
+        return ResolvedExpression(type: arrayType, node: .array(children, nested: nested), position: position)
     }
 
     func containerOperation(_ op: String, _ lhs: Operand, _ rhs: Operand, position: Int) throws -> ResolvedExpression? {

@@ -311,7 +311,7 @@ internal enum MutationExecutor {
                     let target = relation.types[destinations[ordinal]], projected = sourcePlan!.projections[ordinal]
                     if AssignmentValues.admits(projected.type?.type, to: target.type) { continue }
                     if case .scalar(let type) = target.type, stringLiterals.contains(ordinal),
-                       [.uuid, .bytea, .date, .timestamp, .timestamptz, .interval, .json, .jsonb].contains(type) {
+                       [.uuid, .bytea, .date, .timestamp, .timestamptz, .interval, .time, .json, .jsonb].contains(type) {
                         inputLiterals.insert(ordinal); continue
                     }
                     if case .record = projected.type?.type, case .composite = target.type {

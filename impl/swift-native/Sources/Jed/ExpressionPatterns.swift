@@ -134,7 +134,7 @@ extension ExpressionResolver {
 
     func extractExpression(_ field: SQLText, _ source: SQLExpression, position: Int) throws -> ResolvedExpression {
         let argument = try resolve(source)
-        guard argument.type == nil || [.scalar(.date), .scalar(.timestamp), .scalar(.timestamptz), .scalar(.interval)].contains(argument.type!.type) else {
+        guard argument.type == nil || [.scalar(.date), .scalar(.timestamp), .scalar(.timestamptz), .scalar(.interval), .scalar(.time)].contains(argument.type!.type) else {
             throw JedError("42883", "function extract does not exist for this source type")
         }
         let probe: SQLValue?
@@ -142,6 +142,7 @@ extension ExpressionResolver {
         case .scalar(.date): probe = .date(0)
         case .scalar(.timestamp): probe = .timestamp(0)
         case .scalar(.timestamptz): probe = .timestamptz(0)
+        case .scalar(.time): probe = .time(0)
         case .scalar(.interval): probe = .interval(SQLInterval(months: 0, days: 0, microseconds: 0))
         default: probe = nil
         }

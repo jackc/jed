@@ -404,6 +404,7 @@ internal final class PackedLeaf: Sendable {
             case .date: return .date(Int32(bitPattern: UInt32(value) ^ 0x8000_0000))
             case .timestamp: return .timestamp(Int64(bitPattern: value ^ 0x8000_0000_0000_0000))
             case .timestamptz: return .timestamptz(Int64(bitPattern: value ^ 0x8000_0000_0000_0000))
+            case .time: return try ValueCodec.time(Int64(bitPattern: value ^ 0x8000_0000_0000_0000))
             case .boolean:
                 guard value <= 1 else { throw JedError.corruption("invalid boolean body") }
                 return .boolean(value == 1)

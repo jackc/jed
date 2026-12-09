@@ -66,12 +66,17 @@ internal enum ValueCodec {
         }
     }
 
+    /// A stored time outside 0 ... 24:00:00 is corrupt (time.md §5).
+    static func time(_ micros: Int64) throws -> SQLValue {
+        guard micros >= 0, micros <= Temporal.microsPerDayValue else { throw JedError.corruption("time value out of range") }
+        return .time(micros)
+    }
     static func fixedWidth(_ type: SQLType) -> Int? {
         switch type {
         case .scalar(.boolean): 1
         case .scalar(.i16): 2
         case .scalar(.i32), .scalar(.date), .scalar(.f32): 4
-        case .scalar(.i64), .scalar(.timestamp), .scalar(.timestamptz), .scalar(.f64): 8
+        case .scalar(.i64), .scalar(.timestamp), .scalar(.timestamptz), .scalar(.f64), .scalar(.time): 8
         case .scalar(.uuid), .scalar(.interval): 16
         default: nil
         }
@@ -120,7 +125,7 @@ internal enum ValueCodec {
             guard let number = Int32(exactly: number) else { throw JedError("22003", "integer out of range") }
             writer.u32(UInt32(bitPattern: number) ^ 0x8000_0000)
         case (.scalar(.i64), .integer(let number)), (.scalar(.timestamp), .timestamp(let number)),
-             (.scalar(.timestamptz), .timestamptz(let number)):
+             (.scalar(.timestamptz), .timestamptz(let number)), (.scalar(.time), .time(let number)):
             writer.u64(UInt64(bitPattern: number) ^ 0x8000_0000_0000_0000)
         case (.scalar(.date), .date(let day)): writer.u32(UInt32(bitPattern: day) ^ 0x8000_0000)
         case (.scalar(.boolean), .boolean(let value)): writer.u8(value ? 1 : 0)
@@ -194,6 +199,7 @@ internal enum ValueCodec {
             case .i64: return .integer(Int64(bitPattern: try reader.u64() ^ 0x8000_0000_0000_0000))
             case .timestamp: return .timestamp(Int64(bitPattern: try reader.u64() ^ 0x8000_0000_0000_0000))
             case .timestamptz: return .timestamptz(Int64(bitPattern: try reader.u64() ^ 0x8000_0000_0000_0000))
+            case .time: return try time(Int64(bitPattern: try reader.u64() ^ 0x8000_0000_0000_0000))
             case .date: return .date(Int32(bitPattern: try reader.u32() ^ 0x8000_0000))
             case .boolean:
                 let byte = try reader.u8()

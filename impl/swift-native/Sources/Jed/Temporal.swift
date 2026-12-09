@@ -86,6 +86,12 @@ internal enum Temporal {
         if type == .interval {
             return .interval(try IntervalParser.parse(text.description, typmod: typmod))
         }
+        if type == .time {
+            var parser = TemporalInput(trimmed(text.utf8), type: "time")
+            var micros = try parser.timeOfDay()
+            if let precision = typmod?.precision { micros = roundedTime(micros, precision: precision) }
+            return .time(micros)
+        }
         let input = trimmed(text.utf8)
         let lower = String(decoding: input.map(asciiLower), as: UTF8.self)
         if type == .date {
@@ -186,6 +192,7 @@ internal enum Temporal {
                 result = timestampText(local, offset: offset, iso: iso)
             }
         case .interval(let interval): result = intervalText(interval)
+        case .time(let micros): result = timeText(micros)
         default: throw JedError("42804", "not a temporal value")
         }
         return SQLText(validatedUTF8: Array(result.utf8))
@@ -203,6 +210,18 @@ internal enum Temporal {
             parts.append(prefix + pad(time / 3_600_000_000, 2) + ":" + pad(time / 60_000_000 % 60, 2) + ":" + pad(time / 1_000_000 % 60, 2) + fraction(time % 1_000_000))
         }
         return parts.joined(separator: " ")
+    }
+    static let microsPerDayValue: Int64 = 86_400_000_000
+    /// `HH:MM:SS[.frac]` (time.md §3); the hour may be 24.
+    static func timeText(_ micros: Int64) -> String {
+        let value = UInt64(max(0, micros))
+        return pad(value / 3_600_000_000, 2) + ":" + pad(value / 60_000_000 % 60, 2) + ":" + pad(value / 1_000_000 % 60, 2) + fraction(value % 1_000_000)
+    }
+    /// time(p): half up from midnight, possibly reaching 24:00:00 (time.md §4).
+    static func roundedTime(_ value: Int64, precision: UInt8) -> Int64 {
+        if precision >= 6 { return value }
+        let scale = pow10(Int(6 - precision))
+        return (value + scale / 2) / scale * scale
     }
     static func roundedTimestamp(_ value: Int64, precision: UInt8) throws -> Int64 {
         if isInfinite(value) || precision >= 6 { return value }
@@ -241,6 +260,62 @@ private struct TemporalInput {
         }
         guard position > start else { throw invalid() }
         return value
+    }
+    /// time.md §2: `[date ' '] time [offset] [era]`, or `allballs`.
+    mutating func timeOfDay() throws -> Int64 {
+        if bytes.map(Temporal.asciiLower) == Array("allballs".utf8) { return 0 }
+        if bytes.count >= 3 && bytes[bytes.count - 3] == 32 {
+            let suffix = bytes.suffix(2).map(Temporal.asciiLower)
+            if suffix == [98, 99] || suffix == [97, 100] { bytes = Temporal.trimmed(Array(bytes.dropLast(3))) }
+        }
+        var datePrefix: Temporal.Civil?
+        let first = try number()
+        if take(45) {
+            let month = try number()
+            guard take(45) else { throw invalid() }
+            let day = try number()
+            guard take(32) else { throw invalid() }
+            datePrefix = Temporal.Civil(year: first, month: month, day: day)
+        } else { position = 0 }
+        let hour = try number()
+        guard take(58) else { throw invalid() }
+        let minute = try number()
+        var second: Int64 = 0, microsecond: Int64 = 0
+        if take(58) {
+            second = try number()
+            if take(46) {
+                let start = position
+                var count = 0
+                while position < bytes.count && (48...57).contains(bytes[position]) {
+                    let digit = Int64(bytes[position] - 48)
+                    if count < 6 { microsecond = microsecond * 10 + digit }
+                    if count == 6 && digit >= 5 { microsecond += 1 }
+                    count += 1; position += 1
+                }
+                guard position > start else { throw invalid() }
+                if count < 6 { microsecond *= Temporal.pow10(6 - count) }
+            }
+        }
+        if take(90) || take(122) {}
+        else if position < bytes.count && (bytes[position] == 43 || bytes[position] == 45) {
+            position += 1
+            let offsetHour = try number()
+            var offsetMinute: Int64 = 0, offsetSecond: Int64 = 0
+            if take(58) { offsetMinute = try number(); if take(58) { offsetSecond = try number() } }
+            guard offsetHour <= 15 && offsetMinute <= 59 && offsetSecond <= 59 else { throw Temporal.overflow("time") }
+        }
+        guard position == bytes.count else { throw invalid() }
+        if var date = datePrefix {
+            guard date.year >= 1 && date.year <= 999_999 else { throw Temporal.overflow("time") }
+            date.hour = 0
+            try Temporal.validateCivil(date, maximumYear: 999_999)
+        }
+        guard minute <= 59, second <= 59, hour <= 24 else { throw JedError("22008", "date/time field value out of range") }
+        let total = hour * 3_600_000_000 + minute * 60_000_000 + second * 1_000_000 + microsecond
+        guard hour < 24 || (minute == 0 && second == 0 && microsecond == 0), total <= Temporal.microsPerDayValue else {
+            throw JedError("22008", "date/time field value out of range")
+        }
+        return total
     }
     mutating func datetime(maximumYear: Int64) throws -> (civil: Temporal.Civil, offset: Int32?) {
         var bc = false

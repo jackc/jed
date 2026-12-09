@@ -82,7 +82,7 @@ internal final class AggregateCollection {
         meter.charge(saturatingAdd(1, zoneUnits)); try meter.step()
         let renderer: JSONFunctions.ScalarRenderer = { value, descriptor, _ in
             switch value {
-            case .timestamp, .timestamptz, .date:
+            case .timestamp, .timestamptz, .date, .time:
                 return try Temporal.render(value, timezone: self.context.scalar.timezone, iso: true)
             default:
                 var scalar = self.context.scalar; scalar.meter = nil

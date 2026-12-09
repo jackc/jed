@@ -26,6 +26,7 @@ internal enum SpillRowCodec {
                 case .uuid(let value): writer.u8(6); writer.append(value.bytes)
                 case .timestamp(let value): writer.u8(7); writer.i64(value)
                 case .timestamptz(let value): writer.u8(8); writer.i64(value)
+                case .time(let value): writer.u8(20); writer.i64(value)
                 case .date(let value): writer.u8(9); writer.i32(value)
                 case .interval(let value):
                     writer.u8(10); writer.i32(value.months); writer.i32(value.days); writer.i64(value.microseconds)
@@ -139,6 +140,7 @@ internal enum SpillRowCodec {
         case 6: return .value(.uuid(try SQLUUID(bytes: Array(reader.take(16)))))
         case 7: return .value(.timestamp(try reader.i64()))
         case 8: return .value(.timestamptz(try reader.i64()))
+        case 20: return .value(.time(try reader.i64()))
         case 9: return .value(.date(try reader.i32()))
         case 10:
             return .value(.interval(SQLInterval(months: try reader.i32(), days: try reader.i32(), microseconds: try reader.i64())))

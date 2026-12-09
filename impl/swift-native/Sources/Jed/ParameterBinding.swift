@@ -44,7 +44,7 @@ internal enum ParameterBinding {
         }
         if case .text(let text) = value, type.type != .scalar(.text) {
             if case .scalar(let target) = type.type,
-               ![.bytea, .uuid, .date, .timestamp, .timestamptz, .interval, .f32, .f64, .json, .jsonb, .jsonpath].contains(target) {
+               ![.bytea, .uuid, .date, .timestamp, .timestamptz, .interval, .time, .f32, .f64, .json, .jsonb, .jsonpath].contains(target) {
                 throw JedError("42804", "text parameter does not match type \(target.name)")
             }
             return try ContainerText.input(text, to: type, explicit: false, context: context)
@@ -63,6 +63,7 @@ internal enum ParameterBinding {
             case .date: source = .date
             case .timestamp: source = .timestamp
             case .timestamptz: source = .timestamptz
+            case .time: source = .time
             case .interval: source = .interval
             case .f32: source = .f32
             case .f64: source = .f64

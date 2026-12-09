@@ -290,8 +290,8 @@ internal final class ExpressionResolver {
             if op == "||" {
                 guard scalar == .text || scalar == .bytea else { throw JedError("42804", "invalid concatenation operand") }
             } else {
-                guard scalar.integerWidth != nil || [.decimal, .f32, .f64, .date, .timestamp, .timestamptz, .interval].contains(scalar) else { throw JedError("42804", "invalid arithmetic operand") }
-                if [.date, .timestamp, .timestamptz, .interval].contains(scalar), temporalResult(op, a.type?.type, b.type?.type) == nil {
+                guard scalar.integerWidth != nil || [.decimal, .f32, .f64, .date, .timestamp, .timestamptz, .interval, .time].contains(scalar) else { throw JedError("42804", "invalid arithmetic operand") }
+                if [.date, .timestamp, .timestamptz, .interval, .time].contains(scalar) || [a.type?.type, b.type?.type].contains(.scalar(.time)), temporalResult(op, a.type?.type, b.type?.type) == nil {
                     throw JedError("42804", "invalid temporal arithmetic operands")
                 }
                 guard ["+", "-", "*", "/", "%"].contains(op) else { throw JedError("42883", "operator does not exist: \(op)") }
@@ -420,7 +420,11 @@ internal final class ExpressionResolver {
                 }
                 return ResolvedSubscript(lower: try index(entry.lower), upper: try index(entry.upper), isSlice: entry.isSlice)
             }
-            return result(subscripts.contains(where: \.isSlice) ? child.type : TypeDescriptor(element), .subscriptValue(child, indices))
+            // An element keeps the array's element typmod (array.md §13).
+            var elementType = TypeDescriptor(element)
+            if let array = child.type { elementType.decimal = array.decimal; elementType.textLimit = array.textLimit; elementType.temporal = array.temporal }
+            var sliceType = child.type; sliceType?.domain = nil
+            return result(subscripts.contains(where: \.isSlice) ? sliceType : elementType, .subscriptValue(child, indices))
         case .field(let source, let name):
             let child = try resolve(source)
             guard let type = child.type?.type, let fields = TypeRules.fields(type) else { throw JedError("42809", "field selection requires a composite type") }
@@ -498,12 +502,15 @@ internal final class ExpressionResolver {
         let child = try resolve(source, expected: hint)
         if child.type?.type == type.type {
             switch type.type {
-            case .range, .composite, .array, .enumType: return child
+            case .range, .composite, .enumType: return child
+            // An array cast to an element typmod applies it per element (array.md §13).
+            case .array where type.decimal == nil && type.textLimit == nil && type.temporal == nil: return child
+            case .array: break
             case .scalar(let scalar):
                 let identity: Bool
                 switch scalar {
                 case .text: identity = type.textLimit == nil
-                case .timestamp, .timestamptz, .interval: identity = type.temporal == nil
+                case .timestamp, .timestamptz, .interval, .time: identity = type.temporal == nil
                 case .date, .bytea, .uuid: identity = true
                 default: identity = false
                 }
@@ -572,7 +579,7 @@ internal final class ExpressionResolver {
     }
     private func adaptsString(to type: SQLType) -> Bool {
         switch type {
-        case .scalar(let scalar): [.bytea, .uuid, .timestamp, .timestamptz, .date, .interval, .f32, .f64, .json, .jsonb, .jsonpath].contains(scalar)
+        case .scalar(let scalar): [.bytea, .uuid, .timestamp, .timestamptz, .date, .interval, .time, .f32, .f64, .json, .jsonb, .jsonpath].contains(scalar)
         case .array, .range, .composite, .enumType: true
         case .record: false
         }
@@ -593,7 +600,7 @@ internal final class ExpressionResolver {
                 return TypeDescriptor(.scalar(.decimal))
             }
             if operation == "+", stringLiteral(literal) != nil,
-               sibling?.type == .scalar(.timestamp) || sibling?.type == .scalar(.timestamptz) { return TypeDescriptor(.scalar(.interval)) }
+               sibling?.type == .scalar(.timestamp) || sibling?.type == .scalar(.timestamptz) || sibling?.type == .scalar(.time) { return TypeDescriptor(.scalar(.interval)) }
             return sibling
         }
         if adaptable(left) && adaptable(right) && !nullLiteral(left) && !nullLiteral(right) {
@@ -650,6 +657,10 @@ internal final class ExpressionResolver {
         if a == .date && b.integerWidth != nil || op == "+" && a.integerWidth != nil && b == .date { return .date }
         if op == "-" && a == b && (a == .timestamp || a == .timestamptz) { return .interval }
         if op == "-" && a == .date && b == .date { return .i32 }
+        // time arithmetic (time.md §6).
+        if op == "-" && a == .time && b == .time { return .interval }
+        if a == .time && b == .interval || op == "+" && a == .interval && b == .time { return .time }
+        if op == "+" && (a == .date && b == .time || a == .time && b == .date) { return .timestamp }
         return nil
     }
     private func concatenate(_ lhs: Operand, _ rhs: Operand, position: Int) throws -> ResolvedExpression {

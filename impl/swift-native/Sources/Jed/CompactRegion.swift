@@ -12,7 +12,7 @@ internal enum CompactRegion {
         // Kind 4 serves every int-be-signflip element body (format v68).
         switch element {
         case .date: return 4
-        case .timestamp, .timestamptz: return 8
+        case .timestamp, .timestamptz, .time: return 8
         default: return element.integerWidth
         }
     }

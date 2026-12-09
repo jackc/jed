@@ -264,7 +264,7 @@ internal struct PlanCardinality {
     /// The column types with the numeric distance §6.2 interpolates over.
     private static func interpolates(_ type: TypeDescriptor) -> Bool {
         guard case .scalar(let scalar) = type.type else { return false }
-        return [.i16, .i32, .i64, .date, .timestamp, .timestamptz, .decimal].contains(scalar)
+        return [.i16, .i32, .i64, .date, .timestamp, .timestamptz, .time, .decimal].contains(scalar)
     }
     /// floor(S × (v - lo) / (hi - lo)) for lo < v < hi, exactly: a 128-bit
     /// product for the i64-valued families (integers, date days, timestamp
@@ -287,7 +287,7 @@ internal struct PlanCardinality {
         }
         func position(_ value: SQLValue) -> Int64? {
             switch value {
-            case .integer(let number), .timestamp(let number), .timestamptz(let number): number
+            case .integer(let number), .timestamp(let number), .timestamptz(let number), .time(let number): number
             case .date(let days): Int64(days)
             default: nil
             }

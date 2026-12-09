@@ -38,11 +38,12 @@ internal enum IndexDependencies {
             if expression.nonimmutable { throw nonimmutable() }
             switch expression.node {
             case .currentTimestamp, .currentDate, .dateInput, .subquery, .outerColumn: throw nonimmutable()
+            case .call(let call) where ["localtime", "localtimestamp"].contains(call.name): throw nonimmutable()
             case .cast(let source, let target, _), .convert(let source, let target):
                 let from = source.type?.type, to = target.type
-                if from == .scalar(.text) && ([.scalar(.date), .scalar(.timestamp), .scalar(.interval)].contains(to) || containsInstant(to)) { throw nonimmutable() }
+                if from == .scalar(.text) && ([.scalar(.date), .scalar(.timestamp), .scalar(.interval), .scalar(.time)].contains(to) || containsInstant(to)) { throw nonimmutable() }
                 if to == .scalar(.text) && containsInstant(from) { throw nonimmutable() }
-                if from == .scalar(.timestamptz) && [.scalar(.date), .scalar(.timestamp)].contains(to)
+                if from == .scalar(.timestamptz) && [.scalar(.date), .scalar(.timestamp), .scalar(.time)].contains(to)
                     || to == .scalar(.timestamptz) && [.scalar(.date), .scalar(.timestamp)].contains(from) { throw nonimmutable() }
             case .binary(let op, let a, let b, _) where ["+", "-"].contains(op):
                 if a.type?.type == .scalar(.timestamptz) && b.type?.type == .scalar(.interval)

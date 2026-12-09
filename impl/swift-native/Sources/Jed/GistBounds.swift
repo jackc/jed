@@ -19,7 +19,7 @@ internal struct GistOpclass: Sendable {
         case .range(let element): _ = try ValueCodec.rangeElement(element); scalarWidth = nil
         case .scalar(.i16): scalarWidth = 2
         case .scalar(.i32), .scalar(.date): scalarWidth = 4
-        case .scalar(.i64), .scalar(.timestamp), .scalar(.timestamptz): scalarWidth = 8
+        case .scalar(.i64), .scalar(.timestamp), .scalar(.timestamptz), .scalar(.time): scalarWidth = 8
         case .scalar(.boolean): scalarWidth = 1
         case .scalar(.uuid): scalarWidth = 16
         case .scalar(.text), .scalar(.bpchar), .scalar(.bytea), .scalar(.decimal), .scalar(.interval):

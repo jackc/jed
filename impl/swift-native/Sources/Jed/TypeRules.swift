@@ -14,6 +14,9 @@ internal enum TypeRules {
     static func scalar(named name: SQLText) -> ScalarType? { scalarNames[name] }
     static func resolve(_ syntax: SQLTypeSyntax, composites: TypeNamespace) throws -> TypeDescriptor {
         var result: TypeDescriptor
+        if ["timetz", "time with time zone"].contains(syntax.name.description) {
+            throw JedError("0A000", "type time with time zone is not supported")
+        }
         if let scalar = scalar(named: syntax.name) { result = TypeDescriptor(.scalar(scalar)) }
         else if let range = GeneratedSpec.ranges.first(where: { fact in
             ([fact.id] + fact.aliases).contains { Array($0.utf8) == syntax.name.utf8 }
@@ -50,7 +53,7 @@ internal enum TypeRules {
                 guard modifiers[0] >= 1 else { throw JedError("22023", "length for type char must be at least 1") }
                 guard modifiers[0] <= 10_485_760 else { throw JedError("22023", "length for type char cannot exceed 10485760") }
                 result.textLimit = Int(modifiers[0])
-            case .scalar(.timestamp), .scalar(.timestamptz), .scalar(.interval):
+            case .scalar(.timestamp), .scalar(.timestamptz), .scalar(.interval), .scalar(.time):
                 guard modifiers.count <= 1 else { throw JedError("42601", "a timestamp or interval takes at most one precision") }
                 var fields: UInt8 = 0
                 if !syntax.intervalFields.isEmpty {

@@ -6,6 +6,8 @@ public enum ScalarType: UInt8, CaseIterable, Sendable {
     case f64 = 12, f32 = 13, date = 16, json = 18, jsonb = 19, jsonpath = 20
     /// The blank-padded character type (bpchar.md).
     case bpchar = 23
+    /// Time of day, microseconds since midnight (time.md).
+    case time = 24
 
     public var name: String {
         switch self {
@@ -27,6 +29,7 @@ public enum ScalarType: UInt8, CaseIterable, Sendable {
         case .jsonb: "jsonb"
         case .jsonpath: "jsonpath"
         case .bpchar: "bpchar"
+        case .time: "time"
         }
     }
 

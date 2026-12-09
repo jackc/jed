@@ -613,6 +613,17 @@ internal struct ExpressionContext {
             return .date(try TemporalFunctions.shiftDate(left, by: right, subtract: op == "-"))
         case (.integer, .date) where op == "+": return try arithmetic(op, b, a, type: type)
         case (.date(let left), .date(let right)) where op == "-": return .integer(Int64(try TemporalFunctions.dateDifference(left, right)))
+        case (.time(let left), .time(let right)) where op == "-":
+            return .interval(SQLInterval(months: 0, days: 0, microseconds: left - right))
+        case (.time(let left), .interval(let right)) where op == "+" || op == "-":
+            let day = Temporal.microsPerDayValue, shift = right.microseconds % day
+            return .time(Temporal.floorMod(op == "-" ? left - shift : left + shift, day))
+        case (.interval, .time) where op == "+", (.time, .date) where op == "+": return try arithmetic(op, b, a, type: type)
+        case (.date(let left), .time(let right)) where op == "+":
+            let stamp = try TemporalFunctions.cast(.date(left), to: .timestamp)
+            guard case .timestamp(let micros) = stamp else { return stamp }
+            if Temporal.isInfinite(micros) { return stamp }
+            return .timestamp(try Temporal.finiteTimestamp(Int128(micros) + Int128(right)))
         case (.timestamp(let left), .timestamp(let right)) where op == "-",
              (.timestamptz(let left), .timestamptz(let right)) where op == "-":
             return .interval(try TemporalFunctions.timestampDifference(left, right))

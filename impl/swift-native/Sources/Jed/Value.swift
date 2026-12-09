@@ -17,6 +17,8 @@ public enum SQLValue: Sendable {
     case uuid(SQLUUID)
     case timestamp(Int64)
     case timestamptz(Int64)
+    /// Microseconds since midnight, 0 ... 86_400_000_000 (time.md §1).
+    case time(Int64)
     case date(Int32)
     indirect case interval(SQLInterval)
     case f32(UInt32)

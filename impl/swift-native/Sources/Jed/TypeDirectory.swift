@@ -177,7 +177,7 @@ extension CatalogTypeUse {
         case .scalar(.decimal):
             guard let decimal else { return -1 }
             return Int32(decimal.precision) << 16 | Int32(UInt16(bitPattern: Int16(decimal.scale)))
-        case .scalar(.timestamp), .scalar(.timestamptz):
+        case .scalar(.timestamp), .scalar(.timestamptz), .scalar(.time):
             return temporal?.precision.map { Int32($0) } ?? -1
         case .scalar(.interval):
             guard let temporal else { return -1 }
@@ -197,7 +197,7 @@ extension CatalogTypeUse {
             let precision = Int(typmod >> 16), scale = Int(Int16(bitPattern: UInt16(truncatingIfNeeded: typmod)))
             do { decimal = try DecimalTypmod(precision: precision, scale: scale) }
             catch { throw JedError.corruption("invalid decimal typmod") }
-        case .scalar(.timestamp), .scalar(.timestamptz):
+        case .scalar(.timestamp), .scalar(.timestamptz), .scalar(.time):
             guard typmod <= 6 else { throw JedError.corruption("invalid timestamp precision") }
             temporal = try TemporalTypmod(precision: UInt8(typmod))
         case .scalar(.interval):

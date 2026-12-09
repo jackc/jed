@@ -24,6 +24,8 @@ internal enum ScalarCasts {
             catch let error as JedError where error.code == "22003" { throw error.withDataType(type.name) }
         case .uuid: value = .uuid(try SQLUUID(bytes: uuid(text)))
         case .bytea: value = .bytea(try bytea(text))
+        case .time:
+            value = try Temporal.parse(text: text, type: .time, typmod: descriptor.temporal)
         case .timestamp, .timestamptz, .date, .interval:
             var clock = context.statementMicros
             if type == .date, clock == nil {
@@ -115,6 +117,17 @@ internal enum ScalarCasts {
             case (.timestamp, .date), (.timestamp, .timestamptz), (.date, .timestamp), (.date, .timestamptz),
                  (.timestamptz, .date), (.timestamptz, .timestamp):
                 result = try TemporalFunctions.cast(value, to: target, timezone: context.timezone, meter: context.meter)
+            // time casts (time.md §7): floor modulo a day; ±infinity -> NULL.
+            case (.timestamp(let n), .time):
+                result = Temporal.isInfinite(n) ? .null : .time(Temporal.floorMod(n, Temporal.microsPerDayValue))
+            case (.timestamptz(let n), .time):
+                if Temporal.isInfinite(n) { result = .null }
+                else {
+                    try Temporal.chargeZone(context.meter)
+                    result = .time(Temporal.floorMod(try context.timezone.instantToLocal(n), Temporal.microsPerDayValue))
+                }
+            case (.interval(let interval), .time): result = .time(Temporal.floorMod(interval.microseconds, Temporal.microsPerDayValue))
+            case (.time(let n), .interval): result = .interval(SQLInterval(months: 0, days: 0, microseconds: n))
             default: throw JedError("42804", "value does not match its cast source")
             }
         }
@@ -176,6 +189,8 @@ internal enum ScalarCasts {
             if let p = descriptor.temporal?.precision { return .timestamptz(try Temporal.roundedTimestamp(n, precision: p)) }
         case .interval(let interval):
             if let mod = descriptor.temporal { return .interval(try IntervalParser.adjust(interval, typmod: mod)) }
+        case .time(let n):
+            if let p = descriptor.temporal?.precision { return .time(Temporal.roundedTime(n, precision: p)) }
         default: break
         }
         return value
@@ -192,7 +207,7 @@ internal enum ScalarCasts {
         case .enumValue(let value): return value.label
         case .jsonb(let json): return try SQLJSON.render(json, meter: context.meter, growth: growth)
         case .f32, .f64: return try FloatText.render(value)
-        case .timestamp, .timestamptz, .date, .interval: return try Temporal.render(value, timezone: context.timezone, meter: context.meter)
+        case .timestamp, .timestamptz, .date, .interval, .time: return try Temporal.render(value, timezone: context.timezone, meter: context.meter)
         case .bytea(let bytes):
             let size = saturatingAdd(2, saturatingAdd(Int64(bytes.count), Int64(bytes.count)))
             if growth { context.meter?.charge(size); try context.meter?.guardCost() }

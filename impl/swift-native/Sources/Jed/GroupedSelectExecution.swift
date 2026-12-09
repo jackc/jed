@@ -542,6 +542,7 @@ internal enum ValueEqualityKey {
         case .date(let value): writer.u8(9); writer.u32(UInt32(bitPattern: value))
         case .timestamp(let value): writer.u8(10); writer.u64(UInt64(bitPattern: value))
         case .timestamptz(let value): writer.u8(11); writer.u64(UInt64(bitPattern: value))
+        case .time(let value): writer.u8(20); writer.u64(UInt64(bitPattern: value))
         case .interval(let value):
             writer.u8(12); let span = UInt128(bitPattern: value.comparisonSpan)
             writer.u64(UInt64(truncatingIfNeeded: span >> 64)); writer.u64(UInt64(truncatingIfNeeded: span))

@@ -84,7 +84,7 @@ internal enum PredicateContradiction {
         }
         switch (left, right) {
         case (.integer(let a), .integer(let b)), (.timestamp(let a), .timestamp(let b)),
-             (.timestamptz(let a), .timestamptz(let b)): return compare(a, b)
+             (.timestamptz(let a), .timestamptz(let b)), (.time(let a), .time(let b)): return compare(a, b)
         case (.date(let a), .date(let b)): return compare(a, b)
         case (.boolean(let a), .boolean(let b)): return a == b ? 0 : a ? 1 : -1
         case (.text(let a), .text(let b)): return bytes(a.utf8, b.utf8)

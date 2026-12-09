@@ -158,7 +158,10 @@ internal final class SQLParser {
             guard integer(index + 1) else { return nil }
             index += 2
         }
-        guard symbol(")", index), case .string = peek(index + 1).kind else { return nil }
+        guard symbol(")", index) else { return nil }
+        if ["with", "without"].contains(word(index + 1)), word(index + 2) == "time", word(index + 3) == "zone",
+           case .string = peek(index + 4).kind { return index + 5 }
+        guard case .string = peek(index + 1).kind else { return nil }
         return index + 2
     }
     static func isInteger(_ raw: String) -> Bool {
@@ -198,8 +201,8 @@ internal final class SQLParser {
             let second = word(); advance()
             name = SQLText(validatedUTF8: Array((first + " " + second).utf8))
         } else { name = try identifier() }
-        if name.description == "timestamp", let suffix = timestampZoneSuffix() {
-            name = SQLText(validatedUTF8: Array(("timestamp " + suffix).utf8))
+        if ["time", "timestamp"].contains(name.description), let suffix = timestampZoneSuffix() {
+            name = SQLText(validatedUTF8: Array((name.description + " " + suffix).utf8))
         }
         var result = SQLTypeSyntax(name: name, span: span(start))
         if eatSymbol("(") {
@@ -209,8 +212,8 @@ internal final class SQLParser {
         } else if name.utf8 == Array("interval".utf8) {
             try intervalQualifier(&result)
         }
-        if name.description == "timestamp", !result.modifiers.isEmpty, let suffix = timestampZoneSuffix() {
-            result.name = SQLText(validatedUTF8: Array(("timestamp " + suffix).utf8))
+        if ["time", "timestamp"].contains(name.description), !result.modifiers.isEmpty, let suffix = timestampZoneSuffix() {
+            result.name = SQLText(validatedUTF8: Array((name.description + " " + suffix).utf8))
         }
         while eatSymbol("[") { try expectSymbol("]"); result.arrayDimensions += 1 }
         result.span = span(start)

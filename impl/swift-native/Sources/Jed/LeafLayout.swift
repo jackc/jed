@@ -12,7 +12,7 @@ internal struct LeafLayout: Sendable, Equatable {
             guard types.indices.contains(column) else { return result }
             switch types[column].type {
             case .scalar(.i16), .scalar(.i32), .scalar(.i64), .scalar(.date),
-                 .scalar(.timestamp), .scalar(.timestamptz), .scalar(.boolean), .scalar(.uuid):
+                 .scalar(.timestamp), .scalar(.timestamptz), .scalar(.time), .scalar(.boolean), .scalar(.uuid):
                 result.keyOffsets[column] = offset
                 offset += ValueCodec.fixedWidth(types[column].type)!
             default: break
@@ -42,7 +42,7 @@ internal enum LeafValue {
     }
     static func integer(_ type: TypeDescriptor) -> Bool {
         switch type.type {
-        case .scalar(.i16), .scalar(.i32), .scalar(.i64), .scalar(.date), .scalar(.timestamp), .scalar(.timestamptz): true
+        case .scalar(.i16), .scalar(.i32), .scalar(.i64), .scalar(.date), .scalar(.timestamp), .scalar(.timestamptz), .scalar(.time): true
         case .scalar(.decimal): width(type).map { $0 <= 8 } ?? false
         default: false
         }

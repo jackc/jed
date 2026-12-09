@@ -96,7 +96,6 @@ internal struct SystemRelationPlan {
                 guard plan.columns.count == view.columns.count else { throw JedError("XX003", "stored view output changed") }
                 for (index, column) in view.columns.enumerated() {
                     var type = plan.columns[index].type ?? TypeDescriptor(.scalar(.text))
-                    if case .array = type.type { type.decimal = nil; type.textLimit = nil; type.temporal = nil }
                     try row([.text(view.name), .text(column.name), .integer(Int64(index + 1)), Self.text(Self.typeText(type)),
                         .boolean(false), .null, optional(column.defaultText), .null, .null])
                 }

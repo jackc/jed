@@ -216,13 +216,13 @@ extension SQLParser {
             return expressionNode(.typedString(SQLTypeSyntax(name: SQLText(validatedUTF8: Array("varchar".utf8)), span: typeSpan), body), from: start, at: bodyPosition)
         }
         let twoWordType = (keyword == "double" && word(1) == "precision") || (keyword == "character" && word(1) == "varying")
-        let timestampType = keyword == "timestamp" && ["with", "without"].contains(word(1)) && word(2) == "time" && word(3) == "zone"
+        let timestampType = (keyword == "timestamp" || keyword == "time") && ["with", "without"].contains(word(1)) && word(2) == "time" && word(3) == "zone"
         if isIdentifier() && !["true", "false", "null"].contains(keyword),
            case .string(let body) = peek(timestampType ? 4 : twoWordType ? 2 : 1).kind {
             var name = try identifier()
             if twoWordType { name = SQLText(validatedUTF8: name.utf8 + [32] + (try identifier()).utf8) }
             if timestampType, let suffix = timestampZoneSuffix() {
-                name = SQLText(validatedUTF8: Array(("timestamp " + suffix).utf8))
+                name = SQLText(validatedUTF8: Array((keyword + " " + suffix).utf8))
             }
             let typeSpan = span(start)
             let bodyPosition = sourcePosition(cursor)
@@ -242,6 +242,9 @@ extension SQLParser {
             type.modifiers.append(try integerSpelling(signed: true))
             if eatSymbol(",") { type.modifiers.append(try integerSpelling(signed: true)) }
             try expectSymbol(")")
+            if ["time", "timestamp"].contains(name.description), let suffix = timestampZoneSuffix() {
+                type.name = SQLText(validatedUTF8: Array((name.description + " " + suffix).utf8))
+            }
             type.span = span(start)
             _ = count
             let literalStart = cursor, bodyPosition = sourcePosition(cursor)
@@ -279,7 +282,26 @@ extension SQLParser {
             if eat("null") { return expressionNode(.null, from: start) }
             if eat("true") { return expressionNode(.boolean(true), from: start) }
             if eat("false") { return expressionNode(.boolean(false), from: start) }
+            // Clock keywords (time.md §8): LOCALTIME/LOCALTIMESTAMP desugar to
+            // their catalog calls, `kw(p)` to a cast of the clock to precision p,
+            // and CURRENT_TIME (timetz) is not supported.
+            if keyword == "current_time" { throw JedError("0A000", "CURRENT_TIME (time with time zone) is not supported") }
+            if ["localtime", "localtimestamp", "current_timestamp"].contains(keyword) && symbol("(", 1), !symbol(")", 2) {
+                advance(); advance()
+                guard case .number(let raw) = peek().kind, SQLParser.isInteger(raw) else { throw syntax("expected an integer precision") }
+                advance(); try expectSymbol(")")
+                let clock = keyword == "current_timestamp" ? expressionNode(.currentTimestamp, from: start)
+                    : expressionNode(.call(SQLCall(name: SQLText(validatedUTF8: Array(keyword.utf8)))), from: start)
+                let target = keyword == "localtime" ? "time" : keyword == "localtimestamp" ? "timestamp" : "timestamp with time zone"
+                var type = SQLTypeSyntax(name: SQLText(validatedUTF8: Array(target.utf8)), span: span(start))
+                type.modifiers = [raw]
+                return expressionNode(.cast(clock, type), from: start)
+            }
             if symbol("(", 1) { return try functionCall() }
+            if keyword == "localtime" || keyword == "localtimestamp" {
+                advance()
+                return expressionNode(.call(SQLCall(name: SQLText(validatedUTF8: Array(keyword.utf8)))), from: start)
+            }
             if eat("current_timestamp") { return expressionNode(.currentTimestamp, from: start) }
             if eat("current_date") { return expressionNode(.currentDate, from: start) }
             return expressionNode(.column(qualifier: nil, name: try identifier()), from: start)
