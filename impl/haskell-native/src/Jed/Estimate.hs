@@ -242,7 +242,7 @@ literalCmp a b = do
   where
     -- only scalar literals order here: a container's order may rest on a collation (a text[]
     -- literal against a collated column), which a literal pair does not carry (planner.md §3.1)
-    ordered t = tKind t `elem` [KI16, KI32, KI64, KBool, KText, KUuid, KBytea, KDecimal, KInterval, KF32, KF64, KDate, KTimestamp, KTimestamptz]
+    ordered t = tKind t `elem` [KI16, KI32, KI64, KBool, KText, KUuid, KBytea, KDecimal, KInterval, KF32, KF64, KDate, KTimestamp, KTimestamptz, KTime]
 
 satisfied :: Ordering -> String -> Bool
 satisfied o = \case
@@ -497,7 +497,7 @@ interpScale = fromInteger estStatisticsInterpolationScale
 
 -- | Whether a column type has the numeric distance statistics.md §6.2 interpolates over.
 interpolates :: SqlType -> Bool
-interpolates t = tKind t `elem` [KI16, KI32, KI64, KDate, KTimestamp, KTimestamptz, KDecimal]
+interpolates t = tKind t `elem` [KI16, KI32, KI64, KDate, KTimestamp, KTimestamptz, KTime, KDecimal]
 
 -- | floor(S × (v - lo) / (hi - lo)) for lo < v < hi (statistics.md §6.2), exact; Nothing when the
 -- three are not one interpolating family.

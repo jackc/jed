@@ -41,6 +41,7 @@ renderValue zone v = case vDatum v of
   DDate d -> renderDate d
   DTs u
     | tKind (vType v) == KTimestamptz -> renderTstz zone u
+    | tKind (vType v) == KTime -> renderTime u
     | otherwise -> renderTimestamp u False
   DInterval i -> renderInterval i
   DJson s -> s

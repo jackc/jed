@@ -270,6 +270,13 @@ temporalOp op x y
       (KTimestamptz, "-", KInterval) -> node tTimestamptz $ \m a b -> do
         iv <- throwR (negIv (intervalOf b))
         tsValue tTimestamptz <$> tstzPlus m (tsOf a) iv
+      -- time (time.md §6): floor-modulo wraps, months and days of an interval ignored
+      (KTime, "-", KTime) -> node tInterval $ \_ a b -> pure (vInterval (Interval 0 0 (tsOf a - tsOf b)))
+      (KTime, "+", KInterval) -> node tTime $ \_ a b -> pure (timeShift (tsOf a) (ivMicros (intervalOf b)))
+      (KInterval, "+", KTime) -> node tTime $ \_ a b -> pure (timeShift (tsOf b) (ivMicros (intervalOf a)))
+      (KTime, "-", KInterval) -> node tTime $ \_ a b -> pure (timeShift (tsOf a) (negate (ivMicros (intervalOf b) `mod` dayMicros)))
+      (KDate, "+", KTime) -> node tTimestamp $ \_ a b -> dateTime a b
+      (KTime, "+", KDate) -> node tTimestamp $ \_ a b -> dateTime b a
       (KTimestamp, "-", KTimestamp) -> node tInterval $ \_ a b -> vInterval <$> tsDiff (tsOf a) (tsOf b)
       (KTimestamptz, "-", KTimestamptz) -> node tInterval $ \_ a b -> vInterval <$> tsDiff (tsOf a) (tsOf b)
       _ | op `elem` ["+", "-", "*", "/", "%"] -> throwIO (typeMismatch ("operator does not exist: " ++ typeName xt ++ " " ++ op ++ " " ++ typeName yt))
@@ -277,7 +284,11 @@ temporalOp op x y
   where
     xt = exType x
     yt = exType y
-    isTemporal t = tKind t `elem` [KDate, KTimestamp, KTimestamptz, KInterval]
+    isTemporal t = tKind t `elem` [KDate, KTimestamp, KTimestamptz, KInterval, KTime]
+    timeShift t m = Value tTime (DTs ((t + m `mod` dayMicros) `mod` dayMicros))
+    dateTime d t = do
+      w <- widen d
+      if tsInfinite w then pure (tsValue tTimestamp w) else tsValue tTimestamp <$> throwR (finiteTs (toInteger w + toInteger (tsOf t)))
     node rt k = pure . Just . (\e -> e {exNode = NAdmitted "arith" [x, y], exConstant = exConstant x && exConstant y, exSpell = Just (spellBinary op x y)}) . mkExpr rt $ \m -> do
       operation m
       a <- exRun x m
@@ -423,6 +434,27 @@ temporalCall r f = case fName f of
               r8 = B.unpack rb
               b = tsBytes ++ [fromInteger (0x70 .|. ((ra `shiftR` 8) .&. 0x0F)), fromInteger (ra .&. 0xFF)] ++ [(head r8 .&. 0x3F) .|. 0x80] ++ tail r8
           pure (uuidFrom b)) {exNode = NCall "uuidv7" args}
+  n | n `elem` ["localtime", "localtimestamp"] -> do
+    -- the transaction clock as a session-zone wall clock (time.md §8)
+    unless (null (fArgs f)) $ throwIO (undefinedFunction ("function " ++ n ++ " does not exist"))
+    let rt = if n == "localtime" then tTime else tTimestamp
+    pure . Just $ (mkExpr rt $ \m -> do
+      operation m
+      t <- statementTime m
+      chargeN m costTimezone
+      local <- throwR (toLocal (mZone m) t)
+      pure (Value rt (DTs (if n == "localtime" then timeOfDay local else local)))) {exNode = NCall n []}
+  "make_time" -> do
+    slots <- placeNamed "make_time" ["hour", "min", "sec"] (fArgs f)
+    when (any isNothing slots) $ throwIO (undefinedFunction "function make_time does not exist")
+    es <- forM (zip [0 :: Int ..] slots) $ \(i, s) -> resolve r (fromMaybe (Lit LWord "null") s) (Just (if i == 2 then tF64 else tI64))
+    pure . Just $ call tTime es $ \_ vs -> do
+      let [h, mi] = map (toInteger . intOf) (take 2 vs)
+          micros = roundHalfAway (numOf (vs !! 2) * 1000000)
+          total = (h * 3600 + mi * 60) * 1000000 + micros
+          bad = throwIO (sqlError "22008" "time field value out of range")
+      when (h < 0 || h > 24 || mi < 0 || mi > 59 || micros < 0 || micros > 60000000 || total > toInteger dayMicros) bad
+      pure (Value tTime (DTs (fromInteger total)))
   "current_date" -> do
     unless (null (fArgs f)) $ throwIO (undefinedFunction "function current_date does not exist")
     pure . Just $ (mkExpr tDate $ \m -> do
@@ -511,7 +543,7 @@ temporalCall r f = case fName f of
     src0 <- if tKind (exType (args !! 1)) == KUnknown then resolve r (fArgs f !! 1) (Just tTimestamptz) else pure (args !! 1)
     let sk = tKind (exType src0)
         srcType = if n == "date_part" && sk == KDate then tTimestamp else exType src0
-    unless (tKind srcType `elem` [KTimestamp, KTimestamptz, KDate, KInterval]) $ throwIO (undefinedFunction ("function " ++ n ++ "(text, " ++ typeName (exType src0) ++ ") does not exist"))
+    unless (tKind srcType `elem` [KTimestamp, KTimestamptz, KDate, KInterval, KTime]) $ throwIO (undefinedFunction ("function " ++ n ++ "(text, " ++ typeName (exType src0) ++ ") does not exist"))
     if n == "extract"
       then do
         field <- case unwrap (head (fArgs f)) of
@@ -696,7 +728,7 @@ validateField t field = do
   name <- case lookupUnit True field of
     Just ("units", n) -> Right n
     Just (_, "epoch") -> Right "epoch"
-    Just ("reserv", _) -> if tKind t == KInterval then unknownU else unsupported
+    Just ("reserv", _) -> if tKind t `elem` [KInterval, KTime] then unknownU else unsupported
     Just (_, n) | n `elem` ["dow", "doy", "isodow", "isoyear", "julian", "epoch"] -> Right n
     _ -> unknownU
   let timeFields = ["microseconds", "milliseconds", "second", "minute", "hour"]
@@ -713,6 +745,9 @@ validateField t field = do
     KTimestamp
       | name `elem` tzFields -> unsupported
       | otherwise -> Right name
+    KTime
+      | name `elem` timeFields || name == "epoch" -> Right name
+      | otherwise -> unsupported
     _ -> Right name
   where
     stripMods x = x {tPrecision = -1, tScale = -1}
@@ -726,6 +761,16 @@ extractV m asFloat srcType fld v = case vDatum v of
     | d == dateNegInf || d == datePosInf -> infinite (d == datePosInf)
     | otherwise -> out (wallField fld (toInteger d * toInteger dayMicros) True)
   DTs t
+    | tKind (vType v) == KTime ->
+        let u = toInteger t
+            secMicros = u `mod` 60000000
+         in out $ case fld of
+              "microseconds" -> Right (decFromInteger secMicros)
+              "milliseconds" -> Right (Decimal secMicros 3)
+              "second" -> Right (Decimal secMicros 6)
+              "minute" -> Right (decFromInteger (u `div` 60000000 `mod` 60))
+              "hour" -> Right (decFromInteger (u `div` 3600000000))
+              _ -> Right (Decimal u 6)
     | tsInfinite t -> infinite (t == maxI64)
     | tKind (vType v) == KTimestamptz -> do
         if fld == "epoch"

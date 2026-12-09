@@ -2635,6 +2635,10 @@ primaryWord t = do
         expect ")"
         pure (call "extract" [Lit LString unit, src])
     | word "current_timestamp" && not p1 -> advance >> pure (call "now" [])
+    | word "current_timestamp" -> advance >> clockPrecision (call "now" []) "timestamptz"
+    | word "current_time" -> failP (featureNotSupported "CURRENT_TIME (time with time zone) is not supported")
+    | word "localtime" -> advance >> clockPrecision (call "localtime" []) "time"
+    | word "localtimestamp" -> advance >> clockPrecision (call "localtimestamp" []) "timestamp"
     | word "current_date" && not p1 -> advance >> pure (call "current_date" [])
     | word "default" -> advance >> pure Default
     | word "null" || word "true" || word "false" -> advance >> pure (Lit LWord (tText t))
@@ -2665,7 +2669,7 @@ nameOrCall t = do
   -- typed-literal multiword spellings
   n <- do
     tz <- isAny ["with", "without"]
-    if bare && n0 == "timestamp" && tz
+    if bare && n0 `elem` ["timestamp", "time"] && tz
       then do
         w <- take' "with"
         unless w (expect "without")
@@ -2673,7 +2677,7 @@ nameOrCall t = do
         expect "zone"
         s <- peek
         unless (tKind s == TString) $ syntax "syntax error: timestamp typed literal requires a string"
-        pure (if w then "timestamptz" else "timestamp")
+        pure (zoneName n0 w)
       else do
         pr <- is "precision"
         a <- getAt
@@ -2695,8 +2699,19 @@ nameOrCall t = do
         c <- take' ","
         a2 <- if c then Just <$> typeNumber else pure Nothing
         expect ")"
+        tz <- isAny ["with", "without"]
+        n' <-
+          if tz && n `elem` ["timestamp", "time"]
+            then do
+              w <- take' "with"
+              unless w (expect "without")
+              expect "time"
+              expect "zone"
+              pure (zoneName n w)
+            else pure n
         s <- advance
-        let ty0 = (plainType n) {tnPrecision = a1, tnScale = maybe (if n `elem` ["timestamp", "timestamptz", "interval"] then -1 else 0) id a2}
+        let n = n'
+            ty0 = (plainType n) {tnPrecision = a1, tnScale = maybe (if n `elem` ["timestamp", "timestamptz", "interval"] then -1 else 0) id a2}
         when (n `elem` ["timestamp", "timestamptz", "interval"] && isJust a2) $ syntax "syntax error: temporal type accepts only one precision modifier"
         iq <- isAny ["year", "month", "day", "hour", "minute", "second"]
         when (n == "interval" && iq) $ syntax "syntax error at or near interval qualifier"
@@ -2722,6 +2737,7 @@ typmodLiteralAhead = do
   pure $ case () of
     _
       | tokIs "(" (ts !! 0) && isInt (ts !! 1) && tokIs ")" (ts !! 2) && tKind (ts !! 3) == TString -> True
+      | tokIs "(" (ts !! 0) && isInt (ts !! 1) && tokIs ")" (ts !! 2) && (tokIs "with" (ts !! 3) || tokIs "without" (ts !! 3)) && tokIs "time" (ts !! 4) && tokIs "zone" (ts !! 5) && tKind (ts !! 6) == TString -> True
       | tokIs "(" (ts !! 0) && isInt (ts !! 1) && tokIs "," (ts !! 2) && isInt (ts !! 3) && tokIs ")" (ts !! 4) && tKind (ts !! 5) == TString -> True
       | tokIs "(" (ts !! 0) && isInt (ts !! 1) && tokIs "," (ts !! 2) && neg 3 && isInt (ts !! 4) && tokIs ")" (ts !! 5) && tKind (ts !! 6) == TString -> True
       | otherwise -> False
@@ -2899,22 +2915,22 @@ typeName = do
       then pure (-1, -1)
       else do
         pr <- typeNumber
-        when (pr < 0 && n1 `elem` ["timestamp", "timestamptz", "interval"]) $ syntax "syntax error: temporal precision must be non-negative"
+        when (pr < 0 && n1 `elem` ["timestamp", "timestamptz", "interval", "time"]) $ syntax "syntax error: temporal precision must be non-negative"
         second <- take' ","
-        when (second && n1 `elem` ["timestamp", "timestamptz", "interval"]) $ syntax "syntax error: temporal type accepts only one precision modifier"
+        when (second && n1 `elem` ["timestamp", "timestamptz", "interval", "time"]) $ syntax "syntax error: temporal type accepts only one precision modifier"
         sc <- if second then typeNumber else pure 0
         expect ")"
         pure (pr, sc)
   n2 <- do
     tz <- isAny ["with", "without"]
     t1 <- ahead 1 "time"
-    if bare && n1 == "timestamp" && tz && t1
+    if bare && n1 `elem` ["timestamp", "time"] && tz && t1
       then do
         w <- take' "with"
         unless w (expect "without")
         expect "time"
         expect "zone"
-        pure (if w then "timestamptz" else "timestamp")
+        pure (if n1 == "time" then (if w then "timetz" else "time") else if w then "timestamptz" else "timestamp")
       else pure n1
   let ty0 = TypeName n2 prec scale 0 0
   ty1 <- if n2 == "interval" then intervalQualifier ty0 else pure ty0
@@ -3200,3 +3216,28 @@ jsonQuoteKey s = "\"" ++ concatMap esc s ++ "\""
 
 _unusedDigit :: Char -> Bool
 _unusedDigit = isDigit
+
+-- | A clock reader's optional `(p)` (time.md §8): `()` is the bare call, `(p)` a cast to the
+-- precision type; p is an unsigned integer literal.
+clockPrecision :: Expr -> String -> P Expr
+clockPrecision base ty = do
+  p <- take' "("
+  if not p
+    then pure base
+    else do
+      e <- take' ")"
+      if e
+        then pure base
+        else do
+          t <- peek
+          unless (tKind t == TInteger) $ syntax ("syntax error at or near \"" ++ tText t ++ "\"")
+          _ <- advance
+          expect ")"
+          let n = read (tText t) :: Integer
+          pure (Cast base (TypeName ty (fromInteger (min 6 n)) (-1) 0 0))
+
+-- | `timestamp`/`time` WITH or WITHOUT TIME ZONE as a type name (timetz is 0A000 at resolve).
+zoneName :: String -> Bool -> String
+zoneName n w
+  | n == "time" = if w then "timetz" else "time"
+  | otherwise = if w then "timestamptz" else "timestamp"

@@ -33,6 +33,8 @@ module Jed.Types
   , tDecimalMod
   , tVarchar
   , tTimestampP
+  , tTime
+  , tTimeP
   , tIntervalQ
   , isInteger
   , isFloat
@@ -175,6 +177,12 @@ tDecimalMod p s = tDecimal {tPrecision = p, tScale = s}
 tVarchar :: Int -> SqlType
 tVarchar n = tText {tMaxLength = n}
 
+tTime :: SqlType
+tTime = scalar KTime
+
+tTimeP :: Int -> SqlType
+tTimeP p = tTime {tPrecision = min 6 p}
+
 tTimestampP :: Bool -> Int -> SqlType
 tTimestampP zoned p = (if zoned then tTimestamptz else tTimestamp) {tPrecision = min 6 p}
 
@@ -253,6 +261,7 @@ typeName t = case tKind t of
   KDecimal -> if tPrecision t < 0 then "decimal" else "decimal(" ++ show (tPrecision t) ++ "," ++ show (tScale t) ++ ")"
   KTimestamp -> "timestamp" ++ prec
   KTimestamptz -> "timestamptz" ++ prec
+  KTime -> "time" ++ prec
   KInterval ->
     "interval"
       ++ (if tScale t <= 0 then "" else " " ++ intervalQualifierNames !! (tScale t - 1))
@@ -280,6 +289,7 @@ resultTypeName t = case tKind t of
   KText -> "text"
   KTimestamp -> "timestamp"
   KTimestamptz -> "timestamptz"
+  KTime -> "time"
   KInterval -> "interval"
   KArray -> maybe "unknown" resultTypeName (tElement t) ++ "[]"
   _ -> typeName t
@@ -290,6 +300,7 @@ withoutModifiers t = case tKind t of
   KDecimal -> tDecimal
   KTimestamp -> tTimestamp
   KTimestamptz -> tTimestamptz
+  KTime -> tTime
   KInterval -> tInterval
   KArray -> tArray (maybe tUnknown withoutModifiers (tElement t))
   _ -> t

@@ -13,6 +13,10 @@ module Jed.Temporal
   , makeDate
   , renderDate
   , renderTimestamp
+  , parseTime
+  , renderTime
+  , roundTime
+  , timeOfDay
   , dateOverflow
   , dateInvalid
   , infinityWord
@@ -215,6 +219,45 @@ roundPrecision precision micros
           up = rmd * 2 > factor || (rmd * 2 == factor && m >= 946684800000000)
           r = m + (if up then factor else 0) - rmd
        in if r <= toInteger minI64 || r >= toInteger maxI64 then Left dateOverflow else Right (fromInteger r)
+
+-- | A time literal (time.md §2): an optional date prefix (validated, dropped), the time of day, an
+-- optional offset (validated, ignored) and era; `allballs` is midnight. µs since midnight.
+parseTime :: String -> Result Int64
+parseTime input
+  | lower text == "allballs" = Right 0
+  | null text = Left dateInvalid
+  | otherwise = do
+      let (lead, rest) = span isDigit text
+          dated = not (null lead) && take 1 rest == "-"
+      -- the date prefix is separated by one space; the ISO `T` form is rejected
+      when' (dated && any (`elem` ("Tt" :: String)) (takeWhile (/= ' ') text)) (Left dateInvalid)
+      f <- parseFields (if dated then text else "2000-01-01 " ++ text) 7
+      when' (dated && not (any (== ' ') text)) (Left dateInvalid)
+      let total = toInteger (((tfHour f * 60 + tfMinute f) * 60 + tfSecond f)) * 1000000 + toInteger (tfMicros f)
+      when' (total > toInteger dayMicros) (Left dateOverflow)
+      Right (fromInteger total)
+  where
+    text = trimSpace input
+    when' c e = if c then e else Right ()
+
+-- | A time value's canonical text (time.md §3).
+renderTime :: Int64 -> String
+renderTime micros =
+  let m = toInteger micros
+      fraction = m `mod` 1000000
+      secs = m `div` 1000000
+      frac = if fraction /= 0 then "." ++ reverse (dropWhile (== '0') (reverse (pad fraction 6))) else ""
+   in pad (secs `div` 3600) 2 ++ ":" ++ pad (secs `div` 60 `mod` 60) 2 ++ ":" ++ pad (secs `mod` 60) 2 ++ frac
+
+-- | time(p) rounding: half up from midnight (time.md §4).
+roundTime :: Int -> Int64 -> Int64
+roundTime p t
+  | p < 0 || p >= 6 = t
+  | otherwise = let s = 10 ^ (6 - p) in (t + s `div` 2) `div` s * s
+
+-- | The time of day of a wall-clock µs count (floor modulo a day).
+timeOfDay :: Int64 -> Int64
+timeOfDay u = u `mod` dayMicros
 
 makeDate :: Integer -> Integer -> Integer -> Result Int
 makeDate year month day = do

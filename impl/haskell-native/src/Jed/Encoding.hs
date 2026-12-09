@@ -79,6 +79,7 @@ fixedWidth t = case tKind t of
   KF64 -> 8
   KTimestamp -> 8
   KTimestamptz -> 8
+  KTime -> 8
   KUuid -> 16
   KInterval -> 16
   KDecimal -> if tPrecision t < 0 || tPrecision t > 38 then 0 else if tPrecision t <= 4 then 2 else if tPrecision t <= 9 then 4 else if tPrecision t <= 18 then 8 else 16
@@ -382,6 +383,9 @@ decodeBody t = case tKind t of
   KDate -> Value t . DDate . fromInteger <$> rSigned 4
   KTimestamp -> Value t . DTs . fromInteger <$> rSigned 8
   KTimestamptz -> Value t . DTs . fromInteger <$> rSigned 8
+  KTime -> do
+    u <- rSigned 8
+    if u < 0 || u > 86400000000 then failR (corrupt "time value out of range") else pure (Value t (DTs (fromInteger u)))
   KInterval -> do
     m <- rUnsigned 4
     d <- rUnsigned 4

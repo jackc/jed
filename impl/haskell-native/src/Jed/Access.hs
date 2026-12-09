@@ -417,7 +417,7 @@ proverConst e = case (exNode e, exFolded e) of
   _ -> Nothing
 
 proverFamily :: Value -> Bool
-proverFamily v = isInteger (vType v) || tKind (vType v) `elem` [KText, KDecimal, KDate, KTimestamp, KTimestamptz, KBool, KUuid]
+proverFamily v = isInteger (vType v) || tKind (vType v) `elem` [KText, KDecimal, KDate, KTimestamp, KTimestamptz, KTime, KBool, KUuid]
 
 -- | A comparison with a prover constant, normalized to `x op c` (the right side tried first).
 compAtom :: Expression -> Maybe (Expression, String, Value, Coll)
@@ -1227,7 +1227,7 @@ indexTupleIntervals m tms allFixed = do
   pure (if allFixed && length out > 1 then mergeIntervals True out else out)
 
 fixedWidthType :: SqlType -> Bool
-fixedWidthType t = tKind t `elem` [KI16, KI32, KI64, KF32, KF64, KBool, KDate, KTimestamp, KTimestamptz, KUuid, KInterval] && fixedWidth t >= 0
+fixedWidthType t = tKind t `elem` [KI16, KI32, KI64, KF32, KF64, KBool, KDate, KTimestamp, KTimestamptz, KTime, KUuid, KInterval] && fixedWidth t >= 0
 
 boundOf :: Interval -> (Bound', Bound')
 boundOf (lo, hi) = (fmap (\l -> (l, True)) lo, hi)

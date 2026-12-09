@@ -2967,7 +2967,7 @@ createIndex ctx snap st = do
 gistOpclass :: SqlType -> IO ()
 gistOpclass t
   | tKind t == KRange = pure ()
-  | tKind t `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz] = pure ()
+  | tKind t `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime] = pure ()
   | tKind t `elem` [KText, KBytea, KDecimal, KInterval] = throwIO (featureNotSupported ("a gist index on type " ++ typeName t ++ " is not supported yet"))
   | otherwise = throwIO (sqlError "42704" ("data type " ++ typeName t ++ " has no default operator class for access method \"gist\""))
 
@@ -2977,7 +2977,7 @@ ginOpclass :: SqlType -> IO ()
 ginOpclass t
   | tKind t == KJsonb = pure ()
   | tKind t == KArray = case tElement t of
-      Just et | tKind et `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KF32, KF64, KInterval, KText, KBytea, KDecimal] -> pure ()
+      Just et | tKind et `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KF32, KF64, KInterval, KText, KBytea, KDecimal] -> pure ()
       _ -> throwIO (featureNotSupported ("GIN index on " ++ typeName t ++ " is not supported"))
   | otherwise = throwIO (sqlError "42704" ("data type " ++ typeName t ++ " has no default operator class for access method gin"))
 
@@ -3034,8 +3034,8 @@ immutableCheck r what e0 = go e0
               | otherwise -> pure ()
             _ -> do
               from <- typeOf v
-              let crosses = (tKind from == KTimestamptz) /= (tKind target == KTimestamptz) && all (`elem` [KDate, KTimestamp, KTimestamptz, KText]) [tKind from, tKind target]
-              when (tKind from == KText && tKind target `elem` [KDate, KTimestamp, KTimestamptz, KInterval]) reject
+              let crosses = (tKind from == KTimestamptz) /= (tKind target == KTimestamptz) && all (`elem` [KDate, KTimestamp, KTimestamptz, KTime, KText]) [tKind from, tKind target]
+              when (tKind from == KText && tKind target `elem` [KDate, KTimestamp, KTimestamptz, KTime, KInterval]) reject
               when (crosses && tKind from /= KText) reject
               when (isTz from && tKind target == KText) reject
           let _ = tn
@@ -4536,7 +4536,7 @@ adaptInsertItems targets st = case st of
         adapt k it mt = case (itemExpr it, mt) of
           (Param _, Just t) | not (keyed k it) -> it {itemExpr = Cast (itemExpr it) (typeNameFor t)}
           (Lit LString _, Just t)
-            | not (keyed k it) && tKind t `elem` [KUuid, KBytea, KDate, KTimestamp, KTimestamptz, KInterval] ->
+            | not (keyed k it) && tKind t `elem` [KUuid, KBytea, KDate, KTimestamp, KTimestamptz, KTime, KInterval] ->
                 it {itemExpr = Cast (itemExpr it) (typeNameFor t)}
           _ -> it
   _ -> st

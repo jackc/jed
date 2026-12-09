@@ -240,6 +240,8 @@ isIntegral = isInteger
 
 resolveType :: Resolver -> TypeName -> IO SqlType
 resolveType r tn = do
+  -- time with time zone is not implemented, a decision (time.md)
+  when (tnName tn == "timetz") $ throwIO (featureNotSupported "type time with time zone is not supported")
   base <- case namedType (tnName tn) of
     Right t -> pure t
     Left err -> do
@@ -276,6 +278,7 @@ resolveType' _ tn base = do
               pure (tVarchar n)
             KTimestamp -> pure (tTimestampP False (tnPrecision tn))
             KTimestamptz -> pure (tTimestampP True (tnPrecision tn))
+            KTime -> pure (tTimeP (tnPrecision tn))
             _ -> throwIO (featureNotSupported ("type modifier is not allowed for type \"" ++ tnName tn ++ "\""))
           else pure base
   pure (if tnDims tn /= 0 then tArray t1 else t1)
@@ -367,7 +370,7 @@ literal r k text context = case k of
       _ -> pure (constExpr (vDec d))
   LString -> case context of
     Just t | tKind t == KDate && isClockDate text -> pure (dateLiteralExpr text)
-    Just t | tKind t `elem` [KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KJson, KJsonb, KJsonpath, KArray, KRange, KComposite, KEnum] ->
+    Just t | tKind t `elem` [KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval, KJson, KJsonb, KJsonpath, KArray, KRange, KComposite, KEnum] ->
       constExpr <$> literalValue (rMeter r) text t
     _ -> pure (constExpr (vText text))
   LWord -> pure . constExpr $ case text of
@@ -428,7 +431,7 @@ parameter' r i context typed
         Just t | tKind t == KInterval && tKind (vType v0) == KText -> castValue Nothing v0 t
         Just t | tKind t == KBytea && tKind (vType v0) == KText -> castValue Nothing v0 t
         -- a text-form value binds through the context type's input function
-        Just t | tKind (vType v0) == KText && tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KJson, KEnum] && not (isNull v0) -> castValue Nothing v0 t
+        Just t | tKind (vType v0) == KText && tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KJson, KEnum] && not (isNull v0) -> castValue Nothing v0 t
         Just t | tKind t == KEnum && isNull v0 && tKind (vType v0) `elem` [KText, KUnknown] -> pure (nullOf t)
         -- an integer or decimal value binds into a float slot (float.md §4)
         Just t | isFloat t && (isInteger (vType v0) || tKind (vType v0) == KDecimal) -> castValue Nothing v0 t
@@ -1030,7 +1033,7 @@ binaryWritten r op a b filterCtx = do
             y <- resolve r b Nothing
             -- an integer parameter adopts the other side's integer type (a value outside it is 22003)
             let numericT t = isInteger t || tKind t == KDecimal
-                textInput t = tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KRange, KEnum]
+                textInput t = tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KRange, KEnum]
                 adopt p other self target = isParam p && not (isParam other) && ((isInteger (exType self) && isInteger target) || (numericT (exType self) && isFloat target) || (tKind (exType self) == KText && textInput target) || tKind target `elem` [KArray, KComposite, KRange])
                 -- an anonymous record does not type a parameter (api.md §5)
                 untypable p other = isParam p && tKind (exType other) == KRecord
@@ -1129,7 +1132,7 @@ binaryWritten r op a b filterCtx = do
     isStrLit e = case unwrap e of
       Lit LString _ -> True
       _ -> False
-    temporalStringContext s sibling = op == "+" && tKind sibling `elem` [KTimestamp, KTimestamptz] && case s of Lit LString _ -> True; _ -> False
+    temporalStringContext s sibling = op == "+" && tKind sibling `elem` [KTimestamp, KTimestamptz, KTime] && case s of Lit LString _ -> True; _ -> False
     comparison x y = do
       throwR (compatible (exType x) (exType y))
       coll <- throwR (collComparison (exColl x) (exColl y) >>= collRequire)
@@ -1205,6 +1208,9 @@ binaryWritten r op a b filterCtx = do
                 unless (exConstant x && exConstant y) $ scalarInput m (payloadBytes v)
                 pure v
     arithmetic x y = do
+      -- time is a strict island: no implicit time → interval (time.md §9)
+      when (any ((== KTime) . tKind) [exType x, exType y]) $
+        throwIO (typeMismatch ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
       when (any (\t -> tKind t `elem` [KDate, KTimestamp, KTimestamptz, KInterval]) [exType x, exType y]) $
         throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
       -- arithmetic over a boolean operand is a type error (42804)

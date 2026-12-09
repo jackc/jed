@@ -218,7 +218,7 @@ markKeyBound ctx root = mapM_ (\arr -> registerInit ctx (\m -> () <$ exRun arr m
       scalarKind a && scalarKind b
         && (tKind a == tKind b || (intOrDec a && intOrDec b && not (tKind a == KDecimal && tKind b == KDecimal)))
     intOrDec t = isInteger t || tKind t == KDecimal
-    scalarKind t = tKind t `elem` [KBool, KI16, KI32, KI64, KF32, KF64, KText, KDecimal, KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KInterval]
+    scalarKind t = tKind t `elem` [KBool, KI16, KI32, KI64, KF32, KF64, KText, KDecimal, KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval]
 
 -- | A subquery body's own context: its block's key-bound sources set up when the body runs.
 bodyCtx :: QCtx -> Resolver -> IO QCtx
@@ -4616,7 +4616,7 @@ resolveWindow sel r call = case call of
         throwIO (sqlError "42P20" "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column")
       when (wfMode fr == "range" && any (\(_, o, v) -> isJust v || isJust o) [s, e]) $ do
         keyTypes <- forM (wsOrder spec) $ \o -> exType <$> resolve r (oExpr o) Nothing
-        forM_ keyTypes $ \kt -> unless (isInteger kt || isFloat kt || tKind kt `elem` [KDecimal, KDate, KTimestamp, KTimestamptz, KInterval]) $
+        forM_ keyTypes $ \kt -> unless (isInteger kt || isFloat kt || tKind kt `elem` [KDecimal, KDate, KTimestamp, KTimestamptz, KTime, KInterval]) $
           throwIO (featureNotSupported ("RANGE with offset PRECEDING/FOLLOWING is not supported for column type " ++ typeName kt))
       pure (wfMode fr, s, e, wfExclude fr)
     args <- forM (fArgs f) $ \a -> resolve r a Nothing
@@ -5981,4 +5981,4 @@ discardSafe e
     safeAdmitted = ["cast", "neg", "not", "arith", "isnull", "isnotnull", "distinct", "notdistinct", "case", "coalesce", "greatest", "nullif", "like", "notlike"]
     unsafeCalls = ["uuidv4", "gen_random_uuid", "uuidv7", "clock_timestamp", "nextval", "currval", "setval", "lastval", "similar", "not similar", "substring", "regexp_replace", "regexp_match", "regexp_matches", "regexp_split_to_array", "regexp_split_to_table", "regexp_count", "regexp_instr", "regexp_like", "regexp_substr"]
     samePointType et st = tKind et == tKind st || (isInteger et && isInteger st)
-    scalarType t = tKind t `elem` [KBool, KI16, KI32, KI64, KF32, KF64, KText, KDecimal, KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KUnknown]
+    scalarType t = tKind t `elem` [KBool, KI16, KI32, KI64, KF32, KF64, KText, KDecimal, KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval, KUnknown]

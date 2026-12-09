@@ -74,7 +74,7 @@ namedType name =
     table =
       [ ("boolean", tBool), ("i16", tI16), ("i32", tI32), ("i64", tI64), ("f32", tF32), ("f64", tF64), ("text", tText)
       , ("decimal", tDecimal), ("bytea", tBytea), ("uuid", tUuid), ("date", tDate), ("timestamp", tTimestamp)
-      , ("timestamptz", tTimestamptz), ("interval", tInterval), ("json", tJson), ("jsonb", tJsonb), ("jsonpath", tJsonpath)
+      , ("timestamptz", tTimestamptz), ("time", tTime), ("interval", tInterval), ("json", tJson), ("jsonb", tJsonb), ("jsonpath", tJsonpath)
       ]
 
 -- Value constructors with range checks -----------------------------------------------------------
@@ -196,6 +196,19 @@ castValue meter source target = do
 
 castNonNull :: Maybe Meter -> Value -> SqlType -> IO Value
 castNonNull meter source target = case tKind target of
+  KTime -> do
+    u <- case vDatum source of
+      DText t -> Just <$> throwR (parseTime t)
+      DTs u
+        | tKind from == KTime -> pure (Just u)
+        | tsInfinite u -> pure Nothing
+        | tKind from == KTimestamptz -> case meter of
+            Just m -> chargeN m costTimezone >> Just . timeOfDay <$> throwR (toLocal (mZone m) u)
+            Nothing -> pure (Just (timeOfDay u))
+        | otherwise -> pure (Just (timeOfDay u))
+      DInterval i -> pure (Just (timeOfDay (ivMicros i)))
+      _ -> bad
+    pure (maybe (nullOf target) (vTs target . roundTime (tPrecision target)) u)
   KEnum -> case vDatum source of
     DEnum _ _ -> pure source {vType = target}
     DText t -> enumIn target t
@@ -281,6 +294,7 @@ castNonNull meter source target = case tKind target of
     DText t -> vBool <$> throwR (parseBoolean t)
     _ -> bad
   KInterval -> case vDatum source of
+    DTs u | tKind from == KTime -> Value target . DInterval <$> throwR (intervalConstrain target (Interval 0 0 u))
     DInterval i -> Value target . DInterval <$> throwR (intervalConstrain target i)
     DText t -> do
       i <- throwR (parseInterval t)
