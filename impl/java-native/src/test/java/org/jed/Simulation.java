@@ -48,7 +48,10 @@ public final class Simulation {
     private FileOptions options() {
         long entropySeed = SimulationFileSystem.decide(trace.seed(), 14, openings++, selectedProcess, 0);
         
-        Environment environment = Environment.builder().clockSource(() -> clock).randomSource(bytes -> random.accept(bytes)).keyEntropy(() -> new SeededRandom(entropySeed)).build();
+        // Every simulated opening registers the inet and layouts extensions (simulation-testing.md, host_inet / host_layouts knobs).
+        Environment.Builder builder = Environment.builder().clockSource(() -> clock).randomSource(bytes -> random.accept(bytes)).keyEntropy(() -> new SeededRandom(entropySeed));
+        org.jed.hostext.Inet.register(builder); org.jed.hostext.Layouts.register(builder);
+        Environment environment = builder.build();
         return FileOptions.builder().storageHost(fs).scratchHost(fs.scratchHost()).roleHost(trace.service() ? roles.host(selectedProcess) : null).serve(trace.service()).shutdownGraceMillis(0).idleSessionMillis(0).idleTransactionMillis(0).idleFlush(false).ownership(FileOptions.Ownership.NEVER).pageSize(trace.pageSize())
             .cacheBytes(trace.cacheBytes() == 0 ? 268435456 : trace.cacheBytes()).synchronous(trace.synchronous()).flushIntervalMillis(trace.flushInterval())
             .environment(environment).credential(key < 0 ? null : credentials[key]).protectedScratch(trace.encrypted()).maxStorageBytes(trace.maxStorage()).build();
