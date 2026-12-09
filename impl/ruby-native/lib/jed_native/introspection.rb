@@ -231,7 +231,7 @@ module JedNative
       case type
       when 'text' then precision ? "varchar(#{precision})" : type
       when 'decimal' then precision ? "decimal(#{precision},#{modifier[:scale] || 0})" : type
-      when 'timestamp', 'timestamptz' then precision ? "#{type}(#{[precision, 6].min})" : type
+      when 'timestamp', 'timestamptz', 'time' then precision ? "#{type}(#{[precision, 6].min})" : type
       when 'interval'
         fields = modifier[:fields]
         fields = nil if fields == 0

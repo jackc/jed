@@ -6,7 +6,7 @@ module JedNative
     FLOAT_OPERATORS = (COMPARISONS + %w[+ - * / % ^]).freeze
     # Numeric and boolean targets keep a run-time cast node over the typed
     # parameter; these targets type the parameter with no node (api.md §5).
-    PARAMETER_CAST_TYPES = %w[text bytea uuid json jsonb date timestamp timestamptz interval].freeze
+    PARAMETER_CAST_TYPES = %w[text bytea uuid json jsonb date time timestamp timestamptz interval].freeze
 
     def compile(node, columns)
       if node[:kind] == :in && !node[:query]

@@ -197,6 +197,7 @@ module JedNative
       when 'bytea', 'uuid' then value.is_a?(String)
       when 'date' then value.is_a?(DateValue) || value.is_a?(String)
       when 'timestamp', 'timestamptz' then value.is_a?(TimestampValue) || value.is_a?(String)
+      when 'time' then value.is_a?(TimeValue) || value.is_a?(String)
       when 'interval' then value.is_a?(IntervalValue) || value.is_a?(String)
       when 'json', 'jsonb' then value.is_a?(JsonValue) || value.is_a?(String)
       else Types::RANGES.key?(type) && (value.is_a?(RangeValue) || value.is_a?(String))

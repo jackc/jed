@@ -504,12 +504,13 @@ module JedNative
       'character varying' => 'text', 'numeric' => 'decimal', 'dec' => 'decimal', 'real' => 'f32',
       'float4' => 'f32', 'float8' => 'f64', 'float' => 'f64', 'double precision' => 'f64',
       'timestamp without time zone' => 'timestamp', 'timestamp with time zone' => 'timestamptz',
+      'time without time zone' => 'time',
       'int4range' => 'i32range', 'int8range' => 'i64range'
     }.freeze
     INTEGER_BITS = {'i16' => 16, 'i32' => 32, 'i64' => 64}.freeze
     INTEGER_BOUNDS = INTEGER_BITS.transform_values { |bits| [-(1 << (bits - 1)), 1 << (bits - 1)].freeze }.freeze
     RANGES = {'i32range' => 'i32', 'i64range' => 'i64', 'numrange' => 'decimal', 'tsrange' => 'timestamp', 'tstzrange' => 'timestamptz', 'daterange' => 'date'}.freeze
-    BUILTIN_NAMES = (ALIASES.keys + ALIASES.values + RANGES.keys + %w[unknown null record date interval bytea uuid json jsonb jsonpath boolean decimal i16 i32 i64 f32 f64 text timestamp timestamptz]).uniq.freeze
+    BUILTIN_NAMES = (ALIASES.keys + ALIASES.values + RANGES.keys + %w[unknown null record date time interval bytea uuid json jsonb jsonpath boolean decimal i16 i32 i64 f32 f64 text timestamp timestamptz]).uniq.freeze
     CANONICAL_NAMES = (BUILTIN_NAMES - ALIASES.keys - ['null']).to_h { |name| [name, name] }.freeze
     module_function
     def normalize(type)

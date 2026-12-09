@@ -107,6 +107,8 @@ require_relative 'jed_native/constant_folding'
 require_relative 'jed_native/generated_columns'
 require_relative 'jed_native/key_subqueries'
 require_relative 'jed_native/array_typmods'
+require_relative 'jed_native/time_type'
+require_relative 'jed_native/time_engine'
 
 module JedNative
   Engine.prepend(RecordShapes)

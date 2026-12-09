@@ -32,7 +32,7 @@ module JedNative
       refresh_auxiliary_indexes
     end
 
-    GIN_ELEMENT_TYPES = %w[i16 i32 i64 boolean uuid date timestamp timestamptz f32 f64 interval text bytea decimal].freeze
+    GIN_ELEMENT_TYPES = %w[i16 i32 i64 boolean uuid date time timestamp timestamptz f32 f64 interval text bpchar bytea decimal].freeze
     # Every class with a constant key width has the scalar `=` opclass
     # (gist.md §6): the floats and interval key as equality keys.
     GIST_SCALAR_TYPES = %w[i16 i32 i64 boolean uuid date timestamp timestamptz f32 f64 interval].freeze

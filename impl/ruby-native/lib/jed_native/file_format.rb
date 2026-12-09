@@ -43,7 +43,7 @@ module JedNative
     S_COMPRESS = 32 # payloads below this are never fed to the encoder (large-values.md §13)
 
 
-    WIDTH = { "i16" => 2, "i32" => 4, "i64" => 8, "timestamp" => 8, "timestamptz" => 8,
+    WIDTH = { "i16" => 2, "i32" => 4, "i64" => 8, "timestamp" => 8, "timestamptz" => 8, "time" => 8,
               "date" => 4 }.freeze
     TYPE_REF_SCALAR = TypeDirectory::TYPE_REF_SCALAR
 
@@ -397,12 +397,14 @@ module JedNative
       # enum-sortkey-terminated (encoding.md §2.17): the label's sort key, then 0x00.
       return enum_sort_key(type, v) + "\x00".b if enum_labels(type)
 
-      return collated_sort_key(collation, v) if collation && type == "text"
+      # A bpchar keys its value with the trailing spaces stripped (encoding.md §2.18).
+      v = v.sub(/ +\z/, "") if type == "bpchar"
+      return collated_sort_key(collation, v) if collation && %w[text bpchar].include?(type)
 
       case type
       when "uuid" then uuid_to_bytes(v)
       when "boolean" then (v ? "\x01".b : "\x00".b)
-      when "text" then enc_terminated(v.b)
+      when "text", "bpchar" then enc_terminated(v.b)
       when "bytea" then enc_terminated(v.b)
       when "decimal" then encode_decimal_key(v)
       when "interval" then encode_interval_key(v)
@@ -568,7 +570,7 @@ module JedNative
       end
 
       case type
-      when "text", "bytea", "json"
+      when "text", "bpchar", "bytea", "json", "jsonpath"
         # json stores the verbatim text body, length-prefixed exactly like text (spec/design/json.md §4).
         bytes = v.b
         "\x00".b + u16(bytes.bytesize) + bytes
@@ -1232,8 +1234,8 @@ module JedNative
     end
 
     # The GIN-admitted array element types (gin.md §3); with jsonb, the term-eligible column types.
-    GIN_ELEMENT_TYPES = %w[i16 i32 i64 boolean uuid date timestamp timestamptz f32 f64 interval text bytea
-                           decimal].freeze
+    GIN_ELEMENT_TYPES = %w[i16 i32 i64 boolean uuid date time timestamp timestamptz f32 f64 interval text bpchar
+                           bytea decimal].freeze
     def term_eligible?(type) = type == "jsonb" || gin_element_admitted?(array_elem(type))
 
     # One value's GIN term set (gin.md §4): distinct terms in ascending byte order; NULL has none.
@@ -1685,6 +1687,7 @@ module JedNative
     def gin_element_term(elem_type, e)
       case elem_type
       when "text", "bytea" then enc_terminated(e.b.byteslice(0, GIN_JSONB_MAX_TERM_BYTES))
+      when "bpchar" then enc_terminated(e.sub(/ +\z/, "").b.byteslice(0, GIN_JSONB_MAX_TERM_BYTES))
       when "decimal" then key_body(elem_type, e).byteslice(0, GIN_JSONB_MAX_TERM_BYTES)
       else
         enum_labels(elem_type) || composite_fields(elem_type) || elem_type == "jsonb" ? gin_user_element_term(elem_type, e) : key_body(elem_type, e)
@@ -2039,7 +2042,7 @@ module JedNative
     # untagged slots; variable regions are flags + an end-offset value directory + tagged codec bytes
     # (NULL = a zero-length span).
     STORAGE_WIDTH = { "i16" => 2, "i32" => 4, "i64" => 8, "boolean" => 1, "uuid" => 16,
-                      "timestamp" => 8, "timestamptz" => 8, "date" => 4, "interval" => 16,
+                      "timestamp" => 8, "timestamptz" => 8, "time" => 8, "date" => 4, "interval" => 16,
                       "f64" => 8, "f32" => 4 }.freeze
     def fixed_width(col)
       return STORAGE_WIDTH[col] if col.is_a?(String)
@@ -2105,11 +2108,12 @@ module JedNative
     # its bytes, and its region may be a dictionary (kind 2); a key-derivable primary-key column in the
     # leading run of its key is elided; a fixed-key table tree stores its key length once; an offset
     # column's region may be base plus offsets (kind 1); an integer-array column's may be packed (kind 4).
-    STRING_TYPES = %w[text bytea json].freeze
-    KEY_DERIVABLE_TYPES = %w[i16 i32 i64 date timestamp timestamptz boolean uuid].freeze
+    STRING_TYPES = %w[text bpchar bytea json jsonpath].freeze
+    KEY_DERIVABLE_TYPES = %w[i16 i32 i64 date time timestamp timestamptz boolean uuid].freeze
     FIXED_KEY_TYPES = (KEY_DERIVABLE_TYPES + %w[f32 f64 interval]).freeze
-    OFFSET_TYPES = %w[i16 i32 i64 date timestamp timestamptz].freeze
-    PACKED_ARRAY_WIDTH = { "i16[]" => 2, "i32[]" => 4, "i64[]" => 8 }.freeze
+    OFFSET_TYPES = %w[i16 i32 i64 date time timestamp timestamptz].freeze
+    PACKED_ARRAY_WIDTH = { "i16[]" => 2, "i32[]" => 4, "i64[]" => 8, "date[]" => 4, "time[]" => 8,
+                           "timestamp[]" => 8, "timestamptz[]" => 8 }.freeze
     TAG_INLINE_BARE = 0x05
     LEAF_FIXED_KEY = 1
     LEAF_KEY_PREFIX = 2
@@ -2491,7 +2495,7 @@ module JedNative
     def value_payload(type, v)
       v = v.resolve if v.is_a?(StoredValue)
       case type
-      when "text", "bytea", "json" then v.b
+      when "text", "bpchar", "bytea", "json", "jsonpath" then v.b
       when "decimal" then encode_decimal(v) # the body (no presence tag)
       else encode_value(type, v).byteslice(1..)
       end
@@ -3747,9 +3751,9 @@ module JedNative
 
     def value_from_payload(type, payload)
       case type
-      when "text" then decode_utf8(payload)
+      when "text", "bpchar" then decode_utf8(payload)
       when "bytea" then payload.dup.force_encoding("ASCII-8BIT")
-      when "json" then decode_utf8(payload)
+      when "json", "jsonpath" then decode_utf8(payload)
       when "jsonb" then decode_jsonb_body(payload, 0).first
       when "decimal" then decode_decimal_body(payload, 0).first
       else decode_value(type, "\x00".b + payload, 0).first
@@ -3839,7 +3843,7 @@ module JedNative
       end
 
       case type
-      when "text"
+      when "text", "bpchar"
         len, pos = take(buf, pos, 2)
         sb, pos = take(buf, pos, len.unpack1("n"))
         [decode_utf8(sb), pos]
@@ -3857,7 +3861,7 @@ module JedNative
       when "uuid"
         ub, pos = take(buf, pos, 16) # fixed 16 bytes, no length prefix
         [uuid_from_bytes(ub), pos]
-      when "json"
+      when "json", "jsonpath"
         len, pos = take(buf, pos, 2) # verbatim text, length-prefixed like text (spec/design/json.md §4)
         sb, pos = take(buf, pos, len.unpack1("n"))
         [decode_utf8(sb), pos]
@@ -3876,7 +3880,10 @@ module JedNative
         [vb.unpack1("g"), pos]
       else
         vb, pos = take(buf, pos, WIDTH.fetch(type))
-        [decode_int(WIDTH.fetch(type), vb), pos]
+        v = decode_int(WIDTH.fetch(type), vb)
+        raise "time value out of range: #{v}" if type == "time" && !v.between?(0, 86_400_000_000)
+
+        [v, pos]
       end
     end
 
@@ -4296,6 +4303,11 @@ module JedNative
         when "i16" then body.unpack1('n', offset: offset) - (1 << 15)
         when "i32", "date" then body.unpack1('N', offset: offset) - (1 << 31)
         when "i64", "timestamp", "timestamptz" then body.unpack1('Q>', offset: offset) - INTEGER_BIAS[8]
+        when "time"
+          v = body.unpack1('Q>', offset: offset) - INTEGER_BIAS[8]
+          raise "time value out of range: #{v}" unless v.between?(0, 86_400_000_000)
+
+          v
         when "boolean"
           value = body.getbyte(offset)
           raise "invalid boolean value" unless value <= 1
@@ -4313,7 +4325,7 @@ module JedNative
         return nil if len.zero?
 
         body = region[:body]
-        if (type == "text" || type == "bytea" || type == "json") && body.getbyte(lo) == 0
+        if STRING_TYPES.include?(type) && body.getbyte(lo) == 0
           # Inline strings have no recursive type work. Keep their value extent
           # check local: a corrupt length must never read the following slot.
           raise "unexpected end of page data" if len < 3

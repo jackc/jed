@@ -5,7 +5,7 @@ module JedNative
     def type_name
       start = @index
       type, modifier = super
-      if %w[timestamp timestamptz interval timestamp[] timestamptz[] interval[]].include?(type) && modifier
+      if %w[timestamp timestamptz time interval timestamp[] timestamptz[] time[] interval[]].include?(type) && modifier
         syntax('temporal precision takes one unsigned integer') if modifier[:scale] || modifier[:precision]&.negative?
         if type.start_with?('interval') && modifier[:fields] && @tokens[start + 1].value == '('
           syntax('interval precision cannot precede a qualifier')

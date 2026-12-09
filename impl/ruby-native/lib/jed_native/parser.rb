@@ -46,6 +46,7 @@ module JedNative
       'real' => 'f32', 'float4' => 'f32', 'float8' => 'f64', 'double precision' => 'f64',
       'character varying' => 'varchar', 'character' => 'char',
       'timestamp with time zone' => 'timestamptz', 'timestamp without time zone' => 'timestamp',
+      'time without time zone' => 'time',
       'int4range' => 'i32range', 'int8range' => 'i64range'
     }.freeze
 
@@ -884,8 +885,20 @@ module JedNative
         when 'true' then return literal(true, 'boolean') unless at?('(')
         when 'false' then return literal(false, 'boolean') unless at?('(')
         when 'default' then return { kind: :default } unless at?('(')
-        when 'current_timestamp' then return { kind: :call, name: 'now', args: [] } unless at?('(')
-        when 'current_date', 'current_time', 'localtimestamp', 'localtime'
+        when 'current_timestamp', 'localtimestamp', 'localtime'
+          call = { kind: :call, name: name == 'current_timestamp' ? 'now' : name, args: [] }
+          return call unless at?('(')
+          # CURRENT_TIMESTAMP(p) / LOCALTIMESTAMP(p) / LOCALTIME(p): the clock cast to the type(p).
+          if token(1).kind == :integer && at?(')', 2)
+            advance
+            precision = [advance.value, 6].min
+            expect(')')
+            type = { 'current_timestamp' => 'timestamptz', 'localtimestamp' => 'timestamp', 'localtime' => 'time' }.fetch(name)
+            return { kind: :cast, expr: call, type: type, type_mod: { precision: precision, scale: nil } }
+          end
+        when 'current_time'
+          raise Error.new('0A000', 'CURRENT_TIME returns time with time zone, which is not supported')
+        when 'current_date'
           return { kind: :call, name: name, args: [] } unless at?('(')
         when 'case' then return case_expression
         when 'exists'
@@ -922,12 +935,28 @@ module JedNative
         end
       end
       name = 'double precision' if !quoted && name == 'double' && accept('precision')
-      if !quoted && (name == 'timestamp' || name == 'time' && at?('time', 1) && at?('zone', 2)) && (at?('with') || at?('without'))
+      if !quoted && %w[timestamp time].include?(name) && (at?('with') || at?('without')) && at?('time', 1) && at?('zone', 2)
         zone = advance.value
         expect('time')
         expect('zone')
         name = "#{name} #{zone} time zone"
       end
+      # TIMESTAMP(p) WITH[OUT] TIME ZONE '…' / TIME(p) WITHOUT TIME ZONE '…' (grammar.md §36).
+      if !quoted && %w[timestamp time].include?(name) && at?('(') && token(1).kind == :integer && at?(')', 2) &&
+         (at?('with', 3) || at?('without', 3)) && at?('time', 4) && at?('zone', 5)
+        expect('(')
+        precision = advance.value
+        expect(')')
+        zone = advance.value
+        advance
+        advance
+        full = "#{name} #{zone} time zone"
+        reject_timetz(full)
+        syntax('expected a string literal') unless current.kind == :string
+        return { kind: :cast, expr: literal(advance.value, 'text'), type: TYPE_ALIASES.fetch(full, full),
+                 type_mod: { precision: [precision, 6].min, scale: nil } }
+      end
+      reject_timetz(name, quoted) if current.kind == :string
       name = 'character varying' if !quoted && name == 'character' && accept('varying')
       if current.kind == :string && (quoted || !RESERVED_WORDS.key?(name))
         value = { kind: :cast, expr: literal(advance.value, 'text'), type: TYPE_ALIASES.fetch(name, name), type_mod: nil }
@@ -1155,6 +1184,7 @@ module JedNative
         name = "#{name} #{zone} time zone"
       end
       modifier = (modifier || {}).merge(interval_modifier) if name == 'interval' && interval_field?
+      reject_timetz(name, quoted)
       name = TYPE_ALIASES.fetch(name, name)
       dimensions = 0
       while accept('[')
@@ -1164,6 +1194,12 @@ module JedNative
       end
       name += '[]' if dimensions.positive?
       [name, modifier]
+    end
+
+    # time with time zone is not a jed type (time.md): every spelling is 0A000.
+    def reject_timetz(name, quoted = false)
+      return if quoted
+      raise Error.new('0A000', 'type time with time zone is not supported') if ['time with time zone', 'timetz'].include?(name)
     end
 
     def interval_field?

@@ -365,7 +365,7 @@ module JedNative
     end
 
     def validate_type(type, modifier = nil)
-      scalar = %w[i16 i32 i64 f32 f64 decimal boolean text bytea uuid date timestamp timestamptz interval json jsonb jsonpath]
+      scalar = %w[i16 i32 i64 f32 f64 decimal boolean text bpchar bytea uuid date time timestamp timestamptz interval json jsonb jsonpath]
       if type.end_with?('[]')
         validate_type(type[0...-2])
       elsif !scalar.include?(type) && !Types::RANGES.key?(type) && !@types.key?(type)
@@ -379,7 +379,7 @@ module JedNative
         Types.check_decimal_typmod(precision, scale)
       when 'text'
         raise Error.new('22023', 'invalid text length') unless precision && precision.between?(1, 10_485_760)
-      when 'timestamp', 'timestamptz', 'interval'
+      when 'timestamp', 'timestamptz', 'time', 'interval'
         raise Error.new('22023', 'invalid temporal precision') if precision && !precision.between?(0, 6)
       else raise Error.new('42601', "#{type} does not accept a type modifier")
       end
