@@ -168,7 +168,7 @@ final class TemporalFunctions {
             boolean time = name.equals("localtime");
             SqlType result = time ? SqlType.TIME : SqlType.TIMESTAMP;
             return new ScalarPlan.Expression(result, meter -> {
-                meter.operation(); long instant = meter.statementTime();
+                meter.operation(); long instant = meter.transactionTime();
                 if (TemporalOps.infinite(instant)) throw Temporal.overflow();
                 meter.charge(Costs.TIMEZONE); meter.guard();
                 long local = meter.zone().toLocal(instant);

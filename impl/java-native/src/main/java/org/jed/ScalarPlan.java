@@ -951,8 +951,10 @@ final class ScalarPlan implements QueryPlan {
             for (SqlParser.Expr arg : syntax.args()) {
                 if (bareString(arg)) { args.add(null); continue; }
                 // A bind parameter takes a facing enum member's type (enum.md §6).
-                Expression value = resolve(arg, hint != null && arg instanceof SqlParser.Parameter ? hint : null); args.add(value); type = common(type, value.type());
+                args.add(resolve(arg, hint != null && arg instanceof SqlParser.Parameter ? hint : null));
             }
+            requireArrayCategories(args);
+            for (Expression value : args) if (value != null) type = common(type, value.type());
             SqlType literalContext = literalContext(type);
             for (int i = 0; i < args.size(); i++) if (args.get(i) == null) {
                 Expression value = resolve(syntax.args().get(i), literalContext); args.set(i, value); type = common(type, value.type());
@@ -1107,8 +1109,9 @@ final class ScalarPlan implements QueryPlan {
                     if (bareString(arg) || unknown(arg)) { args.add(null); continue; }
                     Expression resolved = resolve(arg, hint != null && arg instanceof SqlParser.Parameter ? hint : null); args.add(resolved);
                     if (resolved.type.kind() == SqlType.Kind.TEXT) nonLiteralText = true;
-                    type = type == null ? resolved.type : common(type, resolved.type);
                 }
+                requireArrayCategories(args);
+                for (Expression resolved : args) if (resolved != null) type = type == null ? resolved.type : common(type, resolved.type);
                 SqlType literalContext = literalContext(type);
                 for (int i = 0; i < args.size(); i++) if (args.get(i) == null && bareString(syntax.args().get(i))) {
                     Expression resolved = resolve(syntax.args().get(i), literalContext); args.set(i, resolved);
@@ -1183,6 +1186,18 @@ final class ScalarPlan implements QueryPlan {
         if (a.isString() && b.isString()) return a.kind() == SqlType.Kind.BPCHAR ? SqlType.BPCHAR : SqlType.TEXT;
         if (!(a.isNumeric() && b.isNumeric()) || a.isFloat() != b.isFloat()) throw SqlException.typeMismatch("types must be compatible");
         return numeric(a, b);
+    }
+    /**
+     * PostgreSQL's select_common_type checks every input's category before converting any (types.md §4):
+     * an array beside a non-array is 42804 even where two of the arrays would fail to convert (42846).
+     */
+    static void requireArrayCategories(List<Expression> inputs) {
+        boolean array = false, scalar = false;
+        for (Expression input : inputs) {
+            if (input == null || input.type() == SqlType.UNKNOWN || input.type().isComposite() || input.type().kind() == SqlType.Kind.RECORD) continue;
+            if (input.type().kind() == SqlType.Kind.ARRAY) array = true; else scalar = true;
+        }
+        if (array && scalar) throw SqlException.typeMismatch("an array and a non-array cannot be matched");
     }
     static void compatible(SqlType a, SqlType b) {
         if (a == SqlType.JSON || b == SqlType.JSON || a == SqlType.JSONPATH || b == SqlType.JSONPATH) throw new SqlException("42883", "type has no comparison operator");

@@ -14,7 +14,7 @@ final class ArrayExpressions {
         if (syntax.query() != null) throw new SqlException("0A000", "array subquery is not connected yet");
         SqlType hint = context != null && context.kind() == SqlType.Kind.ARRAY ? context.element() : null;
         SqlType element = null;
-        List<ScalarPlan.Expression> args = new ArrayList<>(); Boolean nested = null;
+        List<ScalarPlan.Expression> args = new ArrayList<>(); Boolean nested = null; SqlException pending = null;
         List<SqlParser.Expr> items = syntax.values();
         for (SqlParser.Expr item : items) {
             if (ScalarPlan.bareString(item) && hint == null) { args.add(null); continue; }
@@ -25,11 +25,19 @@ final class ArrayExpressions {
                 if (nested != null && nested != isArray) throw SqlException.typeMismatch("mixed array and scalar constructor elements");
                 nested = isArray;
                 SqlType candidate = isArray ? arg.type().element() : arg.type();
-                try { element = element == null ? candidate : ScalarPlan.common(element, candidate); }
-                catch (SqlException failure) { throw SqlException.typeMismatch("array elements have incompatible types"); }
+                // Sub-arrays unify by the two-array rule (types.md §4): a pair that does not convert is
+                // 42846, raised after every input's category is checked (an array beside a scalar is 42804).
+                if (pending == null) {
+                    try { element = element == null ? candidate : ScalarPlan.common(element, candidate); }
+                    catch (SqlException failure) {
+                        if (!isArray) throw SqlException.typeMismatch("array elements have incompatible types");
+                        pending = new SqlException("42846", "could not convert type " + arg.type() + " to " + SqlType.array(element));
+                    }
+                }
             }
             args.add(arg);
         }
+        if (pending != null) throw pending;
         // A bare string takes no part in choosing the element type; it is read as the chosen one (types.md §5).
         SqlType literalContext = element == null ? null : ScalarPlan.literalContext(nested == Boolean.TRUE ? SqlType.array(element) : element);
         for (int i = 0; i < args.size(); i++) if (args.get(i) == null) {

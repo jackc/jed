@@ -1512,11 +1512,11 @@ final class SqlParser {
                 Lexer.Token value = tokens.get(at++);
                 return new Cast(new Literal(value.kind(), value.text()), target);
             }
-            if (token.kind() == Lexer.Kind.WORD && name.equals("time") && is("(") && tokens.get(Math.min(at + 1, tokens.size() - 1)).kind() == Lexer.Kind.INTEGER
+            if (token.kind() == Lexer.Kind.WORD && (name.equals("time") || name.equals("timestamp")) && is("(") && tokens.get(Math.min(at + 1, tokens.size() - 1)).kind() == Lexer.Kind.INTEGER
                     && ahead(2, ")") && (ahead(3, "with") || ahead(3, "without"))) {
                 at = nameAt;
                 TypeName target = typeName();
-                if (peek().kind() != Lexer.Kind.STRING) throw syntax("time typed literal requires string");
+                if (peek().kind() != Lexer.Kind.STRING) throw syntax(name + " typed literal requires string");
                 Lexer.Token value = tokens.get(at++);
                 return new Cast(new Literal(value.kind(), value.text()), target);
             }

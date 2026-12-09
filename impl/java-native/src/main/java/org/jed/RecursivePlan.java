@@ -52,7 +52,7 @@ final class RecursivePlan implements QueryPlan {
                 if (i < literals.length && literals[i] != null && ScalarPlan.literalContext(types.get(i)) != null) { adapted[i] = SqlCasts.literal(literals[i], types.get(i), null); continue; }
                 if (!collations.get(i).asColumn().equals(preparedStep.collations().get(i).asColumn())) throw new SqlException("42P21", "recursive term changes collation");
                 try { if (!ScalarPlan.common(types.get(i), preparedStep.types().get(i)).equals(types.get(i))) throw SqlException.typeMismatch("recursive term widens anchor type"); }
-                catch (SqlException failure) { throw SqlException.typeMismatch("recursive term does not preserve anchor type"); }
+                catch (SqlException failure) { if (failure.sqlState().equals("42846")) throw failure; throw SqlException.typeMismatch("recursive term does not preserve anchor type"); }
             }
         } catch (RuntimeException | Error failure) { close(); throw failure; }
     }
