@@ -34,7 +34,7 @@ internal static partial class StatementExecution
         }
         void Type(SqlType type)
         {
-            if (type.Kind == SqlKind.Composite && type.Identity != "record") Add(3, type.Identity!);
+            if (type.Kind is SqlKind.Composite or SqlKind.Enum && type.Identity != "record") Add(3, type.Identity!);
             if (type.Element is { } element) Type(element);
         }
         void Expr(Expression expression, List<(string Label, string Table, string[]? Aliases)> scope, HashSet<string> ctes)
@@ -61,7 +61,12 @@ internal static partial class StatementExecution
                 foreach (var source in scope.Where(source => expression.Text.Length == 0 || source.Label == expression.Text))
                     if (SourceTable(source.Table) is { } table)
                         foreach (var column in table.Columns) Add(0, table.Name, column.Name);
-            if (expression.Op == "cast") Type(SqlTypes.ParseSpec(expression.Text, catalog.NamedType).Type);
+            if (expression.Op == "cast")
+            {
+                var spec = catalog.ParseType(expression.Text);
+                if (spec.Domain is { } use) Add(3, use.Name);
+                Type(spec.Type);
+            }
             if (expression.Op == "call" && expression.Text is "nextval" or "currval" or "setval" && expression.Args.Length > 0 && expression.Args[0].Op == "text")
             {
                 var name = SequenceContext.Name(expression.Args[0].Text);

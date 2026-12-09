@@ -46,6 +46,7 @@ internal static partial class StatementExecution
     private static CatalogColumn WithDefault(CatalogColumn column, Expression? expression, string? text, Meter meter, Catalog catalog)
     {
         column = column with { IntervalFields = column.Type.IntervalFields };
+        if (expression is { Op: "null" } && column.Type.Domain is { Element: false } && text is not null) return column with { Default = null, DefaultExpression = text };
         if (expression is null || expression.Op == "null") return column with { Default = null, DefaultExpression = null };
         if (expression.Op == "text" && column.Type.Type == SqlType.Date && TemporalText.IsClockDate(expression.Text))
             return column with { Default = null, DefaultExpression = text ?? throw new InvalidOperationException("missing persisted default text") };
@@ -60,7 +61,11 @@ internal static partial class StatementExecution
         }
         if (expression.Op == "text" && (column.Type.Type.IsNumeric() || column.Type.Type == SqlType.Boolean)) throw Errors.Type("cross-family literal DEFAULT");
         if (expression.Op is "null" or "integer" or "decimal" or "text" or "boolean")
-            return column with { Default = Assign(expression, column.Type, [], [], meter, catalog), DefaultExpression = null };
+        {
+            var constant = Assign(expression, column.Type with { Domain = null }, [], [], meter, catalog);
+            return column.Type.Domain is null ? column with { Default = constant, DefaultExpression = null }
+                : column with { Default = null, DefaultExpression = text ?? throw new InvalidOperationException("missing persisted default text") };
+        }
         var resolved = Resolve.Expr(expression, column.Type.Type); Assignable(resolved.Type, column.Type.Type);
         return column with { Default = null, DefaultExpression = text ?? throw new InvalidOperationException("missing persisted default text") };
     }
@@ -78,8 +83,14 @@ internal static partial class StatementExecution
         try { return Parser.ParseExpression(text); }
         catch (SqlException) { throw new SqlException(SqlStates.UnparsableStoredDefinition, "stored expression cannot be parsed"); }
     }
-    private static SqlValue DefaultValue(CatalogColumn column, Meter meter, Catalog catalog) => column.DefaultExpression is { } text ?
-        Assign(StoredExpression(text), column.Type, [], [], meter, catalog) : column.Default ?? SqlValue.Null(column.Type.Type);
+    // domain.md §4.3: a column's own DEFAULT wins; one with none takes its Direct domain's default.
+    private static SqlValue DefaultValue(CatalogColumn column, Meter meter, Catalog catalog)
+    {
+        if (column.DefaultExpression is { } text) return Assign(StoredExpression(text), column.Type, [], [], meter, catalog);
+        if (column.Type.Domain is { Element: false } use && column.Default is null && catalog.FindDomain(use.Name)?.Default is { } inherited)
+            return Assign(StoredExpression(inherited), column.Type, [], [], meter, catalog);
+        return DomainPlan.Apply(column.Type, column.Default ?? SqlValue.Null(column.Type.Type), meter, catalog);
+    }
 
     private static StatementResult CreateType(PendingDatabase pending, CreateTypeSyntax create)
     {
@@ -89,7 +100,7 @@ internal static partial class StatementExecution
         foreach (var field in create.Fields)
         {
             if (!names.Add(field.Name)) throw new SqlException(SqlStates.DuplicateColumn, "duplicate composite field");
-            var spec = SqlTypes.ParseSpec(field.Type, pending.Catalog.NamedType);
+            var spec = pending.Catalog.ParseType(field.Type);
             fields.Add(new(field.Name, spec, field.NotNull, spec.IntervalFields));
         }
         pending.Catalog = (pending.Catalog with { Types = (pending.Catalog.Types ?? []).Append(new(create.Name, fields.ToArray())).ToArray() }).BindTypes();
@@ -140,26 +151,44 @@ internal static partial class StatementExecution
     private static bool ReferencesType(SqlType type, string name) => type.Kind is SqlKind.Composite or SqlKind.Enum && type.Identity == name || type.Element is { } element && ReferencesType(element, name);
     private static StatementResult DropTypes(PendingDatabase pending, DropTypeSyntax drop)
     {
+        var names = new[] { drop.Name }.Concat(drop.More ?? []).ToArray();
+        var dropping = names.Where(pending.Catalog.HasTypeName).ToHashSet(StringComparer.Ordinal);
         StatementResult result = new([], []);
-        foreach (var name in new[] { drop.Name }.Concat(drop.More ?? [])) result = DropType(pending, drop with { Name = name, More = null });
+        foreach (var name in names) result = DropType(pending, drop with { Name = name, More = null }, dropping);
         return result;
     }
-    private static StatementResult DropType(PendingDatabase pending, DropTypeSyntax drop)
+    private static bool UsesDomain(TypeSpec spec, string name) => spec.Domain?.Name == name;
+    private static StatementResult DropType(PendingDatabase pending, DropTypeSyntax drop, HashSet<string> dropping)
     {
         if (!pending.Catalog.HasTypeName(drop.Name))
         {
             if (drop.IfExists) return new([], []);
-            throw new SqlException(SqlStates.UndefinedObject, "type does not exist");
+            throw new SqlException(SqlStates.UndefinedObject, $"type \"{drop.Name}\" does not exist");
         }
-        if ((pending.Catalog.Types ?? []).Any(type => type.Fields.Any(field => ReferencesType(field.Type.Type, drop.Name))) ||
-            pending.Catalog.Tables.Any(table => table.Columns.Any(column => ReferencesType(column.Type.Type, drop.Name))) ||
-            pending.Catalog.Scope is { } scope && scope.Get("temp").Catalog.Tables.Any(table => table.Columns.Any(column => ReferencesType(column.Type.Type, drop.Name))))
+        var isDomain = (pending.Catalog.Domains ?? []).Any(item => item.Name == drop.Name);
+        if (drop.Domain && !isDomain) throw new SqlException(SqlStates.WrongObjectType, $"\"{drop.Name}\" is not a domain");
+        bool Column(CatalogColumn column) => ReferencesType(column.Type.Type, drop.Name) || UsesDomain(column.Type, drop.Name);
+        if ((pending.Catalog.Types ?? []).Any(type => !dropping.Contains(type.Name) && type.Fields.Any(field => ReferencesType(field.Type.Type, drop.Name) || UsesDomain(field.Type, drop.Name))) ||
+            (pending.Catalog.Domains ?? []).Any(domain => !dropping.Contains(domain.Name) && domain.Name != drop.Name && (ReferencesType(domain.Base.Type, drop.Name) || UsesDomain(domain.Base, drop.Name))) ||
+            pending.Catalog.Tables.Any(table => table.Columns.Any(Column)) ||
+            pending.Catalog.Scope is { } scope && scope.Get("temp").Catalog.Tables.Any(table => table.Columns.Any(Column)))
         {
             if (drop.Cascade) throw Errors.Unsupported("DROP TYPE CASCADE with stored dependents");
             throw new SqlException(SqlStates.DependentObjectsStillExist, "type has dependents");
         }
+        if (StoredExpressionNamesType(pending.Catalog with { Domains = (pending.Catalog.Domains ?? []).Where(domain => !dropping.Contains(domain.Name)).ToArray() }, drop.Name) ||
+            pending.Catalog.Scope is { } temp && StoredExpressionNamesType(temp.Get("temp").Catalog, drop.Name))
+        {
+            if (drop.Cascade) throw Errors.Unsupported("DROP TYPE CASCADE with stored expression dependents");
+            throw new SqlException(SqlStates.DependentObjectsStillExist, "type has dependents");
+        }
         DropDependentViews(pending, drop.Name, 3, drop.Cascade);
-        pending.Catalog = pending.Catalog with { Types = (pending.Catalog.Types ?? []).Where(type => type.Name != drop.Name).ToArray(), Enums = (pending.Catalog.Enums ?? []).Where(item => item.Name != drop.Name).ToArray() };
+        pending.Catalog = pending.Catalog with
+        {
+            Types = (pending.Catalog.Types ?? []).Where(type => type.Name != drop.Name).ToArray(),
+            Enums = (pending.Catalog.Enums ?? []).Where(item => item.Name != drop.Name).ToArray(),
+            Domains = pending.Catalog.Domains is null ? null : pending.Catalog.Domains.Where(item => item.Name != drop.Name).ToArray()
+        };
         pending.Changed = true; return new([], []);
     }
 

@@ -4,8 +4,14 @@ internal sealed record CreateTypeSyntax(string Name, ColumnSyntax[] Fields) : St
 internal sealed record DropTypeSyntax(string Name, bool IfExists, bool Cascade) : StatementSyntax
 {
     internal string[]? More { get; init; }
+    internal bool Domain { get; init; }
 }
 internal sealed record CreateEnumSyntax(string Name, string[] Labels) : StatementSyntax;
+// domain.md §1, §5.
+internal sealed record DomainConstraintSyntax(string? Name, bool NotNull, Expression? Check, string? CheckText, bool NotValid = false);
+internal sealed record CreateDomainSyntax(string Name, string Base, string? Collation, Expression? Default, string? DefaultText, DomainConstraintSyntax[] Constraints) : StatementSyntax;
+internal sealed record AlterDomainSyntax(string Name, string Action, string? Constraint = null, DomainConstraintSyntax? Added = null,
+    Expression? Default = null, string? DefaultText = null, bool IfExists = false, string? NewName = null) : StatementSyntax;
 internal sealed record AlterEnumSyntax(string Name, string Label, bool IfNotExists, string? Neighbor, bool Before) : StatementSyntax;
 
 internal sealed record ConstraintSyntax(string Kind, string? Name, string[] Columns, Expression? Expression = null,
@@ -67,6 +73,7 @@ internal sealed partial class Parser
         if (recursiveView) throw Errors.Syntax("expected VIEW after RECURSIVE");
         if (replaceView) throw Errors.Syntax("expected VIEW");
         if (Eat("sequence")) return CreateSequence();
+        if (Eat("domain")) return CreateDomain();
         if (Eat("type"))
         {
             var name = QualifiedName(); Expect("as");
@@ -232,8 +239,87 @@ internal sealed partial class Parser
         if (token.Kind != TokenKind.String) throw Errors.Syntax("expected string literal");
         return Take().Text;
     }
+    private DomainConstraintSyntax? DomainConstraint(bool alter)
+    {
+        string? name = null;
+        if (Eat("constraint")) name = Name();
+        if (Eat("not"))
+        {
+            Expect("null");
+            if (alter && Is("not") && Peek().Text == "valid") throw Errors.Unsupported("NOT NULL constraints cannot be marked NOT VALID");
+            return new(name, true, null, null);
+        }
+        if (Eat("check"))
+        {
+            Expect("("); var (expression, text) = CapturedExpression(); Expect(")");
+            var notValid = false;
+            if (Is("not") && Peek().Text == "valid")
+            {
+                if (!alter) throw Errors.Syntax("CHECK constraints for domains cannot be marked NOT VALID");
+                Eat("not"); Expect("valid"); notValid = true;
+            }
+            return new(name, false, expression, text, notValid);
+        }
+        if (name is not null) throw Errors.Syntax("expected domain constraint");
+        return null;
+    }
+    private StatementSyntax CreateDomain()
+    {
+        var name = QualifiedName(); Eat("as"); var baseType = TypeName();
+        string? collation = null; Expression? value = null; string? defaultText = null;
+        var constraints = new List<DomainConstraintSyntax>(); bool sawNull = false;
+        while (true)
+        {
+            if (Eat("collate")) { if (collation is not null) throw Errors.Syntax("multiple COLLATE clauses not allowed"); collation = Name(); }
+            else if (Eat("default"))
+            {
+                if (value is not null) throw Errors.Syntax("multiple default expressions");
+                (value, defaultText) = CapturedExpression();
+            }
+            else if (Is("null") || Is("constraint") && Peek(2).Text == "null") { if (Eat("constraint")) Name(); Expect("null"); sawNull = true; }
+            else if (DomainConstraint(false) is { } constraint)
+            {
+                if (constraint.NotNull && constraints.Any(item => item.NotNull)) throw new SqlException(SqlStates.InvalidObjectDefinition, "redundant NOT NULL constraint definition");
+                constraints.Add(constraint);
+            }
+            else break;
+            if (sawNull && constraints.Any(item => item.NotNull)) throw Errors.Syntax("conflicting NULL/NOT NULL constraints");
+        }
+        return new CreateDomainSyntax(name, baseType, collation, value, defaultText, constraints.ToArray());
+    }
+    private StatementSyntax AlterDomain()
+    {
+        var name = QualifiedName();
+        if (Eat("add"))
+        {
+            var constraint = DomainConstraint(true) ?? throw Errors.Syntax("expected domain constraint");
+            return new AlterDomainSyntax(name, "add", Added: constraint);
+        }
+        if (Eat("validate")) { Expect("constraint"); return new AlterDomainSyntax(name, "validate", Name()); }
+        if (Eat("drop"))
+        {
+            if (Eat("default")) return new AlterDomainSyntax(name, "drop_default");
+            if (Eat("not")) { Expect("null"); return new AlterDomainSyntax(name, "drop_not_null"); }
+            Expect("constraint"); var ifExists = Is("if") && Peek().Text == "exists" && Eat("if"); if (ifExists) Expect("exists");
+            var constraint = Name(); if (!Eat("cascade")) Eat("restrict");
+            return new AlterDomainSyntax(name, "drop_constraint", constraint, IfExists: ifExists);
+        }
+        if (Eat("set"))
+        {
+            if (Eat("default")) { var (expression, text) = CapturedExpression(); return new AlterDomainSyntax(name, "set_default", Default: expression, DefaultText: text); }
+            if (Eat("not")) { Expect("null"); return new AlterDomainSyntax(name, "add", Added: new(null, true, null, null)); }
+            throw Errors.Unsupported("this ALTER DOMAIN form");
+        }
+        if (Eat("rename"))
+        {
+            if (Eat("constraint")) { var from = Name(); Expect("to"); return new AlterDomainSyntax(name, "rename_constraint", from, NewName: Name()); }
+            Expect("to"); return new AlterDomainSyntax(name, "rename", NewName: QualifiedName());
+        }
+        throw Errors.Unsupported("this ALTER DOMAIN form");
+    }
     private StatementSyntax AlterDefinition()
     {
+        if (Eat("domain")) return AlterDomain();
         if (Eat("type"))
         {
             var typeName = QualifiedName();

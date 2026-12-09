@@ -47,6 +47,7 @@ internal static class CatalogRelations
     private static SqlValue BA(IEnumerable<bool> values) => SqlValue.Array(new(SqlType.Boolean, values.Select(B)));
     private static string TypeName(TypeSpec type, byte intervalFields = 0)
     {
+        if (type.Domain is { } use) return use.Element ? use.Name + "[]" : use.Name;
         var name = type.Type.Name();
         if (type.Type == SqlType.Text && type.Length is { } length) return $"varchar({length})";
         if (type.Type == SqlType.Decimal && type.Precision is { } precision) return $"decimal({precision},{type.Scale ?? 0})";

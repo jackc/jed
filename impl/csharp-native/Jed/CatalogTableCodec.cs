@@ -19,12 +19,12 @@ internal static class CatalogTableCodec
             var generated = (flags & 128) != 0;
             if (generated && ((flags & 8) == 0 || (flags & 20) != 0)) throw StorageFormat.Corrupt("invalid generated column flags");
             var spec = ReadType(ref reader, code, out var intervalFields);
-            if (code is 14 or 21 && (flags & ~138) != 0 || code is 15 or 17 && ((flags & ~(code == 15 && spec.Type.Element == SqlType.Text ? 202 : 138)) != 0 || ((flags & 8) != 0) != generated))
+            if (code is 14 or 21 && (flags & ~138) != 0 || code == 22 && (flags & ~202) != 0 || code is 15 or 17 && ((flags & ~(code == 15 && spec.Type.Element == SqlType.Text ? 202 : 138)) != 0 || ((flags & 8) != 0) != generated))
                 throw StorageFormat.Corrupt("invalid recursive column flags");
             SqlValue? defaultValue = (flags & 4) != 0 ? StoredValues.Decode(ref reader, spec.Type) : (SqlValue?)null;
             var defaultExpression = (flags & 8) != 0 ? reader.String() : null;
             var collation = (flags & 64) != 0 ? Name(ref reader) : null;
-            if (collation is not null && code != 4 && !(code == 15 && spec.Type.Element == SqlType.Text))
+            if (collation is not null && code is not (4 or 22) && !(code == 15 && (spec.Type.Element == SqlType.Text || spec.Domain is not null)))
                 throw StorageFormat.Corrupt("collation on nontext column");
             columns[i] = new(columnName, spec, (flags & 2) != 0, defaultValue, generated ? null : defaultExpression,
                 (flags & 16) != 0, (flags & 32) != 0, collation, intervalFields) { Generated = generated ? defaultExpression : null };
@@ -153,7 +153,7 @@ internal static class CatalogTableCodec
         var writer = new WireWriter(); Count(writer, table.Columns.Length);
         foreach (var column in table.Columns)
         {
-            writer.String(column.Name); var code = StoredValues.TypeCode(column.Type.Type); writer.Byte(code);
+            writer.String(column.Name); var code = SpecCode(column.Type); writer.Byte(code);
             var flags = (column.NotNull ? 2 : 0) | (column.Default is not null ? 4 : 0) | (column.DefaultExpression is not null || column.Generated is not null ? 8 : 0) |
                 (column.Identity ? 16 : 0) | (column.IdentityAlways ? 32 : 0) | (column.Collation is not null ? 64 : 0) | (column.Generated is not null ? 128 : 0);
             writer.Byte((byte)flags); WriteType(writer, column.Type, column.IntervalFields);
@@ -211,14 +211,19 @@ internal static class CatalogTableCodec
         writer.Bytes(tag);
     }
 
+    // domain.md §7: a Direct domain use persists as code 22 + name; Element as an array of 22.
+    internal static byte SpecCode(TypeSpec spec) => spec.Domain is { Element: false } ? (byte)22 : spec.Domain is { Element: true } ? (byte)15 : StoredValues.TypeCode(spec.Type);
+    internal static bool Structural(byte code) => code is 14 or 15 or 17 or 21 or 22;
     internal static TypeSpec ReadType(ref WireReader reader, byte code, out byte intervalFields)
     {
         intervalFields = 0;
+        if (code == 22) return new(SqlType.I32) { Domain = new(Name(ref reader), false) };
         if (code == 14) return new(SqlType.Composite(Name(ref reader)));
         if (code == 21) return new(SqlType.Enum(new EnumDefinition(Name(ref reader), [])));
         if (code is 15 or 17)
         {
             var elementCode = reader.Byte();
+            if (elementCode == 22 && code == 15) return new(SqlType.Array(SqlType.I32)) { Domain = new(Name(ref reader), true) };
             if (code == 17 && elementCode is not (2 or 3 or 6 or 9 or 10 or 16)) throw StorageFormat.Corrupt("invalid range element type");
             var element = elementCode == 14 && code == 15 ? SqlType.Composite(Name(ref reader)) : elementCode == 21 && code == 15 ? SqlType.Enum(new EnumDefinition(Name(ref reader), [])) : StoredValues.FromCode(elementCode);
             var rangeName = elementCode switch { 2 => "i32range", 3 => "i64range", 6 => "numrange", 9 => "tsrange", 10 => "tstzrange", 16 => "daterange", _ => "" };
@@ -248,6 +253,11 @@ internal static class CatalogTableCodec
 
     internal static void WriteType(WireWriter writer, TypeSpec spec, byte intervalFields)
     {
+        if (spec.Domain is { } use)
+        {
+            if (use.Element) writer.Byte(22);
+            writer.String(use.Name); return;
+        }
         switch (spec.Type.Kind)
         {
             case SqlKind.Decimal: Count(writer, spec.Precision ?? 0); Count(writer, spec.Scale ?? 0); break;

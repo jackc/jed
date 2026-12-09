@@ -11,6 +11,7 @@ internal static partial class Evaluate
         if (expression.Op == "initplan") return expression.Subquery!.Value;
         if (expression.Op == "in_init") return SubqueryExecution.In(expression, meter, row);
         if (expression.Op == "collate") return Expr(expression.Args[0], meter, filter, row);
+        if (expression.Op == "domain") return DomainPlan.Coerce(expression, Expr(expression.Args[0], meter, row: row), meter);
         if (expression.Op == "promote") return TemporalText.Cast(Expr(expression.Args[0], meter, row: row), expression.Type, meter);
         if (!entered && !(expression.Op == "not" && expression.Text == "predicate")) meter.Charge(expression.Op == "in_list" ? (expression.Args.Length - 2) * Costs.OperatorEval : expression.HostFunction?.Cost ?? expression.Function?.Cost ?? Costs.OperatorEval);
         if (expression.Op == "cast") return Unary(expression, Expr(expression.Args[0], meter, row: row), meter);

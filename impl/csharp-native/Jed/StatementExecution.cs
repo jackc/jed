@@ -57,7 +57,7 @@ internal static partial class StatementExecution
             foreach (var definition in query.With ?? []) if (definition.Mutation is { } mutation) ValidateCatalogTarget(mutation);
             return;
         }
-        if (statement is CreateTableSyntax or CreateTableAsSyntax or CreateViewSyntax or CreateSequenceSyntax or CreateTypeSyntax or CreateEnumSyntax) return;
+        if (statement is CreateTableSyntax or CreateTableAsSyntax or CreateViewSyntax or CreateSequenceSyntax or CreateTypeSyntax or CreateEnumSyntax or CreateDomainSyntax) return;
         if (DomainExecution.Target(statement) is { } target && CatalogRelations.IsCatalogName(target))
             throw new SqlException(SqlStates.WrongObjectType, "catalog relation is read-only");
     }
@@ -91,6 +91,8 @@ internal static partial class StatementExecution
             case DropTypeSyntax drop: return DropTypes(pending, drop);
             case CreateEnumSyntax create: return CreateEnum(pending, create);
             case AlterEnumSyntax alter: return AlterEnum(pending, alter);
+            case CreateDomainSyntax create: return CreateDomain(pending, create, meter);
+            case AlterDomainSyntax alter: return await AlterDomain(database, pending, alter, meter, cancellationToken).ConfigureAwait(false);
             case CreateTableAsSyntax create: return await CreateTableAs(database, pending, create, meter, cancellationToken, context?.PreparedQuery).ConfigureAwait(false);
             case CreateTableSyntax create: return CreateTable(pending, create, meter);
             case CreateIndexSyntax index: return await CreateIndex(database, pending, index, meter, cancellationToken).ConfigureAwait(false);
@@ -440,7 +442,7 @@ internal static partial class StatementExecution
         var value = Resolve.Cast(await Evaluate.ExprAsync(resolved, meter, row: row).ConfigureAwait(false), type.Type);
         if (!value.IsNull && type.Type == SqlType.Text && type.Length is { } length && value.AsText().EnumerateRunes().Skip(length).Any(rune => rune.Value != 32))
             throw new SqlException(SqlStates.StringDataRightTruncation, "value exceeds varchar length");
-        return Resolve.ApplyModifier(value, type);
+        return DomainPlan.Apply(type, Resolve.ApplyModifier(value, type), meter, catalog);
     }
     private static SqlValue Assign(Expression expression, TypeSpec type, BoundColumn[] columns, SqlValue[] row, Meter meter, Catalog catalog)
     {
@@ -451,7 +453,7 @@ internal static partial class StatementExecution
         var value = Resolve.Cast(Evaluate.Expr(resolved, meter, row: row), type.Type);
         if (!value.IsNull && type.Type == SqlType.Text && type.Length is { } length && value.AsText().EnumerateRunes().Skip(length).Any(rune => rune.Value != 32))
             throw new SqlException(SqlStates.StringDataRightTruncation, "value exceeds varchar length");
-        return Resolve.ApplyModifier(value, type);
+        return DomainPlan.Apply(type, Resolve.ApplyModifier(value, type), meter, catalog);
     }
     private static void Validate(CatalogTable table, SqlValue[] row, Meter meter, Catalog catalog)
     {

@@ -9,7 +9,7 @@ internal static partial class Resolve
         Window = expression.Window is null ? null : BindTypes(expression.Window, catalog, context),
 
         Query = expression.Query is null ? null : BindTypes(expression.Query, catalog, context),
-        Type = expression.Op == "cast" ? SqlTypes.ParseSpec(expression.Text, catalog.NamedType) : expression.Type,
+        Type = expression.Op == "cast" ? catalog.CastType(expression.Text, context) : expression.Type,
         Args = expression.Args.Select(arg => BindTypes(arg, catalog, context)).ToArray(),
         Predicate = expression.Predicate is null ? null : BindTypes(expression.Predicate, catalog, context)
     };

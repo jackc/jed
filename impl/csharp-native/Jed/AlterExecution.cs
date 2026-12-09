@@ -15,12 +15,12 @@ internal static partial class StatementExecution
                 tokens[i] = new(TokenKind.QuotedName, after);
         return string.Join(' ', tokens.Select(Parser.RenderToken));
     }
-    private static SqlValue GeneratedValue(CatalogColumn column, Resolved expression, SqlValue[] row, Meter meter)
+    private static SqlValue GeneratedValue(CatalogColumn column, Resolved expression, SqlValue[] row, Meter meter, Catalog catalog)
     {
         var value = Resolve.Cast(Evaluate.Expr(expression, meter, row: row), column.Type.Type);
         if (!value.IsNull && column.Type.Type == SqlType.Text && column.Type.Length is { } length && value.AsText().EnumerateRunes().Skip(length).Any(rune => rune.Value != 32))
             throw new SqlException(SqlStates.StringDataRightTruncation, "value exceeds varchar length");
-        return Resolve.ApplyModifier(value, column.Type);
+        return DomainPlan.Apply(column.Type, Resolve.ApplyModifier(value, column.Type), meter, catalog);
     }
     private static async ValueTask<StatementResult> AlterFrame(Database database, PendingDatabase pending, AlterTableSyntax[] actions, Meter meter, CancellationToken token)
     {
@@ -199,7 +199,7 @@ internal static partial class StatementExecution
                     if (columns.Any(column => column.Generated is { } text && ExpressionUses(text, columns[ordinal].Name)))
                         throw new SqlException(SqlStates.FeatureNotSupported, "cannot alter type of a column used by a generated column");
                     retypedColumns.Add(columns[ordinal].Name);
-                    var type = SqlTypes.ParseSpec(action.Name!, pending.Catalog.NamedType);
+                    var type = pending.Catalog.ParseType(action.Name!);
                     if (columns[ordinal].Identity)
                     {
                         if (!type.Type.IsInteger()) throw new SqlException(SqlStates.InvalidParameterValue, "identity column type must be integer");
@@ -367,12 +367,12 @@ internal static partial class StatementExecution
                 var row = original.DecodeRow(await source.MaterializeRecordAsync(record, token).ConfigureAwait(false));
                 foreach (var step in rowSteps)
                 {
-                    if (step.Operation == "add") row = [.. row, step.Expression is { } generation ? GeneratedValue(step.Added!, generation, row, meter) : DefaultValue(step.Added!, meter, pending.Catalog)];
+                    if (step.Operation == "add") row = [.. row, step.Expression is { } generation ? GeneratedValue(step.Added!, generation, row, meter, pending.Catalog) : DefaultValue(step.Added!, meter, pending.Catalog)];
                     else if (step.Operation == "drop") row = row.Where((_, ordinal) => ordinal != step.Ordinal).ToArray();
                     else
                     {
                         var value = step.Expression is { } expression ? Evaluate.Expr(expression, meter, row: row) : row[step.Ordinal];
-                        row[step.Ordinal] = Resolve.ApplyModifier(Resolve.Cast(value, step.Type!.Type), step.Type);
+                        row[step.Ordinal] = DomainPlan.Apply(step.Type!, Resolve.ApplyModifier(Resolve.Cast(value, step.Type!.Type), step.Type), meter, pending.Catalog);
                     }
                 }
                 Validate(table with { Checks = checks }, row, meter, pending.Catalog); candidateRows.Add(row);

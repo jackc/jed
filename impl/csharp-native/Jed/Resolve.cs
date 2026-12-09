@@ -243,54 +243,9 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             case "name": throw new SqlException(SqlStates.UndefinedColumn, $"column does not exist: {expression.Text}");
             case "cast":
             {
-                var targetSpec = expression.Type ?? SqlTypes.ParseSpec(expression.Text);
-                var target = targetSpec.Type;
-                var source = expression.Args[0];
-                if (source.Op == "null" && target.Kind is SqlKind.Text or SqlKind.Array or SqlKind.Composite or SqlKind.Range) return Constant(SqlValue.Null(target));
-                if (source.Op == "text" && target == SqlType.Date && TemporalText.IsClockDate(source.Text)) return new("stable_date", target, default, [Constant(SqlValue.Text(source.Text))]);
-                if (source.Op == "text" && target == SqlType.Interval) return Constant(SqlValue.Interval(IntervalInput.Parse(source.Text, targetSpec.IntervalFields, targetSpec.Precision)));
-                if (source.Op == "text" && target.Kind == SqlKind.Composite)
-                    return new("cast", target, default, [LiteralConstant(source.Text, target, expression.Context, targetSpec)], Target: targetSpec);
-                if (source.Op == "text") return LiteralConstant(source.Text, target, expression.Context, targetSpec);
-                // composite.md §8: an explicit ROW(…) → composite cast casts each field explicitly to
-                // its declared type; the record itself takes the target type with no outer cast node.
-                if (source.Op == "row" && target.Kind == SqlKind.Composite)
-                {
-                    if (source.Args.Length != target.Fields.Count) throw new SqlException(SqlStates.CannotCoerce, "record field count mismatch");
-                    var fields = source.Args.Select((argument, index) =>
-                    {
-                        var field = target.Fields[index];
-                        Resolved value;
-                        try { value = Expr(new Expression("cast", "", [argument], Type: new TypeSpec(field.Type, field.Precision, field.Scale, field.Length, field.IntervalFields), Context: argument.Context ?? source.Context)); }
-                        catch (SqlException error) when (error.SqlState == SqlStates.DatatypeMismatch && argument.Op is "row" or "array")
-                        { throw new SqlException(SqlStates.CannotCoerce, "record field type mismatch"); }
-                        if (argument.Op is "row" or "array" && value.Op == "cast" && !CanCast(value.Args[0].Type, field.Type))
-                            throw new SqlException(SqlStates.CannotCoerce, "record field type mismatch");
-                        return value;
-                    }).ToArray();
-                    return new("row", target, default, fields);
-                }
-                if (source.Op is "row" or "array")
-                {
-                    if (source.Op == "array" && source.Args.Length != 0 && target.Kind == SqlKind.Array)
-                    {
-                        var inferred = Expr(source);
-                        if (inferred.Type == target) return inferred;
-                    }
-                    var constructed = source.Op == "array" && source.Args.Length != 0 && target.Kind == SqlKind.Array && target.Element == SqlType.Text ? Expr(source) : CollationRules.Derive(OpenExpression.Resolve(source, target, explicitCast: true));
-                    return new("cast", target, default, [constructed], Target: targetSpec);
-                }
-                var inner = Expr(source, source.Op == "parameter" ? target : target == SqlType.Boolean ? SqlType.I32 : target.IsFloat() && source.Op is "integer" or "decimal" ? target : SqlType.Unknown);
-                if (target.Kind is SqlKind.Range or SqlKind.Array && inner.Type == target) return inner;
-                // A parameter cast to a non-numeric scalar declares its type and is then the identity.
-                if (source.Op == "parameter" && inner.Type == target && target.Kind is SqlKind.Bytea or SqlKind.Uuid or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval && targetSpec.Precision is null && targetSpec.Scale is null && targetSpec.Length is null && targetSpec.IntervalFields == 0) return inner;
-                if (!CanCast(inner.Type, target)) throw new SqlException(
-                    inner.Type.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath or SqlKind.Enum || target.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath or SqlKind.Enum
-                        ? SqlStates.CannotCoerce : SqlStates.DatatypeMismatch, $"cannot cast {inner.Type.Name()} to {target.Name()}");
-                // Text identity is folded; numeric casts remain runtime nodes even
-                // for constants, preserving overflow timing and exact costs.
-                if (target == SqlType.Text && inner.Type == SqlType.Text && targetSpec.Length is null) return inner;
-                return new("cast", target, default, [inner], Target: targetSpec);
+                var castTarget = expression.Type ?? SqlTypes.ParseSpec(expression.Text);
+                var castResult = CastExpression(expression);
+                return castTarget.Plan is null ? castResult : new("domain", castResult.Type, default, [castResult], castTarget.Domain is null ? "" : "labeled", Target: castTarget);
             }
             case "call": case "call_distinct":
                 if (AggregateResolve.IsAggregate(expression)) throw new SqlException(SqlStates.GroupingError, "aggregate outside grouping context");
@@ -389,6 +344,57 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
 
     // types.md §5: a common type a bare string literal is read as at a common-type site.
     internal static bool AdaptsBareLiteral(SqlType type) => type.Kind is not SqlKind.Text && (ReadsStringLiteral(type) || type.Kind == SqlKind.Enum);
+    private static Resolved CastExpression(Expression expression)
+        {
+            var targetSpec = expression.Type ?? SqlTypes.ParseSpec(expression.Text);
+            var target = targetSpec.Type;
+            var source = expression.Args[0];
+            if (source.Op == "null" && target.Kind is SqlKind.Text or SqlKind.Array or SqlKind.Composite or SqlKind.Range) return Constant(SqlValue.Null(target));
+            if (source.Op == "text" && target == SqlType.Date && TemporalText.IsClockDate(source.Text)) return new("stable_date", target, default, [Constant(SqlValue.Text(source.Text))]);
+            if (source.Op == "text" && target == SqlType.Interval) return Constant(SqlValue.Interval(IntervalInput.Parse(source.Text, targetSpec.IntervalFields, targetSpec.Precision)));
+            if (source.Op == "text" && target.Kind == SqlKind.Composite)
+                return new("cast", target, default, [LiteralConstant(source.Text, target, expression.Context, targetSpec)], Target: targetSpec);
+            if (source.Op == "text") return LiteralConstant(source.Text, target, expression.Context, targetSpec);
+            // composite.md §8: an explicit ROW(…) → composite cast casts each field explicitly to
+            // its declared type; the record itself takes the target type with no outer cast node.
+            if (source.Op == "row" && target.Kind == SqlKind.Composite)
+            {
+                if (source.Args.Length != target.Fields.Count) throw new SqlException(SqlStates.CannotCoerce, "record field count mismatch");
+                var fields = source.Args.Select((argument, index) =>
+                {
+                    var field = target.Fields[index];
+                    Resolved value;
+                    try { value = Expr(new Expression("cast", "", [argument], Type: new TypeSpec(field.Type, field.Precision, field.Scale, field.Length, field.IntervalFields), Context: argument.Context ?? source.Context)); }
+                    catch (SqlException error) when (error.SqlState == SqlStates.DatatypeMismatch && argument.Op is "row" or "array")
+                    { throw new SqlException(SqlStates.CannotCoerce, "record field type mismatch"); }
+                    if (argument.Op is "row" or "array" && value.Op == "cast" && !CanCast(value.Args[0].Type, field.Type))
+                        throw new SqlException(SqlStates.CannotCoerce, "record field type mismatch");
+                    return value;
+                }).ToArray();
+                return new("row", target, default, fields);
+            }
+            if (source.Op is "row" or "array")
+            {
+                if (source.Op == "array" && source.Args.Length != 0 && target.Kind == SqlKind.Array)
+                {
+                    var inferred = Expr(source);
+                    if (inferred.Type == target) return inferred;
+                }
+                var constructed = source.Op == "array" && source.Args.Length != 0 && target.Kind == SqlKind.Array && target.Element == SqlType.Text ? Expr(source) : CollationRules.Derive(OpenExpression.Resolve(source, target, explicitCast: true));
+                return new("cast", target, default, [constructed], Target: targetSpec);
+            }
+            var inner = Expr(source, source.Op == "parameter" ? target : target == SqlType.Boolean ? SqlType.I32 : target.IsFloat() && source.Op is "integer" or "decimal" ? target : SqlType.Unknown);
+            if (target.Kind is SqlKind.Range or SqlKind.Array && inner.Type == target) return inner;
+            // A parameter cast to a non-numeric scalar declares its type and is then the identity.
+            if (source.Op == "parameter" && inner.Type == target && target.Kind is SqlKind.Bytea or SqlKind.Uuid or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval && targetSpec.Precision is null && targetSpec.Scale is null && targetSpec.Length is null && targetSpec.IntervalFields == 0) return inner;
+            if (!CanCast(inner.Type, target)) throw new SqlException(
+                inner.Type.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath or SqlKind.Enum || target.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath or SqlKind.Enum
+                    ? SqlStates.CannotCoerce : SqlStates.DatatypeMismatch, $"cannot cast {inner.Type.Name()} to {target.Name()}");
+            // Text identity is folded; numeric casts remain runtime nodes even
+            // for constants, preserving overflow timing and exact costs.
+            if (target == SqlType.Text && inner.Type == SqlType.Text && targetSpec.Length is null) return inner;
+            return new("cast", target, default, [inner], Target: targetSpec);
+        }
     internal static bool ReadsStringLiteral(SqlType type) => type.Kind is SqlKind.Text or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Array or SqlKind.Range or SqlKind.Enum;
 
     internal static Resolved Adapt(Expression source, Resolved resolved, SqlType hint)

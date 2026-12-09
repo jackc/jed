@@ -2,7 +2,13 @@ namespace Jed;
 
 public enum SqlKind { Unknown, I16, I32, I64, Boolean, Text, Decimal, Bytea, Uuid, Timestamp, Timestamptz, Interval, F32, F64, Date, Json, Jsonb, Jsonpath, Array, Range, Composite, Bpchar, Time, Enum }
 
-public sealed record SqlField(string Name, SqlType Type, bool NotNull = false, int? Precision = null, int? Scale = null, int? Length = null, byte IntervalFields = 0);
+public sealed record SqlField(string Name, SqlType Type, bool NotNull = false, int? Precision = null, int? Scale = null, int? Length = null, byte IntervalFields = 0)
+{
+    // domain.md §2: a field declared with a domain records its use; its type is the erased base.
+    internal DomainUse? Domain { get; init; }
+}
+// domain.md §2: a declaration site's domain use — Direct(d) for `d`, Element(d) for `d[]`.
+internal sealed record DomainUse(string Name, bool Element);
 
 /// <summary>A resolved SQL type; recursive types retain their element or catalog identity.</summary>
 public sealed record SqlType
@@ -76,7 +82,12 @@ public sealed record SqlType
 
 internal sealed record ScalarFact(SqlType Type, string Name, string Family, long Min, long Max, int Rank, string[] Aliases);
 internal sealed record RangeFact(string Name, SqlType Element, string[] Aliases, bool Discrete);
-internal sealed record TypeSpec(SqlType Type, int? Precision = null, int? Scale = null, int? Length = null, byte IntervalFields = 0);
+internal sealed record TypeSpec(SqlType Type, int? Precision = null, int? Scale = null, int? Length = null, byte IntervalFields = 0)
+{
+    internal DomainUse? Domain { get; init; }
+    // A cast target's compiled domain check plan (domain.md §3), bound with the catalog.
+    internal DomainPlan? Plan { get; init; }
+}
 
 public static class SqlTypes
 {
@@ -101,8 +112,8 @@ public static class SqlTypes
     internal static bool IsInteger(this SqlType type) => type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64;
     internal static bool IsFloat(this SqlType type) => type.Kind is SqlKind.F32 or SqlKind.F64;
     internal static bool IsNumeric(this SqlType type) => type.IsInteger() || type.IsFloat() || type == SqlType.Decimal;
-    internal static SqlType Parse(string name, Func<string, SqlType?>? namedType = null) => ParseSpec(name, namedType).Type;
-    internal static TypeSpec ParseSpec(string name, Func<string, SqlType?>? namedType = null)
+    internal static SqlType Parse(string name, Func<string, SqlType?>? namedType = null, Func<string, TypeSpec?>? domain = null) => ParseSpec(name, namedType, domain).Type;
+    internal static TypeSpec ParseSpec(string name, Func<string, SqlType?>? namedType = null, Func<string, TypeSpec?>? domain = null)
     {
         if (name == "interval" || name.StartsWith("interval ", StringComparison.Ordinal) || name.StartsWith("interval(", StringComparison.Ordinal))
         {
@@ -130,8 +141,16 @@ public static class SqlTypes
         }
         if (name.EndsWith("[]", StringComparison.Ordinal))
         {
+            var elementName = name[..^2];
+            var elementOpen = elementName.IndexOf('(');
+            if (domain?.Invoke(elementOpen < 0 ? elementName : elementName[..elementOpen]) is { } elementDomain)
+            {
+                if (elementOpen >= 0) throw Errors.Syntax($"type modifier is not allowed for type \"{elementName[..elementOpen]}\"");
+                if (elementDomain.Type.Kind == SqlKind.Array) throw Errors.Unsupported("array of a domain over an array");
+                return new(SqlType.Array(elementDomain.Type)) { Domain = new(elementName, true) };
+            }
             if (name.Contains('(')) throw Errors.Unsupported("type modifier on array");
-            return new(SqlType.Array(Parse(name[..^2], namedType)));
+            return new(SqlType.Array(Parse(name[..^2], namedType, domain)));
         }
         var open = name.IndexOf('(');
         var baseName = open < 0 ? name : name[..open];
@@ -144,6 +163,11 @@ public static class SqlTypes
         var fact = ScalarCatalog.Facts.FirstOrDefault(f => f.Aliases.Contains(baseName, StringComparer.Ordinal));
         if (fact is null)
         {
+            if (domain?.Invoke(baseName) is { } domainBase)
+            {
+                if (open >= 0) throw Errors.Syntax($"type modifier is not allowed for type \"{baseName}\"");
+                return domainBase with { Domain = new(baseName, false), Plan = null };
+            }
             var composite = namedType?.Invoke(baseName);
             if (composite is null) throw new SqlException(SqlStates.UndefinedObject, $"type does not exist: {baseName}");
             if (open >= 0) throw composite.Kind == SqlKind.Enum ? Errors.Unsupported("type modifier on an enum") : Errors.Syntax("composite type does not take a modifier");

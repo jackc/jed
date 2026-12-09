@@ -29,11 +29,12 @@ internal sealed partial class Parser
         {
             if (Eat("view")) return DropView();
             if (Eat("sequence")) return DropSequence();
-            if (Eat("type"))
+            var dropDomain = Eat("domain");
+            if (dropDomain || Eat("type"))
             {
                 var optional = Is("if") && Peek().Text == "exists" && Eat("if"); if (optional) Expect("exists"); var name = QualifiedName();
                 var more = new List<string>(); while (Eat(",")) more.Add(QualifiedName());
-                var cascade = Eat("cascade"); if (!cascade) Eat("restrict"); return new DropTypeSyntax(name, optional, cascade) { More = more.Count == 0 ? null : more.ToArray() };
+                var cascade = Eat("cascade"); if (!cascade) Eat("restrict"); return new DropTypeSyntax(name, optional, cascade) { More = more.Count == 0 ? null : more.ToArray(), Domain = dropDomain };
             }
             if (Eat("index"))
             {

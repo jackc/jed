@@ -66,7 +66,7 @@ internal static class CatalogValidation
                     case 2:
                         if (!sequences.ContainsKey(dependency.Name) && !(catalog.TypeParent?.Sequences ?? []).Any(sequence => sequence.Name == dependency.Name)) throw StorageFormat.Corrupt("missing view sequence dependency"); break;
                     case 3:
-                        if (!types.ContainsKey(dependency.Name)) throw StorageFormat.Corrupt("missing view type dependency"); break;
+                        if (!types.ContainsKey(dependency.Name) && !catalog.HasTypeName(dependency.Name) && catalog.TypeParent?.HasTypeName(dependency.Name) != true) throw StorageFormat.Corrupt("missing view type dependency"); break;
                     default: throw StorageFormat.Corrupt("invalid view dependency kind");
                 }
             }

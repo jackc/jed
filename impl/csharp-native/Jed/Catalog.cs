@@ -106,7 +106,21 @@ internal sealed partial record Catalog(CatalogTable[] Tables, CatalogComposite[]
     // enum.md §4: enum types (catalog group 8), each its current label table.
     internal EnumDefinition[]? Enums { get; init; }
     internal EnumDefinition? FindEnum(string name) => (Enums ?? []).FirstOrDefault(item => item.Name == name) ?? TypeParent?.FindEnum(name);
-    internal bool HasTypeName(string name) => (Types ?? []).Any(type => type.Name == name) || (Enums ?? []).Any(item => item.Name == name);
+    internal bool HasTypeName(string name) => (Types ?? []).Any(type => type.Name == name) || (Enums ?? []).Any(item => item.Name == name) || (Domains ?? []).Any(item => item.Name == name);
+    // domain.md: domains (catalog group 9).
+    internal CatalogDomain[]? Domains { get; init; }
+    internal bool AnyDomains => Domains is { Length: > 0 } || TypeParent?.AnyDomains == true;
+    internal CatalogDomain? FindDomain(string name) => (Domains ?? []).FirstOrDefault(item => item.Name == name) ?? TypeParent?.FindDomain(name);
+    // A domain name read as its erased base spec (no use recorded); null for any other name.
+    internal TypeSpec? DomainSpec(string name) => FindDomain(name) is { } domain ? domain.Base with { Domain = null, Plan = null } : null;
+    internal TypeSpec ParseType(string text) => SqlTypes.ParseSpec(text, NamedType, name => DomainSpec(name) ??
+        (AttachedMain?.FindDomain(name) is not null ? throw Errors.Unsupported("a domain in an attached database") : null));
+    // A cast target: its spec plus the compiled domain check plan (domain.md §3, §4.6).
+    internal TypeSpec CastType(string text, TemporalContext? context)
+    {
+        var spec = ParseType(text);
+        return AnyDomains && DomainPlan.For(spec, this, context) is { } plan ? spec with { Plan = plan } : spec;
+    }
 
     internal SqlType? NamedType(string name)
     {
@@ -114,12 +128,15 @@ internal sealed partial record Catalog(CatalogTable[] Tables, CatalogComposite[]
         var composite = (Types ?? []).FirstOrDefault(type => type.Name == name);
         if (composite is null) return TypeParent?.NamedType(name);
         return SqlType.Composite(name, composite.Fields.Select(field => new SqlField(field.Name, field.Type.Type, field.NotNull,
-            field.Type.Precision, field.Type.Scale, field.Type.Length, field.IntervalFields)));
+            field.Type.Precision, field.Type.Scale, field.Type.Length, field.IntervalFields) { Domain = field.Type.Domain }));
     }
     internal Catalog BindTypes()
     {
         var definitions = (Types ?? []).ToDictionary(type => type.Name, StringComparer.Ordinal);
+        var domains = (Domains ?? []).ToDictionary(domain => domain.Name, StringComparer.Ordinal);
         var resolved = new Dictionary<string, SqlType>(StringComparer.Ordinal);
+        var erased = new Dictionary<string, TypeSpec>(StringComparer.Ordinal);
+        var erasing = new HashSet<string>(StringComparer.Ordinal);
         SqlType Bind(SqlType type, int depth)
         {
             if (depth > 128) throw StorageFormat.Corrupt("composite dependency nesting limit");
@@ -128,16 +145,47 @@ internal sealed partial record Catalog(CatalogTable[] Tables, CatalogComposite[]
             if (type.Kind != SqlKind.Composite) return type;
             var name = type.Identity!;
             if (resolved.TryGetValue(name, out var existing)) return existing;
-            if (!definitions.TryGetValue(name, out var definition)) throw StorageFormat.Corrupt("missing composite type");
-            var result = SqlType.Composite(name, definition.Fields.Select(field => new SqlField(field.Name, Bind(field.Type.Type, depth + 1), field.NotNull,
-                field.Type.Precision, field.Type.Scale, field.Type.Length, field.IntervalFields)));
+            if (!definitions.TryGetValue(name, out var definition))
+            {
+                if (name != "record" && TypeParent?.NamedType(name) is { Kind: SqlKind.Composite } inherited) return inherited;
+                throw StorageFormat.Corrupt("missing composite type");
+            }
+            var result = SqlType.Composite(name, definition.Fields.Select(field =>
+            {
+                var spec = BindSpec(field.Type, depth + 1);
+                return new SqlField(field.Name, spec.Type, field.NotNull, spec.Precision, spec.Scale, spec.Length, field.IntervalFields) { Domain = spec.Domain };
+            }));
             resolved.Add(name, result); return result;
         }
+        // domain.md §7: a domain's erased base, following code-22 references (a cycle or dangling name is corrupt).
+        TypeSpec Erase(string name, int depth)
+        {
+            if (erased.TryGetValue(name, out var done)) return done;
+            if (!domains.TryGetValue(name, out var domain))
+            {
+                if (TypeParent?.DomainSpec(name) is { } inherited) return inherited;
+                throw StorageFormat.Corrupt("missing domain");
+            }
+            if (!erasing.Add(name)) throw StorageFormat.Corrupt("domain base cycle");
+            var result = BindSpec(domain.Base, depth + 1) with { Domain = null };
+            erasing.Remove(name); erased[name] = result; return result;
+        }
+        TypeSpec BindSpec(TypeSpec spec, int depth)
+        {
+            if (depth > 128) throw StorageFormat.Corrupt("composite dependency nesting limit");
+            if (spec.Domain is not { } use) return spec with { Type = Bind(spec.Type, depth) };
+            var baseSpec = Erase(use.Name, depth);
+            if (!use.Element) return baseSpec with { Domain = use };
+            if (baseSpec.Type.Kind == SqlKind.Array) throw StorageFormat.Corrupt("array of a domain over an array");
+            return new TypeSpec(SqlType.Array(baseSpec.Type)) { Domain = use };
+        }
+        foreach (var name in domains.Keys) _ = Erase(name, 0);
         foreach (var name in definitions.Keys) _ = Bind(SqlType.Composite(name), 0);
         return this with
         {
-            Types = (Types ?? []).Select(type => type with { Fields = type.Fields.Select(field => field with { Type = field.Type with { Type = Bind(field.Type.Type, 0) } }).ToArray() }).ToArray(),
-            Tables = Tables.Select(table => table with { Columns = table.Columns.Select(column => column with { Type = column.Type with { Type = Bind(column.Type.Type, 0) } }).ToArray() }).ToArray()
+            Domains = Domains is null ? null : Domains.Select(domain => domain with { Base = BindSpec(domain.Base, 0) }).ToArray(),
+            Types = (Types ?? []).Select(type => type with { Fields = type.Fields.Select(field => field with { Type = BindSpec(field.Type, 0) }).ToArray() }).ToArray(),
+            Tables = Tables.Select(table => table with { Columns = table.Columns.Select(column => column with { Type = BindSpec(column.Type, 0) }).ToArray() }).ToArray()
         };
     }
 
@@ -149,7 +197,7 @@ internal sealed partial record Catalog(CatalogTable[] Tables, CatalogComposite[]
         var builder = CatalogTree.Parse(entries, meta, pager.Encrypted);
         var catalog = new Catalog(builder.Tables.ToArray(), builder.Types.ToArray(),
             builder.Sequences.ToArray(), builder.Collations.ToArray(), builder.Statistics.ToArray(), builder.Views.ToArray())
-        { TreeShape = shape, TreeEntries = entries, Enums = builder.Enums.ToArray() };
+        { TreeShape = shape, TreeEntries = entries, Enums = builder.Enums.ToArray(), Domains = builder.Domains.Count == 0 ? null : builder.Domains.ToArray() };
         catalog.Validate();
         try { return catalog.BindTypes(); }
         catch (SqlException error) when (error.SqlState == SqlStates.ProgramLimitExceeded) { throw StorageFormat.Corrupt("composite nesting exceeds format limit"); }

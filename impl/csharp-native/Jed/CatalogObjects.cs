@@ -2,6 +2,10 @@ namespace Jed;
 
 internal sealed record CatalogField(string Name, TypeSpec Type, bool NotNull = false, byte IntervalFields = 0);
 internal sealed record CatalogComposite(string Name, CatalogField[] Fields);
+// domain.md §7: a domain entry (catalog group 9). Base is the erased base spec with
+// its own domain use (Direct for a domain over a domain, Element for one over d[]).
+internal sealed record CatalogDomain(string Name, TypeSpec Base, string? NotNullName, string? Default, string? Collation, CatalogDomainCheck[] Checks);
+internal sealed record CatalogDomainCheck(string Name, string Expression, bool NotValid);
 internal sealed record CatalogSequence(string Name, long Increment, long Minimum, long Maximum, long Start, long Cache,
     long LastValue, bool Cycle = false, bool IsCalled = false, string? OwnerTable = null, int OwnerColumn = 0);
 internal sealed record CatalogCollation(string Name, string UnicodeVersion, string CldrVersion, string Description, bool IsDefault = false);
@@ -23,6 +27,7 @@ internal sealed class CatalogBuilder
     internal readonly List<CatalogStatistic> Statistics = [];
     internal readonly List<CatalogView> Views = [];
     internal readonly List<EnumDefinition> Enums = [];
+    internal readonly List<CatalogDomain> Domains = [];
 }
 
 // v56 catalog entries are (key, body) records of the catalog tree. A body is
@@ -43,7 +48,7 @@ internal static class CatalogObjectCodec
                 {
                     var field = CatalogTableCodec.Name(ref reader); if (!names.Add(field)) throw StorageFormat.Corrupt("duplicate composite field");
                     var code = reader.Byte(); TypeSpec? type = null; byte interval = 0;
-                    if (code is 14 or 15 or 17 or 21) type = CatalogTableCodec.ReadType(ref reader, code, out interval);
+                    if (CatalogTableCodec.Structural(code)) type = CatalogTableCodec.ReadType(ref reader, code, out interval);
                     var flags = reader.Byte(); if ((flags & ~1) != 0) throw StorageFormat.Corrupt("invalid composite field flags");
                     type ??= CatalogTableCodec.ReadType(ref reader, code, out interval);
                     fields[i] = new(field, type, (flags & 1) != 0, interval);
@@ -108,6 +113,25 @@ internal static class CatalogObjectCodec
                 }
                 builder.Enums.Add(new(name, labels)); break;
             }
+            case 9:
+            {
+                var code = reader.Byte();
+                var baseSpec = CatalogTableCodec.ReadType(ref reader, code, out var interval);
+                if (interval != 0) baseSpec = baseSpec with { IntervalFields = interval };
+                var flags = reader.Byte(); if ((flags & ~7) != 0) throw StorageFormat.Corrupt("invalid domain flags");
+                var notNull = (flags & 1) != 0 ? reader.String() : null;
+                var defaultText = (flags & 2) != 0 ? reader.String() : null;
+                var collation = (flags & 4) != 0 ? reader.String() : null;
+                var checks = new CatalogDomainCheck[reader.U16()];
+                for (var i = 0; i < checks.Length; i++)
+                {
+                    var checkName = reader.String(); var checkFlags = reader.Byte(); if ((checkFlags & ~1) != 0) throw StorageFormat.Corrupt("invalid domain check flags");
+                    checks[i] = new(checkName, reader.String(), (checkFlags & 1) != 0);
+                    if (i > 0 && Utf8NameComparer.Instance.Compare(checks[i - 1].Name, checkName) >= 0) throw StorageFormat.Corrupt("domain checks out of order");
+                    if (checkName == notNull) throw StorageFormat.Corrupt("domain constraint name collision");
+                }
+                builder.Domains.Add(new(name, baseSpec, notNull, defaultText, collation, checks)); break;
+            }
             default: throw StorageFormat.Corrupt("unknown catalog entry group");
         }
         reader.Finish();
@@ -121,10 +145,10 @@ internal static class CatalogObjectCodec
             var writer = new WireWriter(); CatalogTableCodec.Count(writer, composite.Fields.Length);
             foreach (var field in composite.Fields)
             {
-                writer.String(field.Name); var code = StoredValues.TypeCode(field.Type.Type); writer.Byte(code);
-                if (code is 14 or 15 or 17 or 21) CatalogTableCodec.WriteType(writer, field.Type, field.IntervalFields);
+                writer.String(field.Name); var code = CatalogTableCodec.SpecCode(field.Type); writer.Byte(code);
+                if (CatalogTableCodec.Structural(code)) CatalogTableCodec.WriteType(writer, field.Type, field.IntervalFields);
                 writer.Byte(field.NotNull ? (byte)1 : (byte)0);
-                if (code is not (14 or 15 or 17 or 21)) CatalogTableCodec.WriteType(writer, field.Type, field.IntervalFields);
+                if (!CatalogTableCodec.Structural(code)) CatalogTableCodec.WriteType(writer, field.Type, field.IntervalFields);
             }
             entries.Add(new(CatalogTree.Key(1, composite.Name), writer.ToArray()));
         }
@@ -176,6 +200,19 @@ internal static class CatalogObjectCodec
                 writer.Byte((byte)bytes.Length); writer.Bytes(bytes); writer.Byte((byte)label.Key.Length); writer.Bytes(label.Key);
             }
             entries.Add(new(CatalogTree.Key(8, definition.Name), writer.ToArray()));
+        }
+        foreach (var domain in catalog.Domains ?? [])
+        {
+            var writer = new WireWriter(); writer.Byte(CatalogTableCodec.SpecCode(domain.Base));
+            CatalogTableCodec.WriteType(writer, domain.Base, domain.Base.IntervalFields);
+            writer.Byte((byte)((domain.NotNullName is not null ? 1 : 0) | (domain.Default is not null ? 2 : 0) | (domain.Collation is not null ? 4 : 0)));
+            if (domain.NotNullName is { } notNull) writer.String(notNull);
+            if (domain.Default is { } defaultText) writer.String(defaultText);
+            if (domain.Collation is { } collation) writer.String(collation);
+            CatalogTableCodec.Count(writer, domain.Checks.Length);
+            foreach (var check in domain.Checks.OrderBy(check => check.Name, Utf8NameComparer.Instance))
+            { writer.String(check.Name); writer.Byte(check.NotValid ? (byte)1 : (byte)0); writer.String(check.Expression); }
+            entries.Add(new(CatalogTree.Key(9, domain.Name), writer.ToArray()));
         }
         // Keys are unique per group (names are unique), so key order is total.
         entries.Sort(static (left, right) => left.Key.AsSpan().SequenceCompareTo(right.Key));

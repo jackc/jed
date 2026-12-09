@@ -150,7 +150,8 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                 var expressions = function.Function.Args.Select(value => Resolve.Bind(SubqueryExecution.Bind(value, frame, database, snapshot, pending, catalog, meter, cancellationToken, functionScope, cells), functionScope?.OuterColumns ?? [])).ToArray();
                 var definitions = function.Definitions?.Select(field =>
                 {
-                    var spec = SqlTypes.ParseSpec(field.TypeName, catalog.NamedType);
+                    var spec = catalog.ParseType(field.TypeName);
+                    if (spec.Domain is not null) throw Errors.Unsupported("domain in a column definition list");
                     return new SqlField(field.Name, spec.Type, Precision: spec.Precision, Scale: spec.Scale, Length: spec.Length, IntervalFields: spec.IntervalFields);
                 }).ToArray();
                 if (JsonSetFunctions.TryResolve(function.Function with { Args = expressions }, out var jsonFunction, out var jsonColumns, definitions))

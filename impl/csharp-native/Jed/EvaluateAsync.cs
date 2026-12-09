@@ -33,6 +33,7 @@ internal static partial class Evaluate
     {
         meter.Guard();
         if (expression.Op == "collate") return await ExprAsync(expression.Args[0], meter, filter, row).ConfigureAwait(false);
+        if (expression.Op == "domain") return DomainPlan.Coerce(expression, await ExprAsync(expression.Args[0], meter, row: row).ConfigureAwait(false), meter);
         if (expression.Op == "in_init") return await SubqueryExecution.InAsync(expression, meter, row).ConfigureAwait(false);
         if (expression.Op is "promote") return TemporalText.Cast(await ExprAsync(expression.Args[0], meter, row: row).ConfigureAwait(false), expression.Type, meter);
         if (expression.Op == "in_list")

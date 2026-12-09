@@ -18,7 +18,7 @@ internal sealed class DatabaseDomains
     internal DatabaseDomain Get(string name) => domains.TryGetValue(name, out var domain) ? domain :
         throw new SqlException(SqlStates.UndefinedTable, $"database is not attached: {name}");
     internal void Replace(DatabaseDomain domain) => domains[domain.Name] = domain;
-    internal Catalog BindCatalog(DatabaseDomain domain) => domain.Catalog with { Scope = this, TypeParent = domain.Name == "temp" ? Get("main").Catalog : null };
+    internal Catalog BindCatalog(DatabaseDomain domain) => domain.Catalog with { Scope = this, TypeParent = domain.Name == "temp" ? Get("main").Catalog : null, AttachedMain = domain.Name is "temp" or "main" ? null : Get("main").Catalog };
     internal DatabaseDomains Fork()
     {
         var fork = new DatabaseDomains(domains.Values.Select(domain => domain with { Pending = domain.Pending?.Fork() })) { storedDomain = storedDomain };

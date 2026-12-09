@@ -3,6 +3,9 @@ namespace Jed;
 internal sealed partial record Catalog
 {
     internal Catalog? TypeParent { get; init; }
+    // attached-databases.md §8: an attached database's catalog sees main's user-defined
+    // types only to refuse them (0A000).
+    internal Catalog? AttachedMain { get; init; }
     internal DatabaseDomains? Scope { get; init; }
     internal UnicodeData? BoundUnicode { get; init; }
     internal TimeZoneData? BoundTimeZones { get; init; }

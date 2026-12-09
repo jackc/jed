@@ -44,7 +44,7 @@ internal static partial class StatementExecution
         }
         TypeSpec? ExpressionType(Expression expression, TypeColumn[] columns)
         {
-            if (expression.Op == "cast") return expression.Type ?? SqlTypes.ParseSpec(expression.Text, catalog.NamedType);
+            if (expression.Op == "cast") return expression.Type ?? catalog.ParseType(expression.Text);
             if (expression.Op == "name")
             {
                 var dot = expression.Text.LastIndexOf('.'); var name = expression.Text[(dot + 1)..]; var label = dot < 0 ? null : expression.Text[..dot];
@@ -101,7 +101,7 @@ internal static partial class StatementExecution
                     return values.Values.Length == 0 ? [] : values.Values[0].Select((_, index) => new TypeColumn($"column{index + 1}", null,
                         Common(values.Values.Select(row => index < row.Length ? ExpressionType(row[index], []) : null)))).ToArray();
                 case FunctionRelation { Definitions: { } definitions } function:
-                    return definitions.Select(column => new TypeColumn(column.Name, function.Alias, SqlTypes.ParseSpec(column.TypeName, catalog.NamedType))).ToArray();
+                    return definitions.Select(column => new TypeColumn(column.Name, function.Alias, catalog.ParseType(column.TypeName))).ToArray();
                 case SetRelation set:
                 {
                     var left = Nested(set.Left); var right = Nested(set.Right);
