@@ -417,7 +417,8 @@ parameter' r i context typed
         Just t | tKind t == KInterval && tKind (vType v0) == KText -> castValue Nothing v0 t
         Just t | tKind t == KBytea && tKind (vType v0) == KText -> castValue Nothing v0 t
         -- a text-form value binds through the context type's input function
-        Just t | tKind (vType v0) == KText && tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KJson] && not (isNull v0) -> castValue Nothing v0 t
+        Just t | tKind (vType v0) == KText && tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KJson, KEnum] && not (isNull v0) -> castValue Nothing v0 t
+        Just t | tKind t == KEnum && isNull v0 && tKind (vType v0) `elem` [KText, KUnknown] -> pure (nullOf t)
         -- an integer or decimal value binds into a float slot (float.md §4)
         Just t | isFloat t && (isInteger (vType v0) || tKind (vType v0) == KDecimal) -> castValue Nothing v0 t
         Just t | isNull v0 && tKind (vType v0) == KUnknown -> pure (nullOf t)
@@ -1007,7 +1008,7 @@ binaryWritten r op a b filterCtx = do
             y <- resolve r b Nothing
             -- an integer parameter adopts the other side's integer type (a value outside it is 22003)
             let numericT t = isInteger t || tKind t == KDecimal
-                textInput t = tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KRange]
+                textInput t = tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KRange, KEnum]
                 adopt p other self target = isParam p && not (isParam other) && ((isInteger (exType self) && isInteger target) || (numericT (exType self) && isFloat target) || (tKind (exType self) == KText && textInput target) || tKind target `elem` [KArray, KComposite, KRange])
                 -- an anonymous record does not type a parameter (api.md §5)
                 untypable p other = isParam p && tKind (exType other) == KRecord
@@ -1392,10 +1393,11 @@ extrema :: Resolver -> String -> [Expr] -> IO Expression
 extrema r kind as = do
   args0 <- mapM (\a -> resolve r a Nothing) as
   -- bare string literals take no part in choosing the common type (types.md §5)
-  let others = [exType e | (a, e) <- zip as args0, not (isBareString a), not (isNullLit a)]
-  hint <- if any isBareString as && not (null others) then either (const Nothing) Just <$> pure (foldl (\acc t -> acc >>= \x -> common x t) (Right tUnknown) others) else pure Nothing
+  let deferrable a = isBareString a || textParam r a
+      others = [exType e | (a, e) <- zip as args0, not (deferrable a), not (isNullLit a)]
+  hint <- if any deferrable as && not (null others) then either (const Nothing) Just <$> pure (foldl (\acc t -> acc >>= \x -> common x t) (Right tUnknown) others) else pure Nothing
   args <- forM (zip as args0) $ \(a, e) -> case hint of
-    Just h | isBareString a && literalAdapts h -> resolve r a (Just h)
+    Just h | deferrable a && literalAdapts h -> resolve r a (Just h)
     _ -> pure e
   t0 <- throwR (foldl (\acc e -> acc >>= \t -> common t (exType e)) (Right tUnknown) args)
   let rt = if tKind t0 == KUnknown then tText else t0
@@ -1429,14 +1431,14 @@ conditional r input arms otherwise' context = do
   (conds, results0, rtype) <- go armTs arms context [] []
   (other0, otherT) <- capture (resolve r otherwise' rtype)
   armT <- readIORef armTs
-  rtype0 <- if isNullLit otherwise' || (isBareString otherwise' && isNothing rtype) then pure rtype else Just <$> maybe (pure (exType other0)) (\t -> throwR (common t (exType other0))) rtype
-  let deferred = [res | (_, res) <- arms, isBareString res] ++ [otherwise' | isBareString otherwise']
+  rtype0 <- if isNullLit otherwise' || (deferrable otherwise' && isNothing rtype) then pure rtype else Just <$> maybe (pure (exType other0)) (\t -> throwR (common t (exType other0))) rtype
+  let deferred = [res | (_, res) <- arms, deferrable res] ++ [otherwise' | deferrable otherwise']
   rtype' <- case rtype0 of
     Just h | not (null deferred) && not (literalAdapts h) -> Just <$> throwR (common h tText)
     Nothing | not (null deferred) -> pure (Just tText)
     _ -> pure rtype0
   let adaptLit res e = case rtype' of
-        Just h | isBareString res && literalAdapts h && exType e /= h -> resolve r res (Just h)
+        Just h | deferrable res && literalAdapts h && exType e /= h -> resolve r res (Just h)
         _ -> pure e
   results <- zipWithM adaptLit (map snd arms) results0
   other <- adaptLit otherwise' other0
@@ -1491,6 +1493,7 @@ conditional r input arms otherwise' context = do
             loop (zip conds' results')
       foldWith r e {exNode = NAdmitted "case" (maybe [] pure inp ++ concat [[c, res] | (c, res) <- zip conds' results'] ++ [other']), exSpell = Just ("(case" ++ maybe "" (\i -> " " ++ spell i) inp ++ concat [" when " ++ spell c ++ " then " ++ spell res | (c, res) <- zip conds' results'] ++ " else " ++ spell other' ++ " end)")}
   where
+    deferrable x = isBareString x || textParam r x
     capture act = do
       before <- readIORef (rTouched r)
       writeIORef (rTouched r) IS.empty
@@ -1514,7 +1517,7 @@ conditional r input arms otherwise' context = do
           if tKind (exType ie) == KF64 && tKind (exType cr) == KF32 then widenFloat r cr else pure cr
       result <- resolve r res rt
       -- a bare string literal ahead of every typed result waits for their type (types.md §5)
-      rt' <- if isNullLit res || (isBareString res && isNothing rt) then pure rt else Just <$> maybe (pure (exType result)) (\t -> throwR (common t (exType result))) rt
+      rt' <- if isNullLit res || (deferrable res && isNothing rt) then pure rt else Just <$> maybe (pure (exType result)) (\t -> throwR (common t (exType result))) rt
       pure (c, result, rt')
      modifyIORef armTs (++ [d])
      go armTs rest rt' (c : cs) (result : rs)
@@ -1560,6 +1563,13 @@ isBareString e = case e of
   Lit LString _ -> True
   _ -> False
 
+-- | A text-valued (or untyped NULL) bind parameter: at a common-type site whose other inputs
+-- choose an enum, it binds through enum_in (enum.md §2).
+textParam :: Resolver -> Expr -> Bool
+textParam r e = case e of
+  Param i | i <= length (rArgs r) -> tKind (vType (rArgs r !! (i - 1))) `elem` [KText, KUnknown]
+  _ -> False
+
 -- | A common type a bare string literal is read as (types.md §5): string-native (category U, D, T),
 -- an enum, an array or a range; numbers, boolean and text keep it text.
 literalAdapts :: SqlType -> Bool
@@ -1597,7 +1607,7 @@ callExpr r f = do
           -- bare string literals resolve after the other inputs choose the type (types.md §5)
           let loop [] t acc = pure (reverse acc, t)
               loop (a : rest) t acc
-                | isBareString a = loop rest t (Nothing : acc)
+                | isBareString a || textParam r a = loop rest t (Nothing : acc)
                 | otherwise = do
                     e <- resolve r a t
                     t' <- if isNullLit a then pure t else Just <$> maybe (pure (exType e)) (\x -> throwR (common x (exType e))) t
