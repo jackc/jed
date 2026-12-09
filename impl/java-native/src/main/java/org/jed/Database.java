@@ -439,6 +439,8 @@ public final class Database implements AutoCloseable {
                     if (target.file == null) target.committed = target.memory.compactImage();
                     else { target.file.compact(); target.committed = target.file.snapshot(); }
                 } catch (java.io.IOException failure) { throw Engine.storageError(failure); }
+                // change-notifications.md §2.3: compaction rewrites the file, not its contents; no one reports it.
+                notifier.advanced(name, target.committed.version());
             }
         } }
     }
