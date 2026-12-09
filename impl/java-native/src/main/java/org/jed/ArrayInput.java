@@ -17,7 +17,10 @@ final class ArrayInput {
         space(); List<Integer> lengths = new ArrayList<>(), lower = new ArrayList<>();
         while (take('[')) {
             if (lengths.size() >= 6) throw invalid();
-            int start = number(); expect(':'); int end = number(); expect(']');
+            // array.md §7: [u] or [l:u], no whitespace inside the brackets.
+            int start = number(), end = start;
+            if (take(':')) end = number(); else start = 1;
+            if (!take(']')) throw invalid();
             long length = (long) end - start + 1;
             if (length <= 0) throw SqlArray.shape();
             if (length > Integer.MAX_VALUE || end == Integer.MAX_VALUE) throw bounds();
@@ -73,9 +76,9 @@ final class ArrayInput {
         return !quoted && !escaped && value.equalsIgnoreCase("NULL") ? SqlValue.nullValue(element) : SqlCasts.literal(value, element, meter);
     }
     private int number() {
-        space(); int start = at; if (peek('-') || peek('+')) at++;
+        int start = at; if (peek('-') || peek('+')) at++;
         while (at < text.length() && text.charAt(at) >= '0' && text.charAt(at) <= '9') at++;
-        try { int value = Integer.parseInt(text.substring(start, at)); space(); return value; } catch (NumberFormatException e) { if (at == start || at == start + 1 && (text.charAt(start) == '-' || text.charAt(start) == '+')) throw invalid(); throw bounds(); }
+        try { return Integer.parseInt(text.substring(start, at)); } catch (NumberFormatException e) { if (at == start || at == start + 1 && (text.charAt(start) == '-' || text.charAt(start) == '+')) throw invalid(); throw bounds(); }
     }
     private boolean peek(char c) { return at < text.length() && text.charAt(at) == c; }
     private boolean take(char c) { if (!peek(c)) return false; at++; return true; }
