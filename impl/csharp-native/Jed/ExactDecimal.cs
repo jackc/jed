@@ -36,8 +36,20 @@ public sealed partial class ExactDecimal : IComparable<ExactDecimal>, IEquatable
 
     public static ExactDecimal FromInt64(long value) => FromUnscaled(value, 0);
 
+    /// <summary>The 16-byte slot's value: u × 10^−s, displayed at scale max(s, 0).</summary>
+    public static ExactDecimal FromUnscaled(Int128 value, int scale)
+    {
+        var negative = value < 0;
+        var magnitude = negative ? (UInt128)(-(value + 1)) + 1 : (UInt128)value;
+        var limbs = new List<uint>();
+        while (magnitude != 0) { limbs.Add((uint)(magnitude % DecimalMagnitude.Radix)); magnitude /= DecimalMagnitude.Radix; }
+        var coefficient = limbs.ToArray();
+        if (scale < 0) return new ExactDecimal(negative, DecimalMagnitude.Shift(coefficient, -scale), 0).CheckCap();
+        return new ExactDecimal(negative, coefficient, scale).CheckCap();
+    }
     public static ExactDecimal FromUnscaled(long value, int scale)
     {
+        if (scale < 0) return FromUnscaled((Int128)value, scale);
         var magnitude = value < 0 ? (ulong)(-(value + 1)) + 1 : (ulong)value;
         return new ExactDecimal(value < 0, DecimalMagnitude.FromUInt64(magnitude), scale).CheckCap();
     }
@@ -277,10 +289,12 @@ public sealed partial class ExactDecimal : IComparable<ExactDecimal>, IEquatable
 
     public ExactDecimal Coerce(int precision, int scale)
     {
-        if (precision < 1 || precision > MaxPrecision || scale < 0 || scale > precision)
+        if (precision < 1 || precision > MaxPrecision || scale < -MaxPrecision || scale > MaxPrecision)
             throw new SqlException(SqlStates.InvalidParameterValue, "invalid numeric precision or scale");
-        var result = Rescale(scale, true);
-        if (result.Digits - result.Scale > precision - scale) throw Overflow();
+        // decimal.md §2: round to scale s (left of the point when negative, displayed at scale 0),
+        // then require |value × 10^s| < 10^p.
+        var result = scale >= 0 ? Rescale(scale, true) : AtPlaces(scale, true);
+        if (!result.IsZero && result.Digits - result.Scale > precision - scale) throw Overflow();
         return result.CheckCap();
     }
 

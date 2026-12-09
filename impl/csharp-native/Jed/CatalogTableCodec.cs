@@ -242,8 +242,8 @@ internal static class CatalogTableCodec
         intervalFields = 0;
         if (code == 6)
         {
-            var precision = reader.U16(); var scale = reader.U16();
-            if (precision > 1000 || scale > precision || (precision == 0 && scale != 0)) throw StorageFormat.Corrupt("invalid decimal typmod");
+            var precision = reader.U16(); var scale = (short)reader.U16();
+            if (precision > 1000 || scale is < -1000 or > 1000 || (precision == 0 && scale != 0)) throw StorageFormat.Corrupt("invalid decimal typmod");
             return precision == 0 ? new(type) : new(type, precision, scale);
         }
         if (code == 4)
@@ -270,7 +270,7 @@ internal static class CatalogTableCodec
         }
         switch (spec.Type.Kind)
         {
-            case SqlKind.Decimal: Count(writer, spec.Precision ?? 0); Count(writer, spec.Scale ?? 0); break;
+            case SqlKind.Decimal: Count(writer, spec.Precision ?? 0); writer.U16(unchecked((ushort)(short)(spec.Scale ?? 0))); break;
             case SqlKind.Text: writer.U32((uint)(spec.Length ?? 0)); break;
             case SqlKind.Timestamp: case SqlKind.Timestamptz: writer.Byte((byte)(spec.Precision ?? 255)); break;
             case SqlKind.Interval: writer.Byte(intervalFields); writer.Byte((byte)(spec.Precision ?? 255)); break;

@@ -40,8 +40,34 @@ public sealed partial class ExactDecimal
     }
 
     /// <summary>Exact fixed-slot coefficient at the column scale; never silently rounds.</summary>
+    internal Int128 ToUnscaledInt128(int scale)
+    {
+        if (scale > MaxScale) throw Overflow();
+        uint[] magnitude;
+        if (scale >= 0)
+        {
+            var rescaled = Rescale(scale, false);
+            if (!rescaled.Equals(this)) throw Overflow();
+            magnitude = rescaled.coefficient;
+        }
+        else
+        {
+            var (quotient, remainder) = DecimalMagnitude.DivRem(Rescale(0, false).coefficient, DecimalMagnitude.Shift([1], -scale));
+            if (remainder.Length != 0) throw Overflow();
+            magnitude = quotient;
+        }
+        UInt128 value = 0;
+        for (var i = magnitude.Length - 1; i >= 0; i--)
+        {
+            if (value > (UInt128.MaxValue - magnitude[i]) / DecimalMagnitude.Radix) throw Overflow();
+            value = value * DecimalMagnitude.Radix + magnitude[i];
+        }
+        if (value > (UInt128)Int128.MaxValue) throw Overflow();
+        return Negative ? -(Int128)value : (Int128)value;
+    }
     internal long ToUnscaledInt64(int scale)
     {
+        if (scale < 0) return checked((long)ToUnscaledInt128(scale));
         if (scale < 0 || scale > MaxScale) throw Overflow();
         var rescaled = Rescale(scale, false);
         if (!rescaled.Equals(this)) throw Overflow();

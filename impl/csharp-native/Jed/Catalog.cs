@@ -68,7 +68,7 @@ internal sealed record CatalogTable(string Name, CatalogColumn[] Columns, int[] 
             if (fixedKey > ushort.MaxValue) fixedKey = 0;
         }
         return new(Columns.Select((column, index) => new StorageColumn(StoredValues.Width(column.Type), keyOffsets[index],
-            column.Type.Type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Decimal,
+            column.Type.Type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz || column.Type.Type.Kind == SqlKind.Decimal && StoredValues.Width(column.Type) is > 0 and <= 8,
             column.Type.Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Json,
             column.Type.Type.Kind == SqlKind.Array && column.Type.Type.Element!.IsInteger() ? StoredValues.Width(new(column.Type.Type.Element!)) : 0)).ToArray(), fixedKey);
     }

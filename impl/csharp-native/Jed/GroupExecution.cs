@@ -270,7 +270,11 @@ internal static class GroupExecution
                 break;
             case "count": break;
             case "min": case "max":
-                if (fold.Value.IsNull || (aggregate.Name == "min" ? CollationRules.Compare(value, fold.Value, aggregate.Collation, meter) < 0 : CollationRules.Compare(value, fold.Value, aggregate.Collation, meter) > 0)) fold.Value = value;
+            {
+                // cost.md "Aggregate folds": only a text/bpchar/bytea fold is metered.
+                var foldMeter = value.Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea ? meter : null;
+                if (fold.Value.IsNull || (aggregate.Name == "min" ? CollationRules.Compare(value, fold.Value, aggregate.Collation, foldMeter) < 0 : CollationRules.Compare(value, fold.Value, aggregate.Collation, foldMeter) > 0)) fold.Value = value;
+            }
                 break;
             case "bool_and": case "every":
                 fold.Value = SqlValue.Boolean((fold.Value.IsNull || fold.Value.AsBoolean()) && value.AsBoolean()); break;

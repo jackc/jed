@@ -63,8 +63,8 @@ internal static class StoredValues
         18 => SqlType.Json, 19 => SqlType.Jsonb, 20 => SqlType.Jsonpath, 23 => SqlType.Bpchar,
         _ => throw StorageFormat.Corrupt("invalid scalar type code")
     };
-    internal static int Width(TypeSpec spec) => spec.Type.Kind == SqlKind.Decimal && spec.Precision is > 0 and <= 18
-        ? spec.Precision <= 4 ? 2 : spec.Precision <= 9 ? 4 : 8 : ScalarWidth(spec.Type);
+    internal static int Width(TypeSpec spec) => spec.Type.Kind == SqlKind.Decimal && spec.Precision is > 0 and <= 38
+        ? spec.Precision <= 4 ? 2 : spec.Precision <= 9 ? 4 : spec.Precision <= 18 ? 8 : 16 : ScalarWidth(spec.Type);
     internal static int ScalarWidth(SqlType type) => type.Kind switch
     {
         SqlKind.I16 => 2, SqlKind.I32 or SqlKind.Date or SqlKind.F32 => 4,
@@ -165,6 +165,7 @@ internal static class StoredValues
         if (spec.Type == SqlType.Decimal && Width(spec) > 0)
         {
             var number = value.AsDecimal().Coerce(spec.Precision!.Value, spec.Scale!.Value);
+            if (Width(spec) == 16) return KeyEncoding.Integer128(number.ToUnscaledInt128(spec.Scale.Value));
             return KeyEncoding.Integer(number.ToUnscaledInt64(spec.Scale.Value), Width(spec));
         }
         if (spec.Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Json)
@@ -183,7 +184,7 @@ internal static class StoredValues
     internal static SqlValue FromLeafBytes(ReadOnlySpan<byte> bytes, TypeSpec spec)
     {
         if (spec.Type == SqlType.Decimal && Width(spec) > 0)
-            return SqlValue.Decimal(ExactDecimal.FromUnscaled(KeyEncoding.ReadInteger(bytes), spec.Scale!.Value));
+            return SqlValue.Decimal(bytes.Length == 16 ? ExactDecimal.FromUnscaled(KeyEncoding.ReadInteger128(bytes), spec.Scale!.Value) : ExactDecimal.FromUnscaled(KeyEncoding.ReadInteger(bytes), spec.Scale!.Value));
         if (spec.Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Json && bytes.Length > 0 && bytes[0] == 5)
             return spec.Type == SqlType.Bytea ? SqlValue.OwnedBytes(bytes[1..].ToArray()) : spec.Type == SqlType.Json ? SqlValue.StoredJson(WireReader.Utf8(bytes[1..])) : spec.Type == SqlType.Bpchar ? SqlValue.Bpchar(WireReader.Utf8(bytes[1..])) : SqlValue.Text(WireReader.Utf8(bytes[1..]));
         var reader = new WireReader(bytes);
@@ -215,6 +216,18 @@ internal static class KeyEncoding
             case 8: BinaryPrimitives.WriteUInt64BigEndian(bytes, unchecked((ulong)(value ^ long.MinValue))); break;
             default: throw new ArgumentOutOfRangeException(nameof(bytes));
         }
+    }
+    // decimal.md §6a: the 16-byte slot is the i128 two's complement, big-endian, sign bit flipped.
+    internal static byte[] Integer128(Int128 value)
+    {
+        var bytes = new byte[16];
+        BinaryPrimitives.WriteUInt128BigEndian(bytes, unchecked((UInt128)value ^ ((UInt128)1 << 127)));
+        return bytes;
+    }
+    internal static Int128 ReadInteger128(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length != 16) throw StorageFormat.Corrupt("invalid fixed integer width");
+        return unchecked((Int128)(BinaryPrimitives.ReadUInt128BigEndian(bytes) ^ ((UInt128)1 << 127)));
     }
     internal static long ReadInteger(ReadOnlySpan<byte> bytes) => bytes.Length switch
     {

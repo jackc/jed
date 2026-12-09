@@ -180,12 +180,13 @@ public static class SqlTypes
         var args = name[(open + 1)..^1].Split(',');
         var values = new int[args.Length];
         for (var i = 0; i < args.Length; i++)
-            if (!int.TryParse(args[i], System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out values[i]))
+            if (args[i].TrimStart().StartsWith('+')) throw Errors.Syntax("syntax error at or near \"+\"");
+            else if (!int.TryParse(args[i], System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out values[i]))
                 throw new SqlException(SqlStates.InvalidParameterValue, "invalid type modifier");
         if (fact.Type == SqlType.Decimal && values.Length is 1 or 2)
         {
             var precision = values[0]; var scale = values.Length == 2 ? values[1] : 0;
-            if (precision is < 1 or > 1000 || scale < 0 || scale > precision)
+            if (precision is < 1 or > 1000 || scale is < -1000 or > 1000)
                 throw new SqlException(SqlStates.InvalidParameterValue, "invalid decimal precision or scale");
             return new(fact.Type, precision, scale);
         }
