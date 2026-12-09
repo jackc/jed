@@ -2,6 +2,14 @@ namespace Jed;
 
 internal static class OpenExpression
 {
+    // array.md §1: flat ARRAY[…] elements unify by COALESCE's rule, where a float never meets an integer
+    // or decimal literal; two record elements whose fields do not unify are a 42804 element mismatch.
+    private static Resolved[] FlatUnify(Expression[] args, bool nested)
+    {
+        try { return Jed.Resolve.Unify(args, adaptFloatLiterals: nested, commonSite: true); }
+        catch (SqlException error) when (!nested && error.SqlState == SqlStates.CannotCoerce && args.Any(arg => arg.Op == "row"))
+        { throw Errors.Type("ARRAY elements do not unify"); }
+    }
     internal static Resolved Resolve(Expression expression, SqlType hint, bool explicitCast = false)
     {
         if (expression.Op == "array")
@@ -13,7 +21,7 @@ internal static class OpenExpression
                 return new("array", SqlType.Array(elementHint), default, []);
             }
             var nested = expression.Args.Any(arg => arg.Op == "array");
-            var values = elementHint == SqlType.Unknown ? Jed.Resolve.Unify(expression.Args, commonSite: true) :
+            var values = elementHint == SqlType.Unknown ? FlatUnify(expression.Args, nested) :
                 expression.Args.Select(arg => Jed.Resolve.Expr(arg, arg.Op == "array" ? hint : elementHint)).ToArray();
             nested |= values[0].Type.Kind == SqlKind.Array;
             if (nested && values.Any(value => value.Type.Kind != SqlKind.Array)) throw Errors.Type("array dimensions do not match");
