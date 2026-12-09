@@ -330,6 +330,13 @@ predSel e = case exFolded e of
       ArrCtor es | all (\x -> estLiteral x || isOuter x) es -> eqDisjunction (map estIsNull es)
       ArrUnknown -> eqDisjunction (replicate (fromIntegral defaultArrayElements) False)
       _ -> SFrac fracOpaque
+    -- an uncorrelated membership subquery before it runs: default_array_elements unknown values
+    -- (estimator.md §7)
+    NInSub _ _ arr -> case exFolded arr of
+      Just v | isNull v -> SZero
+      Just v -> eqDisjunction [isNull x | x <- arrElems (arrOf v)]
+      Nothing -> eqDisjunction (replicate (fromIntegral defaultArrayElements) False)
+    NNotInSub {} -> SNot (eqDisjunction (replicate (fromIntegral defaultArrayElements) False))
     -- x <> ALL(array): a NULL array proves no row, an empty one keeps every row
     NCall "<>all" [_, arr] -> case arrayOperand arr of
       ArrLiteral v | isNull v -> SZero
@@ -824,6 +831,7 @@ opNodes e = case exFolded e of
     NCall _ os -> 1 + sum (map opNodes os)
     NSub _ _ os -> 1 + sum (map opNodes os)
     NInSub _ s _ -> 1 + opNodes s
+    NNotInSub _ s mk -> 1 + opNodes s + opNodes mk
     NLeaf -> if exConstant e then 0 else 1
 
 -- | Hidden expression subplans attributed at the invoking node: once when uncorrelated, once per
@@ -832,6 +840,7 @@ subqueryCost :: Int64 -> Expression -> Int64
 subqueryCost inv e = case exNode e of
   NSub corr c os -> foldl satAddE (satMulE c (if corr then inv else 1)) (map (subqueryCost inv) os)
   NInSub c s _ -> satAddE c (subqueryCost inv s)
+  NNotInSub c s _ -> satAddE c (subqueryCost inv s)
   NCompare _ x y -> satAddE (subqueryCost inv x) (subqueryCost inv y)
   NAnd l r -> satAddE (subqueryCost inv l) (subqueryCost inv r)
   NOr l r -> satAddE (subqueryCost inv l) (subqueryCost inv r)

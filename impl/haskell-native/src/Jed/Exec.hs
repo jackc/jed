@@ -93,7 +93,7 @@ executeStatement pages committed tx hooksFor meter stmt args = case stmt of
     hist <- readIORef (txSeqHistory tx)
     seqs <- newIORef ((newSeqState hist) {ssReadOnly = isJust working && readOnly})
     ran <- newIORef []
-    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing [] [] Nothing False Nothing False ran False
+    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing [] [] Nothing False Nothing False ran False False
     -- the statement's account opens holding the transaction's pending writes; after it succeeds
     -- they alone must fit the budget (memory.md §7.3)
     openPending meter (snapshotPending base)

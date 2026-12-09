@@ -150,6 +150,7 @@ data QCtx = QCtx
   , qcPerRowSubqueries :: Bool -- ^ planning a derived-table body: its uncorrelated subqueries run with the body, per row, not folded first (cost.md §3)
   , qcRan :: IORef [IO ()] -- ^ the uncorrelated subqueries run so far, newest first: each entry forgets its result (a discarded lane attempt, cost.md §6.1)
   , qcShapeOnly :: Bool -- ^ analysis only: a data-modifying statement stops once its RETURNING shape is known ('ReturningShape')
+  , qcNested :: Bool -- ^ planning a body or subquery: a WITH here is a nested WITH node (cte.md §7)
   }
 
 -- | EXPLAIN ANALYZE attribution for a DML statement's own nodes (explain.md §3): the target scan,
@@ -222,7 +223,7 @@ markKeyBound ctx root = mapM_ (\arr -> registerInit ctx (\m -> () <$ exRun arr m
 bodyCtx :: QCtx -> Resolver -> IO QCtx
 bodyCtx ctx r = do
   setups <- newIORef []
-  pure (nestedCtx ctx r) {qcInits = setups}
+  pure (nestedCtx ctx r) {qcInits = setups, qcNested = True}
 
 data CteDef = CteDef
   { cdNames :: [Name]
@@ -255,7 +256,9 @@ planStatement ctx stmt = case stmt of
     _ -> planTail ctx inner ords lim off
   SWith recursive ctes body -> do
     forM_ (zip [0 :: Int ..] ctes) $ \(i, c) -> when (cteName c `elem` map cteName (take i ctes)) $ throwIO (sqlError "42712" ("WITH query name \"" ++ cteName c ++ "\" specified more than once"))
-    ctx' <- foldM (\c (i, cte) -> addCte recursive c cte (sum (map (refsInStatement (cteName cte)) (map cteBody (drop (i + 1) ctes) ++ [body])))) ctx (zip [0 :: Int ..] ctes)
+    -- inside a nested WITH node an uncorrelated subquery runs per evaluation (cost.md §3)
+    let ctxW = if qcNested ctx then ctx {qcPerRowSubqueries = True} else ctx
+    ctx' <- foldM (\c (i, cte) -> addCte recursive c cte (sum (map (refsInStatement (cteName cte)) (map cteBody (drop (i + 1) ctes) ++ [body])))) ctxW (zip [0 :: Int ..] ctes)
     p <- planStatement ctx' body
     -- a materialized buffer belongs to one execution of the owning query (a correlated nested
     -- WITH runs again per outer row)
@@ -285,7 +288,7 @@ addCte :: Bool -> QCtx -> Cte -> Int -> IO QCtx
 addCte recursive ctx cte refs
   | recursive && refsInStatement (cteName cte) (cteBody cte) > 0 = addRecursiveCte ctx cte
   | otherwise = do
-      p <- planStatement ctx (cteBody cte)
+      p <- planStatement ctx {qcNested = True} (cteBody cte)
       let names = if null (cteColumns cte) then plNames p else cteColumns cte ++ drop (length (cteColumns cte)) (plNames p)
       when (length (cteColumns cte) > length (plNames p)) $ throwIO (sqlError "42P10" ("WITH query \"" ++ cteName cte ++ "\" has " ++ show (length (plNames p)) ++ " columns available but " ++ show (length (cteColumns cte)) ++ " columns specified"))
       when (isJust (cteSearch cte) || isJust (cteCycle cte)) $ throwIO (syntaxError ("WITH query \"" ++ cteName cte ++ "\" is not recursive"))
@@ -334,7 +337,7 @@ addRecursiveCte ctx cte = do
       -- a parenthesized recursive term's own ORDER BY / LIMIT applies per iteration; only one on
       -- the whole UNION (an SQueryTail over the set operation) is 0A000
     _ -> pure ()
-  anchor <- planStatement ctx anchorSt
+  anchor <- planStatement ctx {qcNested = True} anchorSt
   -- UNION (not ALL) dedups the working rows: each column needs an equality operator
   unless isAll $ forM_ (plTypes anchor) (either throwIO pure . requireComparable)
   let names = if null (cteColumns cte) then plNames anchor else cteColumns cte ++ drop (length (cteColumns cte)) (plNames anchor)
@@ -372,7 +375,7 @@ addRecursiveCte ctx cte = do
         FJoin l r _ _ _ _ -> tableRefs l ++ tableRefs r
         FGrouped inner _ _ -> tableRefs inner
         _ -> []
-  recPlan <- planStatement ctx {qcCtes = M.insert name selfDef {cdMaterialized = False} (qcCtes ctx)} recSt'
+  recPlan <- planStatement ctx {qcNested = True, qcCtes = M.insert name selfDef {cdMaterialized = False} (qcCtes ctx)} recSt'
   when (length (plTypes recPlan) /= length types + length addedNames) $ throwIO (sqlError "42601" "each UNION query must have the same number of columns")
   -- the recursive term may not change the non-recursive term's collation (42P21)
   forM_ (zip3 types (plColls anchor) (plColls recPlan)) $ \(at, ac, rc) -> when (collatable at) $ do
@@ -1062,7 +1065,7 @@ membershipExpr ctx r subj st neg = do
       let valuesArr = mkExpr (tArray (head (plTypes p))) $ \m -> do
             rows <- rowsOnce m
             pure (vArray (tArray (head (plTypes p))) (if null rows then arrayEmpty else arrayVector (map head rows)))
-          node = if neg then subNode else NInSub (maybe 0 (estCost . enEst) (plExplain p)) s valuesArr
+          node = if neg then NNotInSub (maybe 0 (estCost . enEst) (plExplain p)) s (constExpr (nullOf (head (plTypes p)))) else NInSub (maybe 0 (estCost . enEst) (plExplain p)) s valuesArr
       -- the subquery runs before the subject is evaluated (grammar.md §26)
       pure . (\e -> e {exNode = node}) . mkExpr tBool $ \m -> do
         rows <- rowsOnce m
@@ -1228,7 +1231,7 @@ planFrom ctx from = case from of
             let mm = qcMeter ctx
             saved <- readIORef (mBindTrace mm)
             writeIORef (mBindTrace mm) Nothing
-            p <- planStatement ctx {qcCtes = M.empty, qcOuter = Nothing, qcInView = True} (viewQuery v) `finallyIO` writeIORef (mBindTrace mm) saved
+            p <- planStatement ctx {qcCtes = M.empty, qcOuter = Nothing, qcInView = True, qcNested = True} (viewQuery v) `finallyIO` writeIORef (mBindTrace mm) saved
             let label = fromMaybe name alias
                 n = length (viewColumns v)
                 names0 = map vcName (viewColumns v)
@@ -1249,8 +1252,13 @@ planFrom ctx from = case from of
         let mm = qcMeter ctx
         saved <- readIORef (mBindTrace mm)
         writeIORef (mBindTrace mm) Nothing
-        planStatement ctx {qcCtes = M.empty, qcOuter = Nothing, qcViewBodies = [], qcInView = True} st `finallyIO` writeIORef (mBindTrace mm) saved
-      Nothing -> planStatement ctx {qcPerRowSubqueries = True} st
+        planStatement ctx {qcCtes = M.empty, qcOuter = Nothing, qcViewBodies = [], qcInView = True, qcNested = True} st `finallyIO` writeIORef (mBindTrace mm) saved
+      -- a derived body's uncorrelated subqueries fold once, when the body's block is first set up
+      -- (cost.md §3)
+      Nothing -> do
+        setups <- newIORef []
+        let dctx = ctx {qcInits = setups, qcNested = True}
+        planStatement dctx st
     when (length cols > length (plNames p)) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
     let names = cols ++ drop (length cols) (plNames p)
         q = maybe [] pure alias
@@ -2661,6 +2669,8 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                 Just (mode, _, (ek, _, _), _) -> ek `elem` ["preceding", "unbounded_preceding"] || (ek == "current" && (mode == "rows" || fullPk))
          in null (wsPart sp) && bare && not (null keys) && pkOrder t keys == Just rev && backward
       run m out = do
+        -- a body block's key-bound sources run at its first setup, attributed to its WHERE (cost.md §3)
+        atStage m (Just (prFilter probes)) (runInits ctx m)
         limitN <- evalBound m lim maxBound "2201W"
         skipN <- evalBound m off 0 "2201X"
         writeIORef topNCap (if windowTopN then (if skipN > maxBound - limitN then maxBound else skipN + limitN) else maxBound)
@@ -5826,6 +5836,7 @@ discardSafe e
       NSub False _ [] -> scalarType (exType e)
       NSub False _ [x, mk] | NConst <- exNode mk -> discardSafe x && not (samePointType (exType mk) (exType x))
       NSub {} -> False
+      NNotInSub _ x mk -> discardSafe x && not (samePointType (exType mk) (exType x))
       NChain xs -> all discardSafe xs
       NCall f xs ->
         f `notElem` unsafeCalls

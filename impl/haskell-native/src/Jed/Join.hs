@@ -169,6 +169,7 @@ columnSlots e = case exFolded e of
     NOuter _ -> Nothing
     NSub {} -> Nothing
     NInSub {} -> Nothing
+    NNotInSub {} -> Nothing
     NParam _ _ -> Just []
     NConst -> Just []
     NCompare _ x y -> (++) <$> columnSlots x <*> columnSlots y

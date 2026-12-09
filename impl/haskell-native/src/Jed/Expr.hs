@@ -135,6 +135,7 @@ data Node
   | NAnd Expression Expression
   | NOr Expression Expression
   | NSub Bool Int64 [Expression] -- ^ an expression subquery: correlated?, its estimated plan cost, operands
+  | NNotInSub Int64 Expression Expression -- ^ an uncorrelated `x NOT IN (SELECT …)`: plan cost, subject, element-type marker
   | NInSub Int64 Expression Expression -- ^ an uncorrelated `x IN (SELECT …)`: plan cost, subject, its folded values as an array
   | NCall String [Expression] -- ^ a function call over its resolved arguments (never folded)
   | NParam Int Value -- ^ a bound parameter (a plan-time literal of the custom plan, estimator.md §6.1)

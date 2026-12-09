@@ -1554,6 +1554,7 @@ foldExpression env e = do
     NCall _ _ -> pure x
     NSub {} -> pure x
     NInSub {} -> pure x
+    NNotInSub {} -> pure x
     NOuter _ -> pure x
     NIn _ _ -> pure x
     NChain _ -> pure x
