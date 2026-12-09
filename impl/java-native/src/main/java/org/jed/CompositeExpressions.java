@@ -37,6 +37,11 @@ final class CompositeExpressions {
             // A folded field's cast folded with it; a string or NULL literal is parsed as the field type.
             if (item instanceof SqlParser.StoredValue stored && stored.origin() != null) continue;
             if (item instanceof SqlParser.Literal literal && (literal.kind() == Lexer.Kind.STRING || literal.kind() == Lexer.Kind.WORD && literal.text().equals("null"))) continue;
+            // A text value already of the field's type: the resolver elides the cast (composite.md §8).
+            if (wanted.kind() == SqlType.Kind.TEXT) {
+                SqlType actual; try { actual = resolver.resolve(item, null).type(); } catch (SqlException failure) { actual = null; }
+                if (wanted.equals(actual)) continue;
+            }
             casts++;
         }
         return casts;

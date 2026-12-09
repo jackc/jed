@@ -56,7 +56,7 @@ final class CompositeValues {
     static int compare(SqlValue a, SqlValue b, CostMeter meter) {
         for (int i = 0; i < a.asComposite().size(); i++) {
             SqlValue x = a.asComposite().get(i), y = b.asComposite().get(i);
-            int order = x.isNull() ? y.isNull() ? 0 : 1 : y.isNull() ? -1 : ScalarPlan.compare(x, y, meter);
+            int order = x.isNull() ? y.isNull() ? 0 : 1 : y.isNull() ? -1 : ScalarPlan.compare(x, y, null);
             if (order != 0) return order;
         }
         return 0;
@@ -77,7 +77,7 @@ final class CompositeValues {
                 if (!equal.isNull() && equal.asBoolean()) continue;
                 return sqlCompare(op, x, y, meter);
             }
-            order = ScalarPlan.compare(x, y, meter);
+            order = ScalarPlan.compare(x, y, null);
             if (order != 0) break;
         }
         if (order == 0 && unknown) return SqlValue.nullValue(SqlType.BOOLEAN);
