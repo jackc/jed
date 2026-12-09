@@ -743,8 +743,28 @@ weakens the first and third.
    - every named type exists (`42704`);
    - the signature meets the kernel's contract, including a database type against the declared
      shape (`22023`, as D3);
-   - no declared fact is stronger than the kernel's (`22023`). D2's engine-kernel rule then holds
-     for every kernel: the registrant of the code vouches, and SQL may only weaken.
+   - a definition's facts **are** its kernel's: volatility, strictness, `traps`,
+     `preserves_equality` and cost come from the kernel and cannot be changed in either direction.
+     A clause may restate one (`IMMUTABLE`, `STABLE`, `VOLATILE`; `STRICT` or `CALLED ON NULL
+     INPUT`; `LEAKPROOF` or `NOT LEAKPROOF`; `COST n`) and must match the kernel, otherwise
+     `22023`; an omitted clause takes the kernel's fact. So `IMMUTABLE STRICT` in a migration is
+     a check, failing at `CREATE` if the kernel is not. D2 then holds for every kernel: the
+     registrant of the code vouches, and SQL neither strengthens nor weakens. Weakening was
+     rejected: it has no real use (an immutable kernel declared `STABLE` only loses folding and
+     index use it is entitled to), it would make facts belong to two places, and it would hand SQL
+     a capability by accident, since D4's context gates the session inputs on the declared
+     volatility.
+   - `LEAKPROOF` spells `traps = false`: PostgreSQL defines a function that raises for some inputs
+     as not leakproof (its `int8pl` and `int8abs` are not), and uses the flag for jed's purpose,
+     deciding whether a condition may run earlier than written. `preserves_equality` has no SQL
+     spelling; it is stated only where the kernel is registered. An omitted clause meaning the
+     kernel's fact, not PostgreSQL's `VOLATILE`, `CALLED ON NULL INPUT`, `NOT LEAKPROOF` and
+     `COST 1`, is a recorded divergence: a kernel's facts are part of its contract.
+   - `CREATE OPERATOR`'s facts are the operator's, not its kernel's, so the definition declares
+     them and its author owns them, as in PostgreSQL: `COMMUTATOR` and `NEGATOR` as PostgreSQL
+     spells them, and `RESTRICT = match | matching | opaque` naming jed's selectivity class rather
+     than an estimator function. `JOIN`, `HASHES` and `MERGES` are `0A000`, since they describe
+     equality operators' join strategies and D8 keeps comparisons closed.
 3. **A definition is a catalog object in the file, with PostgreSQL's dependencies.**
    - A function depends on its argument and result types and on its kernel's name and component
      version (D5's dependency, recorded on the definition rather than on each use).
@@ -825,9 +845,11 @@ weakens the first and third.
   file definition with a version tag.
 - (b) *Settled 2026-12-09:* one boolean, `allow_host_kernels`, defaulting to `allow_ddl`'s value;
   no allow-list, since only a kernel registered by name is visible to SQL (item 5).
-- (c) How jed's own facts are spelled in SQL. `traps = false` is close to PostgreSQL's `LEAKPROOF`:
-  a function that raises for some inputs is not leakproof, and PostgreSQL marks `int8pl` and
-  `int8abs` not leakproof. `preserves_equality` needs a jed clause.
+- (c) *Settled 2026-12-09:* a definition's facts are its kernel's, restated or omitted, never
+  changed (`22023`); `LEAKPROOF` spells `traps = false`; `preserves_equality` has no SQL spelling;
+  `CREATE OPERATOR` declares its own `COMMUTATOR`, `NEGATOR` and `RESTRICT` class (item 2). The
+  same rule reaches the preloaded tier: a preloaded definition naming an engine kernel no longer
+  weakens its facts, so step 2b's "weaker facts are honored" path is removed in all three cores.
 - (d) *Settled 2026-12-09:* kernels keep jed's names; they do not also answer to PostgreSQL's
   `prosrc` names. Definition DDL is jed surface.
 - (e) *Settled 2026-12-09:* a SQL `DEFAULT` is any expression, as in PostgreSQL.
