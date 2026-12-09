@@ -96,8 +96,12 @@ final class TableScan implements AutoCloseable {
             ginTouched = touched; orderedWalk = true;
             return;
         }
-        List<ScalarPlan.Expression> key = TableQueryPlan.point(predicate, table, names, alias == null ? table.name() : alias, constants);
-        if (key == null && table.primaryKey().length > 1) {
+        // estimator.md §8.1, cost.md §3 "index_fetch": a PK access whose point descents price it above
+        // the full scan loses to it, as the planner's own choice (TableExplanation) does.
+        boolean fullScan = forced == null && primary != null && primary.fetches() > 0 && primary.cost() > PlanEstimate.add(table.rows().structuralFacts().nodeCount(), PlanEstimate.mul(table.rows().size(), 1 + PlanEstimate.operations(predicate, constants, meter)));
+        if (fullScan) primary = null;
+        List<ScalarPlan.Expression> key = fullScan ? null : TableQueryPlan.point(predicate, table, names, alias == null ? table.name() : alias, constants);
+        if (!fullScan && key == null && table.primaryKey().length > 1) {
             KeyIntervals.Tuple tuple = KeyIntervals.tuple(predicate, table, names, alias == null ? table.name() : alias, constants, meter, environment);
             if (tuple != null) {
                 StatisticsEstimate statistics = new StatisticsEstimate(table, names, alias == null ? table.name() : alias, constants, meter);
@@ -115,7 +119,7 @@ final class TableScan implements AutoCloseable {
                 }
             }
         }
-        if (key == null && table.primaryKey().length == 1) {
+        if (!fullScan && key == null && table.primaryKey().length == 1) {
             int ordinal = table.primaryKey()[0];
             intervals = KeyIntervals.find(predicate, names.get(ordinal), alias == null ? table.name() : alias, table.columns().get(ordinal).type(), constants, meter, environment, table.columns().get(ordinal).collation());
             if (intervals != null) {
@@ -159,7 +163,7 @@ final class TableScan implements AutoCloseable {
             }
         }
         if (key == null) {
-            Bounds bounds = bounds(table, names, alias == null ? table.name() : alias, predicate, constants, meter);
+            Bounds bounds = fullScan ? new Bounds(null, null, false) : bounds(table, names, alias == null ? table.name() : alias, predicate, constants, meter);
             if (bounds.empty) { done = true; return; }
             // cost.md §3 "index_fetch": a whole-key PK point descent charges one, hit or miss.
             meter.charge(table.rows().rangePageCount(bounds.lower, true, bounds.upper, false) * Costs.PAGE_READ + (bounds.point ? descentFetch() : 0)); meter.guard();
