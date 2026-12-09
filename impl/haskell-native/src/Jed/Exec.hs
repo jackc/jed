@@ -674,7 +674,7 @@ createTableAs ctx snap st = do
         when (tKind t == KRecord) $ throwIO (sqlError "42P16" ("column \"" ++ n ++ "\" has pseudo-type record"))
         when (tKind t == KArray && fmap tKind (tElement t) == Just KRecord) $ throwIO (sqlError "42P16" ("column \"" ++ n ++ "\" has pseudo-type record[]"))
         storable t
-        when (tKind t == KJsonpath || (tKind t == KArray && fmap tKind (tElement t) `elem` [Just KArray, Just KRange])) $ throwIO (featureNotSupported ("column type " ++ typeName t ++ " is not supported"))
+        when (tKind t == KArray && fmap tKind (tElement t) `elem` [Just KArray, Just KRange]) $ throwIO (featureNotSupported ("column type " ++ typeName t ++ " is not supported"))
         pure (Column n t False Nothing 0 (fromMaybe "C" (cName c)) Nothing False)
       isTemp <- createsTemp st
       let t = Table key cols [] [] (emptyTree pageSizeDefault (tableCodec (map colType cols) [])) 0 [] [] [] M.empty isTemp (onCommitCode st) 0 M.empty
@@ -772,7 +772,7 @@ createTable ctx snap st = do
       when (length (nub pk) /= length pk) $ throwIO (sqlError "42701" "column appears twice in primary key constraint")
       let cols' = [if i `elem` pk then c {colNotNull = True} else c | (i, c) <- zip [0 ..] cols]
           types = map colType cols'
-      forM_ pk $ \o -> unless (keyable (types !! o)) $ throwIO (featureNotSupported ("primary key of type " ++ typeName (types !! o) ++ " is not supported"))
+      forM_ pk $ \o -> unless (keyable (types !! o) && indexable (types !! o)) $ throwIO (featureNotSupported ("primary key of type " ++ typeName (types !! o) ++ " is not supported"))
       let snap = snap1
           tbl0 = Table name cols' pk [] (emptyTree pageSizeDefault (tableCodec types pk)) 0 [] [] [] M.empty isTemp (onCommitCode st) 0 M.empty
       -- UNIQUE constraints become unique indexes (constraints.md §5)
@@ -3500,10 +3500,15 @@ indexable t = case tKind t of
   _ -> True
 
 dropIndexes :: Snapshot -> [QName] -> Bool -> Bool -> IO Snapshot
-dropIndexes snap0 names ifExists cascade = foldM one snap0 (map last names)
+dropIndexes snap0 names ifExists cascade = foldM one snap0 names
   where
-    one snap n = case [t | t <- M.elems (snTables snap), any ((== n) . ixName) (tblIndexes t)] of
-      [] | relationTaken snap n -> throwIO (sqlError "42809" ("\"" ++ n ++ "\" is not an index"))
+    -- temp. names the session's temporary domain only; main. never reaches it (temp-tables.md)
+    domainOk qn t = case qn of
+      [q, _] | q == "temp" || q == "pg_temp" -> tblTemp t
+             | q == "main" -> not (tblTemp t)
+      _ -> True
+    one snap qn = let n = last qn in case [t | t <- M.elems (snTables snap), domainOk qn t, any ((== n) . ixName) (tblIndexes t)] of
+      [] | relationTaken snap n && not (any (any ((== n) . ixName) . tblIndexes) (M.elems (snTables snap))) -> throwIO (sqlError "42809" ("\"" ++ n ++ "\" is not an index"))
          | ifExists -> pure snap
          | otherwise -> throwIO (sqlError "42704" ("index \"" ++ n ++ "\" does not exist"))
       (t : _) -> do
@@ -4865,7 +4870,7 @@ createMatview ctx snap st = case st of
           when (tKind t == KRecord) $ throwIO (sqlError "42P16" ("column \"" ++ n ++ "\" has pseudo-type record"))
           when (tKind t == KArray && fmap tKind (tElement t) == Just KRecord) $ throwIO (sqlError "42P16" ("column \"" ++ n ++ "\" has pseudo-type record[]"))
           storable t
-          when (tKind t == KJsonpath || (tKind t == KArray && fmap tKind (tElement t) `elem` [Just KArray, Just KRange])) $ throwIO (featureNotSupported ("column type " ++ typeName t ++ " is not supported"))
+          when (tKind t == KArray && fmap tKind (tElement t) `elem` [Just KArray, Just KRange]) $ throwIO (featureNotSupported ("column type " ++ typeName t ++ " is not supported"))
           pure (Column n t False Nothing 0 (fromMaybe "C" (cName c)) Nothing False)
         when (null cols) $ throwIO (featureNotSupported "materialized views must have at least one column")
         -- freeze `*` in the stored text (views.md §5)

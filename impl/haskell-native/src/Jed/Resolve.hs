@@ -473,6 +473,7 @@ parameter' r i context typed
                 Left _ -> throwR (valueOfInteger tI64 n)
         Just t | tKind t == KInterval && tKind (vType v0) == KText -> castValue Nothing v0 t
         Just t | tKind t == KBytea && tKind (vType v0) == KText -> castValue Nothing v0 t
+        Just t | tKind t == KJsonpath && tKind (vType v0) == KText -> castValue Nothing v0 t
         -- a text-form value binds through the context type's input function
         Just t | tKind (vType v0) == KText && tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KJson, KEnum] && not (isNull v0) -> castValue Nothing v0 t
         Just t | tKind t == KEnum && isNull v0 && tKind (vType v0) `elem` [KText, KUnknown] -> pure (nullOf t)
