@@ -451,6 +451,17 @@ module JedNative
         end
       end
       visit.call(statement)
+      # A virtual column reads as its expression over the stored columns of
+      # its own relation (generated-columns.md §5.1).
+      scope.each_with_index do |column, index|
+        info = touched[index] && column[:virtual]
+        next unless info
+        names = generation_column_names(info[:expr])
+        scope.each_with_index do |other, position|
+          ordinal = other[:source_ordinal]
+          touched[position] = true if other[:table] == column[:table] && ordinal && names.include?(info[:names][ordinal])
+        end
+      end
       touched
     end
 

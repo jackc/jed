@@ -82,7 +82,11 @@ module JedNative
           when Hash
             if node[:kind] == :column && (node[:table] ? labels.include?(node[:table]) : !nested)
               ordinal = stored[:columns].index { |column| column[:name] == node[:name] }
-              if ordinal
+              if ordinal && stored[:columns][ordinal][:virtual]
+                # A virtual column reads as its expression over the stored
+                # columns (generated-columns.md §5.1).
+                visit.call(stored[:columns][ordinal][:generated], false)
+              elsif ordinal
                 ordinals << ordinal
               elsif !node[:table] && labels.include?(node[:name])
                 ordinals.concat(stored[:columns].each_index.to_a)

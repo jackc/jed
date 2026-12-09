@@ -92,6 +92,8 @@ module JedNative
           right_matches = right.each_index.select { |i| right[i][:name] == name && !right[i][:qualified_only] }
           raise Error.new('42702', "ambiguous USING column #{name}") if left_matches.length > 1 || right_matches.length > 1
           raise Error.new('42703', "unknown USING column #{name}") unless left_matches.length == 1 && right_matches.length == 1
+          # generated-columns.md §12: a USING / NATURAL key may not be virtual.
+          raise Error.new('0A000', "a USING or NATURAL join on virtual generated column \"#{name}\" is not supported yet") if layout[left_matches.first][:virtual] || right[right_matches.first][:virtual]
           [left_matches.first, right_matches.first]
         end
         conditions = pairs.map do |li, ri|

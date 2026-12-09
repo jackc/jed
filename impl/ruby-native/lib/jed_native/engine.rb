@@ -1120,6 +1120,7 @@ module JedNative
         raise Error.new('42702', "ambiguous USING column #{name}") if ls.length > 1 || rs.length > 1
         l, r = ls.first, rs.first
         raise Error.new('42703', "unknown USING column #{name}") unless l && r
+        raise Error.new('0A000', "a USING or NATURAL join on virtual generated column \"#{name}\" is not supported yet") if left.columns[l][:virtual] || right.columns[r][:virtual]
         [l, r]
       end
       unless pairs.empty?

@@ -101,6 +101,11 @@ module JedNative
             view = @views[name]
             exists = @tables.key?(name) || view || introspection_relation?(name)
             require_privilege(name, :select) if tables && exists
+            # Every virtual column of a read table evaluates its expression
+            # when read, so its functions need EXECUTE (generated-columns.md §5.6).
+            @tables[name]&.dig(:columns)&.each do |column|
+              authorize_node(column[:generated], ctes, false, seen_views) if column[:virtual]
+            end
             if view && !seen_views.include?(name)
               authorize_node(view[:query], {}, view_boolean_option(view.dig(:options, 'security_invoker')), seen_views + [name])
             end

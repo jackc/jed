@@ -91,9 +91,12 @@ module JedNative
               column[:nullable] = false
               column[:identity] = identity[:mode] if identity
             end
-            if column[:generated]
+            if column[:virtual]
+              # A virtual column's slot is NULL (generated-columns.md §6.1).
+              t[:rows].each { |row| row << nil }
+            elsif column[:generated]
               # Each existing row's value is the expression over that row
-              # (generated-columns.md §4.1).
+              # (generated-columns.md §6.1).
               generation = compile(column[:generated], table_columns(t))
               t[:rows].each { |row| row << assign(evaluate(generation, row), column, generation) }
             else
@@ -101,6 +104,7 @@ module JedNative
               t[:rows].each { |row| row << assign(expression && evaluate(expression, []), column, expression) }
             end
             t[:columns] << column
+            check_virtual_not_null(t, t[:columns].length - 1) if column[:virtual]
             if column[:primary_key]
               raise Error.new('42P16', 'multiple primary keys') if t[:constraints].any? { |constraint| constraint[:kind] == :primary_key }
               column[:nullable] = false
@@ -168,6 +172,24 @@ module JedNative
             t[:indexes].reject! { |index| index[:name] == found[:name] } if found && %i[unique exclude].include?(found[:kind])
           when :add_identity, :drop_identity, :set_generated, :set_identity_options, :alter_identity
             apply_identity_action(t, action)
+          when :set_expression
+            index = t[:columns].index { |c| c[:name] == action[:column] }
+            raise Error.new('42703', 'column does not exist') unless index
+            column = t[:columns][index]
+            column[:generated] = action[:expr]
+            if column[:virtual]
+              # Catalog-only; a NOT NULL column checks every row (§6.3).
+              check_virtual_not_null(t, index)
+            else
+              # A stored column rewrites every row; its keys, indexes and
+              # CHECKs are re-validated with the end state (§6.3).
+              scan.call
+              retype = true
+              plan = generation_plan(t, [index])
+              t[:rows].each { |row| compute_generated(t, row, plan) }
+              check = column.merge(nullable: column[:nullable])
+              t[:rows].each { |row| raise Error.new('23502', 'NULL in column') if check[:nullable] == false && row[index].nil? }
+            end
           when :drop_expression
             column = t[:columns].find { |c| c[:name] == action[:column] }
             raise Error.new('42703', 'column does not exist') unless column
@@ -191,7 +213,12 @@ module JedNative
             when :drop_default then column.delete(:default)
             when :set_not_null
               scan.call
-              raise Error.new('23502', 'NULL in column') if t[:rows].any? { |r| r[index].nil? }
+              if column[:virtual]
+                column[:nullable] = false
+                check_virtual_not_null(t, index)
+              else
+                raise Error.new('23502', 'NULL in column') if t[:rows].any? { |r| r[index].nil? }
+              end
               column[:nullable] = false
             when :drop_not_null
               raise Error.new('42P16', 'primary key cannot be nullable') if t[:constraints].any? { |c| c[:kind] == :primary_key && c[:columns].include?(column[:name]) }
@@ -209,7 +236,12 @@ module JedNative
               end
               validate_schema_foreign_types(t)
               retype_identity_sequence(column, old_type) if column[:identity]
-              t[:rows].each { |row| row[index] = assign(expr ? evaluate(expr, row) : row[index], column, expr) }
+              if column[:virtual]
+                # The slot stays NULL; reads evaluate under the new type (§6.4).
+                check_virtual_not_null(t, index)
+              else
+                t[:rows].each { |row| row[index] = assign(expr ? evaluate(expr, row) : row[index], column, expr) }
+              end
             end
           else raise Error.new('0A000', "ALTER action #{action[:kind]} is not implemented")
           end

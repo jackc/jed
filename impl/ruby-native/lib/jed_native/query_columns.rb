@@ -120,6 +120,7 @@ module JedNative
         b = right.each_index.select { |index| right[index][:name] == name && !right[index][:qualified_only] }
         raise Error.new('42702', "ambiguous USING column #{name}") if a.length > 1 || b.length > 1
         raise Error.new('42703', "unknown USING column #{name}") if a.empty? || b.empty?
+        raise Error.new('0A000', "a USING or NATURAL join on virtual generated column \"#{name}\" is not supported yet") if left[a.first][:virtual] || right[b.first][:virtual]
         [a.first, b.first]
       end
       merged = pairs.map { |a, b| left[a].merge(table: nil, type: common_type(left[a][:type], right[b][:type])) }

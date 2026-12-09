@@ -174,7 +174,8 @@ module JedNative
       facts = (stored[:storage_statistics] || []).map do |fact|
         fact.merge(stale: fact[:stale] || stored[:storage_rows] && stored[:storage_rows] != stored[:rows])
       end.to_h { |fact| [fact[:column], fact] }
-      columns.each { |column| facts[column] = collect_statistics(stored, column, rows, codec) }
+      # ANALYZE collects nothing for a virtual column (generated-columns.md §8).
+      columns.each { |column| facts[column] = collect_statistics(stored, column, rows, codec) unless stored[:columns][column][:virtual] }
       @tables[name] = stored.merge(storage_statistics: facts.values.sort_by { |fact| fact[:column] }, storage_rows: stored[:rows])
       @dirty = true
       Result.new

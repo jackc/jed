@@ -154,11 +154,11 @@ module JedNative
 
     def col(name, type, pk: false, not_null: nil, precision: nil, scale: nil, varchar_len: nil,
             default: :none, default_expr: nil, identity: nil, collation: nil, temporal: nil,
-            generated: false)
+            generated: false, virtual: false)
       { name: name, type: type, pk: pk, not_null: not_null.nil? ? pk : not_null,
         precision: precision, scale: scale, varchar_len: varchar_len, default: default,
         default_expr: default_expr, identity: identity, collation: collation, temporal: temporal,
-        generated: generated }
+        generated: generated }.merge(virtual ? { virtual: true } : {})
     end
 
     # A stored generated column's generation text (v55, generated-columns.md §6): `generated: true`
@@ -889,6 +889,8 @@ module JedNative
           # bit7 is_generated + bit3 (v55): the generation text follows the element descriptor.
           gtext = generated_text(c)
           aflags |= 0b1000_1000 if gtext
+          # bit0 generated_virtual (v62), only with bit7.
+          aflags |= 0b1 if gtext && c[:virtual]
           out << [aflags].pack("C")
           push_array_element_type(out, elem, c)
           out << length16(gtext) << gtext.b if gtext
@@ -901,7 +903,8 @@ module JedNative
           out << [17].pack("C")
           gtext = generated_text(c)
           # bit7 is_generated + bit3 (v55): the generation text follows the element descriptor.
-          out << [(c[:not_null] ? 0b10 : 0) | (gtext ? 0b1000_1000 : 0)].pack("C")
+          # bit0 generated_virtual (v62), only with bit7.
+          out << [(c[:not_null] ? 0b10 : 0) | (gtext ? 0b1000_1000 : 0) | (gtext && c[:virtual] ? 0b1 : 0)].pack("C")
           out << scalar_ref(relem)
           out << length16(gtext) << gtext.b if gtext
           next
@@ -929,6 +932,8 @@ module JedNative
         flags |= 0b100_0000 if c[:collation]
         # bit7 is_generated (v55) — a stored generated column, always with bit3 (generated-columns.md §6).
         flags |= 0b1000_0000 if gtext
+        # bit0 generated_virtual (v62) — a virtual generated column, only with bit7.
+        flags |= 0b1 if gtext && c[:virtual]
         out << [flags].pack("C")
         # The rest of the column's type reference (v74): u16 directory index ‖ i32 typmod.
         out << ref.byteslice(1..)
@@ -1353,7 +1358,9 @@ module JedNative
         cols.each { |c| out << str.(c) }
       end
       out << [v[:check_option] || 0].pack("C")
-      out << [(v[:security_barrier] ? 1 : 0) | (v[:security_invoker] ? 2 : 0)].pack("C")
+      # v63: bit2 materialized, bit3 populated (materialized-views.md §5).
+      out << [(v[:security_barrier] ? 1 : 0) | (v[:security_invoker] ? 2 : 0) |
+              (v[:materialized] ? 4 : 0) | (v[:populated] ? 8 : 0)].pack("C")
       out.b
     end
 
@@ -1403,11 +1410,19 @@ module JedNative
 
       fl, pos = take(buf, pos, 1)
       flags = fl.getbyte(0)
-      raise "unknown view flags" unless flags & ~3 == 0
+      raise "unknown view flags" unless flags & ~15 == 0
+      # v63: bit2 materialized, bit3 populated (only with bit2); a materialized view has no check option,
+      # view option, or column default (materialized-views.md §5).
+      raise "a populated view that is not materialized" if flags & 12 == 8
+      if flags & 4 != 0
+        raise "a materialized view with a check option" unless check_option.zero?
+        raise "a materialized view with view options" unless flags & 3 == 0
+        raise "a materialized view column with a default" unless defaults.empty?
+      end
 
       [{ name: name, columns: columns, defaults: defaults, definition: definition.force_encoding("UTF-8"),
          deps: deps, check_option: check_option, security_barrier: flags & 1 != 0,
-         security_invoker: flags & 2 != 0 }, pos]
+         security_invoker: flags & 2 != 0, materialized: flags & 4 != 0, populated: flags & 8 != 0 }, pos]
     end
 
     # The view content a fixture should decode to (name-sorted, dependencies and their columns sorted).
@@ -3351,7 +3366,8 @@ module JedNative
         if tc.getbyte(0) == 15
           aflags, pos = take(buf, pos, 1)
           af = aflags.getbyte(0)
-          raise "reserved flag bit0 set (retired primary_key bit — v5)" if (af & 0b01) != 0
+          # bit0 generated_virtual (v62) only with bit7 is_generated.
+          raise "generated_virtual set without is_generated" if (af & 0b1000_0001) == 0b1
 
           check_container_generated_flags(af)
           raise "default_is_expr set on an array column" if (af & 0b1000) != 0 && (af & 0b1000_0000).zero?
@@ -3371,7 +3387,7 @@ module JedNative
           columns << { name: cname, type: "#{elem_type}[]", pk: false, not_null: (af & 0b10) != 0,
                        precision: etm[:precision], scale: etm[:scale], varchar_len: etm[:varchar_len], default: :none,
                        default_expr: agenerated, identity: nil, collation: collation, temporal: etm[:temporal],
-                       generated: !agenerated.nil? }
+                       generated: !agenerated.nil? }.merge((af & 0b1) != 0 ? { virtual: true } : {})
           next
         end
         # A range column (v15, type_code 17): flags, then the element-type descriptor — one scalar code
@@ -3379,7 +3395,8 @@ module JedNative
         if tc.getbyte(0) == 17
           rflags, pos = take(buf, pos, 1)
           rf = rflags.getbyte(0)
-          raise "reserved flag bit0 set (retired primary_key bit — v5)" if (rf & 0b01) != 0
+          # bit0 generated_virtual (v62) only with bit7 is_generated.
+          raise "generated_virtual set without is_generated" if (rf & 0b1000_0001) == 0b1
 
           check_container_generated_flags(rf)
           raise "invalid range column flags" if (rf & 0b100_0000) != 0 ||
@@ -3391,14 +3408,15 @@ module JedNative
           columns << { name: cname, type: rname, pk: false, not_null: (rf & 0b10) != 0,
                        precision: nil, scale: nil, varchar_len: nil, default: :none,
                        default_expr: rgenerated, identity: nil, collation: nil, temporal: nil,
-                       generated: !rgenerated.nil? }
+                       generated: !rgenerated.nil? }.merge((rf & 0b1) != 0 ? { virtual: true } : {})
           next
         end
         raise "column type code #{tc.getbyte(0)} is retired or unknown" unless tc.getbyte(0) == TYPE_REF_SCALAR
 
         flags, pos = take(buf, pos, 1)
         f = flags.getbyte(0)
-        raise "reserved flag bit0 set (retired primary_key bit — v5)" if (f & 0b01) != 0
+        # bit0 (primary_key through v4) is generated_virtual since v62, only with bit7 is_generated.
+        raise "generated_virtual set without is_generated" if (f & 0b1000_0001) == 0b1
         # bit7 is_generated (v55): always with bit3, never with bit2 or bit4 (generated-columns.md §6).
         if (f & 0b1000_0000) != 0 && ((f & 0b1000).zero? || (f & 0b1_0100) != 0)
           raise "invalid is_generated column flags"
@@ -3434,7 +3452,7 @@ module JedNative
         columns << { name: cname, type: type, pk: false, not_null: (f & 0b10) != 0,
                      precision: precision, scale: scale, varchar_len: varchar_len, default: default,
                      default_expr: default_expr, identity: identity, collation: collation,
-                     temporal: tm, generated: (f & 0b1000_0000) != 0 }
+                     temporal: tm, generated: (f & 0b1000_0000) != 0 }.merge((f & 0b1) != 0 ? { virtual: true } : {})
       end
       # The primary key (v5): member ordinals in KEY order; pk membership marks the columns.
       pk = []
@@ -4642,6 +4660,7 @@ module JedNative
         t[:root_data_page] = root
         t[:row_count] = row_count
       end
+      check_materialized_view_pairs!(tables, views)
       stats.each do |name, suffix, body|
         column = suffix.byteslice(0, 2)
         kind = suffix.getbyte(2)
@@ -4654,6 +4673,39 @@ module JedNative
       end
       { types: types, sequences: sequences, collations: collations, tables: tables,
         statistics: statistics, expected: expected, views: views }
+    end
+
+    # Materialized views (v63, materialized-views.md §5): each pairs with a table definition of its name
+    # whose columns are its output columns and which carries no constraint; an unpopulated one has no
+    # rows; a table shares a name only with a materialized view; a dependency on one is kind 1.
+    def check_materialized_view_pairs!(tables, views)
+      view_by_name = views.to_h { |v| [v[:name].b, v] }
+      tables.each do |t|
+        v = view_by_name[t[:name].b]
+        next unless v
+        raise "a table shares its name with a view that is not materialized" unless v[:materialized]
+      end
+      views.each do |v|
+        v[:deps].each do |d|
+          next unless d[:kind].zero?
+
+          dv = view_by_name[d[:name].b]
+          raise "a table dependency names a materialized view" if dv && dv[:materialized]
+        end
+        next unless v[:materialized]
+
+        t = tables.find { |tb| tb[:name].b == v[:name].b } or raise "a materialized view with no table"
+        raise "a materialized view's columns differ from its table's" unless t[:columns].map { |c| c[:name] } == v[:columns]
+        raise "a materialized view's table has constraints" unless t[:checks].to_a.empty? && t[:fks].to_a.empty? &&
+                                                                  t[:exclusions].to_a.empty? &&
+                                                                  t[:pk].to_a.empty?
+        t[:columns].each do |c|
+          raise "a materialized view's column has a constraint" if c[:not_null] || c[:default] != :none ||
+                                                                   c[:default_expr] || c[:identity] || c[:generated] ||
+                                                                   c[:virtual]
+        end
+        raise "an unpopulated materialized view has rows" if !v[:populated] && t[:row_count].positive?
+      end
     end
 
     def validate_catalog(types, tables)

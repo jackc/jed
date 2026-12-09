@@ -226,6 +226,8 @@ module JedNative
         result[:default] = :none
         result[:default_expr] = catalog_expression(column[:generated])
         result[:generated] = true
+        # v62: bit0 generated_virtual (generated-columns.md §9).
+        result[:virtual] = true if column[:virtual]
       end
       result.delete(:pk) if composite
       result
@@ -485,6 +487,7 @@ module JedNative
       result = { name: column[:name], type: column[:type], nullable: !column[:not_null], primary_key: !!column[:pk],
                  type_mod: modifier, default: default, identity: column[:identity], collation: column[:collation], checks: [] }
       result[:generated] = generated if generated
+      result[:virtual] = true if generated && column[:virtual]
       result
     end
 

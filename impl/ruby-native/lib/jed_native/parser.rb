@@ -1378,8 +1378,11 @@ module JedNative
       generation_conflict(column, 'multiple generation clauses specified') if column[:generated]
       generation_conflict(column, 'both default and generation expression') if column[:default]
       generation_conflict(column, 'both identity and generation expression') if column[:identity]
-      unsupported('virtual generated columns are not supported') unless accept('stored')
+      # The bare form is VIRTUAL, PostgreSQL 18's default (generated-columns.md §1).
+      stored = accept('stored')
+      accept('virtual') unless stored
       column[:generated] = expr
+      column[:virtual] = true unless stored
     end
 
     def generation_conflict(column, message)

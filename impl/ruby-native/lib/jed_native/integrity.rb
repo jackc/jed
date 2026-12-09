@@ -523,6 +523,8 @@ module JedNative
       table = engine_table(t[:name])
       rows.each do |key, row|
         t[:columns].each_with_index do |c, ci|
+          # A virtual generated column's slot is never read (generated-columns.md §9).
+          next if c[:virtual]
           v = row[ci]
           if v.nil?
             add('not_null_violation', object: t[:name], key: key, detail: "column #{c[:name]} is NULL") if c[:not_null] || c[:pk] || t[:pk].include?(ci)

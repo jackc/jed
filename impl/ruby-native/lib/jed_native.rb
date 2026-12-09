@@ -362,3 +362,7 @@ require_relative 'jed_native/merge'
 require_relative 'jed_native/encryption_operations'
 require_relative 'jed_native/whole_rows'
 require_relative 'jed_native/serialization'
+require_relative 'jed_native/virtual_columns'
+module JedNative
+  Engine.prepend(VirtualColumns)
+end
