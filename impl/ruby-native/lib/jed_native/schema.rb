@@ -246,7 +246,13 @@ module JedNative
                 # The slot stays NULL; reads evaluate under the new type (§6.4).
                 check_virtual_not_null(t, index)
               else
-                t[:rows].each { |row| row[index] = assign(expr ? evaluate(expr, row) : row[index], column, expr) }
+                # Without USING the conversion is explicit: a host typmod cuts rather than raising (host-types.md §2.5).
+                explicit, @native_retype_explicit = @native_retype_explicit, expr.nil?
+                begin
+                  t[:rows].each { |row| row[index] = assign(expr ? evaluate(expr, row) : row[index], column, expr) }
+                ensure
+                  @native_retype_explicit = explicit
+                end
               end
             end
           else raise Error.new('0A000', "ALTER action #{action[:kind]} is not implemented")

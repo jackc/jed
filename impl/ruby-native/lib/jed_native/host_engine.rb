@@ -1719,7 +1719,11 @@ module JedNative
         return
       end
       return if host.gist
-      raise Error.new('42704', "#{type} has no supported GiST operator class") if type.to_s.end_with?('[]') || host.cls == TypeDirectory::CLASS_VARBYTES
+      cls = host.cls
+      if type.is_a?(HostTypmodName) && (stand_in = host_registry.stand_in(String.new(type), type.typmod))
+        cls = stand_in.host[:cls] # a class rule: the class of the use's typmod (§13.7 7i)
+      end
+      raise Error.new('42704', "#{type} has no supported GiST operator class") if type.to_s.end_with?('[]') || cls == TypeDirectory::CLASS_VARBYTES
     end
     private :auxiliary_type_gate
 
@@ -1788,7 +1792,7 @@ module JedNative
       end
       if !result.nil? && !@host_typmod_deferred && !column[:type].to_s.end_with?('[]') &&
          (typmod = host_column_typmod(column)) && (host = host_type(column[:type].to_s))
-        result = host_apply_typmod(result, host, typmod, false)
+        result = host_apply_typmod(result, host, typmod, @native_retype_explicit == true)
       end
       result
     end
