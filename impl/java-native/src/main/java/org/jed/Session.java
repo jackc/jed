@@ -134,17 +134,26 @@ public final class Session implements AutoCloseable {
     private Rows run(java.util.function.Supplier<PreparedStatement> statement, Cancellation cancellation, SqlValue[] arguments) {
         enter();
         CostMeter meter = new CostMeter(this, cancellation);
+        Rows result;
         try {
             meter.guard();
             PreparedStatement prepared = statement.get();
             SqlParser.Statement syntax = prepared.syntax(arguments);
             QueryPlan plan = engine.prepare(syntax, arguments.clone(), meter, prepared.parameterCount());
-            Rows result = new Rows(this, plan, meter, syntax instanceof SqlParser.Explain);
+            result = new Rows(this, plan, meter, syntax instanceof SqlParser.Explain);
             try { publish(result); }
             catch (RuntimeException | Error failure) { result.close(); throw failure; }
-            return result;
-        } catch (SqlException error) { engine.fail(error); releaseSetup(); throw error.withCost(meter.cost()); }
-        catch (RuntimeException | Error error) { releaseSetup(); throw error; }
+        } catch (SqlException error) { engine.fail(error); releaseSetup(); deliverCommitEvents(error); throw error.withCost(meter.cost()); }
+        catch (RuntimeException | Error error) { releaseSetup(); deliverCommitEvents(error); throw error; }
+        try { deliverCommitEvents(null); }
+        catch (RuntimeException | Error hook) { result.close(); throw hook; }
+        return result;
+    }
+    /** change-notifications.md §2.3: the call that committed or observed delivers, every lock released. */
+    private void deliverCommitEvents(Throwable pending) {
+        if (!database.notifier.enabled()) return;
+        if (pending == null) { database.deliverCommitEvents(); return; }
+        try { database.deliverCommitEvents(); } catch (RuntimeException | Error hook) { pending.addSuppressed(hook); }
     }
     void enter() {
         synchronized (gate) {

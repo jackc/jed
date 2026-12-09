@@ -90,7 +90,7 @@ public final class PageServiceTest {
                 catch (PageConnection.RemoteFailure failure) { check(failure.sqlState().equals("53300"), "connection limit classification"); }
                 client.request(new BeginWrite(new byte[16], 0, 0, 0)); Thread.sleep(200);
                 execute(session, "CREATE TABLE idle_release(id i32)");
-                try { client.request(new CommitEnd()); throw new AssertionError("revoked writer accepted"); }
+                try { client.request(CommitEnd.unknown()); throw new AssertionError("revoked writer accepted"); }
                 catch (PageConnection.RemoteFailure failure) { check(failure.sqlState().equals("25P03") && !failure.fatal(), "revocation classification"); }
                 ReadBegun pin = (ReadBegun) client.request(new BeginRead(new byte[16], 0));
                 long started = System.nanoTime(); owner.close(); long elapsed = (System.nanoTime() - started) / 1_000_000;

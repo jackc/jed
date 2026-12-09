@@ -37,7 +37,9 @@ public final class PageProtocolTest {
         case "begin_write"->new BeginWrite(id(f),n(f,"last_txid"),n(f,"lock_timeout_ms"),integer(f,"flags"));
         case "write_begun"->new WriteBegun(id(f),n(f,"txid"),integer(f,"invalidate"),indices(field(f,"indices")),Boolean.parseBoolean(field(f,"reuse_grant")),page(field(f,"meta"),ps),digests(field(f,"pending")),indices(field(f,"reuse")));
         case "commit_begin"->new CommitBegin(n(f,"txid"),page(field(f,"meta"),ps),indexed(field(f,"manifest_pages"),ps));
-        case "commit_pages"->new CommitPages(indexed(field(f,"pages"),ps));case "commit_end"->new CommitEnd();case "abort"->new Abort();
+        case "commit_pages"->new CommitPages(indexed(field(f,"pages"),ps));case "commit_end"->new CommitEnd(integer(f,"flags"),strings(field(f,"tables")));case "abort"->new Abort();
+        case "watch_commits"->new WatchCommits(integer(f,"flags"));case "commits_watched"->new CommitsWatched(n(f,"txid"));
+        case "commit_notice"->new CommitNotice(n(f,"txid"),integer(f,"flags"),strings(field(f,"tables")));
         case "committed"->new Committed(n(f,"txid"));case "commit_status"->new CommitStatus(n(f,"txid"),n(f,"digest"));
         case "commit_status_reply"->new CommitStatusReply(integer(f,"status"));case "request_ownership"->new RequestOwnership();case "ownership_reply"->new OwnershipReply(integer(f,"status"));
         case "notice"->new Notice(integer(f,"kind"),n(f,"connection_id"));case "error"->new PageProtocol.Error(field(f,"sqlstate"),field(f,"message"),field(f,"detail"),integer(f,"flags"));default->throw new AssertionError("unknown fixture");};}
@@ -50,6 +52,7 @@ public final class PageProtocolTest {
     private static byte[] page(String value,int size){String[] parts=value.split("/",-1);byte[] result=new byte[size];Arrays.fill(result,HEX.parseHex(parts[1])[0]);byte[] prefix=HEX.parseHex(parts[0]);System.arraycopy(prefix,0,result,0,prefix.length);return result;}
     private static List<byte[]> pages(String value,int size){return value.isEmpty()?List.of():Arrays.stream(value.split(";",-1)).map(v->page(v,size)).toList();}
     private static List<IndexedPage> indexed(String value,int size){return value.isEmpty()?List.of():Arrays.stream(value.split(";",-1)).map(v->{String[] p=v.split("=",2);return new IndexedPage(Long.parseUnsignedLong(p[0]),page(p[1],size));}).toList();}
+    private static List<String> strings(String value){return value.isEmpty()?List.of():List.of(value.split(",",-1));}
     private static List<Digest> digests(String value){return value.isEmpty()?List.of():Arrays.stream(value.split(",",-1)).map(v->{String[] p=v.split("=",2);return new Digest(Long.parseUnsignedLong(p[0]),Long.parseUnsignedLong(p[1]));}).toList();}
     private static WireCredential credential(String value){return value.isEmpty()?WireCredential.none():value.startsWith("key:")?new WireCredential(2,"",HEX.parseHex(value.substring(4))):new WireCredential(1,value.substring(11),new byte[0]);}
     private static String unquote(String s){s=s.substring(1,s.length()-1);StringBuilder out=new StringBuilder();for(int i=0;i<s.length();i++){char c=s.charAt(i);if(c=='\\'){c=s.charAt(++i);c=switch(c){case 'n'->'\n';case 'r'->'\r';case 't'->'\t';default->c;};}out.append(c);}return out.toString();}

@@ -15,9 +15,9 @@ import java.util.ArrayList;
 import java.util.zip.CRC32;
 import org.jed.storage.PageFormat;
 
-/** Handwritten protocol-v1 framing and bodies. No database values cross this host seam. */
+/** Handwritten protocol-v2 framing and bodies. No database values cross this host seam. */
 public final class PageProtocol {
-    public static final int VERSION = 1, MAX_FRAME = 16_777_216, MAX_INVALIDATION = 65_536;
+    public static final int VERSION = 2, MAX_FRAME = 16_777_216, MAX_INVALIDATION = 65_536;
     private PageProtocol() { }
     public static final class Violation extends IOException {
         private static final long serialVersionUID = 1L;
@@ -36,7 +36,16 @@ public final class PageProtocol {
                              byte[] meta, List<Digest> pending, long[] reuse) implements Message { }
     public record CommitBegin(long txid, byte[] meta, List<IndexedPage> manifests) implements Message { }
     public record CommitPages(List<IndexedPage> pages) implements Message { }
-    public record CommitEnd() implements Message { }
+    /** flags bit 0: the catalog changed; bit 1: the table set is unknown (README.md §3.5). */
+    public record CommitEnd(int flags, List<String> tables) implements Message {
+        public CommitEnd { tables = List.copyOf(tables); }
+        public static CommitEnd unknown() { return new CommitEnd(3, List.of()); }
+    }
+    public record WatchCommits(int flags) implements Message { }
+    public record CommitsWatched(long txid) implements Message { }
+    public record CommitNotice(long txid, int flags, List<String> tables) implements Message {
+        public CommitNotice { tables = List.copyOf(tables); }
+    }
     public record Abort() implements Message { }
     public record Committed(long txid) implements Message { }
     public record CommitStatus(long txid, long digest) implements Message { }
@@ -63,16 +72,17 @@ public final class PageProtocol {
         return switch (message) {
             case Hello m -> 1; case BeginRead m -> 2; case ReadPages m -> 3; case EndRead m -> 4;
             case BeginWrite m -> 5; case CommitBegin m -> 6; case CommitPages m -> 7;
-            case CommitEnd m -> 8; case Abort m -> 9; case CommitStatus m -> 10; case RequestOwnership m -> 11;
+            case CommitEnd m -> 8; case Abort m -> 9; case CommitStatus m -> 10; case RequestOwnership m -> 11; case WatchCommits m -> 0x0e;
             case HelloOk m -> 0x41; case ReadBegun m -> 0x42; case Pages m -> 0x43; case WriteBegun m -> 0x45;
             case Committed m -> 0x48; case CommitStatusReply m -> 0x4a; case OwnershipReply m -> 0x4b;
-            case Notice m -> 0x7e; case Error m -> 0x7f;
+            case CommitsWatched m -> 0x4e; case CommitNotice m -> 0x7d; case Notice m -> 0x7e; case Error m -> 0x7f;
         };
     }
     public static byte[] encode(Frame frame, int pageSize) throws Violation {
         Writer out = new Writer(pageSize); out.u32(0); out.u8(code(frame.message())); out.u32(frame.requestId());
-        if (frame.requestId() == 0 && !(frame.message() instanceof Notice || frame.message() instanceof Error)
-            || frame.requestId() != 0 && frame.message() instanceof Notice) throw new Violation("invalid request id");
+        boolean unsolicited = frame.message() instanceof Notice || frame.message() instanceof CommitNotice;
+        if (frame.requestId() == 0 && !(unsolicited || frame.message() instanceof Error)
+            || frame.requestId() != 0 && unsolicited) throw new Violation("invalid request id");
         switch (frame.message()) {
             case Hello m -> { out.u16(m.minimum()); out.u16(m.maximum()); out.u16(m.format()); out.u8(m.flags()); out.string(m.client()); out.credential(m.credential()); }
             case HelloOk m -> { out.u16(m.protocol()); out.u16(m.format()); out.u32(m.pageSize()); out.u64(m.connection()); out.u8(m.flags()); out.u32(m.maxReadPages()); }
@@ -85,7 +95,11 @@ public final class PageProtocol {
             case WriteBegun m -> { out.fixed(m.incarnation(),16); out.u64(m.txid()); out.u8(m.invalidate()); out.indices(m.indices()); out.u8(m.reuseGrant()?1:0); out.page(m.meta()); out.u32(m.pending().size()); for (Digest d : m.pending()) { out.u32(d.index()); out.u64(d.digest()); } out.indices(m.reuse()); }
             case CommitBegin m -> { out.u64(m.txid()); out.page(m.meta()); out.indexed(m.manifests()); }
             case CommitPages m -> out.indexed(m.pages());
-            case CommitEnd m -> { } case Abort m -> { } case RequestOwnership m -> { }
+            case CommitEnd m -> { out.u8(m.flags()); out.strings(m.tables()); }
+            case Abort m -> { } case RequestOwnership m -> { }
+            case WatchCommits m -> out.u8(m.flags());
+            case CommitsWatched m -> out.u64(m.txid());
+            case CommitNotice m -> { out.u64(m.txid()); out.u8(m.flags()); out.strings(m.tables()); }
             case Committed m -> out.u64(m.txid());
             case CommitStatus m -> { out.u64(m.txid()); out.u64(m.digest()); }
             case CommitStatusReply m -> out.u8(m.status()); case OwnershipReply m -> out.u8(m.status());
@@ -98,7 +112,7 @@ public final class PageProtocol {
         Reader in = new Reader(bytes,pageSize); long length = in.u32();
         if (length < 5 || length > MAX_FRAME || length != bytes.length-4L) throw new Violation("invalid frame length");
         int code = in.u8(); long id = in.u32();
-        if (id == 0 && code != 0x7e && code != 0x7f || id != 0 && code == 0x7e) throw new Violation("invalid request id");
+        if (id == 0 && code != 0x7d && code != 0x7e && code != 0x7f || id != 0 && (code == 0x7d || code == 0x7e)) throw new Violation("invalid request id");
         Message message = switch (code) {
             case 1 -> new Hello(in.u16(),in.u16(),in.u16(),in.u8(),in.string(),in.credential());
             case 2 -> new BeginRead(in.fixed(16),in.u64());
@@ -107,8 +121,11 @@ public final class PageProtocol {
             case 5 -> new BeginWrite(in.fixed(16),in.u64(),in.u64(),in.u8());
             case 6 -> new CommitBegin(in.u64(),in.page(),in.indexed());
             case 7 -> new CommitPages(in.indexed());
-            case 8 -> new CommitEnd(); case 9 -> new Abort();
+            case 8 -> new CommitEnd(in.u8(),in.strings()); case 9 -> new Abort();
             case 10 -> new CommitStatus(in.u64(),in.u64()); case 11 -> new RequestOwnership();
+            case 0x0e -> new WatchCommits(in.u8());
+            case 0x4e -> new CommitsWatched(in.u64());
+            case 0x7d -> new CommitNotice(in.u64(),in.u8(),in.strings());
             case 0x41 -> new HelloOk(in.u16(),in.u16(),in.pageSizeField(),in.u64(),in.u8(),in.positiveInt());
             case 0x42 -> new ReadBegun(in.fixed(16),in.u64(),in.u8(),in.indices(),in.page());
             case 0x43 -> new Pages(in.pages());
@@ -167,6 +184,7 @@ public final class PageProtocol {
         byte[] page() throws Violation { if(pageSize<=0)throw new Violation("page size not negotiated"); return fixed(pageSize); }
         List<byte[]> pages() throws Violation { int n=count(pageSize); List<byte[]> result=new ArrayList<>(n); for(int i=0;i<n;i++)result.add(page()); return List.copyOf(result); }
         List<IndexedPage> indexed() throws Violation { if(pageSize<=0)throw new Violation("page size not negotiated"); int n=count(pageSize+4); List<IndexedPage> result=new ArrayList<>(n); for(int i=0;i<n;i++)result.add(new IndexedPage(u32(),page())); return List.copyOf(result); }
+        List<String> strings() throws Violation { int n=count(4); List<String> result=new ArrayList<>(n); for(int i=0;i<n;i++)result.add(string()); return List.copyOf(result); }
         List<Digest> digests() throws Violation { int n=count(12); List<Digest> result=new ArrayList<>(n); for(int i=0;i<n;i++)result.add(new Digest(u32(),u64())); return List.copyOf(result); }
         WireCredential credential() throws Violation { return switch(u8()){case 0->WireCredential.none();case 1->new WireCredential(1,string(),new byte[0]);case 2->new WireCredential(2,"",fixed(32));default->throw new Violation("invalid credential kind");}; }
         void end() throws Violation { if(offset!=bytes.length)throw new Violation("trailing bytes"); }
@@ -182,6 +200,7 @@ public final class PageProtocol {
         void fixed(byte[] value,int n)throws Violation{if(value.length!=n)throw new Violation("fixed field length");room(n);out.writeBytes(value);}
         void string(String value)throws Violation{try{ByteBuffer bytes=StandardCharsets.UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT).encode(java.nio.CharBuffer.wrap(value));u32(bytes.remaining());room(bytes.remaining());out.writeBytes(Arrays.copyOfRange(bytes.array(),bytes.position(),bytes.limit()));}catch(CharacterCodingException e){throw new Violation("invalid UTF-16");}}
         void sqlstate(String value)throws Violation{if(!value.matches("[0-9A-Z]{5}"))throw new Violation("invalid SQLSTATE");fixed(value.getBytes(StandardCharsets.US_ASCII),5);}
+        void strings(List<String> values)throws Violation{u32(values.size());for(String value:values)string(value);}
         void indices(long[] values)throws Violation{u32(values.length);for(long value:values)u32(value);}
         void page(byte[] value)throws Violation{if(pageSize<=0)throw new Violation("page size not negotiated");fixed(value,pageSize);}
         void indexed(List<IndexedPage> values)throws Violation{u32(values.size());for(IndexedPage value:values){u32(value.index());page(value.bytes());}}

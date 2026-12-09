@@ -25,6 +25,10 @@ final class PageService implements AutoCloseable {
     private boolean closed, draining;
     private int admitted;
     private int acknowledgementFault;
+    /** Client commits past their point of no return whose finish (ack, maintenance) is still running. */
+    private int finishing;
+    /** pageservice README §3.8: more queued notices than this fold into one unknown-tables notice. */
+    private static final int MAX_QUEUED_NOTICES = 256;
     void interruptNextAcknowledgement(boolean crash) { acknowledgementFault = crash ? 2 : 1; }
     private Connection yieldRequester;
     PageService(Database database, FileDatabase file) throws IOException { this(database, file, false); }
@@ -52,7 +56,8 @@ final class PageService implements AutoCloseable {
         private final Object sending=new Object();
         private final long id;
         private final Map<Long,Pin> pins=new HashMap<>();
-        private boolean active=true,readOnly,waiting,writing,accepted,revoked,relaxed;
+        private boolean active=true,readOnly,waiting,writing,accepted,revoked,relaxed,watching;
+        private final java.util.ArrayDeque<CommitNotice> notices=new java.util.ArrayDeque<>();
         private long lastFrame=System.nanoTime(), revokedTxid;
         private long writeTxid;
         private PlaintextRecovery.Meta writeMeta;
@@ -70,7 +75,10 @@ final class PageService implements AutoCloseable {
                 Frame first=PageProtocol.read(input,0);if(first==null)return;request=first.requestId();
                 if(!(first.message() instanceof Hello hello))throw new Violation("first message must be hello");
                 if(hello.credential().kind()!=0)throw new Violation("local endpoint does not accept credentials");
-                if(hello.minimum()>VERSION||hello.maximum()<VERSION||hello.format()!=PageFormat.VERSION){error(request,"0A000","unsupported page-service protocol or file format",true);return;}
+                if(hello.minimum()>VERSION||hello.maximum()<VERSION){error(request,"0A000","unsupported page-service protocol; the owner speaks version "+VERSION,true);return;}
+                if(hello.format()!=PageFormat.VERSION){error(request,"0A000","the client does not support this database's format_version; it requires format_version "+PageFormat.VERSION,true);return;}
+                // README.md §3.1: a client commit's finish in progress completes before the connection is admitted.
+                synchronized(database){while(finishing>0&&!closed){try{database.wait(25);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();return;}}}
                 synchronized(database){if(draining) { error(request,"08006","owner is shutting down",true);return; }
                     if(database.fileOptions().maxConnections()!=0&&admitted>=database.fileOptions().maxConnections()){error(request,"53300","owner connection limit",true);return;}admitted++;accepted=true;}
                 readOnly=(hello.flags()&1)!=0;
@@ -117,8 +125,10 @@ final class PageService implements AutoCloseable {
                 case CommitEnd value -> {
                     long txid;
                     synchronized(database){requireWriter();if(rejected!=null){IOException failure=rejected;releaseWrite();throw new Violation(failure.getMessage());}if(delta==null)throw new Violation("commit end without begin");
-                        try{delta.complete();txid=file.serviceCommit(delta,relaxed);}catch(Violation|org.jed.storage.CorruptStorageException failure){releaseWrite();throw new Violation(failure.getMessage());}
-                        catch(IOException failure){close();PageService.this.close();throw failure;}}
+                        try{delta.complete();checkTableSet(value);txid=file.serviceCommit(delta,relaxed);}catch(Violation|org.jed.storage.CorruptStorageException failure){releaseWrite();throw new Violation(failure.getMessage());}
+                        catch(IOException failure){close();PageService.this.close();throw failure;}
+                        // Published: the owner's hook and every other watcher hear of it before any begin pins it.
+                        finishing++;notifyCommit(txid,value,this);database.clientCommitPublished(txid,value);}
                     // Publication is irrevocable before the acknowledgement. Cleanup still releases on EOF.
                     try {
                         int fault; synchronized (database) { fault = acknowledgementFault; acknowledgementFault = 0; }
@@ -131,12 +141,17 @@ final class PageService implements AutoCloseable {
                         try { file.serviceMaintenance(); }
                         catch (SqlException unsupported) { /* Durable foreign SQL may be unavailable to this owner. */ }
                         catch (IOException failure) { PageService.this.close(); throw failure; }
-                        finally { database.releaseServiceWriter(this); }
-                    } }
+                        finally { database.unreportedCommit(file.serviceMeta().txid()); database.releaseServiceWriter(this); finishing--; database.notifyAll(); }
+                    } database.deliverCommitEventsAsync(); }
                 }
                 case Abort value -> {synchronized(database){requireWriter();releaseWrite();}}
                 case CommitStatus value -> {int status;synchronized(database){status=file.serviceWindows().status(value.txid(),value.digest());}send(request,new CommitStatusReply(status));}
                 case RequestOwnership value -> requestOwnership(request);
+                case WatchCommits value -> {
+                    if((value.flags()&~1)!=0)throw new Violation("unsupported watch_commits flags");
+                    long txid;synchronized(database){watching=(value.flags()&1)!=0;txid=file.serviceMeta().txid();}
+                    send(request,new CommitsWatched(txid));
+                }
                 default -> throw new Violation("unexpected request message");
             }
         }
@@ -181,12 +196,38 @@ final class PageService implements AutoCloseable {
         private void pin(PlaintextRecovery.Meta meta){Pin previous=pins.get(meta.txid());pins.put(meta.txid(),new Pin(meta,previous==null?1:previous.count()+1));file.servicePin(meta.txid());}
         private void unpin(long txid)throws Violation{Pin previous=pins.get(txid);if(previous==null)throw new Violation("unbalanced read pin");if(previous.count()==1)pins.remove(txid);else pins.put(txid,new Pin(previous.meta(),previous.count()-1));file.serviceUnpin(txid);}
         private void releaseWrite(){if(writing){file.serviceUnpin(writeTxid);writeMeta=null;writing=false;database.releaseServiceWriter(this);}delta=null;rejected=null;granted=new long[0];}
-        private void send(long request,Message message)throws IOException{synchronized(sending){PageProtocol.write(output,new Frame(request,message),file.pageSize());}}
+        /** Queued commit notices are written before any reply written after them (README.md §3.8). */
+        private void send(long request,Message message)throws IOException{synchronized(sending){writeNotices();PageProtocol.write(output,new Frame(request,message),file.pageSize());}}
+        private void writeNotices()throws IOException{
+            while(true){CommitNotice next;synchronized(notices){next=notices.pollFirst();}if(next==null)return;PageProtocol.write(output,new Frame(0,next),file.pageSize());}
+        }
+        private void queueNotice(CommitNotice notice){
+            synchronized(notices){notices.addLast(notice);if(notices.size()>MAX_QUEUED_NOTICES){notices.clear();notices.addLast(new CommitNotice(notice.txid(),3,java.util.List.of()));}}
+            Thread.ofVirtual().name("jed-page-notices").start(()->{try{synchronized(sending){writeNotices();}}catch(IOException failure){close();}});
+        }
         private void error(long request,String state,String message,boolean fatal)throws IOException{send(request,new PageProtocol.Error(state,message,"",fatal?1:0));}
         public void close(){
-            synchronized(database){if(!active)return;active=false;if(gateWait!=null)gateWait.interrupt();if(writing)releaseWrite();for(var pin:pins.entrySet())for(int i=0;i<pin.getValue().count();i++)file.serviceUnpin(pin.getKey());pins.clear();connections.remove(this);if(accepted){accepted=false;admitted--;}database.notifyAll();}
+            synchronized(database){if(!active)return;active=false;watching=false;synchronized(notices){notices.clear();}if(gateWait!=null)gateWait.interrupt();if(writing)releaseWrite();for(var pin:pins.entrySet())for(int i=0;i<pin.getValue().count();i++)file.serviceUnpin(pin.getKey());pins.clear();connections.remove(this);if(accepted){accepted=false;admitted--;}database.notifyAll();}
             try{channel.close();}catch(IOException ignored){}
         }
+    }
+    /** Check C's table-set rule (README.md §3.5): names strictly ascending by bytes, none empty, none when unknown. */
+    private static void checkTableSet(CommitEnd end) throws Violation {
+        if ((end.flags() & ~3) != 0) throw new Violation("unsupported commit_end flags");
+        if ((end.flags() & 2) != 0 && !end.tables().isEmpty()) throw new Violation("commit_end lists tables for an unknown table set");
+        for (String table : end.tables()) if (table.isEmpty()) throw new Violation("commit_end lists an empty table name");
+        for (int i = 1; i < end.tables().size(); i++)
+            if (SqlText.compare(end.tables().get(i - 1), end.tables().get(i)) >= 0) throw new Violation("commit_end's table set is not strictly ascending");
+    }
+    /**
+     * Queues the notice of a reported commit on every watcher but {@code except} (the committer; null
+     * for the owner's own commit), with its publication (README.md §3.8).
+     */
+    void notifyCommit(long txid, CommitEnd end, Object except) {
+        java.util.List<Connection> watchers = new java.util.ArrayList<>();
+        synchronized (database) { for (Connection connection : connections) if (connection.watching && connection.active && connection != except) watchers.add(connection); }
+        watchers.sort(java.util.Comparator.comparingLong(connection -> connection.id));
+        for (Connection connection : watchers) connection.queueNotice(new CommitNotice(txid, end.flags(), end.tables()));
     }
     private void broadcast(Notice notice) {
         Connection[] active; synchronized (database) { active = connections.toArray(Connection[]::new); }

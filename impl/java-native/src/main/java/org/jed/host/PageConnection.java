@@ -54,8 +54,11 @@ public final class PageConnection implements AutoCloseable {
     private final AutoCloseable transport;
     private final HelloOk hello;
     private volatile Consumer<Notice> notice;
+    private volatile Consumer<CommitNotice> commitNotice;
     private final Object sending=new Object();
     private final Map<Long,CompletableFuture<Message>> pending=new HashMap<>();
+    /** Run on the reply thread when a commit's committed reply is read, before any later frame. */
+    private final Map<Long,java.util.function.LongConsumer> committedHooks=new HashMap<>();
     private long nextId=2;
     private IOException closed;
     private long closedAt;
@@ -68,7 +71,7 @@ public final class PageConnection implements AutoCloseable {
         CompletableFuture<PageConnection> result=new CompletableFuture<>();
         Thread connector=Thread.ofVirtual().name("jed-page-connect").start(()->{
             try { channel.connect(UnixDomainSocketAddress.of(endpoint));
-                result.complete(new PageConnection(input(channel),output(channel),channel,new Hello(1,1,format,readOnly?1:0,"jed-java",WireCredential.none()),notice)); }
+                result.complete(new PageConnection(input(channel),output(channel),channel,new Hello(VERSION,VERSION,format,readOnly?1:0,"jed-java",WireCredential.none()),notice)); }
             catch(IOException|RuntimeException|java.lang.Error failure){try{channel.close();}catch(IOException cleanup){failure.addSuppressed(cleanup);}result.completeExceptionally(failure);}
         });
         try { return result.get(Math.max(1,timeoutMillis),java.util.concurrent.TimeUnit.MILLISECONDS); }
@@ -89,9 +92,18 @@ public final class PageConnection implements AutoCloseable {
         Thread.ofVirtual().name("jed-page-replies").start(this::receive);
     }
     public HelloOk hello(){return hello;}
+    public long id(){return hello.connection();}
     public boolean connected(){synchronized(pending){return closed==null;}}
     public long closedAt(){synchronized(pending){return closedAt;}}
     public void onNotice(Consumer<Notice> handler){notice=handler;}
+    /** Commit notices (README.md §3.8) are handed to this consumer on the reply thread, in stream order. */
+    public void onCommitNotice(Consumer<CommitNotice> handler){commitNotice=handler;}
+    /** Starts or stops this connection's watch; returns the owner's published version when it took effect. */
+    public long watchCommits(boolean on)throws IOException{
+        Message reply=request(new WatchCommits(on?1:0));
+        if(!(reply instanceof CommitsWatched watched))throw new Violation("unexpected owner reply");
+        return watched.txid();
+    }
     public Message request(Message message)throws IOException {
         CompletableFuture<Message> result=new CompletableFuture<>();
         synchronized(sending){long id=allocate();synchronized(pending){pending.put(id,result);}try{PageProtocol.write(output,new Frame(id,message),hello.pageSize());}catch(IOException failure){fail(failure);throw classified(failure);}}
@@ -103,12 +115,13 @@ public final class PageConnection implements AutoCloseable {
         synchronized(sending){long id=allocate();try{PageProtocol.write(output,new Frame(id,message),hello.pageSize());}catch(IOException failure){fail(failure);throw classified(failure);}}
     }
     /** Serializes an entire commit, keeping other requests outside the delta. */
-    public Message commit(CommitBegin begin,Iterable<CommitPages> batches)throws IOException {
+    public Message commit(CommitBegin begin,Iterable<CommitPages> batches)throws IOException { return commit(begin,batches,CommitEnd.unknown(),null); }
+    public Message commit(CommitBegin begin,Iterable<CommitPages> batches,CommitEnd end,java.util.function.LongConsumer onCommitted)throws IOException {
         CompletableFuture<Message> result=new CompletableFuture<>();
         synchronized(sending){
             send(begin);for(CommitPages pages:batches)send(pages);
-            long id=allocate(); synchronized(pending){pending.put(id,result);}
-            try { PageProtocol.write(output,new Frame(id,new CommitEnd()),hello.pageSize()); }
+            long id=allocate(); synchronized(pending){pending.put(id,result);if(onCommitted!=null)committedHooks.put(id,onCommitted);}
+            try { PageProtocol.write(output,new Frame(id,end),hello.pageSize()); }
             catch(IOException failure){fail(failure);throw classified(failure);}
         }
         try { return result.get(); }
@@ -126,8 +139,11 @@ public final class PageConnection implements AutoCloseable {
     private void receive(){
         try{while(true){Frame frame=PageProtocol.read(input,hello.pageSize());if(frame==null)throw new IOException("page owner disconnected");
             if(frame.message() instanceof Notice value){if(notice!=null)notice.accept(value);continue;}
-            CompletableFuture<Message> future;synchronized(pending){future=pending.remove(frame.requestId());}
+            if(frame.message() instanceof CommitNotice value){var handler=commitNotice;if(handler!=null)handler.accept(value);continue;}
+            CompletableFuture<Message> future;java.util.function.LongConsumer committedHook;
+            synchronized(pending){future=pending.remove(frame.requestId());committedHook=committedHooks.remove(frame.requestId());}
             if(future==null)throw new Violation("unexpected page-service reply");
+            if(committedHook!=null&&frame.message() instanceof Committed value)committedHook.accept(value.txid());
             if(frame.message() instanceof PageProtocol.Error error){RemoteFailure failure=new RemoteFailure(error);future.completeExceptionally(failure);if(failure.fatal())throw failure;}
             else future.complete(frame.message());
         }}catch(IOException failure){fail(failure);}catch(RuntimeException failure){fail(new IOException("page reply handler failed",failure));}
@@ -137,7 +153,7 @@ public final class PageConnection implements AutoCloseable {
     }
     private void fail(IOException failure){
         failure=classified(failure);
-        synchronized(pending){if(closed!=null)return;closed=failure;closedAt=System.nanoTime();for(var result:pending.values())result.completeExceptionally(failure);pending.clear();}
+        synchronized(pending){if(closed!=null)return;closed=failure;closedAt=System.nanoTime();for(var result:pending.values())result.completeExceptionally(failure);pending.clear();committedHooks.clear();}
         try{transport.close();}catch(Exception cleanup){failure.addSuppressed(cleanup);}
     }
     public void close(){fail(new IOException("page connection closed"));}

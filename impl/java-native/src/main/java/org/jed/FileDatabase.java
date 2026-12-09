@@ -161,6 +161,9 @@ final class FileDatabase implements AutoCloseable {
         }
     }
     boolean client() { return remote != null; }
+    /** A page client's connection (change-notifications.md §4: watch_commits and commit notices); null for an owner. */
+    org.jed.host.PageConnection pageConnection() { return remote == null ? null : remote.connection(); }
+    void stageCommit(org.jed.host.PageProtocol.CommitEnd end, java.util.function.LongConsumer onCommitted) { if (remote != null) remote.stageCommit(end, onCommitted); }
     void enableReadAhead() { if (remote != null) remote.enableReadAhead(); }
     boolean connected() { return !closed && (remote == null || remote.connected()); }
     int commitStatus(long txid,long digest) throws IOException { return remote == null ? serviceWindows().status(txid,digest) : remote.commitStatus(txid,digest); }

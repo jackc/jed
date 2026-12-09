@@ -40,6 +40,11 @@ final class RemoteBlockStore implements BlockStore {
     RemoteBlockStore(PageConnection connection){this.connection=connection;pageSize=connection.hello().pageSize();connection.onNotice(notice->{if(notice.kind()==1)handoffPaused=notice.connection()!=connection.hello().connection();else if(notice.kind()==2)handoffPaused=false;});}
     int pageSize(){return pageSize;}
     boolean connected(){return connection.connected();}
+    PageConnection connection(){return connection;}
+    private CommitEnd stagedEnd;
+    private java.util.function.LongConsumer stagedCommitted;
+    /** The next commit's table set (README.md §3.5) and what runs when its committed reply is read. */
+    synchronized void stageCommit(CommitEnd end,java.util.function.LongConsumer onCommitted){stagedEnd=end;stagedCommitted=onCommitted;}
     long promotionPausedUntil(){return handoffPaused&&connection.closedAt()!=0?connection.closedAt()+2_000_000_000L:0;}
     boolean ownerReadOnly(){return(connection.hello().flags()&2)!=0;}
     void preferOwnership(){if((connection.hello().flags()&4)!=0)try{requestOwnership();}catch(IOException ignored){}}
@@ -75,7 +80,7 @@ final class RemoteBlockStore implements BlockStore {
         incarnation=owner.clone();meta=parsed;virtualSize=Math.max(virtualSize,meta.pageCount()*pageSize);
     }
     synchronized void abort()throws IOException{
-        staged.clear();
+        staged.clear();stagedEnd=null;stagedCommitted=null;
         if(writeMeta!=null){
             writeMeta=null;
             // Aborting stages no publication. EOF releases the owner's writer gate too,
@@ -122,7 +127,8 @@ final class RemoteBlockStore implements BlockStore {
         if(!batch.isEmpty())batches.add(new CommitPages(List.copyOf(batch)));
         // This preflight happens before any frame is sent, including the manifest size limit.
         PageProtocol.encode(new Frame(1,new CommitBegin(next.txid(),encoded,manifests)),pageSize);
-        Committed reply=expect(connection.commit(new CommitBegin(next.txid(),encoded,manifests),batches),Committed.class);
+        CommitEnd end=stagedEnd==null?CommitEnd.unknown():stagedEnd;var onCommitted=stagedCommitted;stagedEnd=null;stagedCommitted=null;
+        Committed reply=expect(connection.commit(new CommitBegin(next.txid(),encoded,manifests),batches,end,onCommitted),Committed.class);
         if(reply.txid()!=next.txid())throw new Violation("wrong committed generation");
         writeMeta=null;meta=next;staged.clear();
     }

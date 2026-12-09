@@ -14,6 +14,8 @@ public final class Database implements AutoCloseable {
     private final Object publicationLock = new Object();
     private Database scratchOwner;
     private Engine.Snapshot committed = Engine.Snapshot.empty();
+    /** change-notifications.md §4: the hook, its event queue and the reported txids. */
+    final CommitNotifier notifier = new CommitNotifier();
     private Object writer;
     private Session transactionWriter;
     private java.util.List<Database> writerDomains = java.util.List.of();
@@ -98,6 +100,7 @@ public final class Database implements AutoCloseable {
                 String path = source.path() == null ? null : source.options().storageHost != null ? source.path().normalize().toString() : source.path().toRealPath().toString();
                 opened.scratchOwner = this;
                 attachments.put(name, new Attachment(opened, readOnly, path)); adopted = true;
+                notifier.attached(name, opened.committed.version());
             }
         } catch (java.io.IOException failure) { throw Engine.storageError(failure); }
         finally { if (!adopted) opened.close(); }
@@ -108,7 +111,7 @@ public final class Database implements AutoCloseable {
         Attachment attachment = attachments.get(name);
         if (attachment == null) throw new SqlException("42704", "database is not attached: " + name);
         if (snapshotPins != 0) throw new SqlException("55006", "database is in use: " + name);
-        attachments.remove(name); attachment.database().close();
+        attachments.remove(name); notifier.detached(name); attachment.database().close();
     }
     synchronized boolean domainReadOnly(String name) {
         if (name.equals("temp")) return false;
@@ -202,7 +205,7 @@ public final class Database implements AutoCloseable {
                     : new org.jed.host.PageProtocol.WireCredential(credential.kind,
                         credential.kind == 1 ? new String(credential.bytes, java.nio.charset.StandardCharsets.UTF_8) : "",
                         credential.kind == 2 ? credential.bytes.clone() : new byte[0]);
-                var hello = new org.jed.host.PageProtocol.Hello(1, 1, org.jed.storage.PageFormat.VERSION, options.readOnly() ? 1 : 0, "jed-java", wire);
+                var hello = new org.jed.host.PageProtocol.Hello(org.jed.host.PageProtocol.VERSION, org.jed.host.PageProtocol.VERSION, org.jed.storage.PageFormat.VERSION, options.readOnly() ? 1 : 0, "jed-java", wire);
                 var connection = new org.jed.host.PageConnection(streams.input(), streams.output(), streams, hello, notice -> { });
                 if (!future.complete(connection)) connection.close();
             } catch (Exception failure) {
@@ -325,6 +328,18 @@ public final class Database implements AutoCloseable {
     }
     /** Re-election occurs at new transaction boundaries; existing pins retain their failed role. */
     private synchronized void ensureRole() {
+        FileDatabase before = file;
+        try { elect(); }
+        finally {
+            // change-notifications.md §4: a client that reconnects with a hook installed watches again;
+            // the commits it missed fold into one unknown-tables event.
+            if (file != before && file != null && notifier.enabled()) {
+                var connection = file.pageConnection();
+                if (connection != null && connection.connected()) watch(connection, true, true); else notifier.watchEnded();
+            }
+        }
+    }
+    private void elect() {
         if (roleFailure != null) throw roleFailure;
         if (file == null || file.connected()) return;
         if (closed) throw new SqlException("55000", "database is closed");
@@ -568,6 +583,7 @@ public final class Database implements AutoCloseable {
                 for (var entry : attached.entrySet()) { Pin pin = entry.getValue().database().pinSnapshot(); acquired.add(pin); roots.put(entry.getKey(), pin.snapshot()); }
                 if (session != null) { var temp = session.tempSnapshot(); roots.put("temp", temp); if (temp.version() != 0) acquired.add(session.tempDatabase().pin(temp)); }
                 var value = main.snapshot().withDomains(roots);
+                observe(value);
                 synchronized (this) { return new Pin(value, () -> closePins(acquired), acquired); }
             } catch (RuntimeException | Error failure) { try { closePins(acquired); } catch (RuntimeException cleanup) { failure.addSuppressed(cleanup); } throw failure; }
             finally { synchronized (this) { snapshotPins--; } }
@@ -609,7 +625,9 @@ public final class Database implements AutoCloseable {
                 var roots = new java.util.TreeMap<String, Engine.Snapshot>();
                 for (var entry : attached.entrySet()) roots.put(entry.getKey(), entry.getValue().database().snapshot());
                 if (session != null) roots.put("temp", session.tempSnapshot());
-                return snapshot().withDomains(roots);
+                var value = snapshot().withDomains(roots);
+                observe(value);
+                return value;
             } finally { synchronized (this) { snapshotPins--; } }
         }
     }
@@ -782,6 +800,18 @@ public final class Database implements AutoCloseable {
         }
         if (changes.stream().filter(change -> change.database().file != null).count() > 1)
             throw new SqlException("0A000", "a transaction may modify at most one durable database");
+        // change-notifications.md §4: table sets are computed when a hook is installed or the
+        // database takes part in the page service (a client sends its set, an owner its watchers').
+        java.util.Map<String, CommitNotifier.Pending> events = new java.util.TreeMap<>();
+        for (Change change : changes) {
+            if (change.name().equals("temp")) continue;
+            Database target = change.database();
+            boolean service = target.file != null && (target.file.client() || target.pageService != null);
+            if (!notifier.enabled() && !service) continue;
+            CommitNotifier.Pending event = CommitNotifier.pending(change.name(), change.before(), change.after());
+            events.put(change.name(), event);
+            if (target.file != null && target.file.client()) target.file.stageCommit(event.wire(), txid -> notifier.committed(event, txid));
+        }
         java.util.Map<Database, MemoryDomain.Staged> staged = new java.util.IdentityHashMap<>();
         try {
             if (changes.size() > 1) for (Change change : changes) if (change.database().file != null) {
@@ -806,7 +836,88 @@ public final class Database implements AutoCloseable {
             for (Change change : changes) if (change.database().memory != null)
                 change.database().committed = change.database().memory.adopt(staged.get(change.database()));
         } catch (java.io.IOException failure) { throw Engine.storageError(failure); }
+        // Durable: queue main's event first, then the attachments' by name, before any later begin.
+        CommitNotifier.Pending mainEvent = events.remove("main");
+        java.util.List<CommitNotifier.Pending> ordered = new java.util.ArrayList<>();
+        if (mainEvent != null) ordered.add(mainEvent);
+        ordered.addAll(events.values());
+        for (CommitNotifier.Pending event : ordered) {
+            Database target = event.database().equals("main") ? this : domainDatabase(session, event.database());
+            long txid = target.committed.version();
+            notifier.committed(event, txid);
+            if (target.pageService != null) target.pageService.notifyCommit(txid, event.wire(), null);
+        }
     }
+    /** change-notifications.md §2.3: the committing call delivers once it released every lock. */
+    void deliverCommitEvents() { notifier.deliver(); }
+    /** A page client's own watch covers main, so a begin does not report main's commits itself. */
+    private synchronized boolean mainWatched() {
+        var connection = file == null ? null : file.pageConnection();
+        return connection != null && connection.connected() && notifier.watching(connection);
+    }
+    /** change-notifications.md §4 Observation: a begin pinned these roots. */
+    private void observe(Engine.Snapshot value) {
+        if (!notifier.enabled()) return;
+        var pinned = new java.util.ArrayList<java.util.Map.Entry<String, Long>>();
+        pinned.add(java.util.Map.entry("main", value.withoutDomains().version()));
+        for (var entry : value.domains().entrySet())
+            if (!entry.getKey().equals("main") && !entry.getKey().equals("temp")) pinned.add(java.util.Map.entry(entry.getKey(), entry.getValue().version()));
+        pinned.subList(1, pinned.size()).sort((a, b) -> SqlText.compare(a.getKey(), b.getKey()));
+        notifier.observed(pinned, mainWatched());
+    }
+    /**
+     * Installs, replaces or removes (null) the handle's commit hook (change-notifications.md §2).
+     * A page client watches its owner's commits while it has a hook.
+     */
+    public void setCommitHook(java.util.function.Consumer<CommitEvent> hook) {
+        org.jed.host.PageConnection connection;
+        synchronized (this) {
+            if (closed) throw new SqlException("55000", "database is closed");
+            var current = new java.util.HashMap<String, Long>();
+            current.put("main", committed.version());
+            for (var entry : attachments.entrySet()) current.put(entry.getKey(), entry.getValue().database().committed.version());
+            notifier.setHook(hook, current);
+            connection = file == null ? null : file.pageConnection();
+        }
+        if (connection != null && connection.connected()) watch(connection, hook != null, false);
+    }
+    private void watch(org.jed.host.PageConnection connection, boolean on, boolean reportGap) {
+        try {
+            if (on) connection.onCommitNotice(notice -> {
+                notifier.foreign("main", notice.txid(), notice.tables(), (notice.flags() & 2) == 0, (notice.flags() & 1) != 0);
+                notifier.deliverAsync();
+            });
+            long txid = connection.watchCommits(on);
+            if (on) notifier.watchStarted(txid, reportGap, connection); else notifier.watchEnded();
+        } catch (java.io.IOException failure) { /* Best effort: a reconnecting handle watches again. */ }
+    }
+    /**
+     * The txid of the newest commit to {@code name} this handle can see now, after bringing it up
+     * to date as a read begin does (change-notifications.md §1). Delivers queued events first.
+     */
+    public long dataVersion(String name) {
+        if (name.equals("temp")) throw new SqlException("42704", "database \"temp\" has no data version");
+        synchronized (this) { if (!name.equals("main") && !attachments.containsKey(name)) throw new SqlException("42704", "database \"" + name + "\" is not attached"); }
+        long version;
+        try (Pin pin = pinSnapshot((Session) null)) {
+            Engine.Snapshot value = pin.snapshot();
+            if (name.equals("main")) version = value.withoutDomains().version();
+            else {
+                Engine.Snapshot attached = value.domains().get(name);
+                if (attached == null) throw new SqlException("42704", "database \"" + name + "\" is not attached");
+                version = attached.version();
+            }
+        }
+        notifier.deliver();
+        return version;
+    }
+    /** An owner publishing a client commit (pageservice README §3.8): the hook hears of it with its tables. */
+    void clientCommitPublished(long txid, org.jed.host.PageProtocol.CommitEnd end) {
+        notifier.foreign("main", txid, end.tables(), (end.flags() & 2) == 0, (end.flags() & 1) != 0);
+    }
+    /** A commit no one reports (a maintenance commit) moved main to txid. */
+    void unreportedCommit(long txid) { notifier.advanced("main", txid); }
+    void deliverCommitEventsAsync() { notifier.deliverAsync(); }
     private static SqlException domainLimit(SqlException failure, String name) {
         return failure.sqlState().equals("54P06") && !name.equals("main")
             ? new SqlException("54P06", failure.getMessage().replace("\"main\"", "\"" + name + "\"")) : failure;

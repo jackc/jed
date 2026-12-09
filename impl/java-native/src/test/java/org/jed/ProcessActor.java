@@ -58,6 +58,8 @@ public final class ProcessActor {
             }, builder.build());
         } else database = action.equals("create") ? Database.create(path, builder.build()) : Database.open(path, builder.build());
         Session reader = null, writer = null;
+        // The commit events a COMMIT_HOOK hook recorded, cleared by COMMIT_EVENTS (change-notifications.md).
+        var events = new ArrayList<String>();
         try (database; BufferedReader input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             System.out.println("READY"); System.out.flush();
             String line;
@@ -86,6 +88,15 @@ public final class ProcessActor {
                         case "ROLE" -> value = database.processRole(argument);
                         case "TXID" -> value = Long.toUnsignedString(database.processTxid());
                         case "PAGE_COUNT" -> value = Long.toUnsignedString(database.processPageCount());
+                        case "DATA_VERSION" -> value = Long.toUnsignedString(database.dataVersion(argument.isEmpty() ? "main" : argument));
+                        case "COMMIT_HOOK" -> database.setCommitHook(event -> { synchronized (events) { events.add(render(event)); } });
+                        case "COMMIT_EVENTS" -> { synchronized (events) { value = String.join("; ", events); events.clear(); } }
+                        // As COMMIT_EVENTS once at least n events arrived (at most 10 s): another process's commits arrive on a delivery thread.
+                        case "COMMIT_EVENTS_WAIT" -> {
+                            int want = Integer.parseInt(argument); long deadline = System.nanoTime() + 10_000_000_000L;
+                            while (true) { synchronized (events) { if (events.size() >= want) break; } if (System.nanoTime() >= deadline) break; Thread.sleep(5); }
+                            synchronized (events) { value = String.join("; ", events); events.clear(); }
+                        }
                         case "HANGUP_NEXT_ACK" -> database.interruptNextAcknowledgement(false);
                         case "CRASH_NEXT_ACK" -> database.interruptNextAcknowledgement(true);
                         case "CLOSE" -> { if (reader != null) reader.close(); reader = null; if (writer != null) writer.close(); writer = null; ok(""); return; }
@@ -95,6 +106,10 @@ public final class ProcessActor {
                 } catch (SqlException failure) { error(failure); }
             }
         } finally { if (reader != null) reader.close(); if (writer != null) writer.close(); }
+    }
+    private static String render(CommitEvent event) {
+        String tables = event.tables() == null ? "?" : event.tables().isEmpty() ? "-" : String.join(",", event.tables());
+        return event.database() + " " + Long.toUnsignedString(event.txid()) + " " + tables + (event.schemaChanged() ? " schema" : "");
     }
     private static Credential key(String text) { return Credential.hostKey(HexFormat.of().parseHex(text)); }
     private static String sql(String text) { return new String(HexFormat.of().parseHex(text), StandardCharsets.UTF_8); }

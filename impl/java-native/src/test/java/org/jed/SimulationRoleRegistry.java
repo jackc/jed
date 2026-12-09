@@ -33,7 +33,7 @@ final class SimulationRoleRegistry {
                     if (owner.process == process || owner.service == null) throw new IllegalStateException("duplicate or unpublished simulated ownership");
                 }
                 var link = network.connect(process, owner.process, name); link.serve(owner.service); var streams = link.client.connection();
-                try { return new PageConnection(streams.input(), streams.output(), streams, new PageProtocol.Hello(1, 1, PageFormat.VERSION, readOnly ? 1 : 0, "java-simulation", PageProtocol.WireCredential.none()), notice -> { }); }
+                try { return new PageConnection(streams.input(), streams.output(), streams, new PageProtocol.Hello(PageProtocol.VERSION, PageProtocol.VERSION, PageFormat.VERSION, readOnly ? 1 : 0, "java-simulation", PageProtocol.WireCredential.none()), notice -> { }); }
                 catch (IOException | RuntimeException | Error failure) { streams.close(); throw failure; }
             }
             public byte[] incarnation(Path path) { synchronized (SimulationRoleRegistry.this) { return owners.get(path.toString()).incarnation.clone(); } }
