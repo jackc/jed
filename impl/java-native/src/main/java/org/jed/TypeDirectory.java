@@ -144,9 +144,10 @@ final class TypeDirectory {
 
         /** Records every scalar type {@code type} names (an array's or range's element; a composite only by name). */
         void collect(SqlType type) {
+            if (type.domain() != null) return;
             switch (type.kind()) {
                 case ARRAY, RANGE -> collect(type.element());
-                case COMPOSITE, RECORD, UNKNOWN -> { }
+                case COMPOSITE, RECORD, UNKNOWN, ENUM, DOMAIN -> { }
                 default -> use(identity(type));
             }
         }
@@ -174,8 +175,10 @@ final class TypeDirectory {
         }
         /** A whole type reference of a non-column use: code, then what follows it. */
         void reference(Encoding.Sink out, SqlType type) {
+            if (type.domain() != null) { out.u8(22); out.sized(SqlText.encode(type.domain())); return; }
             switch (type.kind()) {
                 case COMPOSITE -> { out.u8(14); out.sized(SqlText.encode(type.name())); }
+                case ENUM -> { out.u8(21); out.sized(SqlText.encode(type.name())); }
                 case ARRAY -> { out.u8(15); reference(out, type.element()); }
                 case RANGE -> { out.u8(17); out.u8(SCALAR); out.u16(indexOf(identity(type.element()).name())); out.unsigned(0xFFFFFFFFL, 4); }
                 default -> { out.u8(SCALAR); rest(out, type); }

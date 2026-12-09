@@ -35,6 +35,10 @@ public final class SqlCasts {
         if (target == SqlType.JSON) return from == SqlType.JSON ? source : SqlValue.ofJson(from == SqlType.JSONB ? source.asJsonb().render() : source.asText());
         if (target == SqlType.JSONB) return from == SqlType.JSONB ? source : SqlValue.ofJsonb(JsonNode.parse(from == SqlType.JSON ? source.asJson() : source.asText(), true));
         if (from.equals(target) && (from.kind() == SqlType.Kind.ARRAY || from.isComposite())) return source;
+        if (target.kind() == SqlType.Kind.ENUM) {
+            if (from.kind() == SqlType.Kind.ENUM) return source;
+            return SqlValue.ofEnum(target, target.labels().parse(target.name(), source.asText()));
+        }
         if (target.isComposite()) {
             if (from.kind() == SqlType.Kind.TEXT) return CompositeValues.parse(source.asText(), target, meter);
             var fields = new java.util.ArrayList<SqlValue>();
@@ -182,6 +186,8 @@ public final class SqlCasts {
             for (int i = 0; i < from.fields().size(); i++) if (!allowed(from.fields().get(i).type(), to.fields().get(i).type())) return false;
             return true;
         }
+        if (from.kind() == SqlType.Kind.ENUM || to.kind() == SqlType.Kind.ENUM)
+            return from.equals(to) || from.kind() == SqlType.Kind.TEXT || to.kind() == SqlType.Kind.TEXT;
         if (from.kind() == SqlType.Kind.ARRAY && to.kind() == SqlType.Kind.ARRAY) return allowed(from.element(), to.element());
         if (from.kind() == SqlType.Kind.ARRAY && to.kind() == SqlType.Kind.TEXT || from.kind() == SqlType.Kind.TEXT && to.kind() == SqlType.Kind.ARRAY) return true;
         if (from.kind() == to.kind()) return true;
@@ -191,6 +197,12 @@ public final class SqlCasts {
             if (fact.from().equals(source) && fact.to().equals(target)) return true;
         }
         return false;
+    }
+
+    /** A disallowed cast with an enum on either side (or as an array element) is 42846 (enum.md §2). */
+    static boolean coercionError(SqlType from, SqlType to) {
+        if (from.kind() == SqlType.Kind.ARRAY && to.kind() == SqlType.Kind.ARRAY) return coercionError(from.element(), to.element());
+        return from.kind() == SqlType.Kind.ENUM || to.kind() == SqlType.Kind.ENUM || to == SqlType.JSONPATH;
     }
 
     private static long parseInteger(String input, SqlType target) {

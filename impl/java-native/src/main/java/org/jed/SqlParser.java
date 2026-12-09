@@ -11,7 +11,7 @@ import java.util.HashMap;
 
 /** Syntax only: no value evaluation or host-dependent coercion during parsing. */
 final class SqlParser {
-    sealed interface Statement permits Analyze, Merge, Reindex, CreateSequence, AlterSequence, DropSequence, Select, Values, CreateTable, DropTable, CreateView, DropView, CreateType, DropType, Insert, Update, Delete, Transaction, CreateIndex, DropIndex, AlterTable, Explain, SetOperation, QueryTail, With, RefreshMatview {}
+    sealed interface Statement permits Analyze, Merge, Reindex, CreateSequence, AlterSequence, DropSequence, Select, Values, CreateTable, DropTable, CreateView, DropView, CreateType, DropType, CreateEnum, AlterType, Insert, Update, Delete, Transaction, CreateIndex, DropIndex, AlterTable, Explain, SetOperation, QueryTail, With, RefreshMatview {}
     record Analyze(Name table, List<String> columns) implements Statement { Analyze { columns = List.copyOf(columns); } }
     sealed interface Expr permits Extrema, JsonSql, Window, ColumnSlot, Literal, Name, Parameter, Unary, Binary, Cast, Call, Conditional, Star, Default, StoredValue, StoredExpression, UnparsedExpression, Subquery, Exists, In, Between, Quantified, ArrayConstructor, RowConstructor, Access, Field, Collate, NamedArgument, Assigned {}
     /** A virtual generated column's coerced expansion (generated-columns.md §5.2): {@code value} assigned to {@code type}. Never parsed. */
@@ -167,6 +167,10 @@ final class SqlParser {
     record DropSequence(List<Name> names, boolean ifExists, boolean cascade) implements Statement { DropSequence { names = List.copyOf(names); } }
     record CreateType(Name name, List<Column> fields) implements Statement { CreateType { fields = List.copyOf(fields); } }
     record DropType(List<Name> names, boolean ifExists, boolean cascade) implements Statement { DropType { names = List.copyOf(names); } }
+    /** CREATE TYPE name AS ENUM (labels…) (enum.md §1). */
+    record CreateEnum(Name name, List<String> labels) implements Statement { CreateEnum { labels = List.copyOf(labels); } }
+    /** ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'label' [BEFORE | AFTER 'neighbor'] (enum.md §1.1); {@code action} names any other form (0A000). */
+    record AlterType(Name name, String action, String label, boolean ifNotExists, String neighbor, boolean before) implements Statement { }
     record DropTable(List<Name> names, boolean ifExists, boolean cascade) implements Statement { DropTable { names = List.copyOf(names); } }
     record Insert(Name table, List<String> columns, List<List<Expr>> values, Statement query,
                   boolean defaultValues, List<Item> returning, String oldAlias, String newAlias, String overriding, String alias, Conflict conflict) implements Statement {
@@ -746,7 +750,13 @@ final class SqlParser {
         if (temporary) throw syntax("expected TABLE after TEMP");
         if (take("sequence")) { boolean exists = ifNotExists(); Name name = name(); return new CreateSequence(name, exists, sequenceOptions(false)); }
         if (take("type")) {
-            Name name = name(); expect("as"); expect("("); List<Column> fields = new ArrayList<>();
+            Name name = name(); expect("as");
+            if (take("enum")) {
+                expect("("); List<String> labels = new ArrayList<>();
+                if (!take(")")) { do { labels.add(stringLiteral()); } while (take(",")); expect(")"); }
+                return new CreateEnum(name, labels);
+            }
+            expect("("); List<Column> fields = new ArrayList<>();
             if (!take(")")) { do { fields.add(column()); } while (take(",")); expect(")"); }
             return new CreateType(name, fields);
         }
@@ -1130,7 +1140,20 @@ final class SqlParser {
         expect(")"); Expr where = take("where") ? storedExpression() : null;
         return new CreateIndex(name, table, unique, ifNotExists, method, keys, where);
     }
+    private String stringLiteral() { if (peek().kind() != Lexer.Kind.STRING) throw syntax("expected a string literal"); return tokens.get(at++).text(); }
     private Statement alter() {
+        if (take("type")) {
+            Name name = name();
+            if (take("add")) {
+                expect("value"); boolean exists = ifNotExists(); String label = stringLiteral(); String neighbor = null; boolean before = false;
+                if (take("before")) { before = true; neighbor = stringLiteral(); } else if (take("after")) neighbor = stringLiteral();
+                return new AlterType(name, "add_value", label, exists, neighbor, before);
+            }
+            String action = take("rename") ? "rename" : take("owner") ? "owner" : take("set") ? "set" : take("drop") ? "drop" : take("alter") ? "alter" : null;
+            if (action == null) throw syntax("unknown ALTER TYPE form");
+            while (peek().kind() != Lexer.Kind.END && !is(";")) at++;
+            return new AlterType(name, action, null, false, null, false);
+        }
         if (take("sequence")) {
             boolean exists = ifExists(); Name name = name();
             if (take("rename")) { expect("to"); return new AlterSequence(name, exists, identifier(), List.of()); }

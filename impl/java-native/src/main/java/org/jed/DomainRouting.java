@@ -21,7 +21,7 @@ final class DomainRouting {
     static Route route(SqlParser.Statement statement, Engine.Snapshot roots) {
         SqlParser.Name target = target(statement);
         if (target == null) return new Route("main", statement);
-        boolean create = statement instanceof SqlParser.CreateTable || statement instanceof SqlParser.CreateView || statement instanceof SqlParser.CreateType || statement instanceof SqlParser.CreateSequence;
+        boolean create = statement instanceof SqlParser.CreateTable || statement instanceof SqlParser.CreateView || statement instanceof SqlParser.CreateType || statement instanceof SqlParser.CreateEnum || statement instanceof SqlParser.CreateSequence;
         boolean temporary = statement instanceof SqlParser.CreateTable table && table.temporary() || statement instanceof SqlParser.CreateView view && view.temporary();
         if (temporary && target.parts().size() == 2 && !target.parts().getFirst().equals("temp")) throw new SqlException("42601", "temporary relation must use temp database");
         String domain = temporary ? "temp" : scope(roots, target, create); roots.domain(domain);
@@ -43,6 +43,7 @@ final class DomainRouting {
             case SqlParser.CreateSequence x -> new SqlParser.CreateSequence(name, x.ifNotExists(), x.options());
             case SqlParser.AlterSequence x -> new SqlParser.AlterSequence(name, x.ifExists(), x.newName(), x.options());
             case SqlParser.CreateType x -> new SqlParser.CreateType(name, x.fields());
+            case SqlParser.CreateEnum x -> new SqlParser.CreateEnum(name, x.labels());
             case SqlParser.Reindex x -> new SqlParser.Reindex(x.target(), name, x.concurrently());
             case SqlParser.DropTable x -> new SqlParser.DropTable(localNames(x.names(), roots, domain), x.ifExists(), x.cascade());
             case SqlParser.DropView x -> new SqlParser.DropView(localNames(x.names(), roots, domain), x.ifExists(), x.cascade(), x.materialized());
@@ -113,7 +114,7 @@ final class DomainRouting {
     }
     static void validate(SqlParser.Statement statement, Engine.Snapshot roots, String domain) {
         SqlParser.Name target = target(statement);
-        boolean create = statement instanceof SqlParser.CreateTable || statement instanceof SqlParser.CreateView || statement instanceof SqlParser.CreateSequence || statement instanceof SqlParser.CreateType;
+        boolean create = statement instanceof SqlParser.CreateTable || statement instanceof SqlParser.CreateView || statement instanceof SqlParser.CreateSequence || statement instanceof SqlParser.CreateType || statement instanceof SqlParser.CreateEnum;
         if (target != null) {
             if (create && target.parts().getLast().startsWith("jed_")) throw new SqlException("42939", "reserved relation name");
             if (!create && CatalogRelation.recognized(target)) throw new SqlException("42809", "cannot modify system relation");
@@ -148,7 +149,7 @@ final class DomainRouting {
         return switch (statement) {
             case SqlParser.Analyze x -> x.table(); case SqlParser.Insert x -> x.table(); case SqlParser.Update x -> x.table(); case SqlParser.Delete x -> x.table(); case SqlParser.Merge x -> x.table();
             case SqlParser.CreateTable x -> x.name(); case SqlParser.CreateView x -> x.name(); case SqlParser.CreateIndex x -> x.table(); case SqlParser.AlterTable x -> x.table();
-            case SqlParser.CreateSequence x -> x.name(); case SqlParser.AlterSequence x -> x.name(); case SqlParser.CreateType x -> x.name(); case SqlParser.Reindex x -> x.name();
+            case SqlParser.CreateSequence x -> x.name(); case SqlParser.AlterSequence x -> x.name(); case SqlParser.CreateType x -> x.name(); case SqlParser.CreateEnum x -> x.name(); case SqlParser.Reindex x -> x.name();
             case SqlParser.DropTable x -> x.names().getFirst(); case SqlParser.DropView x -> x.names().getFirst(); case SqlParser.DropIndex x -> x.names().getFirst(); case SqlParser.DropSequence x -> x.names().getFirst(); case SqlParser.DropType x -> x.names().getFirst();
             default -> null;
         };

@@ -53,6 +53,7 @@ final class MemoryAccount {
             case COMPOSITE, RECORD -> { long bytes = 0; for (SqlValue field : value.asComposite()) bytes = add(bytes, value(field)); yield bytes; }
             case ARRAY -> { long bytes = MemorySchedule.ARRAY_DIM * value.asArray().dimensions(); for (SqlValue item : value.asArray().elements()) bytes = add(bytes, value(item)); yield bytes; }
             case TEXT, BPCHAR -> SqlText.encode(value.asText()).length;
+            case ENUM -> SqlText.encodedLength(value.asEnum().text);
             case BYTEA -> value.asBytes().length;
             case DECIMAL -> value.asDecimal().isZero() ? 0 : MemorySchedule.DECIMAL_GROUP * ((value.asDecimal().precision() + 3L) / 4);
             default -> throw new SqlException("0A000", "logical memory payload unavailable for " + value.type());

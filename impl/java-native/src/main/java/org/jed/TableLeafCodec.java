@@ -12,6 +12,7 @@ import org.jed.storage.PersistentTree;
 final class TableLeafCodec implements LeafCodec {
     private final List<SqlType> types;
     private final int[] keyOffsets;
+    private final int[] keyColumns;
     private final int fixedKeyWidth;
     private final org.jed.storage.Pager pager;
     private final long highWater;
@@ -27,11 +28,13 @@ final class TableLeafCodec implements LeafCodec {
     }
     TableLeafCodec(List<SqlType> types, int[] primaryKey) { this(types, primaryKey, null, 0); }
     TableLeafCodec(List<SqlType> types, int[] primaryKey, org.jed.storage.Pager pager, long highWater) { this(types, primaryKey, pager, highWater, false); }
+    /** This codec over re-resolved column types of the same storage shape. */
+    TableLeafCodec retyped(List<SqlType> replacement) { return new TableLeafCodec(replacement, keyColumns, pager, highWater, false); }
     static TableLeafCodec index() { return new TableLeafCodec(List.of(), new int[0], null, 0, true); }
     /** v56 catalog tree: raw entry keys (never fixed-key, nothing elided) and one bytea body column. */
     static TableLeafCodec catalog(org.jed.storage.Pager pager, long highWater) { return new TableLeafCodec(List.of(SqlType.BYTEA), new int[0], pager, highWater, true); }
     private TableLeafCodec(List<SqlType> types, int[] primaryKey, org.jed.storage.Pager pager, long highWater, boolean index) {
-        this.pager = pager; this.highWater = highWater;
+        this.pager = pager; this.highWater = highWater; this.keyColumns = primaryKey.clone();
         this.types = List.copyOf(types);
         keyOffsets = new int[types.size()]; Arrays.fill(keyOffsets, -1);
         int keyWidth = primaryKey.length == 0 ? 8 : 0;

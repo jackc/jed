@@ -39,6 +39,7 @@ final class SpillRows {
                 case I16, I32, I64 -> out.writeLong(value.asInteger());
                 case F32, F64 -> out.writeLong(Double.doubleToRawLongBits(value.asFloat()));
                 case UUID -> { out.writeLong(value.asUuid().high()); out.writeLong(value.asUuid().low()); }
+                case ENUM -> bytes(out, value.asEnum().key());
                 case INTERVAL -> { out.writeInt(value.asInterval().months()); out.writeInt(value.asInterval().days()); out.writeLong(value.asInterval().micros()); }
                 case DATE -> out.writeInt(value.asDate());
                 case TIMESTAMP, TIMESTAMPTZ -> out.writeLong(value.asTimestamp());
@@ -71,6 +72,7 @@ final class SpillRows {
                 case I16, I32, I64 -> SqlValue.ofInteger(type, in.readLong());
                 case F32, F64 -> SqlValue.ofFloat(type, Double.longBitsToDouble(in.readLong()));
                 case UUID -> SqlValue.ofUuid(new SqlUuid(in.readLong(), in.readLong()));
+                case ENUM -> { EnumLabels.Label label = type.labels().byKey(bytes(in)); if (label == null) throw new IOException("invalid scratch enum value"); yield SqlValue.ofEnum(type, label); }
                 case INTERVAL -> SqlValue.ofInterval(new SqlInterval(in.readInt(), in.readInt(), in.readLong())).relabel(type);
                 case DATE -> SqlValue.ofDate(in.readInt());
                 case TIMESTAMP, TIMESTAMPTZ -> SqlValue.ofTimestamp(type.kind() == SqlType.Kind.TIMESTAMP ? SqlType.TIMESTAMP : SqlType.TIMESTAMPTZ, in.readLong()).relabel(type);
@@ -98,6 +100,10 @@ final class SpillRows {
                     out.writeInt(type.fields().size());
                     for (SqlType.Field field : type.fields()) { bytes(out, SqlText.encode(field.name())); writeType(out, field.type()); out.writeBoolean(field.notNull()); }
                 }
+                case ENUM -> {
+                    bytes(out, SqlText.encode(type.name())); out.writeInt(type.labels().size());
+                    for (EnumLabels.Label label : type.labels().labels) { bytes(out, SqlText.encode(label.text)); bytes(out, label.key()); }
+                }
                 case BOOLEAN, I16, I32, I64, F32, F64, BYTEA, UUID, DATE, UNKNOWN, JSON, JSONB, JSONPATH -> { }
                 default -> throw new SqlException("0A000", "scratch codec unavailable for " + type);
             }
@@ -120,6 +126,12 @@ final class SpillRows {
                 }
                 case INTERVAL -> SqlType.interval(in.readInt(), in.readInt());
                 case UUID -> SqlType.UUID; case DATE -> SqlType.DATE;
+                case ENUM -> {
+                    String name = SqlText.decode(bytes(in)); int count = in.readInt(); if (count < 0) throw new IOException("invalid scratch enum");
+                    var labels = new ArrayList<EnumLabels.Label>();
+                    for (int i = 0; i < count; i++) labels.add(new EnumLabels.Label(SqlText.decode(bytes(in)), bytes(in)));
+                    yield SqlType.enumType(name, new EnumLabels(labels));
+                }
                 case TIMESTAMP, TIMESTAMPTZ -> { int precision = in.readInt(); boolean zoned = KINDS[tag] == SqlType.Kind.TIMESTAMPTZ; yield precision < 0 ? (zoned ? SqlType.TIMESTAMPTZ : SqlType.TIMESTAMP) : SqlType.timestamp(zoned, precision); }
                 case TEXT -> { int length = in.readInt(); yield length < 0 ? SqlType.TEXT : SqlType.varchar(length); }
                 case BPCHAR -> { int length = in.readInt(); yield length < 0 ? SqlType.BPCHAR : SqlType.bpchar(length); }

@@ -39,6 +39,7 @@ final class IndexKeyReader {
                 case UUID, INTERVAL -> skip(16);
                 case DECIMAL -> decimal();
                 case BYTEA -> terminated();
+                case ENUM -> { while (byteValue() != 0) { } }
                 case TEXT, BPCHAR -> {
                     if (collated) for (int level = 0; level < 3; level++) while ((byteValue() << 8 | byteValue()) != 0) { }
                     terminated();

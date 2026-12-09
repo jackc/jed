@@ -32,6 +32,7 @@ final class CatalogCodec {
         List<byte[]> stream = new ArrayList<>();
         boolean database = false;
         List<Map.Entry<String, byte[]>> directoryEntries = new ArrayList<>();
+        Map<String, SqlType> enums = new TreeMap<>(); Map<String, byte[]> domainBodies = new TreeMap<>();
         for (var stored : catalog.entries().entrySet()) {
             CatalogTree.Split key = CatalogTree.split(stored.getKey()); byte[] body = stored.getValue();
             Encoding.Sink entry = new Encoding.Sink(false);
@@ -40,6 +41,9 @@ final class CatalogCodec {
                 case CatalogTree.STATE -> { states.put(text(key.name()), body); continue; }
                 // v74: the type directory sorts last but resolves first; every type reference indexes it.
                 case CatalogTree.DIRECTORY -> { directoryEntries.add(Map.entry(text(key.name()), body)); continue; }
+                // v57/v58: enum and domain entries sort after the tables but resolve before them.
+                case CatalogTree.ENUM -> { String name = text(key.name()); enums.put(name, readEnum(name, body)); continue; }
+                case CatalogTree.DOMAIN -> { domainBodies.put(text(key.name()), body); continue; }
                 case CatalogTree.TYPE -> { entry.u8(1); entry.sized(key.name()); }
                 case CatalogTree.SEQUENCE -> { entry.u8(2); entry.sized(key.name()); }
                 case CatalogTree.COLLATION -> {
@@ -59,6 +63,11 @@ final class CatalogCodec {
         }
         if (!database) throw corrupt("the catalog tree has no database entry");
         TypeDirectory.Loaded directory = TypeDirectory.Loaded.load(directoryEntries);
+        Map<String, DomainDefinition> rawDomains = new TreeMap<>();
+        for (var entry : domainBodies.entrySet()) {
+            if (enums.containsKey(entry.getKey())) throw corrupt("a domain shares an enum type's name");
+            rawDomains.put(entry.getKey(), readDomain(entry.getKey(), entry.getValue(), directory));
+        }
         {
             for (byte[] bytes : stream) {
                 Encoding.Reader in = new Encoding.Reader(bytes);
@@ -75,8 +84,11 @@ final class CatalogCodec {
                     if (kind == 2) { sequences.put(name, readSequence(in, name)); in.end(); continue; }
                     int count = in.u16();
                     if (kind == 5) { views.put(name, readView(in, name, count)); in.end(); continue; }
-                    if (kind == 1) { rawTypes.put(name, readDefinition(in, name, count, directory)); in.end(); continue; }
-                    if (types == null) types = resolveDefinitions(rawTypes);
+                    if (kind == 1) {
+                        if (enums.containsKey(name) || rawDomains.containsKey(name)) throw corrupt("an enum or domain shares a composite type's name");
+                        rawTypes.put(name, readDefinition(in, name, count, directory)); in.end(); continue;
+                    }
+                    if (types == null) types = resolveDefinitions(rawTypes, enums, rawDomains);
                     List<Engine.Column> columns = new ArrayList<>();
                     HashSet<String> names = new HashSet<>();
                     for (int col = 0; col < count; col++) {
@@ -89,8 +101,9 @@ final class CatalogCodec {
                             || (flags & 32) != 0 && (flags & 16) == 0
                             || generated && ((flags & 8) == 0 || (flags & 20) != 0)) throw corrupt("invalid column flags");
                         SqlType type = resolveDescriptor(type(in, typeCode, directory), types);
-                        if (type.kind() == SqlType.Kind.COMPOSITE && (flags & ~138) != 0) throw corrupt("invalid composite column flags");
-                        if ((type.kind() == SqlType.Kind.ARRAY || type.kind() == SqlType.Kind.RANGE)
+                        if ((type.kind() == SqlType.Kind.COMPOSITE || type.kind() == SqlType.Kind.ENUM) && type.domain() == null && (flags & ~138) != 0) throw corrupt("invalid composite or enum column flags");
+                        if (typeCode == 22 && (flags & ~202) != 0) throw corrupt("invalid domain column flags");
+                        if ((type.kind() == SqlType.Kind.ARRAY || type.kind() == SqlType.Kind.RANGE) && typeCode != 22
                             && ((flags & 52) != 0 || (flags & 8) != 0 && !generated)) throw corrupt("invalid array or range column flags");
                         if ((flags & 64) != 0 && !CollationDerivation.collatable(type)) throw corrupt("collation on non-text column");
                         SqlParser.StoredExpression generation = generated ? storedExpression(text(in.sized()), "generation expression of column \"" + colName + "\" of table \"" + name + "\"") : null;
@@ -173,7 +186,7 @@ final class CatalogCodec {
         if (!states.isEmpty()) throw corrupt("a table state entry has no table definition");
         directory.finish();
         statistics.finish(tables);
-        Engine.Snapshot snapshot = new Engine.Snapshot(tables, types == null ? resolveDefinitions(rawTypes) : types, views, sequences, meta.txid(), collations);
+        Engine.Snapshot snapshot = new Engine.Snapshot(tables, types == null ? resolveDefinitions(rawTypes, enums, rawDomains) : types, views, sequences, meta.txid(), collations);
         for (Engine.Sequence sequence : sequences.values()) {
             if (tables.containsKey(sequence.name()) || views.containsKey(sequence.name())) throw corrupt("duplicate relation name");
             if (sequence.owner() != null) {
@@ -391,12 +404,18 @@ final class CatalogCodec {
         return snapshot.tables().values().stream().sorted((a, b) -> Arrays.compareUnsigned(SqlText.encode(a.name()), SqlText.encode(b.name()))).toList();
     }
     static List<SqlType> orderedTypes(Engine.Snapshot snapshot) {
-        return snapshot.types().values().stream().sorted((a, b) -> Arrays.compareUnsigned(SqlText.encode(a.name()), SqlText.encode(b.name()))).toList();
+        return snapshot.types().values().stream().filter(type -> type.kind() == SqlType.Kind.COMPOSITE).sorted((a, b) -> Arrays.compareUnsigned(SqlText.encode(a.name()), SqlText.encode(b.name()))).toList();
+    }
+    static List<SqlType> orderedTypes(Engine.Snapshot snapshot, SqlType.Kind kind) {
+        return snapshot.types().values().stream().filter(type -> type.kind() == kind).sorted((a, b) -> Arrays.compareUnsigned(SqlText.encode(a.name()), SqlText.encode(b.name()))).toList();
     }
     /** v74: the type directory of a snapshot's catalog, every scalar type its definitions reference. */
     static TypeDirectory.Writer directory(Engine.Snapshot snapshot) {
         TypeDirectory.Writer directory = new TypeDirectory.Writer();
-        for (SqlType type : snapshot.types().values()) for (SqlType.Field field : type.fields()) directory.collect(field.type());
+        for (SqlType type : snapshot.types().values()) {
+            for (SqlType.Field field : type.fields()) directory.collect(field.type());
+            if (type.kind() == SqlType.Kind.DOMAIN) directory.collect(type.definition().base());
+        }
         for (Engine.Table table : snapshot.tables().values()) {
             for (Engine.Column column : table.columns()) directory.collect(column.type());
             for (Engine.Check check : table.checks()) collect(directory, check.hostDependencies());
@@ -434,35 +453,116 @@ final class CatalogCodec {
         }
         return SqlType.composite(name, fields);
     }
-    private static Map<String, SqlType> resolveDefinitions(Map<String, SqlType> raw) {
-        Map<String, SqlType> resolved = new TreeMap<>();
+    /** Resolves composite types and domains together, in dependency order; enums need nothing (v57/v58). */
+    private static Map<String, SqlType> resolveDefinitions(Map<String, SqlType> raw, Map<String, SqlType> enums, Map<String, DomainDefinition> domains) {
+        Map<String, SqlType> resolved = new TreeMap<>(enums);
         Map<String, Integer> pending = new TreeMap<>(); Map<String, List<String>> users = new TreeMap<>();
         var ready = new java.util.ArrayDeque<String>();
-        for (var entry : raw.entrySet()) {
+        Map<String, List<SqlType>> members = new TreeMap<>();
+        for (var entry : raw.entrySet()) members.put(entry.getKey(), entry.getValue().fields().stream().map(SqlType.Field::type).toList());
+        for (var entry : domains.entrySet()) members.put(entry.getKey(), List.of(entry.getValue().base()));
+        for (var entry : members.entrySet()) {
             HashSet<String> dependencies = new HashSet<>();
-            for (SqlType.Field field : entry.getValue().fields()) {
-                SqlType member = field.type(); if (member.kind() == SqlType.Kind.ARRAY) member = member.element();
-                if (member.kind() == SqlType.Kind.COMPOSITE) dependencies.add(member.name());
-            }
-            for (String dependency : dependencies) {
-                if (!raw.containsKey(dependency)) throw corrupt("dangling composite type reference");
-                users.computeIfAbsent(dependency, ignored -> new ArrayList<>()).add(entry.getKey());
-            }
+            for (SqlType member : entry.getValue()) dependencies(member, raw, enums, domains, dependencies);
+            for (String dependency : dependencies) users.computeIfAbsent(dependency, ignored -> new ArrayList<>()).add(entry.getKey());
             pending.put(entry.getKey(), dependencies.size()); if (dependencies.isEmpty()) ready.add(entry.getKey());
         }
         while (!ready.isEmpty()) {
-            String name = ready.remove(); List<SqlType.Field> fields = new ArrayList<>();
-            for (SqlType.Field field : raw.get(name).fields()) fields.add(new SqlType.Field(field.name(), resolveDescriptor(field.type(), resolved), field.notNull()));
-            resolved.put(name, SqlType.composite(name, fields));
+            String name = ready.remove();
+            if (raw.containsKey(name)) {
+                List<SqlType.Field> fields = new ArrayList<>();
+                for (SqlType.Field field : raw.get(name).fields()) fields.add(new SqlType.Field(field.name(), resolveDescriptor(field.type(), resolved), field.notNull()));
+                resolved.put(name, SqlType.composite(name, fields));
+            } else {
+                DomainDefinition unresolved = domains.get(name);
+                SqlType base = resolveDescriptor(unresolved.base(), resolved);
+                if (unresolved.collation() != null && !CollationDerivation.collatable(base.erased())) throw corrupt("a collation on a domain whose base is not text");
+                resolved.put(name, SqlType.domainDefinition(new DomainDefinition(name, base, unresolved.notNullName(), unresolved.defaultValue(), unresolved.collation(), unresolved.checks())));
+            }
             for (String user : users.getOrDefault(name, List.of())) if (pending.compute(user, (ignored, count) -> count - 1) == 0) ready.add(user);
         }
-        if (resolved.size() != raw.size()) throw corrupt("cyclic composite type definitions");
+        if (resolved.size() != raw.size() + enums.size() + domains.size()) throw corrupt("cyclic composite type or domain definitions");
         return resolved;
     }
+    private static void dependencies(SqlType type, Map<String, SqlType> raw, Map<String, SqlType> enums, Map<String, DomainDefinition> domains, java.util.Set<String> out) {
+        switch (type.kind()) {
+            case ARRAY -> dependencies(type.element(), raw, enums, domains, out);
+            case COMPOSITE -> { if (!raw.containsKey(type.name())) throw corrupt("dangling composite type reference"); out.add(type.name()); }
+            case ENUM -> { if (!enums.containsKey(type.name())) throw corrupt("dangling enum type reference"); }
+            case DOMAIN -> { if (!domains.containsKey(type.name())) throw corrupt("dangling domain reference"); out.add(type.name()); }
+            default -> { }
+        }
+    }
     private static SqlType resolveDescriptor(SqlType type, Map<String, SqlType> definitions) {
-        if (type.kind() == SqlType.Kind.ARRAY) return SqlType.array(resolveDescriptor(type.element(), definitions));
-        if (type.kind() != SqlType.Kind.COMPOSITE) return type;
-        SqlType resolved = definitions.get(type.name()); if (resolved == null) throw corrupt("dangling composite type reference"); return resolved;
+        switch (type.kind()) {
+            case ARRAY -> {
+                SqlType element = resolveDescriptor(type.element(), definitions);
+                if (element.kind() == SqlType.Kind.ARRAY) throw corrupt("an array of a domain over an array");
+                return SqlType.array(element);
+            }
+            case COMPOSITE, ENUM, DOMAIN -> {
+                SqlType resolved = definitions.get(type.name());
+                if (resolved == null || resolved.kind() != type.kind()) throw corrupt("dangling type reference");
+                return resolved.kind() == SqlType.Kind.DOMAIN ? resolved.definition().use() : resolved;
+            }
+            default -> { return type; }
+        }
+    }
+
+    /** Group 8 (v57): label_count u32, then per label in sort-key order its text (u8 length) and sort key (u8 length). */
+    static byte[] enumDefinition(SqlType type) {
+        Encoding.Sink out = new Encoding.Sink(); out.unsigned(type.labels().size(), 4);
+        for (EnumLabels.Label label : type.labels().labels) {
+            byte[] text = SqlText.encode(label.text), key = label.key();
+            out.u8(text.length); out.raw(text); out.u8(key.length); out.raw(key);
+        }
+        return out.bytes();
+    }
+    private static SqlType readEnum(String name, byte[] body) {
+        Encoding.Reader in = new Encoding.Reader(body);
+        long count = in.unsigned(4); if (count > in.remaining()) throw corrupt("an enum's label count exceeds its entry");
+        List<EnumLabels.Label> labels = new ArrayList<>(); HashSet<String> texts = new HashSet<>(); byte[] previous = null;
+        for (long i = 0; i < count; i++) {
+            int length = in.u8(); if (length > EnumLabels.MAX_LABEL_BYTES) throw corrupt("an enum label over 63 bytes");
+            String text = text(in.raw(length));
+            if (!texts.add(text)) throw corrupt("a duplicate enum label");
+            int keyLength = in.u8(); byte[] key = in.raw(keyLength);
+            if (!EnumLabels.validKey(key) || previous != null && Arrays.compareUnsigned(previous, key) >= 0) throw corrupt("a malformed or unordered enum sort key");
+            previous = key; labels.add(new EnumLabels.Label(text, key));
+        }
+        in.end();
+        return SqlType.enumType(name, new EnumLabels(labels));
+    }
+
+    /** Group 9 (v58): the base type reference, flags, the NOT NULL name, default, collation, then the checks. */
+    static byte[] domainDefinition(DomainDefinition domain, TypeDirectory.Writer directory) {
+        Encoding.Sink out = new Encoding.Sink(); directory.reference(out, domain.base());
+        out.u8((domain.notNullName() != null ? 1 : 0) | (domain.defaultValue() != null ? 2 : 0) | (domain.collation() != null ? 4 : 0));
+        if (domain.notNullName() != null) out.sized(SqlText.encode(domain.notNullName()));
+        if (domain.defaultValue() != null) out.sized(SqlText.encode(domain.defaultValue().text()));
+        if (domain.collation() != null) out.sized(SqlText.encode(domain.collation()));
+        out.u16(domain.checks().size());
+        for (DomainDefinition.Check check : domain.checks()) { out.sized(SqlText.encode(check.name())); out.u8(check.notValid() ? 1 : 0); out.sized(SqlText.encode(check.expression().text())); }
+        return out.bytes();
+    }
+    private static DomainDefinition readDomain(String name, byte[] body, TypeDirectory.Loaded directory) {
+        Encoding.Reader in = new Encoding.Reader(body);
+        int code = in.u8(); if (code != TypeDirectory.SCALAR && code != 14 && code != 15 && code != 17 && code != 21 && code != 22) throw corrupt("invalid domain base type code");
+        SqlType base = type(in, code, directory);
+        int flags = in.u8(); if ((flags & ~7) != 0) throw corrupt("invalid domain flags");
+        String notNull = (flags & 1) != 0 ? name(in) : null;
+        SqlParser.StoredExpression defaultValue = (flags & 2) != 0 ? storedExpression(text(in.sized()), "default of domain \"" + name + "\"") : null;
+        String collation = (flags & 4) != 0 ? name(in) : null;
+        List<DomainDefinition.Check> checks = new ArrayList<>(); byte[] previous = null;
+        for (int c = in.u16(); c > 0; c--) {
+            String checkName = name(in); byte[] encoded = SqlText.encode(checkName);
+            if (previous != null && Arrays.compareUnsigned(previous, encoded) >= 0 || checkName.equals(notNull)) throw corrupt("unordered or duplicate domain checks");
+            previous = encoded;
+            int checkFlags = in.u8(); if ((checkFlags & ~1) != 0) throw corrupt("invalid domain check flags");
+            checks.add(new DomainDefinition.Check(checkName, checkFlags != 0, storedExpression(text(in.sized()), "check constraint \"" + checkName + "\" of domain \"" + name + "\"")));
+        }
+        in.end();
+        return new DomainDefinition(name, base, notNull, defaultValue, collation, checks);
     }
 
     /** v56 table definition body: the v55 entry without its kind, name and every root (now in the state entry). */
@@ -471,19 +571,20 @@ final class CatalogCodec {
         Encoding.Sink out = new Encoding.Sink(); out.u16(table.columns().size());
         for (Engine.Column column : table.columns()) {
             SqlType.Kind kind = column.type().kind();
-            boolean container = kind == SqlType.Kind.COMPOSITE || kind == SqlType.Kind.ARRAY || kind == SqlType.Kind.RANGE;
+            boolean container = kind == SqlType.Kind.COMPOSITE || kind == SqlType.Kind.ARRAY || kind == SqlType.Kind.RANGE || kind == SqlType.Kind.ENUM || column.type().domain() != null;
             // A bare DEFAULT NULL on a composite, array or range column is the same as no default and records nothing.
             SqlParser.Expr defaultValue = container && bareNull(column.defaultValue()) ? null : column.defaultValue();
-            if ((kind == SqlType.Kind.ARRAY || kind == SqlType.Kind.RANGE) && defaultValue != null && !column.isGenerated()) throw unsupported("a DEFAULT on an array- or range-typed column");
+            if ((kind == SqlType.Kind.ARRAY || kind == SqlType.Kind.RANGE) && column.type().domain() == null && defaultValue != null && !column.isGenerated()) throw unsupported("a DEFAULT on an array- or range-typed column");
             SqlParser.StoredExpression expression = column.isGenerated() ? column.generated() : defaultValue instanceof SqlParser.StoredExpression stored ? stored : null;
             SqlValue value = defaultValue == null || expression != null ? null : constant(defaultValue, column.type());
-            if (column.type().kind() == SqlType.Kind.COMPOSITE && value != null) throw unsupported("composite default without retained expression text");
+            if ((column.type().kind() == SqlType.Kind.COMPOSITE || kind == SqlType.Kind.ENUM || column.type().domain() != null) && value != null) throw unsupported("composite, enum or domain default without retained expression text");
             out.sized(SqlText.encode(column.name())); out.u8(code(column.type()));
             out.u8((column.notNull() ? 2 : 0) | (expression != null ? 8 : value == null ? 0 : 4) | (column.identity() == 0 ? 0 : column.identity() == 1 ? 16 : 48) | (column.collation().equals("C") ? 0 : 64) | (column.isGenerated() ? 128 : 0) | (column.isVirtual() ? 1 : 0));
             // v74: the flags byte sits between the reference's code and the rest of it.
-            switch (column.type().kind()) {
+            if (column.type().domain() != null) out.sized(SqlText.encode(column.type().domain()));
+            else switch (column.type().kind()) {
                 case ARRAY, RANGE -> directory.reference(out, column.type().element());
-                case COMPOSITE -> out.sized(SqlText.encode(column.type().name()));
+                case COMPOSITE, ENUM -> out.sized(SqlText.encode(column.type().name()));
                 default -> directory.rest(out, column.type());
             }
             if (expression != null) out.sized(SqlText.encode(expression.text()));
@@ -602,7 +703,8 @@ final class CatalogCodec {
                 if (in.u8() != TypeDirectory.SCALAR) throw corrupt("invalid range element descriptor");
                 yield SqlType.range(directory.rangeElement(in));
             }
-            case 21, 22 -> throw unsupported(code == 21 ? "enum types" : "domains");
+            case 21 -> SqlType.enumType(name(in), new EnumLabels(List.of()));
+            case 22 -> SqlType.domainReference(name(in));
             default -> throw corrupt("unknown catalog type code");
         };
     }
@@ -611,14 +713,16 @@ final class CatalogCodec {
         return switch (code) {
             case TypeDirectory.SCALAR -> directory.scalar(in);
             case 14 -> SqlType.composite(name(in), List.of());
-            case 21, 22 -> throw unsupported(code == 21 ? "enum types" : "domains");
+            case 21 -> SqlType.enumType(name(in), new EnumLabels(List.of()));
+            case 22 -> SqlType.domainReference(name(in));
             default -> throw corrupt("invalid array element type code");
         };
     }
     /** A column's type code: 26 for a scalar type, or its structural code. */
     static int code(SqlType type) {
+        if (type.domain() != null) return 22;
         return switch (type.kind()) {
-            case COMPOSITE -> 14; case ARRAY -> 15; case RANGE -> 17;
+            case COMPOSITE -> 14; case ARRAY -> 15; case RANGE -> 17; case ENUM -> 21;
             case RECORD, UNKNOWN -> throw unsupported("catalog type " + type);
             default -> TypeDirectory.SCALAR;
         };

@@ -40,6 +40,7 @@ final class Encoding {
             case I16, I32, I64 -> out.signed(value.asInteger(), fixedWidth(value.type()));
             case BOOLEAN -> out.u8(value.asBoolean() ? 1 : 0);
             case UUID -> out.raw(value.asUuid().toBytes());
+            case ENUM -> { out.raw(value.asEnum().key()); out.u8(0); }
             case DATE -> out.signed(value.asDate(), 4);
             case TIMESTAMP, TIMESTAMPTZ -> out.signed(value.asTimestamp(), 8);
             case TIME -> out.signed(value.asTime(), 8);
@@ -145,6 +146,7 @@ final class Encoding {
             case I16, I32, I64 -> out.signed(value.asInteger(), fixedWidth(value.type()));
             case BOOLEAN -> out.u8(value.asBoolean() ? 1 : 0);
             case UUID -> out.raw(value.asUuid().toBytes());
+            case ENUM -> { byte[] key = value.asEnum().key(); out.u8(key.length); out.raw(key); }
             case DATE -> out.signed(value.asDate(), 4);
             case TIMESTAMP, TIMESTAMPTZ -> out.signed(value.asTimestamp(), 8);
             case TIME -> out.signed(value.asTime(), 8);
@@ -190,6 +192,12 @@ final class Encoding {
                 }
                 case BYTEA -> SqlValue.ofBytes(in.sized());
                 case UUID -> SqlValue.ofUuid(SqlUuid.fromBytes(in.raw(16)));
+                case ENUM -> {
+                    int length = in.u8(); if (length == 0) throw corrupt("an empty enum sort key");
+                    EnumLabels.Label label = type.labels().byKey(in.raw(length));
+                    if (label == null) throw corrupt("an enum value names no label of its type");
+                    yield SqlValue.ofEnum(type, label);
+                }
                 case DATE -> SqlValue.ofDate((int) in.signed(4));
                 case TIMESTAMP, TIMESTAMPTZ -> SqlValue.ofTimestamp(type, in.signed(8));
                 case INTERVAL -> SqlValue.ofInterval(type, new SqlInterval((int) in.unsigned(4), (int) in.unsigned(4), in.unsigned(8)));

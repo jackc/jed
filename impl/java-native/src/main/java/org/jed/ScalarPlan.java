@@ -179,7 +179,7 @@ final class ScalarPlan implements QueryPlan {
     static SqlType literalContext(SqlType chosen) {
         if (chosen == null) return null;
         return switch (chosen.kind()) {
-            case BYTEA, UUID, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, JSONPATH, ARRAY, RANGE -> chosen;
+            case BYTEA, UUID, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, JSONPATH, ARRAY, RANGE, ENUM -> chosen;
             default -> null;
         };
     }
@@ -376,7 +376,7 @@ final class ScalarPlan implements QueryPlan {
                         : SqlValue.ofDecimal(Decimal.parse(literal.text())));
                     case STRING -> context == SqlType.DATE && Temporal.clockDate(literal.text()) ? Temporal.dateLiteral(literal.text())
                         : context != null && context.kind() == SqlType.Kind.BPCHAR ? constant(SqlValue.ofBpcharStored(SqlType.BPCHAR, literal.text())) : constant(context != null && switch (context.kind()) {
-                        case BYTEA, UUID, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, JSONPATH, ARRAY, RANGE, COMPOSITE -> true;
+                        case BYTEA, UUID, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, JSONPATH, ARRAY, RANGE, COMPOSITE, ENUM -> true;
                         default -> false;
                     } ? SqlCasts.literal(literal.text(), context, environment == null ? null : environment.meter()) : SqlValue.ofText(literal.text()));
                     case WORD -> constant(literal.text().equals("null") ? SqlValue.nullValue(context == null ? SqlType.UNKNOWN : context) : SqlValue.ofBoolean(literal.text().equals("true")));
@@ -396,6 +396,7 @@ final class ScalarPlan implements QueryPlan {
                 SqlValue value = arguments[parameter.index() - 1];
                 if (context != null && context.isInteger() && value.type().isInteger()) value = value.isNull() ? SqlValue.nullValue(context) : SqlValue.ofInteger(context, value.asInteger());
                 if (context != null && context.kind() == SqlType.Kind.INTERVAL && value.type().kind() == SqlType.Kind.TEXT) value = SqlCasts.cast(value, context);
+                if (context != null && context.kind() == SqlType.Kind.ENUM && (value.type().kind() == SqlType.Kind.TEXT || value.isNull() && value.type() == SqlType.UNKNOWN)) value = SqlCasts.cast(value, context);
                 return constant(value);
             }
             if (syntax instanceof SqlParser.Cast cast) {
@@ -428,7 +429,7 @@ final class ScalarPlan implements QueryPlan {
                 }
                 if ((target.kind() == SqlType.Kind.RANGE || target.kind() == SqlType.Kind.ARRAY) && operand.type.equals(target)) return operand;
                 if (operand.type.kind() == SqlType.Kind.RECORD && target.kind() == SqlType.Kind.COMPOSITE || !SqlCasts.allowed(operand.type, target) && (operand.type.isComposite() || target.isComposite())) throw CompositeValues.cannotCast();
-                if (!SqlCasts.allowed(operand.type, target)) throw new SqlException(target == SqlType.JSONPATH ? "42846" : "42804", "cannot cast " + operand.type + " to " + target);
+                if (!SqlCasts.allowed(operand.type, target)) throw new SqlException(SqlCasts.coercionError(operand.type, target) ? "42846" : "42804", "cannot cast " + operand.type + " to " + target);
                 if (cast.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) {
                     SqlValue parsed = SqlCasts.literal(literal.text(), target, environment == null ? null : environment.meter());
                     if (target.isComposite()) return new Expression(target, meter -> { meter.operation(); return parsed; }, true);
@@ -493,6 +494,15 @@ final class ScalarPlan implements QueryPlan {
                 return new Expression(assigned.type(), meter -> { meter.operation(); return coerced.run(meter); }, false, coerced.collation());
             }
             throw new SqlException("0A000", "expression is not implemented yet");
+        }
+        /** The enum type of a unified list's first enum member, which its bare literals and parameters take (enum.md §6). */
+        SqlType enumHint(List<SqlParser.Expr> members) {
+            for (SqlParser.Expr member : members) {
+                if (member == null || member instanceof SqlParser.Literal || member instanceof SqlParser.Parameter) continue;
+                SqlType type = resolve(member, null).type();
+                if (type.kind() == SqlType.Kind.ENUM) return type;
+            }
+            return null;
         }
         List<Binding> metadataBindings() { return bindings; }
         Resolver metadataOuter() {
@@ -823,8 +833,8 @@ final class ScalarPlan implements QueryPlan {
             Expression a, b;
             if (compare && (syntax.left() instanceof SqlParser.Parameter || syntax.right() instanceof SqlParser.Parameter)) {
                 a = resolve(syntax.left(), null); b = resolve(syntax.right(), null);
-                if (unknown(syntax.left())) a = resolve(syntax.left(), b.type);
-                if (unknown(syntax.right())) b = resolve(syntax.right(), a.type);
+                if (unknown(syntax.left()) || syntax.left() instanceof SqlParser.Parameter && b.type.kind() == SqlType.Kind.ENUM) a = resolve(syntax.left(), b.type);
+                if (unknown(syntax.right()) || syntax.right() instanceof SqlParser.Parameter && a.type.kind() == SqlType.Kind.ENUM) b = resolve(syntax.right(), a.type);
             } else if (unknown(syntax.left()) || adaptableLiteral(syntax.left()) && !adaptableLiteral(syntax.right()) && !unknown(syntax.right())) {
                 b = resolve(syntax.right(), null); a = resolve(syntax.left(), temporalStringContext(op, syntax.left(), b.type) ? SqlType.INTERVAL : unknown(syntax.left()) && b.type.kind() == SqlType.Kind.INTERVAL && op.equals("*") ? SqlType.DECIMAL : b.type);
             } else {
@@ -918,10 +928,11 @@ final class ScalarPlan implements QueryPlan {
         }
         private Expression extrema(SqlParser.Extrema syntax) {
             if (syntax.kind().equals("nullif")) return nullIf(syntax);
-            List<Expression> args = new ArrayList<>(); SqlType type = SqlType.UNKNOWN;
+            List<Expression> args = new ArrayList<>(); SqlType type = SqlType.UNKNOWN; SqlType hint = enumHint(syntax.args());
             for (SqlParser.Expr arg : syntax.args()) {
                 if (bareString(arg)) { args.add(null); continue; }
-                Expression value = resolve(arg, null); args.add(value); type = common(type, value.type());
+                // A bind parameter takes a facing enum member's type (enum.md §6).
+                Expression value = resolve(arg, hint != null && arg instanceof SqlParser.Parameter ? hint : null); args.add(value); type = common(type, value.type());
             }
             SqlType literalContext = literalContext(type);
             for (int i = 0; i < args.size(); i++) if (args.get(i) == null) {
@@ -968,6 +979,7 @@ final class ScalarPlan implements QueryPlan {
             Expression input = syntax.input() == null ? null : resolve(syntax.input(), null);
             List<Expression> conditions = new ArrayList<>(), results = new ArrayList<>();
             SqlType resultType = context;
+            if (resultType == null) { List<SqlParser.Expr> members = new ArrayList<>(syntax.results()); members.add(syntax.otherwise()); resultType = enumHint(members); }
             for (int i = 0; i < syntax.conditions().size(); i++) {
                 Expression condition = resolve(syntax.conditions().get(i), input == null ? SqlType.BOOLEAN : input.type);
                 if (input == null && condition.type != SqlType.BOOLEAN) throw new SqlException("42804", "CASE WHEN requires boolean");
@@ -1035,6 +1047,7 @@ final class ScalarPlan implements QueryPlan {
             Expression host = HostFunctions.resolve(syntax, this); if (host != null) { HostFunctions.Call node = (HostFunctions.Call)host.eval(); node.frame = frame; hostCalls.computeIfAbsent(syntax, ignored -> new ArrayList<>()).add(node); return host; }
             Expression setting = SessionVariables.resolve(syntax, this); if (setting != null) return setting;
             Expression builder = TextBuilders.resolve(syntax, this); if (builder != null) return builder;
+            Expression enumCall = EnumDdl.call(syntax, this); if (enumCall != null) return enumCall;
             if (environment != null && environment.sequences() != null) {
                 Expression sequence = environment.sequences().resolve(syntax, this, environment);
                 if (sequence != null) return sequence;
@@ -1066,15 +1079,14 @@ final class ScalarPlan implements QueryPlan {
             if (syntax.name().equals("coalesce")) {
                 if (syntax.args().isEmpty()) throw new SqlException("42601", "COALESCE requires arguments");
                 List<Expression> args = new ArrayList<>();
-                // Each typed argument resolves on its own and the types unify (an integer literal is i64, as in
-                // every core); an untyped literal then takes the common type.
-                SqlType type = null;
                 // Typed arguments choose the type on their own (an integer literal is i64, as in every core);
-                // bare strings and NULLs take no part (types.md §5) and resolve afterwards.
+                // bare strings and NULLs take no part (types.md §5) and resolve afterwards. A bind parameter
+                // takes a facing enum member's type (enum.md §6).
+                SqlType type = null, hint = enumHint(syntax.args());
                 boolean nonLiteralText = false;
                 for (SqlParser.Expr arg : syntax.args()) {
                     if (bareString(arg) || unknown(arg)) { args.add(null); continue; }
-                    Expression resolved = resolve(arg, null); args.add(resolved);
+                    Expression resolved = resolve(arg, hint != null && arg instanceof SqlParser.Parameter ? hint : null); args.add(resolved);
                     if (resolved.type.kind() == SqlType.Kind.TEXT) nonLiteralText = true;
                     type = type == null ? resolved.type : common(type, resolved.type);
                 }
@@ -1158,7 +1170,9 @@ final class ScalarPlan implements QueryPlan {
         if (a == SqlType.UNKNOWN || b == SqlType.UNKNOWN) return;
         if (a.kind() == SqlType.Kind.RANGE || b.kind() == SqlType.Kind.RANGE) { if (!a.equals(b)) throw SqlException.typeMismatch("different range types"); return; }
         if (a.isComposite() || b.isComposite()) { CompositeExpressions.compatible(a, b); return; }
+        if (a.kind() == SqlType.Kind.ENUM || b.kind() == SqlType.Kind.ENUM) { if (!a.equals(b)) throw new SqlException("42883", "operator does not exist: " + a + " = " + b); return; }
         if (a.kind() == SqlType.Kind.ARRAY && b.kind() == SqlType.Kind.ARRAY) {
+            if ((a.element().kind() == SqlType.Kind.ENUM || b.element().kind() == SqlType.Kind.ENUM) && !a.element().withoutModifiers().equals(b.element().withoutModifiers())) throw new SqlException("42883", "operator does not exist: " + a + " = " + b);
             if (!a.element().withoutModifiers().equals(b.element().withoutModifiers()) && !(a.element().isInteger() && b.element().isInteger())) throw SqlException.typeMismatch("incompatible array element types");
             return;
         }
@@ -1238,6 +1252,7 @@ final class ScalarPlan implements QueryPlan {
         }
         if (a.type() == SqlType.BOOLEAN) return Boolean.compare(a.asBoolean(), b.asBoolean());
         if (a.type() == SqlType.UUID) return a.asUuid().compareTo(b.asUuid());
+        if (a.type().kind() == SqlType.Kind.ENUM) return a.asEnum().compareTo(b.asEnum());
         if (a.type() == SqlType.DATE) return Integer.compare(a.asDate(), b.asDate());
         if (a.type().kind() == SqlType.Kind.TIME) return Long.compare(a.asTime(), b.asTime());
         if (a.type().kind() == SqlType.Kind.BPCHAR || b.type().kind() == SqlType.Kind.BPCHAR) {

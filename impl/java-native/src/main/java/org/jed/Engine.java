@@ -364,6 +364,11 @@ final class Engine {
                 if (result.snapshot() == local) editedMain = original;
                 result = new MutationResult(editedMain, result.result());
             }
+            if (route.statement() instanceof SqlParser.AlterType alterType && result.snapshot() != staged && pending.domains().containsKey("temp")) {
+                SqlType changedType = result.snapshot().types().get(name(alterType.name()));
+                Snapshot temp = pending.domain("temp"), refreshed = changedType == null ? temp : EnumDdl.refreshTables(temp, changedType);
+                if (refreshed != temp) pending = pending.withDomain("temp", refreshed);
+            }
             if (route.domain().equals("temp") && route.statement() instanceof SqlParser.CreateTable create && result.snapshot() != staged && create.onCommit() != null)
                 result = new MutationResult(result.snapshot().withTempAction(name(create.name()), create.onCommit()), result.result());
             return new MutationResult(result.snapshot() == staged ? pending : pending.withDomain(route.domain(), result.snapshot()), result.result());
@@ -399,6 +404,8 @@ final class Engine {
             else if (statement instanceof SqlParser.AlterTable alter) changed = alter(alter, snapshot, args, environment);
             else if (statement instanceof SqlParser.CreateType create) changed = createType(create, snapshot, environment);
             else if (statement instanceof SqlParser.DropType drop) changed = dropType(drop, snapshot);
+            else if (statement instanceof SqlParser.CreateEnum create) changed = EnumDdl.create(create, snapshot);
+            else if (statement instanceof SqlParser.AlterType alter) changed = EnumDdl.alter(alter, snapshot);
             else if (statement instanceof SqlParser.DropTable drop) changed = drop(drop, snapshot);
 
             else if (statement instanceof SqlParser.Insert insert) {
@@ -777,7 +784,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             throw SqlException.typeMismatch("text literal default cannot be assigned to " + type);
         ScalarPlan.Expression value = assignment(environment.resolver(), expression, type);
         if (literal != null && literal.kind() == Lexer.Kind.STRING && type == SqlType.DATE && Temporal.clockDate(literal.text())) return syntax;
-        if (literal != null && !type.isComposite()) return new SqlParser.StoredValue(value.run(environment.meter()));
+        if (literal != null && !type.isComposite() && type.kind() != SqlType.Kind.ENUM && !type.hasDomain()) return new SqlParser.StoredValue(value.run(environment.meter()));
         return nullLiteral ? null : syntax;
     }
 
@@ -1803,8 +1810,11 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         if (type.kind() != SqlType.Kind.COMPOSITE) return 0;
         int depth = 0; for (SqlType.Field field : type.fields()) depth = Math.max(depth, compositeDepth(field.type())); return depth + 1;
     }
-    private static boolean dependsOn(SqlType type, String name) {
+    static boolean dependsOn(SqlType type, String name) {
+        if (name.equals(type.domain())) return true;
         if (type.kind() == SqlType.Kind.ARRAY) return dependsOn(type.element(), name);
+        if (type.kind() == SqlType.Kind.ENUM) return type.name().equals(name);
+        if (type.kind() == SqlType.Kind.DOMAIN) return type.definition() != null && dependsOn(type.definition().base(), name);
         if (type.kind() != SqlType.Kind.COMPOSITE) return false;
         if (type.name().equals(name)) return true;
         return type.fields().stream().anyMatch(field -> dependsOn(field.type(), name));

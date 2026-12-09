@@ -9,7 +9,11 @@ public final class SqlType {
     public enum Kind {
         BOOLEAN, I16, I32, I64, F32, F64, TEXT, DECIMAL, BYTEA, UUID,
         DATE, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, JSONPATH,
-        TIME, BPCHAR, ARRAY, COMPOSITE, RANGE, UNKNOWN, RECORD
+        TIME, BPCHAR, ARRAY, COMPOSITE, RANGE, UNKNOWN, RECORD,
+        /** A user-defined enum (enum.md): {@link #name()} and its label table. */
+        ENUM,
+        /** A domain's catalog definition (domain.md); never an expression's type. */
+        DOMAIN
     }
 
     public record Field(String name, SqlType type, boolean notNull) {
@@ -45,9 +49,19 @@ public final class SqlType {
     private final SqlType element;
     private final String name;
     private final List<Field> fields;
+    /** An enum's label table; not part of equality (an ADD VALUE keeps the type). */
+    private final EnumLabels labels;
+    /** A domain use's outermost domain name (domain.md §2); an annotation, not part of equality. */
+    private final String domain;
+    /** A DOMAIN catalog entry's definition. */
+    private final DomainDefinition definition;
 
     private SqlType(Kind kind, int precision, int scale, int maxLength,
                     SqlType element, String name, List<Field> fields) {
+        this(kind, precision, scale, maxLength, element, name, fields, null, null, null);
+    }
+    private SqlType(Kind kind, int precision, int scale, int maxLength,
+                    SqlType element, String name, List<Field> fields, EnumLabels labels, String domain, DomainDefinition definition) {
         this.kind = kind;
         this.precision = precision;
         this.scale = scale;
@@ -55,7 +69,57 @@ public final class SqlType {
         this.element = element;
         this.name = name;
         this.fields = List.copyOf(fields);
+        this.labels = labels;
+        this.domain = domain;
+        this.definition = definition;
     }
+
+    static SqlType enumType(String name, EnumLabels labels) {
+        return new SqlType(Kind.ENUM, -1, -1, -1, null, SqlText.validate(name), List.of(), Objects.requireNonNull(labels), null, null);
+    }
+    static SqlType domainDefinition(DomainDefinition definition) {
+        return new SqlType(Kind.DOMAIN, -1, -1, -1, null, definition.name(), List.of(), null, null, definition);
+    }
+    /** A by-name domain reference read from a catalog before the domains resolve. */
+    static SqlType domainReference(String name) {
+        return new SqlType(Kind.DOMAIN, -1, -1, -1, null, name, List.of(), null, null, null);
+    }
+    EnumLabels labels() { return labels; }
+    DomainDefinition definition() { return definition; }
+    /** The outermost domain of a Direct domain use, or null. */
+    String domain() { return domain; }
+    /** This type as a Direct use of domain {@code name}. */
+    SqlType withDomain(String name) {
+        return new SqlType(kind, precision, scale, maxLength, element, this.name, fields, labels, name, definition);
+    }
+    /** The type with every domain annotation removed at its top level and on array elements (domain.md §2). */
+    SqlType erased() {
+        if (domain == null && (kind != Kind.ARRAY || !element.hasDomain())) return this;
+        SqlType bare = kind == Kind.ARRAY ? array(element.erased()) : new SqlType(kind, precision, scale, maxLength, element, name, fields, labels, null, definition);
+        return bare;
+    }
+    /** This type with every use of enum {@code replacement}'s name re-resolved to it (enum.md §4). */
+    SqlType replacingEnum(SqlType replacement) {
+        switch (kind) {
+            case ENUM -> { return name.equals(replacement.name()) ? (domain == null ? replacement : replacement.withDomain(domain)) : this; }
+            case ARRAY -> {
+                SqlType next = element.replacingEnum(replacement);
+                return next == element ? this : new SqlType(kind, precision, scale, maxLength, next, name, fields, labels, domain, definition);
+            }
+            case COMPOSITE, RECORD -> {
+                List<Field> next = new java.util.ArrayList<>(); boolean changed = false;
+                for (Field field : fields) { SqlType type = field.type().replacingEnum(replacement); changed |= type != field.type(); next.add(new Field(field.name(), type, field.notNull())); }
+                return changed ? new SqlType(kind, precision, scale, maxLength, element, name, next, labels, domain, definition) : this;
+            }
+            case DOMAIN -> {
+                DomainDefinition d = definition; SqlType base = d.base().replacingEnum(replacement);
+                return base == d.base() ? this : domainDefinition(new DomainDefinition(d.name(), base, d.notNullName(), d.defaultValue(), d.collation(), d.checks()));
+            }
+            default -> { return this; }
+        }
+    }
+    /** Whether this type or its array element carries a domain annotation. */
+    boolean hasDomain() { return domain != null || kind == Kind.ARRAY && element.hasDomain(); }
 
     private static SqlType scalar(Kind kind) {
         return new SqlType(kind, -1, -1, -1, null, null, List.of());
@@ -211,20 +275,28 @@ public final class SqlType {
                 case TIMESTAMPTZ -> "tstzrange";
                 default -> throw new IllegalStateException("invalid range type");
             };
-            case COMPOSITE -> name;
+            case COMPOSITE, ENUM, DOMAIN -> name;
             default -> kind.name().toLowerCase(Locale.ROOT);
         };
+    }
+    /** The declared spelling: a domain use renders by its domain's name (jed_columns.type). */
+    String declared() {
+        if (domain != null) return domain;
+        if (kind == Kind.ARRAY && element.hasDomain()) return element.declared() + "[]";
+        return toString();
     }
 
     @Override public boolean equals(Object other) {
         if (this == other) return true;
         if (!(other instanceof SqlType t)) return false;
+        if (kind == Kind.ENUM || kind == Kind.DOMAIN) return kind == t.kind && name.equals(t.name);
         return kind == t.kind && precision == t.precision && scale == t.scale
             && maxLength == t.maxLength && Objects.equals(element, t.element)
             && Objects.equals(name, t.name) && fields.equals(t.fields);
     }
 
     @Override public int hashCode() {
+        if (kind == Kind.ENUM || kind == Kind.DOMAIN) return Objects.hash(kind, name);
         return Objects.hash(kind, precision, scale, maxLength, element, name, fields);
     }
 }

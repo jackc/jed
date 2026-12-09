@@ -163,6 +163,11 @@ public final class PersistentTree {
         structuralFacts();
         return new PersistentTree(pageSize, codec, durable, pageCount, remaps, root, size, Map.of(), durable.codec());
     }
+    public LeafCodec codec() { return codec; }
+    /** The same tree read through another codec (a re-resolved column type; nothing stored changes). */
+    public PersistentTree withCodec(LeafCodec replacement) {
+        return new PersistentTree(pageSize, replacement, pager, pageCount, remaps, root, size, retired, pageCodec, lineage, pending);
+    }
     public java.util.OptionalLong knownSize() { return size < 0 ? java.util.OptionalLong.empty() : java.util.OptionalLong.of(size); }
     public boolean isEmpty() { return root == null; }
     public long size() { if (size < 0) throw new IllegalStateException("index cardinality is not persisted"); return size; }

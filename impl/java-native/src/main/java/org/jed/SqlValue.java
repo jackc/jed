@@ -95,6 +95,13 @@ public final class SqlValue {
     }
     public SqlArray asArray() { require(SqlType.Kind.ARRAY); return (SqlArray) payload; }
 
+    /** An enum value: the label (label text and sort key) from its type's table (enum.md §3). */
+    static SqlValue ofEnum(SqlType type, EnumLabels.Label label) {
+        if (type.kind() != SqlType.Kind.ENUM) throw SqlException.typeMismatch("expected enum type");
+        return new SqlValue(type, false, 0, Objects.requireNonNull(label, "label"));
+    }
+    EnumLabels.Label asEnum() { require(SqlType.Kind.ENUM); return (EnumLabels.Label) payload; }
+
     public static SqlValue ofJsonPath(JsonPath path) { return new SqlValue(SqlType.JSONPATH, false, 0, java.util.Objects.requireNonNull(path)); }
     public JsonPath asJsonPath() { require(SqlType.Kind.JSONPATH); return (JsonPath) payload; }
     public static SqlValue ofJson(String text) { JsonNode.parse(text, false); return new SqlValue(SqlType.JSON, false, 0, text); }
