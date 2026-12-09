@@ -16,7 +16,9 @@ final class Indexes {
         List<Engine.IndexKey> keys = new ArrayList<>(); List<String> parts = new ArrayList<>();
         for (SqlParser.IndexKey key : syntax.keys()) {
             SqlParser.Expr expression = DefaultExpression.unwrap(key.expression());
-            if (key.opclass() != null) throw new SqlException("0A000", "explicit index operator class is not supported");
+            // host-types.md §7.3: no B-tree opclass name exists (a missing column is still 42703).
+            if (key.opclass() != null && !(expression instanceof SqlParser.Name named && named.parts().size() == 1 && table.columns().stream().noneMatch(c -> c.name().equals(named.parts().getLast()))))
+                throw new SqlException("42704", "operator class \"" + key.opclass() + "\" does not exist for access method \"btree\"");
             ScalarPlan.Expression resolved;
             int column = -1;
             if (expression instanceof SqlParser.Name name) {

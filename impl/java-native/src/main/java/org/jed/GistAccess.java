@@ -43,8 +43,28 @@ final class GistAccess {
     /** The first AND-chain conjunct accelerating one key column, or null. */
     private static Component component(Engine.IndexKey key, List<String> names, String alias, SqlParser.Expr predicate, ScalarPlan.Resolver constants, CostMeter meter, boolean evaluate, boolean multi) {
         String name = names.get(key.column()); boolean range = key.type().kind() == SqlType.Kind.RANGE;
+        HostGistOpclass opclass = GistTree.opclass(key.type());
         for (SqlParser.Expr term : FilterRules.terms(predicate)) {
             if (!(term instanceof SqlParser.Binary binary)) continue;
+            if (opclass != null) {
+                // host-types.md §7.2: `col SYMBOL q`, resolved to one of the opclass's host operators, col uncast.
+                if (!column(binary.left(), name, alias)) continue;
+                ScalarPlan.Expression resolved;
+                try { resolved = constants.resolve(binary, null); }
+                catch (SqlException failure) { if (List.of("42703", "42P01", "42883", "42804", "42725").contains(failure.sqlState())) continue; throw failure; }
+                if (!(resolved.eval() instanceof HostFunctions.Call call) || call.function.arguments().size() != 2) continue;
+                SqlType left = call.function.arguments().get(0), right = call.function.arguments().get(1);
+                if (left.kind() != SqlType.Kind.HOST || !left.hostType().equals(key.type().hostType()) || call.arguments.get(0).eval() instanceof HostCasts.CastEval) continue;
+                if (!opclass.accelerates(binary.op(), TypeDirectory.name(right))) continue;
+                ScalarPlan.Expression operand;
+                try { operand = constants.resolve(binary.right(), right); }
+                catch (SqlException failure) { if (List.of("42703", "42P01").contains(failure.sqlState())) continue; throw failure; }
+                if (!operand.constant() && !(binary.right() instanceof SqlParser.Name)) continue;
+                if (!evaluate && GinAccess.subquery(binary.right())) return new Component(null, binary.op());
+                SqlValue query = meter.unmetered(() -> operand.run(meter));
+                if (!query.isNull() && !HostCasts.base(query.type()).equals(HostCasts.base(right))) query = SqlCasts.cast(query, right, meter);
+                return new Component(query, binary.op());
+            }
             String strategy = binary.op(); SqlParser.Expr operand;
             if (column(binary.left(), name, alias)) operand = binary.right();
             else if (column(binary.right(), name, alias) && List.of("&&", "=", "<@").contains(strategy)) { operand = binary.left(); if (strategy.equals("<@")) strategy = "@>"; }

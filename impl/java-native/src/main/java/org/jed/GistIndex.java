@@ -8,6 +8,12 @@ import org.jed.storage.PersistentTree;
 final class GistIndex {
     private GistIndex() {}
     static void validateType(SqlType type) {
+        if (type.kind() == SqlType.Kind.HOST) {
+            type.hostType().requireAvailable();
+            // A host opclass (host-types.md §7), or the scalar = opclass over a fixed-width class (§4).
+            if (type.hostType().hasGist() || !type.hostStorageClass().isVarbytes()) return;
+            throw new SqlException("42704", "type has no default GiST operator class: " + type);
+        }
         switch (type.kind()) {
             // The scalar = opclass admits every class with a constant key width (layout-classes.md §3).
             case RANGE, I16, I32, I64, F32, F64, INTERVAL, BOOLEAN, UUID, DATE, TIMESTAMP, TIMESTAMPTZ -> { }
@@ -25,7 +31,8 @@ final class GistIndex {
             if (!(expression instanceof SqlParser.Name name)) throw new SqlException("0A000", "GiST expression key is not supported");
             if (name.parts().size() != 1) throw new SqlException("42601", "qualified index column");
             int column = table.column(name.parts().getLast()); SqlType type = table.columns().get(column).type(); validateType(type);
-            if (key.opclass() != null && !(type.kind() == SqlType.Kind.RANGE && key.opclass().equals("range_ops"))) throw new SqlException("42704", "unknown GiST operator class: " + key.opclass());
+            boolean hostOpclass = GistTree.opclass(type) != null && key.opclass() != null && key.opclass().equals(GistTree.opclass(type).name());
+            if (key.opclass() != null && !hostOpclass && !(type.kind() == SqlType.Kind.RANGE && key.opclass().equals("range_ops"))) throw new SqlException("42704", "operator class \"" + key.opclass() + "\" does not exist for access method \"gist\"");
             if (key.explicitDirection() || key.nullsFirst() != null) throw new SqlException("0A000", "GiST does not support key ordering options");
             keys.add(new Engine.IndexKey(column, null, type, false, false)); parts.add(table.columns().get(column).name());
         }

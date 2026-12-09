@@ -30,12 +30,12 @@ final class GistEstimate {
             // each predicate conjunct off the key columns (gist.md §5.1, estimator.md §7).
             long rows = table.rows().size(); SqlParser.Expr keyColumns = null;
             for (Engine.IndexKey key : index.keys()) {
-                rows = PlanEstimate.scale(rows, key.type().kind() == SqlType.Kind.RANGE ? EstimatorFacts.MATCHING : EstimatorFacts.EQUALITY);
+                rows = PlanEstimate.scale(rows, key.type().kind() == SqlType.Kind.RANGE || GistTree.opclass(key.type()) != null ? EstimatorFacts.MATCHING : EstimatorFacts.EQUALITY);
                 keyColumns = FilterRules.and(keyColumns, new SqlParser.ColumnSlot(key.column()));
             }
             rows = IndexAccess.partialRows(index, keyColumns, names, alias, table, rows, new StatisticsEstimate(table, names, alias, constants, meter));
             long nodes = facts.nodeCount();
-            for (Engine.IndexKey key : index.keys()) nodes = PlanEstimate.scale(nodes, key.type().kind() == SqlType.Kind.RANGE ? EstimatorFacts.MATCHING : EstimatorFacts.EQUALITY);
+            for (Engine.IndexKey key : index.keys()) nodes = PlanEstimate.scale(nodes, key.type().kind() == SqlType.Kind.RANGE || GistTree.opclass(key.type()) != null ? EstimatorFacts.MATCHING : EstimatorFacts.EQUALITY);
             long entries = rows == 0 ? 0 : Math.min(facts.nodeCount(), Math.max(facts.height(), nodes));
             long pages = PlanEstimate.add(entries, PlanEstimate.mul(rows, table.rows().structuralFacts().height()));
             long cost = PlanEstimate.add(entries, PlanEstimate.add(pages, PlanEstimate.mul(rows, 1 + Costs.INDEX_FETCH + PlanEstimate.operations(predicate, constants, meter))));

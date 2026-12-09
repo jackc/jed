@@ -12,7 +12,13 @@ import org.jed.storage.*;
 /** Canonical resident GiST bounding tree, as specified by gist.md §4.1. */
 final class GistTree {
     private static final int FANOUT = 4;
-    record Component(SqlRange range, byte[] minimum, byte[] maximum) {}
+    /** One key column's bound: a range, a scalar [min, max] key blob, or a host opclass's bound bytes (host-types.md §7.1). */
+    record Component(SqlRange range, byte[] minimum, byte[] maximum, byte[] host, HostGistOpclass opclass) {
+        Component(SqlRange range, byte[] minimum, byte[] maximum) { this(range, minimum, maximum, null, null); }
+    }
+    /** The host GiST opclass a key type carries, or null for the built-in opclasses. */
+    static HostGistOpclass opclass(SqlType type) { return type.kind() == SqlType.Kind.HOST && type.hostType().hasGist() ? type.hostType().gist : null; }
+    static final int MAX_HOST_BOUND = 1024;
     record Entry(List<Component> bound, byte[] key, Node child) {}
     private static final class Node {
         final boolean leaf; final List<Entry> entries = new ArrayList<>();
@@ -48,7 +54,11 @@ final class GistTree {
         for (SqlValue value : values) {
             if (value.isNull()) return null;
             if (value.type().kind() == SqlType.Kind.RANGE) Encoding.body(out, value);
-            else { byte[] key = Encoding.key(value); out.u16(key.length); out.raw(key); out.u16(key.length); out.raw(key); }
+            else if (opclass(value.type()) != null) {
+                byte[] bound = opclass(value.type()).leaf(value.hostBody());
+                if (bound.length > MAX_HOST_BOUND) throw new SqlException("54000", "index row size " + bound.length + " exceeds maximum " + MAX_HOST_BOUND + " for index");
+                out.u16(bound.length); out.raw(bound);
+            } else { byte[] key = Encoding.key(value); out.u16(key.length); out.raw(key); out.u16(key.length); out.raw(key); }
         }
         out.raw(storageKey); return out.bytes();
     }
@@ -97,6 +107,7 @@ final class GistTree {
         for (int i = 0; i < a.size(); i++) {
             Component x = a.get(i), y = b.get(i); int c;
             if (x.range != null) c = x.range.compare(y.range);
+            else if (x.host != null) c = Arrays.compareUnsigned(x.host, y.host);
             else { c = Arrays.compareUnsigned(x.minimum, y.minimum); if (c == 0) c = Arrays.compareUnsigned(x.maximum, y.maximum); }
             if (c != 0) return c;
         }
@@ -106,14 +117,21 @@ final class GistTree {
         List<Component> result = new ArrayList<>(a.size());
         for (int i = 0; i < a.size(); i++) { Component x = a.get(i), y = b.get(i);
             result.add(x.range != null ? new Component(x.range.union(y.range, false), null, null)
+                : x.host != null ? new Component(null, null, null, hostUnion(x, y), x.opclass)
                 : new Component(null, Arrays.compareUnsigned(x.minimum, y.minimum) <= 0 ? x.minimum : y.minimum,
                     Arrays.compareUnsigned(x.maximum, y.maximum) >= 0 ? x.maximum : y.maximum)); }
         return List.copyOf(result);
+    }
+    private static byte[] hostUnion(Component x, Component y) {
+        byte[] merged = x.opclass.union().union(x.host.clone(), y.host.clone());
+        if (merged == null) throw new SqlException("22000", "GiST union returned no bound");
+        return merged;
     }
     private static byte[] encode(List<SqlType> types, List<Component> bound) {
         Encoding.Sink out = new Encoding.Sink();
         for (int i = 0; i < types.size(); i++) { Component c = bound.get(i);
             if (c.range != null) Encoding.body(out, SqlValue.ofRange(types.get(i), c.range));
+            else if (c.host != null) { out.u16(c.host.length); out.raw(c.host); }
             else { out.u16(c.minimum.length); out.raw(c.minimum); out.u16(c.maximum.length); out.raw(c.maximum); } }
         return out.bytes();
     }
@@ -121,6 +139,7 @@ final class GistTree {
         List<Component> result = new ArrayList<>(types.size());
         for (SqlType type : types) {
             if (type.kind() == SqlType.Kind.RANGE) result.add(new Component(Encoding.readBody(in, type).asRange(), null, null));
+            else if (opclass(type) != null) result.add(new Component(null, null, null, in.raw(in.u16()), opclass(type)));
             else { byte[] min = in.raw(in.u16()), max = in.raw(in.u16());
                 if (min.length == 0 || max.length != min.length || Arrays.compareUnsigned(min, max) > 0) throw corrupt("invalid scalar GiST bound");
                 result.add(new Component(null, min, max)); }
@@ -141,11 +160,17 @@ final class GistTree {
                 if (value.isNull()) { matches = false; break; }
                 if (bound.range != null) {
                     SqlRange range = value.asRange(); matches = node.leaf && strategy.equals("@>") ? bound.range.contains(range) : bound.range.overlaps(range);
-                } else { byte[] key = Encoding.key(value); matches = node.leaf ? Arrays.equals(bound.minimum, key) : Arrays.compareUnsigned(bound.minimum, key) <= 0 && Arrays.compareUnsigned(key, bound.maximum) <= 0; }
+                } else if (bound.host != null) matches = consistent(bound, strategy, value);
+                else { byte[] key = Encoding.key(value); matches = node.leaf ? Arrays.equals(bound.minimum, key) : Arrays.compareUnsigned(bound.minimum, key) <= 0 && Arrays.compareUnsigned(key, bound.maximum) <= 0; }
                 if (!matches) break;
             }
             if (matches) { if (node.leaf) candidate.accept(entry.key); else search(entry.child, query, strategies, meter, candidate); }
         }
+    }
+    private static boolean consistent(Component bound, String symbol, SqlValue query) {
+        try { return bound.opclass.consistent().consistent(bound.host.clone(), symbol, query); }
+        catch (SqlException failure) { throw failure; }
+        catch (RuntimeException failure) { throw new SqlException("38000", "host GiST consistent failed: " + failure.getClass().getSimpleName() + ": " + failure.getMessage()); }
     }
     boolean conflicts(byte[] leafKey, List<String> strategies) { return conflicts(leafKey, strategies, true); }
     boolean conflicts(byte[] leafKey, List<String> strategies, boolean ignoreSelf) {
@@ -157,6 +182,7 @@ final class GistTree {
             boolean matches = true;
             for (int i = 0; i < query.size(); i++) { Component bound = entry.bound.get(i), value = query.get(i);
                 if (bound.range != null) matches = bound.range.overlaps(value.range);
+                else if (bound.host != null) matches = !node.leaf || Arrays.equals(bound.host, value.host);
                 else matches = node.leaf ? Arrays.equals(bound.minimum, value.minimum) : Arrays.compareUnsigned(bound.minimum, value.minimum) <= 0 && Arrays.compareUnsigned(value.minimum, bound.maximum) <= 0;
                 if (!matches) break;
             }

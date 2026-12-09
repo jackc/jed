@@ -21,6 +21,8 @@ final class Exclusions {
             if (method.equals("gist")) {
                 if (columns.contains(ordinal)) throw new SqlException("42701", "duplicate GiST exclusion column");
                 if (!List.of("&&", "=").contains(operator)) throw new SqlException("0A000", "unsupported GiST exclusion strategy");
+                // An EXCLUDE through a host opclass's operator is a follow-on (host-types.md §4).
+                if (GistTree.opclass(type) != null) throw new SqlException("0A000", "an exclusion constraint over a host GiST operator class is not supported yet");
                 if (operator.equals("&&") && type.kind() != SqlType.Kind.RANGE || operator.equals("=") && type.kind() == SqlType.Kind.RANGE) throw new SqlException("42704", "exclusion operator has no operator class");
                 GistIndex.validateType(type);
             } else {
