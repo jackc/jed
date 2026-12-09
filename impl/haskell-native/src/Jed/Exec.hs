@@ -3036,7 +3036,8 @@ immutableCheck r what e0 = go e0
             _ -> do
               from <- typeOf v
               let crosses = (tKind from == KTimestamptz) /= (tKind target == KTimestamptz) && all (`elem` [KDate, KTimestamp, KTimestamptz, KTime, KText]) [tKind from, tKind target]
-              when (tKind from == KText && tKind target `elem` [KDate, KTimestamp, KTimestamptz, KTime, KInterval]) reject
+              -- text → enum goes through enum_in, which is stable (enum.md)
+              when (tKind from == KText && tKind target `elem` [KDate, KTimestamp, KTimestamptz, KTime, KInterval, KEnum]) reject
               when (crosses && tKind from /= KText) reject
               when (isTz from && tKind target == KText) reject
           let _ = tn
@@ -3276,6 +3277,7 @@ virtualEval ctx t = do
 -- recurses into its fields (naming each), an array into its element, a range into its subtype.
 virtualTypeCheck :: Name -> SqlType -> IO ()
 virtualTypeCheck n t = do
+  when (isJust (tDomain t)) $ throwIO (featureNotSupported ("virtual generated column \"" ++ n ++ "\" cannot have a domain type"))
   case tKind t of
     KComposite -> mapM_ (\f -> virtualTypeCheck (fieldName f) (fieldType f)) (tFields t)
     KArray -> mapM_ (virtualTypeCheck n) (tElement t)
@@ -3285,11 +3287,11 @@ virtualTypeCheck n t = do
 
 -- | A composite type (a user-defined type, §2.1).
 userDefinedType :: SqlType -> Bool
-userDefinedType t = tKind t == KComposite
+userDefinedType t = tKind t `elem` [KComposite, KEnum]
 
 -- | A type is or contains a user-defined type (§2.3 step 5's walk).
 usesUserDefinedType :: SqlType -> Bool
-usesUserDefinedType t = userDefinedType t || maybe False usesUserDefinedType (tElement t)
+usesUserDefinedType t = userDefinedType t || isJust (tDomain t) || maybe False usesUserDefinedType (tElement t) || any (usesUserDefinedType . fieldType) (tFields t)
 
 generatedColumn :: QCtx -> Name -> [Name] -> [Column] -> (ColumnDef, Column) -> IO Column
 generatedColumn ctx tname genNames cols (d, c) = case cdGenerated d of
@@ -3316,7 +3318,8 @@ generatedColumn ctx tname genNames cols (d, c) = case cdGenerated d of
       immutableCheck r "expression" ex `catch` \(e :: SqlError) ->
         if errCode e == "42P17" then throwIO (sqlError "42P17" "generation expression is not immutable") else throwIO e
       -- a virtual expression may not use a user-defined type (§2.3 step 5)
-      when (virtual && any (\n -> maybe False (usesUserDefinedType . colType) (lookupCol n)) (columnNamesIn ex)) $
+      let castsUserType = any (\k -> exprNamesType k ex) (M.keys (snTypes (qcSnapshot ctx)))
+      when (virtual && (castsUserType || any (\n -> maybe False (usesUserDefinedType . colType) (lookupCol n)) (columnNamesIn ex))) $
         throwIO (featureNotSupported "generation expression uses user-defined type")
       pure c {colGenerated = Just (txt, ex), colVirtual = virtual}
   where
