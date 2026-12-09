@@ -690,6 +690,14 @@ module JedNative
     # GREATEST/LEAST meter theirs (cost.md "Aggregate folds").
     # --- host aggregates (extensibility.md §4.2.3) ------------------------------------------------------
 
+    # The spilling aggregation knows the built-in accumulators only: a statement naming a host
+    # aggregate (or a built-in name a host aggregate overloads) folds through the evaluated path.
+    def spill_aggregate_supported?(node)
+      return false if host_aggregate_name?(node[:name])
+      super
+    end
+    private :spill_aggregate_supported?
+
     def host_aggregate_name?(name)
       aggregates = host_registry.aggregates
       !aggregates.empty? && aggregates.key?(name.to_s.downcase)
