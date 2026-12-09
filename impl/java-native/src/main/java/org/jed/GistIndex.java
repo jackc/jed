@@ -17,7 +17,6 @@ final class GistIndex {
     static Engine.Index definition(SqlParser.CreateIndex syntax, Engine.Table table, Engine.Snapshot snapshot, QueryEnvironment environment, Database database) {
         if (syntax.unique()) throw new SqlException("0A000", "GiST does not support unique indexes");
         if (syntax.keys().size() != 1) throw new SqlException("0A000", "multi-column GiST requires an exclusion constraint");
-        if (syntax.where() != null) throw new SqlException("0A000", "partial GiST requires an exclusion constraint");
         List<Engine.IndexKey> keys = new ArrayList<>(); List<String> parts = new ArrayList<>();
         for (var key : syntax.keys()) {
             var expression = DefaultExpression.unwrap(key.expression());
@@ -28,8 +27,17 @@ final class GistIndex {
             if (key.explicitDirection() || key.nullsFirst() != null) throw new SqlException("0A000", "GiST does not support key ordering options");
             keys.add(new Engine.IndexKey(column, null, type, false, false)); parts.add(table.columns().get(column).name());
         }
+        // A partial GiST index (gist.md §5.1) validates its predicate exactly as a partial B-tree index does.
+        SqlParser.StoredExpression predicate = (SqlParser.StoredExpression)syntax.where();
+        if (predicate != null) {
+            ScalarPlan.Resolver resolver = environment.resolver(table.bindings(null), new ScalarPlan.Frame()).persisted();
+            Indexes.validateExpression(predicate, resolver);
+            if (resolver.resolve(predicate, SqlType.BOOLEAN).type() != SqlType.BOOLEAN) throw SqlException.typeMismatch("index predicate must be boolean");
+        }
         String name = syntax.name() == null ? Sequences.autoName(snapshot, table.name(), String.join("_", parts), "idx") : syntax.name().parts().getLast();
         if (syntax.name() != null && name.startsWith("jed_")) throw new SqlException("42939", "reserved index name");
-        return new Engine.Index(name, keys, false, false, null, 2, PersistentTree.empty(database.pageSize(), TableLeafCodec.index(), database.pageCodec()));
+        Engine.Index index = new Engine.Index(name, keys, false, false, predicate, 2, PersistentTree.empty(database.pageSize(), TableLeafCodec.index(), database.pageCodec()));
+        if (predicate == null) return index;
+        return new Engine.Index(name, keys, false, false, predicate, 2, index.entries(), IndexDependencies.forIndex(index, table, environment), null, HostDependencies.forIndex(index, table, environment));
     }
 }

@@ -149,7 +149,7 @@ final class CatalogCodec {
                             || backing.kind() == 0 && operators.stream().anyMatch(operator -> !operator.equals("="))) throw corrupt("invalid exclusion backing index");
                         exclusions.add(new Engine.Exclusion(exclusionName, indexName, ordinalsForExclusion, operators));
                     }
-                    for (var index : indexes) if (index.kind() == 2 && (index.keys().size() != 1 || index.predicate() != null) && exclusions.stream().noneMatch(exclusion -> exclusion.index().equals(index.name()))) throw corrupt("GiST constraint index has no exclusion");
+                    for (var index : indexes) if (index.kind() == 2 && index.keys().size() != 1 && exclusions.stream().noneMatch(exclusion -> exclusion.index().equals(index.name()))) throw corrupt("GiST constraint index has no exclusion");
                     in.end();
                     if (root == 0) for (byte value : rootTag) if (value != 0) throw corrupt("nonzero empty table tag");
                     if (rows < 0 || (root == 0) != (rows == 0) || root != 0 && (root < pager.layout().firstBody() || root >= meta.pageCount())

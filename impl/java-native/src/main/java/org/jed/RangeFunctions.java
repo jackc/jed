@@ -74,8 +74,8 @@ final class RangeFunctions {
         ScalarPlan.Expression left = a, right = b; boolean point = element;
         boolean set = Set.of("+", "-", "*", "range_merge").contains(op); SqlType result = set ? type : SqlType.BOOLEAN;
         return new ScalarPlan.Expression(result, meter -> {
-            meter.operation(); SqlValue x = left.run(meter); if (x.isNull()) return SqlValue.nullValue(result);
-            SqlValue y = right.run(meter); if (y.isNull()) return SqlValue.nullValue(result);
+            // Both operands evaluate before the strict NULL check, as in the supported cores.
+            meter.operation(); SqlValue x = left.run(meter), y = right.run(meter); if (x.isNull() || y.isNull()) return SqlValue.nullValue(result);
             if (point) return SqlValue.ofBoolean(op.equals("@>") ? x.asRange().contains(y) : y.asRange().contains(x));
             SqlRange r = x.asRange(), s = y.asRange();
             if (set) return SqlValue.ofRange(type, switch (op) { case "+" -> r.union(s, true); case "range_merge" -> r.union(s, false); case "*" -> r.intersection(s); case "-" -> r.subtract(s); default -> throw new AssertionError(op); });

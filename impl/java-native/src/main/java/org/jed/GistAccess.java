@@ -15,7 +15,7 @@ final class GistAccess {
      * statement runs on first use, so planning estimates it as an unknown value without running it.
      */
     static Bound find(Engine.Table table, List<String> names, String alias, SqlParser.Expr predicate, ScalarPlan.Resolver constants, CostMeter meter, boolean evaluate) {
-        for (Engine.Index index : table.indexes().stream().filter(value -> StoredDefinitions.parsed(value) && value.kind() == 2 && value.keys().size() == 1 && value.predicate() == null).sorted((a, b) -> SqlText.compare(a.name(), b.name())).toList()) {
+        for (Engine.Index index : table.indexes().stream().filter(value -> StoredDefinitions.parsed(value) && value.kind() == 2 && value.keys().size() == 1).sorted((a, b) -> SqlText.compare(a.name(), b.name())).toList()) {
             Engine.IndexKey key = index.keys().getFirst(); String name = names.get(key.column()); boolean range = key.type().kind() == SqlType.Kind.RANGE;
             for (SqlParser.Expr term : FilterRules.terms(predicate)) {
                 if (!(term instanceof SqlParser.Binary binary)) continue;
@@ -28,6 +28,8 @@ final class GistAccess {
                 try { expression = constants.resolve(operand, key.type()); }
                 catch (SqlException failure) { if (List.of("42703", "42P01").contains(failure.sqlState())) continue; throw failure; }
                 if (!expression.constant() && !(operand instanceof SqlParser.Name)) continue;
+                // A partial index holds only its qualifying rows: it serves only a WHERE implying its predicate (gist.md §5.1).
+                if (!admits(table, index, names, alias, predicate, constants, meter)) continue;
                 if (!evaluate && GinAccess.subquery(operand)) return new Bound(index, null, strategy);
                 SqlValue query = meter.unmetered(() -> expression.run(meter));
                 if (range && !query.isNull() && query.type().kind() != SqlType.Kind.RANGE) continue;
@@ -37,6 +39,12 @@ final class GistAccess {
             }
         }
         return null;
+    }
+    /** Whether {@code filter} implies a partial index's predicate under the indexes.md §9.1 prover (always for a full index). */
+    static boolean admits(Engine.Table table, Engine.Index index, List<String> names, String alias, SqlParser.Expr filter, ScalarPlan.Resolver constants, CostMeter meter) {
+        if (index.predicate() == null) return true;
+        return PredicateImplication.normalized(IndexAccess.normalize(filter, names, alias),
+            IndexAccess.normalize(index.predicate(), table.columns().stream().map(Engine.Column::name).toList(), table.name()), constants, meter);
     }
     private static boolean column(SqlParser.Expr expression, String name, String alias) {
         return expression instanceof SqlParser.Name ref && ref.parts().getLast().equals(name) && (ref.parts().size() == 1 || ref.parts().size() == 2 && ref.parts().getFirst().equals(alias));

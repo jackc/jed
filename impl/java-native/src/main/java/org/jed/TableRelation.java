@@ -181,7 +181,14 @@ final class TableRelation implements RelationPlan {
             for (IndexAccess.Selection selected : IndexAccess.inventory(table, names(), syntax.alias() == null ? table.name() : syntax.alias(), combined, environment.meter(), estimates, false))
                 if (hasOuter(selected.predicate(), outer) && compatibleOuterKeys(selected.predicate(), outer)) candidates.add(new Probe("Index", selected.index(), List.of(), selected.predicate(), estimates));
         } catch (IOException failure) { throw Engine.storageError(failure); }
-        for (Engine.Index index : table.indexes().stream().filter(i -> i.kind() == 2 && i.keys().size() == 1 && i.predicate() == null).sorted((a,b) -> SqlText.compare(a.name(),b.name())).toList()) {
+        for (Engine.Index index : table.indexes().stream().filter(i -> i.kind() == 2 && i.keys().size() == 1).sorted((a,b) -> SqlText.compare(a.name(),b.name())).toList()) {
+            // A partial inner (indexes.md §9.3): the ON implies its predicate, or the ON with the WHERE implies a NULL-rejecting one.
+            if (index.predicate() != null) {
+                String alias = syntax.alias() == null ? table.name() : syntax.alias(); ScalarPlan.Resolver estimates = environment.resolver(outer, new ScalarPlan.Frame());
+                // Pushed terms (`predicate`) hold for every inner row; WHERE access hints only for the final rows.
+                if (!GistAccess.admits(table, index, names(), alias, FilterRules.and(predicate, condition), estimates, environment.meter())
+                    && !(FilterRules.nullRejecting(index.predicate()) && GistAccess.admits(table, index, names(), alias, FilterRules.and(accessFilter(), condition), estimates, environment.meter()))) continue;
+            }
             Engine.IndexKey key = index.keys().getFirst(); ScalarPlan.Binding binding = bindings.get(key.column()); boolean range = key.type().kind() == SqlType.Kind.RANGE;
             for (SqlParser.Expr term : FilterRules.terms(condition)) if (term instanceof SqlParser.Binary binary) {
                 SqlParser.Expr other = namesBinding(binary.left(), binding) && (range ? List.of("&&", "@>").contains(binary.op()) : binary.op().equals("=")) ? binary.right()

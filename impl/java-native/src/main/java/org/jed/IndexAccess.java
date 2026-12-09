@@ -102,7 +102,7 @@ final class IndexAccess {
     static boolean interval(SqlParser.Expr access) {
         return FilterRules.terms(access).stream().anyMatch(term -> term instanceof SqlParser.In || term instanceof SqlParser.Quantified || term instanceof SqlParser.Binary binary && binary.op().equals("or"));
     }
-    private static long partialRows(Engine.Index index, SqlParser.Expr access, List<String> names, String alias, Engine.Table table, long rows) {
+    static long partialRows(Engine.Index index, SqlParser.Expr access, List<String> names, String alias, Engine.Table table, long rows) {
         if (index.predicate() == null) return rows;
         java.util.Set<Integer> constrained = new java.util.HashSet<>();
         WindowSyntax.map(normalize(access, names, alias), node -> { if (node instanceof SqlParser.ColumnSlot slot) constrained.add(slot.index()); return node; });
@@ -268,7 +268,7 @@ final class IndexAccess {
         for (SqlParser.Expr child : DefaultExpression.children(expression)) count += operations(child);
         return count;
     }
-    private static SqlParser.Expr normalize(SqlParser.Expr expression, List<String> names, String alias) {
+    static SqlParser.Expr normalize(SqlParser.Expr expression, List<String> names, String alias) {
         expression = DefaultExpression.unwrap(expression);
         return WindowSyntax.map(expression, node -> {
             if (node instanceof SqlParser.Name name && (name.parts().size() == 1 || name.parts().size() == 2 && name.parts().getFirst().equals(alias))) {

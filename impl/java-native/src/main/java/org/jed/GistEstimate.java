@@ -27,7 +27,8 @@ final class GistEstimate {
             // The frozen estimator admits the table skeleton for GiST descent pricing.
             var facts = table.rows().structuralFacts();
             var fraction = index.keys().getFirst().type().kind() == SqlType.Kind.RANGE ? EstimatorFacts.MATCHING : EstimatorFacts.EQUALITY;
-            long rows = PlanEstimate.scale(table.rows().size(), fraction);
+            // A partial bound ANDs each predicate conjunct off the key column (gist.md §5.1, estimator.md §7).
+            long rows = IndexAccess.partialRows(index, new SqlParser.ColumnSlot(index.keys().getFirst().column()), names, alias, table, PlanEstimate.scale(table.rows().size(), fraction));
             long entries = rows == 0 ? 0 : Math.min(facts.nodeCount(), Math.max(facts.height(), PlanEstimate.scale(facts.nodeCount(), fraction)));
             long pages = PlanEstimate.add(entries, PlanEstimate.mul(rows, table.rows().structuralFacts().height()));
             long cost = PlanEstimate.add(entries, PlanEstimate.add(pages, PlanEstimate.mul(rows, 1 + Costs.INDEX_FETCH + PlanEstimate.operations(predicate, constants, meter))));
