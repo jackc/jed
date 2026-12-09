@@ -1,0 +1,239 @@
+//! Engine kernels (spec/design/builtin-registration.md §2, §3.2 item 5, D2, D3; extensibility.md
+//! §4.2.5): code compiled into the core that a host registration names as its kernel instead of
+//! supplying a callback. The catalog — each kernel's name, contract and facts — is shared data
+//! (spec/functions/kernels.toml → kernels_gen.rs); this module is its public enumeration and the
+//! registration-time check of a function naming one. Binding a kernel to the built-in node that runs
+//! it is the executor's (executor/engine_kernel.rs), by name.
+
+use crate::error::{EngineError, Result, SqlState};
+use crate::extension::{HostFunction, Volatility};
+use crate::host_type::SigType;
+use crate::kernels_gen::{ENGINE_KERNEL_ROWS, EngineKernelRow, EngineKernelSlot as SlotRow};
+
+/// One slot of an engine kernel's contract, as [`engine_kernels`] lists it: the types an argument or
+/// the result of a registration naming the kernel may have. A host type meets it when its layout
+/// class is one of `classes`; a built-in type when it is one of `types`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineKernelSlot {
+    /// The layout classes (`"int64"`, `"varbytes"`, …) whose host types the slot admits, empty when
+    /// the kernel relies on a value invariant no class guarantees.
+    pub classes: Vec<String>,
+    /// The built-in types the slot admits, by canonical name (`"i64"`, `"text"`).
+    pub types: Vec<String>,
+}
+
+/// One engine kernel, as [`engine_kernels`] lists it: the name a host function names it by
+/// ([`HostFunction::engine_kernel`]), its contract and its facts, which a function naming it takes
+/// as its defaults.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineKernelInfo {
+    /// The kernel's public name, such as `"int64_add"` or `"text_lower"`.
+    pub name: String,
+    /// One slot per argument; the kernel's arity is its length.
+    pub args: Vec<EngineKernelSlot>,
+    /// The result's slot.
+    pub result: EngineKernelSlot,
+    /// The kernel's own volatility (every kernel listed today is [`Volatility::Immutable`]).
+    pub volatility: Volatility,
+    /// Whether a NULL argument gives NULL without running the kernel.
+    pub strict: bool,
+    /// Whether the kernel may raise an error; `errors` lists the SQLSTATEs it may raise.
+    pub traps: bool,
+    pub errors: Vec<String>,
+    /// Whether equal arguments give equal results.
+    pub preserves_equality: bool,
+    /// The units the kernel charges to the statement's cost meter per call, before its arguments.
+    pub cost: i64,
+    /// The units per byte of a result the kernel builds (0 when none).
+    pub result_byte_cost: i64,
+}
+
+/// Every engine kernel a host function may name, in a fixed order. The names, contracts and facts
+/// are jed's public API: a name, once listed, is renamed or retired only as a compatibility change.
+/// The result is a fresh copy.
+pub fn engine_kernels() -> Vec<EngineKernelInfo> {
+    ENGINE_KERNEL_ROWS
+        .iter()
+        .map(|k| EngineKernelInfo {
+            name: k.name.to_string(),
+            args: k.args.iter().map(slot_info).collect(),
+            result: slot_info(&k.result),
+            volatility: kernel_volatility(k),
+            strict: k.strict,
+            traps: k.traps,
+            errors: k.errors.iter().map(|e| e.to_string()).collect(),
+            preserves_equality: k.preserves_equality,
+            cost: k.cost,
+            result_byte_cost: k.result_byte_cost,
+        })
+        .collect()
+}
+
+fn slot_info(s: &SlotRow) -> EngineKernelSlot {
+    EngineKernelSlot {
+        classes: s
+            .classes
+            .iter()
+            .map(|c| crate::layout::class_info(*c).name.to_string())
+            .collect(),
+        types: s.builtins.iter().map(|t| t.to_string()).collect(),
+    }
+}
+
+/// A kernel row's volatility.
+pub(crate) fn kernel_volatility(k: &EngineKernelRow) -> Volatility {
+    match k.volatility {
+        "immutable" => Volatility::Immutable,
+        "stable" => Volatility::Stable,
+        _ => Volatility::Volatile,
+    }
+}
+
+/// The slot's contract for a message: "a type of class int64", "text".
+fn describe(s: &SlotRow) -> String {
+    let mut parts: Vec<String> = s
+        .classes
+        .iter()
+        .map(|c| format!("a type of class {}", crate::layout::class_info(*c).name))
+        .collect();
+    if s.classes.is_empty() {
+        parts.extend(s.builtins.iter().map(|b| b.to_string()));
+    }
+    parts.join(" or ")
+}
+
+/// Whether signature type `t` meets the slot: a host type of one of its classes, or one of its
+/// built-in types.
+fn admits(s: &SlotRow, t: &SigType) -> bool {
+    match t {
+        SigType::Host(h) => s.classes.contains(&h.layout.class()),
+        SigType::Scalar(_) => {
+            let name = t.canonical_name();
+            s.builtins.contains(&name.as_str())
+        }
+    }
+}
+
+/// The kernel catalog row named `name`.
+pub(crate) fn engine_kernel_named(name: &str) -> Option<&'static EngineKernelRow> {
+    ENGINE_KERNEL_ROWS.iter().find(|k| k.name == name)
+}
+
+/// The fact bits a [`HostFunction`] records as declared, so a registration naming an engine kernel
+/// takes the kernel's value for each fact it leaves undeclared.
+pub(crate) const DECL_VOLATILITY: u8 = 1;
+pub(crate) const DECL_TRAPS: u8 = 1 << 1;
+pub(crate) const DECL_PRESERVES_EQUALITY: u8 = 1 << 2;
+pub(crate) const DECL_STRICT: u8 = 1 << 3;
+pub(crate) const DECL_COST: u8 = 1 << 4;
+pub(crate) const DECL_SIZE_COST: u8 = 1 << 5;
+
+/// A volatility as SQL spells it, for a message.
+fn volatility_name(v: Volatility) -> &'static str {
+    match v {
+        Volatility::Immutable => "IMMUTABLE",
+        Volatility::Stable => "STABLE",
+        Volatility::Volatile => "VOLATILE",
+    }
+}
+
+/// A volatility's stability rank: immutable over stable over volatile.
+fn volatility_rank(v: Volatility) -> u8 {
+    match v {
+        Volatility::Immutable => 0,
+        Volatility::Stable => 1,
+        Volatility::Volatile => 2,
+    }
+}
+
+/// Check host function `f`, which names the engine kernel `kernel` and whose argument and result
+/// types are resolved, against the kernel's contract and facts, and fill its facts from them
+/// (builtin-registration.md D2, D3): an unknown kernel is `42883`; an arity, argument or result type
+/// the contract does not admit, a fact declared stronger than the kernel's, or a declared cost is
+/// `22023`. Returns the kernel's row.
+pub(crate) fn resolve_engine_kernel(
+    f: &mut HostFunction,
+    kernel: &str,
+) -> Result<&'static EngineKernelRow> {
+    let Some(k) = engine_kernel_named(kernel) else {
+        return Err(EngineError::new(
+            SqlState::UndefinedFunction,
+            format!(
+                "host function {}: engine kernel \"{}\" does not exist",
+                f.name, kernel
+            ),
+        ));
+    };
+    let fail = |detail: String| {
+        EngineError::new(
+            SqlState::InvalidParameterValue,
+            format!(
+                "host function {}: engine kernel {} {detail}",
+                f.name, k.name
+            ),
+        )
+    };
+    if f.arg_types.len() != k.args.len() {
+        return Err(fail(format!(
+            "takes {} arguments, not {}",
+            k.args.len(),
+            f.arg_types.len()
+        )));
+    }
+    for (i, t) in f.arg_types.iter().enumerate() {
+        if !admits(&k.args[i], t) {
+            return Err(fail(format!(
+                "does not accept {} as argument {} (it takes {})",
+                t.canonical_name(),
+                i + 1,
+                describe(&k.args[i])
+            )));
+        }
+    }
+    if !admits(&k.result, &f.result) {
+        return Err(fail(format!(
+            "does not return {} (it returns {})",
+            f.result.canonical_name(),
+            describe(&k.result)
+        )));
+    }
+    if f.declared & (DECL_COST | DECL_SIZE_COST) != 0 {
+        return Err(fail(
+            "charges its own cost; a function naming it declares none".to_string(),
+        ));
+    }
+    let kv = kernel_volatility(k);
+    if f.declared & DECL_VOLATILITY == 0 {
+        f.volatility = kv;
+    } else if volatility_rank(f.volatility) < volatility_rank(kv) {
+        return Err(fail(format!(
+            "is {}; the function cannot be declared {}",
+            volatility_name(kv),
+            volatility_name(f.volatility)
+        )));
+    }
+    if f.declared & DECL_TRAPS == 0 {
+        f.traps = k.traps;
+    } else if !f.traps && k.traps {
+        return Err(fail(
+            "may raise an error; the function cannot be declared not to trap".to_string(),
+        ));
+    }
+    if f.declared & DECL_PRESERVES_EQUALITY == 0 {
+        f.preserves_equality = k.preserves_equality;
+    } else if f.preserves_equality && !k.preserves_equality {
+        return Err(fail(
+            "does not preserve equality; the function cannot be declared to".to_string(),
+        ));
+    }
+    if f.declared & DECL_STRICT == 0 {
+        f.strict = k.strict;
+    } else if !f.strict && k.strict {
+        return Err(fail(
+            "is strict; the function cannot be declared to receive NULL arguments".to_string(),
+        ));
+    }
+    f.cost = k.cost;
+    f.per_byte = 0;
+    Ok(k)
+}

@@ -201,6 +201,7 @@ fn resolve_arith(
                     lhs: Box::new(rl),
                     rhs: Box::new(rr),
                     result,
+                    kreg: None,
                 },
                 resolved_type_of(result),
             ));
@@ -218,6 +219,7 @@ fn resolve_arith(
                     lhs: Box::new(rl),
                     rhs: Box::new(rr),
                     result,
+                    kreg: None,
                 },
                 resolved_type_of(result),
             ));
@@ -238,6 +240,7 @@ fn resolve_arith(
                     lhs: Box::new(rl),
                     rhs: Box::new(rr),
                     result,
+                    kreg: None,
                 },
                 resolved_type_of(result),
             ));
@@ -265,6 +268,7 @@ fn resolve_arith(
                     lhs: Box::new(rl),
                     rhs: Box::new(rr),
                     result,
+                    kreg: None,
                 },
                 resolved_type_of(result),
             ));
@@ -290,6 +294,7 @@ fn resolve_arith(
                             lhs: Box::new(rl),
                             rhs: Box::new(rr),
                             result,
+                            kreg: None,
                         },
                         ResolvedType::Float(result),
                     ));
@@ -325,6 +330,7 @@ fn resolve_arith(
                 lhs: Box::new(rl),
                 rhs: Box::new(rr),
                 result,
+                kreg: None,
             },
             rty,
         ))
@@ -896,6 +902,7 @@ pub(crate) fn resolve_bytea_concat(
             result: ScalarType::Bytea,
             immutable: true,
             volatile: false,
+            kreg: None,
         },
         ResolvedType::bytea(),
     ))
@@ -947,6 +954,7 @@ fn resolve_text_concat(
             result: ScalarType::Text,
             immutable: true,
             volatile: false,
+            kreg: None,
         },
         ResolvedType::Text,
     ))

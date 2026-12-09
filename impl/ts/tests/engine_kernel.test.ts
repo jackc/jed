@@ -1,0 +1,366 @@
+// Host functions naming engine kernels (spec/design/builtin-registration.md §3.2 item 5, D2, D3;
+// extensibility.md §4.2.5): what the corpus (types/host_engine_kernels_jed.test) cannot express —
+// the registration's rejections, the public enumeration, the facts a registration takes from the
+// catalog, and that the binding is the built-in's node. Mirrors impl/go/engine_kernel_test.go.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { COSTS } from "../src/costs.ts";
+import { ENGINE_KERNEL_BINDERS, engineKernelNamed } from "../src/engine_kernel.ts";
+import type { RExpr } from "../src/executor.ts";
+import { hostCallNode } from "../src/host_resolve.ts";
+import { ENGINE_KERNEL_ROWS } from "../src/kernels_gen.ts";
+import {
+  createMemoryDatabase,
+  EngineError,
+  engineKernels,
+  Environment,
+  type EnvironmentBuilder,
+  type HostFunctionSpec,
+} from "../src/lib.ts";
+import type { Session } from "../src/shared.ts";
+import { render, type Value } from "../src/value.ts";
+import { queryOutcome } from "./util.ts";
+
+// kernelTypesBuilder is a builder with two int64-class host types (money, cents) and one int16-class
+// host type (small).
+function kernelTypesBuilder(): EnvironmentBuilder {
+  const b = Environment.builder();
+  const input = (text: string): bigint => BigInt(text.replace(/^\$/, ""));
+  const output = (v: bigint): string => `$${v}`;
+  for (const [name, cls] of [
+    ["money", "int64"],
+    ["cents", "int64"],
+    ["small", "int16"],
+  ] as const) {
+    b.registerType({ name, componentId: `test/${name}`, class: cls, input, output });
+  }
+  return b;
+}
+
+// kf is a registration naming kernel, with any extra spec fields.
+function kf(
+  name: string,
+  argTypes: string[],
+  result: string,
+  kernel: string,
+  extra: Partial<HostFunctionSpec> = {},
+): HostFunctionSpec {
+  return { name, argTypes, result, engineKernel: kernel, ...extra };
+}
+
+function errOf(fn: () => unknown): EngineError {
+  try {
+    fn();
+  } catch (e) {
+    if (e instanceof EngineError) return e;
+    throw e;
+  }
+  throw new Error("expected an error");
+}
+
+function dbExt(b: EnvironmentBuilder, stmts: string[]): Session {
+  const s = createMemoryDatabase({ environment: b.build() }).session();
+  for (const stmt of stmts) s.execute(stmt);
+  return s;
+}
+
+function rowsOf(s: Session, sql: string): Value[][] {
+  const o = queryOutcome(s, sql);
+  if (o.kind !== "query") throw new Error(`expected a query result for ${sql}`);
+  return o.rows;
+}
+
+function oneVal(s: Session, sql: string): string {
+  const rows = rowsOf(s, sql);
+  assert.equal(rows.length, 1, sql);
+  return render(rows[0]![0]!);
+}
+
+// explainText is an EXPLAIN's rows, one cell per line.
+function explainText(s: Session, sql: string): string {
+  return rowsOf(s, sql)
+    .flatMap((r) => r.map((v) => (v.kind === "null" ? "NULL" : render(v))))
+    .join("\n");
+}
+
+test("the hand-written binders bind exactly the kernels the catalog lists", () => {
+  const catalog = ENGINE_KERNEL_ROWS.map((k) => k.name).sort();
+  const bound = [...ENGINE_KERNEL_BINDERS.keys()].sort();
+  assert.deepEqual(bound, catalog);
+});
+
+test("engineKernels lists the generated catalog, row for row, as a fresh copy", () => {
+  const list = engineKernels();
+  assert.equal(list.length, ENGINE_KERNEL_ROWS.length);
+  list.forEach((info, i) => {
+    const k = ENGINE_KERNEL_ROWS[i]!;
+    assert.equal(info.name, k.name);
+    assert.equal(info.volatility, k.volatility);
+    assert.equal(info.strict, k.strict);
+    assert.equal(info.traps, k.traps);
+    assert.equal(info.preservesEquality, k.preservesEquality);
+    assert.equal(info.cost, BigInt(k.cost));
+    assert.equal(info.resultByteCost, BigInt(k.resultByteCost));
+    assert.deepEqual(info.errors, [...k.errors]);
+    assert.equal(info.args.length, k.args.length);
+    [...info.args, info.result].forEach((s, j) => {
+      const want = j < k.args.length ? k.args[j]! : k.result;
+      assert.deepEqual(s.classes, [...want.classes], `${k.name} slot ${j}`);
+      assert.deepEqual(s.types, [...want.builtins], `${k.name} slot ${j}`);
+    });
+  });
+  const byName = new Map(list.map((info) => [info.name, info]));
+  const add = byName.get("int64_add")!;
+  assert.deepEqual(add.args[0]!.classes, ["int64"]);
+  assert.deepEqual(add.args[0]!.types, ["i64"]);
+  assert.equal(add.traps, true);
+  assert.equal(add.preservesEquality, false);
+  assert.equal(add.volatility, "immutable");
+  assert.equal(add.strict, true);
+  assert.deepEqual(add.errors, ["22003"]);
+  assert.equal(add.cost, COSTS.operatorEval);
+  const upper = byName.get("text_upper")!;
+  assert.deepEqual(upper.args[0]!.classes, []);
+  assert.deepEqual(upper.args[0]!.types, ["text"]);
+  assert.equal(upper.traps, false);
+  assert.equal(upper.preservesEquality, true);
+  assert.equal(byName.get("text_concat")!.resultByteCost, COSTS.scalarByte);
+  // The list is a copy.
+  list[0]!.args[0]!.types[0] = "mutated";
+  list[0]!.errors[0] = "mutated";
+  const again = engineKernels();
+  assert.notEqual(again[0]!.args[0]!.types[0], "mutated");
+  assert.notEqual(again[0]!.errors[0], "mutated");
+});
+
+test("a registration must meet the kernel's contract (22023); an unknown kernel is 42883", () => {
+  const cases: [string[], string, string, string, string][] = [
+    [
+      ["text", "money"],
+      "money",
+      "int64_add",
+      "22023",
+      "engine kernel int64_add does not accept text as argument 1 (it takes a type of class int64)",
+    ],
+    [
+      ["money", "small"],
+      "money",
+      "int64_add",
+      "22023",
+      "engine kernel int64_add does not accept small as argument 2",
+    ],
+    [["money", "i32"], "money", "int64_add", "22023", "does not accept i32 as argument 2"],
+    [
+      ["money", "money"],
+      "i32",
+      "int64_add",
+      "22023",
+      "engine kernel int64_add does not return i32 (it returns a type of class int64)",
+    ],
+    [["money", "money"], "text", "int64_add", "22023", "does not return text"],
+    [["money"], "money", "int64_add", "22023", "engine kernel int64_add takes 2 arguments, not 1"],
+    [["small", "small"], "small", "int64_add", "22023", "does not accept small as argument 1"],
+    [["money", "money", "money"], "money", "int64_add", "22023", "takes 2 arguments, not 3"],
+    [
+      ["money"],
+      "text",
+      "text_upper",
+      "22023",
+      "engine kernel text_upper does not accept money as argument 1 (it takes text)",
+    ],
+    [
+      ["text"],
+      "money",
+      "text_upper",
+      "22023",
+      "engine kernel text_upper does not return money (it returns text)",
+    ],
+    [["text"], "i64", "text_length", "22023", "does not return i64 (it returns i32)"],
+    [
+      ["money", "money"],
+      "money",
+      "int64_plus",
+      "42883",
+      'engine kernel "int64_plus" does not exist',
+    ],
+    [["money", "money"], "money", "", "42883", 'engine kernel "" does not exist'],
+  ];
+  for (const [args, result, kernel, code, message] of cases) {
+    const b = kernelTypesBuilder();
+    const err = errOf(() => b.registerFunction(kf("f", args, result, kernel)));
+    assert.equal(err.code(), code, `${args} → ${result}`);
+    assert.ok(err.message.includes(message), `${err.message} should contain ${message}`);
+  }
+  // Each width's class contract: an int16 kernel takes an int16-class host type and i16, not i64;
+  // the same kernel serves a built-in signature and a host one.
+  const b = kernelTypesBuilder();
+  b.registerFunction(kf("s_add", ["small", "small"], "small", "int16_add"));
+  b.registerFunction(kf("s_add", ["i16", "i16"], "i16", "int16_add"));
+  b.registerFunction(kf("m_from", ["i64", "money"], "cents", "int64_add"));
+  b.registerFunction(kf("sub3", ["text", "i16", "i64"], "text", "text_substr"));
+  assert.equal(
+    errOf(() => b.registerFunction(kf("s_add", ["i64", "i64"], "i64", "int16_add"))).code(),
+    "22023",
+  );
+  // A callback and a kernel name together are not exactly one kernel.
+  assert.equal(
+    errOf(() =>
+      b.registerFunction(
+        kf("both", ["money", "money"], "money", "int64_add", { kernel: (_ctx, a) => a[0]! }),
+      ),
+    ).code(),
+    "22023",
+  );
+});
+
+test("a registration takes the kernel's facts for every fact it does not declare", () => {
+  const b = kernelTypesBuilder();
+  b.registerFunction(kf("m_add", ["money", "money"], "money", "int64_add"));
+  b.registerFunction(kf("shout", ["text"], "text", "text_upper"));
+  b.registerFunction(kf("glue", ["text", "text"], "text", "text_concat"));
+  const reg = b.build().hostFunctions()!;
+  ["int64_add", "text_upper", "text_concat"].forEach((name, i) => {
+    const hf = reg.functionAt(i);
+    const k = engineKernelNamed(name)!;
+    assert.equal(hf.ekernel, k, name);
+    assert.equal(hf.volatility, k.volatility, name);
+    assert.equal(hf.traps, k.traps, name);
+    assert.equal(hf.preservesEquality, k.preservesEquality, name);
+    assert.equal(hf.strict, k.strict, name);
+    assert.equal(hf.cost, BigInt(k.cost), name);
+    assert.equal(hf.perByte, 0n, name);
+  });
+});
+
+test("a declared fact may be weaker than the kernel's; a stronger one or a cost is 22023", () => {
+  const m2 = ["money", "money"];
+  const cases: [HostFunctionSpec, string][] = [
+    [
+      kf("f", m2, "money", "int64_add", { traps: false }),
+      "may raise an error; the function cannot be declared not to trap",
+    ],
+    [
+      kf("f", m2, "money", "int64_add", { preservesEquality: true }),
+      "does not preserve equality; the function cannot be declared to",
+    ],
+    [
+      kf("f", m2, "money", "int64_add", { strict: false }),
+      "is strict; the function cannot be declared to receive NULL arguments",
+    ],
+    [kf("f", m2, "money", "int64_add", { cost: 1n }), "charges its own cost"],
+    [kf("f", ["text"], "text", "text_upper", { sizeCost: 1n }), "charges its own cost"],
+  ];
+  for (const [spec, message] of cases) {
+    const b = kernelTypesBuilder();
+    const err = errOf(() => b.registerFunction(spec));
+    assert.equal(err.code(), "22023");
+    assert.ok(err.message.includes(message), `${err.message} should contain ${message}`);
+  }
+  // Every kernel is immutable today, so no declared volatility is stronger than one; each weaker one
+  // is accepted and recorded, as are a trap on a kernel that cannot fail, no equality preservation
+  // on one that has it, and the kernel's own facts restated.
+  const b = kernelTypesBuilder();
+  b.registerFunction(kf("v_add", m2, "money", "int64_add", { volatility: "volatile" }));
+  b.registerFunction(kf("s_add", m2, "money", "int64_add", { volatility: "stable" }));
+  b.registerFunction(
+    kf("i_add", m2, "money", "int64_add", {
+      volatility: "immutable",
+      traps: true,
+      strict: true,
+      preservesEquality: false,
+    }),
+  );
+  b.registerFunction(
+    kf("t_upper", ["text"], "text", "text_upper", { traps: true, preservesEquality: false }),
+  );
+  const reg = b.build().hostFunctions()!;
+  assert.equal(reg.functionAt(0).volatility, "volatile");
+  assert.equal(reg.functionAt(1).volatility, "stable");
+  assert.equal(reg.functionAt(3).traps, true);
+  assert.equal(reg.functionAt(3).preservesEquality, false);
+  const s = dbExt(b, [
+    "CREATE TABLE t (id i64 PRIMARY KEY, a money, s text)",
+    "INSERT INTO t VALUES (1, '$2', 'x'), (2, '$3', 'y')",
+  ]);
+  // The volatile registration is not folded and not admitted to an index expression.
+  const vol = explainText(s, "EXPLAIN (VERBOSE, COSTS FALSE) SELECT v_add('$1', '$2')");
+  assert.ok(vol.includes("v_add('$1', '$2')"), `volatile kernel call folded: ${vol}`);
+  const imm = explainText(s, "EXPLAIN (VERBOSE, COSTS FALSE) SELECT i_add('$1', '$2')");
+  assert.ok(imm.includes("'$3'"), `immutable kernel call not folded: ${imm}`);
+  assert.equal(errOf(() => s.execute("CREATE INDEX t_v ON t (v_add(a, a))")).code(), "42P17");
+  assert.equal(oneVal(s, "SELECT v_add(a, a) FROM t WHERE id = 2"), "$6");
+});
+
+test("a call binds to the built-in's own node, with the registration on its kreg", () => {
+  const cases: [string, string[], string, RExpr["kind"]][] = [
+    ["int64_add", ["money", "money"], "money", "arith"],
+    ["int64_add", ["i64", "i64"], "i64", "arith"],
+    ["int64_neg", ["money"], "money", "neg"],
+    ["int64_abs", ["money"], "money", "scalarFunc"],
+    ["text_upper", ["text"], "text", "casing"],
+    ["text_concat", ["text", "text"], "text", "scalarFunc"],
+  ];
+  for (const [kernel, args, result, kind] of cases) {
+    const b = kernelTypesBuilder();
+    b.registerFunction(kf("f", args, result, kernel));
+    const reg = b.build().hostFunctions()!;
+    const rargs: RExpr[] = args.map((_, i) => ({ kind: "column", index: i }));
+    const { node, type } = hostCallNode(reg, 0, "f", rargs, false);
+    const kreg = (
+      node as { kreg?: { fn: number; label: string; hostResult: unknown; weakened: boolean } }
+    ).kreg;
+    assert.equal(node.kind, kind, kernel);
+    assert.ok(kreg !== undefined, `${kernel}: no kreg`);
+    assert.equal(kreg.fn, 0);
+    assert.equal(kreg.label, "f");
+    assert.equal(kreg.hostResult !== null, result === "money", `${kernel}: host result`);
+    assert.equal(type.kind === "host", result === "money", `${kernel}: result type`);
+    assert.equal(kreg.weakened, false, `${kernel}: the kernel's own facts marked weakened`);
+  }
+});
+
+test("overflow over a host result is the result type's own 22003; over a built-in, the built-in's", () => {
+  const b = kernelTypesBuilder();
+  b.registerFunction(kf("m_add", ["money", "money"], "money", "int64_add"));
+  b.registerFunction(kf("to_cents", ["i64", "i64"], "cents", "int64_add"));
+  b.registerFunction(kf("s_add", ["small", "small"], "small", "int16_add"));
+  b.registerFunction(kf("s_neg", ["small"], "small", "int16_neg"));
+  b.registerFunction(kf("s_abs", ["small"], "small", "int16_abs"));
+  b.registerFunction(kf("i_add", ["i16", "i16"], "i16", "int16_add"));
+  const s = dbExt(b, [
+    "CREATE TABLE t (id i64 PRIMARY KEY, m money, x i64, p small, q i16)",
+    "INSERT INTO t VALUES (1, '$9223372036854775807', 9223372036854775807, '$32767', 32767), (2, '$1', 1, '$-32768', -32768)",
+  ]);
+  for (const [sql, message] of [
+    ["SELECT m_add(m, m) FROM t WHERE id = 1", "value out of range for type money"],
+    ["SELECT to_cents(x, x) FROM t WHERE id = 1", "value out of range for type cents"],
+    ["SELECT s_add(p, p) FROM t WHERE id = 1", "value out of range for type small"],
+    ["SELECT s_neg(p) FROM t WHERE id = 2", "value out of range for type small"],
+    ["SELECT s_abs(p) FROM t WHERE id = 2", "value out of range for type small"],
+    ["SELECT i_add(q, q) FROM t WHERE id = 1", "value out of range for type i16"],
+  ] as const) {
+    const err = errOf(() => rowsOf(s, sql));
+    assert.equal(err.code(), "22003", sql);
+    assert.ok(err.message.endsWith(message), `${sql}: ${err.message}, want ${message}`);
+  }
+  for (const [sql, want] of [
+    ["SELECT m_add(m, m) FROM t WHERE id = 2", "$2"],
+    ["SELECT s_add(p, '$1') FROM t WHERE id = 2", "$-32767"],
+    ["SELECT s_abs(s_add(p, '$1')) FROM t WHERE id = 2", "$32767"],
+    ["SELECT s_neg(s_add(p, '$1')) FROM t WHERE id = 2", "$32767"],
+  ] as const) {
+    assert.equal(oneVal(s, sql), want, sql);
+  }
+});
+
+test("a function naming an engine kernel cannot back a registered cast (0A000)", () => {
+  const b = kernelTypesBuilder();
+  b.registerFunction(kf("m_abs", ["money"], "cents", "int64_abs"));
+  assert.equal(
+    errOf(() =>
+      b.registerCast({ source: "money", target: "cents", function: "m_abs", context: "explicit" }),
+    ).code(),
+    "0A000",
+  );
+});

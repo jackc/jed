@@ -5504,6 +5504,10 @@ pub(crate) fn rexpr_is_sibling_expression(e: &RExpr, col_ok: &dyn Fn(usize) -> b
 /// Is `e` evaluable once before the scan — reading only the columns `col_ok` admits, outer columns
 /// when `outer`, literals, params, and non-volatile operations over them, built-in or host?
 pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: bool) -> bool {
+    if kreg_volatile(e) {
+        // A registration naming an engine kernel that declares itself volatile.
+        return false;
+    }
     match e {
         RExpr::Column(i) => col_ok(*i),
         RExpr::OuterColumn { .. } => outer,
@@ -7199,6 +7203,11 @@ impl KeyMatch<'_> {
 /// semantic) index-expression matching.
 pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
     use RExpr::*;
+    // A host registration's engine-kernel call matches only the same registration's
+    // (engine_kernel.rs), never the built-in's nor another registration's.
+    if !kreg_equal(a, b) {
+        return false;
+    }
     match (a, b) {
         (Column(x), Column(y)) => *x == *y + offset,
         (ConstInt(x), ConstInt(y)) => x == y,
@@ -7375,9 +7384,14 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
         // shape) matches ONLY if this arm is present. The fold is deterministic (engine-global
         // casing regime, identical at index-build and query-eval), so the match is sound: same
         // `upper` direction + a matching argument.
-        (Casing { upper: ua, arg: aa }, Casing { upper: ub, arg: ab }) => {
-            ua == ub && rexpr_eq_shifted(aa, ab, offset)
-        }
+        (
+            Casing {
+                upper: ua, arg: aa, ..
+            },
+            Casing {
+                upper: ub, arg: ab, ..
+            },
+        ) => ua == ub && rexpr_eq_shifted(aa, ab, offset),
         _ => false,
     }
 }
@@ -8721,7 +8735,8 @@ fn projects_only_columns(plan: &SelectPlan) -> bool {
 /// Whether the plan's projections or WHERE call a host function, by the walk index dependencies use
 /// (`walk_host_calls`).
 fn calls_host_function(plan: &SelectPlan) -> bool {
-    plan.filter.get().is_some_and(rexpr_calls_host) || plan.projections.iter().any(rexpr_calls_host)
+    plan.filter.get().is_some_and(rexpr_calls_host_callback)
+        || plan.projections.iter().any(rexpr_calls_host_callback)
 }
 
 pub(crate) fn pull_streaming_scan_eligible(plan: &SelectPlan) -> bool {
@@ -8824,7 +8839,7 @@ pub(crate) fn vectorized_spec_eligible(spec: &AggSpec) -> bool {
             // so a run that raises can be replaced by the row path (cost.md §6.1). An operand that
             // calls host code keeps the row path, where an aggregate operand is a host batching
             // site (extensibility.md §4.2.1); the lane would call its kernel one survivor at a time.
-            Some(e) => discard_safe(e) && !rexpr_calls_host(e),
+            Some(e) => discard_safe(e) && !rexpr_calls_host_callback(e),
             None => false,
         },
         _ => false,
@@ -8861,6 +8876,10 @@ pub(crate) fn end_attempt_inits(accepted: bool) {
 /// node), JSON/array/range operators — is not safe, and such a statement keeps the row path
 /// wherever the lane would be an attempt.
 pub(crate) fn discard_safe(e: &RExpr) -> bool {
+    if kreg_volatile(e) {
+        // A registration naming an engine kernel that declares itself volatile.
+        return false;
+    }
     match e {
         RExpr::Column(_)
         | RExpr::Param(_)

@@ -1,7 +1,7 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a and 2b and §3.4 item 8 built (2026-12-09;
-> step 2b in the Go core, Rust and TypeScript following), the rest not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a and 2b and §3.4 item 8 built (2026-12-09), the
+> rest not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -225,7 +225,7 @@ so.
 5. **The engine-kernel catalog** (§2): the named kernels and their contracts as shared data, the
    registration-time contract check (`22023`), and a lookup a host can enumerate. Its names are
    public API from then on: renaming or retiring one is a compatibility change, as renaming a
-   function is, except for the provisional resolver hooks (§3.1 item 7). M. *Built (step 2b, Go;
+   function is, except for the provisional resolver hooks (§3.1 item 7). M. *Built (step 2b;
    [extensibility.md §4.2.5](extensibility.md)):* `spec/functions/kernels.toml` (29 kernels: the
    integer arithmetic per width, eight text functions), codegen'd per core and cross-checked against
    the built-in catalog by verify.rb; `NewEngineKernelFunction(name, args, result, kernel)`, bound to
@@ -698,7 +698,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    1–2, §3.1 item 3, D4: the kernel context, non-strict registration, size-scaled cost) is *built
    2026-12-09* (corpus `types/host_context_jed.test`, capability
    `host.kernel_context`); **2b** (§3.2 item 5, D3: the engine-kernel catalog) is *built
-   2026-12-09* in the Go core (corpus `types/host_engine_kernels_jed.test`, capability
+   2026-12-09* (corpus `types/host_engine_kernels_jed.test`, capability
    `host.engine_kernels`).
 3. **Signature language** (§3.1 items 1–5; §3.2 items 3–4): family, polymorphic and container
    slots, result rules, named parameters, defaults, `VARIADIC`, prepare hooks.

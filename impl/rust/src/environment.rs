@@ -140,7 +140,10 @@ impl EnvironmentBuilder {
     /// registrations), an unknown argument or result type name (`42704`), a second function with an
     /// **identical `(name, arg_types)` signature** (`42723`), or a name that is a built-in or host
     /// aggregate's, a built-in window function's or a built-in set-returning function's (`42723`).
-    /// A signature that shadows a built-in is accepted but never reached (built-ins win).
+    /// A function naming an engine kernel ([`HostFunction::engine_kernel`]) also fails on an unknown
+    /// kernel (`42883`) and on a signature, a declared fact or a declared cost the kernel does not
+    /// allow (`22023`). A signature that shadows a built-in is accepted but never reached (built-ins
+    /// win).
     pub fn register_function(mut self, f: HostFunction) -> Result<Self> {
         Arc::make_mut(&mut self.contents.functions).register_function(f)?;
         Ok(self)
@@ -178,8 +181,9 @@ impl EnvironmentBuilder {
     /// no cast in the explicit and assignment contexts (layout-classes.md §13.9 item 4). A registered
     /// cast replaces the text input/output cast of the same pair. Fails, checked in this order, with
     /// `42704` for an unknown type, `42P17` when the types are the same, `42883` when no such function
-    /// is registered, `42710` when the pair already has a cast (built-in or registered), and `0A000`
-    /// for an implicit cast between two built-in types.
+    /// is registered, `0A000` when the function names an engine kernel
+    /// ([`HostFunction::engine_kernel`]), `42710` when the pair already has a cast (built-in or
+    /// registered), and `0A000` for an implicit cast between two built-in types.
     pub fn register_cast(
         mut self,
         source: &str,

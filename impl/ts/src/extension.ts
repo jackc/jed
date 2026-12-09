@@ -37,6 +37,11 @@ import { checkComponentId, checkNameKind, type HostAggEntry } from "./host_aggre
 import { type CastEntry, CastIndex, lookupPreloadedCast } from "./cast_registry.ts";
 import { isTextLike, type ScalarType, type Type } from "./types.ts";
 import { Decimal } from "./decimal.ts";
+import {
+  type EngineKernelFacts,
+  type EngineKernelRow,
+  resolveEngineKernel,
+} from "./engine_kernel.ts";
 import { byteaValue, decimalValue, float64Value, type Value } from "./value.ts";
 import { readHostJsonValue } from "./store.ts";
 import {
@@ -137,9 +142,10 @@ export interface HostFunctionSpec {
   argTypes: string[];
   result: string;
   // Exactly ONE of `kernel` (a single-row kernel), `batchKernel` (a column-in → column-out batch
-  // kernel, §4.2.1) or `laneKernel` (a batch kernel over typed columns, §4.2.1 "Lane kernels") must be
-  // given; any shape serves every evaluation. Every argument and the result of a lane kernel must be of
-  // a type with a lane form (see Lane); one over an interval, numeric or jsonb is refused (22023).
+  // kernel, §4.2.1), `laneKernel` (a batch kernel over typed columns, §4.2.1 "Lane kernels") or
+  // `engineKernel` (below) must be given; any callback shape serves every evaluation. Every argument
+  // and the result of a lane kernel must be of a type with a lane form (see Lane); one over an
+  // interval, numeric or jsonb is refused (22023).
   kernel?: HostKernel;
   batchKernel?: HostBatchKernel;
   laneKernel?: HostLaneKernel;
@@ -180,6 +186,19 @@ export interface HostFunctionSpec {
   // HostLaneKernel) and decides the result. A registered cast never calls its function for a NULL
   // value, whatever it declares: a NULL casts to NULL.
   strict?: boolean;
+  // The name of an ENGINE KERNEL (extensibility.md §4.2.5; listed by engineKernels) — code compiled
+  // into jed, such as "int64_add" or "text_upper" — in place of kernel, batchKernel or laneKernel. The
+  // call is evaluated exactly as the built-in that uses the kernel: `{ name: "money_add", argTypes:
+  // ["money", "money"], result: "money", engineKernel: "int64_add" }` adds two values of an
+  // int64-class host type as `i64 + i64` adds, at the same cost, and raises money's own out-of-range
+  // error on overflow. The function takes its volatility, strictness and planner facts from the
+  // kernel; it may declare a weaker one (volatility "stable" on an immutable kernel, `traps: true` on
+  // one that cannot fail), which then governs the call, but not a stronger one: registering it fails
+  // with 22023, as it does when an argument or the result type does not meet the kernel's contract,
+  // the argument count differs from the kernel's, or the spec declares `cost` or `sizeCost` — the
+  // kernel charges its own. An unknown kernel name (the empty one included) fails with 42883. A
+  // function naming a kernel cannot back a registered cast (0A000).
+  engineKernel?: string;
   // A cost that scales with the size of the arguments (default 0n, none): each call also charges
   // sizeCost units for every byte of its arguments' values — a text's UTF-8 bytes, a bytea's or a host
   // type's body bytes, nothing for a fixed-width value or a NULL — as jed's own kernels charge their
@@ -208,8 +227,12 @@ export class HostFuncEntry {
   readonly componentId: string | null;
   // The host's semantic version at registration (extensibility.md §7). Default 0.
   readonly semanticVersion: number;
-  // The kernel the host registered — exactly one is set (§4.2.1): a single-row kernel is looped over
-  // a batch, and a batch or lane kernel is handed a one-row batch for a lone call.
+  // The engine kernel the function names (HostFunctionSpec.engineKernel), or null: its calls bind to
+  // the built-in node that runs it (hostCallNode), never to a callback path.
+  readonly ekernel: EngineKernelRow | null;
+  // The kernel the host registered — exactly one is set (§4.2.1), or none for a function naming an
+  // engine kernel: a single-row kernel is looped over a batch, and a batch or lane kernel is handed a
+  // one-row batch for a lone call.
   private readonly kernel: HostKernel | null;
   private readonly batchKernel: HostBatchKernel | null;
   private readonly laneKernel: HostLaneKernel | null;
@@ -236,8 +259,12 @@ export class HostFuncEntry {
       this.batchKernel,
       this.laneKernel,
       this.laneForms,
+      this.kfacts,
     );
   }
+
+  // The facts a function naming an engine kernel resolved to (resolveEngineKernel), or null.
+  private readonly kfacts: EngineKernelFacts | null;
 
   constructor(
     name: string,
@@ -249,16 +276,29 @@ export class HostFuncEntry {
     batchKernel: HostBatchKernel | null,
     laneKernel: HostLaneKernel | null = null,
     laneForms: { args: LaneForm[]; result: LaneForm } | null = null,
+    kfacts: EngineKernelFacts | null = null,
   ) {
     this.name = name;
     this.spec = spec;
     this.argTypes = argTypes;
     this.result = result;
-    this.volatility = spec.volatility ?? "volatile";
-    this.traps = spec.traps ?? true;
-    this.preservesEquality = spec.preservesEquality ?? false;
-    this.strict = spec.strict ?? true;
-    this.perByte = spec.sizeCost ?? 0n;
+    this.kfacts = kfacts;
+    this.ekernel = kfacts?.kernel ?? null;
+    if (kfacts !== null) {
+      // A function naming an engine kernel takes the facts resolveEngineKernel settled and charges
+      // the kernel's own cost (builtin-registration.md D2, D3).
+      this.volatility = kfacts.volatility;
+      this.traps = kfacts.traps;
+      this.preservesEquality = kfacts.preservesEquality;
+      this.strict = kfacts.strict;
+      this.perByte = 0n;
+    } else {
+      this.volatility = spec.volatility ?? "volatile";
+      this.traps = spec.traps ?? true;
+      this.preservesEquality = spec.preservesEquality ?? false;
+      this.strict = spec.strict ?? true;
+      this.perByte = spec.sizeCost ?? 0n;
+    }
     this.cost = cost;
     this.componentId = spec.componentId ?? null;
     this.semanticVersion = spec.semanticVersion ?? 0;
@@ -549,13 +589,18 @@ export function newHostFunction(
   const kernel = spec.kernel ?? null;
   const batchKernel = spec.batchKernel ?? null;
   const laneKernel = spec.laneKernel ?? null;
+  // An empty engine kernel name still names one (and is 42883 below).
+  const namesKernel = spec.engineKernel !== undefined;
   if (
-    (kernel !== null ? 1 : 0) + (batchKernel !== null ? 1 : 0) + (laneKernel !== null ? 1 : 0) !==
+    (kernel !== null ? 1 : 0) +
+      (batchKernel !== null ? 1 : 0) +
+      (laneKernel !== null ? 1 : 0) +
+      (namesKernel ? 1 : 0) !==
     1
   )
     throw engineError(
       "invalid_parameter_value",
-      `host function ${name}: exactly one of kernel, batchKernel or laneKernel must be given`,
+      `host function ${name}: exactly one of kernel, batchKernel, laneKernel or engineKernel must be given`,
     );
   const argTypes: HostSig[] = [];
   for (const t of spec.argTypes) {
@@ -575,6 +620,7 @@ export function newHostFunction(
     );
   }
   const laneForms = laneKernel === null ? null : resolveLaneForms(name, argTypes, result);
+  const kfacts = namesKernel ? resolveEngineKernel(spec, argTypes, result) : null;
   // One kind per name (builtin-registration.md D10): no host function under a built-in or host
   // aggregate's, a window function's or a set-returning function's name.
   checkNameKind(
@@ -595,11 +641,12 @@ export function newHostFunction(
     spec,
     argTypes,
     result,
-    cost,
+    kfacts !== null ? BigInt(kfacts.kernel.cost) : cost,
     kernel,
     batchKernel,
     laneKernel,
     laneForms,
+    kfacts,
   );
 }
 

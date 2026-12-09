@@ -745,6 +745,11 @@ export class HostTypeEntry {
     }
   }
 
+  // outOfRange is the 22003 of an integer the type's class cannot hold (checkInt).
+  outOfRange(): EngineError {
+    return engineError("numeric_value_out_of_range", `value out of range for type ${this.name}`);
+  }
+
   // checkInt is the 22003 of an integer outside an integer class's range (host-types.md §2.1).
   checkInt(n: bigint): void {
     let ok: boolean;
@@ -758,8 +763,7 @@ export class HostTypeEntry {
       default:
         ok = n >= -9223372036854775808n && n <= 9223372036854775807n;
     }
-    if (!ok)
-      throw engineError("numeric_value_out_of_range", `value out of range for type ${this.name}`);
+    if (!ok) throw this.outOfRange();
   }
 
   // checkBytes is the 22000 of a bytes(n) value that is not n bytes long (host-types.md §2.1).
@@ -2318,13 +2322,20 @@ export function registerHostGistOpclass(
 }
 
 // A host function as registration needs it: its name, argument types and result.
-type FnSig = { name: string; argTypes: readonly HostSig[]; result: HostSig };
+// ekernel is set (non-null) on a function naming an engine kernel (HostFuncEntry.ekernel).
+type FnSig = {
+  name: string;
+  argTypes: readonly HostSig[];
+  result: HostSig;
+  ekernel?: object | null;
+};
 
 // registerHostCast adds a cast (host-types.md §5.2). A cast between two built-in types is accepted for
 // a pair with no cast in the explicit and assignment contexts (layout-classes.md §13.9 item 4). It
 // fails, checked in this order, with 42704 for an unknown type, 42P17 when the types are the same,
-// 42883 when no such function is registered, 42710 when the pair already has a cast (built-in or
-// registered), and 0A000 for an implicit cast between two built-in types.
+// 42883 when no such function is registered, 0A000 when the function names an engine kernel
+// (HostFunctionSpec.engineKernel), 42710 when the pair already has a cast (built-in or registered),
+// and 0A000 for an implicit cast between two built-in types.
 export function registerHostCast(
   reg: HostRegistration,
   functions: readonly FnSig[],
@@ -2345,6 +2356,14 @@ export function registerHostCast(
     throw engineError(
       "undefined_function",
       `function ${c.function}(${sigName(src)}) returning ${sigName(dst)} does not exist`,
+    );
+  }
+  if ((functions[fn]!.ekernel ?? null) !== null) {
+    // A cast's value loops call its function per value; a kernel-named cast is
+    // builtin-registration.md §3.5 item 3's, not built.
+    throw engineError(
+      "feature_not_supported",
+      `function ${c.function} names an engine kernel, which cannot back a registered cast yet`,
     );
   }
   if (

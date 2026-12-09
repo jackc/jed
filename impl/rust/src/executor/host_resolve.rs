@@ -44,7 +44,8 @@ pub(crate) fn sig_col_type(registry: &ExtensionRegistry, t: &SigType) -> ColType
 }
 
 /// The call node of host function `id`: a function call named `label`, or (`op`) a host operator
-/// spelled `label`.
+/// spelled `label`. A function naming an engine kernel binds to the kernel's built-in node
+/// ([`engine_kernel_call_node`]).
 pub(crate) fn host_call_node(
     registry: &ExtensionRegistry,
     id: usize,
@@ -53,6 +54,10 @@ pub(crate) fn host_call_node(
     op: bool,
 ) -> (RExpr, ResolvedType) {
     let f = registry.function(id);
+    if f.ekernel.is_some() {
+        // A function naming an engine kernel is the built-in node that runs the kernel.
+        return engine_kernel_call_node(registry, id, label, args, op);
+    }
     let op = if op && f.arg_types.len() == 2 {
         Some(host_operator_entry(registry, label, id))
     } else {

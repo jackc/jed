@@ -86,6 +86,7 @@ import {
   isBool,
   isBpchar,
   isDecimal,
+  isInteger,
   isText,
   isTextLike,
   scalarTypeFromName,
@@ -93,6 +94,12 @@ import {
 } from "./types.ts";
 import { typeError } from "./store.ts";
 import { castTrapClass, hostTrapClass } from "./trap_class.ts";
+import {
+  classCarrier,
+  ENGINE_KERNEL_BINDERS,
+  type KernelBinding,
+  kregOf,
+} from "./engine_kernel.ts";
 import { bpcharValue, textValue, type Value } from "./value.ts";
 
 // ---- signature helpers -----------------------------------------------------------------------
@@ -141,7 +148,8 @@ export function sigColType(t: HostSig): ColType {
 }
 
 // hostCallNode builds the call node of host function id: a function call named label, or (op) a
-// host operator spelled label.
+// host operator spelled label. A function naming an engine kernel binds to the kernel's built-in node
+// (engineKernelCallNode).
 export function hostCallNode(
   reg: HostFunctions,
   id: number,
@@ -150,6 +158,7 @@ export function hostCallNode(
   op: boolean,
 ): { node: RExpr; type: ResolvedType } {
   const fn = reg.functionAt(id);
+  if (fn.ekernel !== null) return engineKernelCallNode(fn, id, label, args, op);
   return {
     node: {
       kind: "hostFunc",
@@ -168,6 +177,49 @@ export function hostCallNode(
     },
     type: sigResolved(fn.result),
   };
+}
+
+// engineKernelCallNode binds a call of host function fn (id), which names an engine kernel, to the
+// built-in node that runs the kernel (engine_kernel.ts), carrying the registration on its kreg.
+function engineKernelCallNode(
+  fn: HostFuncEntry,
+  id: number,
+  label: string,
+  args: RExpr[],
+  op: boolean,
+): { node: RExpr; type: ResolvedType } {
+  const k = fn.ekernel!;
+  let carrier: ScalarType | null = null;
+  let hostResult: HostTypeEntry | null = null;
+  if (sigIsHost(fn.result)) {
+    hostResult = fn.result;
+    carrier = classCarrier(fn.result.cls);
+  } else if (isInteger(fn.result)) {
+    carrier = fn.result;
+  }
+  const node = ENGINE_KERNEL_BINDERS.get(k.name)!(args, carrier);
+  const weakened =
+    fn.volatility !== k.volatility ||
+    fn.traps !== k.traps ||
+    fn.preservesEquality !== k.preservesEquality;
+  const kreg: KernelBinding = {
+    fn: id,
+    label,
+    op,
+    hostResult,
+    volatility: fn.volatility,
+    weakened,
+    trap: weakened ? hostTrapClass(fn) : "may",
+  };
+  (node as { kreg?: KernelBinding }).kreg = kreg;
+  return { node, type: sigResolved(fn.result) };
+}
+
+// hostCallId is the host function a call node produced by hostCallNode calls: a hostFunc node's, or
+// the registration on an engine kernel's built-in node; null for any other node.
+export function hostCallId(node: RExpr): number | null {
+  if (node.kind === "hostFunc") return node.id;
+  return kregOf(node)?.fn ?? null;
 }
 
 // noteHostCall records, on the statement being resolved, what a call of host function id implies

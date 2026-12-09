@@ -794,11 +794,13 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
             lhs,
             rhs,
             result,
+            kreg,
         } => RExpr::Arith {
             op: *op,
             lhs: boxed(lhs)?,
             rhs: boxed(rhs)?,
             result: *result,
+            kreg: kreg.clone(),
         },
         RExpr::Cast {
             inner,
@@ -821,6 +823,7 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
             result,
             immutable,
             volatile,
+            kreg,
         } => RExpr::ScalarFunc {
             func: *func,
             args: args
@@ -830,10 +833,12 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
             result: *result,
             immutable: *immutable,
             volatile: *volatile,
+            kreg: kreg.clone(),
         },
-        RExpr::Casing { upper, arg } => RExpr::Casing {
+        RExpr::Casing { upper, arg, kreg } => RExpr::Casing {
             upper: *upper,
             arg: boxed(arg)?,
+            kreg: kreg.clone(),
         },
         // A host call whose function declares `traps = false` (planner.md §3.5).
         RExpr::HostFunc {

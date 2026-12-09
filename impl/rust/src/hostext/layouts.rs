@@ -14,7 +14,9 @@
 //! collatable host result (builtin-registration.md §3.8, §3.3 item 8) — declared planner facts on
 //! `ord_value` and `flag_value` (builtin-registration.md §3.3 item 1) — and seven functions over the
 //! kernel context, non-strict registration and size-scaled cost (builtin-registration.md §3.2 items
-//! 1–2, §3.1 item 3; extensibility.md §4.2.4). It has no PostgreSQL counterpart.
+//! 1–2, §3.1 item 3; extensibility.md §4.2.4) — and twelve functions naming engine kernels instead
+//! of callbacks, four of them bound to operators (builtin-registration.md §3.2 item 5, D3;
+//! extensibility.md §4.2.5). It has no PostgreSQL counterpart.
 //!
 //! ```
 //! let env = jed::hostext::layouts::register(jed::Environment::builder())?.build();
@@ -707,6 +709,50 @@ fn zone_offsets(
     Ok(())
 }
 
+/// One of the functions registered after the context functions, each naming an engine kernel
+/// ([`engine_kernel_functions`]).
+struct KernelFunction {
+    name: &'static str,
+    args: Vec<&'static str>,
+    result: &'static str,
+    kernel: &'static str,
+    /// Declares the function STABLE, weaker than its immutable kernel.
+    stable: bool,
+}
+
+/// The functions naming engine kernels (extensibility.md §4.2.5), registered in this order after
+/// the context functions: the integer kernels over ord64, ord16 and i64, three text kernels over
+/// text, and `ord_plus_stable`, int64_add declared STABLE. `ord_plus`, `ord_minus`, `ord_quot` and
+/// `ord16_plus` also back the operators `ord64 + ord64`, `ord64 - ord64`, `ord64 / ord64` and
+/// `ord16 + ord16` ([`register`]).
+fn engine_kernel_functions() -> Vec<KernelFunction> {
+    let f = |name, args: &[&'static str], result, kernel| KernelFunction {
+        name,
+        args: args.to_vec(),
+        result,
+        kernel,
+        stable: false,
+    };
+    let o64 = ["ord64", "ord64"];
+    vec![
+        f("ord_plus", &o64, "ord64", "int64_add"),
+        f("ord_minus", &o64, "ord64", "int64_sub"),
+        f("ord_quot", &o64, "ord64", "int64_div"),
+        f("ord_negate", &["ord64"], "ord64", "int64_neg"),
+        f("ord_magnitude", &["ord64"], "ord64", "int64_abs"),
+        f("ord16_plus", &["ord16", "ord16"], "ord16", "int16_add"),
+        f("i64_plus", &["i64", "i64"], "i64", "int64_add"),
+        f("ord_from_sum", &["i64", "i64"], "ord64", "int64_add"),
+        f("shout", &["text"], "text", "text_upper"),
+        f("glue", &["text", "text"], "text", "text_concat"),
+        f("clip", &["text"], "text", "text_btrim"),
+        KernelFunction {
+            stable: true,
+            ..f("ord_plus_stable", &o64, "ord64", "int64_add")
+        },
+    ]
+}
+
 fn component_of(name: &str, args: &[&str]) -> String {
     format!("{COMPONENT_ID}/{name}({})", args.join(","))
 }
@@ -715,8 +761,8 @@ fn component_of(name: &str, args: &[&str]) -> String {
 /// `lower(icase)`, `mod(ord64, ord64)` and `twice(text)`, the
 /// `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag` casts, the implicit `label → text` cast, the `boolean → decimal` and `i16 → boolean` casts between
 /// built-in types, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`, `ord64 ## ord64` (ord_near),
-/// ord_heavy (declared cost 25), the six lane-kernel functions, the six aggregates and the seven
-/// context functions to `b`.
+/// ord_heavy (declared cost 25), the six lane-kernel functions, the six aggregates, the seven
+/// context functions, and the twelve engine-kernel functions with their four operators to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
         ("ord16", HostIntClass::Int16),
@@ -1100,6 +1146,23 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
                 .size_cost(f.per_byte)
                 .component_id(id),
         )?;
+    }
+    for f in engine_kernel_functions() {
+        let id = component_of(f.name, &f.args);
+        let mut hf =
+            HostFunction::engine_kernel(f.name, f.args, f.result, f.kernel).component_id(id);
+        if f.stable {
+            hf = hf.volatility(Volatility::Stable);
+        }
+        b = b.register_function(hf)?;
+    }
+    for op in [
+        HostOperator::new("+", "ord_plus", "ord64", "ord64").commutator("+"),
+        HostOperator::new("-", "ord_minus", "ord64", "ord64"),
+        HostOperator::new("/", "ord_quot", "ord64", "ord64"),
+        HostOperator::new("+", "ord16_plus", "ord16", "ord16").commutator("+"),
+    ] {
+        b = b.register_operator(op)?;
     }
     Ok(b)
 }

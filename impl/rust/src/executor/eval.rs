@@ -611,9 +611,19 @@ impl RExpr {
                 env.exec.apply_domain_plan(plan, &v, env, m)?;
                 Ok(v)
             }),
-            RExpr::Neg { operand, result } => outline(|| {
+            RExpr::Neg {
+                operand,
+                result,
+                kreg,
+            } => outline(|| {
                 m.charge(operator_cost("neg"));
-                match operand.eval(row, env, m)? {
+                let v = operand.eval(row, env, m)?;
+                if let Some(k) = kreg.as_deref() {
+                    // An integer engine kernel, over a host type of its class or not
+                    // (engine_kernel.rs).
+                    return eval_kernel_neg(k, v, *result);
+                }
+                match v {
                     Value::Null => Ok(Value::Null),
                     Value::Int(n) if result.is_decimal() => {
                         Ok(Value::Decimal(Decimal::from_i64(n).neg()))
@@ -673,12 +683,18 @@ impl RExpr {
                 lhs,
                 rhs,
                 result,
+                kreg,
             } => outline(|| {
                 m.charge(operator_cost(op.op_name()));
                 let a = lhs.eval(row, env, m)?;
                 let b = rhs.eval(row, env, m)?;
                 if matches!(a, Value::Null) || matches!(b, Value::Null) {
                     return Ok(Value::Null);
+                }
+                if let Some(k) = kreg.as_deref() {
+                    // An integer engine kernel, over a host type of its class or not
+                    // (engine_kernel.rs): the operands' integers, the result bound to its type.
+                    return eval_kernel_arith(k, *op, &a, &b, *result);
                 }
                 // Date arithmetic (spec/design/date.md §6): date ± int → date, date − date → i32,
                 // date ± interval → timestamp. A Date operand is present iff this is date
@@ -1893,7 +1909,7 @@ impl RExpr {
                     },
                 }
             }),
-            RExpr::Casing { upper, arg } => outline(|| {
+            RExpr::Casing { upper, arg, .. } => outline(|| {
                 m.charge(COSTS.operator_eval);
                 match arg.eval(row, env, m)? {
                     Value::Null => Ok(Value::Null),
@@ -2206,7 +2222,11 @@ impl RExpr {
                 ..
             } => outline(|| eval_host_func(self, *id, args, *strict, coll.as_deref(), row, env, m)),
             RExpr::ScalarFunc {
-                func, args, result, ..
+                func,
+                args,
+                result,
+                kreg,
+                ..
             } => outline(|| {
                 // One operator_eval per call (the uniform weight); arguments charge their own.
                 m.charge(COSTS.operator_eval);
@@ -2233,6 +2253,12 @@ impl RExpr {
                 }
                 if vals.iter().any(|v| matches!(v, Value::Null)) {
                     return Ok(Value::Null); // NULL propagates
+                }
+                if let Some(k) = kreg.as_deref()
+                    && let Some(r) = eval_kernel_scalar(k, *func, &mut vals, *result)
+                {
+                    // An engine kernel's call (engine_kernel.rs): abs over a host type of its class.
+                    return r;
                 }
                 match func {
                     ScalarFunc::Abs => match &vals[0] {

@@ -338,9 +338,11 @@ export class EnvironmentBuilder {
   }
 
   // registerFunction registers a host scalar function (spec/design/extensibility.md §4.2/§7): exact
-  // signatures, strict, a single-row or batch kernel. A name may be overloaded across argument types,
-  // a built-in function's name included. 22023 on a negative cost, an empty component identity
-  // (reserved for jed's own registrations) or not exactly one kernel, 42704 on an unknown type, 42723
+  // signatures, strict, a single-row, batch or lane kernel, or a named engine kernel (§4.2.5). A name
+  // may be overloaded across argument types, a built-in function's name included. 22023 on a negative
+  // cost, an empty component identity (reserved for jed's own registrations), not exactly one kernel,
+  // or an engine kernel whose contract or facts the spec does not meet; 42883 on an unknown engine
+  // kernel; 42704 on an unknown type, 42723
   // on a duplicate (name, argTypes) signature or a name that is a built-in or host aggregate's, a
   // built-in window function's or a built-in set-returning function's.
   registerFunction(spec: HostFunctionSpec): this {
@@ -388,8 +390,9 @@ export class EnvironmentBuilder {
   // pair with no cast in the explicit and assignment contexts (layout-classes.md §13.9 item 4). A
   // registered cast replaces the text input/output cast of the same pair. Checked in this order: 42704
   // for an unknown type, 42P17 when the types are the same, 42883 when no such function is registered,
-  // 42710 when the pair already has a cast (built-in or registered), and 0A000 for an implicit cast
-  // between two built-in types.
+  // 0A000 when the function names an engine kernel (HostFunctionSpec.engineKernel), 42710 when the
+  // pair already has a cast (built-in or registered), and 0A000 for an implicit cast between two
+  // built-in types.
   registerCast(spec: HostCastSpec): this {
     registerHostCast(this.contents.hosts, this.contents.functions, spec);
     return this;

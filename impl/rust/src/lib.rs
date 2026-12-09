@@ -37,6 +37,7 @@ mod datetime_fn;
 mod datetime_units_gen;
 mod decimal;
 mod encoding;
+mod engine_kernel;
 mod enum_type;
 mod environment;
 mod ergonomic;
@@ -67,6 +68,7 @@ pub mod integrity_kinds;
 mod interval;
 mod json;
 mod jsonpath;
+mod kernels_gen;
 mod layout;
 mod layout_gen;
 mod leaf_vec;
@@ -143,6 +145,8 @@ pub use environment::{Environment, EnvironmentBuilder};
 pub use extension::{
     HostBatchKernel, HostFunction, HostKernel, HostLaneKernel, Lane, LaneError, LaneOut, Volatility,
 };
+// The engine kernels a host function may name instead of a callback (extensibility.md §4.2.5).
+pub use engine_kernel::{EngineKernelInfo, EngineKernelSlot, engine_kernels};
 // Host aggregates (spec/design/extensibility.md §4.2.3).
 pub use host_aggregate::{
     HostAggregate, HostAggregateFinal, HostAggregateLaneStep, HostAggregateStep,
@@ -1090,6 +1094,8 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // The host kernel context, non-strict registration and size-scaled cost
     // (builtin-registration.md §3.2 items 1–2, §3.1 item 3).
     "host.kernel_context",
+    // Host functions naming engine kernels (builtin-registration.md §3.2 item 5, D3).
+    "host.engine_kernels",
     "func.local_clock",
     "grammar.datetime_typmod_zone_literal",
     // interval ± interval → interval and unary minus (interval.md §5).

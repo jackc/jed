@@ -9,6 +9,7 @@
 // admitted node kinds and value domain below exclude every kernel that could.
 
 import { Meter } from "./cost.ts";
+import { kregOf } from "./engine_kernel.ts";
 import { EngineError } from "./errors.ts";
 import { evalExpr } from "./eval.ts";
 import { type EvalEnv, type RExpr, valueToRExpr } from "./executor.ts";
@@ -248,6 +249,9 @@ function pruneArms(e: RExpr): RExpr {
 
 // foldAdmitted is the admitted interior node set (planner.md §3.7).
 function foldAdmitted(e: RExpr, env: EvalEnv): boolean {
+  const kreg = kregOf(e);
+  // A registration naming an engine kernel that declares itself less than immutable.
+  if (kreg !== undefined && kreg.volatility !== "immutable") return false;
   switch (e.kind) {
     case "cast":
     case "neg":

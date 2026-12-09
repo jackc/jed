@@ -495,6 +495,7 @@ import {
   hostLiteralConst,
   hostOperandStep,
   hostRegistryOf,
+  hostCallId,
   noteHostCall,
   GENERIC_FUNC_CALL,
   isHandResolvedName,
@@ -1033,6 +1034,7 @@ import type { ExplainRow, PrivReq, UnseenFrame, UnseenRel } from "./scope.ts";
 import type { ActiveTx, TxStatus } from "./snapshot.ts";
 import { Snapshot, txStatusOf } from "./snapshot.ts";
 import type { AttachmentCore, LaneAt, ReadPin } from "./session.ts";
+import { type KernelBinding, kregEqual, kregOf } from "./engine_kernel.ts";
 import type { PendingEvent } from "./notify.ts";
 import {
   SessionState,
@@ -39844,6 +39846,8 @@ export function rexprAvailable(
   outer: boolean,
 ): boolean {
   const av = (x: RExpr): boolean => rexprAvailable(x, colOk, outer);
+  // A registration naming an engine kernel that declares itself volatile.
+  if (kregOf(e)?.volatility === "volatile") return false;
   switch (e.kind) {
     case "column":
       return colOk(e.index);
@@ -42583,6 +42587,8 @@ export function keyMatches(km: KeyMatch, x: RExpr): boolean {
 // bound is always sound (a full scan + residual filter), matching PostgreSQL's syntactic (not semantic)
 // index-expression matching.
 export function rexprEqShifted(a: RExpr, b: RExpr, offset: number): boolean {
+  // An engine kernel's call matches only the same registration's call (engine_kernel.ts).
+  if (!kregEqual(kregOf(a), kregOf(b))) return false;
   switch (a.kind) {
     case "column":
       return b.kind === "column" && a.index === b.index + offset;
@@ -44345,9 +44351,10 @@ function derivedJoinGroup(plan: QueryPlan): JoinGroupLayout | null {
 }
 
 // A call of a host function collectHostFuncNodes found: the function's id, and the text naming the
-// call in a message — a hostFunc node's (a function's name, an operator's symbol), or null for an
-// element-wise array cast, which a message names by its cast function's name (hostCallText).
-type HostCall = { id: number; text: string | null };
+// call in a message — a hostFunc node's or an engine kernel's built-in node's (a function's name, an
+// operator's symbol), or null for an element-wise array cast, which a message names by its cast
+// function's name (hostCallText). kernel marks an engine kernel's call (engine_kernel.ts).
+type HostCall = { id: number; text: string | null; kernel: boolean };
 
 // hostCallText names a host call for a message.
 function hostCallText(c: HostCall, hf: HostFuncEntry): string {
@@ -44355,28 +44362,34 @@ function hostCallText(c: HostCall, hf: HostFuncEntry): string {
 }
 
 // exprCallsHostFunction reports whether e calls a host function, by the walk index dependencies use.
+// An engine kernel's call runs as the built-in does, with no batched kernel to feed, so it does not
+// count.
 export function exprCallsHostFunction(e: RExpr): boolean {
   const calls: HostCall[] = [];
   collectHostFuncNodes(e, calls);
-  return calls.length > 0;
+  return calls.some((c) => !c.kernel);
 }
 
 // collectHostFuncNodes appends every call of a host function reachable in a resolved expression tree
 // (spec/design/extensibility.md §8.1, delivery step 4), in evaluation-tree order. A call is a hostFunc
 // node (a call, a host operator or a registered scalar cast), or an element-wise array cast through a
 // registered cast's function (arrayCast with hostElem "call"): the cast calls the function on every
-// element, so every rule that reads calls reads it (host-types.md §5.2). The traversal mirrors
+// element, so every rule that reads calls reads it (host-types.md §5.2). A host function naming an
+// engine kernel is its built-in node with kreg set (engine_kernel.ts): it is a registration the
+// expression depends on, though it runs as the built-in does. The traversal mirrors
 // collectTouched (every child-bearing RExpr kind). An index key / predicate expression can never
 // contain a subquery/aggregate/window/param (all rejected at CREATE INDEX), but the walk covers every
 // kind for robustness — the analogue of Rust's estimator_expression_children recursion.
 function collectHostFuncNodes(e: RExpr, out: HostCall[]): void {
+  const kreg = kregOf(e);
+  if (kreg !== undefined) out.push({ id: kreg.fn, text: kreg.label, kernel: true });
   switch (e.kind) {
     case "hostFunc":
-      out.push({ id: e.id, text: e.name });
+      out.push({ id: e.id, text: e.name, kernel: false });
       for (const a of e.args) collectHostFuncNodes(a, out);
       return;
     case "arrayCast":
-      if (e.hostElem === "call") out.push({ id: e.hostFn!, text: null });
+      if (e.hostElem === "call") out.push({ id: e.hostFn!, text: null, kernel: false });
       collectHostFuncNodes(e.operand, out);
       return;
     case "subquery":
@@ -45763,9 +45776,21 @@ export type RExpr =
       array: boolean;
       explicit: boolean;
     }
-  | { kind: "neg"; result: ScalarType; operand: RExpr }
+  // `kreg` (on "neg", "arith", "scalarFunc" and "casing") marks a built-in node bound from a host
+  // registration that names an engine kernel (engine_kernel.ts; builtin-registration.md D3): the
+  // node evaluates exactly as the built-in's, and kreg carries what the registration adds — its
+  // identity (dependencies, EXPLAIN), a host result type and any weaker declared facts. Absent on
+  // every built-in call.
+  | { kind: "neg"; result: ScalarType; operand: RExpr; kreg?: KernelBinding }
   | { kind: "not"; operand: RExpr }
-  | { kind: "arith"; op: BinaryOp; result: ScalarType; lhs: RExpr; rhs: RExpr }
+  | {
+      kind: "arith";
+      op: BinaryOp;
+      result: ScalarType;
+      lhs: RExpr;
+      rhs: RExpr;
+      kreg?: KernelBinding;
+    }
   // The derived collation (spec/design/collation.md §7): null is the C / default byte order (the
   // unchanged fast path); a non-null collation orders the ORDERING comparisons (< <= > >=) by its UCA
   // sort key. =/<> stay byte-equality (deterministic-collation equality IS byte-identity), but it is
@@ -45839,7 +45864,7 @@ export type RExpr =
     }
   // upper(text)/lower(text) — Unicode case folding (collation.md §16). upper selects the direction;
   // folds via the environment's property table or the ASCII baseline. A NULL operand propagates.
-  | { kind: "casing"; upper: boolean; arg: RExpr }
+  | { kind: "casing"; upper: boolean; arg: RExpr; kreg?: KernelBinding }
   | { kind: "atTimeZone"; zone: RExpr; value: RExpr; toTimestamptz: boolean }
   // date_trunc(unit, value[, zone]) (timezones.md §9.1): truncate value down to unit. For a
   // timestamptz value the truncation is in zone (3-arg) or the session zone (2-arg). The result
@@ -45914,6 +45939,7 @@ export type RExpr =
       // per-call clock, the sequence functions). Such a call is never a plan-time constant
       // (rexprAvailable) and never safe to discard (discardSafe, cost.md §6.1).
       volatileCall?: boolean;
+      kreg?: KernelBinding;
     }
   // A HOST-defined scalar-function call (spec/design/extensibility.md §4.2 / §5.1) — the injection
   // seam that reaches a host-registered kernel, which the compiled scalarFunc dispatch cannot. `id`
@@ -50637,10 +50663,12 @@ function mergeWritten(action: MergeUpdateAction, i: number): boolean {
 }
 
 // rexprCallsHost reports whether a resolved expression calls a host function anywhere: a hostFunc
-// node, or an element-wise array cast through a registered cast's function (collectHostFuncNodes).
+// node, an engine kernel's built-in node, or an element-wise array cast through a registered cast's
+// function (collectHostFuncNodes).
 export function rexprCallsHost(node: RExpr): boolean {
   return (
     node.kind === "hostFunc" ||
+    kregOf(node) !== undefined ||
     (node.kind === "arrayCast" && node.hostElem === "call") ||
     estimatorExpressionChildren(node).some(rexprCallsHost)
   );
@@ -54052,7 +54080,8 @@ export function resolveScalarFunc(
     // built-in matches. `id` indexes the frozen registry; the kernel is reached by id at eval.
     const host = resolveHostScalar(scope, e.name, rargs, tys);
     if (host) {
-      if (host.node.kind === "hostFunc") noteHostCall(params, hostRegistryOf(scope)!, host.node.id);
+      const hid = hostCallId(host.node);
+      if (hid !== null) noteHostCall(params, hostRegistryOf(scope)!, hid);
       return host;
     }
     // No signature matches as written: the cheapest implicit argument coercions select among the
@@ -55915,6 +55944,8 @@ export function initInList(slot: InitPlanSlot): Value[] | null {
 // compile is charged once per node) — is not safe, and such a statement keeps the row path under a
 // ceiling.
 export function discardSafe(e: RExpr): boolean {
+  // A registration naming an engine kernel that declares itself volatile.
+  if (kregOf(e)?.volatility === "volatile") return false;
   switch (e.kind) {
     case "column":
     case "param":

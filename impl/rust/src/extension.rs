@@ -406,6 +406,13 @@ pub struct HostFunction {
     /// A lane kernel's lane forms, fixed at registration (extensibility.md §4.2.1 "Lane kernels");
     /// `None` for the other kernel shapes.
     lane: Option<LaneSig>,
+    /// The engine kernel the function names ([`engine_kernel`](Self::engine_kernel)), resolved at
+    /// registration: its calls bind to the built-in node that runs it (executor/engine_kernel.rs),
+    /// never to a callback path. `None` for a callback.
+    pub(crate) ekernel: Option<&'static crate::kernels_gen::EngineKernelRow>,
+    /// Which facts a builder setter declared (`engine_kernel::DECL_*`), so a function naming an
+    /// engine kernel takes the kernel's value for the rest.
+    pub(crate) declared: u8,
 }
 
 /// The kernel a host registered — any shape serves every evaluation (§4.2.1): a single-row kernel
@@ -414,6 +421,9 @@ pub(crate) enum Kernel {
     Row(HostKernel),
     Batch(HostBatchKernel),
     Lane(HostLaneKernel),
+    /// The name of an engine kernel ([`HostFunction::engine_kernel`]); never called through the
+    /// callback path.
+    Engine(String),
 }
 
 /// The reusable column and result storage of a batch-of-one call to a batch kernel
@@ -494,6 +504,35 @@ impl HostFunction {
         HostFunction::with_kernel(name, arg_types, result.into(), Kernel::Lane(kernel))
     }
 
+    /// A host scalar function that computes its result with the **engine kernel** named `kernel` —
+    /// code compiled into jed, listed by [`engine_kernels`](crate::engine_kernels) — instead of a
+    /// Rust callback (extensibility.md §4.2.5). A call is evaluated exactly as the built-in that uses
+    /// the kernel: `HostFunction::engine_kernel("money_add", vec!["money", "money"], "money",
+    /// "int64_add")` adds two values of an int64-class host type as `i64 + i64` adds, at the same
+    /// cost, and raises money's own out-of-range error on overflow.
+    ///
+    /// The function takes its volatility, strictness and planner facts from the kernel. It may
+    /// declare a weaker volatility or fact with the builder setters (`Stable` on an immutable
+    /// kernel, `traps(true)` on one that cannot fail), which then governs the call, but not a
+    /// stronger one: registering it fails with `22023`, as it does when an argument or the result
+    /// type does not meet the kernel's contract, the argument count differs from the kernel's, or
+    /// the function declares a cost ([`cost`](Self::cost), [`size_cost`](Self::size_cost)) — the
+    /// kernel charges its own. An unknown kernel name fails with `42883`. A function naming a kernel
+    /// cannot back a registered cast (`0A000`).
+    pub fn engine_kernel<A: Into<DeclaredType>>(
+        name: impl Into<String>,
+        arg_types: Vec<A>,
+        result: impl Into<DeclaredType>,
+        kernel: impl Into<String>,
+    ) -> Self {
+        HostFunction::with_kernel(
+            name,
+            arg_types,
+            result.into(),
+            Kernel::Engine(kernel.into()),
+        )
+    }
+
     fn with_kernel<A: Into<DeclaredType>>(
         name: impl Into<String>,
         arg_types: Vec<A>,
@@ -521,12 +560,15 @@ impl HostFunction {
             semantic_version: 0,
             kernel,
             lane: None,
+            ekernel: None,
+            declared: 0,
         }
     }
 
     /// Declare the planning volatility (default `Volatile`).
     pub fn volatility(mut self, v: Volatility) -> Self {
         self.volatility = v;
+        self.declared |= crate::engine_kernel::DECL_VOLATILITY;
         self
     }
 
@@ -540,6 +582,7 @@ impl HostFunction {
     /// written avoids.
     pub fn traps(mut self, traps: bool) -> Self {
         self.traps = traps;
+        self.declared |= crate::engine_kernel::DECL_TRAPS;
         self
     }
 
@@ -551,6 +594,7 @@ impl HostFunction {
     /// it is read only together with `traps(false)`. jed trusts it as declared.
     pub fn preserves_equality(mut self, preserves: bool) -> Self {
         self.preserves_equality = preserves;
+        self.declared |= crate::engine_kernel::DECL_PRESERVES_EQUALITY;
         self
     }
 
@@ -558,6 +602,7 @@ impl HostFunction {
     /// non-negative.
     pub fn cost(mut self, weight: i64) -> Self {
         self.cost = weight;
+        self.declared |= crate::engine_kernel::DECL_COST;
         self
     }
 
@@ -570,6 +615,7 @@ impl HostFunction {
     /// works, through [`HostContext::charge`].
     pub fn size_cost(mut self, per_byte: i64) -> Self {
         self.per_byte = per_byte;
+        self.declared |= crate::engine_kernel::DECL_SIZE_COST;
         self
     }
 
@@ -580,6 +626,7 @@ impl HostFunction {
     /// declares: a NULL casts to NULL.
     pub fn strict(mut self, strict: bool) -> Self {
         self.strict = strict;
+        self.declared |= crate::engine_kernel::DECL_STRICT;
         self
     }
 
@@ -659,6 +706,7 @@ impl HostFunction {
                 CALL_SCRATCH.with(|c| c.set(sc));
                 out
             }
+            Kernel::Engine(_) => unreachable!("an engine kernel's call binds to its built-in node"),
         }
     }
 
@@ -711,6 +759,7 @@ impl HostFunction {
                 }
                 Ok(())
             })(),
+            Kernel::Engine(_) => unreachable!("an engine kernel's call binds to its built-in node"),
         };
         if res.is_ok()
             && let Some(failed) = ctx.unreported()
@@ -1335,6 +1384,12 @@ impl ExtensionRegistry {
         }
         f.arg_types = arg_types;
         f.result = result;
+        if let Kernel::Engine(kernel) = &f.kernel {
+            let kernel = kernel.clone();
+            f.ekernel = Some(crate::engine_kernel::resolve_engine_kernel(
+                &mut f, &kernel,
+            )?);
+        }
         // One kind per name (builtin-registration.md D10): whether a call is an aggregate, window
         // or set-returning function is decided from its name alone (extensibility.md §4.2.3).
         self.check_name_kind("host function", &f.name, crate::executor::FuncKind::Scalar)?;
@@ -1546,9 +1601,9 @@ impl ExtensionRegistry {
     /// Register a cast (spec/design/host-types.md §5.2). A cast between two built-in types is
     /// accepted for a pair with no cast, in the explicit and assignment contexts (layout-classes.md
     /// §13.9 item 4). The checks run in this order: `42704` for an unknown type, `42P17` when the
-    /// types are the same, `42883` when no function of exactly that signature is registered, `42710`
-    /// when the pair already has a cast (preloaded or registered), and `0A000` for an implicit cast
-    /// between two built-in types.
+    /// types are the same, `42883` when no function of exactly that signature is registered, `0A000`
+    /// when the function names an engine kernel, `42710` when the pair already has a cast (preloaded
+    /// or registered), and `0A000` for an implicit cast between two built-in types.
     pub(crate) fn register_cast(
         &mut self,
         source: &str,
@@ -1576,6 +1631,16 @@ impl ExtensionRegistry {
                 ),
             ));
         };
+        if self.functions[func].ekernel.is_some() {
+            // A cast's value loops call its function per value; a kernel-named cast is
+            // builtin-registration.md §3.5 item 3's, not built.
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!(
+                    "function {function} names an engine kernel, which cannot back a registered cast yet"
+                ),
+            ));
+        }
         if crate::cast_registry::has_preloaded_cast(&src, &dst)
             || self.hosts.cast(&src, &dst).is_some()
         {

@@ -372,7 +372,7 @@ test("lane kernel registration refuses types without a lane", () => {
     assert.equal(e2?.code(), "22023");
     assert.equal(
       e2?.message,
-      "22023: host function f: exactly one of kernel, batchKernel or laneKernel must be given",
+      "22023: host function f: exactly one of kernel, batchKernel, laneKernel or engineKernel must be given",
     );
   }
 });

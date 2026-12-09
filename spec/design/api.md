@@ -1709,7 +1709,7 @@ cost** — the defaults match):
 | NULL handling, size cost | `HostFunction::new(…).strict(false).size_cost(1)` | `NewHostFunction(…).WithStrict(false).WithSizeCost(1)` | `{ …, strict: false, sizeCost: 1n }` |
 | index-backing | `HostFunction::new(…).volatility(Volatility::Immutable).component_id("com.example/f").semantic_version(1)` | `NewHostFunction(…).WithVolatility(VolatilityImmutable).WithComponentID("com.example/f").WithSemanticVersion(1)` | `{ …, volatility: "immutable", componentId: "com.example/f", semanticVersion: 1 }` |
 | planner facts | `HostFunction::new(…).traps(false).preserves_equality(true)` | `NewHostFunction(…).WithTraps(false).WithPreservesEquality(true)` | `{ …, traps: false, preservesEquality: true }` |
-| engine kernel | *(following)* | `NewEngineKernelFunction("money_add", []string{"money","money"}, "money", "int64_add")`; `EngineKernels() []EngineKernelInfo` | *(following)* |
+| engine kernel | `HostFunction::engine_kernel("money_add", vec![money, money], money, "int64_add")`; `engine_kernels() -> Vec<EngineKernelInfo>` | `NewEngineKernelFunction("money_add", []string{"money","money"}, "money", "int64_add")`; `EngineKernels() []EngineKernelInfo` | `b.registerFunction({ name: "money_add", argTypes: ["money","money"], result: "money", engineKernel: "int64_add" })`; `engineKernels()` |
 | install | `Database::create_memory(MemoryOptions { environment: b.build(), ..Default::default() })` | `CreateMemory(MemoryOptions{Environment: b.Build()})` | `createMemoryDatabase({ environment: b.build() })` |
 
 Then a query calls the function by name: `SELECT f(a, b) FROM t`. The kernel receives its call
@@ -1718,9 +1718,8 @@ and returns a `Value` (or raises an `EngineError` — a Rust `Result`, a Go `err
 exactly the surrounding idiom. Through the context ([extensibility.md](extensibility.md) §4.2.4) a
 kernel charges the statement's meter, reserves scalar bytes, checks cancellation and — if declared
 `stable` or `volatile` — reads the session time zone, its input collation and the transaction
-clock, and — if `volatile` — the random source; an undeclared read is `38004`. The Go core has the
-context (step 2a of [builtin-registration.md](builtin-registration.md)); Rust and TypeScript follow
-with the shapes above. Because a host kernel is opaque to the
+clock, and — if `volatile` — the random source; an undeclared read is `38004` (step 2a of
+[builtin-registration.md](builtin-registration.md)). Because a host kernel is opaque to the
 engine, host functions are **outside** the built-in untrusted-query safety guarantee (CLAUDE.md §13):
 a host that exposes them to untrusted SQL owns that decision; the cost gate is the one mechanical
 defense, and it binds only a function that declared its cost.
@@ -1732,8 +1731,8 @@ the public catalog `spec/functions/kernels.toml` (`int64_add`, `text_upper`, …
 kernel's contract (`22023`; an unknown name is `42883`), it takes the kernel's facts unless it
 declares weaker ones (a stronger claim, or any declared cost, is `22023`), and an integer kernel
 over a host type of its class returns that type, with the type's own out-of-range error. Such a
-function is inside jed's untrusted-query guarantee, as the built-in is. Go has it (step 2b of
-[builtin-registration.md](builtin-registration.md)); Rust and TypeScript follow.
+function is inside jed's untrusted-query guarantee, as the built-in is (step 2b of
+[builtin-registration.md](builtin-registration.md)).
 
 The planner facts are the two a built-in function's catalog row carries (functions.md §15), with
 the same defaults: a function may trap and does not preserve equality. Declaring `traps = false`

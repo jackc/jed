@@ -212,6 +212,7 @@ import {
   uuidHostValue,
 } from "./host_type.ts";
 import { evalHostTypmod } from "./host_typmod.ts";
+import { kernelHostInt, kernelRangeError } from "./engine_kernel.ts";
 import {
   NO_VARS,
   type PassingVar,
@@ -1172,8 +1173,15 @@ function applyNeg(e: Of<"neg">, v: Value, _env: EvalEnv, _m: Meter): Value {
     if (v.kind !== "f32" && v.kind !== "f64") throw typeError("internal: non-float unary minus");
     return e.result === "f32" ? float32Value(-v.value) : float64Value(-v.value);
   }
-  if (v.kind !== "int") throw typeError("internal: boolean unary minus");
-  const n = -v.int;
+  // A host operand is an integer engine kernel's over a host type of its class (engine_kernel.ts).
+  if (v.kind !== "int" && v.kind !== "host") throw typeError("internal: boolean unary minus");
+  const n = -v.int!;
+  const hostResult = e.kreg?.hostResult ?? null;
+  if (hostResult !== null) {
+    // An integer engine kernel over a host result type: its own out-of-range error.
+    if (!inRange(e.result, n)) throw hostResult.outOfRange();
+    return kernelHostInt(e.kreg!, n);
+  }
   if (!inRange(e.result, n)) throw overflow(e.result);
   return intValue(n);
 }
@@ -1265,8 +1273,26 @@ function applyArith(e: Of<"arith">, a: Value, b: Value, _env: EvalEnv, m: Meter)
     }
     return evalFloatArith(e.op, a.value, b.value, e.result);
   }
+  if (e.kreg !== undefined) return kernelArith(e, a, b);
   if (a.kind !== "int" || b.kind !== "int") throw typeError("internal: non-integer arithmetic");
   return evalArith(e.op, a.int, b.int, e.result);
+}
+
+// kernelArith is an integer engine kernel's arithmetic (engine_kernel.ts): the operands' integers
+// (an i64's, or a host value's of the kernel's class), the result bound to the host result type when
+// there is one — whose own out-of-range error replaces the class carrier's.
+function kernelArith(e: Of<"arith">, a: Value, b: Value): Value {
+  const k = e.kreg!;
+  const x = (a as { int: bigint }).int;
+  const y = (b as { int: bigint }).int;
+  if (k.hostResult === null) return evalArith(e.op, x, y, e.result);
+  let v: Value;
+  try {
+    v = evalArith(e.op, x, y, e.result);
+  } catch (err) {
+    throw kernelRangeError(k, err);
+  }
+  return kernelHostInt(k, (v as { int: bigint }).int);
 }
 
 function evalCompareNode(e: Of<"compare">, row: Row, env: EvalEnv, m: Meter): EvalResult<Value> {
@@ -3083,11 +3109,17 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     return evalFloatFunc(e.func, v0.value, places, e.result);
   }
   if (e.func === "abs") {
-    if (v0.kind === "int") {
+    if (v0.kind === "int" || v0.kind === "host") {
       // abs over an integer: |x| then range-check at the result type's boundary
-      // (abs(i16 -32768) → 22003), exactly like neg.
-      let n = v0.int;
+      // (abs(i16 -32768) → 22003), exactly like neg. A host operand is an integer engine kernel's
+      // over a host type of its class (engine_kernel.ts).
+      let n = v0.int!;
       if (n < 0n) n = -n;
+      const hostResult = e.kreg?.hostResult ?? null;
+      if (hostResult !== null) {
+        if (!inRange(e.result, n)) throw hostResult.outOfRange();
+        return kernelHostInt(e.kreg!, n);
+      }
       if (!inRange(e.result, n)) throw overflow(e.result);
       return intValue(n);
     }

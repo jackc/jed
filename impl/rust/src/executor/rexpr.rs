@@ -1080,6 +1080,9 @@ pub(crate) enum RExpr {
     Neg {
         operand: Box<RExpr>,
         result: ScalarType,
+        /// The host registration naming an engine kernel this built-in node was bound from
+        /// (engine_kernel.rs; builtin-registration.md D3), or `None` on every built-in call.
+        kreg: Option<Box<super::engine_kernel::KernelBinding>>,
     },
     Not(Box<RExpr>),
     Arith {
@@ -1087,6 +1090,9 @@ pub(crate) enum RExpr {
         lhs: Box<RExpr>,
         rhs: Box<RExpr>,
         result: ScalarType,
+        /// The host registration naming an engine kernel this built-in node was bound from
+        /// (engine_kernel.rs; builtin-registration.md D3), or `None` on every built-in call.
+        kreg: Option<Box<super::engine_kernel::KernelBinding>>,
     },
     Compare {
         op: CmpOp,
@@ -1265,6 +1271,9 @@ pub(crate) enum RExpr {
     Casing {
         upper: bool,
         arg: Box<RExpr>,
+        /// The host registration naming an engine kernel this built-in node was bound from
+        /// (engine_kernel.rs; builtin-registration.md D3), or `None` on every built-in call.
+        kreg: Option<Box<super::engine_kernel::KernelBinding>>,
     },
     /// `value AT TIME ZONE zone` (grammar.md §49, timezones.md §6) — desugared from the operator and
     /// from a bare `timezone(zone, value)` call. `to_timestamptz` selects the direction: `false` is
@@ -1376,6 +1385,9 @@ pub(crate) enum RExpr {
         /// the sequence functions): such a call is never a plan-time constant (`rexpr_available`)
         /// and never safe to discard (`discard_safe`, cost.md §6.1).
         volatile: bool,
+        /// The host registration naming an engine kernel this built-in node was bound from
+        /// (engine_kernel.rs; builtin-registration.md D3), or `None` on every built-in call.
+        kreg: Option<Box<super::engine_kernel::KernelBinding>>,
     },
     /// A **host-defined** scalar-function call (spec/design/extensibility.md §4.2 / §5.1) — the
     /// injection seam that reaches a host-registered kernel a compiled `match` on the closed

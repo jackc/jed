@@ -492,6 +492,7 @@ fn resolve_func_call_dispatch(
                 result: ScalarType::Decimal,
                 immutable: true,
                 volatile: false,
+                kreg: None,
             },
             resolved_type_of(ScalarType::Decimal),
         ));
@@ -521,6 +522,7 @@ fn resolve_func_call_dispatch(
                 result,
                 immutable: true,
                 volatile: false,
+                kreg: None,
             },
             resolved_type_of(result),
         ));
@@ -583,6 +585,7 @@ fn resolve_func_call_dispatch(
                 result: ScalarType::Int32,
                 immutable: true,
                 volatile: false,
+                kreg: None,
             },
             resolved_type_of(ScalarType::Int32),
         ));
@@ -1081,6 +1084,7 @@ pub(crate) fn resolve_make_interval(
             result: ScalarType::Interval,
             immutable: desc.volatility == "immutable",
             volatile: desc.volatility == "volatile",
+            kreg: None,
         },
         ResolvedType::Interval,
     ))
@@ -1176,6 +1180,7 @@ pub(crate) fn resolve_make_timestamp(
             result,
             immutable: !is_tz && desc.volatility == "immutable",
             volatile: false,
+            kreg: None,
         },
         resolved_type_of(result),
     ))
@@ -1947,6 +1952,7 @@ fn adopt_scalar_overload(
             result,
             immutable: desc.volatility == "immutable",
             volatile: desc.volatility == "volatile",
+            kreg: None,
         },
         resolved_type_of(result),
     ))
@@ -3801,6 +3807,17 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
     let binary = |lhs: &RExpr, op: &str, rhs: &RExpr| {
         format!("({} {op} {})", render_rexpr(lhs), render_rexpr(rhs))
     };
+    if let Some(k) = e.kreg() {
+        // A host registration naming an engine kernel renders as its call is spelled, as a
+        // callback's does (`RExpr::HostFunc` below): an operator infix with its symbol, a function
+        // by its name.
+        let args = kernel_args(e);
+        if k.op && args.len() == 2 {
+            return binary(args[0], &k.label, args[1]);
+        }
+        let args: Vec<String> = args.into_iter().map(render_rexpr).collect();
+        return format!("{}({})", k.label, args.join(", "));
+    }
     match e {
         RExpr::Column(i) => format!("#{i}"),
         RExpr::OuterColumn { level, index } => format!("outer({level},{index})"),
@@ -4051,7 +4068,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             render_rexpr(operand),
             render_rexpr(thresholds)
         ),
-        RExpr::Casing { upper, arg } => explain_call(
+        RExpr::Casing { upper, arg, .. } => explain_call(
             if *upper { "upper" } else { "lower" },
             std::slice::from_ref(arg),
         ),
@@ -6328,6 +6345,7 @@ fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
         RExpr::Neg {
             operand: Box::new(rop),
             result,
+            kreg: None,
         },
         rty,
     ))

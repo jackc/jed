@@ -141,6 +141,8 @@ mod host_batch_sites;
 mod host_builtin_cast;
 #[path = "../tests/host_context.rs"]
 mod host_context;
+#[path = "../tests/host_engine_kernels.rs"]
+mod host_engine_kernels;
 #[path = "../tests/host_functions.rs"]
 mod host_functions;
 #[path = "../tests/host_json_input.rs"]

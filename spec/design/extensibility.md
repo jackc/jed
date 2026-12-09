@@ -969,7 +969,7 @@ function, and so to a host operator and a registered cast (a cast loop charges i
 estimator counts the static part only: like a built-in's size extras it is zero without value-size
 facts (estimator.md §8.2).
 
-### 4.2.5 Engine kernels — a host function computed by jed's own code ([builtin-registration.md](builtin-registration.md) §2, §3.2 item 5, D2, D3; step 2b, built in the Go core 2026-12-09, Rust and TypeScript following)
+### 4.2.5 Engine kernels — a host function computed by jed's own code ([builtin-registration.md](builtin-registration.md) §2, §3.2 item 5, D2, D3; step 2b, built 2026-12-09)
 
 A host function's kernel is a callback (row, batch or lane, §4.2.1) or the **name of an engine
 kernel**: code compiled into jed that the built-in functions and operators run. A host type of a

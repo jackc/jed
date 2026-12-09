@@ -297,25 +297,28 @@ stored dependency.
 A function over a [host type](../host-types/) often computes exactly what a built-in does: adding
 two `money` values held as cents is `i64 + i64`. Instead of a callback, such a function can **name
 an engine kernel** — the compiled routine jed's own built-in runs (in Go,
-`NewEngineKernelFunction("money_add", []string{"money", "money"}, "money", "int64_add")`). The call
+`NewEngineKernelFunction("money_add", []string{"money", "money"}, "money", "int64_add")`; in Rust
+`HostFunction::engine_kernel(…, "int64_add")`; in TypeScript `engineKernel: "int64_add"` in place of
+a kernel). The call
 is then evaluated as the built-in is: the same speed and cost, constant-folded the same way, with no
 call into host code. An integer kernel over a host type returns that type, so an overflow is
 *value out of range for type money*.
 
-The kernels are listed by `jed.EngineKernels()`: the integer arithmetic for each width (`int16_add`,
+The kernels are listed by `jed.EngineKernels()` (Rust `engine_kernels()`, TypeScript
+`engineKernels()`): the integer arithmetic for each width (`int16_add`,
 `int32_mul`, `int64_div`, … for `add`, `sub`, `mul`, `div`, `mod`, `neg`, `abs`) and the text
 functions `text_lower`, `text_upper`, `text_length`, `text_concat`, `text_btrim`, `text_ltrim`,
 `text_rtrim` and `text_substr`. Each has a **contract**. An integer kernel takes host types of its
 [layout class](../host-types/) (`int64_add` takes any `int64`-class type, and `i64`). A text kernel
 takes `text` only. Registering a function whose argument or result types break the contract fails
-with `22023`, and so does naming an unknown kernel with `42883`.
+with `22023`; naming an unknown kernel fails with `42883`.
 
 The function takes the kernel's volatility, strictness and planner facts. It may declare a weaker
 one, such as `WithVolatility(jed.VolatilityStable)`, which then applies: the call is not folded and
 cannot back an index. It may not claim more than the kernel guarantees, for example
 `WithTraps(false)` on `int64_add`, which can overflow. It may not declare a cost either, because the
 kernel charges the built-in's. Both fail with `22023`. Bind an operator to the function as to any
-host function. The Rust and TypeScript cores do not have engine kernels yet.
+host function.
 
 <CodeTabs topic="host-engine-kernels" />
 

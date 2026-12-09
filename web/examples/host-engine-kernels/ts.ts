@@ -1,0 +1,65 @@
+// money-extension.ts — shared registration code, imported inside the database worker.
+// The public worker entry point is browser-safe and can also be imported on Node.
+import { EngineError, type EnvironmentBuilder } from 'jed-ts/browser/worker';
+
+export function configure(builder: EnvironmentBuilder): void {
+  // money is an amount written "$12.34", held as its cents. It claims the int64 layout class, so
+  // jed's own int64 kernels can compute over it.
+  builder.registerType({
+    name: 'money',
+    componentId: 'example.com/money',
+    class: 'int64',
+    input: (text: string): bigint => {
+      const match = /^\$([0-9]+)\.([0-9]{2})$/.exec(text);
+      if (match === null) {
+        throw new EngineError('invalid_text_representation', `invalid money: ${text}`);
+      }
+      return BigInt(match[1]) * 100n + BigInt(match[2]);
+    },
+    output: (v: bigint): string => `$${v / 100n}.${(v % 100n).toString().padStart(2, '0')}`
+  });
+
+  // money_add names the engine kernel int64_add instead of supplying a callback: a call is evaluated
+  // exactly as `i64 + i64` is, at the same cost, and returns a money — overflow is "value out of
+  // range for type money". It takes the kernel's facts (immutable, strict, may trap). The operator
+  // `money + money` is bound to it as any host operator is.
+  builder.registerFunction({
+    name: 'money_add',
+    argTypes: ['money', 'money'],
+    result: 'money',
+    engineKernel: 'int64_add',
+    componentId: 'example.com/money/money_add'
+  });
+  builder.registerOperator({
+    symbol: '+',
+    function: 'money_add',
+    left: 'money',
+    right: 'money',
+    commutator: '+'
+  });
+  // A text kernel, reused under a name of your own.
+  builder.registerFunction({
+    name: 'shout',
+    argTypes: ['text'],
+    result: 'text',
+    engineKernel: 'text_upper'
+  });
+}
+
+// In a separate Node application module:
+// import { createMemoryDatabase, engineKernels } from 'jed-ts';
+//
+// // The kernels a function may name, with their contracts.
+// const add = engineKernels().find((k) => k.name === 'int64_add')!;
+// console.log(add.name, add.args[0].classes, add.args[0].types, 'cost', add.cost);
+// // int64_add [ 'int64' ] [ 'i64' ] cost 1n
+//
+// const db = await createMemoryDatabase({
+//   extensionModule: new URL('./money-extension.ts', import.meta.url).href
+// });
+// await db.execute('CREATE TABLE line (id i32 PRIMARY KEY, item text, price money, tax money)');
+// await db.execute("INSERT INTO line VALUES (1, 'mug', '$12.50', '$1.00'), (2, 'pen', '$1.50', NULL)");
+// for (const r of await db.all('SELECT shout(item) AS item, price + tax AS total FROM line ORDER BY id')) {
+//   console.log(r.item, r.total); // MUG $13.50, then PEN null
+// }
+// await db.close();

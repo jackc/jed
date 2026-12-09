@@ -1483,6 +1483,7 @@ pub(crate) fn resolve_lower_upper(
             RExpr::Casing {
                 upper: name == "upper",
                 arg: Box::new(r),
+                kreg: None,
             },
             ResolvedType::Text,
         )),

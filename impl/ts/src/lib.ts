@@ -1132,6 +1132,8 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // The host kernel context, non-strict registration and size-scaled cost (builtin-registration.md
   // §3.2 items 1–2, §3.1 item 3).
   "host.kernel_context",
+  // Host functions naming engine kernels (builtin-registration.md §3.2 item 5, D3).
+  "host.engine_kernels",
   // The `# attach: <name>` directive attaches a fresh empty read-write in-memory database to the
   // running handle before the records run, so the corpus can populate + join across attachments
   // (spec/design/attached-databases.md §6). In-memory attachments cannot survive the disk reopen, so
@@ -1254,6 +1256,10 @@ export type {
 // by an EnvironmentBuilder and handed to createDatabase/createMemoryDatabase/openDatabase via their options.
 export { Environment, EnvironmentBuilder } from "./environment.ts";
 export type { HostBatchKernel, HostFunctionSpec, HostKernel, Volatility } from "./extension.ts";
+// Engine kernels (extensibility.md §4.2.5): the jed kernels a host function may name
+// (HostFunctionSpec.engineKernel) instead of supplying a callback.
+export { engineKernels } from "./engine_kernel.ts";
+export type { EngineKernelInfo, EngineKernelSlot } from "./engine_kernel.ts";
 // The host kernel call context (extensibility.md §4.2.4): every kernel's first parameter.
 export type { HostContext } from "./host_context.ts";
 // Lane kernels (extensibility.md §4.2.1 "Lane kernels"): a host function over typed columns.

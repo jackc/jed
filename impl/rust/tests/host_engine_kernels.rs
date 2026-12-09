@@ -1,0 +1,553 @@
+//! Host functions naming engine kernels (spec/design/builtin-registration.md §3.2 item 5, D2, D3;
+//! extensibility.md §4.2.5): what the corpus (types/host_engine_kernels_jed.test) cannot express —
+//! the registration's rejections, the public enumeration, the facts a registration takes from the
+//! catalog, and that the binding is the built-in's node. The binders-match-catalog check is
+//! executor/engine_kernel.rs's own unit test. Mirrors impl/go/engine_kernel_test.go.
+
+use jed::value::Value;
+use jed::{
+    CastContext, EngineError, Environment, EnvironmentBuilder, HostFunction, HostIntClass,
+    HostType, MemoryOptions, Outcome, Session, SessionOptions, SqlState, Volatility,
+};
+
+/// A builder with two int64-class host types (money, cents) and one int16-class host type (small),
+/// each written `$n`.
+fn kernel_types_builder() -> EnvironmentBuilder {
+    let ty = |name: &str, class| {
+        HostType::new_int(
+            name,
+            format!("test/{name}"),
+            class,
+            |s: &str| {
+                s.trim_start_matches('$').parse::<i64>().map_err(|_| {
+                    EngineError::new(SqlState::InvalidTextRepresentation, "bad amount")
+                })
+            },
+            |v: i64| format!("${v}"),
+        )
+    };
+    Environment::builder()
+        .register_type(ty("money", HostIntClass::Int64))
+        .unwrap()
+        .register_type(ty("cents", HostIntClass::Int64))
+        .unwrap()
+        .register_type(ty("small", HostIntClass::Int16))
+        .unwrap()
+}
+
+fn register(b: EnvironmentBuilder, fs: Vec<HostFunction>) -> EnvironmentBuilder {
+    fs.into_iter().fold(b, |b, f| {
+        let name = f.name.clone();
+        b.register_function(f)
+            .unwrap_or_else(|e| panic!("register {name}: {}", e.message))
+    })
+}
+
+fn register_err(f: HostFunction) -> EngineError {
+    match kernel_types_builder().register_function(f) {
+        Ok(_) => panic!("registered, want an error"),
+        Err(e) => e,
+    }
+}
+
+fn db_ext(environment: Environment, stmts: &[&str]) -> Session {
+    let mut db = jed::Database::create_memory(MemoryOptions {
+        environment,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    for s in stmts {
+        db.query_outcome(s, &[])
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+    }
+    db
+}
+
+fn rows_of(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
+    match db
+        .query_outcome(sql, &[])
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+    {
+        Outcome::Query { rows, .. } => rows,
+        Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
+    }
+}
+
+/// The one value of a one-row, one-column query, rendered.
+fn one_val(db: &mut Session, sql: &str) -> String {
+    let rows = rows_of(db, sql);
+    assert_eq!(rows.len(), 1, "{sql}");
+    rows[0][0].render()
+}
+
+/// An EXPLAIN's rows, one cell per line.
+fn explain_text(db: &mut Session, sql: &str) -> String {
+    rows_of(db, sql)
+        .iter()
+        .flat_map(|r| r.iter().map(Value::render))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn err_of(db: &mut Session, sql: &str) -> EngineError {
+    match db.query_outcome(sql, &[]) {
+        Ok(_) => panic!("{sql:?}: expected an error, got success"),
+        Err(e) => e,
+    }
+}
+
+// engine_kernels lists the generated catalog, row for row, as a fresh copy.
+#[test]
+fn engine_kernels_enumeration() {
+    let rows = crate::kernels_gen::ENGINE_KERNEL_ROWS;
+    let mut list = jed::engine_kernels();
+    assert_eq!(list.len(), rows.len());
+    for (info, k) in list.iter().zip(rows) {
+        assert_eq!(info.name, k.name);
+        assert_eq!(info.args.len(), k.args.len(), "{}", k.name);
+        assert_eq!(
+            info.volatility,
+            crate::engine_kernel::kernel_volatility(k),
+            "{}",
+            k.name
+        );
+        assert_eq!(
+            (info.strict, info.traps, info.preserves_equality),
+            (k.strict, k.traps, k.preserves_equality),
+            "{}",
+            k.name
+        );
+        assert_eq!(
+            (info.cost, info.result_byte_cost),
+            (k.cost, k.result_byte_cost)
+        );
+        assert_eq!(info.errors, k.errors, "{}", k.name);
+        let slots = info.args.iter().chain(std::iter::once(&info.result));
+        let want = k.args.iter().chain(std::iter::once(&k.result));
+        for (j, (s, w)) in slots.zip(want).enumerate() {
+            assert_eq!(s.types, w.builtins, "{} slot {j}", k.name);
+            let classes: Vec<&str> = w
+                .classes
+                .iter()
+                .map(|c| crate::layout::class_info(*c).name)
+                .collect();
+            assert_eq!(s.classes, classes, "{} slot {j}", k.name);
+        }
+    }
+    let by_name = |n: &str| list.iter().find(|i| i.name == n).unwrap().clone();
+    let add = by_name("int64_add");
+    assert_eq!(add.args[0].classes, ["int64"]);
+    assert_eq!(add.args[0].types, ["i64"]);
+    assert!(add.traps && !add.preserves_equality && add.strict);
+    assert_eq!(add.volatility, Volatility::Immutable);
+    assert_eq!(add.errors, ["22003"]);
+    assert_eq!(add.cost, crate::costs::COSTS.operator_eval);
+    let upper = by_name("text_upper");
+    assert!(upper.args[0].classes.is_empty());
+    assert_eq!(upper.args[0].types, ["text"]);
+    assert!(!upper.traps && upper.preserves_equality);
+    assert_eq!(
+        by_name("text_concat").result_byte_cost,
+        crate::costs::COSTS.scalar_byte
+    );
+    // The list is a copy.
+    list[0].args[0].types[0] = "mutated".to_string();
+    list[0].errors[0] = "mutated".to_string();
+    let again = jed::engine_kernels();
+    assert_ne!(again[0].args[0].types[0], "mutated");
+    assert_ne!(again[0].errors[0], "mutated");
+}
+
+// A registration's argument count, argument types and result type must meet the kernel's contract
+// (22023 naming the kernel and the failing slot); an unknown kernel is 42883.
+#[test]
+fn engine_kernel_contract() {
+    for (args, result, kernel, code, message) in [
+        (
+            vec!["text", "money"],
+            "money",
+            "int64_add",
+            "22023",
+            "engine kernel int64_add does not accept text as argument 1 (it takes a type of class int64)",
+        ),
+        (
+            vec!["money", "small"],
+            "money",
+            "int64_add",
+            "22023",
+            "engine kernel int64_add does not accept small as argument 2",
+        ),
+        (
+            vec!["money", "i32"],
+            "money",
+            "int64_add",
+            "22023",
+            "does not accept i32 as argument 2",
+        ),
+        (
+            vec!["money", "money"],
+            "i32",
+            "int64_add",
+            "22023",
+            "engine kernel int64_add does not return i32 (it returns a type of class int64)",
+        ),
+        (
+            vec!["money", "money"],
+            "text",
+            "int64_add",
+            "22023",
+            "does not return text",
+        ),
+        (
+            vec!["money"],
+            "money",
+            "int64_add",
+            "22023",
+            "engine kernel int64_add takes 2 arguments, not 1",
+        ),
+        (
+            vec!["small", "small"],
+            "small",
+            "int64_add",
+            "22023",
+            "does not accept small as argument 1",
+        ),
+        (
+            vec!["money", "money", "money"],
+            "money",
+            "int64_add",
+            "22023",
+            "takes 2 arguments, not 3",
+        ),
+        (
+            vec!["money"],
+            "text",
+            "text_upper",
+            "22023",
+            "engine kernel text_upper does not accept money as argument 1 (it takes text)",
+        ),
+        (
+            vec!["text"],
+            "money",
+            "text_upper",
+            "22023",
+            "engine kernel text_upper does not return money (it returns text)",
+        ),
+        (
+            vec!["text"],
+            "i64",
+            "text_length",
+            "22023",
+            "does not return i64 (it returns i32)",
+        ),
+        (
+            vec!["money", "money"],
+            "money",
+            "int64_plus",
+            "42883",
+            "engine kernel \"int64_plus\" does not exist",
+        ),
+        (
+            vec!["money", "money"],
+            "money",
+            "",
+            "42883",
+            "engine kernel \"\" does not exist",
+        ),
+    ] {
+        let e = register_err(HostFunction::engine_kernel(
+            "f",
+            args.clone(),
+            result,
+            kernel,
+        ));
+        assert_eq!(e.state.code(), code, "{args:?} -> {result}: {}", e.message);
+        assert!(
+            e.message.contains(message),
+            "{args:?} -> {result}: message {:?}, want it to contain {message:?}",
+            e.message
+        );
+    }
+    // Each width's class contract: an int16 kernel takes an int16-class host type and i16, not
+    // i64; the same kernel serves a built-in signature and a host one.
+    let b = register(
+        kernel_types_builder(),
+        vec![
+            HostFunction::engine_kernel("s_add", vec!["small", "small"], "small", "int16_add"),
+            HostFunction::engine_kernel("s_add", vec!["i16", "i16"], "i16", "int16_add"),
+            HostFunction::engine_kernel("m_from", vec!["i64", "money"], "cents", "int64_add"),
+            HostFunction::engine_kernel("sub3", vec!["text", "i16", "i64"], "text", "text_substr"),
+        ],
+    );
+    let e = b
+        .register_function(HostFunction::engine_kernel(
+            "s_add",
+            vec!["i64", "i64"],
+            "i64",
+            "int16_add",
+        ))
+        .err()
+        .expect("i64 is not an int16 kernel's");
+    assert_eq!(e.state, SqlState::InvalidParameterValue);
+}
+
+// A registration takes the kernel's facts for every fact it does not declare.
+#[test]
+fn engine_kernel_facts_default_from_catalog() {
+    let env = register(
+        kernel_types_builder(),
+        vec![
+            HostFunction::engine_kernel("m_add", vec!["money", "money"], "money", "int64_add"),
+            HostFunction::engine_kernel("shout", vec!["text"], "text", "text_upper"),
+            HostFunction::engine_kernel("glue", vec!["text", "text"], "text", "text_concat"),
+        ],
+    )
+    .build();
+    for (i, name) in ["int64_add", "text_upper", "text_concat"]
+        .into_iter()
+        .enumerate()
+    {
+        let hf = env.functions().function(i);
+        let k = crate::engine_kernel::engine_kernel_named(name).unwrap();
+        assert!(std::ptr::eq(hf.ekernel.unwrap(), k), "{name}");
+        assert_eq!(
+            hf.volatility,
+            crate::engine_kernel::kernel_volatility(k),
+            "{name}"
+        );
+        assert_eq!(
+            (
+                hf.traps,
+                hf.preserves_equality,
+                hf.strict,
+                hf.cost,
+                hf.per_byte
+            ),
+            (k.traps, k.preserves_equality, k.strict, k.cost, 0),
+            "{name}"
+        );
+    }
+}
+
+// A declared fact may be weaker than the kernel's, and governs the call; a stronger one, or any
+// declared cost, is 22023.
+#[test]
+fn engine_kernel_declared_facts() {
+    let m2 = || vec!["money", "money"];
+    let add = || HostFunction::engine_kernel("f", m2(), "money", "int64_add");
+    for (f, message) in [
+        (
+            add().traps(false),
+            "may raise an error; the function cannot be declared not to trap",
+        ),
+        (
+            add().preserves_equality(true),
+            "does not preserve equality; the function cannot be declared to",
+        ),
+        (
+            add().strict(false),
+            "is strict; the function cannot be declared to receive NULL arguments",
+        ),
+        (add().cost(1), "charges its own cost"),
+        (
+            HostFunction::engine_kernel("f", vec!["text"], "text", "text_upper").size_cost(1),
+            "charges its own cost",
+        ),
+    ] {
+        let e = register_err(f);
+        assert_eq!(e.state, SqlState::InvalidParameterValue, "{}", e.message);
+        assert!(
+            e.message.contains(message),
+            "message {:?}, want it to contain {message:?}",
+            e.message
+        );
+    }
+    // Every kernel is immutable today, so no declared volatility is stronger than one; each weaker
+    // one is accepted and recorded, as are a trap on a kernel that cannot fail, no equality
+    // preservation on one that has it, and the kernel's own facts restated.
+    let env = register(
+        kernel_types_builder(),
+        vec![
+            HostFunction::engine_kernel("v_add", m2(), "money", "int64_add")
+                .volatility(Volatility::Volatile),
+            HostFunction::engine_kernel("s_add", m2(), "money", "int64_add")
+                .volatility(Volatility::Stable),
+            HostFunction::engine_kernel("i_add", m2(), "money", "int64_add")
+                .volatility(Volatility::Immutable)
+                .traps(true)
+                .strict(true)
+                .preserves_equality(false),
+            HostFunction::engine_kernel("t_upper", vec!["text"], "text", "text_upper")
+                .traps(true)
+                .preserves_equality(false),
+        ],
+    )
+    .build();
+    let reg = env.functions();
+    assert_eq!(reg.function(0).volatility, Volatility::Volatile);
+    assert_eq!(reg.function(1).volatility, Volatility::Stable);
+    assert!(reg.function(3).traps && !reg.function(3).preserves_equality);
+    let mut s = db_ext(
+        env,
+        &[
+            "CREATE TABLE t (id i64 PRIMARY KEY, a money, s text)",
+            "INSERT INTO t VALUES (1, '$2', 'x'), (2, '$3', 'y')",
+        ],
+    );
+    // The volatile registration is not folded and not admitted to an index expression.
+    let got = explain_text(
+        &mut s,
+        "EXPLAIN (VERBOSE, COSTS FALSE) SELECT v_add('$1', '$2')",
+    );
+    assert!(
+        got.contains("v_add('$1', '$2')"),
+        "volatile kernel call folded: {got}"
+    );
+    let got = explain_text(
+        &mut s,
+        "EXPLAIN (VERBOSE, COSTS FALSE) SELECT i_add('$1', '$2')",
+    );
+    assert!(
+        got.contains("'$3'"),
+        "immutable kernel call not folded: {got}"
+    );
+    let e = err_of(&mut s, "CREATE INDEX t_v ON t (v_add(a, a))");
+    assert_eq!(e.state.code(), "42P17", "{}", e.message);
+    assert_eq!(
+        one_val(&mut s, "SELECT v_add(a, a) FROM t WHERE id = 2"),
+        "$6"
+    );
+}
+
+// A call binds to the built-in's own node, with the registration on its kreg; a call naming a
+// callback does not.
+#[test]
+fn engine_kernel_binds_builtin_node() {
+    use crate::executor::RExpr;
+    for (kernel, args, result, kind) in [
+        ("int64_add", vec!["money", "money"], "money", "arith"),
+        ("int64_add", vec!["i64", "i64"], "i64", "arith"),
+        ("int64_neg", vec!["money"], "money", "neg"),
+        ("int64_abs", vec!["money"], "money", "scalar"),
+        ("text_upper", vec!["text"], "text", "casing"),
+        ("text_concat", vec!["text", "text"], "text", "scalar"),
+    ] {
+        let n = args.len();
+        let env = register(
+            kernel_types_builder(),
+            vec![HostFunction::engine_kernel("f", args, result, kernel)],
+        )
+        .build();
+        let cols = (0..n).map(RExpr::Column).collect();
+        let (node, ty) = crate::executor::host_call_node(env.functions(), 0, "f", cols, false);
+        let got = match &node {
+            RExpr::Arith { .. } => "arith",
+            RExpr::Neg { .. } => "neg",
+            RExpr::ScalarFunc { .. } => "scalar",
+            RExpr::Casing { .. } => "casing",
+            _ => "other",
+        };
+        assert_eq!(got, kind, "{kernel}");
+        let k = node.kreg().unwrap_or_else(|| panic!("{kernel}: no kreg"));
+        assert_eq!((k.func, k.label.as_str()), (0, "f"), "{kernel}");
+        let host = result == "money";
+        assert_eq!(k.host_result.is_some(), host, "{kernel}");
+        assert_eq!(
+            matches!(ty, crate::executor::ResolvedType::Host(_)),
+            host,
+            "{kernel}"
+        );
+        assert!(
+            !k.weakened,
+            "{kernel}: the kernel's own facts marked weakened"
+        );
+    }
+}
+
+// Overflow over a host result is the result type's own 22003; over a built-in result, the
+// built-in's.
+#[test]
+fn engine_kernel_result_range() {
+    let env = register(
+        kernel_types_builder(),
+        vec![
+            HostFunction::engine_kernel("m_add", vec!["money", "money"], "money", "int64_add"),
+            HostFunction::engine_kernel("to_cents", vec!["i64", "i64"], "cents", "int64_add"),
+            HostFunction::engine_kernel("s_add", vec!["small", "small"], "small", "int16_add"),
+            HostFunction::engine_kernel("s_neg", vec!["small"], "small", "int16_neg"),
+            HostFunction::engine_kernel("s_abs", vec!["small"], "small", "int16_abs"),
+            HostFunction::engine_kernel("i_add", vec!["i16", "i16"], "i16", "int16_add"),
+        ],
+    )
+    .build();
+    let mut s = db_ext(
+        env,
+        &[
+            "CREATE TABLE t (id i64 PRIMARY KEY, m money, x i64, p small, q i16)",
+            "INSERT INTO t VALUES (1, '$9223372036854775807', 9223372036854775807, '$32767', 32767), \
+             (2, '$1', 1, '$-32768', -32768)",
+        ],
+    );
+    for (sql, message) in [
+        (
+            "SELECT m_add(m, m) FROM t WHERE id = 1",
+            "value out of range for type money",
+        ),
+        (
+            "SELECT to_cents(x, x) FROM t WHERE id = 1",
+            "value out of range for type cents",
+        ),
+        (
+            "SELECT s_add(p, p) FROM t WHERE id = 1",
+            "value out of range for type small",
+        ),
+        (
+            "SELECT s_neg(p) FROM t WHERE id = 2",
+            "value out of range for type small",
+        ),
+        (
+            "SELECT s_abs(p) FROM t WHERE id = 2",
+            "value out of range for type small",
+        ),
+        (
+            "SELECT i_add(q, q) FROM t WHERE id = 1",
+            "value out of range for type i16",
+        ),
+    ] {
+        let e = err_of(&mut s, sql);
+        assert_eq!(e.state, SqlState::NumericValueOutOfRange, "{sql}");
+        assert!(
+            e.message.ends_with(message),
+            "{sql}: {:?}, want {message:?}",
+            e.message
+        );
+    }
+    for (sql, want) in [
+        ("SELECT m_add(m, m) FROM t WHERE id = 2", "$2"),
+        ("SELECT s_add(p, '$1') FROM t WHERE id = 2", "$-32767"),
+        ("SELECT s_abs(s_add(p, '$1')) FROM t WHERE id = 2", "$32767"),
+        ("SELECT s_neg(s_add(p, '$1')) FROM t WHERE id = 2", "$32767"),
+    ] {
+        assert_eq!(one_val(&mut s, sql), want, "{sql}");
+    }
+}
+
+// A function naming an engine kernel cannot back a registered cast (0A000).
+#[test]
+fn engine_kernel_cast_rejected() {
+    let b = register(
+        kernel_types_builder(),
+        vec![HostFunction::engine_kernel(
+            "m_abs",
+            vec!["money"],
+            "cents",
+            "int64_abs",
+        )],
+    );
+    let e = b
+        .register_cast("money", "cents", "m_abs", CastContext::Explicit)
+        .err()
+        .expect("a kernel-named cast is not built");
+    assert_eq!(e.state, SqlState::FeatureNotSupported, "{}", e.message);
+}

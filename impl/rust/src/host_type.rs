@@ -866,12 +866,17 @@ impl HostTypeEntry {
             _ => (i64::MIN, i64::MAX),
         };
         if n < lo || n > hi {
-            return Err(EngineError::new(
-                SqlState::NumericValueOutOfRange,
-                format!("value out of range for type {}", self.name),
-            ));
+            return Err(self.out_of_range());
         }
         Ok(())
+    }
+
+    /// The `22003` of an integer the type's class cannot hold ([`check_int`](Self::check_int)).
+    pub(crate) fn out_of_range(&self) -> EngineError {
+        EngineError::new(
+            SqlState::NumericValueOutOfRange,
+            format!("value out of range for type {}", self.name),
+        )
     }
 
     /// The `22000` of a `bytes(n)` value that is not `n` bytes long (host-types.md §2.1).

@@ -69,6 +69,7 @@ const cases: Record<string, Example> = {
     output: ["tenant: acme", "missing: null", "2024-01-15 07:00:00-05"],
   },
   "host-functions": { output: ["host functions verified"] },
+  "host-engine-kernels": { output: ["host engine kernels verified"] },
   "host-function-lanes": { output: ["host function lanes verified"] },
   "host-aggregates": { output: ["north 25 [gift]", "south 4 [bulk]", "host aggregates verified"] },
   "host-types": { output: ["host types verified"] },
@@ -209,8 +210,26 @@ try {
   await db.close();
 }
 `
-                  : topic === "host-functions"
+                  : topic === "host-engine-kernels"
                     ? `import assert from "node:assert/strict";
+import { createMemoryDatabase, EngineError, engineKernels } from "jed-ts";
+const add = engineKernels().find((k) => k.name === "int64_add");
+assert.deepEqual([add.args[0].classes, add.args[0].types, add.cost], [["int64"], ["i64"], 1n]);
+const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
+try {
+  await db.execute("CREATE TABLE line (id i32 PRIMARY KEY, item text, price money, tax money)");
+  await db.execute("INSERT INTO line VALUES (1, 'mug', '$12.50', '$1.00'), (2, 'pen', '$1.50', NULL)");
+  const rows = await db.all("SELECT shout(item) AS item, price + tax AS total FROM line ORDER BY id");
+  assert.deepEqual(rows.map((r) => \`\${r.item} \${r.total}\`), ["MUG $13.50", "PEN null"]);
+  await assert.rejects(db.get("SELECT money_add('$92233720368547758.07', '$0.01')"),
+    (e) => e instanceof EngineError && e.code() === "22003" && e.message.includes("type money"));
+  console.log("host engine kernels verified");
+} finally {
+  await db.close();
+}
+`
+                    : topic === "host-functions"
+                      ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -222,8 +241,8 @@ try {
   await db.close();
 }
 `
-                    : topic === "host-function-lanes"
-                      ? `import assert from "node:assert/strict";
+                      : topic === "host-function-lanes"
+                        ? `import assert from "node:assert/strict";
 import { createMemoryDatabase, EngineError } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -239,8 +258,8 @@ try {
   await db.close();
 }
 `
-                      : topic === "host-aggregates"
-                        ? `import assert from "node:assert/strict";
+                        : topic === "host-aggregates"
+                          ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -257,7 +276,7 @@ try {
   await db.close();
 }
 `
-                        : 'await import("./example.ts");\n';
+                          : 'await import("./example.ts");\n';
       writeFileSync(join(directory, "run.mjs"), launcher);
       // A leaked execution worker keeps the child alive and fails the timeout.
       const { stdout } = await run(process.execPath, ["run.mjs"], {

@@ -62,6 +62,9 @@ fn sort_host_deps(deps: &mut [HostFuncDep]) {
 /// function: the cast calls it on every element, so every rule that reads calls reads it
 /// (host-types.md §5.2).
 fn walk_host_calls(node: &RExpr, visit: &mut dyn FnMut(&RExpr, usize) -> Result<()>) -> Result<()> {
+    if let Some(k) = node.kreg() {
+        visit(node, k.func)?;
+    }
     match node {
         RExpr::HostFunc { id, .. } => visit(node, *id)?,
         RExpr::ArrayCast {
@@ -86,9 +89,24 @@ pub(crate) fn rexpr_calls_host(node: &RExpr) -> bool {
     found
 }
 
+/// Whether a resolved expression calls a host function's callback anywhere: [`rexpr_calls_host`]
+/// but for a function naming an engine kernel, whose call runs as the built-in does (no batched
+/// kernel to feed; engine_kernel.rs).
+pub(crate) fn rexpr_calls_host_callback(node: &RExpr) -> bool {
+    let mut found = false;
+    let _ = walk_host_calls(node, &mut |n, _| {
+        found |= n.kreg().is_none();
+        Ok(())
+    });
+    found
+}
+
 /// Names a host call [`walk_host_calls`] visited, for a message: the call's text (a function's name,
 /// an operator's symbol), or the cast function's name for an element-wise cast.
 fn host_call_text<'a>(node: &'a RExpr, hf: &'a crate::extension::HostFunction) -> &'a str {
+    if let Some(k) = node.kreg() {
+        return &k.label;
+    }
     match node {
         RExpr::HostFunc { name, .. } => name,
         _ => &hf.name,

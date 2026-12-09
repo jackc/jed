@@ -89,6 +89,7 @@ import {
   scalarT,
 } from "./types.ts";
 import { hostTypmodName } from "./host_typmod.ts";
+import { kernelArgs, kregOf } from "./engine_kernel.ts";
 import { rangeNameForElement } from "./range.ts";
 import { starHiddenCount } from "./search_cycle.ts";
 import type {
@@ -3673,6 +3674,14 @@ function renderInList(operands: RExpr[]): string {
 export function renderRExpr(e: RExpr): string {
   const binary = (lhs: RExpr, op: string, rhs: RExpr): string =>
     `(${renderRExpr(lhs)} ${op} ${renderRExpr(rhs)})`;
+  const kreg = kregOf(e);
+  if (kreg !== undefined) {
+    // A host registration naming an engine kernel renders as its call is spelled, as a callback's
+    // does ("hostFunc" below): an operator infix with its symbol, a function by its name.
+    const args = kernelArgs(e);
+    if (kreg.op && args.length === 2) return binary(args[0]!, kreg.label, args[1]!);
+    return explainCall(kreg.label, args);
+  }
   switch (e.kind) {
     case "column":
       return `#${e.index}`;

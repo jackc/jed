@@ -341,6 +341,12 @@ fn prune_arms(e: &mut RExpr) {
 
 /// The admitted interior node set (planner.md §3.7).
 fn fold_admitted(engine: &Engine, e: &RExpr) -> bool {
+    if e.kreg()
+        .is_some_and(|k| k.volatility != crate::extension::Volatility::Immutable)
+    {
+        // A registration naming an engine kernel that declares itself less than immutable.
+        return false;
+    }
     // A host function, host operator or registered host cast whose function is declared immutable
     // (planner.md §3.7, layout-classes.md §4), and a host type's I/O casts.
     if let RExpr::HostFunc { id, .. } = e {

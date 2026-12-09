@@ -20,6 +20,8 @@ export { EngineError } from "../errors.ts";
 export { Decimal } from "../decimal.ts";
 export * from "../value.ts";
 export { hostBoolValue, hostIntValue, hostValue } from "../host_type.ts";
+export { engineKernels } from "../engine_kernel.ts";
+export type { EngineKernelInfo, EngineKernelSlot } from "../engine_kernel.ts";
 export { splitStatements } from "../split.ts";
 export { DEFAULT_FLUSH_INTERVAL_MS } from "../idle_flush.ts";
 export { PrivilegeSet } from "../privileges.ts";

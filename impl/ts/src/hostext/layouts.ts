@@ -12,9 +12,11 @@
 // covering the folding rules — and lower(icase), mod(ord64, ord64) and twice(text): overloads of
 // names dedicated resolvers own and a collatable host result (builtin-registration.md §3.8, §3.3
 // item 8) — declared planner facts on ord_value and flag_value (builtin-registration.md §3.3
-// item 1) — and seven functions over the kernel context, non-strict registration and size-scaled
-// cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3; extensibility.md §4.2.4). It has no
-// PostgreSQL counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
+// item 1) — seven functions over the kernel context, non-strict registration and size-scaled
+// cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3; extensibility.md §4.2.4) — and twelve
+// functions naming engine kernels instead of callbacks, four of them bound to operators
+// (builtin-registration.md §3.2 item 5, D3; extensibility.md §4.2.5). It has no PostgreSQL
+// counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
 // errors.
 //
 //   const b = new EnvironmentBuilder();
@@ -748,6 +750,33 @@ function contextFunctions(): ContextFn[] {
   ];
 }
 
+// KernelFn is one of the functions registered after the context functions, each naming an engine
+// kernel (engineKernelFunctions); stable declares it STABLE, weaker than its immutable kernel.
+type KernelFn = { name: string; args: string[]; result: string; kernel: string; stable?: boolean };
+
+// engineKernelFunctions name engine kernels (extensibility.md §4.2.5), registered in this order after
+// the context functions: the integer kernels over ord64, ord16 and i64, three text kernels over text,
+// and ord_plus_stable, int64_add declared STABLE. ord_plus, ord_minus, ord_quot and ord16_plus also
+// back the operators `ord64 + ord64`, `ord64 - ord64`, `ord64 / ord64` and `ord16 + ord16`
+// (registerLayouts).
+function engineKernelFunctions(): KernelFn[] {
+  const o64 = ["ord64", "ord64"];
+  return [
+    { name: "ord_plus", args: o64, result: "ord64", kernel: "int64_add" },
+    { name: "ord_minus", args: o64, result: "ord64", kernel: "int64_sub" },
+    { name: "ord_quot", args: o64, result: "ord64", kernel: "int64_div" },
+    { name: "ord_negate", args: ["ord64"], result: "ord64", kernel: "int64_neg" },
+    { name: "ord_magnitude", args: ["ord64"], result: "ord64", kernel: "int64_abs" },
+    { name: "ord16_plus", args: ["ord16", "ord16"], result: "ord16", kernel: "int16_add" },
+    { name: "i64_plus", args: ["i64", "i64"], result: "i64", kernel: "int64_add" },
+    { name: "ord_from_sum", args: ["i64", "i64"], result: "ord64", kernel: "int64_add" },
+    { name: "shout", args: ["text"], result: "text", kernel: "text_upper" },
+    { name: "glue", args: ["text", "text"], result: "text", kernel: "text_concat" },
+    { name: "clip", args: ["text"], result: "text", kernel: "text_btrim" },
+    { name: "ord_plus_stable", args: o64, result: "ord64", kernel: "int64_add", stable: true },
+  ];
+}
+
 // componentOf is a function's component identity: the extension's, its name and its argument types.
 function componentOf(name: string, args: string[]): string {
   return `${LAYOUTS_COMPONENT_ID}/${name}(${args.join(",")})`;
@@ -758,7 +787,8 @@ function componentOf(name: string, args: string[]): string {
 // i64/ord64, i64/step64 and boolean/flag casts, the implicit label → text cast, the boolean → decimal
 // and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`,
 // `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six lane-kernel functions, the six
-// aggregates and the seven context functions to b.
+// aggregates, the seven context functions, and the twelve engine-kernel functions with their four
+// operators to b.
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [
@@ -930,5 +960,31 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
       componentId: componentOf(f.name, f.args),
     });
   }
+  for (const f of engineKernelFunctions()) {
+    b.registerFunction({
+      name: f.name,
+      argTypes: f.args,
+      result: f.result,
+      engineKernel: f.kernel,
+      componentId: componentOf(f.name, f.args),
+      ...(f.stable === true ? { volatility: "stable" as const } : {}),
+    });
+  }
+  b.registerOperator({
+    symbol: "+",
+    function: "ord_plus",
+    left: "ord64",
+    right: "ord64",
+    commutator: "+",
+  });
+  b.registerOperator({ symbol: "-", function: "ord_minus", left: "ord64", right: "ord64" });
+  b.registerOperator({ symbol: "/", function: "ord_quot", left: "ord64", right: "ord64" });
+  b.registerOperator({
+    symbol: "+",
+    function: "ord16_plus",
+    left: "ord16",
+    right: "ord16",
+    commutator: "+",
+  });
   return b;
 }
