@@ -167,7 +167,8 @@ module JedNative
       terms.each do |term|
         next unless term.kind == :binary && term.value == '=' && same_key_expression?(term.args[0], key)
         source = term.args[1]
-        next unless Types::INTEGER_BITS.key?(key.type) && source.type == 'decimal'
+        promoted = Types::INTEGER_BITS.key?(key.type) && source.type == 'decimal' || key.type == 'f32' && source.type == 'f64'
+        next unless promoted
         comparisons << ['=', source]
       end
       equality = comparisons.find { |operator, source| operator == '=' && plan_constant(source) != :unknown }

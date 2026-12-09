@@ -313,10 +313,12 @@ module JedNative
         return nil unless expression.extra[:op] == '=' && expression.extra[:quantifier] != 'all' && same_key_expression?(key, expression.args[0])
         source = expression.args[1]
         exact = source.type == key.type + '[]'
-        permitted = exact || Types::INTEGER_BITS.key?(key.type) && (Types::INTEGER_BITS.key?(source.type.delete_suffix('[]')) || source.type == 'decimal[]') || key.type == 'decimal' && Types::INTEGER_BITS.key?(source.type.delete_suffix('[]'))
+        # The float pair is an array-only promotion (cost.md §3 "OR / IN-list").
+        float_pair = [key.type, source.type.delete_suffix('[]')].sort == %w[f32 f64]
+        permitted = exact || float_pair || Types::INTEGER_BITS.key?(key.type) && (Types::INTEGER_BITS.key?(source.type.delete_suffix('[]')) || source.type == 'decimal[]') || key.type == 'decimal' && Types::INTEGER_BITS.key?(source.type.delete_suffix('[]'))
         return nil unless permitted
         scalar_source = %i[literal param outer].include?(source.kind)
-        array_source = source.kind == :array && source.args.all? { |arg| %i[literal param outer].include?(arg.kind) } && (exact || source.args.all? { |arg| %i[param outer].include?(arg.kind) || arg.value.nil? || arg.value.is_a?(Integer) && arg.extra&.dig(:untyped) })
+        array_source = source.kind == :array && source.args.all? { |arg| %i[literal param outer].include?(arg.kind) } && (exact || float_pair && source.args.all? { |arg| arg.kind == :literal } || source.args.all? { |arg| %i[param outer].include?(arg.kind) || arg.value.nil? || arg.value.is_a?(Integer) && arg.extra&.dig(:untyped) })
         return scalar_source || array_source ? [1, 1] : nil
       end
       return [1, 1] if expression.kind == :query_membership && interval_set_source?(expression) && !expression.extra[:row_value] && same_key_expression?(key, expression.args[0])

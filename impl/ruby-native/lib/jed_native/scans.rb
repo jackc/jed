@@ -359,6 +359,8 @@ module JedNative
         bits = Types::INTEGER_BITS[type]
         return integer.between?(-(1 << (bits - 1)), (1 << (bits - 1)) - 1) ? integer : :unmatchable
       end
+      # An f64 element against an f32 key is the f32 that holds it exactly.
+      return :unmatchable if type == 'f32' && value.is_a?(Float) && !value.nan? && [value].pack('f').unpack1('f') != value
       type == 'decimal' && value.is_a?(Integer) ? Decimal.new(value) : value
     end
 
