@@ -3045,8 +3045,8 @@ createIndex ctx snap st = do
 gistOpclass :: SqlType -> IO ()
 gistOpclass t
   | tKind t == KRange = pure ()
-  | tKind t `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime] = pure ()
-  | tKind t `elem` [KText, KBytea, KDecimal, KInterval] = throwIO (featureNotSupported ("a gist index on type " ++ typeName t ++ " is not supported yet"))
+  | tKind t `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KF32, KF64, KInterval] = pure ()
+  | tKind t `elem` [KText, KBytea, KDecimal] = throwIO (featureNotSupported ("a gist index on type " ++ typeName t ++ " is not supported yet"))
   | otherwise = throwIO (sqlError "42704" ("data type " ++ typeName t ++ " has no default operator class for access method \"gist\""))
 
 -- | A GIN key column's operator class (gin.md §3 step 3): jsonb_ops, or array_ops over an admitted
