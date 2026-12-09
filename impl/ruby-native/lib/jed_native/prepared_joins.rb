@@ -122,7 +122,7 @@ module JedNative
       frame = @native_join_resolution_frame
       return super unless frame && !@native_query_walks_disabled && source[:kind] == :table &&
         !source[:database] && !source[:native_database] && !source[:lateral] && !source[:columns] && !source[:column_aliases] &&
-        !ctes.key?(source[:name]) && !@views.key?(source[:name])
+        !ctes.key?(source[:name]) && !plain_view?(source[:name])
       entry = frame.entry
       name = source[:name]
       return super if name.start_with?('jed_')
@@ -306,7 +306,7 @@ module JedNative
         joins.none? { |edge| edge[:kind] == :left || edge[:kind] == :left_outer }
       return unless inputs.all? do |source|
         source && source[:kind] == :table && !source[:lateral] && !source[:columns] && !source[:column_aliases] &&
-          @tables.key?(source[:name]) && !@views.key?(source[:name])
+          @tables.key?(source[:name]) && !plain_view?(source[:name])
       end
       tables = inputs.map { |source| [source[:name], @tables.fetch(source[:name])] }
       return unless tables.sum { |_, table| table[:columns].length } <= 64 && tables.all? do |_, table|

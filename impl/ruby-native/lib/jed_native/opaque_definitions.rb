@@ -176,12 +176,12 @@ module JedNative
       when Hash
         local = ctes.merge((node[:with] || []).to_h { |entry| [entry[:name], true] })
         if node[:kind] == :table && !local[node[:name]]
-          require_parsed_view(@views[node[:name]]) if @views[node[:name]]
+          require_parsed_view(plain_view(node[:name])) if plain_view(node[:name])
           if node[:name] == 'jed_columns'
             @views.each_value { |view| require_parsed_view(view) }
           end
         elsif %i[insert update delete].include?(node[:kind])
-          if (view = @views[node[:table]])
+          if (view = plain_view(node[:table]))
             require_parsed_view(view)
           elsif (table = @tables[node[:table]])
             require_parsed_write(table, node)

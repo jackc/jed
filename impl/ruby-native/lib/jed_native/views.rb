@@ -28,7 +28,8 @@ module JedNative
     def create_view(statement)
       name = statement[:name]
       raise Error.new('42939', 'reserved relation name') if name.start_with?('jed_')
-      old = @views[name]
+      raise Error.new('42809', "\"#{name}\" is not a view") if statement[:replace] && matview?(name)
+      old = plain_view(name)
       raise Error.new('42P07', 'persistent view cannot become temporary') if old && !old[:temporary] && statement[:temporary]
       return Result.new if statement[:if_not_exists] && relation_name_taken?(name)
       query = statement[:query]
@@ -87,7 +88,7 @@ module JedNative
     end
 
     def source_relation(source)
-      view = source[:kind] == :table && @views[source[:name]]
+      view = source[:kind] == :table && plain_view(source[:name])
       return super unless view && !@ctes.key?(source[:name])
       names = view_schema(view).map { |column| column[:name] }
       (source[:columns] || []).each_with_index { |name, index| names[index] = name }
@@ -102,17 +103,20 @@ module JedNative
     end
 
     def insert(statement)
-      return super unless @views.key?(statement[:table])
+      refuse_matview_write(statement[:table])
+      return super unless plain_view?(statement[:table])
       rewrite_view_mutation(statement, :insert) { |rewritten| super(rewritten) }
     end
 
     def update(statement)
-      return super unless @views.key?(statement[:table])
+      refuse_matview_write(statement[:table])
+      return super unless plain_view?(statement[:table])
       rewrite_view_mutation(statement, :update) { |rewritten| super(rewritten) }
     end
 
     def delete(statement)
-      return super unless @views.key?(statement[:table])
+      refuse_matview_write(statement[:table])
+      return super unless plain_view?(statement[:table])
       rewrite_view_mutation(statement, :delete) { |rewritten| super(rewritten) }
     end
 
@@ -138,8 +142,8 @@ module JedNative
     def drop_view(statement)
       names = (statement[:names] || [statement[:name]]).uniq
       names.each do |name|
-        raise Error.new('42809', 'relation is not a view') if !@views.key?(name) && relation_name_taken?(name)
-        raise Error.new('42P01', 'view does not exist') unless @views.key?(name) || statement[:if_exists]
+        raise Error.new('42809', 'relation is not a view') if !plain_view?(name) && relation_name_taken?(name)
+        raise Error.new('42P01', 'view does not exist') unless plain_view?(name) || statement[:if_exists]
       end
       drop_dependent_views(names, statement[:cascade], except: names)
       names.each { |name| @views.delete(name) }
@@ -179,6 +183,10 @@ module JedNative
     end
 
     def alter_table(statement)
+      if matview?(statement[:name])
+        return alter_matview(statement) if %i[rename rename_column].include?(statement[:action])
+        raise Error.new('42809', "\"#{statement[:name]}\" is a materialized view")
+      end
       return alter_view(statement) if @views.key?(statement[:name])
       bind_imported_view_dependents(statement[:name])
       original_columns = @tables[statement[:name]]&.dig(:columns)&.map { |column| column[:name] } || []
@@ -229,7 +237,7 @@ module JedNative
 
     def alter_view(statement)
       name = statement[:name]
-      unless (view = @views[name])
+      unless (view = plain_view(name))
         raise Error.new('42809', 'relation is not a view') if relation_name_taken?(name)
         return Result.new if statement[:if_exists]
         raise Error.new('42P01', 'view does not exist')
@@ -344,7 +352,7 @@ module JedNative
       when Array then node.each { |child| view_references(child, ctes, result) }
       when Hash
         if node[:kind] == :table
-          result << node if @views.key?(node[:name]) && !ctes[node[:name]] && [nil, 'main', 'temp'].include?(node[:database])
+          result << node if plain_view?(node[:name]) && !ctes[node[:name]] && [nil, 'main', 'temp'].include?(node[:database])
         elsif node[:with]
           scope = ctes.dup
           node[:with].each do |cte|
@@ -455,6 +463,7 @@ module JedNative
       raise Error.new('55000', 'view is not automatically updatable') unless updatable_view_shape?(view)
       query = view[:query]
       source = query[:from].first
+      raise Error.new('55000', 'view is not automatically updatable') if matview?(source[:name])
       if (inner = @views[source[:name]])
         child = view_write_plan(inner, operation, seen + [view[:name]])
         input_names = view_schema(inner).map { |column| column[:name] }

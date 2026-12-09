@@ -82,6 +82,14 @@ module JedNative
           authorize_node(cte[:query], ctes, tables, seen_views)
           ctes[cte[:name]] = true
         end
+        if kind == :refresh_matview
+          # A refresh reads with the creator's authority: allow_ddl and
+          # EXECUTE on the body's functions only (materialized-views.md §8).
+          authorize_ddl(node)
+          view = @views[node[:name]]
+          authorize_node(view[:query], {}, false, seen_views + [node[:name]]) if view&.dig(:materialized)
+          return
+        end
         if kind == :select && node[:into]
           authorize_ddl(node[:into].merge(kind: :create_table))
         elsif kind.to_s.start_with?('create_', 'alter_', 'drop_') || %i[truncate analyze reindex].include?(kind)
@@ -94,11 +102,12 @@ module JedNative
             authorize_node(view[:query], {}, true, seen_views + [node[:name]]) if changes_definer
           end
           return if kind == :create_table && node[:query] && node[:with_no_data]
+          return if %i[drop_matview alter_matview].include?(kind)
         end
         if kind == :table
           name = node[:name]
           unless !node[:database] && ctes[name]
-            view = @views[name]
+            view = plain_view(name)
             exists = @tables.key?(name) || view || introspection_relation?(name)
             require_privilege(name, :select) if tables && exists
             # Every virtual column of a read table evaluates its expression

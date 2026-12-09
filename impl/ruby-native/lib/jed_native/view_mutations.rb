@@ -25,7 +25,7 @@ module JedNative
 
     def explain_query(statement)
       inner = statement[:statement]
-      if %i[insert update delete].include?(inner[:kind]) && @views.key?(inner[:table])
+      if %i[insert update delete].include?(inner[:kind]) && plain_view?(inner[:table])
         rewrite_view_mutation(inner, inner[:kind]) do |rewritten|
           super(statement.merge(statement: rewritten))
         end

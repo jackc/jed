@@ -71,7 +71,7 @@ module JedNative
 
     def query_input_columns(query, ctes, outer, analyzer)
       if %i[insert update delete].include?(query[:kind])
-        target = @views[query[:table]]
+        target = plain_view(query[:table])
         columns = target ? view_schema(target) : table_columns(table(query[:table]))
         name = query[:alias] || query[:table]
         result = columns.map { |column| column.merge(table: name) }
@@ -136,8 +136,8 @@ module JedNative
                 when :table
                   if !source[:database] && ctes.key?(source[:name])
                     ctes[source[:name]]
-                  elsif @views[source[:name]]
-                    view_schema(@views[source[:name]])
+                  elsif plain_view(source[:name])
+                    view_schema(plain_view(source[:name]))
                   else
                     introspection_columns(source[:name], source[:database]) || table_columns(table(source[:name]))
                   end

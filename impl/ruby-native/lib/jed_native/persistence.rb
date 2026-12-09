@@ -461,6 +461,16 @@ module JedNative
                        check_option: [nil, :local, :cascaded][view[:check_option] || 0],
                        options: { 'security_barrier' => !!view[:security_barrier], 'security_invoker' => !!view[:security_invoker] } }]
       end
+      # A materialized view's table half carries its rows; the view entry
+      # carries the body and the populated state (materialized-views.md §5).
+      state[:views].each do |view|
+        next unless view[:materialized]
+        half = @tables.fetch(view[:name])
+        @tables[view[:name]] = half.merge(matview: true)
+        schema = half[:columns].map { |column| { name: column[:name], type: column[:type], type_mod: column[:type_mod], collation: column[:collation] } }
+        @views[view[:name]] = @views[view[:name]].merge(materialized: true, populated: !!view[:populated], schema: schema,
+                                                        options: nil, check_option: nil, defaults: {})
+      end
       refresh_primary_indexes
     end
 
@@ -526,7 +536,8 @@ module JedNative
       { name: name, columns: columns, definition: catalog_view_definition(view),
         deps: dependencies.sort_by { |dependency| [dependency[:name].b, dependency[:kind]] },
         check_option: { local: 1, cascaded: 2 }.fetch(view[:check_option], 0), defaults: defaults,
-        security_barrier: !!options['security_barrier'], security_invoker: !!options['security_invoker'] }
+        security_barrier: !!options['security_barrier'], security_invoker: !!options['security_invoker'],
+        materialized: !!view[:materialized], populated: !!(view[:materialized] && view[:populated]) }
     end
   end
 

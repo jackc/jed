@@ -159,7 +159,7 @@ module JedNative
       name = statement[:table]
       raise Error.new('42809', 'cannot analyze system relation') if introspection_relation?(name)
       introspection_scope(statement[:database])
-      return Result.new if @views.key?(name)
+      return Result.new if plain_view?(name)
       stored = table(name)
       names = statement[:columns] || stored[:columns].map { |column| column[:name] }
       raise Error.new('42701', 'column appears more than once') unless names.uniq.length == names.length

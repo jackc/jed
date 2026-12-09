@@ -67,6 +67,11 @@ module JedNative
       kind = @statement[:kind].to_s
       return unless kind.start_with?('create_', 'drop_', 'alter_')
       return if @statement[:kind] == :create_table && @statement[:query]
+      # Bound parameters on CREATE MATERIALIZED VIEW are refused as DDL
+      # parameters; an unbound $N in its body is 42P02 (materialized-views.md §2).
+      if @statement[:kind] == :create_matview && !@engine.instance_variable_get(:@params).empty?
+        raise Error.new('42601', 'DDL does not accept parameters')
+      end
       raise Error.new('42P02', 'schema expressions cannot contain parameters')
     end
 
@@ -249,7 +254,7 @@ module JedNative
         left, right = statement(node[:left], outer, targets), statement(node[:right], outer, targets)
         left.each_with_index.map { |column, i| column.merge(type: common(column[:type], right[i]&.dig(:type)), record_fields: common_record_fields([column[:record_fields], right[i]&.dig(:record_fields)])) }
       when :insert, :update, :delete
-        view = @engine.instance_variable_get(:@views)[node[:table]]
+        view = @engine.send(:plain_view, node[:table])
         table = view ? { name: node[:table], columns: @engine.send(:view_schema, view) } : @engine.table(node[:table])
         scope = @engine.table_columns(table, node[:alias] || node[:table]).map { |column| column.merge(binding_scope: @scope_depth) } + outer
         if node[:kind] == :insert
@@ -333,7 +338,7 @@ module JedNative
       when :table
         if !node[:database] && @ctes.key?(node[:name])
           @ctes[node[:name]]
-        elsif (view = @engine.instance_variable_get(:@views)[node[:name]])
+        elsif (view = @engine.send(:plain_view, node[:name]))
           view[:schema] || statement(view[:query], outer).each_with_index.map { |column, i| column.merge(name: view[:columns]&.[](i) || column[:name]) }
         elsif @engine.respond_to?(:introspection_columns) && (catalog_columns = @engine.introspection_columns(node[:name], node[:database], name))
           catalog_columns

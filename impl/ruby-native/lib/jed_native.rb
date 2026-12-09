@@ -366,3 +366,4 @@ require_relative 'jed_native/virtual_columns'
 module JedNative
   Engine.prepend(VirtualColumns)
 end
+require_relative 'jed_native/materialized_views'

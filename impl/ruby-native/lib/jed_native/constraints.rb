@@ -40,6 +40,7 @@ module JedNative
       raise Error.new('0A000', 'foreign keys to attached databases are not supported') if constraint[:native_database]
       parent_name = constraint[:table] || constraint[:ref_table]
       parent = parent_name == child[:name] ? child : table(parent_name)
+      raise Error.new('42809', "referenced relation \"#{parent_name}\" is not a table") if parent[:matview]
       raise Error.new('42P16', 'foreign key crosses persistence domains') unless !!child[:temporary] == !!parent[:temporary]
       names = constraint[:ref_columns]
       unless names

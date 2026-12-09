@@ -116,6 +116,10 @@ module JedNative
       when :drop_index then drop_index(stmt)
       when :create_view then create_view(stmt)
       when :drop_view then drop_view(stmt)
+      when :create_matview then create_matview(stmt)
+      when :refresh_matview then refresh_matview(stmt)
+      when :drop_matview then drop_matview(stmt)
+      when :alter_matview then alter_matview(stmt)
       when :begin
         raise Error.new('25001', 'already in transaction') if @transaction
         @transaction = snapshot
@@ -987,8 +991,8 @@ module JedNative
         if @ctes.key?(name)
           rel = @ctes[name]
           charge(rel.rows.length)
-        elsif @views.key?(name)
-          rel = select(source[:native_body_query] || @views[name][:query])
+        elsif plain_view?(name)
+          rel = select(source[:native_body_query] || plain_view(name)[:query])
         else
           t = table(name)
           bound_columns = table_columns(t, source[:alias] || name)

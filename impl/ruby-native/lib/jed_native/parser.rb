@@ -212,6 +212,7 @@ module JedNative
         { kind: :analyze, table: name, database: database, columns: at?('(') ? name_list : nil }
       when 'explain' then explain_statement
       when 'reindex' then reindex_statement
+      when 'refresh' then refresh_statement
       else
         syntax('expected SQL statement')
       end
@@ -248,7 +249,7 @@ module JedNative
         expect(')')
       end
       body = statement
-      supported = %i[select set_operation values insert update delete merge].include?(body[:kind]) || body[:kind] == :create_table && body[:query]
+      supported = %i[select set_operation values insert update delete merge create_matview].include?(body[:kind]) || body[:kind] == :create_table && body[:query]
       syntax('EXPLAIN requires a query or data-modifying statement') unless supported
       { kind: :explain, statement: body, **options }
     end
@@ -1141,10 +1142,17 @@ module JedNative
         replace = true
       end
       temporary = accept('temp') || accept('temporary')
-      unsupported('UNLOGGED tables are not supported') if accept('unlogged')
+      if accept('unlogged')
+        unsupported('materialized views cannot be unlogged') if at?('materialized')
+        unsupported('UNLOGGED tables are not supported')
+      end
       unique = accept('unique')
       recursive = accept('recursive')
-      unsupported('materialized views are not supported') if accept('materialized')
+      if at?('materialized')
+        syntax('expected TABLE, INDEX, SEQUENCE, TYPE or VIEW') if replace || temporary || unique || recursive
+        advance
+        return create_materialized_view
+      end
       if accept('table')
         create_table(temporary)
       elsif accept('index')
@@ -1192,6 +1200,40 @@ module JedNative
       else
         syntax('expected TABLE, INDEX, SEQUENCE, TYPE or VIEW')
       end
+    end
+
+    # CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [(cols)] AS query [WITH [NO] DATA]
+    # (materialized-views.md §1).
+    def create_materialized_view
+      expect('view')
+      skip = if_not_exists
+      name, database = qualified_name
+      columns = at?('(') ? name_list : nil
+      syntax('storage parameters are not supported') if at?('with') || at?('using') || at?('tablespace')
+      expect('as')
+      body = at?('with') ? with_statement : query
+      with_data = true
+      if accept('with')
+        with_data = !accept('no')
+        expect('data')
+      end
+      { kind: :create_matview, name: name, database: database, columns: columns, query: body,
+        if_not_exists: skip, with_no_data: !with_data }
+    end
+
+    # REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]
+    def refresh_statement
+      expect('refresh')
+      expect('materialized')
+      expect('view')
+      concurrently = accept('concurrently')
+      name, database = qualified_name
+      with_data = true
+      if accept('with')
+        with_data = !accept('no')
+        expect('data')
+      end
+      { kind: :refresh_matview, name: name, database: database, concurrently: concurrently, with_no_data: !with_data }
     end
 
     def create_table(temporary)
@@ -1523,7 +1565,11 @@ module JedNative
     def drop_statement
       expect('drop')
       object = identifier
-      syntax('expected TABLE, INDEX, VIEW, SEQUENCE or TYPE') unless %w[table index view sequence type].include?(object)
+      if object == 'materialized'
+        expect('view')
+        object = 'matview'
+      end
+      syntax('expected TABLE, INDEX, VIEW, SEQUENCE or TYPE') unless %w[table index view sequence type matview].include?(object)
       skip = if_exists
       targets = separated do
         name, database = qualified_name
@@ -1538,6 +1584,10 @@ module JedNative
     def alter_statement
       expect('alter')
       object = identifier
+      if object == 'materialized'
+        expect('view')
+        object = 'matview'
+      end
       skip = if_exists
       name, database = qualified_name
       result = { kind: "alter_#{object}".to_sym, name: name, table: name, database: database, if_exists: skip }
@@ -1554,6 +1604,9 @@ module JedNative
       if object == 'sequence'
         return result.merge(options: sequence_options)
       end
+      # The other ALTER MATERIALIZED VIEW actions change objects jed does not
+      # have (materialized-views.md §9).
+      unsupported('this ALTER MATERIALIZED VIEW action is not supported') if object == 'matview'
       syntax('expected TABLE, VIEW or SEQUENCE') unless %w[table view].include?(object)
       result[:actions] = separated do
         unsupported('ALTER OWNER and SET SCHEMA are not supported') if at?('owner') || at?('set') && at?('schema', 1)

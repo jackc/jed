@@ -126,7 +126,7 @@ module JedNative
           database = introspection_scope(source[:database])
           count = introspection_rows(name, database).length
           plan_node("Catalog Scan #{name}", "db=#{database}", count, count)
-        elsif (view = @views[name])
+        elsif (view = plain_view(name))
           child = build_query_plan(source[:native_body_query] || view[:query])
           plan_node("Subquery #{source[:alias] || name}", '-', child.rows, child.cost, [child])
         elsif (binding = @ctes[name])

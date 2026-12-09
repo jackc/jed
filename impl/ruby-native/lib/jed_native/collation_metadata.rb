@@ -178,7 +178,7 @@ module JedNative
         label = query_expression_collation(source[:expr][:args].first, outer, ctes, analyzer)
         return columns.map { |column| column.merge(collation: label&.name, collation_label: label) }
       end
-      return columns unless %i[subquery table].include?(source[:kind]) && (source[:kind] == :subquery || ctes.key?(source[:name]) || @views.key?(source[:name]))
+      return columns unless %i[subquery table].include?(source[:kind]) && (source[:kind] == :subquery || ctes.key?(source[:name]) || plain_view?(source[:name]))
       columns.map do |column|
         label = column_collation(column)
         if label
@@ -195,7 +195,7 @@ module JedNative
         columns = query_source_columns(source, @ctes.transform_values(&:columns), @outer.flat_map(&:first), analyzer)
         return decorate_collation_relation(relation, columns)
       end
-      return relation unless @environment && !@environment.collations.empty? && (source[:kind] == :subquery || @ctes.key?(source[:name]) || @views.key?(source[:name]))
+      return relation unless @environment && !@environment.collations.empty? && (source[:kind] == :subquery || @ctes.key?(source[:name]) || plain_view?(source[:name]))
       columns = relation.columns.map do |column|
         label = column_collation(column)
         if label

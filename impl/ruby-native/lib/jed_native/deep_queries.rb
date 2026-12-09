@@ -76,8 +76,8 @@ module JedNative
       return nil if source[:lateral] || source[:native_linear_relation]
       if source[:kind] == :subquery
         source[:query]
-      elsif source[:kind] == :table && !@ctes.key?(source[:name]) && @views.key?(source[:name])
-        source[:native_body_query] || @views[source[:name]][:query]
+      elsif source[:kind] == :table && !@ctes.key?(source[:name]) && plain_view?(source[:name])
+        source[:native_body_query] || plain_view(source[:name])[:query]
       end
     end
 

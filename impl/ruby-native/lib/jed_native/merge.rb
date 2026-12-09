@@ -88,7 +88,7 @@ module JedNative
         columns = statement(cte[:query], outer)
         @ctes[cte[:name]] = columns.each_with_index.map { |column, i| column.merge(name: cte[:columns]&.[](i) || column[:name]) }
       end
-      view = @engine.instance_variable_get(:@views)[node[:table]]
+      view = @engine.send(:plain_view, node[:table])
       table = view ? { name: node[:table], columns: @engine.send(:view_schema, view) } : @engine.table(node[:table])
       label = node[:alias] || node[:table]
       target = @engine.table_columns(table, label).map { |column| column.merge(binding_scope: @scope_depth) }
@@ -201,7 +201,7 @@ module JedNative
           when :insert
             authorize_mutation({ kind: :insert, table: name, alias: node[:alias], columns: merge_insert_names(node, clause),
                                  rows: clause[:values] ? [clause[:values]] : nil, default_values: clause[:default_values] }, ctes, tables, seen_views)
-            view = @views[name]
+            view = plain_view(name)
             names = merge_insert_names(node, clause)
             (view && view[:defaults] || {}).each do |column, expression|
               authorize_node(expression, ctes, false, seen_views) unless names.include?(column)
@@ -218,7 +218,7 @@ module JedNative
     def merge_insert_names(statement, clause)
       return clause[:columns] if clause[:columns]
       return [] if clause[:default_values]
-      view = @views[statement[:table]]
+      view = plain_view(statement[:table])
       columns = view ? view_schema(view) : (@tables[statement[:table]] || table(statement[:table]))[:columns]
       columns.first(clause[:values].length).map { |column| column[:name] }
     end
@@ -229,8 +229,8 @@ module JedNative
     # WHERE chain leads the join condition and filters the not-matched-by-
     # source scan, and the check options apply to every placed row.
     def merge_target_statement(statement)
-      return [statement, nil] unless @views.key?(statement[:table])
-      view = @views[statement[:table]]
+      return [statement, nil] unless plain_view?(statement[:table])
+      view = plain_view(statement[:table])
       top = view_write_plan(view, :delete)
       label = statement[:alias] || statement[:table]
       aliases = { old: 'old', new: 'new' }.merge(statement[:returning_aliases] || {})

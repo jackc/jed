@@ -4,7 +4,7 @@ module JedNative
   module CreateTableAs
     def explain_query(statement)
       inner = statement[:statement]
-      if inner[:kind] == :create_table && inner[:query]
+      if inner[:kind] == :create_table && inner[:query] || inner[:kind] == :create_matview
         view_query_columns(inner[:query])
         if relation_exists?(inner[:name])
           raise Error.new('42P07', 'relation already exists') unless inner[:if_not_exists]

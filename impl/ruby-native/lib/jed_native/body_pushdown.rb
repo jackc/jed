@@ -17,7 +17,7 @@ module JedNative
         source[:query]
       elsif source[:kind] == :table
         binding = @ctes[source[:name]]
-        binding.respond_to?(:query) ? (binding.query if cte_body_pushable?(source[:name])) : @views[source[:name]]&.dig(:query)
+        binding.respond_to?(:query) ? (binding.query if cte_body_pushable?(source[:name])) : plain_view(source[:name])&.dig(:query)
       end
       return [source, terms] unless query && !source[:lateral]
       remaining = []

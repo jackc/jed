@@ -73,10 +73,10 @@ module JedNative
                 end
         kind = node[:kind]
         if kind == :table && !local[node[:name]]
-          require_parsed_view(@views[node[:name]]) if @views[node[:name]]
+          require_parsed_view(plain_view(node[:name])) if plain_view(node[:name])
           @views.each_value { |view| require_parsed_view(view) } if node[:name] == 'jed_columns'
         elsif kind == :insert || kind == :update || kind == :delete
-          if (view = @views[node[:table]])
+          if (view = plain_view(node[:table]))
             require_parsed_view(view)
           elsif (table = @tables[node[:table]])
             require_parsed_write(table, node)

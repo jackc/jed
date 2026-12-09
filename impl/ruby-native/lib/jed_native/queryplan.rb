@@ -204,7 +204,7 @@ module JedNative
         rows = [rows, 200].min unless statement[:all]
         plan_node(operation.capitalize, statement[:all] ? 'all' : 'distinct', rows, left.cost + right.cost, [left, right], :root)
       when :insert, :update, :delete then plan_mutation(statement)
-      when :create_table then build_query_plan(statement[:query])
+      when :create_table, :create_matview then build_query_plan(statement[:query])
       else raise Error.new('42601', 'statement has no query plan')
       end
       @explain_plans[statement.object_id] = node
@@ -243,7 +243,7 @@ module JedNative
       end
       stored = source && @tables[source[:name]]
       if source && !stored
-        raise Error.new('0A000', 'catalog/view EXPLAIN requires relation plan frames') if introspection_relation?(source[:name]) || @views.key?(source[:name]) || @ctes.key?(source[:name])
+        raise Error.new('0A000', 'catalog/view EXPLAIN requires relation plan frames') if introspection_relation?(source[:name]) || plain_view?(source[:name]) || @ctes.key?(source[:name])
         table(source[:name])
       end
       columns = stored ? table_columns(stored, source[:alias] || source[:name]) : []

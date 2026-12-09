@@ -15,6 +15,7 @@ module JedNative
       'jed_sequences' => [['name', 'text'], ['start_value', 'i64'], ['min_value', 'i64'], ['max_value', 'i64'], ['increment_by', 'i64'], ['cycle', 'boolean'], ['cache_size', 'i64'], ['last_value', 'i64'], ['owned_by_table', 'text'], ['owned_by_column', 'text']],
       'jed_types' => [['name', 'text'], ['kind', 'text']],
       'jed_type_fields' => [['type_name', 'text'], ['name', 'text'], ['ordinal', 'i32'], ['type', 'text'], ['not_null', 'boolean']],
+      'jed_matviews' => [['name', 'text'], ['definition', 'text'], ['columns', 'text[]'], ['populated', 'boolean']],
       'jed_views' => [['name', 'text'], ['definition', 'text'], ['columns', 'text[]'], ['check_option', 'text'], ['security_barrier', 'boolean'], ['security_invoker', 'boolean']]
     }.transform_values { |columns| columns.map(&:freeze).freeze }.freeze
 
@@ -43,15 +44,15 @@ module JedNative
       kind = statement[:kind]
       targets = case kind
                 when :insert, :update, :delete, :merge, :create_index then [statement[:table]]
-                when :drop_table, :drop_view, :truncate then statement[:names] || [statement[:name] || statement[:table]]
-                when :alter_table, :alter_view then [statement[:name]]
+                when :drop_table, :drop_view, :drop_matview, :truncate then statement[:names] || [statement[:name] || statement[:table]]
+                when :alter_table, :alter_view, :alter_matview, :refresh_matview then [statement[:name]]
                 else []
                 end
       if (name = targets.find { |target| introspection_relation?(target) })
-        action = %i[drop_table drop_view].include?(kind) ? 'drop' : 'modify'
+        action = %i[drop_table drop_view drop_matview].include?(kind) ? 'drop' : 'modify'
         raise Error.new('42809', "cannot #{action} system relation \"#{name}\"")
       end
-      if %i[create_table create_view create_index create_sequence create_type].include?(kind)
+      if %i[create_table create_view create_matview create_index create_sequence create_type].include?(kind)
         table(statement[:table]) if kind == :create_index
         check_reserved_catalog_name(statement[:name], kind.to_s.delete_prefix('create_'))
         (statement[:constraints] || []).each do |constraint|
@@ -85,7 +86,7 @@ module JedNative
     end
 
     def catalog_views(scope)
-      @views.sort_by { |name, _| name.b }.select { |_, view| !!view[:temporary] == (scope == 'temp') }
+      @views.sort_by { |name, _| name.b }.select { |_, view| !view[:materialized] && !!view[:temporary] == (scope == 'temp') }
     end
 
     def catalog_array(values, type = 'text') = ArrayValue.new(values, element_type: type)
@@ -93,7 +94,11 @@ module JedNative
     def introspection_rows(name, scope)
       tables = catalog_tables(scope)
       case name
-      when 'jed_tables' then tables.map { |table| [table[:name]] }
+      when 'jed_tables' then tables.reject { |table| table[:matview] }.map { |table| [table[:name]] }
+      when 'jed_matviews'
+        scope != 'main' ? [] : @views.select { |_, view| view[:materialized] }.sort_by { |name, _| name.b }.map do |view_name, view|
+          [view_name, catalog_view_definition(view), catalog_array(view_schema(view).map { |column| column[:name] }), !!view[:populated]]
+        end
       when 'jed_columns'
         rows = tables.flat_map do |table|
           primary = table[:constraints].find { |constraint| constraint[:kind] == :primary_key }&.dig(:columns) || []

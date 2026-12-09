@@ -8,7 +8,7 @@ module JedNative
       raise Error.new('42803', 'aggregate in INSERT VALUES') if local_aggregate?(statement[:rows])
       query = statement[:query]
       return super unless query
-      view = @views[statement[:table]]
+      view = plain_view(statement[:table])
       stored = view ? { name: statement[:table], columns: view_schema(view) } : table(statement[:table])
       targets = statement[:columns] || stored[:columns].map { |column| column[:name] }
       indices = mutation_target_indices(stored, targets)
