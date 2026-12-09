@@ -764,6 +764,10 @@ internal final class ExpressionResolver {
             if let l = a.type?.type, let r = b.type?.type, l != r, TypeRules.involvesEnum(l) || TypeRules.involvesEnum(r) {
                 throw JedError("42883", "operator does not exist: \(l.name) \(operation ?? "=") \(r.name)")
             }
+            // Arrays compared with each other keep the comparison rule (42804),
+            // not the unification rule's 42846 (types.md §4).
+            if let operation, ["=", "<>", "!=", "<", ">", "<=", ">="].contains(operation),
+               case .array = a.type?.type, case .array = b.type?.type { try TypeRules.comparable(a.type?.type, b.type?.type) }
             type = TypeDescriptor(try TypeRules.common(a.type?.type, b.type?.type) ?? .scalar(.text))
         }
         if !promoteValues { return (a, b, type) }
