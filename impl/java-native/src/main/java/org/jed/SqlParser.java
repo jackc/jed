@@ -91,8 +91,11 @@ final class SqlParser {
         Extrema { args = List.copyOf(args); }
         Extrema map(java.util.function.Function<Expr, Expr> rewrite) { return new Extrema(kind, args.stream().map(rewrite).toList()); }
     }
-    record TypeName(String name, int precision, int scale, int dimensions, int intervalFields) {
+    /** {@code modifiers} counts the parenthesized type modifiers written (0, 1 or 2), −1 when unknown. */
+    record TypeName(String name, int precision, int scale, int dimensions, int intervalFields, int modifiers) {
+        TypeName(String name, int precision, int scale, int dimensions, int intervalFields) { this(name, precision, scale, dimensions, intervalFields, precision == -1 ? 0 : -1); }
         TypeName(String name, int precision, int scale, int dimensions) { this(name, precision, scale, dimensions, 0); }
+        TypeName withDimensions(int count) { return new TypeName(name, precision, scale, count, intervalFields, modifiers); }
     }
     record Item(Expr expression, String alias) {}
     record Order(Expr expression, boolean descending, Boolean nullsFirst) {}
@@ -1595,6 +1598,21 @@ final class SqlParser {
                 Expr filter = null;
                 if (take("filter")) { expect("("); expect("where"); filter = expression(0); expect(")"); }
                 Call call = new Call(name, args, distinct, star, order, filter, withinGroup);
+                // A typed literal with type modifiers, name(m[, m]) 'text' (PostgreSQL's func_name '(' … ')' Sconst).
+                if (peek().kind() == Lexer.Kind.STRING && !distinct && !star && order.isEmpty() && filter == null && !withinGroup && !args.isEmpty() && args.size() <= 2) {
+                    int[] mods = new int[args.size()]; boolean constants = true;
+                    for (int i = 0; i < args.size(); i++) {
+                        Expr arg = args.get(i); boolean negative = false;
+                        if (arg instanceof Unary unary && unary.op().equals("-")) { negative = true; arg = unary.value(); }
+                        if (arg instanceof Literal literal && literal.kind() == Lexer.Kind.INTEGER) {
+                            try { mods[i] = Integer.parseInt((negative ? "-" : "") + literal.text()); } catch (NumberFormatException e) { throw new SqlException("22003", "type modifier out of range"); }
+                        } else constants = false;
+                    }
+                    if (constants) {
+                        Lexer.Token value = tokens.get(at++);
+                        return new Cast(new Literal(value.kind(), value.text()), new TypeName(name, mods[0], mods.length == 2 ? mods[1] : 0, 0, 0, mods.length));
+                    }
+                }
                 if (take("over")) {
                     if (name.equals("grouping")) throw syntax("GROUPING cannot have OVER");
                     if (take("(")) { WindowSpec spec = windowSpec(); expect(")"); return new Window(call, spec, null); }
@@ -1657,7 +1675,7 @@ final class SqlParser {
         if (name.equals("timetz")) throw new SqlException("0A000", "time with time zone is not supported");
         boolean blankPadded = bare && (name.equals("char") || name.equals("character") || name.equals("nchar"));
         if (blankPadded) name = "bpchar";
-        int precision = -1, scale = -1;
+        int precision = -1, scale = -1, modifiers = 0;
         if (take("(")) {
             precision = typeNumber();
             if (name.equals("bpchar")) {
@@ -1666,7 +1684,7 @@ final class SqlParser {
             }
             if (precision < 0 && List.of("timestamp", "timestamptz", "interval", "time").contains(name)) throw syntax("temporal precision must be non-negative");
             if (precision < 0 && bare && List.of("decimal", "numeric", "dec").contains(name)) throw new SqlException("22023", "NUMERIC precision " + precision + " must be between 1 and 1000");
-            boolean second = take(",");
+            boolean second = take(","); modifiers = second ? 2 : 1;
             if (second && (name.equals("timestamp") || name.equals("timestamptz") || name.equals("interval") || name.equals("time"))) throw syntax("temporal type accepts only one precision modifier");
             scale = second ? typeNumber() : 0;
             expect(")");
@@ -1684,11 +1702,11 @@ final class SqlParser {
             if (with) throw new SqlException("0A000", "time with time zone is not supported");
         }
         if (blankPadded && precision == -1) precision = 1;
-        TypeName result = new TypeName(name, precision, scale, 0);
+        TypeName result = new TypeName(name, precision, scale, 0, 0, modifiers);
         if (name.equals("interval")) result = intervalQualifier(result);
         int dimensions = 0;
         while (take("[")) { if (!is("]")) typeNumber(); expect("]"); dimensions++; }
-        return new TypeName(name, result.precision(), result.scale(), dimensions, result.intervalFields());
+        return new TypeName(name, result.precision(), result.scale(), dimensions, result.intervalFields(), result.modifiers());
     }
     private JsonTable jsonTable() {
         expect("json_table"); expect("("); Expr context = expression(0); expect(","); String path = jsonPathLiteral();
@@ -1816,7 +1834,7 @@ final class SqlParser {
         for (OperatorCatalog.Fact fact : OperatorCatalog.FACTS) {
             if (fact.arity() == 2) values.put(fact.symbol().isEmpty() ? fact.name() : fact.symbol(), fact.precedence());
         }
-        for (String name : List.of("->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@")) values.put(name, values.get("||"));
+        for (String name : List.of("->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@", "<<=", ">>=")) values.put(name, values.get("||"));
         int compare = values.get("=");
         for (String name : List.of("!=", "is", "in", "between", "similar", "!~", "!~*")) values.put(name, compare);
         return Map.copyOf(values);

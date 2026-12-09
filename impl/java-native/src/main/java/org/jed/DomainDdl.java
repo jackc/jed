@@ -283,6 +283,11 @@ final class DomainDdl {
         List<String> names = new ArrayList<>();
         for (SqlParser.Name name : syntax) {
             String n = Engine.name(name);
+            if (HostTypes.current(n) != null) {
+                // A host type belongs to the environment (host-types.md §4): DROP TYPE is 2BP01, DROP DOMAIN 42809.
+                if (domainOnly) throw new SqlException("42809", "\"" + n + "\" is not a domain");
+                throw new SqlException("2BP01", "cannot drop type " + n + " because the environment requires it");
+            }
             SqlType type = snapshot.types().get(n);
             if (type == null) { if (ifExists) continue; throw new SqlException("42704", "type \"" + n + "\" does not exist"); }
             if (domainOnly && type.kind() != SqlType.Kind.DOMAIN) throw new SqlException("42809", "\"" + n + "\" is not a domain");

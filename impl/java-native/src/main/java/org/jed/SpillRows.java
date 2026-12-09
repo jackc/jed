@@ -40,6 +40,7 @@ final class SpillRows {
                 case F32, F64 -> out.writeLong(Double.doubleToRawLongBits(value.asFloat()));
                 case UUID -> { out.writeLong(value.asUuid().high()); out.writeLong(value.asUuid().low()); }
                 case ENUM -> bytes(out, value.asEnum().key());
+                case HOST -> bytes(out, Encoding.value(value));
                 case INTERVAL -> { out.writeInt(value.asInterval().months()); out.writeInt(value.asInterval().days()); out.writeLong(value.asInterval().micros()); }
                 case DATE -> out.writeInt(value.asDate());
                 case TIMESTAMP, TIMESTAMPTZ -> out.writeLong(value.asTimestamp());
@@ -72,6 +73,7 @@ final class SpillRows {
                 case I16, I32, I64 -> SqlValue.ofInteger(type, in.readLong());
                 case F32, F64 -> SqlValue.ofFloat(type, Double.longBitsToDouble(in.readLong()));
                 case UUID -> SqlValue.ofUuid(new SqlUuid(in.readLong(), in.readLong()));
+                case HOST -> { Encoding.Reader reader = new Encoding.Reader(bytes(in)); SqlValue value = Encoding.read(reader, type); reader.end(); yield value; }
                 case ENUM -> { EnumLabels.Label label = type.labels().byKey(bytes(in)); if (label == null) throw new IOException("invalid scratch enum value"); yield SqlValue.ofEnum(type, label); }
                 case INTERVAL -> SqlValue.ofInterval(new SqlInterval(in.readInt(), in.readInt(), in.readLong())).relabel(type);
                 case DATE -> SqlValue.ofDate(in.readInt());
@@ -104,6 +106,7 @@ final class SpillRows {
                     bytes(out, SqlText.encode(type.name())); out.writeInt(type.labels().size());
                     for (EnumLabels.Label label : type.labels().labels) { bytes(out, SqlText.encode(label.text)); bytes(out, label.key()); }
                 }
+                case HOST -> { out.writeInt(type.hostType().serial); out.writeInt(type.hostTypmod()); }
                 case BOOLEAN, I16, I32, I64, F32, F64, BYTEA, UUID, DATE, UNKNOWN, JSON, JSONB, JSONPATH -> { }
                 default -> throw new SqlException("0A000", "scratch codec unavailable for " + type);
             }
@@ -126,6 +129,7 @@ final class SpillRows {
                 }
                 case INTERVAL -> SqlType.interval(in.readInt(), in.readInt());
                 case UUID -> SqlType.UUID; case DATE -> SqlType.DATE;
+                case HOST -> { HostType host = HostType.bySerial(in.readInt()); int typmod = in.readInt(); if (host == null) throw new IOException("invalid scratch host type"); yield SqlType.host(host, typmod); }
                 case ENUM -> {
                     String name = SqlText.decode(bytes(in)); int count = in.readInt(); if (count < 0) throw new IOException("invalid scratch enum");
                     var labels = new ArrayList<EnumLabels.Label>();

@@ -1,6 +1,7 @@
 package org.jed;
 
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -64,9 +65,30 @@ public final class HostType {
     private ClassRule classRule;
     private String error;
     private volatile SqlType type;
+    /** A process-local identity for scratch files (spilled rows name their host types by it). */
+    final int serial = SERIALS.incrementAndGet();
+    private static final java.util.concurrent.atomic.AtomicInteger SERIALS = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.Map<Integer, java.lang.ref.WeakReference<HostType>> BY_SERIAL = new java.util.concurrent.ConcurrentHashMap<>();
+    static HostType bySerial(int serial) { var ref = BY_SERIAL.get(serial); return ref == null ? null : ref.get(); }
+    { BY_SERIAL.put(serial, new java.lang.ref.WeakReference<>(this)); }
+    /** For a placeholder of a file's unavailable entry (host-types.md §9): its recorded identity and why. */
+    TypeDirectory.Identity unavailable;
+    List<TypeDirectory.Pair> unavailablePairs;
+    String unavailableReason;
+    static HostType unavailable(TypeDirectory.Identity identity, List<TypeDirectory.Pair> pairs, String reason) {
+        HostClass c = null;
+        for (var lc : LayoutCatalog.CLASSES) if (lc.code() == identity.classCode()) c = new HostClass(lc.id(), lc.id().equals("bytes") ? identity.width() : switch (lc.id()) { case "int16" -> 2; case "int32" -> 4; case "int64" -> 8; case "bool" -> 1; default -> 0; });
+        HostType t = new HostType(identity.name(), identity.component(), c, null, null, null, null, null, null);
+        t.unavailable = identity; t.unavailablePairs = List.copyOf(pairs); t.unavailableReason = reason; t.registered = true;
+        return t;
+    }
+    /** XX002 for any use of an unavailable type. */
+    void requireAvailable() { if (unavailable != null) throw new SqlException("XX002", "type \"" + name + "\" is not available: " + unavailableReason); }
     // Registration state (set by the builder).
     HostGistOpclass gist;
     boolean registered;
+    /** The registry this type was registered into: its casts reach unification and runtime conversion. */
+    HostRegistry registry;
 
     private HostType(String name, String componentId, HostClass hostClass, BytesInput bi, BytesOutput bo, IntInput ii, IntOutput io, BoolInput bli, BoolOutput blo) {
         this.name = Objects.requireNonNull(name); this.componentId = Objects.requireNonNull(componentId); this.hostClass = hostClass;

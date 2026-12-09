@@ -24,8 +24,10 @@ public final class SqlCasts {
     static SqlValue cast(SqlValue source, SqlType target, CostMeter meter) {
         SqlType from = source.type();
         if (target.kind() == SqlType.Kind.RANGE && !from.equals(target) && from != SqlType.UNKNOWN) throw new SqlException("0A000", "runtime range casts are not supported");
+        if (from.containsHost() || target.containsHost()) { SqlValue converted = HostCasts.convert(source, target, meter); if (converted != null) return converted; }
         if (!allowed(from, target)) throw SqlException.typeMismatch("cannot cast " + from + " to " + target);
         if (source.isNull()) return SqlValue.nullValue(target);
+        if (target.kind() == SqlType.Kind.HOST || from.kind() == SqlType.Kind.HOST) return hostCast(source, target, true);
         if (target == SqlType.JSONPATH) {
             if (from == SqlType.JSONPATH) return source;
             String text = source.asText();
@@ -148,9 +150,35 @@ public final class SqlCasts {
         throw new SqlException("0A000", "cast not yet implemented: " + from + " to " + target);
     }
 
+    /** An I/O cast to or from a host type (host-types.md §5.1), or between two uses of one. */
+    static SqlValue hostCast(SqlValue source, SqlType target, boolean explicit) {
+        SqlType from = source.type();
+        if (source.isNull()) return SqlValue.nullValue(target);
+        if (target.kind() == SqlType.Kind.HOST) {
+            if (from.kind() == SqlType.Kind.HOST) return HostTypes.coerce(source, target, explicit);
+            return HostTypes.input(from.kind() == SqlType.Kind.BPCHAR ? Bpchar.strip(source.asText()) : source.asText(), target, explicit);
+        }
+        String text = HostTypes.output(source);
+        if (target.kind() == SqlType.Kind.BPCHAR) return SqlValue.ofBpcharStored(target, Bpchar.explicit(text, target.maxLength()));
+        if (target.maxLength() >= 0 && SqlText.length(text) > target.maxLength()) text = text.substring(0, text.offsetByCodePoints(0, target.maxLength()));
+        return SqlValue.ofText(target, text);
+    }
+
     /** An assignment cast: a char(n) target (also as a composite field or array element) pads or traps 22001 (bpchar.md §3). */
     static SqlValue assign(SqlValue source, SqlType target, CostMeter meter) {
         if (source.isNull()) return cast(source, target, meter);
+        if ((target.kind() == SqlType.Kind.HOST || source.type().kind() == SqlType.Kind.HOST) && !HostCasts.base(source.type()).equals(HostCasts.base(target))
+            && meter != null && meter.environment() != null) {
+            HostRegistry.Cast registered = HostCasts.find(meter.environment().hosts(), source.type(), target, HostRegistry.CastContext.ASSIGNMENT);
+            if (registered != null) return HostCasts.apply(registered, source, target, false, meter);
+        }
+        if (target.kind() == SqlType.Kind.HOST && (source.type().kind() == SqlType.Kind.HOST || source.type().isString())) return hostCast(source, target, false);
+        if (target.kind() == SqlType.Kind.ARRAY && source.type().kind() == SqlType.Kind.ARRAY && target.element().kind() == SqlType.Kind.HOST && target.element().hostTypmod() >= 0) {
+            SqlArray array = source.asArray();
+            var elements = new java.util.ArrayList<SqlValue>();
+            for (SqlValue element : array.elements()) elements.add(assign(element, target.element(), meter));
+            return SqlValue.ofArray(target, new SqlArray(array.dims(), array.lowerBounds(), elements));
+        }
         if (target.kind() == SqlType.Kind.BPCHAR && source.type().isString())
             return SqlValue.ofBpcharStored(target, Bpchar.assign(source.asText(), target.maxLength(), target));
         if (target.isComposite() && source.type().isComposite() && hasBpchar(target)) {
@@ -185,6 +213,10 @@ public final class SqlCasts {
             if (from.kind() != SqlType.Kind.RECORD || !to.isComposite() || from.fields().size() != to.fields().size()) return false;
             for (int i = 0; i < from.fields().size(); i++) if (!allowed(from.fields().get(i).type(), to.fields().get(i).type())) return false;
             return true;
+        }
+        if (from.kind() == SqlType.Kind.HOST || to.kind() == SqlType.Kind.HOST) {
+            if (from.kind() == SqlType.Kind.HOST && to.kind() == SqlType.Kind.HOST) return from.hostType().equals(to.hostType());
+            return from.isString() || to.isString();
         }
         if (from.kind() == SqlType.Kind.ENUM || to.kind() == SqlType.Kind.ENUM)
             return from.equals(to) || from.kind() == SqlType.Kind.TEXT || to.kind() == SqlType.Kind.TEXT;

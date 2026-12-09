@@ -233,7 +233,8 @@ final class Engine {
     QueryPlan prepare(SqlParser.Statement statement, SqlValue[] args, CostMeter meter) { return prepare(statement, args, meter, args.length); }
     QueryPlan prepare(SqlParser.Statement statement, SqlValue[] args, CostMeter meter, int parameterCount) {
         try (var tracking = org.jed.storage.PendingBytes.tracking(session.maxQueryMemoryBytes() != 0)) {
-            return prepareTracked(statement, args, meter, parameterCount);
+            Environment prior = HostTypes.CURRENT.get(); HostTypes.CURRENT.set(meter.environment());
+            try { return prepareTracked(statement, args, meter, parameterCount); } finally { HostTypes.CURRENT.set(prior); }
         }
     }
     private QueryPlan prepareTracked(SqlParser.Statement statement, SqlValue[] args, CostMeter meter, int parameterCount) {
@@ -1822,7 +1823,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
 
     private Snapshot createType(SqlParser.CreateType command, Snapshot snapshot, QueryEnvironment environment) {
         String name = name(command.name());
-        if (snapshot.types().containsKey(name) || ScalarCatalog.FACTS.stream().anyMatch(f -> f.aliases().contains(name))) throw new SqlException("42710", "type already exists: " + name);
+        if (snapshot.types().containsKey(name) || EnumDdl.builtin(name)) throw new SqlException("42710", "type already exists: " + name);
         List<SqlType.Field> fields = new ArrayList<>();
         ScalarPlan.Resolver resolver = environment.resolver();
         for (SqlParser.Column column : command.fields()) {

@@ -25,7 +25,7 @@ final class TextConcat {
         if (input.type().kind() == SqlType.Kind.TEXT) return input;
         if (input.type().kind() == SqlType.Kind.BPCHAR) return ScalarPlan.stripped(input);
         if (input.type().isComposite() || input.type().kind() == SqlType.Kind.RANGE) throw new SqlException("0A000", "text concatenation of composites or ranges is not supported");
-        return new ScalarPlan.Expression(SqlType.TEXT, meter -> { meter.operation(); return SqlCasts.cast(input.run(meter), SqlType.TEXT, meter); }, input.constant());
+        return new ScalarPlan.Expression(SqlType.TEXT, meter -> { meter.operation(); SqlValue value = input.run(meter); if (value.type().kind() == SqlType.Kind.HOST) return value.isNull() ? SqlValue.nullValue(SqlType.TEXT) : SqlValue.ofText(HostTypes.output(value)); return SqlCasts.cast(value, SqlType.TEXT, meter); }, input.constant());
     }
     private static boolean bare(SqlParser.Expr syntax) { return syntax instanceof SqlParser.Literal || syntax instanceof SqlParser.Parameter; }
 }

@@ -217,7 +217,7 @@ public final class SqlType {
     SqlType withoutModifiers() {
         return switch (kind) {
             case TEXT -> TEXT; case DECIMAL -> DECIMAL; case TIMESTAMP -> TIMESTAMP;
-            case TIMESTAMPTZ -> TIMESTAMPTZ; case INTERVAL -> INTERVAL; case TIME -> TIME; case BPCHAR -> BPCHAR;
+            case TIMESTAMPTZ -> TIMESTAMPTZ; case INTERVAL -> INTERVAL; case TIME -> TIME; case BPCHAR -> BPCHAR; case HOST -> hostBase();
             case ARRAY -> array(element.withoutModifiers()); default -> this;
         };
     }

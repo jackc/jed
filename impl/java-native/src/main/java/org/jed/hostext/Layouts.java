@@ -341,9 +341,7 @@ public final class Layouts {
                 default -> i64(0);
             };
         }));
-        // path_size(jsonpath) is NOT registered: org.jed.HostFunction rejects SqlType.JSONPATH as a
-        // host function argument (0A000), so registering it would fail the whole extension. Its
-        // kernel would be: i64(utf8Length(args.get(0).toString())) — a jsonpath's canonical text.
+        fs.add(new Function("path_size", a("jsonpath"), "i64", args -> i64(utf8Length(args.get(0).toString()))));
         return fs;
     }
 

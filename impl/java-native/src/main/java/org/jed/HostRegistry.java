@@ -51,7 +51,7 @@ final class HostRegistry {
     void registerType(HostType type) {
         type.validate();
         if (types.containsKey(type.name())) throw new SqlException("42710", "type \"" + type.name() + "\" already exists");
-        type.registered = true;
+        type.registered = true; type.registry = this;
         types.put(type.name(), type);
     }
 

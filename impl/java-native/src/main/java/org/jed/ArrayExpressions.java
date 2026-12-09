@@ -78,6 +78,18 @@ final class ArrayExpressions {
         if (syntax.query() != null) throw new SqlException("0A000", "quantified subquery is not connected yet");
         ScalarPlan.Expression subject = resolver.resolve(syntax.subject(), null);
         ScalarPlan.Expression array;
+        if (subject.type().kind() == SqlType.Kind.HOST && !(syntax.array() instanceof SqlParser.Parameter)) {
+            // host-types.md §5.2: a host subject against a host array of another type reconciles through an implicit cast.
+            ScalarPlan.Expression bare = resolver.resolve(syntax.array(), null);
+            if (bare.type().kind() == SqlType.Kind.ARRAY && bare.type().element().kind() == SqlType.Kind.HOST && !HostCasts.base(bare.type().element()).equals(subject.type().hostBase())) {
+                ScalarPlan.Expression[] pair = HostCasts.reconcile(new ScalarPlan.Expression(SqlType.array(subject.type()), null), bare, resolver);
+                if (pair[0].type().equals(bare.type())) {
+                    HostRegistry.Cast cast = HostCasts.find(HostCasts.registry(resolver), subject.type(), bare.type().element(), HostRegistry.CastContext.IMPLICIT);
+                    return quantifiedHost(syntax, HostCasts.call(subject, cast, bare.type().element(), false), bare, resolver);
+                }
+                return quantifiedHost(syntax, subject, pair[1], resolver);
+            }
+        }
         try { array = resolver.resolve(syntax.array(), subject.type() == SqlType.UNKNOWN ? null : SqlType.array(subject.type())); }
         catch (SqlException failure) { if (failure.sqlState().equals("42804")) throw new SqlException("42883", "quantified comparison element types are incompatible"); throw failure; }
         if (syntax.array() instanceof SqlParser.Parameter && subject.type() != SqlType.UNKNOWN && (array.type() == SqlType.UNKNOWN || array.type() == SqlType.TEXT)) {
@@ -91,6 +103,9 @@ final class ArrayExpressions {
         if (!record) subject = resolver.resolve(syntax.subject(), array.type().element());
         try { if (subject.type() != SqlType.UNKNOWN && !(syntax.array() instanceof SqlParser.Parameter)) array = resolver.resolve(syntax.array(), SqlType.array(subject.type())); }
         catch (SqlException failure) { if (failure.sqlState().equals("42804")) throw new SqlException("42883", "quantified comparison element types are incompatible"); throw failure; }
+        return quantifiedHost(syntax, subject, array, resolver);
+    }
+    private static ScalarPlan.Expression quantifiedHost(SqlParser.Quantified syntax, ScalarPlan.Expression subject, ScalarPlan.Expression array, ScalarPlan.Resolver resolver) {
         try { ScalarPlan.compatible(subject.type(), array.type().element()); }
         catch (SqlException failure) { throw new SqlException("42883", "quantified comparison element types are incompatible"); }
         String collationName = CollationDerivation.comparison(subject.collation(), array.collation()).require();

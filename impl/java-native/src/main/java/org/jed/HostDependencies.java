@@ -30,8 +30,12 @@ final class HostDependencies {
         if (syntax == null) return;
         SqlParser.Expr expression = DefaultExpression.unwrap(syntax);
         for (SqlParser.Expr child : DefaultExpression.children(expression)) visit(child, resolver, index, dependencies);
-        if (!(expression instanceof SqlParser.Call call)) return;
-        ScalarPlan.Expression resolved = HostFunctions.resolve(call, resolver);
+        ScalarPlan.Expression resolved;
+        if (expression instanceof SqlParser.Binary binary && HostOperators.registered(binary.op(), resolver)) {
+            // A host operator is a name for its host function (extensibility.md §4.2.2).
+            try { resolved = resolver.resolve(binary, null); } catch (SqlException failure) { return; }
+        } else if (expression instanceof SqlParser.Call call) resolved = HostFunctions.resolve(call, resolver);
+        else return;
         if (resolved == null || !(resolved.eval() instanceof HostFunctions.Call host)) return;
         HostFunction function = host.function;
         if (function.componentId() == null || function.componentId().isEmpty() || index && function.volatility() != HostFunction.Volatility.IMMUTABLE)

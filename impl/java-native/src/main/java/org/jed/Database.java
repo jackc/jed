@@ -445,7 +445,10 @@ public final class Database implements AutoCloseable {
             synchronized (target) {
                 if (target.writer != null || target.snapshotPins != 0 || target.maintenance != 0) throw new SqlException("55006", "database is in use");
                 try {
-                    if (target.file == null) target.committed = target.memory.compactImage();
+                    if (target.file == null) {
+                        Environment prior = TypeDirectory.OPENING.get(); TypeDirectory.OPENING.set(target.environment);
+                        try { target.committed = target.memory.compactImage(); } finally { TypeDirectory.OPENING.set(prior); }
+                    }
                     else { target.file.compact(); target.committed = target.file.snapshot(); }
                 } catch (java.io.IOException failure) { throw Engine.storageError(failure); }
                 // change-notifications.md §2.3: compaction rewrites the file, not its contents; no one reports it.

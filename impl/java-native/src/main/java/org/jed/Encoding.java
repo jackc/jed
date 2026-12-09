@@ -41,6 +41,7 @@ final class Encoding {
             case BOOLEAN -> out.u8(value.asBoolean() ? 1 : 0);
             case UUID -> out.raw(value.asUuid().toBytes());
             case ENUM -> { out.raw(value.asEnum().key()); out.u8(0); }
+            case HOST -> HostTypes.key(out, value, value.type());
             case DATE -> out.signed(value.asDate(), 4);
             case TIMESTAMP, TIMESTAMPTZ -> out.signed(value.asTimestamp(), 8);
             case TIME -> out.signed(value.asTime(), 8);
@@ -147,6 +148,7 @@ final class Encoding {
             case BOOLEAN -> out.u8(value.asBoolean() ? 1 : 0);
             case UUID -> out.raw(value.asUuid().toBytes());
             case ENUM -> { byte[] key = value.asEnum().key(); out.u8(key.length); out.raw(key); }
+            case HOST -> HostTypes.body(out, value, value.type());
             case DATE -> out.signed(value.asDate(), 4);
             case TIMESTAMP, TIMESTAMPTZ -> out.signed(value.asTimestamp(), 8);
             case TIME -> out.signed(value.asTime(), 8);
@@ -179,6 +181,7 @@ final class Encoding {
         try {
             return switch (type.kind()) {
                 case I16, I32, I64 -> SqlValue.ofInteger(type, in.signed(fixedWidth(type)));
+                case HOST -> HostTypes.readBody(in, type);
                 case BOOLEAN -> {
                     int value = in.u8(); if (value > 1) throw corrupt("invalid boolean");
                     yield SqlValue.ofBoolean(value != 0);
@@ -274,10 +277,12 @@ final class Encoding {
             case I32, F32, DATE -> 4;
             case I64, F64, TIMESTAMP, TIMESTAMPTZ, TIME -> 8;
             case UUID, INTERVAL -> 16;
+            case HOST -> HostTypes.fixedWidth(type);
             case DECIMAL -> type.precision() < 0 || type.precision() > 38 ? 0 : type.precision() <= 4 ? 2 : type.precision() <= 9 ? 4 : type.precision() <= 18 ? 8 : 16;
             default -> 0;
         };
     }
+    static void terminatedBytes(Sink out, byte[] bytes) { terminated(out, bytes); }
     private static void terminated(Sink out, byte[] bytes) {
         for (byte value : bytes) { out.u8(value); if (value == 0) out.u8(255); }
         out.u8(0); out.u8(1);

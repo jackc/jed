@@ -55,7 +55,7 @@ public final class HostFunction {
     public boolean batched() { return batched; }
     BatchKernel kernel() { return kernel; }
     private static void scalarType(SqlType type) {
-        if (type == null || type == SqlType.UNKNOWN || type == SqlType.JSONPATH || type.kind() == SqlType.Kind.ARRAY || type.kind() == SqlType.Kind.RANGE || type.isComposite()) throw new SqlException("0A000", "host functions require scalar argument and result types");
+        if (type == null || type == SqlType.UNKNOWN || type.kind() == SqlType.Kind.ARRAY || type.kind() == SqlType.Kind.RANGE || type.isComposite()) throw new SqlException("0A000", "host functions require scalar argument and result types");
         if (type.kind() == SqlType.Kind.HOST) { if (type.hostTypmod() >= 0) throw new SqlException("0A000", "host function signatures do not carry type modifiers"); return; }
         SqlType bare = SqlType.named(type.kind().name().toLowerCase(java.util.Locale.ROOT));
         if (!bare.equals(type)) throw new SqlException("0A000", "host function signatures do not carry type modifiers");

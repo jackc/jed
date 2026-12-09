@@ -18,7 +18,7 @@ final class Corpus {
     private static final Pattern DIRECTIVE = Pattern.compile("^#\\s*([a-z_-]+):\\s*(.*)$");
     private static final Set<String> KNOWN = Set.of(
         "requires", "cost", "types", "names", "max_cost", "lifetime_max_cost", "params", "fixture", "skip", "format",
-        "load-collation", "load-timezone", "upgrade-collations", "timezone", "attach", "max_scalar_bytes",
+        "load-collation", "load-timezone", "load-extension", "upgrade-collations", "timezone", "attach", "max_scalar_bytes",
         "max_query_memory_bytes", "max_sql_length", "max_storage_bytes", "max_temp_storage_bytes",
         "default_privileges", "grant", "revoke", "allow_ddl", "allow_temp_ddl", "work_mem", "set", "seed", "clock", "clock_advance");
     private static String resultType(SqlType type) {
@@ -65,7 +65,7 @@ final class Corpus {
                 var match = DIRECTIVE.matcher(line);
                 if (match.matches()) {
                     String key = match.group(1), value = match.group(2);
-                    if (key.equals("load-timezone") || key.equals("load-collation") || key.equals("fixture") || key.equals("attach")) { i++; continue; }
+                    if (key.equals("load-extension") || key.equals("load-timezone") || key.equals("load-collation") || key.equals("fixture") || key.equals("attach")) { i++; continue; }
                     if (key.equals("skip")) {
                         if (!value.matches("(?:memory|disk|encrypted)(?:\\s.*)?")) fail("unsupported skip mode " + value);
                         if (!records.isEmpty() || !pending.isEmpty()) fail("skip must be file-level before records");
@@ -135,11 +135,12 @@ final class Corpus {
             return -1;
         }
         List<Record> records = concurrency ? List.of() : parse(file);
-        List<String> zones = new ArrayList<>(), collations = new ArrayList<>(), attachments = new ArrayList<>();
+        List<String> zones = new ArrayList<>(), collations = new ArrayList<>(), attachments = new ArrayList<>(), extensions = new ArrayList<>();
         for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
             var directive = DIRECTIVE.matcher(line.trim());
             if (directive.matches() && directive.group(1).equals("attach")) attachments.add(directive.group(2).trim());
             if (directive.matches() && directive.group(1).equals("load-timezone")) zones.add(directive.group(2));
+            if (directive.matches() && directive.group(1).equals("load-extension")) extensions.add(directive.group(2).trim());
             if (directive.matches() && directive.group(1).equals("load-collation")) collations.add(directive.group(2).split("=", 2)[0].trim());
         }
         Environment environment = Environment.empty();
@@ -154,6 +155,7 @@ final class Corpus {
             for (String collation : collations) environment.collation(collation);
             for (String zone : zones) environment.zone(zone);
         }
+        environment = extensions(environment, extensions);
         Inputs inputs = new Inputs();
         if (encrypted) inputs.oracle = EncryptedCorpusOracle.load(file);
         environment = environment.toBuilder().clockSource(() -> inputs.clock.getAsLong()).randomSource(bytes -> inputs.random.accept(bytes)).build();
@@ -203,6 +205,17 @@ final class Corpus {
         if (inputs.oracle != null) inputs.oracle.finish();
         System.out.println("PASS " + file + " (" + (encrypted ? "encrypted, independent cost/EXPLAIN checked" : mode) + "): " + records.size() + " records");
         return records.size();
+    }
+    /** The example host extensions a file loads (conformance.md `# load-extension: <name>`). */
+    static Environment extensions(Environment environment, List<String> names) {
+        if (names.isEmpty()) return environment;
+        Environment.Builder builder = environment.toBuilder();
+        for (String name : names) switch (name) {
+            case "inet" -> org.jed.hostext.Inet.register(builder);
+            case "layouts" -> org.jed.hostext.Layouts.register(builder);
+            default -> fail("unknown extension " + name);
+        }
+        return builder.build();
     }
     private static void attach(Database database, List<String> names) {
         for (String name : names) database.attach(name, AttachSource.memory(), false);

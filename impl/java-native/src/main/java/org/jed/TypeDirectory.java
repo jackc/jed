@@ -54,8 +54,12 @@ final class TypeDirectory {
     }
 
     /** The directory name of a scalar type: a preloaded type's scalars.toml id. */
+    /** The environment a file is being opened under: its host registry resolves the directory (host-types.md §9). */
+    static final ThreadLocal<Environment> OPENING = new ThreadLocal<>();
+
     static String name(SqlType type) {
         return switch (type.kind()) {
+            case HOST -> type.hostType().name();
             case ARRAY, COMPOSITE, RANGE, RECORD, UNKNOWN -> throw new IllegalArgumentException("not a scalar type: " + type);
             default -> type.kind().name().toLowerCase(Locale.ROOT);
         };
@@ -64,14 +68,24 @@ final class TypeDirectory {
         return switch (type.kind()) { case ARRAY, COMPOSITE, RANGE, RECORD, UNKNOWN -> false; default -> true; };
     }
     static Identity identity(SqlType type) {
+        if (type.kind() == SqlType.Kind.HOST) return hostIdentity(type.hostType());
         LayoutCatalog.Preloaded p = preloaded(name(type));
         if (p == null) throw new IllegalStateException("a scalar type with no preloaded entry: " + type);
         return preloadedIdentity(p);
     }
 
+    /** A host type's directory identity: its component, version, registered class and kind/GiST flags. */
+    static Identity hostIdentity(HostType host) {
+        if (host.unavailable != null) return host.unavailable;
+        HostType.HostClass c = host.hostClass();
+        int flags = switch (host.comparison()) { case CLASS -> KIND_CLASS; case CUSTOM_KEY -> KIND_CUSTOM; case NONE -> KIND_NONE; } | (host.hasGist() ? FLAG_OWN_GIST : 0);
+        return new Identity(host.name(), host.componentId(), host.version(), c.code(), c.isBytes() ? c.width() : 0, flags);
+    }
+
     /** The reference typmod of a preloaded type's use (format.md *Type reference*, "Typmods"): −1 for none. */
     static int typmod(SqlType type) {
         return switch (type.kind()) {
+            case HOST -> type.hostTypmod();
             case TEXT, BPCHAR -> type.maxLength() > 0 ? type.maxLength() : -1;
             case TIME -> type.precision() < 0 ? -1 : type.precision();
             case DECIMAL -> type.precision() < 0 ? -1 : type.precision() << 16 | (type.scale() & 0xFFFF);
@@ -148,6 +162,16 @@ final class TypeDirectory {
             switch (type.kind()) {
                 case ARRAY, RANGE -> collect(type.element());
                 case COMPOSITE, RECORD, UNKNOWN, ENUM, DOMAIN -> { }
+                case HOST -> {
+                    use(identity(type));
+                    HostType host = type.hostType(); int typmod = type.hostTypmod();
+                    if (typmod >= 0 && host.unavailable == null) {
+                        HostType.HostClass use = host.useClass(typmod), registered = host.hostClass();
+                        if (!use.equals(registered)) pairs.computeIfAbsent(host.name(), ignored -> new TreeMap<>()).put(typmod, new Pair(typmod, use.code(), use.isBytes() ? use.width() : 0));
+                    } else if (typmod >= 0 && host.unavailablePairs != null) {
+                        for (Pair pair : host.unavailablePairs) if (pair.typmod() == typmod) pairs.computeIfAbsent(host.name(), ignored -> new TreeMap<>()).put(typmod, pair);
+                    }
+                }
                 default -> use(identity(type));
             }
         }
@@ -214,6 +238,8 @@ final class TypeDirectory {
         final Identity identity; final List<Pair> pairs;
         final Set<Integer> typmods = new HashSet<>();
         boolean used;
+        /** The registered host type this entry resolves to, or a placeholder carrying why it is unavailable. */
+        HostType host;
         Slot(Identity identity, List<Pair> pairs) { this.identity = identity; this.pairs = pairs; }
     }
 
@@ -244,6 +270,7 @@ final class TypeDirectory {
         /** A scalar reference (its code 26 already read): the type and typmod a column, field or element declares. */
         SqlType scalar(Encoding.Reader in) {
             Ref ref = ref(in);
+            if (ref.slot().host != null) return hostUse(ref.slot(), ref.typmod());
             return unpack(ref.slot().identity.name(), ref.typmod());
         }
         /** A range's element reference (its code 26 already read): one of the six range subtypes, no typmod. */
@@ -261,6 +288,7 @@ final class TypeDirectory {
             if (in.u8() != SCALAR) throw corrupt("invalid host-dep type reference");
             Ref ref = ref(in);
             if (ref.typmod() != -1) throw corrupt("a type modifier in a function signature");
+            if (ref.slot().host != null) return ref.slot().host.type();
             return unpack(ref.slot().identity.name(), -1);
         }
         /** Once every reference is read: an entry or a pair no reference uses is XX001. */
@@ -340,7 +368,35 @@ final class TypeDirectory {
             if (!layoutClass(id.classCode()).host()) throw new SqlException("XX002", "type \"" + id.name() + "\" is not available: " + reason);
             throw unsupported("an unavailable type (" + id.name() + ": " + reason + ")");
         }
-        throw unsupported("host types");
+        Environment environment = OPENING.get();
+        HostType host = environment == null ? null : environment.hostType(id.name());
+        String reason = null;
+        if (host == null) reason = "it is not registered";
+        else if (!host.componentId().equals(id.component()) || host.version() != id.version()) reason = "it is registered with a different component or version";
+        else if (!hostIdentity(host).equals(id)) reason = "it is registered with a different layout";
+        else for (Pair pair : slot.pairs) {
+            HostType.HostClass expected;
+            try { expected = host.hasTypmod() ? host.useClass(pair.typmod()) : null; } catch (SqlException failure) { expected = null; }
+            if (expected == null || expected.code() != pair.classCode() || (expected.isBytes() ? expected.width() : 0) != pair.width()) { reason = "it is registered with a different layout"; break; }
+        }
+        slot.host = reason == null ? host : HostType.unavailable(id, slot.pairs, reason);
+    }
+    /** A host reference's use: unavailable when the recorded typmod's class is not the one the registration gives. */
+    private static SqlType hostUse(Slot slot, int typmod) {
+        HostType host = slot.host;
+        if (host.unavailable == null && typmod >= 0) {
+            String reason = null;
+            if (!host.hasTypmod()) reason = "the database was written with a type modifier, but the registered type takes none";
+            else {
+                Pair recorded = null; for (Pair p : slot.pairs) if (p.typmod() == typmod) recorded = p;
+                HostType.HostClass expected;
+                try { expected = host.useClass(typmod); } catch (SqlException failure) { expected = null; }
+                int code = recorded == null ? slot.identity.classCode() : recorded.classCode(), width = recorded == null ? slot.identity.width() : recorded.width();
+                if (expected == null || expected.code() != code || (expected.isBytes() ? expected.width() : 0) != width) reason = "it is registered with a different layout";
+            }
+            if (reason != null) slot.host = host = HostType.unavailable(slot.identity, slot.pairs, reason);
+        }
+        return SqlType.host(host, typmod);
     }
 
     private static String text(byte[] bytes) {

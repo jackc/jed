@@ -1,5 +1,6 @@
 package org.jed;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /** Host operators: overloads of the built-in binary symbols (extensibility.md §4.2.2, host-types.md §6). */
@@ -11,5 +12,56 @@ final class HostOperators {
         if (List.of("+", "-", "*", "/", "%").contains(symbol) && left.isNumeric() && right.isNumeric()) return true;
         if (symbol.equals("||") && (left.isString() || right.isString())) return true;
         return false;
+    }
+
+    static boolean registered(String symbol, ScalarPlan.Resolver resolver) {
+        HostRegistry registry = HostCasts.registry(resolver);
+        if (registry == null) return false;
+        for (HostRegistry.Operator o : registry.operators) if (o.symbol().equals(symbol)) return true;
+        return false;
+    }
+
+    /** Step 2 of host-operator resolution: the host operators of the symbol matched like host functions; null when none match. */
+    static ScalarPlan.Expression resolve(SqlParser.Binary syntax, ScalarPlan.Resolver resolver) {
+        HostRegistry registry = HostCasts.registry(resolver);
+        if (registry == null) return null;
+        List<SqlParser.Expr> syntaxes = List.of(syntax.left(), syntax.right());
+        boolean[] unknown = new boolean[2];
+        List<ScalarPlan.Expression> operands = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            unknown[i] = HostFunctions.unknownArgument(syntaxes.get(i)) || syntaxes.get(i) instanceof SqlParser.Parameter || isNull(syntaxes.get(i));
+            operands.add(unknown[i] ? null : resolver.resolve(syntaxes.get(i), null));
+        }
+        int best = Integer.MAX_VALUE; List<HostRegistry.Operator> tied = new ArrayList<>();
+        for (HostRegistry.Operator candidate : registry.operators) {
+            if (!candidate.symbol().equals(syntax.op())) continue;
+            int score = 0;
+            for (int i = 0; i < 2; i++) {
+                SqlType slot = i == 0 ? candidate.left() : candidate.right();
+                int cost = unknown[i] ? 0 : HostFunctions.conversion(operands.get(i).type(), slot, HostFunctions.origin(syntaxes.get(i)), registry);
+                if (cost == Integer.MAX_VALUE) { score = cost; break; }
+                score += cost;
+            }
+            if (score == Integer.MAX_VALUE) continue;
+            if (score < best) { best = score; tied.clear(); }
+            if (score == best) tied.add(candidate);
+        }
+        if (tied.isEmpty()) return null;
+        if (tied.size() > 1) tied = HostFunctions.narrow(tied, unknown, (o, i) -> i == 0 ? o.left() : o.right());
+        if (tied.size() != 1) throw new SqlException("42725", "operator is not unique: " + syntax.op());
+        HostRegistry.Operator selected = tied.getFirst();
+        for (int i = 0; i < 2; i++) {
+            SqlType slot = i == 0 ? selected.left() : selected.right();
+            if (unknown[i]) { operands.set(i, resolver.resolve(syntaxes.get(i), slot)); continue; }
+            SqlType from = operands.get(i).type();
+            if (!HostCasts.base(from).equals(HostCasts.base(slot))) {
+                HostRegistry.Cast cast = HostCasts.find(registry, from, slot, HostRegistry.CastContext.IMPLICIT);
+                if (cast != null) operands.set(i, HostCasts.call(operands.get(i), cast, slot, false));
+            }
+        }
+        return new ScalarPlan.Expression(selected.function().result(), new HostFunctions.Call(selected.function(), operands));
+    }
+    private static boolean isNull(SqlParser.Expr expr) {
+        return expr instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null");
     }
 }

@@ -184,6 +184,8 @@ final class QueryEnvironment implements AutoCloseable {
     void domainDepth(int delta) { shared.domainDepth += delta; }
     CostMeter meter() { return shared.meter; }
     void meter(CostMeter meter) { shared.meter = meter; }
+    /** A registered host type by name (host-types.md §2: after the built-ins, before the database's own types), or null. */
+    HostType hostType(String name) { return shared.meter == null || shared.meter.environment() == null ? null : shared.meter.environment().hostType(name); }
     boolean estimateCapture() { return shared.estimateCapture; }
     void estimateCapture(boolean value) { shared.estimateCapture = value; }
     boolean explainProbe() { return shared.explainProbe; }
@@ -289,7 +291,13 @@ final class QueryEnvironment implements AutoCloseable {
         if (plan != null && plan.types().size() != 1) { plan.close(); throw new SqlException("42601", "IN subquery must have one column"); }
         SqlType element = init == null ? plan.types().getFirst() : init.type;
         ScalarPlan.Expression subject = scope.resolve(rowWidth >= 0 ? CompositeExpressions.comparisonNulls(syntax.subject(), element) : syntax.subject(), rowWidth >= 0 ? null : element);
-        ScalarPlan.compatible(subject.type(), element);
+        HostRegistry.Cast rowCast = null;
+        if (subject.type().containsHost() || element.containsHost()) {
+            HostCasts.Rows reconciled = HostCasts.rows(subject, element, scope); subject = reconciled.subject(); rowCast = reconciled.rowCast();
+        }
+        ScalarPlan.compatible(subject.type(), rowCast == null ? element : HostCasts.base(subject.type()));
+        final HostRegistry.Cast converting = rowCast;
+        final ScalarPlan.Expression probe = subject;
         CollationDerivation.comparison(subject.collation(), init == null ? plan.collations().getFirst().asColumn() : init.collation).require();
         if (init != null || !estimateOnly && !runtimeBody && !child.correlated) {
             if (init == null) {
@@ -301,7 +309,7 @@ final class QueryEnvironment implements AutoCloseable {
             Init folded = init;
             return new ScalarPlan.Expression(SqlType.BOOLEAN, meter -> {
                 folded.evaluate(meter);
-                return member(folded.rows, subject, syntax.negated(), false, meter);
+                return member(folded.rows, probe, syntax.negated(), false, meter, converting);
             });
         }
         if (shared.explainProbe || shared.estimateCapture) { shared.dynamicEstimates.put(syntax, plan.explain(false).cost()); if (!child.correlated) shared.dynamicOnce.put(syntax, Boolean.TRUE); }
@@ -309,7 +317,7 @@ final class QueryEnvironment implements AutoCloseable {
         return new ScalarPlan.Expression(SqlType.BOOLEAN, meter -> {
             meter.operation();
             try (QueryPlan execution = packed(planner.resolve(syntax.query(), child(scope)), rowWidth); RowSpool rows = collect(execution, meter)) {
-                return member(rows, subject, syntax.negated(), true, meter);
+                return member(rows, probe, syntax.negated(), true, meter, converting);
             }
         });
     }
@@ -321,10 +329,16 @@ final class QueryEnvironment implements AutoCloseable {
         if (plan != null && plan.types().size() != 1) { plan.close(); throw new SqlException("42601", "quantified subquery must have one column"); }
         SqlType element = init == null ? plan.types().getFirst() : init.type;
         ScalarPlan.Expression subject;
-        try { subject = scope.resolve(rowWidth >= 0 ? CompositeExpressions.comparisonNulls(syntax.subject(), element) : syntax.subject(), rowWidth >= 0 ? null : element); ScalarPlan.compatible(subject.type(), element); }
+        HostRegistry.Cast rowCast = null;
+        try {
+            subject = scope.resolve(rowWidth >= 0 ? CompositeExpressions.comparisonNulls(syntax.subject(), element) : syntax.subject(), rowWidth >= 0 ? null : element);
+            if (subject.type().containsHost() || element.containsHost()) { HostCasts.Rows reconciled = HostCasts.rows(subject, element, scope); subject = reconciled.subject(); rowCast = reconciled.rowCast(); }
+            ScalarPlan.compatible(subject.type(), rowCast == null ? element : HostCasts.base(subject.type()));
+        }
         catch (SqlException error) { if (plan != null) plan.close(); if (error.sqlState().equals("42804")) throw new SqlException("42883", "quantified comparison element types are incompatible"); throw error; }
         String collationName = CollationDerivation.comparison(subject.collation(), init == null ? plan.collations().getFirst().asColumn() : init.collation).require();
         Collation collation = meter().environment().collation(collationName);
+        final HostRegistry.Cast converting = rowCast; final ScalarPlan.Expression probe = subject;
         if (init != null || !estimateOnly && !runtimeBody && !child.correlated) {
             if (init == null) {
                 init = new Init(plan, () -> packed(planner.resolve(syntax.query(), child(scope)), rowWidth), shared.ran, false, element, true);
@@ -335,24 +349,25 @@ final class QueryEnvironment implements AutoCloseable {
             Init folded = init;
             return new ScalarPlan.Expression(SqlType.BOOLEAN, meter -> {
                 folded.evaluate(meter); meter.operation();
-                return quantify(folded.rows, subject.run(meter), syntax, meter, collation);
+                return quantify(folded.rows, probe.run(meter), syntax, meter, collation, converting);
             });
         }
         if (shared.explainProbe || shared.estimateCapture) { shared.dynamicEstimates.put(syntax, plan.explain(false).cost()); if (!child.correlated) shared.dynamicOnce.put(syntax, Boolean.TRUE); }
         plan.close();
         return new ScalarPlan.Expression(SqlType.BOOLEAN, meter -> {
-            meter.operation(); SqlValue left = subject.run(meter);
+            meter.operation(); SqlValue left = probe.run(meter);
             try (QueryPlan execution = packed(planner.resolve(syntax.query(), child(scope)), rowWidth); RowSpool rows = collect(execution, meter)) {
-                return quantify(rows, left, syntax, meter, collation);
+                return quantify(rows, left, syntax, meter, collation, converting);
             }
         });
     }
-    private static SqlValue quantify(RowSpool rows, SqlValue left, SqlParser.Quantified syntax, CostMeter meter, Collation collation) {
+    private static SqlValue quantify(RowSpool rows, SqlValue left, SqlParser.Quantified syntax, CostMeter meter, Collation collation, HostRegistry.Cast convert) {
         boolean all = syntax.quantifier().equals("all"), unknown = false;
         try (RowSpool.Cursor cursor = rows.cursor()) {
             List<SqlValue> row;
             while ((row = cursor.next()) != null) {
                 meter.operation(); SqlValue right = row.getFirst();
+                if (convert != null && !right.isNull()) right = HostCasts.apply(convert, right, HostCasts.base(left.type()), false, meter);
                 if (left.isNull() || right.isNull()) { unknown = true; continue; }
                 if (left.type().kind() == SqlType.Kind.RECORD) {
                     SqlValue result = CompositeValues.sqlCompare(syntax.operator(), left, right, meter);
@@ -372,7 +387,8 @@ final class QueryEnvironment implements AutoCloseable {
         try { Row row; while ((row = plan.next(meter)) != null) rows.append(row.values()); return rows; }
         catch (RuntimeException | Error failure) { rows.close(); throw failure; }
     }
-    private static SqlValue member(RowSpool rows, ScalarPlan.Expression subject, boolean negated, boolean correlated, CostMeter meter) {
+    private static SqlValue member(RowSpool rows, ScalarPlan.Expression subject, boolean negated, boolean correlated, CostMeter meter) { return member(rows, subject, negated, correlated, meter, null); }
+    private static SqlValue member(RowSpool rows, ScalarPlan.Expression subject, boolean negated, boolean correlated, CostMeter meter, HostRegistry.Cast convert) {
         if (!correlated) meter.operation();
         SqlValue left = subject.run(meter);
         boolean unknown = false, match = false;
@@ -380,6 +396,7 @@ final class QueryEnvironment implements AutoCloseable {
             List<SqlValue> row;
             while ((row = cursor.next()) != null) {
                 meter.operation(); SqlValue right = row.getFirst();
+                if (convert != null && !right.isNull()) right = HostCasts.apply(convert, right, HostCasts.base(left.type()), false, meter);
                 if (left.isNull() || right.isNull()) unknown = true;
                 else if (left.type().kind() == SqlType.Kind.RECORD) {
                     SqlValue equal = CompositeValues.sqlCompare("=", left, right, meter);

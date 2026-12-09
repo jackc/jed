@@ -12,16 +12,34 @@ final class HostFunctions {
         if (syntax.distinct() || syntax.star() || syntax.filter() != null || !syntax.order().isEmpty()) return null;
         var arguments = new ArrayList<ScalarPlan.Expression>();
         for (SqlParser.Expr arg : syntax.args()) { if (arg instanceof SqlParser.NamedArgument) return null; arguments.add(resolver.resolve(arg, null)); }
-        HostFunction selected = null; int best = Integer.MAX_VALUE; boolean ambiguous = false;
+        HostRegistry registry = HostCasts.registry(resolver);
+        boolean[] unknown = new boolean[arguments.size()];
+        for (int i = 0; i < arguments.size(); i++) unknown[i] = unknownArgument(syntax.args().get(i));
+        int best = Integer.MAX_VALUE; List<HostFunction> tied = new ArrayList<>();
         for (HostFunction candidate : resolver.hostFunctions()) {
             if (!candidate.name().equals(syntax.name()) || candidate.arguments().size() != arguments.size()) continue;
             int score = 0;
-            for (int i = 0; i < arguments.size(); i++) { int cost = conversion(arguments.get(i).type(), candidate.arguments().get(i), origin(syntax.args().get(i))); if (cost == Integer.MAX_VALUE) { score = cost; break; } score += cost; }
-            if (score < best) { best = score; selected = candidate; ambiguous = false; }
-            else if (score == best && score != Integer.MAX_VALUE) ambiguous = true;
+            for (int i = 0; i < arguments.size(); i++) {
+                SqlType slot = candidate.arguments().get(i);
+                int cost = unknown[i] && slot.kind() == SqlType.Kind.HOST ? 0 : conversion(arguments.get(i).type(), slot, origin(syntax.args().get(i)), registry);
+                if (cost == Integer.MAX_VALUE) { score = cost; break; } score += cost;
+            }
+            if (score == Integer.MAX_VALUE) continue;
+            if (score < best) { best = score; tied.clear(); }
+            if (score == best) tied.add(candidate);
         }
-        if (selected == null || builtinScore(syntax, arguments) <= best) return null;
-        if (ambiguous) throw new SqlException("42725", "ambiguous host function: " + syntax.name());
+        if (tied.isEmpty() || builtinScore(syntax, arguments) <= best) return null;
+        if (tied.size() > 1) tied = narrow(tied, unknown);
+        if (tied.size() != 1) throw new SqlException("42725", "ambiguous host function: " + syntax.name());
+        HostFunction selected = tied.getFirst();
+        for (int i = 0; i < arguments.size(); i++) {
+            SqlType slot = selected.arguments().get(i), from = arguments.get(i).type();
+            if (slot.kind() == SqlType.Kind.HOST && unknown[i]) arguments.set(i, resolver.resolve(syntax.args().get(i), slot));
+            else if (!HostCasts.base(from).equals(HostCasts.base(slot)) && (from.kind() == SqlType.Kind.HOST || slot.kind() == SqlType.Kind.HOST)) {
+                HostRegistry.Cast cast = HostCasts.find(registry, from, slot, HostRegistry.CastContext.IMPLICIT);
+                if (cast != null) arguments.set(i, HostCasts.call(arguments.get(i), cast, slot, false));
+            }
+        }
         for (int i = 0; i < arguments.size(); i++) {
             SqlParser.Literal literal = DefaultExpression.literal(syntax.args().get(i));
             if (literal != null && literal.kind() == Lexer.Kind.INTEGER && selected.arguments().get(i).isInteger()) SqlValue.ofInteger(selected.arguments().get(i), ScalarPlan.integer(literal.text()));
@@ -85,14 +103,58 @@ final class HostFunctions {
         }
         return best;
     }
-    private static int conversion(SqlType from, SqlType to, String origin) {
+    /** A bare string literal or NULL argument: PostgreSQL's unknown type (functions.md section 9.1). */
+    static boolean unknownArgument(SqlParser.Expr syntax) {
+        return syntax instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING;
+    }
+    /** PostgreSQL's func_select_candidate narrowing over categories at each unknown position (host-types.md section 6.2). */
+    static <T> List<T> narrow(List<T> candidates, boolean[] unknown, java.util.function.BiFunction<T, Integer, SqlType> slot) {
+        List<T> remaining = new ArrayList<>(candidates);
+        for (int i = 0; i < unknown.length; i++) {
+            if (!unknown[i]) continue;
+            final int at = i;
+            java.util.Set<Character> categories = new java.util.TreeSet<>();
+            for (T c : remaining) categories.add(category(slot.apply(c, at)));
+            char chosen;
+            if (categories.contains('S')) chosen = 'S';
+            else if (categories.size() == 1) chosen = categories.iterator().next();
+            else return List.of();
+            remaining.removeIf(c -> category(slot.apply(c, at)) != chosen);
+            if (remaining.stream().anyMatch(c -> preferred(slot.apply(c, at)))) remaining.removeIf(c -> !preferred(slot.apply(c, at)));
+        }
+        return remaining;
+    }
+    private static List<HostFunction> narrow(List<HostFunction> candidates, boolean[] unknown) { return narrow(candidates, unknown, (f, i) -> f.arguments().get(i)); }
+    static char category(SqlType type) {
+        if (type.kind() == SqlType.Kind.HOST) return type.hostType().category();
+        if (type.kind() == SqlType.Kind.ARRAY) return 'A';
+        if (type.kind() == SqlType.Kind.RANGE) return 'R';
+        if (type.isComposite()) return 'C';
+        if (type.kind() == SqlType.Kind.ENUM) return 'E';
+        if (!TypeDirectory.scalar(type) || type.kind() == SqlType.Kind.DOMAIN) return 'U';
+        String name = TypeDirectory.name(type);
+        for (ScalarCatalog.Fact f : ScalarCatalog.FACTS) if (f.id().equals(name)) return f.category().charAt(0);
+        return 'U';
+    }
+    static boolean preferred(SqlType type) {
+        if (type.kind() == SqlType.Kind.HOST) return type.hostType().isPreferred();
+        if (!TypeDirectory.scalar(type) || type.kind() == SqlType.Kind.ENUM || type.kind() == SqlType.Kind.DOMAIN) return false;
+        String name = TypeDirectory.name(type);
+        for (ScalarCatalog.Fact f : ScalarCatalog.FACTS) if (f.id().equals(name)) return f.preferred();
+        return false;
+    }
+    static int conversion(SqlType from, SqlType to, String origin, HostRegistry registry) {
+        if (from.kind() == SqlType.Kind.HOST || to.kind() == SqlType.Kind.HOST) {
+            if (HostCasts.base(from).equals(HostCasts.base(to))) return 0;
+            return HostCasts.find(registry, from, to, HostRegistry.CastContext.IMPLICIT) != null ? 10 : Integer.MAX_VALUE;
+        }
         if (from == SqlType.UNKNOWN) return Integer.MAX_VALUE;
         if (from.kind() == to.kind()) return 0;
         int best = Integer.MAX_VALUE;
         for (ArgCoercionCatalog.Fact fact : ArgCoercionCatalog.FACTS) if ((fact.from().equals(from.kind().name().toLowerCase(java.util.Locale.ROOT)) || fact.from().equals(origin)) && fact.to().equals(to.kind().name().toLowerCase(java.util.Locale.ROOT))) best = Math.min(best, fact.cost());
         return best;
     }
-    private static String origin(SqlParser.Expr argument) {
+    static String origin(SqlParser.Expr argument) {
         if (argument instanceof SqlParser.Literal literal) return switch (literal.kind()) { case INTEGER -> "integer_literal"; case DECIMAL -> "decimal_literal"; default -> "value"; };
         return "value";
     }

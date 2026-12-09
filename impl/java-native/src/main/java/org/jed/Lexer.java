@@ -125,7 +125,7 @@ final class Lexer {
             }
             return new Token(Kind.WORD, folded.toString(), start);
         }
-        for (String symbol : new String[]{"-|-", "->>", "#>>", "!~*", "::", "<=", ">=", "<>", "!=", "||", "=>", "<<", ">>", "!~", "~*", "@>", "<@", "&&", "&<", "&>", "->", "#>", "#-", "?|", "?&", "@?", "@@"}) {
+        for (String symbol : new String[]{"<<=", ">>=", "-|-", "->>", "#>>", "!~*", "::", "<=", ">=", "<>", "!=", "||", "=>", "<<", ">>", "!~", "~*", "@>", "<@", "&&", "&<", "&>", "->", "#>", "#-", "?|", "?&", "@?", "@@"}) {
             if (sql.startsWith(symbol, at)) { at += symbol.length(); return new Token(Kind.SYMBOL, symbol, start); }
         }
         if ("+-*/%=<>()[],;.^&|#~:?".indexOf(c) >= 0) {

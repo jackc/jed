@@ -40,6 +40,11 @@ final class FileDatabase implements AutoCloseable {
     private java.util.TreeMap<byte[], byte[]> catalogEntries;
     private boolean foreignWholesale;
     private FileOptions options = FileOptions.defaults();
+    private Environment environment;
+    private CatalogCodec.Loaded loadCatalog(PlaintextRecovery.Meta meta) throws IOException {
+        Environment prior = TypeDirectory.OPENING.get(); if (environment != null) TypeDirectory.OPENING.set(environment);
+        try { return CatalogCodec.load(pager, meta); } finally { TypeDirectory.OPENING.set(prior); }
+    }
     private long batchDeadline;
     private long batchReading;
     private final Map<Long, Integer> servicePins = new HashMap<>();
@@ -55,7 +60,7 @@ final class FileDatabase implements AutoCloseable {
     private FileDatabase(ExclusiveFileLock lock, Pager pager, PlaintextRecovery.Selected selected, FileHost host, Path path) throws IOException {
         this.host = host; this.storagePath = path; this.lock = lock; this.pager = pager; encryption = pager.codec() instanceof EncryptedPageCodec codec ? codec : null;
         committer = new DurableCommitter(pager, selected, storagePath == null ? null : () -> host.syncDirectory(storagePath.getParent()), encryption == null ? null : encryption::authenticateMeta);
-        adoptLoaded(CatalogCodec.load(pager, selected.meta()));
+        adoptLoaded(loadCatalog(selected.meta()));
         for (long page : committer.freePages()) retiredAt.put(page, selected.meta().txid());
     }
     static FileDatabase openExclusive(Path path, long cacheBytes) throws IOException {
@@ -74,6 +79,11 @@ final class FileDatabase implements AutoCloseable {
         return openHost(lock, FileHost.NATIVE, lock.path(), cacheBytes, credential, environment, readOnly, retained, heldCodec);
     }
     static FileDatabase openHost(ExclusiveFileLock lock, FileHost host, Path path, long cacheBytes, Credential credential, Environment environment, boolean readOnly, boolean retained, EncryptedPageCodec heldCodec) throws IOException {
+        Environment prior = TypeDirectory.OPENING.get(); TypeDirectory.OPENING.set(environment);
+        try { FileDatabase opened = openHostInner(lock, host, path, cacheBytes, credential, environment, readOnly, retained, heldCodec); opened.environment = environment; return opened; }
+        finally { TypeDirectory.OPENING.set(prior); }
+    }
+    private static FileDatabase openHostInner(ExclusiveFileLock lock, FileHost host, Path path, long cacheBytes, Credential credential, Environment environment, boolean readOnly, boolean retained, EncryptedPageCodec heldCodec) throws IOException {
         Pager pager = null;
         BlockStore store = null;
         try {
@@ -119,6 +129,11 @@ final class FileDatabase implements AutoCloseable {
         return openClient(claim, connection, cacheBytes, credential, environment, false, null);
     }
     static FileDatabase openClient(ExclusiveFileLock.Claim claim, org.jed.host.PageConnection connection, long cacheBytes, Credential credential, Environment environment, boolean retained, EncryptedPageCodec heldCodec) throws IOException {
+        Environment prior = TypeDirectory.OPENING.get(); TypeDirectory.OPENING.set(environment);
+        try { FileDatabase opened = openClientInner(claim, connection, cacheBytes, credential, environment, retained, heldCodec); opened.environment = environment; return opened; }
+        finally { TypeDirectory.OPENING.set(prior); }
+    }
+    private static FileDatabase openClientInner(ExclusiveFileLock.Claim claim, org.jed.host.PageConnection connection, long cacheBytes, Credential credential, Environment environment, boolean retained, EncryptedPageCodec heldCodec) throws IOException {
         RemoteBlockStore remote = new RemoteBlockStore(connection); Pager pager = null; AutoCloseable lease = null;
         try {
             var begun = remote.beginRead(); lease = begun.release(); remote.adopt(begun.begun().incarnation(), begun.begun().meta());
@@ -157,7 +172,7 @@ final class FileDatabase implements AutoCloseable {
         if (next.txid() != committer.current().meta().txid() || invalidate == 1) {
             var selected = new PlaintextRecovery.Selected(next, 0, 0, PlaintextRecovery.validateManifest(remote, next, null));
             committer = new DurableCommitter(pager, selected, null, encryption == null ? null : encryption::authenticateMeta);
-            adoptLoaded(CatalogCodec.load(pager, next));
+            adoptLoaded(loadCatalog(next));
         }
     }
     boolean client() { return remote != null; }
@@ -253,6 +268,11 @@ final class FileDatabase implements AutoCloseable {
         return createHost(lock, FileHost.NATIVE, lock.path(), pageSize, cacheBytes, credential, environment);
     }
     static FileDatabase createHost(ExclusiveFileLock lock, FileHost host, Path path, int pageSize, long cacheBytes, Credential credential, Environment environment) throws IOException {
+        Environment prior = TypeDirectory.OPENING.get(); TypeDirectory.OPENING.set(environment);
+        try { FileDatabase opened = createHostInner(lock, host, path, pageSize, cacheBytes, credential, environment); opened.environment = environment; return opened; }
+        finally { TypeDirectory.OPENING.set(prior); }
+    }
+    private static FileDatabase createHostInner(ExclusiveFileLock lock, FileHost host, Path path, int pageSize, long cacheBytes, Credential credential, Environment environment) throws IOException {
         if (!PageFormat.validPageSize(pageSize)) throw new SqlException("22023", "invalid database page size");
         if (credential != null && pageSize < 1024) throw new SqlException("0A000", "encrypted databases require pages of at least 1024 bytes");
         Path temporary = Path.of(path + ".jedtmp");
@@ -371,14 +391,14 @@ final class FileDatabase implements AutoCloseable {
             var recovered = PlaintextRecovery.parseMeta(first);
             committer = new DurableCommitter(pager, new PlaintextRecovery.Selected(recovered, (int) (recovered.txid() & 1), (int) (recovered.txid() & 1), Set.of()),
                 () -> host.syncDirectory(storagePath.getParent()), encryption == null ? null : encryption::authenticateMeta);
-            adoptLoaded(CatalogCodec.load(pager, recovered)); retiredAt.clear(); held.clear(); reclamationKnown = true;
+            adoptLoaded(loadCatalog(recovered)); retiredAt.clear(); held.clear(); reclamationKnown = true;
             if (serviceWindows != null) serviceWindows = new org.jed.host.PageWindows(serviceIncarnation(), first, second);
         } catch (IOException | RuntimeException | Error failure) {
             if (replaced) pager.poison();
             else if (reopenedStore) {
                 try {
                     committer = new DurableCommitter(pager, selected, () -> host.syncDirectory(storagePath.getParent()), encryption == null ? null : encryption::authenticateMeta);
-                    adoptLoaded(CatalogCodec.load(pager, selected.meta()));
+                    adoptLoaded(loadCatalog(selected.meta()));
                 } catch (IOException | RuntimeException recovery) { pager.poison(); failure.addSuppressed(recovery); }
             }
             throw failure;
@@ -410,7 +430,7 @@ final class FileDatabase implements AutoCloseable {
     synchronized Engine.Snapshot snapshot() {
         if (pager.revoked()) throw new SqlException("58030", "database storage was revoked after a failed barrier");
         if (snapshot.version() != committer.current().meta().txid()) {
-            try { adoptLoaded(CatalogCodec.load(pager, committer.current().meta())); }
+            try { adoptLoaded(loadCatalog(committer.current().meta())); }
             catch (IOException failure) { throw Engine.storageError(failure); }
         }
         return snapshot;

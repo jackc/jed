@@ -30,12 +30,12 @@ fractions = estimator.fetch("selectivity").map { |entry| "    static final Fract
 outputs["EstimatorFacts.java"] = header + "final class EstimatorFacts {\n    private EstimatorFacts() {}\n    record Fraction(long numerator, long denominator) {}\n#{constants.join("\n")}\n#{fractions.join("\n")}\n}\n"
 scalars = TomlRB.load_file(File.join(spec, "types/scalars.toml")).fetch("type")
 facts = scalars.map do |entry|
-  "        new Fact(#{quote.call(entry.fetch('id'))}, #{quote.call(entry.fetch('family'))}, #{entry.fetch('min', 0)}L, #{entry.fetch('max', 0)}L, #{entry.fetch('rank', 0)}, #{array.call([entry.fetch('id'), *entry.fetch('aliases')])}, #{quote.call(entry.fetch('btree_opclass', ''))})"
+  "        new Fact(#{quote.call(entry.fetch('id'))}, #{quote.call(entry.fetch('family'))}, #{entry.fetch('min', 0)}L, #{entry.fetch('max', 0)}L, #{entry.fetch('rank', 0)}, #{array.call([entry.fetch('id'), *entry.fetch('aliases')])}, #{quote.call(entry.fetch('btree_opclass', ''))}, #{quote.call(entry.fetch('category', 'U'))}, #{entry.fetch('preferred', false)})"
 end
 outputs["ScalarCatalog.java"] = header + <<~JAVA
   public final class ScalarCatalog {
       private ScalarCatalog() {}
-      public record Fact(String id, String family, long min, long max, int rank, java.util.List<String> aliases, String btreeOpclass) {}
+      public record Fact(String id, String family, long min, long max, int rank, java.util.List<String> aliases, String btreeOpclass, String category, boolean preferred) {}
       public static final java.util.List<Fact> FACTS = java.util.List.of(
   #{facts.join(",\n")}
       );

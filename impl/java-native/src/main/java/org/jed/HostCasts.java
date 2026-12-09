@@ -1,0 +1,153 @@
+package org.jed;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/** Registered casts (host-types.md §5.2): explicit casts, comparison reconciliation, unification. */
+final class HostCasts {
+    private HostCasts() { }
+
+    static HostRegistry registry(ScalarPlan.Resolver resolver) {
+        CostMeter meter = resolver.meter();
+        return meter == null || meter.environment() == null ? null : meter.environment().hosts();
+    }
+
+    /** The registered cast from {@code source} to {@code target} usable in {@code context} (or a wider one), ignoring typmods; null for none. */
+    static HostRegistry.Cast find(HostRegistry registry, SqlType source, SqlType target, HostRegistry.CastContext context) {
+        if (registry == null) return null;
+        SqlType s = base(source), t = base(target);
+        for (HostRegistry.Cast cast : registry.casts) {
+            if (!cast.source().equals(s) || !cast.target().equals(t)) continue;
+            if (cast.context().ordinal() >= context.ordinal()) return cast;
+        }
+        return null;
+    }
+    static SqlType base(SqlType type) { return type.kind() == SqlType.Kind.HOST ? type.hostBase() : type.withoutModifiers(); }
+
+    /** A cast {@code operand::target}: the registered cast when one exists (element-wise over arrays), else null for the built-in or I/O path. */
+    static ScalarPlan.Expression explicit(ScalarPlan.Expression operand, SqlType target, ScalarPlan.Resolver resolver) {
+        SqlType from = operand.type();
+        if (from == SqlType.UNKNOWN) return null;
+        HostRegistry registry = registry(resolver);
+        if (registry != null && !registry.casts.isEmpty()) {
+            if (from.kind() == SqlType.Kind.ARRAY && target.kind() == SqlType.Kind.ARRAY && from.element().kind() != SqlType.Kind.ARRAY) {
+                HostRegistry.Cast cast = find(registry, from.element(), target.element(), HostRegistry.CastContext.EXPLICIT);
+                if (cast != null && !base(from.element()).equals(base(target.element()))) return arrayCast(operand, cast, target);
+            } else if (from.kind() != SqlType.Kind.ARRAY) {
+                HostRegistry.Cast cast = find(registry, from, target, HostRegistry.CastContext.EXPLICIT);
+                if (cast != null && !base(from).equals(base(target))) return call(operand, cast, target, true);
+            }
+        }
+        SqlType f = from.kind() == SqlType.Kind.ARRAY && target.kind() == SqlType.Kind.ARRAY ? from.element() : from;
+        SqlType t = from.kind() == SqlType.Kind.ARRAY && target.kind() == SqlType.Kind.ARRAY ? target.element() : target;
+        if (f.kind() == SqlType.Kind.HOST && !t.isString() && !(t.kind() == SqlType.Kind.HOST && t.hostType().equals(f.hostType())))
+            throw new SqlException("0A000", "casting from " + f.hostBase() + " is not supported yet");
+        if (t.kind() == SqlType.Kind.HOST && !f.isString() && !(f.kind() == SqlType.Kind.HOST && f.hostType().equals(t.hostType())))
+            throw SqlException.typeMismatch("cannot cast " + f + " to " + t.hostBase());
+        return null;
+    }
+
+    /** The registry a host type (or an array of one) among two types was registered into; null for none. */
+    static HostRegistry registryOf(SqlType a, SqlType b) {
+        for (SqlType t : new SqlType[] {a, b}) {
+            SqlType e = t.kind() == SqlType.Kind.ARRAY ? t.element() : t;
+            if (e.kind() == SqlType.Kind.HOST && e.hostType().registry != null) return e.hostType().registry;
+        }
+        return null;
+    }
+    /** A runtime conversion through a registered cast (element-wise over arrays), or null when none applies. */
+    static SqlValue convert(SqlValue source, SqlType target, CostMeter meter) {
+        SqlType from = source.type();
+        if (from == SqlType.UNKNOWN) return null;
+        HostRegistry registry = registryOf(from, target);
+        if (registry == null) return null;
+        if (from.kind() == SqlType.Kind.ARRAY && target.kind() == SqlType.Kind.ARRAY) {
+            if (base(from.element()).equals(base(target.element()))) return null;
+            HostRegistry.Cast cast = find(registry, from.element(), target.element(), HostRegistry.CastContext.EXPLICIT);
+            return cast == null ? null : convertArray(source, cast, target, true, meter);
+        }
+        if (base(from).equals(base(target))) return null;
+        HostRegistry.Cast cast = find(registry, from, target, HostRegistry.CastContext.EXPLICIT);
+        return cast == null ? null : apply(cast, source, target, true, meter);
+    }
+
+    /** select_common_type over two types, one containing a host type (host-types.md §5.3); null when the built-in rule decides. */
+    static SqlType common(SqlType a, SqlType b) {
+        HostRegistry registry = registryOf(a, b);
+        boolean hostInvolved = registry != null || a.containsHost() || b.containsHost();
+        if (!hostInvolved) return null;
+        boolean arrays = a.kind() == SqlType.Kind.ARRAY && b.kind() == SqlType.Kind.ARRAY;
+        if (base(a).equals(base(b))) return a.equals(b) ? a : base(a);
+        char ca = HostFunctions.category(a), cb = HostFunctions.category(b);
+        if (ca != cb) throw SqlException.typeMismatch("types " + a + " and " + b + " cannot be matched");
+        SqlType candidate = a;
+        if (!(arrays ? HostFunctions.preferred(a.element()) : HostFunctions.preferred(a)) && reaches(registry, a, b) && !reaches(registry, b, a)) candidate = b;
+        SqlType other = candidate == a ? b : a;
+        if (!reaches(registry, other, candidate)) throw new SqlException("42846", "could not convert type " + other + " to " + candidate);
+        return base(candidate);
+    }
+    private static boolean reaches(HostRegistry registry, SqlType x, SqlType y) {
+        if (x.kind() == SqlType.Kind.ARRAY && y.kind() == SqlType.Kind.ARRAY) return reaches(registry, x.element(), y.element());
+        if (base(x).equals(base(y))) return true;
+        if (x.kind() != SqlType.Kind.HOST && y.kind() != SqlType.Kind.HOST) {
+            try { return base(ScalarPlan.common(x, y)).equals(base(y)); } catch (SqlException failure) { return false; }
+        }
+        return find(registry, x, y, HostRegistry.CastContext.IMPLICIT) != null;
+    }
+
+    /** One value through a registered cast's function, charged its declared cost; then the target's typmod. */
+    static SqlValue apply(HostRegistry.Cast cast, SqlValue value, SqlType target, boolean explicit, CostMeter meter) {
+        if (value.isNull()) return SqlValue.nullValue(target);
+        if (meter != null) { meter.charge(cast.function().cost()); meter.guard(); }
+        HostFunctions.Batch batch = HostFunctions.invoke(cast.function(), List.of(List.of(value)), 1);
+        if (batch.error() != null) throw batch.error();
+        SqlValue result = HostFunctions.checked(cast.function(), batch.values().getFirst());
+        return typmod(result, target, explicit, meter);
+    }
+    /** A cast result coerced to a target written with a modifier. */
+    static SqlValue typmod(SqlValue result, SqlType target, boolean explicit, CostMeter meter) {
+        if (result.isNull()) return SqlValue.nullValue(target);
+        if (target.kind() == SqlType.Kind.HOST) return HostTypes.coerce(result, target, explicit);
+        if (result.type().equals(target)) return result;
+        return explicit ? SqlCasts.cast(result, target, meter) : SqlCasts.assign(result, target, meter);
+    }
+
+    static ScalarPlan.Expression call(ScalarPlan.Expression operand, HostRegistry.Cast cast, SqlType target, boolean explicit) {
+        return new ScalarPlan.Expression(target, meter -> apply(cast, operand.run(meter), target, explicit, meter));
+    }
+    static ScalarPlan.Expression arrayCast(ScalarPlan.Expression operand, HostRegistry.Cast cast, SqlType target) {
+        return new ScalarPlan.Expression(target, meter -> convertArray(operand.run(meter), cast, target, true, meter));
+    }
+    static SqlValue convertArray(SqlValue value, HostRegistry.Cast cast, SqlType target, boolean explicit, CostMeter meter) {
+        if (value.isNull()) return SqlValue.nullValue(target);
+        SqlArray array = value.asArray();
+        var elements = new ArrayList<SqlValue>(array.size());
+        for (SqlValue element : array.elements()) elements.add(apply(cast, element, target.element(), explicit, meter));
+        return SqlValue.ofArray(target, new SqlArray(array.dims(), array.lowerBounds(), elements));
+    }
+
+    record Rows(ScalarPlan.Expression subject, HostRegistry.Cast rowCast) { }
+    /** A subquery comparison reconciled (§5.2): the subject wrapped in an implicit cast, or each row converted by one. */
+    static Rows rows(ScalarPlan.Expression subject, SqlType element, ScalarPlan.Resolver resolver) {
+        if (base(subject.type()).equals(base(element))) return new Rows(subject, null);
+        HostRegistry registry = registry(resolver);
+        HostRegistry.Cast forward = find(registry, subject.type(), element, HostRegistry.CastContext.IMPLICIT), backward = find(registry, element, subject.type(), HostRegistry.CastContext.IMPLICIT);
+        if (forward != null && backward == null) return new Rows(call(subject, forward, base(element), false), null);
+        if (backward != null && forward == null) return new Rows(subject, backward);
+        return new Rows(subject, null);
+    }
+
+    /** A comparison's operands reconciled by a registered implicit cast (§5.2), or as they are. */
+    static ScalarPlan.Expression[] reconcile(ScalarPlan.Expression a, ScalarPlan.Expression b, ScalarPlan.Resolver resolver) {
+        ScalarPlan.Expression[] pair = {a, b};
+        SqlType x = a.type(), y = b.type();
+        boolean arrays = x.kind() == SqlType.Kind.ARRAY && y.kind() == SqlType.Kind.ARRAY;
+        SqlType ex = arrays ? x.element() : x, ey = arrays ? y.element() : y;
+        if (ex == SqlType.UNKNOWN || ey == SqlType.UNKNOWN || base(ex).equals(base(ey))) return pair;
+        HostRegistry registry = registry(resolver);
+        HostRegistry.Cast forward = find(registry, ex, ey, HostRegistry.CastContext.IMPLICIT), backward = find(registry, ey, ex, HostRegistry.CastContext.IMPLICIT);
+        if (forward != null && backward == null) pair[0] = arrays ? arrayCast(a, forward, SqlType.array(base(ey))) : call(a, forward, base(ey), false);
+        else if (backward != null && forward == null) pair[1] = arrays ? arrayCast(b, backward, SqlType.array(base(ex))) : call(b, backward, base(ex), false);
+        return pair;
+    }
+}

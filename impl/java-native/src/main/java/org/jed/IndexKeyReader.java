@@ -40,6 +40,7 @@ final class IndexKeyReader {
                 case DECIMAL -> decimal();
                 case BYTEA -> terminated();
                 case ENUM -> { while (byteValue() != 0) { } }
+                case HOST -> { HostType.HostClass c = type.hostStorageClass(); if (c.isVarbytes()) terminated(); else if (c.isBool()) { if (byteValue() > 1) throw invalid(); } else skip(c.width()); }
                 case TEXT, BPCHAR -> {
                     if (collated) for (int level = 0; level < 3; level++) while ((byteValue() << 8 | byteValue()) != 0) { }
                     terminated();

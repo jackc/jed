@@ -21,6 +21,7 @@ final class EnumDdl {
         return snapshot.putType(SqlType.enumType(name, EnumLabels.create(command.labels())));
     }
     static boolean builtin(String name) {
+        if (HostTypes.current(name) != null) return true;
         for (ScalarCatalog.Fact fact : ScalarCatalog.FACTS) if (fact.aliases().contains(name)) return true;
         for (RangeCatalog.Fact fact : RangeCatalog.FACTS) if (fact.aliases().contains(name)) return true;
         return false;
@@ -28,6 +29,7 @@ final class EnumDdl {
 
     static Engine.Snapshot alter(SqlParser.AlterType command, Engine.Snapshot snapshot) {
         String name = Engine.name(command.name());
+        if (HostTypes.current(name) != null) throw new SqlException("42809", "\"" + name + "\" is not an enum");
         SqlType type = snapshot.types().get(name);
         if (type == null) throw new SqlException("42704", "type \"" + name + "\" does not exist");
         if (!command.action().equals("add_value")) throw new SqlException("0A000", "ALTER TYPE " + command.action() + " is not supported");
