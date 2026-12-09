@@ -1654,7 +1654,7 @@ newReturning ctx0 sc alias (Just ret) baseOld = do
       unless (qual == target || (oldVis && qual == oldA) || (newVis && qual == newA)) $ throwIO (undefinedTable ("missing FROM-clause entry for table \"" ++ qual ++ "\""))
       forM (tsColumns sc) $ \c -> (,) c <$> resolve r (ColName [qual, c]) Nothing
     e -> do
-      x <- resolve r e Nothing
+      x <- resolveFolded r e Nothing
       pure [(fromMaybe (outputName e) (itemAlias it), x)]
   when (qcShapeOnly ctx0) $ throwIO (ReturningShape (map fst parts) (map (exType . snd) parts))
   pending <- newIORef []
@@ -2032,7 +2032,7 @@ defaultExpr r c = case colDefault c of
   Just (DefConst v) -> do
     v' <- castValue Nothing v (colType c)
     pure (constExpr v')
-  Just (DefExpr _ e) -> resolveAssignment r e (colType c)
+  Just (DefExpr _ e) -> resolveAssignmentFolded r e (colType c)
 
 insert :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
 insert ctx snap st = do
@@ -2094,7 +2094,7 @@ insertSource ctx t st viewDefs = do
             | colIdentity c /= 0 && insOverriding st == Just "user" -> defaultExpr r c
             | otherwise -> do
                 when (colIdentity c == 2 && insOverriding st /= Just "system") $ throwIO (identityAlways c)
-                resolveAssignment r e (colType c)
+                resolveAssignmentFolded r e (colType c)
           Nothing -> fill r i c
       pure $ \emit -> do
         runInits ctx m
@@ -2139,7 +2139,7 @@ insertSource ctx t st viewDefs = do
         | colIdentity c /= 0 && insOverriding st == Just "user" -> defaultExpr r c
         | otherwise -> do
             when (colIdentity c == 2 && insOverriding st /= Just "system") $ throwIO (identityAlways c)
-            resolveAssignment r e (colType c)
+            resolveAssignmentFolded r e (colType c)
       Nothing -> defaultExpr r c
 
 insertWith :: QCtx -> Snapshot -> TScope -> Table -> Statement -> (([Value] -> IO ()) -> IO ()) -> IO (ExecResult, Snapshot)
@@ -2254,7 +2254,7 @@ newUpsert ctx sc t st cf fns check = do
             Default -> True
             _ -> False
       when ((colIdentity c == 2 || isJust (colGenerated c)) && not isDefault) $ throwIO (sqlError "428C9" ("column \"" ++ n ++ "\" can only be updated to DEFAULT"))
-      x <- if isDefault then defaultExpr r c else resolveAssignment r e (colType c)
+      x <- if isDefault then defaultExpr r c else resolveAssignmentFolded r e (colType c)
       pure (if isJust (colGenerated c) then acc else acc ++ [(i, x)])) [] (cfAssignments cf)
   wh <- forM (cfWhere cf) $ \w -> do
     e <- writtenPredicate r w
@@ -2564,7 +2564,7 @@ validateRow ctx t vals = do
     r <- newResolver [] (tableBindings t Nothing) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
     setFrame frame vals
     forM_ (tblChecks t) $ \c -> do
-      e <- resolve r (chkExpr c) (Just tBool)
+      e <- resolveFolded r (chkExpr c) (Just tBool)
       v <- exRun e (qcMeter ctx)
       when (not (isNull v) && not (boolOf v)) $ throwIO (sqlError "23514" ("new row for relation \"" ++ displayName (tblName t) ++ "\" violates check constraint \"" ++ chkName c ++ "\""))
 
@@ -3373,7 +3373,7 @@ planUpdate ctx snap st0 = do
           Default -> True
           _ -> False
     when ((colIdentity c == 2 || isJust (colGenerated c)) && not isDefault) $ throwIO (sqlError "428C9" ("column \"" ++ colName c ++ "\" can only be updated to DEFAULT"))
-    (,) i <$> (if isDefault then defaultExpr r c else resolveAssignment r e (colType c))
+    (,) i <$> (if isDefault then defaultExpr r c else resolveAssignmentFolded r e (colType c))
   -- SET generated = DEFAULT changes nothing on its own (§3.2)
   let assignsKept = [(i, x) | (i, x) <- assigns, isNothing (colGenerated (cols !! i))]
   ret <- newReturning ctx sc (updAlias st) (updReturning st) False
@@ -3770,7 +3770,7 @@ mergeRun explainOnly ctx0 snap st = do
               Default -> True
               _ -> False
         when ((colIdentity c == 2 || isJust (colGenerated c)) && not isDef) $ throwIO (sqlError "428C9" ("column \"" ++ cn ++ "\" can only be updated to DEFAULT"))
-        x <- if isDef then defaultExpr r c else resolveAssignment r e (colType c)
+        x <- if isDef then defaultExpr r c else resolveAssignmentFolded r e (colType c)
         pure (if isJust (colGenerated c) then acc else acc ++ [(i, x)])) [] (mwAssignments w)
     ins <-
       if mwAction w /= "insert"
@@ -3787,7 +3787,7 @@ mergeRun explainOnly ctx0 snap st = do
                   | colIdentity c /= 0 && mwOverriding w == Just "user" -> defaultExpr rSrc c
                   | otherwise -> do
                       when (colIdentity c == 2 && mwOverriding w /= Just "system") $ throwIO (identityAlways c)
-                      resolveAssignment rSrc e (colType c)
+                      resolveAssignmentFolded rSrc e (colType c)
                 Nothing -> defaultExpr rSrc c
           forM_ [(i, c) | (i, c) <- zip [0 :: Int ..] cols, isJust (colGenerated c)] $ \(i, c) -> case M.lookup i assigned of
             Just Default -> pure ()
@@ -3799,7 +3799,7 @@ mergeRun explainOnly ctx0 snap st = do
               | colIdentity c /= 0 && mwOverriding w == Just "user" -> defaultExpr rSrc c
               | otherwise -> do
                   when (colIdentity c == 2 && mwOverriding w /= Just "system") $ throwIO (identityAlways c)
-                  resolveAssignment rSrc e (colType c)
+                  resolveAssignmentFolded rSrc e (colType c)
             Nothing -> fill c i
     pure (MClause (mwKind w) cond (mwAction w) assigns ins)
   -- RETURNING: the source relation, then the target, then old./new. (§7)
@@ -3845,7 +3845,7 @@ mergeRun explainOnly ctx0 snap st = do
             when (null bsq) $ throwIO (undefinedTable ("missing FROM-clause entry for table \"" ++ last q ++ "\""))
             forM bsq $ \b -> (,) (bName b) <$> resolve r (refOf b) Nothing
       e -> do
-        x <- resolve r e Nothing
+        x <- resolveFolded r e Nothing
         pure [(fromMaybe (outputName e) (itemAlias it), x)]
     when (qcShapeOnly ctx) $ throwIO (ReturningShape (map fst parts) (map (exType . snd) parts))
     pure (fRet, fT, fO, fN, parts)

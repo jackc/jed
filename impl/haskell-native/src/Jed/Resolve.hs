@@ -56,6 +56,7 @@ import Jed.Error
 import Jed.Expr
 import Jed.Functions (scalarCall, normalizeNamed, callOrigins)
 import Jed.Gen.Costs
+import Jed.Gen.Functions (FunctionFact (..), functionFacts)
 import Jed.JsonCore
 import Jed.Meter
 import Jed.Payload (payload)
@@ -640,9 +641,11 @@ castExpr r value tn = do
                                   scalarInput m (payload res) >> guard m
                               | otherwise -> pure ()
                           pure res
-                  foldWith r e {exNode = if foldCastable target && not (tKind (exType operand) == KArray && tKind target == KText) then NAdmitted "cast" [operand] else NLeaf}
+                  foldWith r e {exNode = if foldCastable target && not (tKind (exType operand) == KArray && tKind target == KText) && not (textToDatetime (exType operand) target) then NAdmitted "cast" [operand] else NLeaf}
   where
     foldCastable t = tKind t /= KArray
+    -- text to a datetime type parses the clock-relative specials, so it never folds (planner.md §3.7)
+    textToDatetime from to = tKind from `elem` [KText, KUnknown] && tKind to `elem` [KDate, KTimestamp, KTimestamptz, KInterval, KTime]
 
 isParamSyntax :: Expr -> Bool
 isParamSyntax e = case e of
@@ -884,7 +887,7 @@ binaryWritten r op a b filterCtx = do
     Nothing -> do
       fam <- if op `elem` ["and", "or"] then pure Nothing else hkBinary (rHooks r) r op a b
       case fam of
-        Just e -> pure e
+        Just e -> foldWith r e
         Nothing
           | op == "and" || op == "or" -> do
               left <- case a of
@@ -1019,7 +1022,7 @@ binaryWritten r op a b filterCtx = do
             else do
               t <- hkTemporal (rHooks r) op x y
               case t of
-                Just e -> pure e
+                Just e -> foldWith r e
                 Nothing -> arithmetic x y
     isParam (Param _) = True
     isParam _ = False
@@ -1345,23 +1348,43 @@ conditional r input arms otherwise' context = do
             KInterval -> tInterval
             _ -> selected0
           else selected0
-  let e = mkExpr selected $ \m -> do
-        operation m
-        subject <- mapM (\i -> exRun i m) inp
-        let loop [] = exRun other m >>= \v -> castValue Nothing v selected
-            loop ((c, res) : rest) = do
-              cv <- exRun c m
-              case inp of
-                Just i -> do
-                  operation m
-                  when (tKind (exType i) == KF32 && tKind (exType c) == KF64) (operation m)
-                _ -> pure ()
-              matches <- case subject of
-                Nothing -> pure (not (isNull cv) && boolOf cv)
-                Just s -> if isNull cv || isNull s then pure False else (== EQ) <$> compareM m s cv
-              if matches then exRun res m >>= \v -> castValue Nothing v selected else loop rest
-        loop (zip conds results)
-  foldWith r e {exNode = NAdmitted "case" (maybe [] pure inp ++ concat [[c, res] | (c, res) <- zip conds results] ++ [other]), exSpell = Just ("(case" ++ maybe "" (\i -> " " ++ spell i) inp ++ concat [" when " ++ spell c ++ " then " ++ spell res | (c, res) <- zip conds results] ++ " else " ++ spell other ++ " end)")}
+  -- arm pruning (planner.md §3.7): a constant FALSE / NULL condition drops its arm, the first
+  -- constant TRUE one ends the CASE as its ELSE; a decimal CASE is left as written
+  prune <- (&& tKind selected /= KDecimal) <$> readIORef (rFold r)
+  let truth c = case (exFolded c, inp) of
+        (Just cv, Nothing) | inFoldDomain cv -> Just (not (isNull cv) && boolOf cv)
+        (Just cv, Just i) | Just sv <- exFolded i, inFoldDomain cv, inFoldDomain sv ->
+          Just (not (isNull cv) && not (isNull sv) && compareValues sv cv == EQ)
+        _ -> Nothing
+      pruneArms [] = ([], Nothing)
+      pruneArms ((c, res) : rest) = case truth c of
+        Just False -> pruneArms rest
+        Just True -> ([], Just res)
+        Nothing -> let (k, t) = pruneArms rest in ((c, res) : k, t)
+      (kept, taken) = if prune then pruneArms (zip conds results) else (zip conds results, Nothing)
+      other' = fromMaybe other taken
+      conds' = map fst kept
+      results' = map snd kept
+  if prune && null kept
+    then pure (retype selected other')
+    else do
+      let e = mkExpr selected $ \m -> do
+            operation m
+            subject <- mapM (\i -> exRun i m) inp
+            let loop [] = exRun other' m >>= \v -> castValue Nothing v selected
+                loop ((c, res) : rest) = do
+                  cv <- exRun c m
+                  case inp of
+                    Just i -> do
+                      operation m
+                      when (tKind (exType i) == KF32 && tKind (exType c) == KF64) (operation m)
+                    _ -> pure ()
+                  matches <- case subject of
+                    Nothing -> pure (not (isNull cv) && boolOf cv)
+                    Just s -> if isNull cv || isNull s then pure False else (== EQ) <$> compareM m s cv
+                  if matches then exRun res m >>= \v -> castValue Nothing v selected else loop rest
+            loop (zip conds' results')
+      foldWith r e {exNode = NAdmitted "case" (maybe [] pure inp ++ concat [[c, res] | (c, res) <- zip conds' results'] ++ [other']), exSpell = Just ("(case" ++ maybe "" (\i -> " " ++ spell i) inp ++ concat [" when " ++ spell c ++ " then " ++ spell res | (c, res) <- zip conds' results'] ++ " else " ++ spell other' ++ " end)")}
   where
     go [] rt cs rs = pure (reverse cs, reverse rs, rt)
     go ((cond, res) : rest) rt cs rs = do
@@ -1380,13 +1403,31 @@ conditional r input arms otherwise' context = do
       rt' <- if isNullLit res then pure rt else Just <$> maybe (pure (exType result)) (\t -> throwR (common t (exType result))) rt
       go rest rt' (c : cs) (result : rs)
 
+-- | COALESCE argument pruning (planner.md §3.7): constant NULLs drop, the first non-NULL constant
+-- ends the list.
+pruneCoalesce :: [Expression] -> [Expression]
+pruneCoalesce [] = []
+pruneCoalesce (a : rest) = case exFolded a of
+  Just v | isNull v -> pruneCoalesce rest
+  Just v | inFoldDomain v -> [a]
+  _ -> a : pruneCoalesce rest
+
+-- | A pruned CASE / COALESCE's lone operand, still producing the node's type: a free conversion when
+-- its own type differs.
+retype :: SqlType -> Expression -> Expression
+retype t x
+  | exType x == t = x
+  | otherwise = case exFolded x of
+      Just v | isNull v -> constExpr (nullOf t)
+      _ -> x {exType = t, exRun = \m -> exRun x m >>= \v -> castValue Nothing v t, exFolded = Nothing, exNode = NLeaf}
+
 -- Calls ------------------------------------------------------------------------------------------
 
 callExpr :: Resolver -> FuncCall -> IO Expression
 callExpr r f = do
   fam <- hkCall (rHooks r) r f
   case fam of
-    Just e -> pure e
+    Just e -> foldWith r e
     Nothing
       | fName f == "coalesce" -> do
           when (null (fArgs f)) $ throwIO (syntaxError "COALESCE requires at least one argument")
@@ -1395,16 +1436,21 @@ callExpr r f = do
                 e <- resolve r a t
                 t' <- if isNullLit a then pure t else Just <$> maybe (pure (exType e)) (\x -> throwR (common x (exType e))) t
                 loop rest t' (e : acc)
-          (args, t) <- loop (fArgs f) Nothing []
+          (args0, t) <- loop (fArgs f) Nothing []
           let rt = fromMaybe tText t
-              e = mkExpr rt $ \m -> do
-                operation m
-                let go [] = pure (nullOf rt)
-                    go (a : rest) = do
-                      v <- exRun a m
-                      if isNull v then go rest else castValue Nothing v rt
-                go args
-          foldWith r e {exNode = NAdmitted "coalesce" args}
+          prune <- (&& tKind rt /= KDecimal) <$> readIORef (rFold r)
+          let args = if prune then pruneCoalesce args0 else args0
+          if prune && length args <= 1
+            then pure (case args of [a] -> retype rt a; _ -> constExpr (nullOf rt))
+            else do
+             let e = mkExpr rt $ \m -> do
+                    operation m
+                    let go [] = pure (nullOf rt)
+                        go (a : rest) = do
+                          v <- exRun a m
+                          if isNull v then go rest else castValue Nothing v rt
+                    go args
+             foldWith r e {exNode = NAdmitted "coalesce" args}
       | fName f `elem` ["row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value"] ->
           throwIO (sqlError "42809" ("window function " ++ fName f ++ " requires an OVER clause"))
       | fName f `elem` ["count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "string_agg", "array_agg"] ->
@@ -1416,7 +1462,7 @@ callExpr r f = do
           args <- mapM (\a -> resolve r a Nothing) (fArgs f')
           res <- scalarCall (fName f') args (callOrigins (fArgs f'))
           case res of
-            Just e -> pure (case exNode e of
+            Just e -> foldWith r (case exNode e of
                               NLeaf -> e {exNode = NCall (fName f') args}
                               _ -> e)
             Nothing -> throwIO (undefinedFunction ("function " ++ fName f ++ "() does not exist"))
@@ -1456,23 +1502,40 @@ inFoldDomain v = case vDatum v of
   DBytes _ -> True
   DUuid _ _ -> True
   DFloat _ -> True
+  -- the session-free datetime types; timestamptz reads the session zone (planner.md §3.7)
+  DDate _ -> True
+  DTs _ -> tKind (vType v) `elem` [KTimestamp, KTime]
+  DInterval _ -> True
   DArray a -> all (\e -> tKind (vType e) /= KArray && inFoldDomain e) (arrElems a)
   _ -> False
+
+-- | Built-in functions every overload of which the catalog classifies `traps = false` and
+-- immutable (functions.md §15): their calls over constants fold (planner.md §3.7).
+nonTrappingCalls :: [String]
+nonTrappingCalls =
+  [ n
+  | n <- MS.keys byName
+  , let fs = byName MS.! n
+  , all (\f -> not (ffTraps f) && ffVolatility f == "immutable") fs
+  ]
+  where
+    byName = MS.fromListWith (++) [(ffName f, [f]) | f <- functionFacts]
 
 -- | Fold an admitted node whose operands are fold-domain constants, then drop a constant AND/OR
 -- operand that cannot change the value. A failing evaluation leaves the node as written.
 foldWith :: Resolver -> Expression -> IO Expression
 foldWith r e = do
   on <- readIORef (rFold r)
-  if on then foldExpression e else pure e
+  if on then foldExpression (maybe emptyEnvironment mEnv (rMeter r)) e else pure e
 
-foldExpression :: Expression -> IO Expression
-foldExpression e = do
+foldExpression :: Environment -> Expression -> IO Expression
+foldExpression env e = do
   return e >>= \x -> case exNode x of
     NLeaf -> pure x
     NConst -> pure x
     NColumn _ -> pure x
     NParam _ _ -> pure x
+    NCall n args | n `elem` ["like", "not like", "ilike", "not ilike"] || n `elem` nonTrappingCalls -> attempt x args True
     NCall _ _ -> pure x
     NSub {} -> pure x
     NInSub {} -> pure x
@@ -1486,22 +1549,24 @@ foldExpression e = do
             NOr l rr -> [l, rr]
             NCompare _ l rr -> [l, rr]
             _ -> []
-          allConst = all (maybe False inFoldDomain . exFolded) operands
-      enabled <- pure True
+      attempt x operands False
+  where
+    attempt x operands call = do
+      let allConst = all (maybe False inFoldDomain . exFolded) operands
       folded <-
-        if enabled && allConst
+        if allConst
           then do
             sc <- newSessionCost
-            fm <- newMeter sc 10000 0 0 utcZone emptyEnvironment mempty
+            fm <- newMeter sc 10000 0 0 utcZone env mempty
             res <- try (exRun x fm) :: IO (Either SqlError Value)
             case res of
-              Right v | inFoldDomain v -> pure (Just ((constExpr v) {exType = exType x, exColl = exColl x}))
+              -- a function call's output is bounded at 1024 payload bytes (planner.md §3.7)
+              Right v | inFoldDomain v, not call || payload v <= 1024 -> pure (Just ((constExpr v) {exType = exType x, exColl = exColl x}))
               _ -> pure Nothing
           else pure Nothing
       case folded of
         Just f -> pure f
         Nothing -> pure (connective x)
-  where
     connective x = case exNode x of
       NAnd l rr -> case exFolded l of
         Just v | not (isNull v) && tKind (vType v) == KBool -> if not (boolOf v) then constExpr (vBool False) else rr

@@ -23,6 +23,7 @@ module Jed.Query
   , baseHooks
   , storageKey
   , resolveAssignment
+  , resolveAssignmentFolded
   , tableRowValues
   , defaultText
   , aggregateNames
@@ -1087,6 +1088,15 @@ tableRowValues t e =
     relabelTo ty v = v {vType = ty}
 
 -- | Coerce an expression to a target column type in assignment mode (types.md §5).
+-- | An assignment, VALUES slot or DEFAULT resolved with plan-time folding on (planner.md §3.7).
+resolveAssignmentFolded :: Resolver -> Expr -> SqlType -> IO Expression
+resolveAssignmentFolded r syntax target = do
+  old <- readIORef (rFold r)
+  writeIORef (rFold r) True
+  x <- resolveAssignment r syntax target `catch` \(err :: SqlError) -> writeIORef (rFold r) old >> throwIO err
+  writeIORef (rFold r) old
+  pure x
+
 resolveAssignment :: Resolver -> Expr -> SqlType -> IO Expression
 resolveAssignment r syntax target = do
   let unwrapped = unwrap syntax
@@ -2477,7 +2487,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
   orderKeys0 <- forM orderSyntax0 $ \k -> do
     -- an uncorrelated subquery in an expression key runs at most once, on first use, like one in any
     -- other clause (cost.md "Subqueries", 637bd3e7a; FINDINGS.md 32)
-    e <- resolve pr (subW k) Nothing
+    e <- resolveFolded pr (subW k) Nothing
     either throwIO pure (requireComparable (exType e))
     sortTarget e
     pure e
@@ -3622,7 +3632,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
     _ -> pure []
   forM_ groupExprs $ \g -> unless (null (collectAggregates g)) $ throwIO (sqlError "42803" "aggregate functions are not allowed in GROUP BY")
   keyExprs <- forM groupExprs $ \g -> do
-    e <- resolve r g Nothing
+    e <- resolveFolded r g Nothing
     either throwIO pure (requireComparable (exType e))
     sortTarget e
     pure e
@@ -3825,7 +3835,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
   when (selDistinct sel && null (selDistinctOn sel)) $ forM_ orderSyntax $ \k ->
     unless (k `elem` map itemExpr items) $ throwIO (sqlError "42P10" "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
   orderKeys0 <- forM orderSyntax $ \k -> do
-    e <- resolve pr (fullSub k) Nothing
+    e <- resolveFolded pr (fullSub k) Nothing
     sortTarget e
     pure e
   donInfo <- distinctOnPlan pr fullSub items names sel orderSyntax orderKeys0
@@ -4447,9 +4457,9 @@ resolveWindow sel r call = case call of
     -- a window key may not reference an enclosing query's column (deferred, 0A000)
     outerBefore <- readIORef (rOuterReference r)
     writeIORef (rOuterReference r) False
-    part <- forM (wsPartition spec) $ \k -> resolve r k Nothing
+    part <- forM (wsPartition spec) $ \k -> resolveFolded r k Nothing
     ords <- forM (wsOrder spec) $ \o -> do
-      k <- resolve r (oExpr o) Nothing
+      k <- resolveFolded r (oExpr o) Nothing
       pure (k, oDesc o, fromMaybe (oDesc o) (oNullsFirst o))
     keyOuter <- readIORef (rOuterReference r)
     writeIORef (rOuterReference r) (outerBefore || keyOuter)
