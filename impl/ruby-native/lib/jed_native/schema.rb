@@ -101,7 +101,8 @@ module JedNative
               t[:rows].each { |row| row << assign(evaluate(generation, row), column, generation) }
             else
               default_node = column_default_node(column)
-              expression = default_node && compile(default_node, [])
+              # The DEFAULT folds at plan time like an INSERT's (planner.md §3.7).
+              expression = default_node && fold_constants(compile(default_node, []))
               t[:rows].each { |row| row << assign(expression && evaluate(expression, []), column, expression) }
             end
             t[:columns] << column

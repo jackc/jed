@@ -170,11 +170,17 @@ module JedNative
       value
     end
 
-    def run_key_bound_sources(expression)
-      if expression.kind == :binary && (expression.value == 'and' || expression.value == 'or')
-        expression.args.each { |argument| run_key_bound_sources(argument) }
-      elsif expression.kind == :query_membership && expression.extra[:native_unfolded] && key_bound_source?(expression)
-        expression.extra = expression.extra.merge(rows: hoisted_query(expression.value).rows, native_unfolded: false)
+    # Walks the AND/OR spine with an explicit stack: a long IN list's OR
+    # chain must not recurse per element (resource limits, planner.md §3.6).
+    def run_key_bound_sources(root)
+      pending = [root]
+      until pending.empty?
+        expression = pending.pop
+        if expression.kind == :binary && (expression.value == 'and' || expression.value == 'or')
+          pending.concat(expression.args.reverse)
+        elsif expression.kind == :query_membership && expression.extra[:native_unfolded] && key_bound_source?(expression)
+          expression.extra = expression.extra.merge(rows: hoisted_query(expression.value).rows, native_unfolded: false)
+        end
       end
     end
 

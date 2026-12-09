@@ -73,7 +73,10 @@ module JedNative
       end
       projections = expand_stars(statement[:columns], original_scope)
       outputs = projections.map { |projection| fold_constants(plan_compile(projection[:expr], original_scope)) }
-      raise Error.new('0A000', 'grouped join EXPLAIN requires aggregate plan frames') if outputs.any? { |expression| aggregate_expr?(expression) } || !(statement[:group_by] || []).empty?
+      # A grouped join takes the shared join output frames (Aggregate above the join).
+      if outputs.any? { |expression| aggregate_expr?(expression) } || !(statement[:group_by] || []).empty? || statement[:having]
+        return join_plan_output(node, statement, original_scope, plan[:ordered])
+      end
       orders = statement[:order_by] || []
       unless orders.empty? || plan[:ordered]
         work = orders.sum do |order|

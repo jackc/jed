@@ -62,6 +62,20 @@ module JedNative
         left = fold_ast_constant(node[:left])
         return nil unless left == true || left == false
         left == (op == 'or') ? [] : [node[:right]]
+      when :in
+        # A flat IN list folds as its left-deep chain of `x = v` (OR) or
+        # `x <> v` (AND, NOT IN): a constant prefix decides or drops arms.
+        values = node[:values]
+        return nil if node[:query] || !values.is_a?(Array) || values.empty?
+        stop = !node[:negated]
+        values.each_with_index do |value, index|
+          folded = fold_ast_constant({ kind: :binary, op: node[:negated] ? '<>' : '=', left: node[:expr], right: value })
+          return [] if folded == stop
+          next if folded == !stop && index < values.length - 1
+          return [] if folded == !stop
+          return index.zero? ? nil : [node[:expr]] + values[index..]
+        end
+        nil
       end
     end
 
