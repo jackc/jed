@@ -278,6 +278,10 @@ final class IslandPlanner {
         var table = tables.get(relation); var node = table == null ? fixed.explain(false) : table.accessEstimate(access, false);
         return new State(with(new BitSet(), relation), List.of(relation), List.of(access), List.of(), input(relation).bindings(), contradiction ? 0 : node.cost(), contradiction ? 0 : node.rows(), contradiction ? 0 : table == null ? node.rows() : table.logicalRows(), table != null && !order.isEmpty() && table.orderedBy(order, false, access));
     }
+    private ScalarPlan.Resolver hashResolver(List<ScalarPlan.Binding> left, List<ScalarPlan.Binding> right) {
+        List<ScalarPlan.Binding> all = new ArrayList<>(left); all.addAll(right);
+        return environment.resolver(all, new ScalarPlan.Frame());
+    }
     private List<State> extend(State state, int relation) {
         BitSet mask = with(state.mask(), relation); SqlParser.Expr on = null; boolean inner = false;
         for (Clause clause : clauses) if (contains(mask, clause.dependencies()) && (state.steps().isEmpty() || !contains(state.mask(), clause.dependencies()))) { on = FilterRules.and(on, clause.expression()); inner = true; }
@@ -289,7 +293,7 @@ final class IslandPlanner {
             var full = table.accessEstimate(access, false); long pairs = PlanEstimate.mul(state.rows(), full.rows());
             long rows = statistics.rows(on, pairs), cost = PlanEstimate.add(state.cost(), full.cost());
             result.add(extension(state, relation, join, null, access, 2, PlanEstimate.add(cost, onWork(on, pairs)), rows, logicalRows));
-            if (JoinPlan.hashEligible(join, state.bindings(), right)) result.add(extension(state, relation, join, null, access, 1, PlanEstimate.add(cost, JoinPlan.hashWork(join, state.bindings(), right, state.rows(), full.rows(), statistics)), rows, logicalRows));
+            if (JoinPlan.hashCandidate(join, state.bindings(), right, hashResolver(state.bindings(), right))) result.add(extension(state, relation, join, null, access, 1, PlanEstimate.add(cost, JoinPlan.hashWork(join, state.bindings(), right, state.rows(), full.rows(), statistics)), rows, logicalRows));
         }
         SqlParser.Expr bounds = FilterRules.and(on, availableAccess(mask));
         for (TableRelation.Probe probe : table.probeOptions(bounds, state.bindings())) {

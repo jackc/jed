@@ -86,7 +86,7 @@ final class JoinPlan implements RelationPlan {
         on = predicate == null ? null : predicate instanceof SqlParser.Binary binary && binary.op().equals("and") ? resolver.binary(binary, true) : resolver.resolve(predicate, SqlType.BOOLEAN);
         if (on != null && on.type() != SqlType.BOOLEAN) throw SqlException.typeMismatch("JOIN condition requires boolean");
         predicateTouched = resolver.touched();
-        this.hash = hash && (kind.equals("inner") || kind.equals("left")) && hashKeys(predicate, using.isEmpty() ? raw : synthetic, leftBindings.size(), hashKeys);
+        this.hash = hash && (kind.equals("inner") || kind.equals("left")) && hashKeys(predicate, using.isEmpty() ? raw : synthetic, leftBindings.size(), hashKeys, true);
         bindings = outputBindings(syntax, leftBindings, rightBindings); labels = bindings.stream().map(ScalarPlan.Binding::name).toList();
         touched = new boolean[bindings.size()]; Arrays.fill(touched, true);
         residentWidth = bindings.size();
@@ -159,6 +159,19 @@ final class JoinPlan implements RelationPlan {
         List<ScalarPlan.Binding> both = new ArrayList<>(left); both.addAll(right);
         return hashKeys(syntax.on(), both, left.size(), new ArrayList<>());
     }
+    /** A costed hash candidate: an equality key, and every ON conjunct leaf-gated or gate-safe (planner.md §3.5). */
+    static boolean hashCandidate(SqlParser.Join syntax, List<ScalarPlan.Binding> left, List<ScalarPlan.Binding> right, ScalarPlan.Resolver resolver) {
+        if (hashEligible(syntax, left, right)) return true;
+        if (!syntax.kind().equals("inner") || syntax.natural() || !syntax.using().isEmpty() || syntax.on() == null) return false;
+        List<ScalarPlan.Binding> both = new ArrayList<>(left); both.addAll(right);
+        if (!hashKeys(syntax.on(), both, left.size(), new ArrayList<>(), true)) return false;
+        List<SqlParser.Expr> terms = new ArrayList<>(); terms(syntax.on(), terms);
+        for (SqlParser.Expr term : terms) {
+            if (term instanceof SqlParser.Binary binary && Set.of("=", "<>", "!=").contains(binary.op()) && hashLeaf(binary.left()) && hashLeaf(binary.right())) continue;
+            if (!FilterRules.safe(term, resolver)) return false;
+        }
+        return true;
+    }
     static long hashWork(SqlParser.Join syntax, List<ScalarPlan.Binding> left, List<ScalarPlan.Binding> right, long leftRows, long rightRows) {
         return hashWork(syntax, left, right, leftRows, rightRows, null);
     }
@@ -167,7 +180,7 @@ final class JoinPlan implements RelationPlan {
         if (syntax.natural() || !syntax.using().isEmpty()) {
             List<String> names = syntax.natural() ? left.stream().filter(binding -> !binding.qualifiedOnly() && right.stream().anyMatch(r -> !r.qualifiedOnly() && r.name().equals(binding.name()))).map(ScalarPlan.Binding::name).distinct().toList() : syntax.using();
             for (String name : names) keys.add(new Pair(named(left, name), named(right, name)));
-        } else hashKeys(syntax.on(), both, left.size(), keys);
+        } else hashKeys(syntax.on(), both, left.size(), keys, true);
         return hashWork(leftRows, rightRows, syntax.on(), keys, left, syntax.kind().equals("left"), statistics == null ? null : statistics.rows(hashPredicate(keys, left, right), PlanEstimate.mul(leftRows, rightRows)));
     }
     private static SqlParser.Expr hashPredicate(List<Pair> keys, List<ScalarPlan.Binding> left, List<ScalarPlan.Binding> right) {
@@ -195,15 +208,22 @@ final class JoinPlan implements RelationPlan {
         return hashKeys(condition, bindings, target.size(), keys) ? List.copyOf(keys) : List.of();
     }
     private static boolean hashKeys(SqlParser.Expr expression, List<ScalarPlan.Binding> bindings, int boundary, List<Pair> keys) {
+        return hashKeys(expression, bindings, boundary, keys, false);
+    }
+    /**
+     * The join's equality keys. Strict is the structural leaf gate; wide skips every other conjunct,
+     * which a costed candidate has already passed through the safe-conjunct gate (cost.md §3).
+     */
+    private static boolean hashKeys(SqlParser.Expr expression, List<ScalarPlan.Binding> bindings, int boundary, List<Pair> keys, boolean wide) {
         List<SqlParser.Expr> terms = new ArrayList<>(); terms(expression, terms);
         if (terms.isEmpty()) return false;
         for (SqlParser.Expr term : terms) {
-            if (!(term instanceof SqlParser.Binary binary) || !Set.of("=", "<>", "!=").contains(binary.op()) || !hashLeaf(binary.left()) || !hashLeaf(binary.right())) return false;
+            if (!(term instanceof SqlParser.Binary binary) || !Set.of("=", "<>", "!=").contains(binary.op()) || !hashLeaf(binary.left()) || !hashLeaf(binary.right())) { if (wide) continue; return false; }
             int x = hashSlot(bindings, binary.left()), y = hashSlot(bindings, binary.right());
-            if (x == -2 || y == -2) continue; if (x < 0 || y < 0) return false;
+            if (x == -2 || y == -2) continue; if (x < 0 || y < 0) { if (wide) continue; return false; }
             if (binary.op().equals("=") && (x < boundary) != (y < boundary)) {
                 SqlType first = bindings.get(x).type(), second = bindings.get(y).type();
-                if (first.kind() != second.kind() || !keyable(first)) return false;
+                if (first.kind() != second.kind() || !keyable(first)) { if (wide) continue; return false; }
                 keys.add(x < boundary ? new Pair(x, y - boundary) : new Pair(y, x - boundary));
             }
         }
