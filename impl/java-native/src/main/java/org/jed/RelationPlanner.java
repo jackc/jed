@@ -261,7 +261,7 @@ final class RelationPlanner {
 
     private SqlParser.Statement pushStatement(SqlParser.Statement query, SqlParser.Expr predicate, List<ScalarPlan.Binding> output, QueryEnvironment environment) {
         boolean matching = query instanceof SqlParser.SetOperation set && !(set.kind().equals("union") && set.all())
-            || query instanceof SqlParser.Select select && (select.distinct() || AggregatePlan.needed(select) || WindowSyntax.needed(select));
+            || query instanceof SqlParser.Select select && (select.distinct() || !select.distinctOn().isEmpty() || AggregatePlan.needed(select) || WindowSyntax.needed(select));
         if (matching && !FilterRules.preservesEquality(predicate, environment.resolver(output, new ScalarPlan.Frame()))) return null;
         if (query instanceof SqlParser.Select select) return pushBody(select, predicate, output, environment);
         if (query instanceof SqlParser.SetOperation set) {
@@ -276,7 +276,7 @@ final class RelationPlanner {
     }
 
     private SqlParser.Select pushBody(SqlParser.Select query, SqlParser.Expr predicate, List<ScalarPlan.Binding> output, QueryEnvironment environment) {
-        if (query.limit() != null || query.offset() != null || !query.distinctOn().isEmpty() || query.from().isEmpty()) return null;
+        if (query.limit() != null || query.offset() != null || query.from().isEmpty()) return null;
         if (AggregatePlan.needed(query) && (query.group().isEmpty() || query.group().stream().anyMatch(key -> !(key instanceof SqlParser.Name)))) return null;
         SqlParser.From syntax = query.from().getFirst();
         for (int i = 1; i < query.from().size(); i++) syntax = new SqlParser.Join(syntax, query.from().get(i), "cross", null, List.of(), false);
@@ -307,6 +307,17 @@ final class RelationPlanner {
             }
         }
         if (columns.size() != output.size()) return null;
+        // planner.md §3.2: under DISTINCT ON only a bare ON-key column moves, keeping whole key classes.
+        List<SqlParser.Expr> onKeys = new ArrayList<>();
+        for (SqlParser.Expr key : query.distinctOn()) {
+            SqlParser.Expr resolved = key;
+            if (key instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.INTEGER) {
+                try { int ordinal = ScalarPlan.ordinal(literal.text()); resolved = ordinal >= 1 && ordinal <= columns.size() ? columns.get(ordinal - 1) : null; }
+                catch (NumberFormatException error) { resolved = null; }
+            } else if (key instanceof SqlParser.Name name && name.parts().size() == 1)
+                for (int i = 0; i < output.size(); i++) if (output.get(i).name().equals(name.parts().getFirst())) { resolved = columns.get(i); break; }
+            if (resolved != null) onKeys.add(resolved);
+        }
         Map<String, SqlParser.WindowSpec> definitions = WindowSyntax.definitions(query);
         List<SqlParser.Window> windows = new ArrayList<>();
         for (SqlParser.Item item : query.items()) WindowSyntax.map(item.expression(), value -> { if (value instanceof SqlParser.Window window) windows.add(window); return value; });
@@ -321,6 +332,7 @@ final class RelationPlanner {
             int index = -1;
             for (int i = 0; i < output.size(); i++) if (output.get(i).name().equals(name.parts().getLast()) && (name.parts().size() == 1 || name.parts().subList(0, name.parts().size() - 1).equals(output.get(i).qualifier()))) { if (index >= 0) { admitted[0] = false; return value; } index = i; }
             if (index < 0 || output.get(index).collation().inheritedMissing() || !(columns.get(index) instanceof SqlParser.Name column)) { admitted[0] = false; return value; }
+            if (!query.distinctOn().isEmpty() && onKeys.stream().noneMatch(key -> sameColumn(key, column))) { admitted[0] = false; return value; }
             if (AggregatePlan.needed(query) && query.group().stream().noneMatch(key -> sameColumn(key, column)) && dependentColumns.stream().noneMatch(key -> sameColumn(key, column))) { admitted[0] = false; return value; }
             for (SqlParser.Window window : windows) {
                 SqlParser.WindowSpec spec = window.reference() == null ? WindowSyntax.merge(window.spec(), definitions) : definitions.get(window.reference());
