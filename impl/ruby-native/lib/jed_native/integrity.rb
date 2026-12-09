@@ -25,18 +25,18 @@ module JedNative
   # The registered finding kinds and skip reasons (spec/integrity/findings.toml), cross-checked by a
   # unit test.
   INTEGRITY_KINDS = %w[
-    meta_invalid manifest_page_mismatch catalog_page_corrupt catalog_mismatch sequence_out_of_range
+    meta_invalid manifest_page_mismatch key_block_mismatch catalog_page_corrupt catalog_mismatch sequence_out_of_range
     page_out_of_range page_reached_twice page_corrupt page_type_wrong tree_depth_uneven keys_unordered
-    separator_violation row_key_not_primary_key value_undecodable overflow_chain_corrupt
+    separator_violation leaf_not_canonical row_key_not_primary_key value_undecodable overflow_chain_corrupt
     row_count_mismatch gist_bounds_violation
     live_count_mismatch free_list_corrupt free_page_out_of_range free_page_duplicate free_page_live
     free_page_manifest_dependency
     index_entry_missing index_entry_count_mismatch index_entry_error
     not_null_violation typmod_violation domain_violation domain_check_error check_violation check_error unique_violation
-    foreign_key_violation
+    foreign_key_violation exclusion_violation
   ].freeze
   INTEGRITY_SKIP_REASONS = %w[
-    unparsable_definition missing_host_function missing_loaded_data table_unreadable index_unreadable
+    unparsable_definition missing_host_function missing_host_type missing_loaded_data table_unreadable index_unreadable
   ].freeze
 
   # Reads whole pages of an in-memory domain as an image (pages it never wrote read as zeros).
@@ -506,7 +506,8 @@ module JedNative
       rows = @tables[t[:name]][:rows]
       named = (t[:checks] || []).map { |c| [c[:name], 0, c] } +
               t[:indexes].select { |ix| ix[:unique] && (ix[:kind].nil? || ix[:kind] == 'btree') }.map { |ix| [ix[:name], 1, ix] } +
-              (t[:fks] || []).map { |fk| [fk[:name], 2, fk] }
+              (t[:fks] || []).map { |fk| [fk[:name], 2, fk] } +
+              (t[:exclusions] || []).map { |ex| [ex[:name], 3, ex] }
       named = named.sort_by { |name, kind, _| [name.b, kind] }
       return ([t[:name]] + named.map(&:first)).each { |o| skip(o, 'table_unreadable') } if rows.nil?
 
@@ -515,7 +516,8 @@ module JedNative
         case kind
         when 0 then check_check(t, rows, c)
         when 1 then check_unique(t, c)
-        else check_foreign_key(t, rows, c)
+        when 2 then check_foreign_key(t, rows, c)
+        else check_exclusion(t, rows, c)
         end
       end
     end
@@ -530,6 +532,8 @@ module JedNative
           v = row[ci]
           if v.nil? && (c[:not_null] || c[:pk] || t[:pk].include?(ci))
             add('not_null_violation', object: t[:name], key: key, detail: "column #{c[:name]} is NULL")
+          elsif !not_null_fields_hold?(c[:type], v)
+            add('not_null_violation', object: t[:name], key: key, detail: "column #{c[:name]} holds NULL in a NOT NULL field")
           elsif !v.nil? && !typmod_fixed?(table, c, ci, v)
             add('typmod_violation', object: t[:name], key: key, detail: "column #{c[:name]} exceeds its typmod")
           elsif domains[ci]
@@ -546,7 +550,14 @@ module JedNative
 
       plans = {}
       table[:columns].each_with_index do |column, ci|
-        use = column[:domain] or next
+        use = column[:domain]
+        unless use
+          # A composite (or array of composites) whose fields use domains: their plans (domain.md §3).
+          if @catalog_engine.send(:composite_type_has_domains?, column[:type])
+            plans[ci] = [:composite, column[:type]]
+          end
+          next
+        end
         begin
           @catalog_engine.send(:domain_plan, use.delete_suffix('[]'))
           plans[ci] = use
@@ -633,6 +644,51 @@ module JedNative
         p.nil? || (v % 10**(6 - p)).zero?
       else
         true
+      end
+    end
+
+    # Whether a value holds no NULL in a composite field declared NOT NULL, descending into each field
+    # of a non-NULL composite and each element of a non-NULL array (integrity-check.md §3.4).
+    def not_null_fields_hold?(type, v)
+      return true if v.nil?
+      if (elem = @codec.array_elem(type))
+        return (v.is_a?(Hash) ? v[:elements] : v).all? { |e| not_null_fields_hold?(elem, e) }
+      end
+      if (fields = @codec.composite_fields(type))
+        return fields.each_with_index.all? { |f, i| v[i].nil? ? !f[:not_null] : not_null_fields_hold?(f[:type], v[i]) }
+      end
+
+      true
+    end
+
+    # An EXCLUDE constraint (gist.md §7): each participating row (its predicate TRUE, no element
+    # NULL, no `&&` element empty) conflicts with a row of lesser storage key when every element
+    # comparison holds. Pairwise; a clean backing index makes it equal to the write path's probe.
+    def check_exclusion(t, rows, ex)
+      ix = t[:indexes].find { |i| i[:name] == ex[:index] }
+      definition = ix ? resolve_index(t, ix) : 'unparsable_definition'
+      return skip(ex[:name], definition) if definition.is_a?(String)
+      return skip(ex[:name], 'index_unreadable') unless @index_clean[ix[:name]]
+
+      seen = []
+      rows.each do |key, row|
+        values = ex[:elements].map do |ci, _op|
+          v = row[ci]
+          v.nil? ? nil : @catalog_engine.send(:from_storage_value, t[:columns][ci][:type], v)
+        end
+        takes_part = begin
+          (definition[:where].nil? || definition[:where].call(row)) &&
+            ex[:elements].each_with_index.none? { |(_, op), i| values[i].nil? || (op == '&&' && values[i].empty) }
+        rescue Error
+          false
+        end
+        next unless takes_part
+
+        conflict = seen.any? do |other|
+          ex[:elements].each_with_index.all? { |(_, op), i| op == '&&' ? values[i].overlaps?(other[i]) : Types.compare(values[i], other[i]).zero? }
+        end
+        add('exclusion_violation', object: ex[:name], key: key, detail: 'the row conflicts with a row of lesser storage key') if conflict
+        seen << values
       end
     end
 
@@ -903,7 +959,7 @@ module JedNative
             @check.finding('tree_depth_uneven', object: @object, page: page, detail: "leaf at depth #{depth}, others at #{@leaf_depth}")
           end
           begin
-            keys, regions = @check.codec.parse_pax_leaf(pg[:payload], pg[:item_count], @columns || [])
+            keys, regions, info = @check.codec.parse_pax_leaf(pg[:payload], pg[:item_count], @columns || [])
           rescue Error, StandardError => e
             raise unless @check.decode_error?(e)
 
@@ -911,6 +967,7 @@ module JedNative
           end
           keys = keys.map(&:b)
           check_keys(page, keys, lo, hi)
+          check_canonical(page, pg, keys, regions, info)
           if @gin
             begin
               @postings += keys.sum { |key| IntegrityCheck.gin_run_postings(key) }
@@ -935,6 +992,28 @@ module JedNative
           @readable = false
           @check.finding('page_type_wrong', object: @object, page: page, detail: "page type #{pg[:type]} in a B-tree")
         end
+      end
+
+      # The leaf's content-dependent choices (the longest key prefix, stored exactly when it saves
+      # bytes; each region's smallest kind) are the writer's: its key section and every stored region
+      # equal the encoding of its own keys and stored values (integrity-check.md §3.2).
+      def check_canonical(page, pg, keys, regions, info)
+        fixed = (info[:flags] & FileFormat::LEAF_FIXED_KEY) != 0
+        vals = regions.map do |r|
+          if r[:width]
+            (0...keys.size).map { |i| (r[:bitmap].getbyte(i / 8) & (0x80 >> (i % 8))).zero? ? r[:body].byteslice(i * r[:width], r[:width]) : nil }
+          else
+            r[:spans].map { |span| span.empty? ? nil : span }
+          end
+        end
+        want = begin
+          @check.codec.encode_leaf(@columns || [], keys, vals, fixed).first
+        rescue StandardError
+          nil
+        end
+        return if want && pg[:payload].byteslice(0, want.bytesize) == want
+
+        @check.finding('leaf_not_canonical', object: @object, page: page, detail: "the leaf is not the writer's encoding of its keys and values")
       end
 
       def corrupt(page, message)

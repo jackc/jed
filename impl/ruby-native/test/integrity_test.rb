@@ -136,7 +136,7 @@ module RubyIntegrityTest
         expected = [%w[e_r_excl unparsable_definition], %w[p_future_idx unparsable_definition], %w[x_future_idx unparsable_definition]]
         assert(skips.call(full) == expected, "unparsable full: #{skips.call(full)}")
         constrained = database.integrity_check(constraints: true)
-        assert(skips.call(constrained) == expected + [%w[c_v_check unparsable_definition]], "unparsable constraints: #{skips.call(constrained)}")
+        assert(skips.call(constrained) == expected + [%w[c_v_check unparsable_definition], %w[e_r_excl unparsable_definition]], "unparsable constraints: #{skips.call(constrained)}")
       end
       geo = lambda do |version|
         JedNative::Environment.new.register_function(name: 'geo_hash', args: ['i64'], returns: 'i64', volatility: :immutable,
