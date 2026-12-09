@@ -1,6 +1,6 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: proposed (2026-12-09); D3 revised, D4–D11 decided 2026-12-09, the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
+> **Status: proposed (2026-12-09); D1 and D3–D11 decided 2026-12-09 (D3 revised), the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
 > Nothing here is built. The contract docs describe what the cores do today; §7's steps would
 > change them, each in the same change as its code.
 >
@@ -49,7 +49,7 @@ origin.** Built-in exact matches are tried first, built-in rows decide a call wi
 arguments, a built-in wins a coercion-pass tie, built-in operators resolve before host ones, a host
 implicit cast is a last-step fallback at cost 10, an implicit cast between two built-in types is
 `0A000`, and a casts.toml pair is `42710`. Each rule names the built-in/host distinction. Under one
-registry, the guarantee needs another basis (§4 D1). It is partial already: a host `sqrt(i32)`
+registry, the guarantee needs another basis: the order of components (§4 D1). It is partial already: a host `sqrt(i32)`
 beats `sqrt(decimal)` for an `i32` argument (arg-coercion.md §4.2).
 
 **4. Several rules treat a host registration worse than the same declaration would justify, and
@@ -91,13 +91,16 @@ environment. The places that run with no environment today (a nil environment, t
 fallback, a directory load with no registry) take the one process-wide built-in environment, built
 once by the same routine.
 
-**Registration order is the precedence, not origin.** Every rule of §1 finding 3 is restated in
-terms of *earlier* and *later* registrations: an earlier registration's exact match is tried first,
-an earlier registration wins a tie, an identical signature registered later is `42723` (functions,
-operators and aggregates alike) and a later cast over a pair that has one is `42710`. Since
-`registerBuiltins` runs first, today's guarantee — a host registration does not capture a call
-that resolves without it, except by a strictly cheaper match (§1 finding 3) — holds exactly as far
-as it holds today, with no notion of origin (§4 D1).
+**Component order is the precedence, not origin.** Every rule of §1 finding 3 is restated in
+terms of *earlier* and *later* components (§4 D1): a component's place is its first registration,
+and `registerBuiltins`, the reserved component, registers first. Candidates of every component
+are scored together and the cheapest wins; a tie goes to the earliest component; a call with
+unknown arguments is decided by the earliest component that has a candidate; an identical
+signature registered later is `42723` (functions, operators and aggregates alike), a later cast
+over a pair that has one is `42710`, and a cast is registered only by the component that owns its
+source or target type. So today's guarantee — a host registration does not capture a call that
+resolves without it, except by a strictly cheaper match (§1 finding 3) — holds exactly as far as
+it holds today, with no notion of origin, and holds between two host components too.
 
 **Kernels: a callback or a named engine kernel, for any registrant.** A registration names its
 kernel in one of two ways. A **callback** is code the registrant supplies, as a host's is today.
@@ -268,6 +271,9 @@ so.
 4. **I/O casts.** A host type's text casts are rules a registration replaces; a preloaded type's
    are casts.toml entries (`42710`). One rule for both, so a type moving between preloaded and
    registered does not change which casts may be replaced. S.
+5. **Cast ownership** (D1): `RegisterCast` checks that the registering component owns the source or
+   target type, replacing the `0A000` for an implicit cast between two built-in types. A host
+   cast between two built-in types, explicit ones included, becomes an error. S.
 
 ### 3.6 Types
 
@@ -321,11 +327,35 @@ so.
 Each is a guarantee that exists today *because* origin is distinguished. Recommendations are
 marked; D4 is decided, the rest are not.
 
-- **D1. Precedence.** *Recommended: registration order.* Earlier registrations win exact matches,
-  unknown-argument decisions and ties; a later identical signature is `42723`; a later cast over a
-  pair that has one is `42710`. With built-ins registered first, every statement that resolves
-  today resolves the same in every environment. The alternative, PostgreSQL's best-match-wins with
-  no tiers, lets a host overload capture existing calls and persisted expressions' meaning.
+- **D1. Precedence — decided 2026-12-09: component order.** Precedence is ordered by component,
+  not by single registration: unknown-argument resolution needs a group of candidates to decide
+  alone, or a later `f(text)` would capture `f($1)` from an earlier `f(integer)` through
+  PostgreSQL's preference for the string category (D9), and a later type preferred in `S` would
+  turn `length($1)` into a `42725` tie.
+  1. **Components.** Each component is a tier, placed by its first registration. `registerBuiltins`
+     registers the reserved component first (D5); a host's registrations without a component id
+     form the host's default component.
+  2. **Scoring.** Candidates of every component are scored together by D9's algorithm and the
+     cheapest wins; an exact match is cost 0, so a host's exact `sqrt(i32)` still beats
+     `sqrt(decimal)` for an `i32` argument, as today. A tie goes to the earliest component; a tie
+     within one component is `42725`.
+  3. **Unknown arguments.** The earliest component with a candidate decides the call alone,
+     `42725` included: today's "built-in rows decide", stated by component.
+  4. **Duplicates.** A later identical signature is `42723`, as is a later registration of another
+     kind under a name (D10); a later cast over a pair that has one is `42710`.
+  5. **Cast ownership**, PostgreSQL's rule (`CREATE CAST` requires owning the source or target
+     type): a cast is registered only by the component that owns its source or target type. It
+     replaces today's `0A000` for an implicit cast between two built-in types and is stricter: a host
+     registers no cast between two built-in types, explicit ones included (today `boolean → decimal`
+     is accepted), so no environment can open `int = float` for every statement. A breaking change
+     to the host API, taken in place (CLAUDE.md §10).
+  6. **The guarantee.** A later component never changes how a statement resolves under the earlier
+     ones, except by a strictly cheaper match, as today; it protects one host extension from another
+     registered after it as it protects the built-ins.
+  Rejected: PostgreSQL's best match with no tiers (a host overload can capture or break existing
+  calls, persisted views and `CHECK`s included; PostgreSQL protects only identical signatures, by
+  searching `pg_catalog` first), and ordering single registrations (fails the `f(text)` capture
+  above).
 - **D2. Who vouches.** *Recommended: the registrant.* A host may declare `traps = false`, safe to
   discard, a selectivity class or a size-scaled cost, and the planner trusts it; a false
   declaration is the host's bug (CLAUDE.md §13 binds jed's own surface only; extensibility.md §2).
@@ -530,8 +560,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
 4. **Kinds** (§3.4 items 1–5 and 8), each its own sub-step. Item 8, generic operator lexing (D11),
    depends on no other step and may land first; it changes which SQL lexes, with its corpus
    entries oracle-checked.
-5. **Casts and types** (§3.5, §3.6 items 1–3 and 5): the role list in `scalars.toml` (D6);
-   preloaded types and casts through `RegisterType` and `RegisterCast` naming engine kernels, role
+5. **Casts and types** (§3.5, with item 5's cast ownership; §3.6 items 1–3 and 5): the role list
+   in `scalars.toml` (D6); preloaded types and casts through `RegisterType` and `RegisterCast` naming engine kernels, role
    types first; one registry seeded by `registerBuiltins`; the non-role `scalarType` members
    retired one type at a time; D9's one algorithm (categories and preferred flags on every type,
    coercion costs on implicit casts, `func_select_candidate` and `select_common_type`), with
@@ -539,8 +569,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    pairwise verify.rb cross-check proving the corpus unchanged (D8, D9). functions.md §9.1,
    arg-coercion.md and host-types.md §2.4 and §6.2 change with it.
 6. **Functions and operators through the registry**: catalog.toml codegen emits `registerBuiltins`
-   calls instead of resolver tables; resolution reads only the registry (D1); dedicated resolvers
-   become resolver hooks (§3.1 item 7), then retire one by one as step 3's language covers them.
+   calls instead of resolver tables; resolution reads only the registry, tiered by component
+   (D1); dedicated resolvers become resolver hooks (§3.1 item 7), then retire one by one as step
+   3's language covers them.
 7. **Persistence** (§3.7 items 1–2, §3.4 item 7, §3.6 item 4): the format changes, each with its
    format bump.
 
