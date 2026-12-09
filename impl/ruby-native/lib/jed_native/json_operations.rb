@@ -146,7 +146,7 @@ module JedNative
           selected = left.operator(expression.value == '->>' ? '->' : '#>', right)
           charge(result.bytesize) if selected && (selected.value.is_a?(Hash) || selected.value.is_a?(Array))
         end
-        charge(JsonValue.payload(result.value)) if expression.value == '||' && !(respond_to?(:constant_expression?) && constant_expression?(expression))
+        charge(JsonValue.payload(result.value)) if expression.value == '||' && !(respond_to?(:growth_constant?, true) && growth_constant?(expression))
         return result
       elsif expression.kind == :json_mutator
         charge
@@ -169,7 +169,7 @@ module JedNative
           return nil if replacement.nil?
         end
         result = JsonMutator.change(target, path, replacement&.value, mode: mode, create: mode == :insert || create, after: mode == :insert && create)
-        charge(JsonValue.payload(result.value)) unless mode == :delete || respond_to?(:constant_expression?) && constant_expression?(expression)
+        charge(JsonValue.payload(result.value)) unless mode == :delete || respond_to?(:growth_constant?, true) && growth_constant?(expression)
         return result
       end
       super

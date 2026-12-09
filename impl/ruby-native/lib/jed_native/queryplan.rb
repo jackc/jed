@@ -566,7 +566,12 @@ module JedNative
       else
         columns = table_columns(stored, statement[:alias] || name)
         predicate = statement[:where] && plan_filter(statement[:where], columns)
-        child = plan_scan(stored, predicate, statement)
+        begin
+          previous, @native_dml_scan = @native_dml_scan, true
+          child = plan_scan(stored, predicate, statement)
+        ensure
+          @native_dml_scan = previous
+        end
         if predicate
           rows = [child.rows, estimate_predicate(stored[:rows].length, predicate)].min
           detail = @explain_options[:verbose] ? "filter=#{plan_expression(predicate)}" : "conjuncts=#{conjunctions(predicate).length}"

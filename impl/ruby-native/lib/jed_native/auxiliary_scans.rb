@@ -229,7 +229,11 @@ module JedNative
       when Array then value.all? { |child| scan_constant_tree?(child) }
       when Expression
         return true if value.kind == :initplan || value.kind == :outer
-        return constant_expression?(value) unless initplan_inside?(value.args) || expression_nodes(value).any? { |node| node.kind == :outer }
+        # UPDATE / DELETE mark the WHERE uncorrelated subqueries before
+        # choosing the target access path: one is a constant operand (cost.md
+        # "Subqueries", estimator.md §9.3). A SELECT plans before that pass.
+        return true if @native_dml_scan && uncorrelated_subquery_operand?(value)
+        return constant_expression?(value) unless initplan_inside?(value.args) || expression_nodes(value).any? { |node| node.kind == :outer || @native_dml_scan && uncorrelated_subquery_operand?(node) }
         case value.kind
         when :column, :subquery, :exists, :array_query, :query_compare, :query_value, :query_membership, :row_query_compare, :date_clock, :host_call then false
         when :call
@@ -239,6 +243,11 @@ module JedNative
         end
       else true
       end
+    end
+
+    def uncorrelated_subquery_operand?(expression)
+      return false unless expression.extra.is_a?(Hash) && expression.extra[:subquery_origin]
+      expression.kind == :literal || expression.kind == :query_value && !expression.extra[:correlated] && expression.extra[:query_kind] != :exists
     end
 
     def initplan_inside?(value)

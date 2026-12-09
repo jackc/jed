@@ -105,6 +105,9 @@ module JedNative
           operator = { '=' => '=', '<>' => '<>', '!=' => '!=', '<' => '>', '<=' => '>=', '>' => '<', '>=' => '<=' }.fetch(operator)
         end
         return nil unless left.kind == :column
+        # Facts read a plan-time literal or a parameter; any other operand (an
+        # unrun subquery among them) keeps the structural rule (statistics.md §6).
+        return nil unless statistics_literal_operand?(right)
         distribution = statistics_distribution(stored, left.value)
         return nil unless distribution && distribution[:ndv]
         value = statistics_operand(right, stored[:columns][left.value][:type])
@@ -169,6 +172,12 @@ module JedNative
       end
       gin = statistics_gin_predicate(expression, stored)
       gin && gin[:rows]
+    end
+
+    def statistics_literal_operand?(expression)
+      return false if expression.extra.is_a?(Hash) && expression.extra[:subquery_origin]
+      return true if %i[literal param].include?(expression.kind)
+      expression.kind == :cast && expression.args.first.kind == :literal
     end
 
     def statistics_operand(expression, type)

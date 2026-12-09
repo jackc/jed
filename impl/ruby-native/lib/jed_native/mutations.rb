@@ -148,7 +148,7 @@ module JedNative
       return_scope, return_exprs, return_columns = mutation_returning(stmt, t, :update)
       checks = mutation_checks(t)
       changes = []
-      candidates = primary_scan(t, predicate)
+      candidates = dml_target_scan(t, predicate)
       unless candidates
         charge(full_scan_pages(t))
         charge_scan_payload(t)
@@ -185,6 +185,13 @@ module JedNative
       result
     end
 
+    def dml_target_scan(stored, predicate)
+      previous, @native_dml_scan = @native_dml_scan, true
+      primary_scan(stored, predicate)
+    ensure
+      @native_dml_scan = previous
+    end
+
     def delete(stmt)
       raise Error.new('0A000', 'DELETE USING is not implemented') if stmt[:using] && !stmt[:using].empty?
       t = table(stmt[:table])
@@ -192,7 +199,7 @@ module JedNative
       predicate = compile_filter(stmt[:where], scope)
       return_scope, return_exprs, return_columns = mutation_returning(stmt, t, :delete)
       changes, removed = [], {}
-      candidates = primary_scan(t, predicate)
+      candidates = dml_target_scan(t, predicate)
       unless candidates
         charge(full_scan_pages(t))
         charge_scan_payload(t)

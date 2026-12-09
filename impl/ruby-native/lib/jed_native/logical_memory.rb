@@ -38,8 +38,11 @@ module JedNative
       when nil then true
       when Array then value.all? { |child| constant_expression?(child) }
       when Expression
-        return false if value.extra.is_a?(Hash) && value.extra[:subquery_origin]
-        return value.instance_variable_get(:@native_constant) if value.instance_variable_defined?(:@native_constant)
+        # An uncorrelated subquery is one value per statement: constant for the
+        # growth rule (cost.md), never for planning, which sees it before it runs.
+        return @native_growth_mode && value.kind == :literal if value.extra.is_a?(Hash) && value.extra[:subquery_origin]
+        memo = @native_growth_mode ? :@native_growth_constant : :@native_constant
+        return value.instance_variable_get(memo) if value.instance_variable_defined?(memo)
         constant = case value.kind
         when :literal, :param then true
         when :column, :outer, :subquery, :exists, :array_query, :query_compare, :query_value, :query_membership, :row_query_compare then false
@@ -48,7 +51,7 @@ module JedNative
           (!entries || entries.all? { |_, volatility| volatility == 'immutable' }) && constant_expression?(value.args)
         else constant_expression?(value.args)
         end
-        value.instance_variable_set(:@native_constant, constant)
+        value.instance_variable_set(memo, constant)
         constant
       else true
       end
@@ -57,7 +60,7 @@ module JedNative
     def evaluate(expression, row, group = nil)
       charge if %i[array row].include?(expression.kind) && !@native_literal_container
       result = super
-      return result if result.nil? || constant_expression?(expression)
+      return result if result.nil? || growth_constant?(expression)
       growth = expression.kind == :array ||
                expression.kind == :binary && expression.value == '||' ||
                expression.kind == :call && GROWTH_FUNCTIONS.include?(expression.value)
@@ -68,6 +71,13 @@ module JedNative
       end
       charge(LogicalMemory.payload(result, expression.type)) if growth
       result
+    end
+
+    def growth_constant?(expression)
+      previous, @native_growth_mode = @native_growth_mode, true
+      constant_expression?(expression)
+    ensure
+      @native_growth_mode = previous
     end
 
     def assignment_value(expression)
