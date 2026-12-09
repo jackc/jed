@@ -135,7 +135,7 @@ final class CatalogCodec {
                     if (stateBody == null) throw corrupt("a table definition has no state entry");
                     Encoding.Reader state = new Encoding.Reader(stateBody);
                     long root = state.unsigned(4); byte[] rootTag = state.raw(pager.layout().tagBytes()); long rows = state.unsigned(8);
-                    List<Engine.Index> indexes = readIndexes(in, name, columns, pager, meta, state, directory);
+                    List<Engine.Index> indexes = readIndexes(in, name, columns, pager, meta, state, directory, types);
                     if (state.remaining() != 0) throw corrupt("a table state entry has the wrong length");
                     List<Engine.ForeignKey> foreignKeys = new ArrayList<>(); byte[] previousForeignKey = null;
                     for (int f = in.u16(); f > 0; f--) {
@@ -206,7 +206,7 @@ final class CatalogCodec {
         return new Loaded(snapshot, catalog.tree(), catalog.entries());
     }
 
-    private static List<Engine.Index> readIndexes(Encoding.Reader in, String table, List<Engine.Column> columns, Pager pager, PlaintextRecovery.Meta meta, Encoding.Reader state, TypeDirectory.Loaded directory) throws IOException {
+    private static List<Engine.Index> readIndexes(Encoding.Reader in, String table, List<Engine.Column> columns, Pager pager, PlaintextRecovery.Meta meta, Encoding.Reader state, TypeDirectory.Loaded directory, Map<String, SqlType> types) throws IOException {
         int count = in.u16(); List<Engine.Index> indexes = new ArrayList<>(count); byte[] previous = null;
         var bindings = columns.stream().map(column -> new ScalarPlan.Binding(List.of(table), column.name(), column.type(), false, false, CollationDerivation.collatable(column.type()) ? CollationDerivation.implicit(column.collation()) : CollationDerivation.NONE)).toList();
         for (int n = 0; n < count; n++) {
@@ -237,7 +237,9 @@ final class CatalogCodec {
             SqlParser.StoredExpression predicate = (flags & 2) == 0 ? null : storedExpression(text(in.sized()), "index \"" + indexName + "\" of table \"" + table + "\"");
             List<HostDependencies.Dependency> hostDependencies = (flags & 4) == 0 ? List.of() : readHostDependencies(in, directory);
             if (kind != 0 && !hostDependencies.isEmpty()) throw corrupt("host dependencies on non-B-tree index");
-            ScalarPlan.Resolver schemaResolver = new ScalarPlan.Resolver(new SqlValue[0], bindings, new ScalarPlan.Frame()).persisted().schemaFunctions(hostDependencies.stream().map(HostDependencies.Dependency::schemaFunction).toList());
+            // An expression key may name a user type (ROW(...)::t, a cast to an enum or domain): resolve it against the loaded types.
+            QueryEnvironment typeScope = new QueryEnvironment(null, new SqlValue[0]); typeScope.namedTypes(types);
+            ScalarPlan.Resolver schemaResolver = new ScalarPlan.Resolver(new SqlValue[0], bindings, new ScalarPlan.Frame(), typeScope, null).persisted().schemaFunctions(hostDependencies.stream().map(HostDependencies.Dependency::schemaFunction).toList());
             for (int k = 0; k < keys.size(); k++) {
                 var key = keys.get(k);
                 if (key.expression() != null) keys.set(k, new Engine.IndexKey(-1, key.expression(), StoredDefinitions.parsed(key.expression()) ? schemaResolver.resolve(key.expression(), null).type() : SqlType.UNKNOWN, false, false, key.collation()));
