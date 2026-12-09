@@ -163,7 +163,10 @@ public final class DurableCommitter {
             throw new IllegalArgumentException("invalid durable commit generation");
         }
         Map<Long, byte[]> staged = new HashMap<>();
-        List<ManifestEncoder.Write> body = new ArrayList<>(), manifest = new ArrayList<>();
+        List<ManifestEncoder.Write> body = new ArrayList<>(), manifest = new ArrayList<>(), freeListWrites = new ArrayList<>();
+        // The tree's own pages are written against the tree's high-water, then the free-list and manifest
+        // pages the commit plan allocated past it (pager.md §7: each growth precedes the writes needing it).
+        long treeHigh = before.pageCount();
         for (var write : writes) {
             long id = write.page();
             byte[] bytes = write.bytes();
@@ -198,7 +201,7 @@ public final class DurableCommitter {
             if (header.stamp() != (int) (next.txid() & 0xffff) || !isManifest && header.type() == 8) {
                 throw new IllegalArgumentException("staged page has wrong type or transaction stamp");
             }
-            if (!isManifest) body.add(write);
+            if (!isManifest) { body.add(write); if (header.type() != 7) treeHigh = Math.max(treeHigh, write.page() + 1); else freeListWrites.add(write); }
         }
         // Truncation must retire only pages safe at the fallback and at all pins.
         for (long id = next.pageCount(); id < before.pageCount(); id++) {
@@ -240,8 +243,10 @@ public final class DurableCommitter {
                 if (directoryBarrier != null) directoryBarrier.run();
                 if (current.needsStabilization()) pager.sync();
             }
+            pager.reserve(Math.min(treeHigh, next.pageCount()));
+            for (var write : body) if (!freeListWrites.contains(write)) pager.writePage(write.page(), staged.get(write.page()));
             pager.reserve(next.pageCount());
-            for (var write : body) pager.writePage(write.page(), staged.get(write.page()));
+            for (var write : freeListWrites) pager.writePage(write.page(), staged.get(write.page()));
             for (var write : manifest) pager.writePage(write.page(), staged.get(write.page()));
             pager.writePage(slot, next.encoded());
             if (durable) pager.sync();
