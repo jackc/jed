@@ -145,10 +145,12 @@ internal struct GistTree: Sendable {
     func search(queries: [GistQuery], strategies: [GistStrategy], meter: CostMeter? = nil) throws -> GistSearchResult {
         try GistTuple.validateCount(queries.count, opclasses)
         try GistTuple.validateCount(strategies.count, opclasses)
-        var needsScan = false, impossible = false
+        // An empty `@>` query leaves its column unconstrained (TRUE for every
+        // non-NULL range); a bound with no constrained column full-scans (gist.md §5.2).
+        var unconstrained = Array(repeating: false, count: opclasses.count), impossible = false
         for index in opclasses.indices {
             switch (opclasses[index].isRange, queries[index], strategies[index]) {
-            case (true, .range(let range), .contains): needsScan = needsScan || range.isEmpty
+            case (true, .range(let range), .contains): unconstrained[index] = range.isEmpty
             case (true, .range(let range), .overlaps): impossible = impossible || range.isEmpty
             case (false, .scalar(let key), .equal):
                 _ = try opclasses[index].matches(.scalar(min: key, max: key), query: queries[index], strategy: .equal, leaf: true)
@@ -158,14 +160,14 @@ internal struct GistTree: Sendable {
         if impossible {
             return GistSearchResult(storageKeys: [], nodesVisited: 0, interiorsVisited: 0, requiresFullScan: false)
         }
-        if needsScan { return GistSearchResult(storageKeys: [], nodesVisited: 0, interiorsVisited: 0, requiresFullScan: true) }
+        if unconstrained.allSatisfy({ $0 }) { return GistSearchResult(storageKeys: [], nodesVisited: 0, interiorsVisited: 0, requiresFullScan: true) }
         // The resident empty root has no durable page, but searching it is one
         // logical visit in the frozen cost contract. Empty-overlap and NULL
         // probes are eliminated by the caller before this descent.
         guard let root else { return GistSearchResult(storageKeys: [], nodesVisited: 1, interiorsVisited: 0, requiresFullScan: false) }
         var keys: [[UInt8]] = [], nodes = 0, interiors = 0
         func matches(_ bound: [GistBound], leaf: Bool) throws -> Bool {
-            for index in opclasses.indices {
+            for index in opclasses.indices where !unconstrained[index] {
                 if try !opclasses[index].matches(bound[index], query: queries[index], strategy: strategies[index], leaf: leaf) { return false }
             }
             return true

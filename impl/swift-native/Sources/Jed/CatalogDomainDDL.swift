@@ -131,7 +131,9 @@ internal extension CatalogDDL {
                         for column in table.columns {
                             if case .expression(let expression) = column.defaultValue,
                                SequenceReferences.contains(target.name, in: expression.text) {
-                                throw JedError(definition.cascade ? "0A000" : "2BP01", "default value depends on sequence \(target.name)")
+                                // An identity column's sequence is internal to the column: CASCADE
+                                // does not drop it (2BP01), where a serial column's is 0A000.
+                                throw JedError(definition.cascade && column.identity == nil ? "0A000" : "2BP01", "default value depends on sequence \(target.name)")
                             }
                         }
                     }

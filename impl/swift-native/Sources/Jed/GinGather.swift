@@ -36,15 +36,23 @@ internal struct GinGather {
     /// Source OR arms are gathered independently and in source order; a full
     /// scan arm wins before any posting read, including over an empty arm.
     static func gather(_ arms: [GinQuery], index: GinIndex, meter: CostMeter? = nil) throws -> GinGatherResult {
-        for arm in arms { if case .fullScan = arm {
+        try gather(arms.map { ($0, index) }, meter: meter)
+    }
+    /// Each arm gathers through its own index in source order; the candidate
+    /// set is the union of their storage keys (gin.md §6.3).
+    static func gather(_ arms: [(GinQuery, GinIndex)], meter: CostMeter? = nil) throws -> GinGatherResult {
+        for arm in arms { if case .fullScan = arm.0 {
             return GinGatherResult(candidates: GinCandidates([]), pageReads: 0, ginEntries: 0, requiresFullScan: true)
         } }
-        var gatherer = GinGather(index: index, meter: meter), result: [[UInt8]] = []
-        for arm in arms {
-            if case .gather(let tree) = arm, let normalized = tree.normalized() {
+        var result: [[UInt8]] = [], pageReads = 0, ginEntries = 0
+        for (query, index) in arms {
+            if case .gather(let tree) = query, let normalized = tree.normalized() {
+                var gatherer = GinGather(index: index, meter: meter)
                 result = union(result, try gatherer.evaluate(normalized))
+                pageReads += gatherer.pageReads; ginEntries += gatherer.ginEntries
             }
         }
+        let gatherer = (pageReads: pageReads, ginEntries: ginEntries)
         // The baseline charges this block after gather; the caller adds logical
         // page_reads and table point-fetches to its scan block. Preserve that
         // guard order while polling cancellation inside the traversal.

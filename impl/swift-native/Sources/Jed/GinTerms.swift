@@ -64,29 +64,76 @@ internal enum GinTerms {
 }
 
 internal struct GinOpclass: Sendable {
+    /// The array element type; nil for `jsonb_ops`.
+    let elementType: SQLType?
+    /// The element when it is a scalar.
     let element: ScalarType?
-    var isJSON: Bool { element == nil }
+    var isJSON: Bool { elementType == nil }
 
     init(type: TypeDescriptor) throws {
         switch type.type {
-        case .scalar(.jsonb): element = nil
-        case .array(.scalar(let element)):
-            switch element {
-            case .json, .jsonb, .jsonpath: throw JedError("0A000", "GIN array element type is not supported")
-            default: self.element = element
+        case .scalar(.jsonb): elementType = nil; element = nil
+        case .array(let elementType):
+            switch elementType {
+            // json has no equality, so containment cannot compare its elements (gin.md §3).
+            case .scalar(.json): throw JedError("42883", "could not identify a comparison function for type json")
+            case .scalar(.jsonpath): throw JedError("0A000", "GIN array element type is not supported")
+            case .scalar(let scalar): element = scalar
+            // Enum, keyable composite and jsonb elements key by their own keys (gin.md §4.6).
+            case .enumType: element = nil
+            case .composite:
+                do { try KeyEncoding.validateType(elementType) }
+                catch { throw JedError("0A000", "GIN array element type is not supported") }
+                element = nil
+            default: throw JedError("0A000", "GIN array element type is not supported")
             }
-        case .array: throw JedError("0A000", "GIN array element type is not supported")
+            self.elementType = elementType
         default: throw JedError("42704", "type \(type.type.name) has no default GIN operator class")
         }
     }
 
     func elementTerm(_ value: SQLValue) throws -> [UInt8] {
-        guard let element else { throw JedError("42804", "array term requires an array operator class") }
+        guard let elementType else { throw JedError("42804", "array term requires an array operator class") }
+        let cut = GinTerms.maximumContentBytes
         switch (element, value) {
-        case (.text, .text(let text)): return GinTerms.terminated(text.utf8.prefix(GinTerms.maximumContentBytes))
-        case (.bytea, .bytea(let bytes)): return GinTerms.terminated(bytes.prefix(GinTerms.maximumContentBytes))
-        case (.decimal, .decimal(let decimal)): return Array(decimal.keyBytes().prefix(GinTerms.maximumContentBytes))
-        default: return try KeyEncoding.encode(value, type: TypeDescriptor(.scalar(element)))
+        case (.text, .text(let text)): return GinTerms.terminated(text.utf8.prefix(cut))
+        // bpchar strips its trailing spaces before the cut (gin.md §4.2).
+        case (.bpchar, .bpchar(let text)), (.bpchar, .text(let text)):
+            var bytes = Array(text.utf8)
+            while bytes.last == 0x20 { bytes.removeLast() }
+            return GinTerms.terminated(bytes.prefix(cut))
+        case (.bytea, .bytea(let bytes)): return GinTerms.terminated(bytes.prefix(cut))
+        case (.decimal, .decimal(let decimal)): return Array(decimal.keyBytes().prefix(cut))
+        case (.jsonb?, .jsonb(let document)): return Array(KeyEncoding.jsonbKey(document).prefix(cut))
+        case (nil, _):
+            return Array(try KeyEncoding.encode(value, type: TypeDescriptor(elementType)).prefix(cut))
+        default: return try KeyEncoding.encode(value, type: TypeDescriptor(elementType))
+        }
+    }
+
+    /// Whether a `c = ANY(col)` record operand keys as a stored composite
+    /// element: every field of the field's kind, an integer within its width
+    /// (gin.md §4.6). Otherwise the bound gathers by the full scan.
+    func recordKeys(_ value: SQLValue) -> Bool {
+        guard case .composite(let type)? = elementType, case .composite(let values) = value else { return true }
+        let fields = type.fields
+        guard fields.count == values.count else { return false }
+        return zip(fields, values).allSatisfy { field, value in
+            if value.isNull { return true }
+            switch (field.descriptor.type, value) {
+            case (.scalar(let scalar), .integer(let number)): return scalar.integerWidth != nil && scalar.admits(number)
+            case (.scalar(let scalar), _): return scalar.integerWidth == nil && (try? ContainerCasts.store(value, to: field.descriptor)) != nil
+                && Self.sameKind(scalar, value)
+            default: return true
+            }
+        }
+    }
+    private static func sameKind(_ scalar: ScalarType, _ value: SQLValue) -> Bool {
+        switch (scalar, value) {
+        case (.text, .text), (.bpchar, .bpchar), (.bytea, .bytea), (.uuid, .uuid), (.decimal, .decimal), (.boolean, .boolean),
+             (.timestamp, .timestamp), (.timestamptz, .timestamptz), (.time, .time), (.date, .date), (.interval, .interval),
+             (.f32, .f32), (.f64, .f64), (.json, .json), (.jsonb, .jsonb), (.jsonpath, .jsonpath): return true
+        default: return false
         }
     }
     func indexTerms(_ value: SQLValue) throws -> [[UInt8]] {
@@ -111,7 +158,8 @@ internal struct GinOpclass: Sendable {
     /// A comparison operand may be a wider integer, decimal or float than the
     /// indexed element. An inexact conversion cannot equal any stored element.
     func queryTerm(_ value: SQLValue) throws -> [UInt8]? {
-        guard let element, !value.isNull else { return nil }
+        guard !isJSON, !value.isNull else { return nil }
+        guard let element else { return try elementTerm(value) }
         var converted = value
         if element.integerWidth != nil {
             let integer: Int64

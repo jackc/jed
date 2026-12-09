@@ -126,3 +126,27 @@ internal enum KeyEncoding {
         return writer.bytes
     }
 }
+
+extension KeyEncoding {
+    /// `jsonb-order-preserving` (encoding.md §2.13): exercised only as the GIN
+    /// element term of a `jsonb[]` column, not as an ordered key.
+    static func jsonbKey(_ document: SQLJSONValue) -> [UInt8] {
+        if case .array(let elements) = document, elements.isEmpty { return [0x01] }
+        var out: [UInt8] = []
+        func count(_ n: Int) { let v = UInt32(n); out += [UInt8(v >> 24), UInt8(truncatingIfNeeded: v >> 16), UInt8(truncatingIfNeeded: v >> 8), UInt8(truncatingIfNeeded: v)] }
+        func node(_ value: SQLJSONValue) {
+            switch value {
+            case .null: out.append(0x02)
+            case .string(let text): out.append(0x03); out += GinTerms.terminated(text.utf8)
+            case .number(let number): out.append(0x04); out += number.keyBytes()
+            case .boolean(let flag): out.append(flag ? 0x06 : 0x05)
+            case .array(let elements): out.append(0x07); count(elements.count); elements.forEach(node)
+            case .object(let members):
+                out.append(0x08); count(members.count)
+                for member in members { out += GinTerms.terminated(member.key.utf8); node(member.value) }
+            }
+        }
+        node(document)
+        return out
+    }
+}

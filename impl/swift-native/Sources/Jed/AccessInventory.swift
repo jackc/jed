@@ -62,14 +62,16 @@ internal struct ScanCandidate {
         switch path { case .primary: .primary; case .ordered: .ordered; case .gist: .gist; case .gin: .gin
         case .primaryIntervals: .primaryIntervals; case .orderedIntervals: .orderedIntervals; case .full: .full }
     }
-    var indexName: SQLText? { orderedDefinition?.index.name ?? gist?.index.name ?? gin?.index.name }
+    var indexName: SQLText? {
+        orderedDefinition?.index.name ?? gist?.index.name ?? gin.map { SQLText(validatedUTF8: Array($0.indexNames.map(\.description).joined(separator: ", ").utf8)) }
+    }
     var usesOuter: Bool {
         if let intervals { return intervals.usesOuter }
         let expressions: [ResolvedExpression]
         switch path {
         case .primary(let bound): expressions = bound.accessPredicate.map { [$0] } ?? []
         case .ordered(let bound, _): expressions = bound.terms.flatMap { $0.map(\.source) }
-        case .gist(let bound): expressions = [bound.operand]
+        case .gist(let bound): expressions = bound.components.map(\.operand)
         case .gin(let bound): expressions = bound.arms.map(\.operand)
         case .full, .primaryIntervals, .orderedIntervals: expressions = []
         }
@@ -106,7 +108,7 @@ internal struct ScanCandidate {
                 .estimate(store: store, index: index, tableRows: table.rowCount)
         }
         if let gin { return try gin.estimate(parameters: parameters, table: table, snapshot: snapshot, planningProbe: context.planningProbe) }
-        if let gist { return gist.estimate(table: table, store: store) }
+        if let gist { return try gist.estimate(table: table, store: store) { try model.rows($0, input: $1) } }
         let access: ResolvedExpression?, tree: BPlusTree, unique: Bool, pointPages: Int64
         switch path {
         case .primary(let bound):
@@ -165,13 +167,14 @@ internal struct ScanCandidate {
             let constrained = bound.definition.keys.prefix(bound.prefixCount).reduce(into: Set<Int>()) { $0.formUnion(columns($1)) }
             partial = QueryEstimate.conjuncts(predicate).filter { columns($0).isDisjoint(with: constrained) }
         }
-        let structural = PlanCardinality(table: nil, snapshot: nil, parameters: parameters, collatedKey: context.collatedKey, planningProbe: context.planningProbe)
         func selected(_ input: Int64) throws -> Int64 {
             // A complete unique tuple is value-blind after NULL and pairwise
             // contradiction checks. Statistics cannot refine its one-row cap.
             if unique { return min(input, 1) }
             var result = try model.rows(access, input: input)
-            for predicate in partial { result = try structural.rows(predicate, input: result) }
+            // The predicate's selectivity, refined by column statistics once
+            // the table is analyzed (indexes.md §9.2).
+            for predicate in partial { result = try model.rows(predicate, input: result) }
             return result
         }
         let rows = try selected(table.rowCount)
@@ -227,11 +230,13 @@ internal enum AccessInventory {
             let definition: OrderedIndexPlan
             do {
                 try CatalogEnvironment.checkIndex(index, table: table, image: snapshot.catalog, environment: settings.environment,
-                    borrowedTypes: snapshot.types, rowTypes: store.tree.types)
+                    borrowedTypes: snapshot.borrowedTypes, rowTypes: store.tree.types)
                 definition = try OrderedIndexPlan.resolve(table: table, index: index, snapshot: snapshot, settings: settings, context: context)
             } catch { continue } // Stale definitions remain readable through another path.
             if let required = definition.predicate,
-               !PredicateImplication.implies(predicate.map { [$0] } ?? [], predicate: required) { continue }
+               !PredicateImplication.implies(predicate.map { [$0] } ?? [], predicate: required, parameter: {
+                   PlanningProbe.parameter($0, parameters: settings.planningParameters, probe: settings.planningProbe)
+               }) { continue }
             if let set = IntervalPlan.ordered(predicate: predicate, definition: definition) {
                 orderedSets.append(candidate(.orderedIntervals(set, tree)))
             }
@@ -249,24 +254,56 @@ internal enum AccessInventory {
             }
         }
         for index in table.indexes.filter({ $0.kind == 2 }).sorted(by: { $0.name < $1.name }) {
-            guard let tree = snapshot.gistTrees[index.name],
-                  let plan = GistScanPlan.resolve(index: index, tree: tree, predicate: predicate,
-                    types: store.tree.types, allowOuter: allowOuter, subqueryOperands: subqueryOperands) else { continue }
+            guard let tree = snapshot.gistTrees[index.name] else { continue }
+            var partial: ResolvedExpression?
             do {
                 try CatalogEnvironment.checkIndex(index, table: table, image: snapshot.catalog, environment: settings.environment,
-                    borrowedTypes: snapshot.types, rowTypes: store.tree.types)
+                    borrowedTypes: snapshot.borrowedTypes, rowTypes: store.tree.types)
+                if index.predicate != nil {
+                    var ordinary = index; ordinary.kind = 0
+                    partial = try OrderedIndexPlan.resolve(table: table, index: ordinary, snapshot: snapshot,
+                        settings: settings, context: context, orderedKeys: false).predicate
+                }
             } catch { continue }
+            // A partial GiST index serves a read only when the WHERE implies its
+            // predicate (gist.md §5.1); an INL sibling follows the join rule.
+            guard let plan = GistScanPlan.resolve(index: index, tree: tree, predicate: predicate,
+                    types: store.tree.types, allowOuter: allowOuter, subqueryOperands: subqueryOperands,
+                    partial: partial, implied: { required in
+                        allowOuter || PredicateImplication.implies(predicate.map { [$0] } ?? [], predicate: required, parameter: {
+                            PlanningProbe.parameter($0, parameters: settings.planningParameters, probe: settings.planningProbe)
+                        })
+                    }) else { continue }
             result.append(candidate(.gist(plan)))
         }
+        var ginFound = false
         for index in table.indexes.filter({ $0.kind == 1 }).sorted(by: { $0.name < $1.name }) {
             guard let tree = snapshot.indexes[index.name],
                   let plan = GinScanPlan.resolve(index: index, store: tree, predicate: predicate, types: store.tree.types,
                     allowOuter: allowOuter, subqueryOperands: subqueryOperands) else { continue }
             do {
                 try CatalogEnvironment.checkIndex(index, table: table, image: snapshot.catalog, environment: settings.environment,
-                    borrowedTypes: snapshot.types, rowTypes: store.tree.types)
+                    borrowedTypes: snapshot.borrowedTypes, rowTypes: store.tree.types)
             } catch { continue }
             result.append(candidate(.gin(plan)))
+            ginFound = true
+        }
+        // A multi-arm bound across GIN indexes or key columns is inventoried only
+        // when the relation has no other GIN candidate (gin.md §6.3).
+        if !ginFound, !allowOuter {
+            var usable: [(CatalogIndex, TableStore)] = []
+            for index in table.indexes.filter({ $0.kind == 1 }).sorted(by: { $0.name < $1.name }) {
+                guard let tree = snapshot.indexes[index.name] else { continue }
+                do {
+                    try CatalogEnvironment.checkIndex(index, table: table, image: snapshot.catalog, environment: settings.environment,
+                        borrowedTypes: snapshot.borrowedTypes, rowTypes: store.tree.types)
+                } catch { continue }
+                usable.append((index, tree))
+            }
+            if let plan = GinScanPlan.resolveAcross(indexes: usable, predicate: predicate, types: store.tree.types,
+                                                    subqueryOperands: subqueryOperands) {
+                result.append(candidate(.gin(plan)))
+            }
         }
         if let primarySet { result.append(candidate(.primaryIntervals(primarySet))) }
         result += orderedSets
@@ -332,8 +369,8 @@ internal final class AccessCursor {
             secondary = true
             cursor = access.cursor(index)
         case .gist(let plan):
-            guard let query = try plan.query(context) else { return }
-            let result = try plan.tree.search(queries: [query], strategies: [plan.strategy], meter: context.meter)
+            guard let queries = try plan.queries(context) else { return }
+            let result = try plan.tree.search(queries: queries, strategies: plan.components.map(\.strategy), meter: context.meter)
             if result.requiresFullScan {
                 try ScanCost.charge(candidate.store, touched: touched, meter: context.meter)
                 cursor = ScanAccess.full.cursor(candidate.store, descending: descending)
@@ -351,7 +388,7 @@ internal final class AccessCursor {
                 secondary = true; ginCandidates = GinCandidates(result.storageKeys)
             }
         case .gin(let plan):
-            let result = try GinGather.gather(plan.queries(context), index: GinIndex(tree: plan.store.tree), meter: context.meter)
+            let result = try GinGather.gather(plan.gatherArms(context), meter: context.meter)
             if result.requiresFullScan {
                 try ScanCost.charge(candidate.store, touched: touched, meter: context.meter)
                 cursor = ScanAccess.full.cursor(candidate.store, descending: descending)

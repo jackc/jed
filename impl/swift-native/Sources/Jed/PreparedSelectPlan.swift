@@ -165,7 +165,7 @@ internal final class PreparedSelectPlan {
             let definition = candidate.orderedDefinition
             guard PreparedExpressions.reusable([candidate.predicate, definition?.predicate].compactMap { $0 }
                 + (definition?.keys ?? []) + (candidate.gin?.arms.map(\.operand) ?? [])
-                + (candidate.gist.map { [$0.operand] } ?? [])) else { return nil }
+                + (candidate.gist.map { $0.components.map(\.operand) + $0.partialConjuncts } ?? [])) else { return nil }
         }
         if let source = value.relation { guard let detached = Relation(source) else { return nil }; relation = detached }
         else { relation = nil }

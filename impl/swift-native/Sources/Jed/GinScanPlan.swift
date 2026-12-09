@@ -108,12 +108,75 @@ internal struct GinPredicate {
 }
 
 internal struct GinScanPlan {
+    /// One arm of a multi-arm bound resolved to its own (index, key column)
+    /// (gin.md §6.3 "Across indexes and columns").
+    struct Part {
+        let index: CatalogIndex
+        let store: TableStore
+        let column: Int
+        let keyOrdinal: Int
+        let arm: GinPredicate
+    }
     let index: CatalogIndex
     let store: TableStore
     let column: Int
     let keyOrdinal: Int
     let arms: [GinPredicate]
-    var columns: [Int] { index.keys.compactMap { if case .column(let ordinal) = $0 { return ordinal }; return nil } }
+    /// Non-nil for a multi-arm bound across indexes or key columns.
+    var parts: [Part]? = nil
+    var columns: [Int] { Self.keyColumns(index) }
+    static func keyColumns(_ index: CatalogIndex) -> [Int] {
+        index.keys.compactMap { if case .column(let ordinal) = $0 { return ordinal }; return nil }
+    }
+    /// The distinct index names in first-arm order (the EXPLAIN name).
+    var indexNames: [SQLText] {
+        guard let parts else { return [index.name] }
+        var names: [SQLText] = []
+        for part in parts where !names.contains(part.index.name) { names.append(part.index.name) }
+        return names
+    }
+
+    init(index: CatalogIndex, store: TableStore, column: Int, keyOrdinal: Int, arms: [GinPredicate]) {
+        self.index = index; self.store = store; self.column = column; self.keyOrdinal = keyOrdinal; self.arms = arms
+    }
+    init(parts: [Part]) {
+        self.init(index: parts[0].index, store: parts[0].store, column: parts[0].column,
+                  keyOrdinal: parts[0].keyOrdinal, arms: parts.map(\.arm))
+        self.parts = parts
+    }
+
+    /// The multi-arm bound: the first OR conjunct whose every disjunct resolves
+    /// to the first (index, key column) accepting it, indexes in name order.
+    static func resolveAcross(indexes: [(CatalogIndex, TableStore)], predicate: ResolvedExpression?,
+                              types: [TypeDescriptor], subqueryOperands: Bool = false) -> GinScanPlan? {
+        guard let predicate else { return nil }
+        let usable = indexes.filter { $0.0.kind == 1 && keyColumns($0.0).count == $0.0.keys.count }
+        for conjunct in QueryEstimate.conjuncts(predicate) {
+            guard case .binary("or", _, _, _) = conjunct.node else { continue }
+            var pending = [conjunct], disjuncts: [ResolvedExpression] = []
+            while let item = pending.popLast() {
+                if case .binary("or", let a, let b, _) = item.node { pending.append(b); pending.append(a) }
+                else { disjuncts.append(item) }
+            }
+            var parts: [Part] = []
+            disjunct: for disjunct in disjuncts {
+                for (index, store) in usable {
+                    let columns = keyColumns(index)
+                    for ordinal in columns.indices {
+                        if let arm = QueryEstimate.conjuncts(disjunct).lazy.compactMap({
+                            GinPredicate.match($0, columns: [columns[ordinal]], types: types, subqueryOperands: subqueryOperands)
+                        }).first {
+                            parts.append(Part(index: index, store: store, column: columns[ordinal], keyOrdinal: ordinal, arm: arm))
+                            continue disjunct
+                        }
+                    }
+                }
+                parts = []; break
+            }
+            if !parts.isEmpty { return GinScanPlan(parts: parts) }
+        }
+        return nil
+    }
 
     static func resolve(index: CatalogIndex, store: TableStore, predicate: ResolvedExpression?,
                         types: [TypeDescriptor], allowOuter: Bool = false, subqueryOperands: Bool = false) -> GinScanPlan? {
@@ -150,6 +213,21 @@ internal struct GinScanPlan {
         }
         return nil
     }
+    /// Each arm's query tagged under its own index's column tag, with its index.
+    func gatherArms(_ context: ExpressionContext) throws -> [(GinQuery, GinIndex)] {
+        guard let parts else {
+            let index = try GinIndex(tree: store.tree)
+            return try queries(context).map { ($0, index) }
+        }
+        var result: [(GinQuery, GinIndex)] = []
+        for part in parts {
+            let query = try part.arm.query(context), index = try GinIndex(tree: part.store.tree)
+            if case .gather(let tree) = query {
+                result.append((.gather(try tree.tagged(column: part.keyOrdinal, columnCount: part.index.keys.count)), index))
+            } else { result.append((query, index)) }
+        }
+        return result
+    }
     func queries(_ context: ExpressionContext) throws -> [GinQuery] {
         try arms.map { arm in
             let query = try arm.query(context)
@@ -159,6 +237,7 @@ internal struct GinScanPlan {
     }
 
     func estimate(parameters: [SQLValue]?, table: CatalogTable, snapshot: DomainSnapshot, planningProbe: PlanningProbe? = nil) throws -> PlanEstimate {
+        if let parts { return try Self.estimateAcross(parts, parameters: parameters, table: table, snapshot: snapshot, planningProbe: planningProbe) }
         let nodes = Int64(store.tree.nodeCount), height = Int64(store.tree.height)
         let tableHeight = Int64(snapshot.tables[table.name]?.tree.height ?? 0)
         var known: [GinQuery] = []
@@ -184,6 +263,57 @@ internal struct GinScanPlan {
             accessPages: pages, tableHeight: tableHeight, accessWork: entries)
         return PlanEstimate(rows: rows, cost: work.cost,
             logicalRows: table.rowCount, prefix: .init(scanPages: gather, minimumScanPages: height,
+                pointFetchPagesPerRow: tableHeight, pagePolicy: .retained))
+    }
+
+    /// gin.md §6.3: structural OR fold over the arms with per-index pages, or
+    /// per-arm term estimates summed when every arm's column has term facts.
+    private static func estimateAcross(_ parts: [Part], parameters: [SQLValue]?, table: CatalogTable,
+                                       snapshot: DomainSnapshot, planningProbe: PlanningProbe?) throws -> PlanEstimate {
+        let tableHeight = Int64(snapshot.tables[table.name]?.tree.height ?? 0)
+        var indexes: [(CatalogIndex, TableStore)] = []
+        for part in parts where !indexes.contains(where: { $0.0.name == part.index.name }) { indexes.append((part.index, part.store)) }
+        func structural(_ population: Int64) -> Int64 {
+            min(population, QueryEstimate.multiply(QueryEstimate.fraction("matching", rows: population), Int64(parts.count)))
+        }
+        var estimates: [GinEstimate]? = []
+        for part in parts {
+            guard snapshot.catalog.statistics.contains(where: { $0.table == table.name && $0.column == part.column && $0.termEligible && $0.analyzed > 0 }),
+                  let query = try part.arm.knownQuery(parameters: parameters, planningProbe: planningProbe),
+                  let value = GinEstimate.resolve(query, column: part.column, table: table, snapshot: snapshot) else { estimates = nil; break }
+            estimates?.append(value)
+        }
+        let rows: Int64, entries: Int64
+        var pages: Int64 = 0
+        if let estimates {
+            var sumRows: Int64 = 0, sumEntries: Int64 = 0, cap: Int64 = 0, capped: [Int] = []
+            for (offset, part) in parts.enumerated() {
+                sumRows = saturatingAdd(sumRows, estimates[offset].rows); sumEntries = saturatingAdd(sumEntries, estimates[offset].entries)
+                if !capped.contains(part.column) { capped.append(part.column); cap = saturatingAdd(cap, GinEstimate.nonnull(column: part.column, table: table, snapshot: snapshot)) }
+            }
+            rows = min(table.rowCount, min(cap, sumRows)); entries = sumEntries
+            for (index, store) in indexes {
+                var own: Int64 = 0
+                for (offset, part) in parts.enumerated() where part.index.name == index.name { own = saturatingAdd(own, estimates[offset].entries) }
+                let total = GinEstimate.totalEntries(columns: keyColumns(index), table: table, snapshot: snapshot)
+                pages = saturatingAdd(pages, GinEstimate(rows: 0, entries: own, totalEntries: total)
+                    .pages(indexNodes: Int64(store.tree.nodeCount), indexHeight: Int64(store.tree.height)))
+            }
+        } else {
+            rows = structural(table.rowCount); entries = rows
+            if rows > 0 {
+                for (_, store) in indexes {
+                    let nodes = Int64(store.tree.nodeCount)
+                    pages = saturatingAdd(pages, min(nodes, max(Int64(store.tree.height), structural(nodes))))
+                }
+            }
+        }
+        let minimum = indexes.map { Int64($0.1.tree.height) }.max() ?? 0
+        let gather = saturatingAdd(pages, entries)
+        let work = CandidateEstimate(kind: .gin, scanRows: rows, outputRows: rows,
+            accessPages: pages, tableHeight: tableHeight, accessWork: entries)
+        return PlanEstimate(rows: rows, cost: work.cost,
+            logicalRows: table.rowCount, prefix: .init(scanPages: gather, minimumScanPages: minimum,
                 pointFetchPagesPerRow: tableHeight, pagePolicy: .retained))
     }
 }

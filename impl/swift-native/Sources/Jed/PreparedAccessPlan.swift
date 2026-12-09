@@ -54,8 +54,9 @@ internal struct PreparedAccessPlan {
         case primary(BaseScanPlan), full(BaseScanPlan)
         case ordered(Ordered)
         case intervals(Intervals)
-        case gist(CatalogIndex, Int, GistOpclass, ResolvedExpression, GistStrategy)
+        case gist(CatalogIndex, [GistScanPlan.Component], [ResolvedExpression])
         case gin(CatalogIndex, Int, Int, [GinPredicate])
+        case ginAcross([(CatalogIndex, Int, Int, GinPredicate)])
     }
     let domain: SQLText
     let table: SQLText
@@ -68,8 +69,10 @@ internal struct PreparedAccessPlan {
         case .full(let value): path = .full(value)
         case .ordered(let value, _): path = .ordered(Ordered(value))
         case .primaryIntervals(let value), .orderedIntervals(let value, _): path = .intervals(Intervals(value))
-        case .gist(let value): path = .gist(value.index, value.column, value.opclass, value.operand, value.strategy)
-        case .gin(let value): path = .gin(value.index, value.column, value.keyOrdinal, value.arms)
+        case .gist(let value): path = .gist(value.index, value.components, value.partialConjuncts)
+        case .gin(let value):
+            if let parts = value.parts { path = .ginAcross(parts.map { ($0.index, $0.column, $0.keyOrdinal, $0.arm) }) }
+            else { path = .gin(value.index, value.column, value.keyOrdinal, value.arms) }
         }
     }
     func bind(domains: QueryDomains, context: ExpressionContext) throws -> ScanCandidate {
@@ -94,12 +97,15 @@ internal struct PreparedAccessPlan {
         case .intervals(let value):
             if let definition = value.index { current = .orderedIntervals(value.bind(context), try index(definition.index.name)) }
             else { current = .primaryIntervals(value.bind(context)) }
-        case .gist(let definition, let column, let opclass, let operand, let strategy):
+        case .gist(let definition, let components, let partial):
             guard let tree = snapshot.gistTrees[definition.name] else { throw JedError("XX000", "prepared GiST signature was not checked") }
-            current = .gist(GistScanPlan(index: definition, tree: tree, column: column,
-                opclass: opclass, operand: operand, strategy: strategy))
+            current = .gist(GistScanPlan(index: definition, tree: tree, components: components, partialConjuncts: partial))
         case .gin(let definition, let column, let ordinal, let arms):
             current = .gin(GinScanPlan(index: definition, store: try index(definition.name), column: column, keyOrdinal: ordinal, arms: arms))
+        case .ginAcross(let parts):
+            current = .gin(GinScanPlan(parts: try parts.map {
+                GinScanPlan.Part(index: $0.0, store: try index($0.0.name), column: $0.1, keyOrdinal: $0.2, arm: $0.3)
+            }))
         }
         return ScanCandidate(path: current, table: table, store: store, snapshot: snapshot, predicate: predicate, check: check)
     }

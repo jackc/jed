@@ -66,12 +66,12 @@ extension CatalogDDL {
             guard keys.count <= 32 else { throw JedError("54011", "cannot use more than 32 columns in an index") }
         } else if kind == 2 {
             guard !definition.unique else { throw JedError("0A000", "access method gist does not support unique indexes") }
-            guard keys.count == 1 || replacing != nil else { throw JedError("0A000", "a multi-column gist index is not supported yet") }
+            guard keys.count <= 32 else { throw JedError("54011", "cannot use more than 32 columns in an index") }
         }
         if DomainNames.isAttachment(settings.targetDomain), kind != 0 { throw JedError("0A000", "non-btree indexes on attachments are not yet supported") }
         var predicate: CatalogExpression?
         if let syntax = definition.predicate {
-            guard kind == 0 || kind == 2 && replacing != nil else { throw JedError("0A000", "a partial (WHERE) \(method) index is not supported yet") }
+            guard kind != 1 else { throw JedError("0A000", "a partial (WHERE) \(method) index is not supported yet") }
             try CatalogExpressionPolicy.validate(syntax, isDefault: false)
             let resolved = try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean)))
             guard resolved.type == nil || resolved.type?.type == .scalar(.boolean) else { throw JedError("42804", "argument of WHERE must be boolean").at(syntax.expressionLocation) }

@@ -146,6 +146,22 @@ final class GinBoundaryTests: XCTestCase {
         }
     }
 
+    func testSharedJSONBOrderPreservingKeyVectors() throws {
+        var previous: [UInt8]?, count = 0
+        for row in try rows("spec/encoding/jsonb.toml", "case") {
+            let value = try SQLJSON.parse(text: SQLText(XCTUnwrap(row["doc"] as? String)))
+            guard case .jsonb(let document) = value else { return XCTFail("jsonb input") }
+            let key = KeyEncoding.jsonbKey(document)
+            XCTAssertEqual(key, try bytes(XCTUnwrap(row["key"] as? String)), "\(row["doc"]!)")
+            if let previous {
+                if row["equal"] as? Bool == true { XCTAssertEqual(key, previous) }
+                else { XCTAssertTrue(previous.lexicographicallyPrecedes(key)) }
+            }
+            previous = key; count += 1
+        }
+        XCTAssertGreaterThan(count, 10)
+    }
+
     func testFrozenGINIndexPagesRebuildExactlyIncludingEncryption() throws {
         let names = ["gin_array_table", "gin_decimal_bytea_table", "gin_float_table", "gin_multi_table", "gin_uuid_table",
                      "gin_text_table", "gin_interval_table", "gin_jsonb_table", "encrypted_index_table"]

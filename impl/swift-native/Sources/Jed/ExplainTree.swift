@@ -344,7 +344,7 @@ internal final class ExplainTree {
             node = ExplainNode("Scan " + candidate.table.name.description, attributes, rows: estimate.rows,
                 cost: estimate.cost, logicalRows: estimate.logicalRows)
         } else if let gin = candidate.gin {
-            var attributes = ["GIN bound: using " + gin.index.name.description]
+            var attributes = ["GIN bound: using " + gin.indexNames.map(\.description).joined(separator: ", ")]
             if !touched.isEmpty { attributes.append("touched=\(touched.count)") }
             node = ExplainNode("Scan " + candidate.table.name.description, attributes, rows: estimate.rows,
                 cost: estimate.cost, logicalRows: estimate.logicalRows)

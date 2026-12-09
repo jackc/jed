@@ -5,6 +5,13 @@ internal indirect enum GinQueryTree: Sendable {
     case all([GinQueryTree])
     case any([GinQueryTree])
 
+    func contains(term: [UInt8]) -> Bool {
+        switch self {
+        case .term(let bytes): return bytes == term
+        case .all(let nodes), .any(let nodes): return nodes.contains { $0.contains(term: term) }
+        }
+    }
+
     func normalized() -> GinQueryTree? {
         let conjunction: Bool, children: [GinQueryTree]
         switch self {
@@ -63,6 +70,7 @@ internal extension GinOpclass {
             default: throw JedError("42804", "GIN query does not match jsonb operator class")
             }
         } else if strategy == .member {
+            guard recordKeys(value) else { return .fullScan }
             guard let term = try queryTerm(value) else { return .empty }
             terms = [[0x00] + term]
         } else if strategy == .contained {

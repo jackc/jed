@@ -40,7 +40,11 @@ extension ExpressionResolver {
         }
         do { try TypeRules.comparable(value.type?.type, element) }
         catch { throw JedError("42883", "ANY/ALL comparison operator does not exist") }
-        let compared = try TypeRules.common(value.type?.type, element) ?? element
+        // A row compared with a composite element compares field by field as
+        // the element's type, as the binary comparison does (gin.md §4.6).
+        let compared: SQLType
+        if let left = value.type?.type, TypeRules.fields(left) != nil, TypeRules.fields(element) != nil { compared = element }
+        else { compared = try TypeRules.common(value.type?.type, element) ?? element }
         if compared == .scalar(.text) {
             // bpchar against text compares as text, the bpchar side stripped (bpchar.md §5).
             value = ExpressionResolver.strippedBpchar(value)

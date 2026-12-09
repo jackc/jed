@@ -33,7 +33,13 @@ internal struct GinEstimate {
         case .empty: return GinEstimate(rows: 0, entries: 0, totalEntries: total)
         case .fullScan: return nil
         case .gather(let tree):
-            func frequency(_ bytes: [UInt8]) -> Int64 {
+            // An array_ops query term carries the category byte the facts omit;
+            // the empty item has no term facts, so it takes no term estimate
+            // (statistics.md §6.1).
+            let arrayOps = (try? snapshot.tableTypes(table)).flatMap { $0.indices.contains(column) ? try? GinOpclass(type: $0[column]) : nil }.map { !$0.isJSON } ?? false
+            if arrayOps && tree.contains(term: GinTerms.emptyItem) { return nil }
+            func frequency(_ term: [UInt8]) -> Int64 {
+                let bytes = arrayOps && term.first == 0x00 ? Array(term.dropFirst()) : term
                 guard nonnull > 0 else { return 0 }
                 if let term = facts.terms.first(where: { $0.bytes == bytes }) {
                     return min(nonnull, QueryEstimate.scale(population, numerator: term.count, denominator: facts.analyzed))
@@ -97,6 +103,12 @@ internal struct GinEstimate {
         let nonnull = table.rowCount - min(table.rowCount, QueryEstimate.scale(table.rowCount,
             numerator: facts.nulls, denominator: facts.analyzed))
         return GinEstimate(rows: min(nonnull, rows), entries: entries, totalEntries: total)
+    }
+
+    /// A term-eligible column's non-NULL rows under its facts (the table's rows without facts).
+    static func nonnull(column: Int, table: CatalogTable, snapshot: DomainSnapshot) -> Int64 {
+        guard let facts = facts(column: column, table: table, snapshot: snapshot) else { return table.rowCount }
+        return table.rowCount - min(table.rowCount, QueryEstimate.scale(table.rowCount, numerator: facts.nulls, denominator: facts.analyzed))
     }
 
     private static func facts(column: Int, table: CatalogTable, snapshot: DomainSnapshot) -> CatalogStatistics? {

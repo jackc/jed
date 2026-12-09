@@ -479,9 +479,6 @@ internal enum CatalogCodec {
             table.root = try reference(&r, encrypted); table.rowCount = try r.i64()
             guard table.rowCount >= 0, (table.root.index == 0) == (table.rowCount == 0) else { throw JedError.corruption("table cardinality disagrees with its root") }
         }
-        for index in table.indexes where index.kind == 2 && index.predicate != nil {
-            guard table.exclusions.contains(where: { $0.index == index.name }) else { throw JedError.corruption("partial GiST has no exclusion constraint") }
-        }
         return table
     }
 
