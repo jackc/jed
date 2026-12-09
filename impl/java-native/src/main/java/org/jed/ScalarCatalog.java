@@ -1,4 +1,4 @@
-// Generated data from 637bd3e7a701fcc4f571cc24b39ac6198af14d36.
+// Generated data from c7d5df45b37f4fb14339ef8118e4d889cc2513f1.
 // Regenerate only with mise run java-native:codegen.
 package org.jed;
 
@@ -11,6 +11,7 @@ public final class ScalarCatalog {
         new Fact("i64", "integer", -9223372036854775808L, 9223372036854775807L, 3, java.util.List.of("i64", "bigint", "int8"), "int8_ops"),
         new Fact("boolean", "boolean", 0L, 0L, 0, java.util.List.of("boolean", "bool"), "bool_ops"),
         new Fact("text", "text", 0L, 0L, 0, java.util.List.of("text", "varchar", "character varying", "string"), "text_ops"),
+        new Fact("bpchar", "bpchar", 0L, 0L, 0, java.util.List.of("bpchar"), "bpchar_ops"),
         new Fact("decimal", "decimal", 0L, 0L, 0, java.util.List.of("decimal", "numeric", "dec"), "numeric_ops"),
         new Fact("bytea", "bytea", 0L, 0L, 0, java.util.List.of("bytea"), "bytea_ops"),
         new Fact("uuid", "uuid", 0L, 0L, 0, java.util.List.of("uuid"), "uuid_ops"),
@@ -20,6 +21,7 @@ public final class ScalarCatalog {
         new Fact("f32", "float", 0L, 0L, 1, java.util.List.of("f32", "real", "float4"), "float4_ops"),
         new Fact("f64", "float", 0L, 0L, 2, java.util.List.of("f64", "double precision", "float", "float8"), "float8_ops"),
         new Fact("date", "date", 0L, 0L, 0, java.util.List.of("date"), "date_ops"),
+        new Fact("time", "time", 0L, 0L, 0, java.util.List.of("time", "time without time zone"), "time_ops"),
         new Fact("json", "json", 0L, 0L, 0, java.util.List.of("json"), ""),
         new Fact("jsonb", "jsonb", 0L, 0L, 0, java.util.List.of("jsonb"), "jsonb_ops"),
         new Fact("jsonpath", "jsonpath", 0L, 0L, 0, java.util.List.of("jsonpath"), "")
