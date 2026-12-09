@@ -10,6 +10,8 @@ module Jed.Resolve
   , childResolver
   , resolve
   , resolveArg
+  , paramFixedType
+  , inParamClause
   , resolveFolded
   , resolveType
   , predicate
@@ -38,7 +40,7 @@ module Jed.Resolve
   , stripBpchar
   ) where
 
-import Control.Exception (catch, throwIO, try)
+import Control.Exception (catch, finally, throwIO, try)
 import Control.Monad (forM, forM_, unless, when, zipWithM)
 import Data.Bits (shiftL)
 import Data.Char (digitToInt, isDigit, isHexDigit)
@@ -419,11 +421,35 @@ dateLiteralExpr text = mkExpr tDate $ \m -> do
   operation m
   castValue (Just m) (vText text) tDate
 
+-- | The type an occurrence earlier in resolution order gave `$N` (functions.md §9.1): a SELECT's
+-- clauses count in the spec's order (FROM, GROUP BY, select list, HAVING, WHERE, ORDER BY), not the
+-- order this core resolves them in.
+paramFixedType :: Resolver -> Int -> IO (Maybe SqlType)
+paramFixedType r i = case rMeter r of
+  Nothing -> pure Nothing
+  Just m -> do
+    fx <- MS.lookup i <$> readIORef (mParamFixed m)
+    cur <- readIORef (mParamClause m)
+    pure $ case fx of
+      Just (rank, t) | maybe True (rank <=) cur -> Just t
+      _ -> Nothing
+
+-- | Resolve within a SELECT clause of the given rank (top level only: a nested query's clauses
+-- belong to the clause that holds it).
+inParamClause :: Resolver -> Int -> IO a -> IO a
+inParamClause r rank act = case rMeter r of
+  Nothing -> act
+  Just m -> do
+    cur <- readIORef (mParamClause m)
+    case cur of
+      Just _ -> act
+      Nothing -> (writeIORef (mParamClause m) (Just rank) >> act) `finally` writeIORef (mParamClause m) Nothing
+
 -- | A function argument: a `$N` an earlier occurrence typed takes that type (functions.md §9.1).
 resolveArg :: Resolver -> Expr -> IO Expression
 resolveArg r a = case unwrap a of
   Param i -> do
-    fixed <- maybe (pure Nothing) (\m -> MS.lookup i <$> readIORef (mParamFixed m)) (rMeter r)
+    fixed <- paramFixedType r i
     resolve r a fixed
   _ -> resolve r a Nothing
 
@@ -432,7 +458,7 @@ parameter r i context = do
   let typed = maybe False ((/= KUnknown) . tKind) context
   forM_ (rMeter r) $ \m -> modifyIORef' (mParamUse m) (MS.insertWith (\_ (u, f) -> (u + 1, f)) i (1, 0))
   forM_ (rMeter r) $ \m -> forM_ context $ \t -> when (tKind t `notElem` [KUnknown, KRecord]) $
-    modifyIORef' (mParamFixed m) (MS.insertWith (\_ old -> old) i t)
+    readIORef (mParamClause m) >>= \c -> modifyIORef' (mParamFixed m) (MS.insertWith (\_ old -> old) i (fromMaybe 0 c, t))
   parameter' r i context typed
 
 parameter' :: Resolver -> Int -> Maybe SqlType -> Bool -> IO Expression
@@ -1743,8 +1769,9 @@ callExpr r f = do
       | otherwise -> do
           f' <- normalizeNamed f
           -- a parameter an earlier occurrence typed is a typed argument (functions.md §9.1)
-          fixedMap <- maybe (pure MS.empty) (readIORef . mParamFixed) (rMeter r)
-          let origins = [case unwrap a of Param i | MS.member i fixedMap -> "value"; _ -> o | (a, o) <- zip (fArgs f') (callOrigins (fArgs f'))]
+          origins <- forM (zip (fArgs f') (callOrigins (fArgs f'))) $ \(a, o) -> case unwrap a of
+            Param i -> maybe o (const "value") <$> paramFixedType r i
+            _ -> pure o
           args <- mapM (resolveArg r) (fArgs f')
           res <- scalarCall (fName f') args origins
           case res of

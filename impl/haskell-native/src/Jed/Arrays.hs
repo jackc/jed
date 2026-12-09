@@ -23,7 +23,7 @@ import Control.Monad (forM, unless, when)
 import Data.IORef
 import qualified Data.Map.Strict as M
 import Data.List (intercalate)
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (isNothing, fromMaybe, isJust)
 import Jed.Ast
 import Jed.AstUtil (isAdaptable, literalOf, unwrap)
 import Jed.Casts
@@ -596,10 +596,9 @@ arrayCall r f
         _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
     requireArray a = do
       -- a bare NULL or an untyped parameter cannot fix anyarray (functions.md §9.1)
-      fixedMap <- maybe (pure M.empty) (readIORef . mParamFixed) (rMeter r)
-      let untypedParam = case map unwrap (take 1 (fArgs f)) of
-            [Param i] -> not (M.member i fixedMap)
-            _ -> False
+      untypedParam <- case map unwrap (take 1 (fArgs f)) of
+        [Param i] -> isNothing <$> paramFixedType r i
+        _ -> pure False
       when (tKind (exType a) == KUnknown || untypedParam) $
         throwIO (sqlError "42804" ("could not determine polymorphic type because input has type unknown"))
       unless (tKind (exType a) == KArray) $ throwIO (undefinedFunction ("function " ++ name ++ "(" ++ typeName (exType a) ++ ") does not exist"))

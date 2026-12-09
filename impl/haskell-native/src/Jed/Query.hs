@@ -37,7 +37,7 @@ module Jed.Query
   , expandItems
   ) where
 
-import Control.Exception (catch, throw, throwIO)
+import Control.Exception (SomeException, catch, throw, throwIO, try)
 import Control.Monad (foldM, foldM_, forM, forM_, join, unless, when, zipWithM, zipWithM_)
 import qualified Data.ByteString as B
 import Data.IORef
@@ -1820,7 +1820,18 @@ planSelectIn ctx sel = do
         _ -> any hasGroupingCall (children e)
       isAgg = selHasGroup sel || isJust (selHaving sel) || not (null aggExprs) || anyWindowAgg || any (hasGroupingCall . itemExpr) items
   forM_ (selWhere sel) $ \w -> unless (null (collectAggregates w)) $ throwIO (sqlError "42803" "aggregate functions are not allowed in WHERE")
-  wh <- forM (selWhere sel) $ \w -> do
+  -- parameter typing follows the spec's clause order (functions.md §9.1): a WHERE function argument
+  -- sees a parameter GROUP BY, the select list or HAVING typed, which this core resolves later, so
+  -- those clauses are looked at first (errors there are left to their own resolution)
+  let paramArg x = case x of
+        Call f -> any (\a -> case unwrap a of Param _ -> True; _ -> False) (fArgs f) || any paramArg (children x)
+        _ -> any paramArg (children x)
+  when (maybe False paramArg (selWhere sel) && not (null (qcArgs ctx))) $ do
+    let look rank e = () <$ (try (unmetered (qcMeter ctx) (inParamClause r rank (resolve r e Nothing))) :: IO (Either SomeException Expression))
+    mapM_ (look 1) (selGroup sel)
+    mapM_ (look 2) [itemExpr it | it <- items, case itemExpr it of Star _ -> False; _ -> True]
+    mapM_ (look 3) (selHaving sel)
+  wh <- forM (selWhere sel) $ \w -> inParamClause r 4 $ do
     e <- resolveFoldedPredicate r w
     when (exType e /= tBool && tKind (exType e) /= KUnknown) $ throwIO (typeMismatch "argument of WHERE must be type boolean")
     markKeyBound ctx e
@@ -2587,7 +2598,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
   forM_ items $ \it -> case itemExpr it of
     Param i -> markFreeParam (qcMeter ctx) i
     _ -> pure ()
-  projections <- forM items $ \it -> resolveFolded pr (subW (itemExpr it)) Nothing
+  projections <- forM items $ \it -> inParamClause pr 2 (resolveFolded pr (subW (itemExpr it)) Nothing)
   let distinct = selDistinct sel && null (selDistinctOn sel)
   when distinct $ forM_ projections $ \p -> either throwIO pure (requireComparable (exType p)) >> sortTarget p
   orderSyntax0 <- orderKeyExprs pr items names (selOrder sel)
@@ -3970,12 +3981,12 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
   forM_ items $ \it -> case itemExpr it of
     Param i -> markFreeParam (qcMeter ctx) i
     _ -> pure ()
-  projections <- forM items $ \it -> resolveFolded pr (fullSub (itemExpr it)) Nothing
+  projections <- forM items $ \it -> inParamClause pr 2 (resolveFolded pr (fullSub (itemExpr it)) Nothing)
   checkWindowClauseExprs sel (\e -> () <$ resolve gr (substitute subTable e) Nothing)
   -- a HAVING aggregate reads its own aggregate slot (the list orders items, then HAVING)
   let itemAggs = length (concatMap (collectAggregates . itemExpr) items)
       havingOwn h = [(a, ColName ["$agg", "a" ++ show (itemAggs + j)]) | (j, a) <- zip [0 :: Int ..] (collectAggregates h), itemAggs + j < length aggList]
-  having <- forM (selHaving sel) $ \h -> do
+  having <- forM (selHaving sel) $ \h -> inParamClause gr 3 $ do
     e <- resolveFoldedPredicate gr (substitute (havingOwn h ++ subTable) h)
     when (exType e /= tBool) $ throwIO (typeMismatch "argument of HAVING must be type boolean")
     pure e

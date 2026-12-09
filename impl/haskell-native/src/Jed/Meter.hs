@@ -101,7 +101,8 @@ data Meter = Meter
   , mParamWidth :: IORef (M.Map Int (Int, Int)) -- ^ per integer $N: (widest context bits, bits its value needs) (api.md §5)
   , mRefDepths :: IORef (M.Map String Int) -- ^ the statement text's deepest reference to each relation (views.md §4.1)
   , mPendingHeld :: IORef Int64 -- ^ the transaction's pending write bytes the account holds (memory.md §7.3)
-  , mParamFixed :: IORef (M.Map Int SqlType) -- ^ per $N: the type its first typed occurrence fixed (functions.md §9.1)
+  , mParamFixed :: IORef (M.Map Int (Int, SqlType)) -- ^ per $N: the clause rank and type of its first typed occurrence (functions.md §9.1)
+  , mParamClause :: IORef (Maybe Int) -- ^ the SELECT clause resolving: FROM 0, GROUP BY 1, select list 2, HAVING 3, WHERE 4, ORDER BY 5
   }
 
 newMeter :: SessionCost -> Int64 -> Int64 -> Int64 -> Zone -> Environment -> M.Map String String -> IO Meter
@@ -131,6 +132,7 @@ newMeter sc limit memLimit scalarLimit zone env vars =
     <*> newIORef M.empty
     <*> newIORef 0
     <*> newIORef M.empty
+    <*> newIORef Nothing
   where
     memoryLimitsDefault = limitsDefaultScalarBytes
 
