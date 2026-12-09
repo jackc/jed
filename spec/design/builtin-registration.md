@@ -1,7 +1,8 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
 > **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b and 3a and §3.4 item 8 built (2026-12-09), the
-> rest not built; D12 (definitions in SQL) is proposed, not decided, and steps 3c, 6 and 7 wait on it.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> rest not built; D12 (kernels in the environment, definitions in SQL) was decided 2026-12-09 and
+> adds steps D12a and D12b after 3c.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -478,7 +479,7 @@ so.
 
 Each is a guarantee that exists today *because* origin is distinguished. D1–D11 were decided on
 2026-12-09; each entry states the decision, its reason and the alternatives rejected. D12, which
-grew out of §8 item 6, is a proposal and is not decided.
+grew out of §8 item 6, was decided later the same day, with its sub-questions settled one by one.
 
 - **D1. Precedence — decided 2026-12-09: component order.** Precedence is ordered by component,
   not by single registration: unknown-argument resolution needs a group of candidates to decide
@@ -685,9 +686,9 @@ grew out of §8 item 6, is a proposal and is not decided.
   entries oracle-checked against PostgreSQL. No runtime cost. Rejected: grammar-owned symbols (a
   permanent built-in-only capability that blocks real host types such as a vector's `<->`).
 
-### D12 — proposed 2026-12-09, not decided: kernels in the environment, definitions in SQL
+### D12 — decided 2026-12-09: kernels in the environment, definitions in SQL
 
-This proposal reopens extensibility.md §7's Model B (decided 2026-07-18: a host function is
+This decision reopens extensibility.md §7's Model B (decided 2026-07-18: a host function is
 registered whole on the environment, and there is no `CREATE FUNCTION … LANGUAGE HOST`). Model B
 rested on three premises: host code can never live in SQL, so a `CREATE FUNCTION` could only name
 a binding, which is redundant with the registry entry; keeping registration out of SQL keeps it off
@@ -816,7 +817,7 @@ weakens the first and third.
      constant. Its builder API, constant defaults included, serves the preloaded tier.
    - §8 item 6 is answered: a SQL definition names the database type, and the kernel's declared
      shape is checked at `CREATE` and on every `ALTER` of that type.
-7. **Delivery, if accepted.**
+7. **Delivery.**
    - **3c, typed kernels and prepare hooks**, first: a kernel bound to several SQL signatures needs
      to know its bound types.
    - **D12a**: the kernel registry; `CREATE`, `DROP` and `ALTER FUNCTION … LANGUAGE internal`;
@@ -835,7 +836,7 @@ weakens the first and third.
   definition serves stay oracle-checkable where a built-in does the same).
 - A host that only wants Model B's shape keeps it unchanged through the preloaded tier.
 
-**Sub-questions to settle with D12.**
+**Sub-questions, all settled 2026-12-09.**
 - (a) *Settled 2026-12-09: preloaded only.* An extension's definitions reach a database by being
   preloaded on the environment, as `RegisterFunction` does today. An application that wants
   definitions in one database writes them in its own migrations (`CREATE FUNCTION … AS
@@ -865,7 +866,8 @@ weakens the first and third.
   and every extension in its file, contrary to D5, and an extension would need a script in every
   database.
 
-**Recommended: accept.**
+**Decided 2026-12-09**, with sub-questions (a)–(f) as settled above. Model B survives as the
+preloaded tier (item 4).
 
 ## 5. What stays different by nature
 
@@ -928,8 +930,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    - **3b** (§3.1 items 4–5): named parameters, defaults, `VARIADIC`, and adapting a bare literal
      into a non-scalar slot.
    - **3c** (§3.2 items 3–4): typed kernels and prepare hooks.
-   D12 (proposed) would keep 3a and 3b's resolution, serve their builder API as the preloaded tier,
-   and add D12a and D12b after 3c (§4 D12 item 7).
+   Under D12 (decided) 3a and 3b's resolution serves SQL definitions and their builder API serves
+   the preloaded tier; 2b's weaker-facts path is removed (D12 sub-question c); D12a and D12b follow
+   3c (§4 D12 item 7).
 4. **Kinds** (§3.4 items 1–5 and 8), each its own sub-step. Item 8, generic operator lexing (D11),
    depends on no other step and landed first (**built**, all three cores): it changes which SQL
    lexes, with its corpus entries oracle-checked (`expr/operator_lexing.test`) and a host operator
@@ -973,5 +976,6 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    types in different databases), a host-registered composite or enum type (a new kind of
    registration), or polymorphic slots only (`anyelement`, `anyenum`, as built in step 3a). A
    domain argument is its base type to every resolver today, so a domain slot also needs domain
-   types to survive resolution. Not decided; step 3a builds none of them. D12 (proposed) answers
-   it: a SQL definition names the database type, and the kernel declares the shape it needs.
+   types to survive resolution. *Resolved 2026-12-09 by D12:* a SQL definition names the database
+   type, and the kernel declares the shape it needs, checked at `CREATE` and on every `ALTER` of
+   the type. Until D12a lands, host functions take polymorphic slots only (step 3a).

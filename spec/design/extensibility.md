@@ -1276,10 +1276,11 @@ host-types.md §8) — a `varbytes` host type is a `bytea`.
 > soundness**. `CREATE FUNCTION`/`CREATE TYPE … AS HOST` can be layered on later if migration
 > legibility ever demands it; it is not needed for the soundness goal.
 >
-> **Under review (2026-12-09):** [builtin-registration.md](builtin-registration.md) D12 *proposes*
-> reopening this: kernels stay on the environment, and functions, operators, aggregates and casts are
+> **Superseded (decided 2026-12-09, not yet built):** [builtin-registration.md](builtin-registration.md)
+> D12 reopens this: kernels stay on the environment, and functions, operators, aggregates and casts are
 > defined in SQL (`CREATE FUNCTION … LANGUAGE internal AS '<kernel>'`, one language for host and jed kernels), with the environment's
-> registrations kept as a preloaded tier. Not decided; Model B stands until it is.
+> registrations kept as a preloaded tier. Model B is what is built until D12a lands, and survives
+> as that preloaded tier.
 
 The two moving parts, and how they stay separate:
 
@@ -1860,7 +1861,7 @@ When a section here is ratified, update **in the same change** (mirrors [determi
 | §4.3 | Host scalar types (Storable→Indexed ladder, `type_code 25`, opaque) | **landed** in the byte-order form of [host-types.md](host-types.md) (all 3 cores, `format_version` 67; a type directory entry from v74); a host comparator is a follow-on |
 | §5 | Dispatch — registry the many, inline the few (§5.1 splits the **seam** from the **dogfood**; function seam first) | **built** for built-in scalar functions + aggregates *and* the **host function injection seam** (§14 step 3, all 3 cores): a host kernel is reached by id through the frozen registry alongside the inlined built-in arms. Type-vtable depth (Fork A) + the type-method seam (step 5) **proposed** |
 | §6 | Persisted host-type catalog + on-disk representation (`type_code 25`) | **landed** at `format_version` 67 as an inline per-use identity (name, component, version — [host-types.md §8](host-types.md)), not a separate catalog; from v74 a per-file type directory (catalog group 10) that each use references by index |
-| §7 | Registration — **Model B (registry-only, no SQL DDL)**; lean `component_id` + `semantic_version` | **landed for functions** (§14 step 4, all 3 cores); §7.1 host functions in `DEFAULT`/`CHECK` **landed** (step 4b, all 3 cores, `format_version 35`); the full 5-field tuple + host-type catalog **proposed** |
+| §7 | Registration — **Model B (registry-only, no SQL DDL)**, superseded by [builtin-registration.md](builtin-registration.md) D12 (decided 2026-12-09, not built: definitions in SQL, Model B kept as the preloaded tier); lean `component_id` + `semantic_version` | **landed for functions** (§14 step 4, all 3 cores); §7.1 host functions in `DEFAULT`/`CHECK` **landed** (step 4b, all 3 cores, `format_version 35`); the full 5-field tuple + host-type catalog **proposed** |
 | §8 | The index connection — expression indexes (resolved-dependency persistence) + opclass registry | **§8.1 landed** (all 3 cores, `format_version 31`, §14 step 4); §8.2 **host GiST opclasses landed** (all 3 cores, [host-types.md §7](host-types.md)); host GIN opclasses **proposed** |
 | §9 | Cost — cooperative accounting + admission, **not** a sandbox | **proposed** (adopts [cost.md](cost.md) §6) |
 | §10 | Determinism ledger + containment for host code | **proposed** (extends [determinism.md](determinism.md)) |
