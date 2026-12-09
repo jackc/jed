@@ -21,6 +21,51 @@ evaluation is the one property no current core has.
   page service — then an independent review. Evaluator findings settle before storage builds on
   them.
 
+### Host types and layout classes, 2026-12-09 (third pass)
+
+Built from host-types.md, layout-classes.md and extensibility.md, one slice per commit, with no
+regressions. Added:
+
+- **The host registry.** A `KHost` type kind, registered functions, casts, operators, GiST
+  opclasses and aggregates. The `inet` and `layouts` test extensions (`# load-extension:`).
+- **Values.** Lane values per layout class, with the class checks at input, at a kernel's result
+  and at a cast's result (22003 / 22000).
+- **Storage.** Fixed-width host classes take their built-in twin's storage paths: elided key
+  columns, slot widths, offset regions, bool bitmaps, packed arrays and index key widths. A
+  custom key (`icase`) is the key image, comparison, `IS DISTINCT FROM` and GIN terms. A
+  non-comparable type (`opaque`) answers wherever json does.
+- **Casts.** I/O casts, registered casts (also between two built-in types, element-wise over
+  arrays, with the target typmod step), and stores through assignment casts.
+- **Resolution.**
+  - Unification by select_common_type over implicit casts. CASE and COALESCE show the unifying
+    call in EXPLAIN.
+  - Comparisons and `op ANY` reconciled along the one registered implicit direction.
+  - A host argument fills a built-in function's slot through its implicit cast (FINDINGS 65).
+  - Host function and operator matching on the shared arg-coercion rows.
+- **GiST.** Host opclasses (`inet_ops`), and the scalar `=` opclass over fixed-width classes.
+- **Aggregates.** PostgreSQL's strict-transition folding, `FILTER`, `DISTINCT`, in-aggregate
+  `ORDER BY` and window use.
+- **Statistics and plans.** Histogram interpolation by layout class. The partial-index prover
+  reads class-ordered host constants.
+- **Built-in fixes found on the way.**
+  - Nested text `lower`/`upper` resolved their argument twice per level, so time grew
+    exponentially with depth.
+  - A `UNIQUE` over json was accepted.
+  - `uuid`/`bytea` → number answered 42804, not 0A000 (FINDINGS 66).
+
+**Not yet done** (each a failing corpus file):
+- Host type modifiers and class rules: `types/host_typmod_jed`, `types/host_attached_jed` and
+  `types/host_class_rule` (`bounded`, `step64`, `tag`, `scaled`).
+- Three files outside this pass, failing before it:
+  - one LATERAL key-set cost (FINDINGS 60, left for the spec decision),
+    `subquery/fold_bodies.test`;
+  - `query/in_list_flat_explain.test`;
+  - one outer-join virtual-column cost, `expr/generated_column_virtual_cost.test`.
+
+New findings: 62–66.
+
+Result at branch tip: 898 of 904 applicable corpus files pass in memory mode (913 files, 9 inapplicable; 27,108 of 27,337 records), up from 884 at the second pass.
+
 ### Refresh toward `6788ec9b6`, 2026-12-08 (second pass)
 
 The branch was rebased onto `6788ec9b6` and continued from the spec, in the order of how many
