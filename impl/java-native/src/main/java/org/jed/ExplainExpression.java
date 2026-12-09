@@ -64,6 +64,12 @@ final class ExplainExpression {
                 if (a.kind() == SqlType.Kind.TEXT && b.kind() != SqlType.Kind.TEXT) right = "cast(" + right + " as text)";
                 else if (b.kind() == SqlType.Kind.TEXT && a.kind() != SqlType.Kind.TEXT) left = "cast(" + left + " as text)";
             }
+            if (binary.op().equals("@>") || binary.op().equals("<@") || binary.op().equals("&&")) {
+                // Array containment and overlap are array functions in the plan tree.
+                SqlType a = resolver.resolve(binary.left(), null).type();
+                if (a.kind() == SqlType.Kind.ARRAY)
+                    return (binary.op().equals("@>") ? "contains" : binary.op().equals("<@") ? "contained_by" : "overlaps") + "(" + left + ", " + right + ")";
+            }
             return "(" + left + " " + binary.op() + " " + right + ")";
         }
         if (expression instanceof SqlParser.Unary unary) {

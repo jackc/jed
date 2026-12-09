@@ -19,6 +19,18 @@ final class ConstantFolding {
     private static final Set<String> BINARY = Set.of("+", "-", "*", "/", "%", "=", "<>", "!=", "<", ">", "<=", ">=", "and", "or",
         "is distinct from", "is not distinct from");
     private static final Set<String> UNARY = Set.of("-", "not", "is null", "is not null");
+    private static final Set<String> LIKE = Set.of("like", "not like", "ilike", "not ilike");
+    /** The output-size bound on a folded function call (planner.md §3.7), in payload bytes. */
+    static final long MAX_CALL_BYTES = 1024;
+    /** Built-in names the catalog classifies traps = false in every row (functions.md §15). */
+    private static final Set<String> NON_TRAPPING;
+    static {
+        java.util.Map<String, Boolean> names = new java.util.HashMap<>();
+        for (FunctionCatalog.Fact fact : FunctionCatalog.FACTS) names.merge(fact.name(), !fact.traps(), Boolean::logicalAnd);
+        java.util.Set<String> admitted = new java.util.HashSet<>();
+        names.forEach((name, safe) -> { if (safe) admitted.add(name); });
+        NON_TRAPPING = Set.copyOf(admitted);
+    }
 
     private final QueryEnvironment environment;
 
@@ -50,7 +62,7 @@ final class ConstantFolding {
         // keys fold with its items, so grouped-expression matching is unchanged.
         List<SqlParser.Order> order = new ArrayList<>();
         for (SqlParser.Order key : select.order()) {
-            SqlParser.Expr expression = grouped ? folding.node(key.expression()) : folded.getOrDefault(key.expression(), key.expression());
+            SqlParser.Expr expression = folded.containsKey(key.expression()) ? folded.get(key.expression()) : folding.node(key.expression());
             changed |= expression != key.expression();
             order.add(expression == key.expression() ? key : new SqlParser.Order(expression, key.descending(), key.nullsFirst()));
         }
@@ -58,14 +70,22 @@ final class ConstantFolding {
         for (SqlParser.Expr key : select.group()) { SqlParser.Expr expression = folding.node(key); changed |= expression != key; group.add(expression); }
         List<SqlParser.Expr> distinctOn = new ArrayList<>();
         for (SqlParser.Expr key : select.distinctOn()) {
-            SqlParser.Expr expression = grouped ? folding.node(key) : folded.getOrDefault(key, key);
+            SqlParser.Expr expression = folded.containsKey(key) ? folded.get(key) : folding.node(key);
             changed |= expression != key; distinctOn.add(expression);
         }
+        List<SqlParser.NamedWindow> windows = new ArrayList<>();
+        for (SqlParser.NamedWindow window : select.windows()) {
+            SqlParser.WindowSpec spec = folding.spec(window.spec()); changed |= spec != window.spec();
+            windows.add(spec == window.spec() ? window : new SqlParser.NamedWindow(window.name(), spec));
+        }
         if (!changed) return select;
-        return new SqlParser.Select(items, where, order, select.limit(), select.offset(), select.distinct(), from, group, having, distinctOn, select.windows());
+        return new SqlParser.Select(items, where, order, select.limit(), select.offset(), select.distinct(), from, group, having, distinctOn, windows);
     }
 
-    /** A mutation's WHERE (after view expansion, so a view filter folds too) and ON CONFLICT ... WHERE. */
+    /**
+     * A mutation's WHERE (after view expansion, so a view filter folds too), ON CONFLICT ... WHERE, and
+     * every per-row clause: assignments, INSERT ... VALUES slots, and RETURNING items (planner.md §3.7).
+     */
     static SqlParser.Statement mutation(SqlParser.Statement statement, QueryEnvironment environment) {
         if (environment == null || environment.meter() == null) return statement;
         ConstantFolding folding = new ConstantFolding(environment);
@@ -73,21 +93,65 @@ final class ConstantFolding {
             SqlParser.Expr where = folding.node(update.where());
             List<SqlParser.From> from = new ArrayList<>(); boolean changed = where != update.where();
             for (SqlParser.From source : update.from()) { SqlParser.From next = folding.from(source); changed |= next != source; from.add(next); }
-            return !changed ? update : new SqlParser.Update(update.table(), update.alias(), update.assignments(), from, where, update.returning(), update.oldAlias(), update.newAlias());
+            List<SqlParser.Assignment> assignments = folding.assignments(update.assignments());
+            List<SqlParser.Item> returning = folding.items(update.returning());
+            changed |= assignments != update.assignments() || returning != update.returning();
+            return !changed ? update : new SqlParser.Update(update.table(), update.alias(), assignments, from, where, returning, update.oldAlias(), update.newAlias());
         }
         if (statement instanceof SqlParser.Delete delete) {
             SqlParser.Expr where = folding.node(delete.where());
             List<SqlParser.From> using = new ArrayList<>(); boolean changed = where != delete.where();
             for (SqlParser.From source : delete.using()) { SqlParser.From next = folding.from(source); changed |= next != source; using.add(next); }
-            return !changed ? delete : new SqlParser.Delete(delete.table(), delete.alias(), using, where, delete.returning(), delete.oldAlias(), delete.newAlias());
+            List<SqlParser.Item> returning = folding.items(delete.returning()); changed |= returning != delete.returning();
+            return !changed ? delete : new SqlParser.Delete(delete.table(), delete.alias(), using, where, returning, delete.oldAlias(), delete.newAlias());
         }
-        if (statement instanceof SqlParser.Insert insert && insert.conflict() != null && insert.conflict().where() != null) {
-            SqlParser.Conflict conflict = insert.conflict(); SqlParser.Expr where = folding.node(conflict.where());
-            if (where == conflict.where()) return insert;
-            return new SqlParser.Insert(insert.table(), insert.columns(), insert.values(), insert.query(), insert.defaultValues(), insert.returning(), insert.oldAlias(), insert.newAlias(), insert.overriding(), insert.alias(),
-                new SqlParser.Conflict(conflict.columns(), conflict.constraint(), conflict.predicate(), conflict.nothing(), conflict.assignments(), where));
+        if (statement instanceof SqlParser.Insert insert) {
+            List<List<SqlParser.Expr>> values = new ArrayList<>(insert.values().size()); boolean changed = false;
+            for (List<SqlParser.Expr> row : insert.values()) { List<SqlParser.Expr> next = folding.list(row); changed |= next != row; values.add(next); }
+            List<SqlParser.Item> returning = folding.items(insert.returning()); changed |= returning != insert.returning();
+            SqlParser.Conflict conflict = insert.conflict();
+            if (conflict != null) {
+                SqlParser.Expr where = folding.node(conflict.where());
+                List<SqlParser.Assignment> assignments = folding.assignments(conflict.assignments());
+                if (where != conflict.where() || assignments != conflict.assignments()) {
+                    conflict = new SqlParser.Conflict(conflict.columns(), conflict.constraint(), conflict.predicate(), conflict.nothing(), assignments, where);
+                    changed = true;
+                }
+            }
+            if (!changed) return insert;
+            return new SqlParser.Insert(insert.table(), insert.columns(), changed ? values : insert.values(), insert.query(), insert.defaultValues(), returning, insert.oldAlias(), insert.newAlias(), insert.overriding(), insert.alias(), conflict);
+        }
+        if (statement instanceof SqlParser.Merge merge) {
+            boolean changed = false; List<SqlParser.MergeWhen> clauses = new ArrayList<>();
+            for (SqlParser.MergeWhen clause : merge.clauses()) {
+                List<SqlParser.Assignment> assignments = folding.assignments(clause.assignments());
+                List<SqlParser.Expr> values = folding.list(clause.values());
+                if (assignments == clause.assignments() && values == clause.values()) { clauses.add(clause); continue; }
+                changed = true;
+                clauses.add(new SqlParser.MergeWhen(clause.kind(), clause.condition(), clause.action(), assignments, clause.columns(), values, clause.defaultValues(), clause.overriding()));
+            }
+            List<SqlParser.Item> returning = folding.items(merge.returning()); changed |= returning != merge.returning();
+            return !changed ? merge : new SqlParser.Merge(merge.table(), merge.alias(), merge.source(), merge.on(), clauses, returning, merge.oldAlias(), merge.newAlias(), merge.targetWhere());
         }
         return statement;
+    }
+
+    private List<SqlParser.Assignment> assignments(List<SqlParser.Assignment> assignments) {
+        List<SqlParser.Assignment> result = new ArrayList<>(assignments.size()); boolean changed = false;
+        for (SqlParser.Assignment assignment : assignments) {
+            SqlParser.Expr expression = node(assignment.expression()); changed |= expression != assignment.expression();
+            result.add(expression == assignment.expression() ? assignment : new SqlParser.Assignment(assignment.column(), expression));
+        }
+        return changed ? result : assignments;
+    }
+    /** RETURNING items fold; a folded item keeps the output name it had as written. */
+    private List<SqlParser.Item> items(List<SqlParser.Item> items) {
+        List<SqlParser.Item> result = new ArrayList<>(items.size()); boolean changed = false;
+        for (SqlParser.Item item : items) {
+            SqlParser.Expr expression = node(item.expression()); changed |= expression != item.expression();
+            result.add(expression == item.expression() ? item : new SqlParser.Item(expression, item.alias() != null ? item.alias() : ScalarPlan.outputName(item.expression())));
+        }
+        return changed ? result : items;
     }
 
     private SqlParser.From from(SqlParser.From source) {
@@ -107,7 +171,115 @@ final class ConstantFolding {
             SqlParser.Expr value = evaluate(rebuilt);
             if (value != null) return value;
         }
-        return connective(rebuilt);
+        return prune(connective(rebuilt));
+    }
+
+    /**
+     * CASE / COALESCE arm pruning (planner.md §3.7) where it cannot change the node's type: every
+     * dropped result has a type known without the row scope that a kept result shares (or is an untyped
+     * NULL), and none is decimal. The resolver prunes the remaining cases with their types in hand.
+     */
+    private SqlParser.Expr prune(SqlParser.Expr expression) {
+        if (expression instanceof SqlParser.Conditional conditional) {
+            List<SqlParser.Expr> conditions = new ArrayList<>(), results = new ArrayList<>(), dropped = new ArrayList<>();
+            SqlParser.Expr otherwise = conditional.otherwise(); boolean ended = false;
+            for (int i = 0; i < conditional.conditions().size(); i++) {
+                SqlParser.Expr condition = conditional.conditions().get(i), result = conditional.results().get(i);
+                if (ended) { dropped.add(result); continue; }
+                Boolean decided = decided(conditional.input(), condition);
+                if (decided == Boolean.FALSE) { dropped.add(result); continue; }
+                if (decided == Boolean.TRUE) { if (otherwise != null) dropped.add(otherwise); otherwise = result; ended = true; continue; }
+                conditions.add(condition); results.add(result);
+            }
+            if (dropped.isEmpty() && !ended) return expression;
+            List<SqlParser.Expr> kept = new ArrayList<>(results); kept.add(otherwise == null ? new SqlParser.Literal(Lexer.Kind.WORD, "null") : otherwise);
+            if (!typeSafe(kept, dropped)) return expression;
+            if (conditions.isEmpty()) return otherwise == null ? new SqlParser.Literal(Lexer.Kind.WORD, "null") : otherwise;
+            return new SqlParser.Conditional(conditional.input(), conditions, results, otherwise);
+        }
+        if (expression instanceof SqlParser.Call call && coalesce(call) && !call.args().isEmpty()) {
+            List<SqlParser.Expr> kept = new ArrayList<>(), dropped = new ArrayList<>(); boolean ended = false;
+            for (SqlParser.Expr argument : call.args()) {
+                if (ended) { dropped.add(argument); continue; }
+                if (constant(argument) && nullConstant(argument)) { dropped.add(argument); continue; }
+                kept.add(argument);
+                if (constant(argument)) ended = true;
+            }
+            if (dropped.isEmpty()) return expression;
+            if (!typeSafe(kept.isEmpty() ? List.of(new SqlParser.Literal(Lexer.Kind.WORD, "null")) : kept, dropped)) return expression;
+            if (kept.isEmpty()) return new SqlParser.Literal(Lexer.Kind.WORD, "null");
+            if (kept.size() == 1) return kept.getFirst();
+            return new SqlParser.Call(call.name(), kept, call.distinct(), call.star(), call.order(), call.filter(), call.withinGroup());
+        }
+        return expression;
+    }
+    /** TRUE / FALSE when an arm's condition is constant (a NULL one counts as FALSE); null otherwise. */
+    private Boolean decided(SqlParser.Expr input, SqlParser.Expr condition) {
+        SqlParser.Expr test = condition;
+        if (input != null) {
+            if (!constant(input) || !constant(condition)) return null;
+            if (nullConstant(input) || nullConstant(condition)) return Boolean.FALSE;
+            test = evaluate(new SqlParser.Binary("=", input, condition));
+            if (test == null) return null;
+        }
+        if (nullConstant(test)) return constant(test) ? Boolean.FALSE : null;
+        Boolean value = bool(test);
+        return value;
+    }
+    private boolean typeSafe(List<SqlParser.Expr> kept, List<SqlParser.Expr> dropped) {
+        List<SqlType> keptTypes = new ArrayList<>();
+        for (SqlParser.Expr result : kept) {
+            if (untypedNull(result)) continue;
+            SqlType type = staticType(result);
+            if (type != null && type.kind() == SqlType.Kind.DECIMAL) return false;
+            if (type != null) keptTypes.add(type);
+        }
+        // A kept result whose type needs the row scope is fine when every dropped one matches a known kept type.
+        for (SqlParser.Expr result : dropped) {
+            if (untypedNull(result)) continue;
+            SqlType type = staticType(result);
+            if (type == null || type.kind() == SqlType.Kind.DECIMAL || !keptTypes.contains(type)) return false;
+        }
+        if (kept.size() == 1 && !untypedNull(kept.getFirst()) && staticType(kept.getFirst()) == null) {
+            // A bare operand becomes the node: every dropped result must be an untyped NULL.
+            for (SqlParser.Expr result : dropped) if (!untypedNull(result)) return false;
+        }
+        return true;
+    }
+    private static boolean untypedNull(SqlParser.Expr expression) {
+        return expression instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null");
+    }
+    /** The type of an expression when it is known without the row scope: a boolean form, or a closed tree. */
+    private SqlType staticType(SqlParser.Expr expression) {
+        switch (expression) {
+            case SqlParser.Binary binary when BOOLEAN_BINARY.contains(binary.op()) || LIKE.contains(binary.op()) -> { return SqlType.BOOLEAN; }
+            case SqlParser.Unary unary when !unary.op().equals("-") && !unary.op().equals("+") -> { return SqlType.BOOLEAN; }
+            case SqlParser.In ignored -> { return SqlType.BOOLEAN; }
+            case SqlParser.Between ignored -> { return SqlType.BOOLEAN; }
+            case SqlParser.Exists ignored -> { return SqlType.BOOLEAN; }
+            case SqlParser.Quantified ignored -> { return SqlType.BOOLEAN; }
+            case SqlParser.StoredValue stored -> { return stored.value().isNull() && stored.value().type().kind() == SqlType.Kind.UNKNOWN ? null : stored.value().type(); }
+            case SqlParser.Literal literal -> {
+                if (literal.kind() == Lexer.Kind.STRING) return null;
+                if (literal.kind() == Lexer.Kind.WORD) return literal.text().equals("true") || literal.text().equals("false") ? SqlType.BOOLEAN : null;
+            }
+            default -> { }
+        }
+        if (!closed(expression)) return null;
+        try { return environment.meter().unmetered(() -> environment.resolver().resolve(expression, null)).type(); }
+        catch (RuntimeException | StackOverflowError failure) { return null; }
+    }
+    private static final Set<String> BOOLEAN_BINARY = Set.of("=", "<>", "!=", "<", ">", "<=", ">=", "and", "or", "is distinct from", "is not distinct from");
+    /** No column, parameter, subquery, or call (whose resolution could read a host or the session). */
+    private static boolean closed(SqlParser.Expr expression) {
+        return switch (expression) {
+            case SqlParser.Literal ignored -> true;
+            case SqlParser.StoredValue ignored -> true;
+            case SqlParser.Unary unary -> closed(unary.value());
+            case SqlParser.Binary binary -> BINARY.contains(binary.op()) && closed(binary.left()) && closed(binary.right());
+            case SqlParser.Cast cast -> closed(cast.value());
+            default -> false;
+        };
     }
 
     private SqlParser.Expr children(SqlParser.Expr expression) {
@@ -170,6 +342,11 @@ final class ConstantFolding {
                 return new SqlParser.JsonSql(mapped.kind(), mapped.context(), mapped.path(), mapped.passing(), mapped.returning(), mapped.wrapper(), mapped.omitQuotes(), empty, error, mapped.unique(), mapped.contextFormat());
             }
             case SqlParser.Field field -> { SqlParser.Expr base = node(field.base()); return base == field.base() ? field : new SqlParser.Field(base, field.name()); }
+            case SqlParser.Window window -> {
+                SqlParser.Expr function = node(window.function()); SqlParser.WindowSpec spec = spec(window.spec());
+                if (function == window.function() && spec == window.spec() || !(function instanceof SqlParser.Call call)) return window;
+                return new SqlParser.Window(call, spec, window.reference());
+            }
             default -> { return expression; }
         }
     }
@@ -210,6 +387,23 @@ final class ConstantFolding {
         return changed ? new SqlParser.RowConstructor(values) : row;
     }
 
+    /** A window's PARTITION BY and ORDER BY keys fold (planner.md §3.7); its frame offsets stay. */
+    private SqlParser.WindowSpec spec(SqlParser.WindowSpec spec) {
+        if (spec == null) return null;
+        List<SqlParser.Expr> partition = list(spec.partition());
+        List<SqlParser.Order> order = orders(spec.order());
+        if (partition == spec.partition() && order == spec.order()) return spec;
+        return new SqlParser.WindowSpec(spec.base(), partition, order, spec.frame());
+    }
+    List<SqlParser.Order> orders(List<SqlParser.Order> keys) {
+        List<SqlParser.Order> result = new ArrayList<>(keys.size()); boolean changed = false;
+        for (SqlParser.Order key : keys) {
+            SqlParser.Expr expression = node(key.expression()); changed |= expression != key.expression();
+            result.add(expression == key.expression() ? key : new SqlParser.Order(expression, key.descending(), key.nullsFirst()));
+        }
+        return changed ? result : keys;
+    }
+
     private List<SqlParser.Expr> list(List<SqlParser.Expr> values) {
         List<SqlParser.Expr> result = null;
         for (int i = 0; i < values.size(); i++) {
@@ -223,15 +417,19 @@ final class ConstantFolding {
     private static boolean admitted(SqlParser.Expr expression) {
         return switch (expression) {
             case SqlParser.Unary unary -> UNARY.contains(unary.op());
-            case SqlParser.Binary binary -> BINARY.contains(binary.op());
+            case SqlParser.Binary binary -> BINARY.contains(binary.op()) || LIKE.contains(binary.op());
             case SqlParser.Cast ignored -> true;
             case SqlParser.Between ignored -> true;
             case SqlParser.Conditional ignored -> true;
             case SqlParser.Extrema extrema -> !extrema.kind().equals("nullif");
             case SqlParser.ArrayConstructor array -> array.query() == null;
-            case SqlParser.Call call -> coalesce(call);
+            case SqlParser.Call call -> coalesce(call) || plainCall(call) && NON_TRAPPING.contains(call.name());
             default -> false;
         };
+    }
+    private static boolean plainCall(SqlParser.Call call) {
+        return !call.distinct() && !call.star() && call.order().isEmpty() && call.filter() == null && !call.withinGroup()
+            && call.args().stream().noneMatch(argument -> argument instanceof SqlParser.NamedArgument);
     }
     private static boolean coalesce(SqlParser.Call call) {
         return call.name().equals("coalesce") && !call.distinct() && !call.star() && call.order().isEmpty() && call.filter() == null && !call.withinGroup();
@@ -279,6 +477,10 @@ final class ConstantFolding {
             if (expression instanceof SqlParser.Cast cast && !nullCast) {
                 SqlType target = environment.resolver().type(cast.target());
                 if (!(target.kind() == SqlType.Kind.ARRAY ? scalar(target.element()) : scalar(target))) return null;
+                // Text never folds to a datetime (its input admits the clock-relative specials, date.md §6);
+                // a string literal of a datetime type is parsed at plan time already unless it reads the clock.
+                if (datetime(target) && (cast.value() instanceof SqlParser.StoredValue text && text.value().type().kind() == SqlType.Kind.TEXT
+                    || cast.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING && clockWord(literal.text()))) return null;
             }
             ScalarPlan.Expression resolved = base.unmetered(() -> environment.resolver().resolve(expression, null));
             // Array casts never fold: to an array type, or from one.
@@ -289,6 +491,7 @@ final class ConstantFolding {
             CostMeter meter = CostMeter.folding(base, LIMIT);
             SqlValue value = resolved.run(meter);
             if (meter.ceilingReached() || !domain(value)) return null;
+            if (expression instanceof SqlParser.Call && MemoryAccount.payload(value) > MAX_CALL_BYTES) return null;
             return new SqlParser.StoredValue(value, expression);
         } catch (RuntimeException | StackOverflowError failure) {
             return null;
@@ -336,9 +539,16 @@ final class ConstantFolding {
     }
     private static boolean scalar(SqlType type) {
         return switch (type.kind()) {
-            case I16, I32, I64, DECIMAL, F32, F64, BOOLEAN, TEXT, BYTEA, UUID, UNKNOWN -> true;
+            case I16, I32, I64, DECIMAL, F32, F64, BOOLEAN, TEXT, BYTEA, UUID, DATE, TIMESTAMP, INTERVAL, UNKNOWN -> true;
             default -> false;
         };
+    }
+
+    private static boolean datetime(SqlType type) {
+        return type.kind() == SqlType.Kind.DATE || type.kind() == SqlType.Kind.TIMESTAMP || type.kind() == SqlType.Kind.INTERVAL;
+    }
+    private static boolean clockWord(String text) {
+        return Set.of("today", "now", "tomorrow", "yesterday").contains(text.trim().toLowerCase(java.util.Locale.ROOT));
     }
 
     /** §3.7's connective table: a deciding left constant decides; an identity constant drops out. */
