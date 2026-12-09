@@ -177,7 +177,7 @@ internal sealed partial record Catalog(CatalogTable[] Tables, CatalogComposite[]
             var baseSpec = Erase(use.Name, depth);
             if (!use.Element) return baseSpec with { Domain = use };
             if (baseSpec.Type.Kind == SqlKind.Array) throw StorageFormat.Corrupt("array of a domain over an array");
-            return new TypeSpec(SqlType.Array(baseSpec.Type)) { Domain = use };
+            return baseSpec with { Type = SqlType.Array(baseSpec.Type), Domain = use };
         }
         foreach (var name in domains.Keys) _ = Erase(name, 0);
         foreach (var name in definitions.Keys) _ = Bind(SqlType.Composite(name), 0);

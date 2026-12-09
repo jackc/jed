@@ -18,8 +18,7 @@ internal static partial class StatementExecution
     private static SqlValue GeneratedValue(CatalogColumn column, Resolved expression, SqlValue[] row, Meter meter, Catalog catalog)
     {
         var value = Resolve.Cast(Evaluate.Expr(expression, meter, row: row), column.Type.Type);
-        if (!value.IsNull && column.Type.Type == SqlType.Text && column.Type.Length is { } length && value.AsText().EnumerateRunes().Skip(length).Any(rune => rune.Value != 32))
-            throw new SqlException(SqlStates.StringDataRightTruncation, "value exceeds varchar length");
+        Resolve.CheckVarchar(value, column.Type);
         return DomainPlan.Apply(column.Type, Resolve.ApplyModifier(value, column.Type), meter, catalog);
     }
     private static async ValueTask<StatementResult> AlterFrame(Database database, PendingDatabase pending, AlterTableSyntax[] actions, Meter meter, CancellationToken token)

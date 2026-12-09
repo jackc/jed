@@ -113,7 +113,10 @@ internal static class OpenExpression
             var fields = expression.Args.Select((arg, index) =>
             {
                 var field = expression.Type.Fields[index];
-                var value = Jed.Resolve.ApplyModifier(Jed.Evaluate.Expr(arg, meter, row: row), new(field.Type, field.Precision, field.Scale, field.Length, field.IntervalFields));
+                var spec = new TypeSpec(field.Type, field.Precision, field.Scale, field.Length, field.IntervalFields);
+                var raw = Jed.Evaluate.Expr(arg, meter, row: row);
+                Jed.Resolve.CheckVarchar(raw, spec);
+                var value = Jed.Resolve.ApplyModifier(raw, spec);
                 if (value.IsNull && field.NotNull) throw new SqlException(SqlStates.NotNullViolation, "null composite field");
                 return value;
             }).ToArray();

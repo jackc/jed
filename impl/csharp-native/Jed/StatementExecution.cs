@@ -440,8 +440,7 @@ internal static partial class StatementExecution
         var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(expression, catalog, meter.Temporal), columns), type.Type);
         Assignable(resolved.Type, type.Type);
         var value = Resolve.Cast(await Evaluate.ExprAsync(resolved, meter, row: row).ConfigureAwait(false), type.Type);
-        if (!value.IsNull && type.Type == SqlType.Text && type.Length is { } length && value.AsText().EnumerateRunes().Skip(length).Any(rune => rune.Value != 32))
-            throw new SqlException(SqlStates.StringDataRightTruncation, "value exceeds varchar length");
+        Resolve.CheckVarchar(value, type);
         return DomainPlan.Apply(type, Resolve.ApplyModifier(value, type), meter, catalog);
     }
     private static SqlValue Assign(Expression expression, TypeSpec type, BoundColumn[] columns, SqlValue[] row, Meter meter, Catalog catalog)
@@ -451,8 +450,7 @@ internal static partial class StatementExecution
         var resolved = Resolve.Expr(Resolve.Bind(expression, columns), type.Type);
         Assignable(resolved.Type, type.Type);
         var value = Resolve.Cast(Evaluate.Expr(resolved, meter, row: row), type.Type);
-        if (!value.IsNull && type.Type == SqlType.Text && type.Length is { } length && value.AsText().EnumerateRunes().Skip(length).Any(rune => rune.Value != 32))
-            throw new SqlException(SqlStates.StringDataRightTruncation, "value exceeds varchar length");
+        Resolve.CheckVarchar(value, type);
         return DomainPlan.Apply(type, Resolve.ApplyModifier(value, type), meter, catalog);
     }
     private static void Validate(CatalogTable table, SqlValue[] row, Meter meter, Catalog catalog)

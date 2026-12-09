@@ -378,13 +378,13 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 if (source.Op == "array" && source.Args.Length != 0 && target.Kind == SqlKind.Array)
                 {
                     var inferred = Expr(source);
-                    if (inferred.Type == target) return inferred;
+                    if (inferred.Type == target) return HasModifier(targetSpec) ? new("cast", target, default, [inferred], Target: targetSpec) : inferred;
                 }
                 var constructed = source.Op == "array" && source.Args.Length != 0 && target.Kind == SqlKind.Array && target.Element == SqlType.Text ? Expr(source) : CollationRules.Derive(OpenExpression.Resolve(source, target, explicitCast: true));
                 return new("cast", target, default, [constructed], Target: targetSpec);
             }
             var inner = Expr(source, source.Op == "parameter" ? target : target == SqlType.Boolean ? SqlType.I32 : target.IsFloat() && source.Op is "integer" or "decimal" ? target : SqlType.Unknown);
-            if (target.Kind is SqlKind.Range or SqlKind.Array && inner.Type == target) return inner;
+            if (target.Kind is SqlKind.Range or SqlKind.Array && inner.Type == target) return HasModifier(targetSpec) ? new("cast", target, default, [inner], Target: targetSpec) : inner;
             // A parameter cast to a non-numeric scalar declares its type and is then the identity.
             if (source.Op == "parameter" && inner.Type == target && target.Kind is SqlKind.Bytea or SqlKind.Uuid or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval && targetSpec.Precision is null && targetSpec.Scale is null && targetSpec.Length is null && targetSpec.IntervalFields == 0) return inner;
             if (!CanCast(inner.Type, target)) throw new SqlException(
@@ -561,9 +561,24 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         if (value.Type == SqlType.Boolean) return SqlValue.Integer(value.AsBoolean() ? 1 : 0, target);
         return SqlValue.Integer(value.AsInteger(), target);
     }
+    // An assignment to varchar(n) (or varchar(n)[] per element) is 22001 unless the excess is spaces.
+    internal static void CheckVarchar(SqlValue value, TypeSpec spec)
+    {
+        if (value.IsNull || spec.Length is not { } length) return;
+        if (value.Type.Kind == SqlKind.Array) { foreach (var item in value.AsArray().Values) CheckVarchar(item, spec); return; }
+        if (value.Type == SqlType.Text && value.AsText().EnumerateRunes().Skip(length).Any(rune => rune.Value != 32))
+            throw new SqlException(SqlStates.StringDataRightTruncation, "value exceeds varchar length");
+    }
+    internal static bool HasModifier(TypeSpec spec) => spec.Precision is not null || spec.Scale is not null || spec.Length is not null || spec.IntervalFields != 0;
     internal static SqlValue ApplyModifier(SqlValue value, TypeSpec spec)
     {
         if (value.IsNull) return value;
+        if (value.Type.Kind == SqlKind.Array)
+        {
+            if (!HasModifier(spec)) return value;
+            var array = value.AsArray(); var element = spec with { Type = array.ElementType, Domain = null, Plan = null };
+            return SqlValue.Array(new SqlArray(array.ElementType, array.Values.Select(item => ApplyModifier(item, element)), array.Dimensions, array.LowerBounds));
+        }
         if (value.Type == SqlType.Interval) return SqlValue.Interval(IntervalInput.Adjust(value.AsInterval(), spec.IntervalFields, spec.Precision));
         if (value.Type.Kind is SqlKind.Timestamp or SqlKind.Timestamptz && spec.Precision is {} timePrecision)
             return SqlValue.Timestamp(TemporalValue.RoundTimestamp(value.AsTimestamp(), timePrecision), value.Type == SqlType.Timestamptz);

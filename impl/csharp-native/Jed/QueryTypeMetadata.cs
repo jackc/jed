@@ -44,7 +44,20 @@ internal static partial class StatementExecution
         }
         TypeSpec? ExpressionType(Expression expression, TypeColumn[] columns)
         {
-            if (expression.Op == "cast") return expression.Type ?? catalog.ParseType(expression.Text);
+            if (expression.Op == "cast") return (expression.Type ?? catalog.ParseType(expression.Text)) with { Domain = null, Plan = null };
+            // array.md §13: a subscript keeps the array's typmod; ARRAY[…] has the one every element has.
+            if (expression.Op == "subscript")
+            {
+                var source = ExpressionType(expression.Args[0], columns);
+                if (source is null || source.Type.Kind != SqlKind.Array) return null;
+                return expression.Args.Skip(1).Any(item => item.Op == "slice") ? source : source with { Type = source.Type.Element! };
+            }
+            if (expression.Op == "array" && expression.Args.Length != 0)
+            {
+                var element = Common(expression.Args.Select(item => ExpressionType(item, columns)));
+                if (element is null) return null;
+                return element.Type.Kind == SqlKind.Array ? element : element with { Type = SqlType.Array(element.Type) };
+            }
             if (expression.Op == "name")
             {
                 var dot = expression.Text.LastIndexOf('.'); var name = expression.Text[(dot + 1)..]; var label = dot < 0 ? null : expression.Text[..dot];
@@ -75,7 +88,7 @@ internal static partial class StatementExecution
                     var local = DatabaseDomains.Name(named.Name).Local;
                     var home = catalog.Scope?.Resolve(named.Name).Catalog ?? catalog;
                     if (home.Tables.FirstOrDefault(table => table.Name == local) is { } table)
-                        return Alias(table.Columns.Select(column => new TypeColumn(column.Name, null, column.Type)).ToArray(), named.Alias ?? local, named.ColumnAliases);
+                        return Alias(table.Columns.Select(column => new TypeColumn(column.Name, null, column.Type with { Domain = null, Plan = null })).ToArray(), named.Alias ?? local, named.ColumnAliases);
                     if ((home.Views ?? []).FirstOrDefault(view => view.Name == local) is { } view)
                     {
                         var columns = QueryTypeColumns(ViewQuery(view), home, depth: depth + 1);

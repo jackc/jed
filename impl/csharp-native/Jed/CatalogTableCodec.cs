@@ -227,9 +227,19 @@ internal static class CatalogTableCodec
             if (code == 17 && elementCode is not (2 or 3 or 6 or 9 or 10 or 16)) throw StorageFormat.Corrupt("invalid range element type");
             var element = elementCode == 14 && code == 15 ? SqlType.Composite(Name(ref reader)) : elementCode == 21 && code == 15 ? SqlType.Enum(new EnumDefinition(Name(ref reader), [])) : StoredValues.FromCode(elementCode);
             var rangeName = elementCode switch { 2 => "i32range", 3 => "i64range", 6 => "numrange", 9 => "tsrange", 10 => "tstzrange", 16 => "daterange", _ => "" };
+            if (code == 15 && elementCode is 4 or 6 or 9 or 10 or 11)
+            {
+                // v59: a scalar element's typmod follows its descriptor.
+                var elementSpec = ReadTypmod(ref reader, elementCode, element, out intervalFields);
+                return elementSpec with { Type = SqlType.Array(element) };
+            }
             return new(code == 15 ? SqlType.Array(element) : SqlType.Range(element, rangeName));
         }
-        var type = StoredValues.FromCode(code);
+        return ReadTypmod(ref reader, code, StoredValues.FromCode(code), out intervalFields);
+    }
+    private static TypeSpec ReadTypmod(ref WireReader reader, byte code, SqlType type, out byte intervalFields)
+    {
+        intervalFields = 0;
         if (code == 6)
         {
             var precision = reader.U16(); var scale = reader.U16();
@@ -268,6 +278,8 @@ internal static class CatalogTableCodec
             case SqlKind.Array: case SqlKind.Range:
                 writer.Byte(StoredValues.TypeCode(spec.Type.Element!));
                 if (spec.Type.Element!.Kind is SqlKind.Composite or SqlKind.Enum) writer.String(spec.Type.Element.Identity!);
+                else if (spec.Type.Kind == SqlKind.Array && spec.Type.Element.Kind is SqlKind.Decimal or SqlKind.Text or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval)
+                    WriteType(writer, spec with { Type = spec.Type.Element }, intervalFields);
                 break;
         }
     }

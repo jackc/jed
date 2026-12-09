@@ -115,13 +115,13 @@ public static class SqlTypes
     internal static SqlType Parse(string name, Func<string, SqlType?>? namedType = null, Func<string, TypeSpec?>? domain = null) => ParseSpec(name, namedType, domain).Type;
     internal static TypeSpec ParseSpec(string name, Func<string, SqlType?>? namedType = null, Func<string, TypeSpec?>? domain = null)
     {
+        if (name.StartsWith("interval", StringComparison.Ordinal) && name.EndsWith("[]", StringComparison.Ordinal))
+        {
+            var element = ParseSpec(name[..^2]);
+            return new(SqlType.Array(element.Type), element.Precision, IntervalFields: element.IntervalFields);
+        }
         if (name == "interval" || name.StartsWith("interval ", StringComparison.Ordinal) || name.StartsWith("interval(", StringComparison.Ordinal))
         {
-            if (name.EndsWith("[]", StringComparison.Ordinal))
-            {
-                if (name != "interval[]") throw Errors.Unsupported("interval modifier on array");
-                return new(SqlType.Array(SqlType.Interval));
-            }
             var tail = name[8..].Trim();
             var precisionAt = tail.IndexOf('('); int? precision = null;
             if (precisionAt >= 0)
@@ -147,10 +147,13 @@ public static class SqlTypes
             {
                 if (elementOpen >= 0) throw Errors.Syntax($"type modifier is not allowed for type \"{elementName[..elementOpen]}\"");
                 if (elementDomain.Type.Kind == SqlKind.Array) throw Errors.Unsupported("array of a domain over an array");
-                return new(SqlType.Array(elementDomain.Type)) { Domain = new(elementName, true) };
+                return elementDomain with { Type = SqlType.Array(elementDomain.Type), Domain = new(elementName, true), Plan = null };
             }
-            if (name.Contains('(')) throw Errors.Unsupported("type modifier on array");
-            return new(SqlType.Array(Parse(name[..^2], namedType, domain)));
+            // array.md §13: an element typmod rides the array's spec.
+            var element = ParseSpec(elementName, namedType, domain);
+            if (element.Domain is not null || element.Type.Kind is SqlKind.Array) return new(SqlType.Array(element.Type));
+            if (elementOpen >= 0 && element.Type.Kind is SqlKind.Composite or SqlKind.Enum or SqlKind.Range) throw Errors.Unsupported("type modifier on this array element");
+            return new(SqlType.Array(element.Type), element.Precision, element.Scale, element.Length, element.IntervalFields);
         }
         var open = name.IndexOf('(');
         var baseName = open < 0 ? name : name[..open];
