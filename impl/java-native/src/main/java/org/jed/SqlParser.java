@@ -1512,7 +1512,8 @@ final class SqlParser {
                 }
                 return call;
             }
-            if (peek().kind() == Lexer.Kind.STRING) {
+            // A reserved word never heads a typed literal (grammar.md §36): it reads as itself.
+            if (peek().kind() == Lexer.Kind.STRING && !(token.kind() == Lexer.Kind.WORD && QuotedKeywords.RESERVED.contains(name))) {
                 Lexer.Token value = tokens.get(at++);
                 TypeName target = new TypeName(name, -1, -1, 0);
                 if (name.equals("interval")) target = intervalQualifier(target);

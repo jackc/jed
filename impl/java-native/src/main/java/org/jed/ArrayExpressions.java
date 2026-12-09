@@ -15,7 +15,9 @@ final class ArrayExpressions {
         SqlType hint = context != null && context.kind() == SqlType.Kind.ARRAY ? context.element() : null;
         SqlType element = null;
         List<ScalarPlan.Expression> args = new ArrayList<>(); Boolean nested = null;
-        for (SqlParser.Expr item : syntax.values()) {
+        List<SqlParser.Expr> items = syntax.values();
+        for (SqlParser.Expr item : items) {
+            if (ScalarPlan.bareString(item) && hint == null) { args.add(null); continue; }
             boolean bareNull = item instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null");
             ScalarPlan.Expression arg = resolver.resolve(item, bareNull ? null : item instanceof SqlParser.ArrayConstructor || item instanceof SqlParser.StoredValue folded && folded.value().type().kind() == SqlType.Kind.ARRAY ? context : hint);
             boolean isArray = arg.type().kind() == SqlType.Kind.ARRAY;
@@ -27,6 +29,18 @@ final class ArrayExpressions {
                 catch (SqlException failure) { throw SqlException.typeMismatch("array elements have incompatible types"); }
             }
             args.add(arg);
+        }
+        // A bare string takes no part in choosing the element type; it is read as the chosen one (types.md §5).
+        SqlType literalContext = element == null ? null : ScalarPlan.literalContext(nested == Boolean.TRUE ? SqlType.array(element) : element);
+        for (int i = 0; i < args.size(); i++) if (args.get(i) == null) {
+            ScalarPlan.Expression arg = resolver.resolve(items.get(i), literalContext);
+            boolean isArray = arg.type().kind() == SqlType.Kind.ARRAY;
+            if (nested != null && nested != isArray) throw SqlException.typeMismatch("mixed array and scalar constructor elements");
+            nested = isArray;
+            SqlType candidate = isArray ? arg.type().element() : arg.type();
+            try { element = element == null ? candidate : ScalarPlan.common(element, candidate); }
+            catch (SqlException failure) { throw SqlException.typeMismatch("array elements have incompatible types"); }
+            args.set(i, arg);
         }
         if (element == null || element == SqlType.UNKNOWN) element = hint == null ? SqlType.TEXT : hint;
         if (context == null || context.kind() != SqlType.Kind.ARRAY) element = switch (element.kind()) {

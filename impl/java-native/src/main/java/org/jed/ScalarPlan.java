@@ -169,6 +169,20 @@ final class ScalarPlan implements QueryPlan {
         return "?column?";
     }
     static Expression constant(SqlValue value) { return new Expression(value.type(), ignored -> value, true); }
+    static boolean bareString(SqlParser.Expr expr) {
+        return expr instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING;
+    }
+    /**
+     * The type a bare string literal at a common-type site is read as (types.md §5): the type the
+     * other inputs chose when it is string-native, an array or a range; otherwise null (text).
+     */
+    static SqlType literalContext(SqlType chosen) {
+        if (chosen == null) return null;
+        return switch (chosen.kind()) {
+            case BYTEA, UUID, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, JSONPATH, ARRAY, RANGE -> chosen;
+            default -> null;
+        };
+    }
     private static boolean unknown(SqlParser.Expr expr) {
         return expr instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null");
     }
@@ -906,7 +920,12 @@ final class ScalarPlan implements QueryPlan {
             if (syntax.kind().equals("nullif")) return nullIf(syntax);
             List<Expression> args = new ArrayList<>(); SqlType type = SqlType.UNKNOWN;
             for (SqlParser.Expr arg : syntax.args()) {
+                if (bareString(arg)) { args.add(null); continue; }
                 Expression value = resolve(arg, null); args.add(value); type = common(type, value.type());
+            }
+            SqlType literalContext = literalContext(type);
+            for (int i = 0; i < args.size(); i++) if (args.get(i) == null) {
+                Expression value = resolve(syntax.args().get(i), literalContext); args.set(i, value); type = common(type, value.type());
             }
             SqlType result = type == SqlType.UNKNOWN ? SqlType.TEXT : type;
             requireComparable(result);
@@ -955,12 +974,20 @@ final class ScalarPlan implements QueryPlan {
                 if (input != null) CollationDerivation.comparison(input.collation(), condition.collation()).require();
                 if (input != null && input.type == SqlType.F64 && condition.type == SqlType.F32) condition = widenFloat(condition);
                 conditions.add(condition);
+                // A bare string takes no part in choosing the type (types.md §5); it is read below.
+                if (bareString(syntax.results().get(i))) { results.add(null); continue; }
                 Expression result = resolve(syntax.results().get(i), resultType);
                 if (!unknown(syntax.results().get(i))) resultType = resultType == null ? result.type : common(resultType, result.type);
                 results.add(result);
             }
-            Expression otherwise = resolve(syntax.otherwise(), resultType);
-            if (!unknown(syntax.otherwise())) resultType = resultType == null ? otherwise.type : common(resultType, otherwise.type);
+            Expression otherwise = bareString(syntax.otherwise()) ? null : resolve(syntax.otherwise(), resultType);
+            if (otherwise != null && !unknown(syntax.otherwise())) resultType = resultType == null ? otherwise.type : common(resultType, otherwise.type);
+            SqlType literalContext = literalContext(resultType);
+            for (int i = 0; i < results.size(); i++) if (results.get(i) == null) {
+                Expression result = resolve(syntax.results().get(i), literalContext); results.set(i, result);
+                resultType = resultType == null ? result.type : common(resultType, result.type);
+            }
+            if (otherwise == null) { otherwise = resolve(syntax.otherwise(), literalContext); resultType = resultType == null ? otherwise.type : common(resultType, otherwise.type); }
             SqlType selected = resultType == null ? SqlType.TEXT : resultType;
             // CASE considers its ELSE result first (PostgreSQL's transformCaseExpr): it decides a bpchar/text mix.
             if (selected.isString() && !unknown(syntax.otherwise()) && otherwise.type.isString() && otherwise.type.kind() != selected.kind()) selected = otherwise.type.kind() == SqlType.Kind.BPCHAR ? SqlType.BPCHAR : SqlType.TEXT;
@@ -1042,15 +1069,23 @@ final class ScalarPlan implements QueryPlan {
                 // Each typed argument resolves on its own and the types unify (an integer literal is i64, as in
                 // every core); an untyped literal then takes the common type.
                 SqlType type = null;
-                boolean literalText = true;
-                for (SqlParser.Expr arg : syntax.args()) if (!unknown(arg)) {
-                    Expression resolved = resolve(arg, null);
-                    // A string literal ahead of a bpchar input adapts to it (bpchar.md §5).
-                    if (type != null && type.kind() == SqlType.Kind.TEXT && literalText && resolved.type.kind() == SqlType.Kind.BPCHAR && !(arg instanceof SqlParser.Literal)) type = SqlType.BPCHAR;
-                    if (!(arg instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) && resolved.type.kind() == SqlType.Kind.TEXT) literalText = false;
+                // Typed arguments choose the type on their own (an integer literal is i64, as in every core);
+                // bare strings and NULLs take no part (types.md §5) and resolve afterwards.
+                boolean nonLiteralText = false;
+                for (SqlParser.Expr arg : syntax.args()) {
+                    if (bareString(arg) || unknown(arg)) { args.add(null); continue; }
+                    Expression resolved = resolve(arg, null); args.add(resolved);
+                    if (resolved.type.kind() == SqlType.Kind.TEXT) nonLiteralText = true;
                     type = type == null ? resolved.type : common(type, resolved.type);
                 }
-                for (SqlParser.Expr arg : syntax.args()) args.add(resolve(arg, unknown(arg) ? type : null));
+                SqlType literalContext = literalContext(type);
+                for (int i = 0; i < args.size(); i++) if (args.get(i) == null && bareString(syntax.args().get(i))) {
+                    Expression resolved = resolve(syntax.args().get(i), literalContext); args.set(i, resolved);
+                    // A string literal beside a bpchar input adapts to it (bpchar.md §5: the first non-literal input wins).
+                    if (type != null && type.kind() == SqlType.Kind.BPCHAR && !nonLiteralText) continue;
+                    type = type == null ? resolved.type : common(type, resolved.type);
+                }
+                for (int i = 0; i < args.size(); i++) if (args.get(i) == null) args.set(i, resolve(syntax.args().get(i), type));
                 SqlType resultType = type == null ? SqlType.TEXT : type;
                 // Argument pruning (planner.md §3.7): a constant NULL drops out, the first non-NULL
                 // constant ends the list; one argument left is that argument, none is NULL.

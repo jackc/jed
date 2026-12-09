@@ -13,6 +13,8 @@ final class RecursivePlan implements QueryPlan {
     private final boolean all;
     private final int baseWidth;
     private final SearchCycle searchCycle;
+    /** The recursive term's bare string columns, read once as the anchor type (types.md §5). */
+    private final SqlValue[] adapted;
     private QueryPlan anchor, preparedStep;
     private RowSpool working, result;
     private RowSpool.Cursor output;
@@ -34,13 +36,20 @@ final class RecursivePlan implements QueryPlan {
         var collations = new ArrayList<>(anchor.collations());
         while (collations.size() < types.size()) collations.add(CollationDerivation.NONE);
         this.collations = List.copyOf(collations);
+        adapted = new SqlValue[types.size()];
         try {
             if (!all) for (SqlType type : types) ScalarPlan.requireComparable(type);
             scope.cte(definition.name(), new CtePlan(this::workingReference, this.names, types, this.collations));
             step = searchCycle == null ? union.right() : searchCycleStep(union.right(), definition.name(), scope);
             preparedStep = scope.plan(step);
             if (preparedStep.types().size() != types.size()) throw new SqlException("42601", "recursive terms have different column counts");
+            String[] literals = Engine.literalColumns(union.right()), anchorLiterals = Engine.literalColumns(union.left());
             for (int i = 0; i < types.size(); i++) {
+                // An anchor's bare string beside a string-native term column is read as it first (unification), then the types must match.
+                if (i < anchorLiterals.length && anchorLiterals[i] != null && !(i < literals.length && literals[i] != null) && ScalarPlan.literalContext(preparedStep.types().get(i)) != null)
+                    SqlCasts.literal(anchorLiterals[i], preparedStep.types().get(i), null);
+                // A bare string column of the term is read as the anchor's string-native type (types.md §5).
+                if (i < literals.length && literals[i] != null && ScalarPlan.literalContext(types.get(i)) != null) { adapted[i] = SqlCasts.literal(literals[i], types.get(i), null); continue; }
                 if (!collations.get(i).asColumn().equals(preparedStep.collations().get(i).asColumn())) throw new SqlException("42P21", "recursive term changes collation");
                 try { if (!ScalarPlan.common(types.get(i), preparedStep.types().get(i)).equals(types.get(i))) throw SqlException.typeMismatch("recursive term widens anchor type"); }
                 catch (SqlException failure) { throw SqlException.typeMismatch("recursive term does not preserve anchor type"); }
@@ -111,7 +120,7 @@ final class RecursivePlan implements QueryPlan {
             while ((row = plan.next(meter)) != null) {
                 List<SqlValue> values = new ArrayList<>();
                 meter.guard();
-                for (int i = 0; i < baseWidth; i++) values.add(SqlCasts.cast(row.get(i), types.get(i), meter));
+                for (int i = 0; i < baseWidth; i++) values.add(!seed && adapted[i] != null ? adapted[i] : SqlCasts.cast(row.get(i), types.get(i), meter));
                 if (searchCycle != null) {
                     if (!seed) values.addAll(row.values().subList(baseWidth, row.values().size()));
                     List<SqlValue> generated = searchCycle.apply(values, seed, meter);
@@ -142,7 +151,7 @@ final class RecursivePlan implements QueryPlan {
                 while ((row = plan.next(meter)) != null) {
                     List<SqlValue> values = new ArrayList<>();
                     meter.guard();
-                    for (int i = 0; i < baseWidth; i++) values.add(SqlCasts.cast(row.get(i), types.get(i), meter));
+                    for (int i = 0; i < baseWidth; i++) values.add(!seed && adapted[i] != null ? adapted[i] : SqlCasts.cast(row.get(i), types.get(i), meter));
                     if (searchCycle != null) {
                         if (!seed) values.addAll(row.values().subList(baseWidth, row.values().size()));
                         List<SqlValue> generated = searchCycle.apply(values, seed, meter);

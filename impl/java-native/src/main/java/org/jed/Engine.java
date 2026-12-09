@@ -2277,7 +2277,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         if (query instanceof SqlParser.Values values) return environment.wrap(values(values, args, environment));
         if (query instanceof SqlParser.SetOperation set) {
             QueryPlan left = read(set.left(), snapshot, args, environment), right = null;
-            try { right = read(set.right(), snapshot, args, environment); return environment.wrap(new SetPlan(left, right, set.kind(), set.all(), database.scratchDirectory(), session.workMem(), stringLiterals(set.left()), stringLiterals(set.right()))); }
+            try { right = read(set.right(), snapshot, args, environment); return environment.wrap(new SetPlan(left, right, set.kind(), set.all(), database.scratchDirectory(), session.workMem(), literalColumns(set.left()), literalColumns(set.right()))); }
             catch (RuntimeException | Error failure) { left.close(); if (right != null) right.close(); throw failure; }
         }
         if (query instanceof SqlParser.QueryTail tail) {
@@ -2300,6 +2300,20 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         throw unsupported("query source");
     }
 
+    /** The text of each column a set-operation arm projects as a bare string literal, else null (types.md §5). */
+    static String[] literalColumns(SqlParser.Statement arm) {
+        List<SqlParser.Expr> cells;
+        if (arm instanceof SqlParser.QueryTail tail) return literalColumns(tail.query());
+        if (arm instanceof SqlParser.Select select) cells = select.items().stream().map(SqlParser.Item::expression).toList();
+        else if (arm instanceof SqlParser.Values values && values.rows().size() == 1) cells = values.rows().getFirst();
+        else return new String[0];
+        String[] result = new String[cells.size()];
+        for (int c = 0; c < result.length; c++) {
+            if (cells.get(c) instanceof SqlParser.Star) return new String[0];
+            if (cells.get(c) instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) result[c] = literal.text();
+        }
+        return result;
+    }
     private QueryPlan values(SqlParser.Values values, SqlValue[] args, QueryEnvironment environment) {
         return values(values, args, environment, true);
     }
@@ -2318,6 +2332,8 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             for (int c = 0; c < width; c++) {
                 if (row.get(c) instanceof SqlParser.Default) throw new SqlException("42601", "DEFAULT is only valid in INSERT VALUES");
                 bareNulls[c] |= row.get(c) instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null");
+                // A bare string takes no part in choosing the column type; it is read below (types.md §5).
+                if (values.rows().size() > 1 && ScalarPlan.bareString(row.get(c))) { expressions.add(null); continue; }
                 ScalarPlan.Expression expression = resolver.resolve(row.get(c), types.get(c)); expressions.add(expression); collations.set(c, CollationDerivation.merge(collations.get(c), expression.collation()));
                 // A column typed only by string literals so far adapts to a later bpchar row (bpchar.md §5).
                 boolean literal = row.get(c) instanceof SqlParser.Literal cell && cell.kind() == Lexer.Kind.STRING;
@@ -2327,6 +2343,12 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 catch (SqlException failure) { if (failure.sqlState().equals("42883")) throw SqlException.typeMismatch("VALUES column types cannot be matched"); throw failure; }
             }
             rows.add(expressions);
+        }
+        for (int r = 0; r < rows.size(); r++) for (int c = 0; c < width; c++) if (rows.get(r).get(c) == null) {
+            ScalarPlan.Expression expression = resolver.resolve(values.rows().get(r).get(c), ScalarPlan.literalContext(types.get(c)));
+            rows.get(r).set(c, expression); collations.set(c, CollationDerivation.merge(collations.get(c), expression.collation()));
+            try { types.set(c, types.get(c) == null ? expression.type() : ScalarPlan.common(types.get(c), expression.type())); }
+            catch (SqlException failure) { if (failure.sqlState().equals("42883")) throw SqlException.typeMismatch("VALUES column types cannot be matched"); throw failure; }
         }
         for (int c = 0; c < width; c++) types.set(c, types.get(c) == SqlType.UNKNOWN ? SqlType.TEXT : bareNulls[c] ? types.get(c).withoutModifiers() : types.get(c));
         QueryPlan relation = new QueryPlan() {

@@ -162,11 +162,15 @@ outputs["OperatorCatalog.java"] = header + <<~JAVA
       );
   }
 JAVA
-keywords = TomlRB.load_file(File.join(spec, "grammar/pg_keywords.toml")).fetch("keywords").map { _1.fetch("word") }
+keyword_rows = TomlRB.load_file(File.join(spec, "grammar/pg_keywords.toml")).fetch("keywords")
+keywords = keyword_rows.map { _1.fetch("word") }
+reserved = keyword_rows.select { _1.fetch("category") == "reserved" }.map { _1.fetch("word") }
 outputs["QuotedKeywords.java"] = header + <<~JAVA
   public final class QuotedKeywords {
       private QuotedKeywords() {}
       public static final java.util.Set<String> WORDS = java.util.Set.copyOf(#{array.call(keywords)});
+      /** The reserved words: none heads a typed string literal (grammar.md §36). */
+      public static final java.util.Set<String> RESERVED = java.util.Set.copyOf(#{array.call(reserved)});
   }
 JAVA
 units = TomlRB.load_file(File.join(spec, "types/datetime_units.toml"))
