@@ -7,7 +7,7 @@ module JedNative
     Token = Struct.new(:kind, :value, :offset)
     MAX_IDENTIFIER_BYTES = 63
     MAX_INTEGER_MAGNITUDE = 1 << 63
-    OPERATORS = %w[!~* ->> #>> -|- <= >= <> != :: => || -> #> ?| ?& #- @> <@ && << >> &< &> @? @@ ~* !~].freeze
+    OPERATORS = %w[!~* ->> #>> -|- <<= >>= <= >= <> != :: => || -> #> ?| ?& #- @> <@ && << >> &< &> @? @@ ~* !~].freeze
     PUNCTUATION = '(),.[]+-*/%=<>:;?~'.freeze
     # Keep the longest spelling first within each leading byte. Ordinary
     # punctuation never needs to scan the unrelated multi-byte operators.
