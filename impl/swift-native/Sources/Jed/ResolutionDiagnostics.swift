@@ -91,6 +91,21 @@ internal enum ResolutionDiagnostics {
         if let hint { error = error.hinted(hint) }
         return error.at(position)
     }
+    /// Two array types of different element types among the inputs unify by
+    /// PostgreSQL's scan, which checks the categories across every input
+    /// before any conversion: an array beside a non-array is 42804 there,
+    /// ahead of a 42846 between the arrays (types.md §4).
+    static func requireCategories(_ expressions: [ResolvedExpression]) throws {
+        var arrays: [SQLType] = []
+        for expression in expressions { if case .array = expression.type?.type { arrays.append(expression.type!.type) } }
+        guard let first = arrays.first, arrays.contains(where: { $0 != first }) else { return }
+        guard let anchor = expressions.first(where: { $0.type != nil }) else { return }
+        for expression in expressions {
+            guard let type = expression.type?.type else { continue }
+            var isArray = false; if case .array = type { isArray = true }
+            if !isArray { throw JedError("42804", "cannot match types \(anchor.type!.type.name) and \(type.name)").at(expression.location) }
+        }
+    }
     static func common(_ left: SQLType?, _ right: ResolvedExpression) throws -> SQLType? {
         // The common type of bpchar and text is the first input's (bpchar.md §5).
         if left == .scalar(.bpchar) && right.type?.type == .scalar(.text) || left == .scalar(.text) && right.type?.type == .scalar(.bpchar) { return left }

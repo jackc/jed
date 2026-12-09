@@ -89,6 +89,7 @@ internal final class CompoundQueryPlan {
                 let adapted = try resolver.adaptEnumLiterals(syntax.map { $0[index] }, rows.map { $0[index] })
                 for row in rows.indices { rows[row][index] = adapted[row] }
             }
+            for index in types.indices { try ResolutionDiagnostics.requireCategories(rows.map { $0[index] }) }
             for resolved in rows {
                 for index in types.indices { types[index] = try ResolutionDiagnostics.common(types[index], resolved[index]) }
             }

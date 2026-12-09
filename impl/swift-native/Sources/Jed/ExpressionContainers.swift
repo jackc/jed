@@ -14,6 +14,7 @@ extension ExpressionResolver {
         }
         if operands == nil { children = try adaptEnumLiterals(fields, children) }
         var inferred: SQLType?
+        try ResolutionDiagnostics.requireCategories(children)
         for child in children { inferred = try ResolutionDiagnostics.common(inferred, child) }
         let common = inferred ?? hint?.type ?? .scalar(.text)
         let nested: Bool, element: SQLType

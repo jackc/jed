@@ -837,6 +837,7 @@ internal final class ExpressionResolver {
     }
     private func common(_ expressions: [ResolvedExpression], keepTypmod: Bool = false) throws -> TypeDescriptor {
         var type: SQLType?
+        try ResolutionDiagnostics.requireCategories(expressions)
         for expression in expressions { type = try ResolutionDiagnostics.common(type, expression) }
         var descriptor = TypeDescriptor(type ?? .scalar(.text))
         if keepTypmod, let first = expressions.first?.type, expressions.allSatisfy({

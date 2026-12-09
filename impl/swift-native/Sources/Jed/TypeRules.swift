@@ -176,11 +176,31 @@ internal enum TypeRules {
             case "promote-to-text": return .scalar(.text)
             default: break
             }
-        case (.array(let a), .array(let b)): return .array(try commonElement(a, b))
+        case (.array(let a), .array(let b)): return .array(try commonArrayElement(a, b, left: left, right: right))
         case (.record(let a), .record(let b)): return .record(try commonFields(a, b))
         default: break
         }
         throw JedError("42804", "cannot match types \(left.name) and \(right.name)")
+    }
+    /// Two array types unify by their element types under the scalar rule,
+    /// each input converted element-wise; element types that do not unify are
+    /// 42846 at the input that cannot be converted (types.md §4). Arrays of
+    /// anonymous records keep the record rule and its 42804.
+    private static func commonArrayElement(_ a: SQLType, _ b: SQLType, left: SQLType, right: SQLType) throws -> SQLType {
+        if a == b { return a }
+        switch (a, b) {
+        case (.record, _), (_, .record): return try commonElement(a, b)
+        case (.array(let x), .array(let y)): return .array(try commonArrayElement(x, y, left: left, right: right))
+        case (.scalar(.bpchar), .scalar(.text)), (.scalar(.text), .scalar(.bpchar)): return a
+        case (.scalar(let x), .scalar(let y)):
+            switch scalarComparison(x, y) {
+            case "promote": return .scalar(rank(x) >= rank(y) ? x : y)
+            case "promote-to-decimal": return .scalar(.decimal)
+            default: break
+            }
+        default: break
+        }
+        throw JedError("42846", "could not convert type \(right.name) to \(left.name)")
     }
     private static func commonElement(_ left: SQLType, _ right: SQLType) throws -> SQLType {
         if left == right { return left }
