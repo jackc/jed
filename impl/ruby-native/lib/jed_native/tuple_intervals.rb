@@ -62,8 +62,9 @@ module JedNative
       super
     end
 
+    # A host-typed key element keys as its layout class's scalar (indexes.md §5.1).
     def tuple_scalar_key?(type)
-      FileFormat::STORAGE_WIDTH.key?(type) || %w[text bytea decimal interval].include?(type)
+      FileFormat::STORAGE_WIDTH.key?(type) || %w[text bytea decimal interval].include?(type) || host_scalar_type?(type)
     end
 
     def tuple_interval_candidate(predicate, keys)

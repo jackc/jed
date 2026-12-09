@@ -154,6 +154,11 @@ module JedNative
 
     def scalar_ref(type, m = {}) = super(host_codec_type(type), m)
 
+    # A host-typed key element skips as its storage class's key (indexes.md §5.1).
+    def skip_key_body(type, bytes, offset = 0, collation = nil, inverted = false)
+      super(host_codec_type(type), bytes, offset, collation, inverted)
+    end
+
     # A host-function dependency names its host types by their engine names.
     def read_host_deps(buf, pos)
       deps, pos = super
@@ -437,9 +442,17 @@ module JedNative
     def evaluate(expression, row, group = nil)
       case expression.kind
       when :host_cast
+        function = expression.value
+        unless expression.extra[:array]
+          # A call of the cast's function: its cost is charged before its strict NULL check, as
+          # any host call's is (extensibility.md §4.2), then a NULL operand yields NULL.
+          charge(function.cost)
+          value = evaluate(expression.args[0], row, group)
+          return nil if value.nil?
+          return bind_host_result(function, function.call_one(value))
+        end
         value = evaluate(expression.args[0], row, group)
         return nil if value.nil?
-        function = expression.value
         if expression.extra[:array]
           return ArrayValue.new(value.map { |element| element.nil? ? nil : host_cast_call(function, element) },
                                 element_type: expression.type.delete_suffix('[]'), dimensions: value.dimensions, lower_bounds: value.lower_bounds)
