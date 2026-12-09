@@ -170,6 +170,7 @@ final class TableLeafCodec implements LeafCodec {
                     if (type.kind() == SqlType.Kind.DECIMAL) {
                         Decimal decimal = value.asDecimal().constrain(type.precision(), type.scale());
                         java.math.BigInteger unscaled = new java.math.BigInteger((decimal.negative() ? "-" : "") + decimal.coefficientDigits());
+                        if (type.scale() < 0) unscaled = unscaled.divide(java.math.BigInteger.TEN.pow(-type.scale()));
                         body.raw(slot(unscaled, width));
                     } else Encoding.body(body, value);
                     cells[i] = body.bytes();
@@ -496,7 +497,7 @@ final class TableLeafCodec implements LeafCodec {
                 if ((bitmap[i / 8] & (128 >>> (i % 8))) != 0) rows[i][column] = StoredRow.Cell.plain(SqlValue.nullValue(type));
                 else if (type.kind() == SqlType.Kind.DECIMAL) {
                     java.math.BigInteger coefficient = unscaled(body);
-                    rows[i][column] = StoredRow.Cell.plain(SqlValue.ofDecimal(Decimal.parse(coefficient.toString() + "e-" + type.scale())));
+                    rows[i][column] = StoredRow.Cell.plain(SqlValue.ofDecimal(Decimal.parse(coefficient.toString() + "e" + (-type.scale()))));
                 } else rows[i][column] = StoredRow.Cell.plain(Encoding.readBody(new Encoding.Reader(body), type));
             }
         } else if (kind == 4 && type.kind() == SqlType.Kind.ARRAY && integerClass(type.element())) {

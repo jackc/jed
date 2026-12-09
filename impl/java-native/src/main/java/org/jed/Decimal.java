@@ -334,8 +334,9 @@ public final class Decimal implements Comparable<Decimal> {
 
     public Decimal constrain(int precision, int scale) {
         SqlType.decimal(precision, scale);
-        Decimal result = rescale(scale);
-        if (result.integerDigits() > precision - scale) throw new SqlException("22003", "numeric field overflow");
+        Decimal result = scale >= 0 ? rescale(scale) : roundInternal(scale).checked();
+        // |value × 10^scale| < 10^precision; a negative scale leaves the coefficient at scale 0.
+        if (!result.isZero() && result.precision() > precision - Math.min(scale, 0)) throw new SqlException("22003", "numeric field overflow");
         return result;
     }
 

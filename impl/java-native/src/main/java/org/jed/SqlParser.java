@@ -1488,6 +1488,7 @@ final class SqlParser {
         if (take("(")) {
             precision = typeNumber();
             if (precision < 0 && List.of("timestamp", "timestamptz", "interval").contains(name)) throw syntax("temporal precision must be non-negative");
+            if (precision < 0 && bare && List.of("decimal", "numeric", "dec").contains(name)) throw new SqlException("22023", "NUMERIC precision " + precision + " must be between 1 and 1000");
             boolean second = take(",");
             if (second && (name.equals("timestamp") || name.equals("timestamptz") || name.equals("interval"))) throw syntax("temporal type accepts only one precision modifier");
             scale = second ? typeNumber() : 0;

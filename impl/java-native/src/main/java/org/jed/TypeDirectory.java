@@ -95,7 +95,6 @@ final class TypeDirectory {
             case DECIMAL -> {
                 int precision = typmod >>> 16, scale = (short) (typmod & 0xFFFF);
                 if (typmod < 0 || precision < 1 || precision > 1000 || scale < -1000 || scale > 1000) throw corrupt("invalid type modifier for type " + name);
-                if (scale < 0 || scale > precision) throw unsupported("a numeric scale outside 0 … precision");
                 return SqlType.decimal(precision, scale);
             }
             case TIMESTAMP, TIMESTAMPTZ -> {

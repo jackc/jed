@@ -60,9 +60,8 @@ public final class SqlType {
     }
 
     public static SqlType decimal(int precision, int scale) {
-        if (precision < 1 || precision > 1000 || scale < 0 || scale > precision) {
-            throw new SqlException("22023", "invalid decimal precision or scale");
-        }
+        if (precision < 1 || precision > 1000) throw new SqlException("22023", "NUMERIC precision " + precision + " must be between 1 and 1000");
+        if (scale < -1000 || scale > 1000) throw new SqlException("22023", "NUMERIC scale " + scale + " must be between -1000 and 1000");
         return new SqlType(Kind.DECIMAL, precision, scale, -1, null, null, List.of());
     }
 
