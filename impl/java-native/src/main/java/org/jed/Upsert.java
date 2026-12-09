@@ -142,9 +142,24 @@ final class Upsert implements AutoCloseable {
             throw new SqlException("42704", "constraint does not exist: " + syntax.constraint());
         }
         List<Integer> columns = new ArrayList<>(); boolean decorationsMatch = true;
+        String label = command.alias() == null ? table.name() : command.alias();
+        List<String> names = table.columns().stream().map(Engine.Column::name).toList();
+        List<ExpressionElement> expressions = new ArrayList<>();
         for (SqlParser.ConflictElement element : syntax.columns()) {
             if (element.ordered()) throw new SqlException("42P10", "ordering is not allowed in conflict target");
-            int ordinal = table.column(element.column()); SqlType type = table.columns().get(ordinal).type();
+            if (element.expression() != null) {
+                // An expression element resolves like an index expression key (upsert.md §2).
+                predicateStructure(element.expression());
+                ScalarPlan.Expression resolved = environment.resolver(table.bindings(command.alias()), new ScalarPlan.Frame()).resolve(element.expression(), null);
+                SqlParser.Expr normalized = normalize(element.expression(), names, label);
+                if (!(normalized instanceof SqlParser.ColumnSlot)) {
+                    if (element.collation() != null) meter.environment().collation(element.collation());
+                    String opclass = element.opclass() == null ? null : requireOpclass(element.opclass());
+                    expressions.add(new ExpressionElement(normalized, element.collation(), opclass, resolved.type()));
+                    continue;
+                }
+            }
+            int ordinal = element.expression() != null ? ((SqlParser.ColumnSlot) normalize(element.expression(), names, label)).index() : table.column(element.column()); SqlType type = table.columns().get(ordinal).type();
             if (!columns.contains(ordinal)) columns.add(ordinal);
             if (element.collation() != null) {
                 meter.environment().collation(element.collation());
@@ -160,14 +175,41 @@ final class Upsert implements AutoCloseable {
             environment.resolver(table.bindings(command.alias()), new ScalarPlan.Frame()).resolve(syntax.predicate(), null);
         }
         int[] requested = columns.stream().mapToInt(Integer::intValue).sorted().toArray();
-        if (decorationsMatch && Arrays.equals(requested, Arrays.stream(table.primaryKey()).sorted().toArray())) { arbiters.add(new Arbiter(null)); return; }
-        if (decorationsMatch) for (boolean partial : List.of(false, true)) for (Engine.Index index : table.indexes()) {
-            if (!index.unique() || (index.predicate() != null) != partial || index.keys().stream().anyMatch(key -> key.column() < 0)) continue;
-            if (!Arrays.equals(requested, index.keys().stream().mapToInt(Engine.IndexKey::column).sorted().toArray())) continue;
-            if (partial && !PredicateImplication.implies(syntax.predicate(), index.predicate(), table, command.alias(), environment)) continue;
-            arbiters.add(new Arbiter(index)); return;
+        // Every inferable unique index is an arbiter: the primary key first, then by name (upsert.md §2).
+        if (decorationsMatch && expressions.isEmpty() && Arrays.equals(requested, Arrays.stream(table.primaryKey()).sorted().toArray())) arbiters.add(new Arbiter(null));
+        List<Engine.Index> candidates = new ArrayList<>(table.indexes());
+        candidates.sort((a, b) -> Arrays.compareUnsigned(SqlText.encode(a.name()), SqlText.encode(b.name())));
+        if (decorationsMatch) for (Engine.Index index : candidates) {
+            if (!index.unique()) continue;
+            int[] plain = index.keys().stream().filter(key -> key.column() >= 0).mapToInt(Engine.IndexKey::column).distinct().sorted().toArray();
+            if (!Arrays.equals(requested, plain)) continue;
+            List<Engine.IndexKey> keyed = index.keys().stream().filter(key -> key.column() < 0).toList();
+            List<SqlParser.Expr> keyTrees = keyed.stream().map(key -> normalize(key.expression(), names, table.name())).toList();
+            boolean matches = keyTrees.stream().allMatch(tree -> expressions.stream().anyMatch(element -> element.tree().equals(tree)));
+            for (ExpressionElement element : expressions) {
+                boolean found = false;
+                for (int k = 0; k < keyTrees.size() && !found; k++) {
+                    if (!keyTrees.get(k).equals(element.tree())) continue;
+                    found = (element.collation() == null || element.collation().equals(keyed.get(k).collation()) && CollationDerivation.collatable(element.type()))
+                        && (element.opclass() == null || element.opclass().equals(opclass(element.type())));
+                }
+                matches &= found;
+            }
+            if (!matches) continue;
+            if (index.predicate() != null && !PredicateImplication.implies(syntax.predicate(), index.predicate(), table, command.alias(), environment)) continue;
+            arbiters.add(new Arbiter(index));
         }
-        throw new SqlException("42P10", "no unique constraint matches the conflict target");
+        if (arbiters.isEmpty()) throw new SqlException("42P10", "no unique constraint matches the conflict target");
+    }
+    private record ExpressionElement(SqlParser.Expr tree, String collation, String opclass, SqlType type) {}
+    private static SqlParser.Expr normalize(SqlParser.Expr expression, List<String> names, String alias) {
+        expression = DefaultExpression.unwrap(expression);
+        return WindowSyntax.map(expression, node -> {
+            if (node instanceof SqlParser.Name name && (name.parts().size() == 1 || name.parts().size() == 2 && name.parts().getFirst().equals(alias))) {
+                int index = names.indexOf(name.parts().getLast()); if (index >= 0) return new SqlParser.ColumnSlot(index);
+            }
+            return node;
+        });
     }
     static String requireOpclass(String name) {
         String opclass = name.equals("varchar_ops") ? "text_ops" : name;
@@ -181,6 +223,8 @@ final class Upsert implements AutoCloseable {
         };
     }
     private static void predicateStructure(SqlParser.Expr expression) {
+        if (expression == null) return;
+
         expression = DefaultExpression.unwrap(expression);
         if (expression instanceof SqlParser.Parameter) throw new SqlException("42P02", "parameter in conflict predicate");
         if (expression instanceof SqlParser.Window) throw new SqlException("42P20", "window in conflict predicate");
@@ -193,11 +237,13 @@ final class Upsert implements AutoCloseable {
     void accept(List<SqlValue> proposed) throws IOException {
         meter.guard(); Engine.validate(table, table.rows(), proposed, null, checks, meter);
         PersistentTree.Entry existing = null; boolean affected = false;
+        // The arbiters are checked one at a time; the first on which the row conflicts decides (upsert.md §3).
         for (Arbiter arbiter : arbiters) {
             byte[] key = arbiter.key(proposed);
+            if (key == null) continue;
             existing = arbiter.existing(key);
             if (existing != null) break;
-            affected |= key != null && arbiter.affected.getEntry(key) != null;
+            if (arbiter.affected.getEntry(key) != null) { affected = true; break; }
         }
         if (syntax.nothing() && (existing != null || affected)) return;
         if (!exclusions.isEmpty()) {
@@ -210,6 +256,7 @@ final class Upsert implements AutoCloseable {
             // The existing row's large values stay deferred: an expression reads one through the demand
             // fault, and an unwritten one keeps its stored form (large-values.md §15.2).
             List<SqlValue> stored = Encoding.row(existing, table.types()); old = stored;
+            viewChecks.visible(old);
             frame.values = new java.util.AbstractList<>() {
                 public int size() { return stored.size() + proposed.size(); }
                 public SqlValue get(int index) { return index < stored.size() ? stored.get(index) : proposed.get(index - stored.size()); }

@@ -175,7 +175,10 @@ final class SqlParser {
         Insert(Name table, List<String> columns, List<List<Expr>> values, Statement query, boolean defaultValues, List<Item> returning, String oldAlias, String newAlias) { this(table, columns, values, query, defaultValues, returning, oldAlias, newAlias, null); }
         Insert(Name table, List<String> columns, List<List<Expr>> values, Statement query, boolean defaultValues, List<Item> returning) { this(table, columns, values, query, defaultValues, returning, "old", "new"); }
     }
-    record ConflictElement(String column, String collation, String opclass, boolean ordered) {}
+    /** An inference element: a {@code column}, or an {@code expression} (null for a column element). */
+    record ConflictElement(String column, String collation, String opclass, boolean ordered, Expr expression) {
+        ConflictElement(String column, String collation, String opclass, boolean ordered) { this(column, collation, opclass, ordered, null); }
+    }
     record Conflict(List<ConflictElement> columns, String constraint, Expr predicate, boolean nothing, List<Assignment> assignments, Expr where) {
         Conflict { columns = List.copyOf(columns); assignments = List.copyOf(assignments); }
     }
@@ -995,11 +998,16 @@ final class SqlParser {
             expect("conflict"); List<ConflictElement> elements = new ArrayList<>(); String constraint = null; Expr predicate = null;
             if (take("(")) {
                 do {
-                    String column = identifier(), collation = take("collate") ? identifier() : null, opclass = null;
+                    // A column, a bare function call, or a parenthesized expression: CREATE INDEX's key element (upsert.md §2).
+                    String column = null, collation = null, opclass = null; Expr expression = null;
+                    if (is("(") || (peek().kind() == Lexer.Kind.WORD || peek().kind() == Lexer.Kind.NAME) && ahead(1, "(")) {
+                        expression = expression(0);
+                        if (expression instanceof Collate collate) { collation = collate.name(); expression = collate.value(); }
+                    } else { column = identifier(); collation = take("collate") ? identifier() : null; }
                     if ((peek().kind() == Lexer.Kind.WORD || peek().kind() == Lexer.Kind.NAME) && !is("asc") && !is("desc") && !is("nulls")) opclass = identifier();
                     boolean ordered = take("asc") || take("desc");
                     if (take("nulls")) { ordered = true; if (!take("first")) expect("last"); }
-                    elements.add(new ConflictElement(column, collation, opclass, ordered));
+                    elements.add(new ConflictElement(column, collation, opclass, ordered, expression));
                 } while (take(","));
                 expect(")"); if (take("where")) predicate = expression(0);
             } else if (take("on")) { expect("constraint"); constraint = identifier(); }

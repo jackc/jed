@@ -13,7 +13,10 @@ final class ViewWrites {
     private final QueryEnvironment environment;
     private final List<Check> checks = new ArrayList<>();
     private boolean cascaded;
-    record Check(String view, SqlParser.Expr expression) {}
+    /** A view's WHERE: a check option, or (visibility) the WHERE an ON CONFLICT DO UPDATE's existing row must pass (§15.7). */
+    record Check(String view, SqlParser.Expr expression, boolean visibility) {
+        Check(String view, SqlParser.Expr expression) { this(view, expression, false); }
+    }
     record Expanded(SqlParser.Statement statement, List<Check> checks) {
         Checks resolve(Engine.Snapshot snapshot, QueryEnvironment environment) {
             SqlParser.Name target = target(statement);
@@ -26,14 +29,24 @@ final class ViewWrites {
         private final ScalarPlan.Frame frame = new ScalarPlan.Frame();
         private final List<String> names = new ArrayList<>();
         private final List<ScalarPlan.Expression> predicates = new ArrayList<>();
+        private final List<String> hiddenNames = new ArrayList<>();
+        private final List<ScalarPlan.Expression> visibility = new ArrayList<>();
         private final CostMeter meter;
         Checks(List<Check> checks, Engine.Table table, String alias, QueryEnvironment environment) {
             meter = environment.meter();
             if (checks.isEmpty()) return;
             ScalarPlan.Resolver resolver = environment.resolver(table.bindings(alias), frame);
-            for (Check check : checks) if (check.expression() != null) { names.add(check.view()); predicates.add(resolver.writtenPredicate(check.expression())); }
+            for (Check check : checks) if (check.expression() != null) {
+                if (check.visibility()) { hiddenNames.add(check.view()); visibility.add(resolver.writtenPredicate(check.expression())); }
+                else { names.add(check.view()); predicates.add(resolver.writtenPredicate(check.expression())); }
+            }
         }
         boolean present() { return !predicates.isEmpty(); }
+        /** The existing row a DO UPDATE would update must pass every view's WHERE, nearest the table first. */
+        void visible(List<SqlValue> values) {
+            frame.values = values;
+            for (int i = 0; i < visibility.size(); i++) { SqlValue result = visibility.get(i).run(meter); if (result.isNull() || !result.asBoolean()) throw new SqlException("55000", "conflicting row is not visible through view \"" + hiddenNames.get(i) + "\""); }
+        }
         void accept(List<SqlValue> values) {
             frame.values = values;
             for (int i = 0; i < predicates.size(); i++) { SqlValue result = predicates.get(i).run(meter); if (result.isNull() || !result.asBoolean()) throw new SqlException("44000", "new row violates check option for view " + names.get(i)); }
@@ -62,7 +75,6 @@ final class ViewWrites {
         return !needsColumn || select.items().stream().anyMatch(item -> DefaultExpression.unwrap(item.expression()) instanceof SqlParser.Name || item.expression() instanceof SqlParser.Star);
     }
     private SqlParser.Statement level(SqlParser.Statement statement, Engine.View view) {
-        if (statement instanceof SqlParser.Insert insert && insert.conflict() != null && insert.conflict().predicate() != null) throw new SqlException("0A000", "partial conflict predicate on view is unsupported");
         SqlParser.Statement query = view.query();
         if (!shape(query, !(statement instanceof SqlParser.Delete))) throw new SqlException("55000", "view is not automatically updatable: " + view.name());
         try (QueryPlan checked = environment.viewScope(view.name()).plan(query)) { checked.types(); }
@@ -85,8 +97,9 @@ final class ViewWrites {
         String newAlias = switch (statement) { case SqlParser.Insert x -> x.newAlias(); case SqlParser.Update x -> x.newAlias(); case SqlParser.Delete x -> x.newAlias(); case SqlParser.Merge x -> x.newAlias(); default -> "new"; };
         Map<String, String> labels = new LinkedHashMap<>(); labels.put(label, label);
         Rewriter row = new Rewriter(mapping, labels, label, true);
-        for (int i = 0; i < checks.size(); i++) { Check check = checks.get(i); checks.set(i, new Check(check.view(), row.expression(check.expression()))); }
+        for (int i = 0; i < checks.size(); i++) { Check check = checks.get(i); checks.set(i, new Check(check.view(), row.expression(check.expression()), check.visibility())); }
         if (!(statement instanceof SqlParser.Delete) && (view.checkOption() != 0 || cascaded)) checks.addFirst(new Check(view.name(), body.expression(select.where())));
+        if (statement instanceof SqlParser.Insert insert && insert.conflict() != null && !insert.conflict().nothing() && select.where() != null) checks.addFirst(new Check(view.name(), body.expression(select.where()), true));
         cascaded |= view.checkOption() == 2;
         Map<String, String> returningLabels = new LinkedHashMap<>(labels); returningLabels.putIfAbsent(oldAlias, oldAlias); returningLabels.putIfAbsent(newAlias, newAlias);
         Rewriter returning = new Rewriter(mapping, returningLabels, label, true);
@@ -155,16 +168,16 @@ final class ViewWrites {
         SqlParser.Conflict conflict = x.conflict();
         if (conflict != null) {
             if (conflict.constraint() != null) throw new SqlException("42704", "view has no named constraints");
-            for (SqlParser.ConflictElement column : conflict.columns()) if (!mapping.containsKey(column.column())) throw new SqlException("42703", "unknown view column: " + column.column());
+            // Each element denotes what its view columns map to: a base column, or a read-only column's select item (§15.7).
             List<SqlParser.ConflictElement> keys = new ArrayList<>();
             for (SqlParser.ConflictElement column : conflict.columns()) {
                 if (column.ordered()) throw new SqlException("42P10", "ordering is not allowed in conflict target");
-                if (column.collation() != null) environment.meter().environment().collation(column.collation());
-                if (column.opclass() != null) Upsert.requireOpclass(column.opclass());
-                SqlParser.Expr item = mapping.get(column.column());
-                if (!(item instanceof SqlParser.Name name)) throw new SqlException("42P10", "read-only view column has no conflict arbiter");
-                keys.add(new SqlParser.ConflictElement(name.parts().getLast(), column.collation(), column.opclass(), column.ordered()));
+                SqlParser.Expr item = column.expression() != null ? row.expression(column.expression()) : mapping.get(column.column());
+                if (column.expression() == null && item == null) throw new SqlException("42703", "unknown view column: " + column.column());
+                if (column.expression() == null && item instanceof SqlParser.Name name) keys.add(new SqlParser.ConflictElement(name.parts().getLast(), column.collation(), column.opclass(), column.ordered()));
+                else keys.add(new SqlParser.ConflictElement(null, column.collation(), column.opclass(), column.ordered(), column.expression() == null ? row.expression(new SqlParser.Name(List.of(column.column()))) : item));
             }
+
             Map<String, String> conflictLabels = new LinkedHashMap<>(labels); conflictLabels.put("excluded", "excluded");
             Rewriter existing = new Rewriter(mapping, conflictLabels, label, true);
             conflict = new SqlParser.Conflict(keys, null, row.expression(conflict.predicate()), conflict.nothing(), assignments(conflict.assignments(), view, mapping, existing), existing.expression(conflict.where()));
