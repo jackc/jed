@@ -924,6 +924,58 @@ func Register(b *jed.EnvironmentBuilder) error {
 			return err
 		}
 	}
+	return registerPrefix(b)
+}
+
+// registerPrefix registers the prefix operators (builtin-registration.md §3.4 item 2), after the
+// kernels, in this order: the functions ord_neg(ord64) → ord64 (22003 for the least ord), hex_not(hex8)
+// → hex8 (each byte complemented), flag_is(flag) → boolean and flag_isnt(flag) → boolean, all
+// immutable with their component identities; then the operators `- ord64` (ord_neg), `~ hex8`
+// (hex_not, PostgreSQL's `~inet` shape), `~ flag` (flag_isnt) and `!! flag` (flag_is, negator `~`,
+// the match selectivity class).
+func registerPrefix(b *jed.EnvironmentBuilder) error {
+	for _, f := range []function{
+		{"ord_neg", []string{"ord64"}, "ord64", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			n, _ := args[0].HostInt()
+			if n == math.MinInt64 {
+				return jed.Value{}, &jed.EngineError{State: jed.NumericValueOutOfRange, Message: "ord64 out of range"}
+			}
+			return ord64.IntValue(-n), nil
+		}},
+		{"hex_not", []string{"hex8"}, "hex8", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			in := args[0].HostBody()
+			out := make([]byte, len(in))
+			for i, c := range in {
+				out[i] = ^c
+			}
+			return hex8.Value(out), nil
+		}},
+		{"flag_is", []string{"flag"}, "boolean", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			v, _ := args[0].HostBool()
+			return jed.BoolValue(v), nil
+		}},
+		{"flag_isnt", []string{"flag"}, "boolean", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			v, _ := args[0].HostBool()
+			return jed.BoolValue(!v), nil
+		}},
+	} {
+		hf := jed.NewHostFunction(f.name, f.args, f.result, f.kernel).
+			WithVolatility(jed.VolatilityImmutable).
+			WithComponentID(componentOf(f.name, f.args))
+		if err := b.RegisterFunction(hf); err != nil {
+			return err
+		}
+	}
+	for _, op := range []*jed.HostOperator{
+		jed.NewHostPrefixOperator("-", "ord_neg", "ord64"),
+		jed.NewHostPrefixOperator("~", "hex_not", "hex8"),
+		jed.NewHostPrefixOperator("~", "flag_isnt", "flag"),
+		jed.NewHostPrefixOperator("!!", "flag_is", "flag").WithNegator("~").WithSelectivity(jed.SelectivityMatch),
+	} {
+		if err := b.RegisterOperator(op); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

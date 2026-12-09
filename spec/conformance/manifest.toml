@@ -1205,6 +1205,10 @@ id = "host.operator_facts"
 description = "Declared planner facts on host operators and functions (spec/design/builtin-registration.md §3.3 items 5, 6; extensibility.md §4.2.2): a host operator's declared selectivity class (match 1/200, matching 1/100, or the default opaque 1/3) sets its predicate's estimate; a host function's declared cost counts in the estimate and in the scan's conjunct order (planner.md §3.0); and a host operator's declared commutator lets `const OP col` be served as `col COMMUTATOR const`, so a host GiST opclass listing the commutator bounds the scan. Builds on host.operators and host.gist_opclass."
 
 [[capability]]
+id = "host.prefix_operators"
+description = "Host prefix operators (spec/design/builtin-registration.md §3.4 item 2, extensibility.md §4.2.2): NewHostPrefixOperator binds unary minus or any symbol the grammar parses as a prefix operator (a closed infix symbol's prefix form, such as `~`, included) over one operand type, with a negator and a selectivity class on a boolean operator and no commutator. Unary minus resolves the built-in negation first, then the host prefix operators of `-`. A database's CREATE OPERATOR without LEFTARG takes the same symbols. Builds on host.operators."
+
+[[capability]]
 id = "host.comparison_casts"
 description = "The implicit-cast reconciliation of two different host types (spec/design/host-types.md §5.2) in every comparison form, not only the binary operators: IS [NOT] DISTINCT FROM, NULLIF (the result is the first argument of the implied =), IN and op ANY/ALL over a subquery (the body's column; a value of it is converted when the cast runs that way), and op ANY/ALL over an array (its element type, an element-wise array cast when the elements are converted). Oracle-checked against PostgreSQL's inet/cidr. Builds on host.operators."
 

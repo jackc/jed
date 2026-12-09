@@ -1,0 +1,93 @@
+# Host prefix operators (spec/design/builtin-registration.md §3.4 item 2, extensibility.md §4.2.2):
+# NewHostPrefixOperator binds a prefix symbol over one operand type, as PostgreSQL's CREATE OPERATOR
+# without LEFTARG does. The layouts extension registers `- ord64` (ord_neg), `~ hex8` (hex_not, the
+# shape of PostgreSQL's `~ inet`), `~ flag` (flag_isnt) and `!! flag` (flag_is, negator `~`). Unary
+# minus resolves the built-in negation first, then the host prefix operators of `-`; any other prefix
+# symbol resolves against its prefix operators by exact match, implicit coercion, then an unknown
+# literal's adoption. jed-only (the extension has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.types, host.operators, host.prefix_operators, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.where_eq, query.explain, types.i32, types.i64, types.text, types.boolean
+# load-extension: layouts
+
+statement ok
+CREATE TABLE p (id i32 PRIMARY KEY, o ord64, h hex8, f flag)
+
+statement ok
+INSERT INTO p VALUES (1, '#5', '00000000000000ff', 'yes'), (2, '#-7', 'ff00000000000000', 'no'), (3, NULL, NULL, NULL)
+
+# Unary minus over a host type takes the host prefix operator; over a built-in type, the built-in.
+# types: i32, ord64, i64
+query ITI nosort
+SELECT id, - o, - id::i64 FROM p ORDER BY id
+----
+1
+#-5
+-1
+2
+#7
+-2
+3
+NULL
+-3
+
+# The operand binds tighter than the arithmetic rung: `- o` before the infix `-`.
+# types: ord64
+query T nosort
+SELECT - '#3'::ord64 - '#4'::ord64
+----
+#-7
+
+# `~` written as a prefix is the prefix operator, overloaded by operand type: never the
+# regular-expression match, which is infix only.
+# types: i32, text, boolean
+query ITT nosort
+SELECT id, CAST(~ h AS text), ~ f FROM p ORDER BY id
+----
+1
+ffffffffffffff00
+false
+2
+00ffffffffffffff
+true
+3
+NULL
+NULL
+
+# A boolean prefix operator filters as a predicate; an unknown literal adopts the operand type.
+# types: i32
+query I nosort
+SELECT id FROM p WHERE !! f ORDER BY id
+----
+1
+
+# types: boolean, boolean
+query TT nosort
+SELECT !! 'yes', ~ 'yes'::flag
+----
+true
+false
+
+# The host function's own error: the least ord has no negation.
+statement error 22003
+SELECT - '#-9223372036854775808'::ord64
+
+# EXPLAIN renders a prefix operator before its operand.
+query ITTII nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT - o FROM p WHERE !! f
+----
+0
+Filter
+filter=(!! #3); output=[(- #1)]
+1
+Scan p
+Full scan; touched=2
+
+# No prefix operator accepts these operand types (42883); unary minus over text is the built-in's
+# error (42804).
+statement error 42883
+SELECT ~ o FROM p
+
+statement error 42883
+SELECT !! 1
+
+statement error 42804
+SELECT - 'x'::text

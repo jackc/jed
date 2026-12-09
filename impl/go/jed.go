@@ -795,6 +795,8 @@ var supportedCapabilities = []string{
 	"host.planner_facts",
 	// Declared selectivity, cost and commutator facts on host operators (§3.3 items 5, 6).
 	"host.operator_facts",
+	// Host prefix operators (builtin-registration.md §3.4 item 2).
+	"host.prefix_operators",
 	"host.comparison_casts",
 	"host.typmods",
 	// Host lane kernels (extensibility.md §4.2.1 "Lane kernels").

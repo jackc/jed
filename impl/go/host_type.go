@@ -1902,8 +1902,8 @@ type hostOperatorEntry struct {
 	commutator  string
 	negator     string
 	selectivity Selectivity
-	// prefix marks a prefix operator (left unset): a database's CREATE OPERATOR without LEFTARG
-	// (builtin-registration.md D12 item 7); the host API registers binary operators only.
+	// prefix marks a prefix operator (left unset): NewHostPrefixOperator, or a database's CREATE
+	// OPERATOR without LEFTARG (builtin-registration.md §3.4 item 2, D12 item 7).
 	prefix bool
 	// def is the database's operator definition this entry binds (opdef.go), nil for a preloaded one.
 	def *operDef
@@ -2196,14 +2196,16 @@ func (s Selectivity) class() string {
 	return "opaque"
 }
 
-// HostOperator is a binary operator a host binds to one of its functions (spec/design/
+// HostOperator is a binary or prefix operator a host binds to one of its functions (spec/design/
 // extensibility.md §4.2.2), with the planner facts PostgreSQL's CREATE OPERATOR declares. Create
-// one with [NewHostOperator], declare its facts with the With methods, and register it with
-// [EnvironmentBuilder.RegisterOperator].
+// one with [NewHostOperator] or [NewHostPrefixOperator], declare its facts with the With methods,
+// and register it with [EnvironmentBuilder.RegisterOperator].
 type HostOperator struct {
 	symbol, function, left, right string
 	commutator, negator           string
 	selectivity                   Selectivity
+	// prefix marks a prefix operator (NewHostPrefixOperator): left is unset.
+	prefix bool
 }
 
 // NewHostOperator returns the binary operator symbol over operands of types left and right,
@@ -2211,6 +2213,16 @@ type HostOperator struct {
 // no commutator, no negator and the opaque selectivity class.
 func NewHostOperator(symbol, function, left, right string) *HostOperator {
 	return &HostOperator{symbol: symbol, function: function, left: left, right: right}
+}
+
+// NewHostPrefixOperator returns the prefix operator symbol over an operand of type operand
+// (PostgreSQL's CREATE OPERATOR without LEFTARG), computed by the registered host function function
+// taking exactly (operand): `~ x`, `- x`. The symbol is unary minus or any symbol the grammar parses
+// as a prefix operator (grammar.md §4) — not one it parses only as infix (`+`, `*`, `/`, `%`, `^`,
+// a comparison). It starts with no negator and the opaque selectivity class; a prefix operator has
+// no commutator.
+func NewHostPrefixOperator(symbol, function, operand string) *HostOperator {
+	return &HostOperator{symbol: symbol, function: function, right: operand, prefix: true}
 }
 
 // WithCommutator declares the operator's commutator (PostgreSQL's COMMUTATOR) and returns o: the
@@ -2230,24 +2242,29 @@ func (o *HostOperator) WithCommutator(symbol string) *HostOperator { o.commutato
 func (o *HostOperator) WithNegator(symbol string) *HostOperator { o.negator = symbol; return o }
 
 // WithSelectivity declares the operator's selectivity class (default SelectivityOpaque) and returns
-// o: what fraction of rows the estimator assumes a predicate `a OP b` keeps. Only an operator that
-// returns boolean may declare one other than SelectivityOpaque. The estimate picks plans; it never
-// changes results.
+// o: what fraction of rows the estimator assumes a predicate `a OP b` (or `OP b`) keeps. Only an
+// operator that returns boolean may declare one other than SelectivityOpaque. The estimate picks
+// plans; it never changes results.
 func (o *HostOperator) WithSelectivity(s Selectivity) *HostOperator { o.selectivity = s; return o }
 
-// RegisterOperator binds the binary operator o (spec/design/extensibility.md §4.2.2). Built-in
-// operators always resolve first: a host operator serves only operand types no built-in operator
-// accepts. It fails with SQLSTATE 42601 for a symbol jed does not lex, 0A000 for a symbol that
-// cannot be overloaded (a comparison or regular-expression operator), 42704 for an unknown type,
-// 42883 when no such function is registered or the declared commutator or negator is not
-// registered, 42723 when the operator is already registered or a built-in operator already accepts
-// the operand types, 42P13 when a declared fact contradicts itself (an operator as its own negator,
-// a negator or selectivity class on an operator that does not return boolean, a commutator or
-// negator already linked to another operator), and 22023 for an unknown selectivity class.
+// RegisterOperator binds the binary or prefix operator o (spec/design/extensibility.md §4.2.2).
+// Built-in operators always resolve first: a host operator serves only operand types no built-in
+// operator accepts. It fails with SQLSTATE 42601 for a symbol jed does not lex, 0A000 for a symbol
+// that cannot be overloaded (a binary comparison or regular-expression operator, or a prefix form of
+// a symbol the grammar parses only as infix), 42704 for an unknown type, 42883 when no such
+// function is registered or the declared commutator or negator is not registered, 42723 when the
+// operator is already registered or a built-in operator already accepts the operand types, 42P13
+// when a declared fact contradicts itself (an operator as its own negator, a negator or selectivity
+// class on an operator that does not return boolean, a commutator on a prefix operator, a
+// commutator or negator already linked to another operator), and 22023 for an unknown selectivity
+// class.
 func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 	symbol := o.symbol
 	if !isOperatorSymbol(symbol) {
 		return newError(SyntaxError, "\""+symbol+"\" is not an operator")
+	}
+	if o.prefix {
+		return b.registerPrefixOperator(o)
 	}
 	if !overloadableSymbol(symbol) {
 		return newError(FeatureNotSupported, fmt.Sprintf("operator %s cannot be overloaded", symbol))
@@ -2272,7 +2289,7 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 	if fn < 0 {
 		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s, %s) does not exist", o.function, l.CanonicalName(), r.CanonicalName()))
 	}
-	if b.hostOperatorIndex(symbol, l, r) >= 0 || builtinOperatorAccepts(op, l, r) {
+	if b.hostOperatorIndex(symbol, l, r, false) >= 0 || builtinOperatorAccepts(op, l, r) {
 		return newError(DuplicateFunction, fmt.Sprintf("operator %s(%s, %s) already exists", symbol, l.CanonicalName(), r.CanonicalName()))
 	}
 	if o.selectivity < SelectivityOpaque || o.selectivity > SelectivityMatching {
@@ -2297,7 +2314,7 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 	if o.commutator != "" {
 		self := o.commutator == symbol && l.equal(r)
 		if !self {
-			if com = b.hostOperatorIndex(o.commutator, r, l); com < 0 {
+			if com = b.hostOperatorIndex(o.commutator, r, l, false); com < 0 {
 				return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", r.CanonicalName(), o.commutator, l.CanonicalName()))
 			}
 			if c := b.operators[com].commutator; c != "" {
@@ -2310,7 +2327,7 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 		if o.negator == symbol {
 			return newError(InvalidFunctionDefinition, "operator cannot be its own negator")
 		}
-		if neg = b.hostOperatorIndex(o.negator, l, r); neg < 0 {
+		if neg = b.hostOperatorIndex(o.negator, l, r, false); neg < 0 {
 			return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", l.CanonicalName(), o.negator, r.CanonicalName()))
 		}
 		if !boolResult(b.operators[neg].fn) {
@@ -2331,16 +2348,107 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 	return nil
 }
 
-// hostOperatorIndex is the index of the host operator symbol over (left, right) in b.operators, or
-// -1.
-func (b *EnvironmentBuilder) hostOperatorIndex(symbol string, left, right hostSigType) int {
+// hostOperatorIndex is the index of the host operator symbol over (left, right) in b.operators — the
+// prefix operator over (right) when prefix — or -1.
+func (b *EnvironmentBuilder) hostOperatorIndex(symbol string, left, right hostSigType, prefix bool) int {
 	for i := range b.operators {
 		o := &b.operators[i]
-		if o.symbol == symbol && o.left.equal(left) && o.right.equal(right) {
+		if o.symbol == symbol && o.prefix == prefix && (prefix || o.left.equal(left)) && o.right.equal(right) {
 			return i
 		}
 	}
 	return -1
+}
+
+// prefixSymbol reports whether symbol has a prefix form a host or a database may bind
+// (builtin-registration.md §3.4 item 2): unary minus, or a symbol the grammar parses as a prefix
+// operator (grammar.md §4) — a generic operator, or a symbol jed ranks at the "any other operator"
+// or pattern rung. The closed comparison and pattern operators (D8) are infix forms: a prefix `~`
+// is not the regular-expression match.
+func prefixSymbol(symbol string) bool {
+	if symbol == "-" {
+		return true
+	}
+	_, ok := prefixOperatorSymbol(operatorToken(symbol))
+	return ok
+}
+
+// builtinPrefixAccepts reports whether a built-in prefix operator accepts an operand of type t:
+// unary minus over the numeric families and interval, the only built-in prefix operator.
+func builtinPrefixAccepts(symbol string, t resolvedType) bool {
+	if symbol != "-" || t.kind == rtHost {
+		return false
+	}
+	_, _, err := negNode(&rExpr{kind: reConstNull}, t)
+	return err == nil
+}
+
+// registerPrefixOperator is RegisterOperator for a prefix operator: PostgreSQL's CREATE OPERATOR
+// without LEFTARG. It has no commutator; a negator (the prefix operator of the symbol over the same
+// operand) and a selectivity class need a boolean result, as for a binary operator.
+func (b *EnvironmentBuilder) registerPrefixOperator(o *HostOperator) error {
+	symbol := o.symbol
+	if !prefixSymbol(symbol) {
+		return newError(FeatureNotSupported, fmt.Sprintf("a prefix operator %s is not supported: the grammar parses no prefix form of %s", symbol, symbol))
+	}
+	r, err := b.sigType(o.right)
+	if err != nil {
+		return err
+	}
+	fn := -1
+	for i := range b.functions {
+		f := &b.functions[i]
+		if f.name == o.function && !f.generic() && sameSig(f.argTypes, []hostSigType{r}) {
+			fn = i
+			break
+		}
+	}
+	if fn < 0 {
+		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", o.function, r.CanonicalName()))
+	}
+	if b.hostOperatorIndex(symbol, hostSigType{}, r, true) >= 0 || builtinPrefixAccepts(symbol, r.resolved()) {
+		return newError(DuplicateFunction, fmt.Sprintf("operator %s(NONE, %s) already exists", symbol, r.CanonicalName()))
+	}
+	if o.selectivity < SelectivityOpaque || o.selectivity > SelectivityMatching {
+		return newError(InvalidParameterValue, fmt.Sprintf("operator %s: unknown selectivity class %d", symbol, int(o.selectivity)))
+	}
+	if o.commutator != "" {
+		return newError(InvalidFunctionDefinition, "only binary operators can have commutators")
+	}
+	boolResult := func(fn int) bool {
+		res := b.functions[fn].result
+		return res.host == nil && res.scalar == scalarBool
+	}
+	if !boolResult(fn) {
+		if o.negator != "" {
+			return newError(InvalidFunctionDefinition, "only boolean operators can have negators")
+		}
+		if o.selectivity != SelectivityOpaque {
+			return newError(InvalidFunctionDefinition, "only boolean operators can have restriction selectivity")
+		}
+	}
+	entry := hostOperatorEntry{symbol: symbol, right: r, fn: fn, selectivity: o.selectivity, prefix: true}
+	neg := -1
+	if o.negator != "" {
+		if o.negator == symbol {
+			return newError(InvalidFunctionDefinition, "operator cannot be its own negator")
+		}
+		if neg = b.hostOperatorIndex(o.negator, hostSigType{}, r, true); neg < 0 {
+			return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s", o.negator, r.CanonicalName()))
+		}
+		if !boolResult(b.operators[neg].fn) {
+			return newError(InvalidFunctionDefinition, "only boolean operators can have negators")
+		}
+		if n := b.operators[neg].negator; n != "" {
+			return newError(InvalidFunctionDefinition, fmt.Sprintf("negator operator %s is already the negator of operator %s", o.negator, n))
+		}
+		entry.negator = o.negator
+	}
+	if neg >= 0 {
+		b.operators[neg].negator = symbol
+	}
+	b.operators = append(b.operators, entry)
+	return nil
 }
 
 // ---- the frozen registry ---------------------------------------------------------------------
@@ -2457,7 +2565,7 @@ func (r *hostRegistry) operatorsFor(symbol string) []*hostOperatorEntry {
 	return r.operatorsOfArity(symbol, false)
 }
 
-// prefixOperatorsFor lists the prefix operators of symbol (a database's, opdef.go), in order.
+// prefixOperatorsFor lists the prefix operators of symbol (preloaded, then a database's), in order.
 func (r *hostRegistry) prefixOperatorsFor(symbol string) []*hostOperatorEntry {
 	return r.operatorsOfArity(symbol, true)
 }

@@ -38,7 +38,7 @@ func TestHostOperatorFactsRegistration(t *testing.T) {
 	entry := func(sym, l, r string) *hostOperatorEntry {
 		lt, _ := b.sigType(l)
 		rt, _ := b.sigType(r)
-		if i := b.hostOperatorIndex(sym, lt, rt); i >= 0 {
+		if i := b.hostOperatorIndex(sym, lt, rt, false); i >= 0 {
 			return &b.operators[i]
 		}
 		return nil
@@ -110,7 +110,7 @@ func TestHostOperatorFactsRegistration(t *testing.T) {
 	env := b.Build()
 	lt, _ := b.sigType("text")
 	rt, _ := b.sigType("i64")
-	fn := b.operators[b.hostOperatorIndex("#@#", lt, rt)].fn
+	fn := b.operators[b.hostOperatorIndex("#@#", lt, rt, false)].fn
 	if o := env.hosts.operatorOf("#@#", fn); o == nil || o.negator != "#!#" || o.selectivity != SelectivityMatching {
 		t.Errorf("built registry: operatorOf(#@#) = %+v", o)
 	}

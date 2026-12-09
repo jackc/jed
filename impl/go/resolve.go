@@ -4155,16 +4155,31 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return resolveGenericOperator(s, e.Unary.Sym, nil, e.Unary.Operand, ag, params)
 		}
 		if e.Unary.Op == opNeg {
+			m := markProbe(ag, params)
 			rop, ty, err := resolve(s, e.Unary.Operand, ctx, ag, params)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
 			node, nty, err := negNode(rop, ty)
 			if err != nil {
+				reg := hostRegistryOf(s)
+				// The host prefix operators of `-` (builtin-registration.md §3.4 item 2), after the
+				// built-in one, as a binary operator's are (extensibility.md §4.2.2 step 2).
+				if reg != nil && len(reg.prefixOperatorsFor("-")) > 0 {
+					rewindProbe(ag, params, m)
+					r, t, ok, herr := resolveHostPrefixOperator(s, "-", e.Unary.Operand, ag, params)
+					if herr != nil || ok {
+						return r, t, herr
+					}
+					rewindProbe(ag, params, m)
+					if rop, ty, err = resolve(s, e.Unary.Operand, ctx, ag, params); err != nil {
+						return nil, resolvedType{}, err
+					}
+					node, nty, err = negNode(rop, ty)
+				}
 				// A host operand converts through its implicit cast into unary minus's family
 				// (extensibility.md §4.2.2 step 3, host-types.md §5.2); the first error stands
 				// otherwise.
-				reg := hostRegistryOf(s)
 				fams, known := operatorFamilies(func(o *operatorDesc) bool { return o.Kind == "arithmetic" && o.Arity == 1 && o.Symbol == "-" }, 0)
 				if c := hostFamiliesCast(reg, ty, fams, known); c != nil {
 					if cn, ct, cerr := negNode(hostCastNode(reg, c, rop), c.target.resolved()); cerr == nil {

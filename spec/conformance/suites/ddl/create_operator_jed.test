@@ -129,6 +129,38 @@ CREATE OPERATOR = (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64)
 statement error 0A000
 CREATE OPERATOR ~~ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64)
 
+# A closed symbol's prefix form is not the closed operator (builtin-registration.md §3.4 item 2):
+# `~` binds as a prefix operator. Unary minus binds over a type the built-in negation does not take;
+# over one it takes, it is 42723, as a binary operator a built-in accepts is. A prefix boolean
+# operator may declare a restriction selectivity, as in PostgreSQL.
+statement ok
+CREATE FUNCTION up(text) RETURNS text LANGUAGE internal AS 'text_upper'
+
+statement ok
+CREATE OPERATOR ~ (FUNCTION = up, RIGHTARG = text)
+
+statement ok
+CREATE OPERATOR - (FUNCTION = up, RIGHTARG = text)
+
+statement error 42723
+CREATE OPERATOR - (FUNCTION = neg8, RIGHTARG = i64)
+
+# oracle-checkable (CREATE FUNCTION up(text) RETURNS text LANGUAGE internal AS 'upper'; the same
+# CREATE OPERATOR statements).
+# types: text, text, boolean
+query TTT nosort
+SELECT ~ 'ab', - 'cd'::text, 'x' ~ 'x'
+----
+AB
+CD
+true
+
+statement ok
+DROP OPERATOR ~ (NONE, text)
+
+statement ok
+DROP OPERATOR - (NONE, text)
+
 # `=>` is no operator; an operator needs a function and its argument types (42P13, as
 # PostgreSQL's; LEFTARG alone would be a postfix operator, which PostgreSQL removed).
 statement error 42601

@@ -79,8 +79,9 @@ func (db *engine) executeCreateOperator(co *createOperator) error {
 	if !isOperatorSymbol(sym) {
 		return newError(SyntaxError, "\""+sym+"\" is not an operator")
 	}
-	if !overloadableSymbol(sym) {
-		// Comparison and pattern operators are closed (D8).
+	if co.Left != nil && !overloadableSymbol(sym) {
+		// Binary comparison and pattern operators are closed (D8); their prefix forms are not
+		// those operators (builtin-registration.md §3.4 item 2).
 		return newError(FeatureNotSupported, fmt.Sprintf("operator %s cannot be overloaded", sym))
 	}
 	if !co.HasFunction {
@@ -94,7 +95,7 @@ func (db *engine) executeCreateOperator(co *createOperator) error {
 		return newError(InvalidFunctionDefinition, "operator argument types must be specified")
 	}
 	prefix := co.Left == nil
-	if _, ok := prefixOperatorSymbol(operatorToken(sym)); prefix && !ok {
+	if prefix && !prefixSymbol(sym) {
 		return newError(FeatureNotSupported, fmt.Sprintf("a prefix operator %s is not supported: the grammar parses no prefix form of %s", sym, sym))
 	}
 	snap := db.readSnap()
@@ -121,7 +122,7 @@ func (db *engine) executeCreateOperator(co *createOperator) error {
 		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", co.Function, defTypesDisplay(args)))
 	}
 	if snap.operators[d.key()] != nil || operatorIndex(reg.operators, sym, lt, rt, prefix) >= 0 ||
-		(!prefix && builtinOperatorAcceptsDef(sym, lt, rt)) {
+		(!prefix && builtinOperatorAcceptsDef(sym, lt, rt)) || (prefix && builtinPrefixAccepts(sym, rt.rt())) {
 		return newError(DuplicateFunction, fmt.Sprintf("operator %s already exists", sym))
 	}
 	res, _ := snap.functionResult(reg.function(fn))
@@ -130,9 +131,6 @@ func (db *engine) executeCreateOperator(co *createOperator) error {
 		sel, ok := selectivityNamed(co.Restrict)
 		if !ok {
 			return newError(InvalidParameterValue, fmt.Sprintf("operator %s: unknown selectivity class %q (RESTRICT takes match, matching or opaque)", sym, co.Restrict))
-		}
-		if prefix {
-			return newError(InvalidFunctionDefinition, "only binary operators can have restriction selectivity")
 		}
 		if !boolean {
 			return newError(InvalidFunctionDefinition, "only boolean operators can have restriction selectivity")
