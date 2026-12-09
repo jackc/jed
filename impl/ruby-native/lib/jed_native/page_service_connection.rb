@@ -7,7 +7,7 @@ module JedNative
   # Replies are demultiplexed independently of callers, so a blocked writer's
   # request never holds up a pinned reader fetching pages on the same socket.
   class PageServiceConnection
-    attr_accessor :page_size, :notice_handler, :failure_handler
+    attr_accessor :page_size, :notice_handler, :failure_handler, :commit_notice_handler
     attr_reader :failure
     def initialize(socket)
       @socket, @page_size, @next_id = socket, 0, 1
@@ -22,8 +22,16 @@ module JedNative
               @notice_handler&.call(fields)
               next
             end
-            queue = @state_mutex.synchronize { @pending.delete(request) }
+            if name == :commit_notice
+              raise Error.new('08P01', 'commit_notice with a request id') unless request.zero?
+              @commit_notice_handler&.call(fields)
+              next
+            end
+            queue, callback = @state_mutex.synchronize { @pending.delete(request) }
             raise Error.new('08P01', 'unexpected page-service reply') unless queue
+            # A reply's callback runs on this reader, before any later frame on the stream (a commit's
+            # own event precedes the notices of commits after it; change-notifications.md §4).
+            callback&.call(name, fields) unless name == :error
             if name == :error
               error = Error.new(fields[:sqlstate], fields[:message] + (fields[:detail].empty? ? '' : ": #{fields[:detail]}"))
               fatal = fields[:flags] & 1 == 1
@@ -41,7 +49,7 @@ module JedNative
       @reader.report_on_exception = false
     end
 
-    def request(name, fields = {}, reply: true, **keywords)
+    def request(name, fields = {}, reply: true, on_reply: nil, **keywords)
       fields = fields.merge(keywords) unless keywords.empty?
       queue = reply && Queue.new
       @send_mutex.synchronize do
@@ -49,7 +57,7 @@ module JedNative
           raise @failure if @failure
           current = @next_id
           @next_id = @next_id == 0xFFFF_FFFF ? 1 : @next_id + 1
-          @pending[current] = queue if queue
+          @pending[current] = [queue, on_reply] if queue
           current
         end
         @socket.write(PageServiceWire.encode(name, request, fields, @page_size))
@@ -69,7 +77,7 @@ module JedNative
       queues = @state_mutex.synchronize do
         first = @failure.nil?
         @failure ||= error
-        pending = @pending.values
+        pending = @pending.values.map(&:first)
         @pending = {}
         pending
       end

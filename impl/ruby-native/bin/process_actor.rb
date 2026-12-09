@@ -35,6 +35,7 @@ begin
   database = action == 'create' ? JedNative.create(path, **options) : JedNative.open(path, **options)
   puts 'READY'
   reader = writer = nil
+  events, events_mutex = [], Mutex.new
   STDIN.each_line do |line|
     command, argument = line.chomp.split("\t", 2)
     argument ||= ''
@@ -72,6 +73,22 @@ begin
       when 'HANGUP_NEXT_ACK' then database.engine.instance_variable_get(:@storage).instance_variable_set(:@service_drop_ack, true)
       when 'CRASH_NEXT_ACK' then database.engine.instance_variable_get(:@storage).instance_variable_set(:@service_crash_ack, true)
       when 'COMPACT' then database.compact(argument.empty? ? 'main' : argument)
+      # Change notifications (spec/design/change-notifications.md): DATA_VERSION [database],
+      # COMMIT_HOOK installs a recording hook, COMMIT_EVENTS returns and clears its events, and
+      # COMMIT_EVENTS_WAIT n does so once at least n arrived (at most 10 s): another process's commit
+      # arrives on a delivery thread.
+      when 'DATA_VERSION' then value = database.data_version(argument.empty? ? 'main' : argument).to_s
+      when 'COMMIT_HOOK'
+        database.set_commit_hook do |event|
+          tables = event.tables.nil? ? '?' : (event.tables.empty? ? '-' : event.tables.join(','))
+          events_mutex.synchronize { events << "#{event.database} #{event.txid} #{tables}#{event.schema_changed ? ' schema' : ''}" }
+        end
+      when 'COMMIT_EVENTS', 'COMMIT_EVENTS_WAIT'
+        if command == 'COMMIT_EVENTS_WAIT'
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
+          sleep 0.005 while events_mutex.synchronize { events.length } < Integer(argument) && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+        end
+        value = events_mutex.synchronize { events.join('; ').tap { events.clear } }
       when 'BACKUP'
         # The driver's forms are `pages` and `compact` (scripts/process_conformance.rb).
         form, destination = argument.split("\t", 2)

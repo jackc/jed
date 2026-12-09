@@ -12,6 +12,10 @@ module JedNative
     end
 
     def initialize(max_storage_bytes: 0, max_temp_storage_bytes: 0, page_size: 8192, **options)
+      # In-memory refuses the page sizes a file refuses, before any image is built (api.md §2.1).
+      unless page_size.is_a?(Integer) && page_size.between?(256, 65_536) && (page_size & (page_size - 1)).zero?
+        raise Error.new("0A000", "invalid page size")
+      end
       @native_page_size = page_size
       @storage_limits = { 'main' => [max_storage_bytes, 0].max }
       @max_temp_storage_bytes = max_temp_storage_bytes
@@ -60,10 +64,15 @@ module JedNative
         next if storage_signature(state) == storage_signature(domain.state)
         limit = name == 'temp' ? 0 : @storage_limits.fetch(name, 0)
         plan = domain.prepare(state, limit: limit, stages_rows: storage_stages_rows?(domain.state, state))
-        staged << [domain, plan, state]
+        set = commit_table_set(storage_signature(domain.state || {}), storage_signature(state)) if @commit_listener && name != 'temp'
+        staged << [domain, plan, state, name, set]
       end
       super
       staged.each { |domain, plan, state| domain.adopt(plan, state) }
+      # In-memory domains report their commits through the handle's notifier (change-notifications.md §4).
+      staged.select { |*, set| set }.sort_by { |_, _, _, name| [name == 'main' ? 0 : 1, name.b] }.each do |domain, _, _, name, set|
+        @commit_listener.call(name, domain.version, set[0], set[1])
+      end
     end
 
     private

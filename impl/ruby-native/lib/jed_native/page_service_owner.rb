@@ -162,8 +162,13 @@ module JedNative
         @resolution.shift while @resolution.length > 256
       end
     end
-    def publish(meta, bytes, indices)
+    # notice: a reported commit's {txid, flags, tables} (README.md §3.8), queued on every watcher but
+    # the committing connection under the lock that pins, so it precedes any later read_begun.
+    def publish(meta, bytes, indices, notice: nil, origin: nil)
       @mutex.synchronize do
+        if notice
+          @connections.each_value { |connection| connection.queue_commit_notice(notice) if connection.watching? && !connection.equal?(origin) }
+        end
         @meta, @meta_bytes = meta, bytes
         @window << [meta[:txid], indices.sort.uniq]
         @window_start = @window.shift[0] while @window.length > 256
@@ -226,6 +231,23 @@ module JedNative
         peer.close
       end
     end
+    def watch_commits(connection, on)
+      @mutex.synchronize do
+        connection.watching = on
+        @meta[:txid]
+      end
+    end
+    # A client commit's finish (publication through its maintenance commit) holds every hello back
+    # (README.md §3.1); ordinary begin_reads never wait for it.
+    def finishing(on)
+      @mutex.synchronize do
+        @finishing = on
+        @condition.broadcast unless on
+      end
+    end
+    def await_finish
+      @mutex.synchronize { @condition.wait(@mutex, 0.05) while @finishing && !@closed }
+    end
     def request_ownership(connection)
       accepted = @mutex.synchronize do
         next true if @yield_target == connection.id
@@ -287,8 +309,11 @@ module JedNative
 
     class OwnerConnection
       attr_reader :id, :pins
+      attr_writer :watching
+      NOTICE_BACKLOG = 256
       def initialize(owner, socket, id)
         @owner, @socket, @id = owner, socket, id
+        @notice_mutex, @notice_condition, @notices = Mutex.new, ConditionVariable.new, []
         @storage = owner.instance_variable_get(:@storage)
         @codec, @page_size = @storage.instance_variable_get(:@codec), @storage.page_size
         @options = owner.instance_variable_get(:@options)
@@ -304,7 +329,34 @@ module JedNative
         @pins.clear
       end
       def send_frame(name, request, values = {})
-        @send_mutex.synchronize { @socket.write(PageServiceWire.encode(name, request, values, @page_size)) }
+        @send_mutex.synchronize do
+          write_notices
+          @socket.write(PageServiceWire.encode(name, request, values, @page_size))
+        end
+      end
+      def watching? = !!@watching
+      # Queued apart from the committing path and written by this connection's notice writer, or
+      # ahead of any later frame; past 256 the backlog folds into one unknown-tables notice.
+      def queue_commit_notice(notice)
+        @notice_mutex.synchronize do
+          @notices << notice
+          @notices = [{ txid: notice[:txid], flags: 2, tables: [] }] if @notices.length > NOTICE_BACKLOG
+          @notice_writer ||= Thread.new { write_notices_loop }.tap { |thread| thread.report_on_exception = false }
+          @notice_condition.signal
+        end
+      end
+      def write_notices
+        notices = @notice_mutex.synchronize { @notices.empty? ? nil : @notices.tap { @notices = [] } }
+        notices&.each { |notice| @socket.write(PageServiceWire.encode(:commit_notice, 0, notice, @page_size)) }
+      end
+      def write_notices_loop
+        loop do
+          @notice_mutex.synchronize { @notice_condition.wait(@notice_mutex, 0.5) while @notices.empty? && !@closed }
+          break if @closed
+          @send_mutex.synchronize { write_notices }
+        end
+      rescue IOError, SystemCallError
+        close
       end
       def fail_request(request, error, fatal = false)
         send_frame(:error, request, sqlstate: error.sqlstate, message: error.message.sub(/\A[A-Z0-9]{5}: /, ''), detail: '', flags: fatal ? 1 : 0)
@@ -338,9 +390,11 @@ module JedNative
         close
       end
       def handshake(request, fields)
-        unless fields[:protocol_min] <= 1 && fields[:protocol_max] >= 1 && fields[:format_version] == FileFormat::VERSION
-          return fail_request(request, Error.new('0A000', 'owner supports protocol 1 and its current file format'), true)
+        protocol = PageServiceWire::PROTOCOL
+        unless fields[:protocol_min] <= protocol && fields[:protocol_max] >= protocol && fields[:format_version] == FileFormat::VERSION
+          return fail_request(request, Error.new('0A000', "owner supports protocol #{protocol} and its current file format"), true)
         end
+        @owner.await_finish
         maximum = @options[:max_connections]
         count = @owner.instance_variable_get(:@mutex).synchronize { @owner.instance_variable_get(:@connections).length }
         return fail_request(request, Error.new('53300', 'page-service connection limit exceeded'), true) if maximum.positive? && count > maximum
@@ -349,7 +403,7 @@ module JedNative
         @read_only = fields[:flags] & 1 == 1
         @hello = true
         flags = (@read_only ? 1 : 0) | (@storage.read_only? ? 2 : 0) | (@options[:ownership] == :yield ? 4 : 0)
-        send_frame(:hello_ok, request, protocol: 1, format_version: FileFormat::VERSION, page_size: @page_size, connection_id: @id, flags: flags, max_read_pages: @owner.max_read_pages)
+        send_frame(:hello_ok, request, protocol: protocol, format_version: FileFormat::VERSION, page_size: @page_size, connection_id: @id, flags: flags, max_read_pages: @owner.max_read_pages)
       end
       def dispatch(name, request, fields)
         case name
@@ -376,7 +430,9 @@ module JedNative
           abort_write
         when :commit_begin then begin_commit(fields)
         when :commit_pages then receive_pages(fields[:pages])
-        when :commit_end then end_commit(request)
+        when :commit_end then end_commit(request, fields)
+        when :watch_commits
+          send_frame(:commits_watched, request, txid: @owner.watch_commits(self, fields[:flags] & 1 == 1))
         when :commit_status
           meta = @storage.meta
           digest = @owner.instance_variable_get(:@mutex).synchronize { @owner.instance_variable_get(:@resolution)[fields[:txid]] }
@@ -481,7 +537,7 @@ module JedNative
       rescue IOError, SystemCallError => error
         poison(error)
       end
-      def end_commit(request)
+      def end_commit(request, fields)
         if @revoked
           @revoked = nil
           raise Error.new('25P03', 'idle write transaction was revoked')
@@ -489,12 +545,19 @@ module JedNative
         raise Error.new('08P01', 'commit_end without commit_begin') unless @delta
         error = @delta[:error]
         error ||= Error.new('08P01', 'commit pages are missing') unless @delta[:received].length == @delta[:expected]&.length
+        # Check C's table set: non-empty names strictly ascending by bytes, none when unknown (bit 1).
+        flags, tables = fields.values_at(:flags, :tables)
+        ordered = tables.each_cons(2).all? { |left, right| (left.b <=> right.b).negative? }
+        unless ordered && tables.none?(&:empty?) && (flags & 2).zero? || flags & 2 == 2 && tables.empty?
+          error ||= Error.new('08P01', 'invalid commit table set')
+        end
         if error
           abort_write
           return fail_request(request, error, true)
         end
         @committing = true
-        @storage.send(:accept_service_commit, @delta)
+        @owner.finishing(true)
+        @storage.send(:accept_service_commit, @delta.merge(set: [flags & 3, tables], connection: self))
         @owner.unpin(self, @write_txid) if @write_txid && @pins[@write_txid]
         @write_txid = nil
         published = true
@@ -502,11 +565,12 @@ module JedNative
           exit! 197
         end
         if @storage.instance_variable_get(:@service_drop_ack)
+          # The acknowledgement is lost, but the commit's finish still runs (README.md §3.1).
           @storage.instance_variable_set(:@service_drop_ack, false)
-          close
-          return
+          @socket.close unless @socket.closed?
+        else
+          send_frame(:committed, request, txid: @delta[:meta][:txid])
         end
-        send_frame(:committed, request, txid: @delta[:meta][:txid])
         @storage.send(:service_maintenance)
       rescue Error => error
         @owner.close if @storage.instance_variable_get(:@poisoned)
@@ -515,6 +579,7 @@ module JedNative
         poison(error)
       ensure
         abort_write if published
+        @owner.finishing(false) if @committing
         @committing = false
         @owner.remove(self) if @closed
       end
@@ -543,6 +608,7 @@ module JedNative
       def close
         return if @closed
         @closed = true
+        @notice_mutex.synchronize { @notice_condition.broadcast }
         @socket.close unless @socket.closed?
         @owner.remove(self) unless @committing
       rescue IOError, SystemCallError

@@ -22,6 +22,7 @@ module RubyPageServiceTest
     when :id16 then [text].pack('H*')
     when :page then page(text, size)
     when :u32_list then text.split(',').map(&:to_i)
+    when :string_list then text.split(',')
     when :page_list then text.split(';').map { |item| page(item, size) }
     when :digest_list then text.split(',').map { |item| item.split('=', 2).map(&:to_i) }
     when :credential

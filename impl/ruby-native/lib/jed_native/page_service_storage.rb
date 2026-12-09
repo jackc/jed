@@ -20,6 +20,14 @@ module JedNative
       end
       super(**options)
     end
+    attr_accessor :commit_listener
+    # Watch the owner's commits on the client connection (README.md §3.8); the reply's txid, or nil
+    # when this handle is not a page client.
+    def service_watch_commits(on)
+      @commit_watching = on
+      service_ensure_role
+      @service_remote&.watch_commits(on)
+    end
     def service_role
       return :client if @service_options[:ownership] == :never && !@creating
       service_ensure_role
@@ -183,6 +191,12 @@ module JedNative
     end
 
     def service_credential = @credential
+    # A reported commit of this file (change-notifications.md §2.2): this handle's own (:local, :own),
+    # a client's published by this owner (:client), an owner's notice (:notice), or the commits a
+    # reconnected watcher missed (:reconnect, tables unknown).
+    def service_commit_observed(txid, flags, tables, origin)
+      @commit_listener&.call(txid, flags, tables, origin)
+    end
     def service_key_random = @key_random
 
     # A client that promotes itself opens the file with the data key it holds, not its credential
@@ -222,6 +236,10 @@ module JedNative
       record = PageServiceWire.decode_owner(bytes, @codec)
       return false unless record[:uid] == Process.euid && record[:flags] == 1 && record[:endpoint].start_with?('/')
       @service_remote = PageServiceClient.new(self, UNIXSocket.new(record[:endpoint]))
+      if @commit_watching
+        # The commits missed while no connection watched fold into one unknown-tables event.
+        service_commit_observed(@service_remote.watch_commits(true), 2, [], :reconnect)
+      end
       true
     rescue Errno::ENOENT, Errno::ECONNREFUSED, Errno::EACCES, IOError
       false
@@ -256,7 +274,11 @@ module JedNative
         @page_ids, @overflow_ids = {}.compare_by_identity, {}.compare_by_identity
         @snapshot, @foreign_snapshot = nil, true
         @image.invalidate([slot])
-        @service_owner.publish(@meta, bytes, indices)
+        flags, tables = delta[:set] || [2, []]
+        # The owner reports the client commit with the set its commit_end carried, before its own
+        # sessions can adopt it, and queues its notice on every other watcher (change-notifications.md §4).
+        service_commit_observed(meta[:txid], flags, tables, :client)
+        @service_owner.publish(@meta, bytes, indices, notice: { txid: meta[:txid], flags: flags, tables: tables }, origin: delta[:connection])
       rescue SystemCallError, IOError => error
         @poisoned = true
         raise Error.new('58030', error.message)

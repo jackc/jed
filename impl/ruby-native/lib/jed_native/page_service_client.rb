@@ -7,9 +7,9 @@ module JedNative
       @storage = storage
       @codec = storage.instance_variable_get(:@codec)
       @connection = PageServiceConnection.new(socket)
-      name, hello = @connection.request(:hello, protocol_min: 1, protocol_max: 1, format_version: FileFormat::VERSION,
+      name, hello = @connection.request(:hello, protocol_min: PageServiceWire::PROTOCOL, protocol_max: PageServiceWire::PROTOCOL, format_version: FileFormat::VERSION,
                                                flags: storage.read_only? ? 1 : 0, client_name: 'jed-ruby-native', credential: nil)
-      raise Error.new('08P01', 'expected hello_ok') unless name == :hello_ok && hello[:protocol] == 1 && hello[:format_version] == FileFormat::VERSION && @codec.valid_page_size?(hello[:page_size])
+      raise Error.new('08P01', 'expected hello_ok') unless name == :hello_ok && hello[:protocol] == PageServiceWire::PROTOCOL && hello[:format_version] == FileFormat::VERSION && @codec.valid_page_size?(hello[:page_size])
       @page_size, @connection_id, @owner_flags = hello.values_at(:page_size, :connection_id, :flags)
       @connection.page_size = @page_size
       @connection.notice_handler = lambda do |notice|
@@ -19,6 +19,9 @@ module JedNative
           @yield_preferred_other = false
           @storage.instance_variable_set(:@service_pause_until, nil)
         end
+      end
+      @connection.commit_notice_handler = lambda do |notice|
+        @storage.send(:service_commit_observed, notice[:txid], notice[:flags], notice[:tables], :notice)
       end
       @connection.failure_handler = lambda do
         @storage.instance_variable_set(:@service_pause_until, Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2.0) if @yield_preferred_other
@@ -198,7 +201,7 @@ module JedNative
       @storage.instance_variable_set(:@overflow_ids, {}.compare_by_identity)
     end
 
-    def commit(snapshot)
+    def commit(snapshot, commit_set = nil)
       raise Error.new('08006', 'client does not hold writer gate') unless @write_txid
       @storage.send(:ensure_open, write: true)
       # The writer pin protects preparation. Publication uses already decoded
@@ -240,15 +243,23 @@ module JedNative
         entries = indices.map { |index| [index, pages.pages.fetch(index)] }
         @connection.request(:commit_pages, { pages: entries }, reply: false)
       end
+      # The commit's table set (README.md §3.5): the engine names it before Storage#commit, unknown
+      # when it did not (bit 1, no names).
+      set_flags, set_tables = commit_set || [2, []]
+      own = lambda do |reply_name, fields|
+        @storage.send(:service_commit_observed, fields[:txid], set_flags, set_tables, :own) if reply_name == :committed && fields[:txid] == txid
+      end
       begin
-        name, reply = @connection.request(:commit_end)
+        name, reply = @connection.request(:commit_end, { flags: set_flags, tables: set_tables }, on_reply: own)
       rescue Error => error
         if error.sqlstate == '25P03'
           @state_mutex.synchronize { @write_txid, @pending_overlay = nil, nil }
           raise
         end
         raise unless error.sqlstate == '08006'
-        return @storage.send(:resolve_service_commit, txid, @codec.resolution_digest(meta_bytes), @write_token)
+        resolved = @storage.send(:resolve_service_commit, txid, @codec.resolution_digest(meta_bytes), @write_token)
+        @storage.send(:service_commit_observed, txid, set_flags, set_tables, :own)
+        return resolved
       end
       raise Error.new('08P01', 'invalid commit acknowledgement') unless name == :committed && reply[:txid] == txid
       meta = { txid: txid, slot: slot, root_page: plan.root, page_count: pages.page_count, free_head: free_plan.head,
@@ -267,6 +278,13 @@ module JedNative
       @storage.instance_variable_set(:@overflow_ids, plan.overflow_ids)
       @state_mutex.synchronize { @write_txid = nil }
       meta
+    end
+    # Make this connection a watcher of its owner's commits (README.md §3.8), or stop; the owner's
+    # published txid when the setting took effect.
+    def watch_commits(on)
+      name, reply = @connection.request(:watch_commits, flags: on ? 1 : 0)
+      raise Error.new('08P01', 'expected commits_watched') unless name == :commits_watched
+      reply[:txid]
     end
     def close = @connection.close
     def discard_inherited = @connection.discard_inherited

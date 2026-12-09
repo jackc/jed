@@ -86,7 +86,8 @@ module JedNative
       unless cache_bytes.is_a?(Integer) && cache_bytes >= 0
         raise Error.new('22023', 'cache_bytes must be a nonnegative integer')
       end
-      @cache_bytes = cache_bytes
+      # 0 selects the default budget, never a one-leaf cache (api.md §2.1, spill.md §3).
+      @cache_bytes = cache_bytes.zero? ? FileImage::DEFAULT_CACHE_BYTES : cache_bytes
       self.max_storage_bytes = max_storage_bytes
       @mutex = Mutex.new
       @closed = false
@@ -191,7 +192,10 @@ module JedNative
     # Serialization completes before the first storage mutation. A size/codec
     # error leaves the handle usable; an I/O failure poisons it until reopen.
     def commit(snapshot)
-      return @service_remote.commit(snapshot) if @service_remote
+      # The engine names a reported commit's table set just before committing it (a maintenance
+      # commit names none and is not reported; change-notifications.md §2.2).
+      commit_set, @service_commit_set = @service_commit_set, nil
+      return @service_remote.commit(snapshot, commit_set) if @service_remote
       @mutex.synchronize do
         ensure_open(write: true)
         # §4.1 rule 1: a relaxed commit reads the clock once, before planning; past the batch's
@@ -279,7 +283,9 @@ module JedNative
             start_idle_flusher
           end
         end
-        @service_owner&.publish(@meta, pages.pages.fetch(slot), pages.pages.keys.reject { |page| page < 2 })
+        notice = commit_set && { txid: txid, flags: commit_set[0], tables: commit_set[1] }
+        service_commit_observed(txid, commit_set[0], commit_set[1], :local) if commit_set && respond_to?(:service_commit_observed, true)
+        @service_owner&.publish(@meta, pages.pages.fetch(slot), pages.pages.keys.reject { |page| page < 2 }, notice: notice)
         if @synchronous == :off && @durability_pending.length >= @codec.inline_manifest_capacity(@page_size)
           begin
             flush_pending

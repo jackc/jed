@@ -61,6 +61,8 @@ module JedNative
         raise Error.new('0A000', 'a transaction may write at most one durable database')
       end
       publications.each do |domain, storage, state, signature|
+        previous = domain ? @attachments[domain][:storage_signature] : @persisted_snapshot
+        storage.instance_variable_set(:@service_commit_set, commit_table_set(previous, signature))
         storage.commit(state)
         adopt_storage_pages(storage, domain)
         if domain
@@ -72,6 +74,30 @@ module JedNative
       # Each published domain has already refreshed its adopted page roots in
       # adopt_storage_pages. The memory-domain caller refreshes before staging.
       @dirty = false
+    end
+
+    # A commit's table set (change-notifications.md §2.1) from the storage signatures of the state it
+    # started from and the one it commits: [flags (bit 0 schema_changed), relation names sorted by
+    # bytes]. A relation is listed when its row store differs, or it exists on one side only.
+    def commit_table_set(previous, current)
+      previous ||= {}
+      before = (previous[:tables] || []).to_h { |table| [table[:name], table] }
+      after = (current[:tables] || []).to_h { |table| [table[:name], table] }
+      names = (before.keys | after.keys).select do |name|
+        old, new = before[name], after[name]
+        old.nil? || new.nil? || old[:rows] != new[:rows] || old[:storage_keys] != new[:storage_keys]
+      end
+      schema = commit_catalog_form(previous) != commit_catalog_form(current)
+      [schema ? 1 : 0, names.sort_by(&:b)]
+    end
+
+    def commit_catalog_form(state)
+      {
+        tables: (state[:tables] || []).to_h { |table| [table[:name], table.reject { |key, _| %i[rows storage_keys statistics].include?(key) }] },
+        # A sequence's counter is not its definition (change-notifications.md §2.1).
+        sequences: (state[:sequences] || []).to_h { |sequence| [sequence[:name], sequence.reject { |key, _| %i[last_value is_called].include?(key) }] },
+        types: state[:types], views: state[:views], collations: state[:collations]
+      }
     end
 
     def to_image
