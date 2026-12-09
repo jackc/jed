@@ -1,0 +1,251 @@
+# CREATE / DROP AGGREGATE (spec/design/builtin-registration.md D12 item 7, step D12b; grammar.md
+# §63): a database's aggregate folds its argument through a transition function SFUNC(state,
+# argument…) → state from INITCOND (or, without one, from the first argument) and returns
+# FINALFUNC(state), or the state. The functions are definitions of the database or preloaded
+# functions; a strict transition skips a NULL argument and a NULL state stays NULL, as PostgreSQL's
+# strict transition does. Disk mode reopens before every record. jed-only: the functions are jed's
+# kernels (int64_add for PostgreSQL's int8pl, int64_neg for int8um, text_concat for textcat); the
+# query blocks marked "oracle-checkable" give PostgreSQL 18's rows for the same definitions (checked
+# by hand against the jed_oracle cluster, 2026-12-09: each block's rows match).
+# requires: ddl.create_aggregate, ddl.create_function, ddl.create_table, ddl.view, dml.insert, query.select, query.order_by, query.group_by, query.aggregates, types.i32, types.i64, types.text
+
+statement ok
+CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement ok
+CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'
+
+statement ok
+CREATE FUNCTION cat(text, text) RETURNS text LANGUAGE internal AS 'text_concat'
+
+# Without INITCOND the first non-NULL argument is the state; with it, the state starts there.
+statement ok
+CREATE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64)
+
+statement ok
+CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10')
+
+statement ok
+CREATE AGGREGATE cat_all(text) (SFUNC = cat, STYPE = text, INITCOND = '>')
+
+statement ok
+CREATE TABLE t (g i32, x i64, s text)
+
+statement ok
+INSERT INTO t VALUES (1, 1, 'a'), (1, NULL, NULL), (1, 3, 'b'), (2, NULL, NULL), (3, 4, 'c')
+
+# oracle-checkable (CREATE FUNCTION add8(int8, int8) RETURNS int8 LANGUAGE internal AS 'int8pl';
+# CREATE FUNCTION neg8(int8) RETURNS int8 LANGUAGE internal AS 'int8um'; CREATE FUNCTION cat(text,
+# text) RETURNS text LANGUAGE internal AS 'textcat'; the same CREATE AGGREGATE statements over int8).
+# A group of NULL arguments: s1 never starts (NULL), s2 finalizes its initial state.
+# types: i32, i64, i64, text
+query IIIT nosort
+SELECT g, s1(x), s2(x), cat_all(s) FROM t GROUP BY g ORDER BY g
+----
+1
+4
+-14
+>ab
+2
+NULL
+-10
+>
+3
+4
+-14
+>c
+
+# oracle-checkable. Over no rows: s1 is NULL, s2 and cat_all finalize their initial states.
+# types: i64, i64, text
+query IIT nosort
+SELECT s1(x), s2(x), cat_all(s) FROM t WHERE g > 9
+----
+NULL
+-10
+>
+
+# oracle-checkable.
+# types: i64, i64, text
+query IIT nosort
+SELECT s1(x), s2(x), cat_all(s ORDER BY s DESC) FROM t
+----
+8
+-18
+>cba
+
+# The transition function's own error.
+statement ok
+INSERT INTO t VALUES (4, 9223372036854775807, NULL), (4, 1, NULL)
+
+statement error 22003
+SELECT s1(x) FROM t WHERE g = 4
+
+# ---- introspection ------------------------------------------------------------------------------------
+
+# types: text, text, text, text, text, text
+query TTTTTT nosort
+SELECT name, arguments, transition_function, state_type, coalesce(final_function, '-'), coalesce(initial_condition, '-') FROM jed_aggregates ORDER BY name
+----
+cat_all
+text
+cat
+text
+-
+>
+s1
+i64
+add8
+i64
+-
+-
+s2
+i64
+add8
+i64
+neg8
+10
+
+# types: text
+query T nosort
+SELECT definition FROM jed_aggregates ORDER BY name
+----
+CREATE AGGREGATE cat_all(text) (SFUNC = cat, STYPE = text, INITCOND = '>')
+CREATE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64)
+CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10')
+
+# ---- errors ---------------------------------------------------------------------------------------------
+
+# One aggregate per name and argument types, and one kind per name: 42723.
+statement error 42723
+CREATE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64)
+
+statement error 42723
+CREATE AGGREGATE add8(i64) (SFUNC = add8, STYPE = i64)
+
+statement error 42723
+CREATE FUNCTION s1(i64) RETURNS i64 LANGUAGE internal AS 'int64_abs'
+
+statement error 42723
+ALTER FUNCTION neg8 RENAME TO s1
+
+# STYPE and SFUNC are required (42P13); the functions are looked up by exact types (42883); the
+# initial condition reads as the state type (22P02).
+statement error 42P13
+CREATE AGGREGATE bad(i64) (SFUNC = add8)
+
+statement error 42P13
+CREATE AGGREGATE bad(i64) (STYPE = i64)
+
+statement error 42883
+CREATE AGGREGATE bad(i64) (SFUNC = nosuch, STYPE = i64)
+
+statement error 42883
+CREATE AGGREGATE bad(i32) (SFUNC = add8, STYPE = i32)
+
+statement error 42883
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = nosuch)
+
+statement error 22P02
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, INITCOND = 'ten')
+
+statement error 42704
+CREATE AGGREGATE bad(nosuchtype) (SFUNC = add8, STYPE = i64)
+
+# An attribute PostgreSQL does not know is 42601; the moving-aggregate, parallel and ordered-set
+# forms, OR REPLACE, `*` and the old BASETYPE syntax are 0A000.
+statement error 42601
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, COLOR = red)
+
+statement error 0A000
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, COMBINEFUNC = add8)
+
+statement error 0A000
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, MSFUNC = add8, MINVFUNC = add8, MSTYPE = i64)
+
+statement error 0A000
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, PARALLEL = SAFE)
+
+statement error 0A000
+CREATE OR REPLACE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64)
+
+statement error 0A000
+CREATE AGGREGATE bad(*) (SFUNC = add8, STYPE = i64)
+
+statement error 0A000
+CREATE AGGREGATE bad (BASETYPE = i64, SFUNC = add8, STYPE = i64)
+
+statement error 0A000
+CREATE AGGREGATE bad(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64)
+
+statement error 0A000
+ALTER AGGREGATE s1(i64) RENAME TO s9
+
+# ---- DROP AGGREGATE and dependencies ------------------------------------------------------------------
+
+statement ok
+CREATE VIEW v AS SELECT g, s1(x) AS total FROM t GROUP BY g
+
+# oracle-checkable.
+# types: i32, i64
+query II nosort
+SELECT g, total FROM v WHERE g < 4 ORDER BY g
+----
+1
+4
+2
+NULL
+3
+4
+
+# DROP AGGREGATE names the argument types (42601 without); a function is not an aggregate, nor an
+# aggregate a function (42809).
+statement error 42601
+DROP AGGREGATE s1
+
+statement error 42883
+DROP AGGREGATE nosuch(i64)
+
+statement ok
+DROP AGGREGATE IF EXISTS nosuch(i64), nosuch(nosuchtype)
+
+statement error 42809
+DROP AGGREGATE add8(i64, i64)
+
+statement error 42809
+DROP FUNCTION s1(i64)
+
+statement error 42809
+DROP FUNCTION s1
+
+# A built-in aggregate is the system's.
+statement error 2BP01
+DROP AGGREGATE sum(i64)
+
+# The view uses s1 (2BP01; CASCADE drops it); the aggregates use add8 (DROP FUNCTION 2BP01).
+statement error 2BP01
+DROP AGGREGATE s1(i64)
+
+statement error 2BP01
+DROP FUNCTION add8
+
+statement ok
+DROP AGGREGATE s1(i64) CASCADE
+
+statement error 42P01
+SELECT * FROM v
+
+statement error 42883
+SELECT s1(x) FROM t
+
+# DROP FUNCTION … CASCADE drops the aggregates whose transition or final function it is.
+statement ok
+DROP FUNCTION neg8 CASCADE
+
+statement error 42883
+SELECT s2(x) FROM t
+
+# types: text
+query T nosort
+SELECT name FROM jed_aggregates
+----
+cat_all

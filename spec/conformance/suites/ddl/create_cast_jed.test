@@ -1,0 +1,245 @@
+# CREATE / DROP CAST (spec/design/builtin-registration.md D12 item 7, step D12b; grammar.md §63): a
+# database's cast binds a (source, target) pair to a function of the source type returning the target
+# — a definition of the database or a preloaded function — applied in its context: explicitly
+# (CAST, ::), on assignment (INSERT, UPDATE) as well, or implicitly (a call's argument) as well, by
+# RegisterCast's rules (extensibility.md §4.2.1). The functions are the layouts extension's
+# json_size(json) → i64, ord32(i64) → ord32, ord_value(ord16) → i64 and ord_heavy(ord64) → i64,
+# and a definition over its describe kernel. Disk mode reopens before every record.
+# Cross-core-checked, not oracle-checked (the layouts types have no PostgreSQL counterpart).
+# requires: ddl.create_cast, ddl.create_function, ddl.create_table, ddl.check, ddl.view, host.types, host.builtin_casts, host.typed_kernels, dml.insert, dml.update, query.select, query.select_no_from, query.order_by, cast.explicit, types.i32, types.i64, types.text, types.json, types.enum
+# load-extension: layouts
+
+# ---- an explicit cast between two built-in types ---------------------------------------------------------
+
+statement error 0A000
+SELECT CAST('[1, 2, 3]'::json AS i64)
+
+statement ok
+CREATE CAST (json AS i64) WITH FUNCTION json_size(json)
+
+# types: i64, i64
+query II nosort
+SELECT CAST('[1, 2, 3]'::json AS i64), '{"a": 1}'::json::i64
+----
+9
+8
+
+statement ok
+CREATE TABLE j (n i64)
+
+# An explicit cast applies to no assignment (42804).
+statement error 42804
+INSERT INTO j VALUES ('[1]'::json)
+
+# ---- an assignment cast ------------------------------------------------------------------------------------
+
+statement ok
+CREATE CAST (i64 AS ord32) WITH FUNCTION ord32 AS ASSIGNMENT
+
+statement ok
+CREATE TABLE f (id i32, v ord32)
+
+statement ok
+INSERT INTO f VALUES (1, 4::i64), (2, 7::i64)
+
+statement ok
+UPDATE f SET v = 9::i64 WHERE id = 2
+
+# types: i32, i64
+query II nosort
+SELECT id, ord_value(v) FROM f ORDER BY id
+----
+1
+4
+2
+9
+
+# types: i64
+query I nosort
+SELECT ord_value(CAST(5::i64 AS ord32))
+----
+5
+
+# An assignment cast is no implicit one: a call does not take it (42883).
+statement error 42883
+SELECT ord_value(5::i64)
+
+# ---- an implicit cast ----------------------------------------------------------------------------------------
+
+statement error 42883
+SELECT abs(ord16(-5::i64))
+
+statement ok
+CREATE CAST (ord16 AS i64) WITH FUNCTION ord_value(ord16) AS IMPLICIT
+
+# abs takes a built-in integer: the ord16 argument converts implicitly.
+# types: i64
+query I nosort
+SELECT abs(ord16(-5::i64))
+----
+5
+
+# An implicit cast applies on assignment too.
+statement ok
+INSERT INTO j VALUES (ord16(12::i64))
+
+# types: i64
+query I nosort
+SELECT n FROM j
+----
+12
+
+# ---- a definition backs a cast; dependencies ------------------------------------------------------------
+
+statement ok
+CREATE FUNCTION hex_name(hex8) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe'
+
+# The registered cast replaces the I/O cast to text.
+# types: text
+query T nosort
+SELECT CAST('00000000000000ff'::hex8 AS text)
+----
+00000000000000ff
+
+statement ok
+CREATE CAST (hex8 AS text) WITH FUNCTION hex_name(hex8)
+
+# types: text
+query T nosort
+SELECT CAST('00000000000000ff'::hex8 AS text)
+----
+hex8@jed.example/layouts
+
+statement ok
+CREATE TABLE h (x hex8)
+
+statement ok
+INSERT INTO h VALUES ('0000000000000001')
+
+statement ok
+CREATE TABLE hc (x hex8 CHECK (CAST(x AS text) = 'hex8@jed.example/layouts'))
+
+statement ok
+CREATE VIEW hv AS SELECT CAST(x AS text) AS t FROM h
+
+# types: text
+query T nosort
+SELECT t FROM hv
+----
+hex8@jed.example/layouts
+
+# The cast uses hex_name (DROP FUNCTION 2BP01); the CHECK and the view use the cast (DROP CAST 2BP01;
+# CASCADE drops the view and refuses the CHECK, 0A000).
+statement error 2BP01
+DROP FUNCTION hex_name
+
+statement error 0A000
+ALTER FUNCTION hex_name RENAME TO hex_label
+
+statement error 2BP01
+DROP CAST (hex8 AS text)
+
+statement error 0A000
+DROP CAST (hex8 AS text) CASCADE
+
+statement ok
+DROP TABLE hc
+
+statement ok
+DROP FUNCTION hex_name CASCADE
+
+statement error 42P01
+SELECT * FROM hv
+
+# types: text
+query T nosort
+SELECT CAST('00000000000000ff'::hex8 AS text)
+----
+00000000000000ff
+
+# ---- introspection ------------------------------------------------------------------------------------
+
+# types: text, text, text, text, text
+query TTTTT nosort
+SELECT source, target, function, context, definition FROM jed_casts ORDER BY source, target
+----
+i64
+ord32
+ord32
+assignment
+CREATE CAST (i64 AS ord32) WITH FUNCTION ord32(i64) AS ASSIGNMENT
+json
+i64
+json_size
+explicit
+CREATE CAST (json AS i64) WITH FUNCTION json_size(json)
+ord16
+i64
+ord_value
+implicit
+CREATE CAST (ord16 AS i64) WITH FUNCTION ord_value(ord16) AS IMPLICIT
+
+# ---- errors ---------------------------------------------------------------------------------------------
+
+# The pair has a cast (42710): a preloaded one, or the database's.
+statement error 42710
+CREATE CAST (ord64 AS i64) WITH FUNCTION ord_heavy(ord64)
+
+statement error 42710
+CREATE CAST (json AS i64) WITH FUNCTION json_size(json)
+
+# The function takes the source type and returns the target (42P17); the types differ (42P17).
+statement error 42P17
+CREATE CAST (jsonb AS i64) WITH FUNCTION json_size
+
+statement error 42P17
+CREATE CAST (json AS i32) WITH FUNCTION json_size(json)
+
+statement error 42P17
+CREATE CAST (i64 AS i64) WITH FUNCTION json_size(json)
+
+statement error 42883
+CREATE CAST (json AS i32) WITH FUNCTION nosuch(json)
+
+statement error 42883
+CREATE CAST (json AS i32) WITH FUNCTION nosuch
+
+statement error 42704
+CREATE CAST (nosuchtype AS i64) WITH FUNCTION json_size(json)
+
+# An implicit cast between two built-in types is 0A000 (RegisterCast's rule); WITHOUT FUNCTION and
+# WITH INOUT are 0A000; a database's own type is no cast type (0A000).
+statement error 0A000
+CREATE CAST (jsonb AS i64) WITH FUNCTION jsonb_count(jsonb) AS IMPLICIT
+
+statement error 0A000
+CREATE CAST (i64 AS ord16) WITHOUT FUNCTION
+
+statement error 0A000
+CREATE CAST (i64 AS ord16) WITH INOUT
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+statement error 0A000
+CREATE CAST (mood AS i64) WITH FUNCTION json_size(json)
+
+# DROP CAST: 42704 for no such cast (IF EXISTS skips it, an unknown type too); a preloaded cast is
+# the system's (2BP01).
+statement error 42704
+DROP CAST (jsonb AS i64)
+
+statement ok
+DROP CAST IF EXISTS (jsonb AS i64)
+
+statement ok
+DROP CAST IF EXISTS (nosuchtype AS i64)
+
+statement error 2BP01
+DROP CAST (ord64 AS i64)
+
+statement ok
+DROP CAST (json AS i64)
+
+statement error 0A000
+SELECT CAST('[1, 2, 3]'::json AS i64)

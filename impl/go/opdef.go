@@ -398,11 +398,12 @@ func aggFunctionUsable(fn *hostFuncEntry) string {
 }
 
 // aggFunctionCall calls function id of r over one row's values for an aggregate's step or final,
-// under the aggregate context's meter, charged as a call of it in SQL is: a callback's size-scaled
-// cost (its declared cost is the aggregate's, charged by the fold), its kernel, and its result
-// checked against its declared type; an engine kernel's built-in node over the values as columns,
-// charging what the node charges. env is the environment whose casing table a casing kernel reads.
-func aggFunctionCall(env *Environment, r *hostRegistry, id int) func(ctx *HostContext, vals []Value) (Value, error) {
+// under the aggregate context's meter, charged as a call of it in SQL is: a callback's declared cost
+// (a final's here; a step's is the aggregate's cost, which the fold charges) and size-scaled cost, its
+// kernel, and its result checked against its declared type; an engine kernel's built-in node over the
+// values as columns, charging what the node charges. env is the environment whose casing table a
+// casing kernel reads.
+func aggFunctionCall(env *Environment, r *hostRegistry, id int, final bool) func(ctx *HostContext, vals []Value) (Value, error) {
 	fn := r.function(id)
 	if fn.ekernel != nil {
 		cols := make([]*rExpr, len(fn.argTypes))
@@ -417,6 +418,12 @@ func aggFunctionCall(env *Environment, r *hostRegistry, id int) func(ctx *HostCo
 	}
 	return func(ctx *HostContext, vals []Value) (Value, error) {
 		m := ctx.meter
+		if final {
+			m.Charge(fn.cost)
+			if err := m.Checkpoint(); err != nil {
+				return Value{}, err
+			}
+		}
 		if err := fn.chargeSize(m, vals); err != nil {
 			return Value{}, err
 		}
@@ -461,7 +468,7 @@ func (s *snapshot) bindAggregate(r *hostRegistry, d *aggDef) (hostAggEntry, bool
 	if !sfn.result.equal(state) || aggFunctionUsable(sfn) != "" {
 		return hostAggEntry{}, false
 	}
-	call := aggFunctionCall(s.env, r, sf)
+	call := aggFunctionCall(s.env, r, sf, false)
 	e := hostAggEntry{
 		name: d.Name, argTypes: args, state: state, result: state, cost: aggFunctionCost(sfn), def: d,
 		step: func(ctx *HostContext, st Value, a []Value) (Value, error) {
@@ -479,7 +486,7 @@ func (s *snapshot) bindAggregate(r *hostRegistry, d *aggDef) (hostAggEntry, bool
 		if aggFunctionUsable(ffn) != "" {
 			return hostAggEntry{}, false
 		}
-		fcall := aggFunctionCall(s.env, r, ff)
+		fcall := aggFunctionCall(s.env, r, ff, true)
 		e.result = ffn.result
 		e.final = func(ctx *HostContext, st Value) (Value, error) { return fcall(ctx, []Value{st}) }
 	}

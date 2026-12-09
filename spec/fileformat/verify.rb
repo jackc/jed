@@ -28,7 +28,15 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 76 # v76: function definitions — catalog group 11 holds one entry per CREATE FUNCTION … LANGUAGE
+VERSION = 77 # v77: operator, aggregate and cast definitions — catalog group 12 holds one entry per
+# CREATE OPERATOR, keyed symbol(left,right) (left empty for a prefix operator), its body u16 symbol ‖ u16 left
+# ‖ u16 right ‖ u16 function ‖ u16 commutator ‖ u16 negator ‖ u8 restrict; group 13 one per CREATE
+# AGGREGATE, keyed name(type,…), its body u16 name ‖ u16 arg_count ‖ u16 type… ‖ u16 sfunc ‖ u16 stype ‖
+# u16 finalfunc ‖ u8 flags (bit 0 INITCOND) ‖ [u32 initcond]; group 14 one per CREATE CAST, keyed
+# source,target, its body u16 source ‖ u16 target ‖ u16 function ‖ u8 context; no other byte changes
+# (format.md *Operator entry*, *Aggregate entry*, *Cast entry*; ../design/builtin-registration.md D12
+# item 7).
+# v76: function definitions — catalog group 11 holds one entry per CREATE FUNCTION … LANGUAGE
 # internal definition, keyed by name(type,…) (the argument types' stored spellings), its body u16 name ‖
 # u16 param_count ‖ per parameter u8 flags (bit 0 VARIADIC, bit 1 named, bit 2 DEFAULT) ‖ [u16 name] ‖
 # u16 type ‖ [u16 default text] ‖ then u16 result ‖ u16 kernel ‖ u32 kernel_version; no other byte
@@ -655,6 +663,18 @@ def fdef(name, params, result, kernel, version: 0) =
   { name: name, params: params, result: result, kernel: kernel, version: version }
 def fparam(name, type, variadic: false, default: nil) =
   { name: name, type: type, variadic: variadic, default: default }
+
+# Operator, aggregate and cast definitions (v77), carried in a fixture's `functions:` list beside the
+# function definitions: an operator (left nil for a prefix operator; restrict 0 opaque, 1 match, 2
+# matching), an aggregate (finalfunc nil for none, initcond nil for none) and a cast (context 0
+# explicit, 1 assignment, 2 implicit).
+def odef(name, left, right, function, commutator: nil, negator: nil, restrict: 0) =
+  { kind: :operator, name: name, left: left, right: right, function: function, commutator: commutator,
+    negator: negator, restrict: restrict }
+def adef(name, args, sfunc, stype, finalfunc: nil, initcond: nil) =
+  { kind: :aggregate, name: name, args: args, sfunc: sfunc, stype: stype, finalfunc: finalfunc, initcond: initcond }
+def cdef(source, target, function, context: 0) =
+  { kind: :cast, source: source, target: target, function: function, context: context }
 
 def etype(name, labels, add: [])
   pairs = []
@@ -1374,6 +1394,31 @@ FUNCTION_TABLE = {
               fdef("dbl", [fparam("a", "posint"), fparam("b", "i32", default: "1")], "i32", "int32_add"),
               fdef("shout", [fparam("s", "text", default: "'x' || 'y'")], "text", "text_upper")],
   tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("n", "posint")], rows: [[1, 2], [2, nil]] }]
+}.freeze
+
+# Operator, aggregate and cast definitions (v77, format.md *Operator entry*, *Aggregate entry*, *Cast
+# entry*, ../design/builtin-registration.md D12 item 7): a binary operator with a commutator, a prefix
+# operator, an aggregate with neither final function nor initial condition, one with both, and an
+# assignment cast. The cores build this, in an environment whose host function json_len(json) → i64
+# backs the cast, via
+#   CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+#   CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'
+#   CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR = ###)
+#   CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64)
+#   CREATE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64)
+#   CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10')
+#   CREATE CAST (json AS i64) WITH FUNCTION json_len(json) AS ASSIGNMENT
+#   CREATE TABLE t (id i32 PRIMARY KEY, n i64)
+#   INSERT (1, 2)
+OPERATOR_TABLE = {
+  functions: [fdef("add8", [fparam(nil, "i64"), fparam(nil, "i64")], "i64", "int64_add"),
+              fdef("neg8", [fparam(nil, "i64")], "i64", "int64_neg"),
+              odef("###", "i64", "i64", "add8", commutator: "###"),
+              odef("!!", nil, "i64", "neg8"),
+              adef("s1", ["i64"], "add8", "i64"),
+              adef("s2", ["i64"], "add8", "i64", finalfunc: "neg8", initcond: "10"),
+              cdef("json", "i64", "json_len", context: 1)],
+  tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("n", "i64")], rows: [[1, 2]] }]
 }.freeze
 
 # Array element typmods (v59, ../design/array.md §13): every element descriptor carries its scalar's
@@ -3678,6 +3723,8 @@ FIXTURES = ([
   { file: "domain_table.jed", page_size: 256, types: DOMAIN_TABLE[:types], tables: DOMAIN_TABLE[:tables] },
   { file: "function_table.jed", page_size: 256, types: FUNCTION_TABLE[:types], tables: FUNCTION_TABLE[:tables],
     functions: FUNCTION_TABLE[:functions] },
+  { file: "operator_table.jed", page_size: 256, tables: OPERATOR_TABLE[:tables],
+    functions: OPERATOR_TABLE[:functions] },
   { file: "array_typmod_table.jed", page_size: 256, types: ARRAY_TYPMOD_TABLE[:types],
     tables: ARRAY_TYPMOD_TABLE[:tables] },
   { file: "bpchar_table.jed", page_size: 256, types: BPCHAR_TABLE[:types], tables: BPCHAR_TABLE[:tables] },
@@ -4537,6 +4584,9 @@ CAT_ENUM = 8
 CAT_DOMAIN = 9
 CAT_TYPEDIR = 10
 CAT_FUNCTION = 11
+CAT_OPERATOR = 12
+CAT_AGGREGATE = 13
+CAT_CAST = 14
 CATALOG_TABLE = { name: "\x00catalog", catalog: true, columns: [{ name: "body", type: "bytea" }] }.freeze
 
 # group ‖ name_key ‖ suffix: name_key is the text-terminated-escape key of the name's bytes
@@ -4592,6 +4642,87 @@ def decode_function_entry(key_name, buf)
   f
 end
 
+# A definition's catalog group, key name and body (v76 functions, v77 operators, aggregates and casts).
+def def_group(d) = { operator: CAT_OPERATOR, aggregate: CAT_AGGREGATE, cast: CAT_CAST }.fetch(d[:kind], CAT_FUNCTION)
+
+def def_key_name(d)
+  case d[:kind]
+  when :operator then "#{d[:name]}(#{d[:left]},#{d[:right]})"
+  when :aggregate then "#{d[:name]}(#{d[:args].join(',')})"
+  when :cast then "#{d[:source]},#{d[:target]}"
+  else function_key_name(d)
+  end
+end
+
+def def_entry_body(d)
+  str = ->(t) { u16((t || "").bytesize) + (t || "").b }
+  case d[:kind]
+  when :operator
+    str.(d[:name]) + str.(d[:left]) + str.(d[:right]) + str.(d[:function]) + str.(d[:commutator]) +
+      str.(d[:negator]) + [d[:restrict]].pack("C")
+  when :aggregate
+    out = str.(d[:name]) + u16(d[:args].size)
+    d[:args].each { |a| out << str.(a) }
+    out << str.(d[:sfunc]) << str.(d[:stype]) << str.(d[:finalfunc])
+    out << (d[:initcond] ? [1].pack("C") + u32(d[:initcond].bytesize) + d[:initcond].b : [0].pack("C"))
+  when :cast
+    str.(d[:source]) + str.(d[:target]) + str.(d[:function]) + [d[:context]].pack("C")
+  else function_entry_body(d)
+  end
+end
+
+# Decode an operator, aggregate or cast entry (inverse of def_entry_body), validating it as a reader
+# must: no unknown flag bits or codes, no empty required field, no trailing bytes, and a key that is
+# the definition's.
+def decode_def_entry(group, key_name, buf)
+  pos = 0
+  str = lambda do
+    lb, pos = take(buf, pos, 2)
+    t, pos = take(buf, pos, lb.unpack1("n"))
+    t.dup.force_encoding("UTF-8")
+  end
+  opt = ->(t) { t.empty? ? nil : t }
+  byte = lambda do
+    b, pos = take(buf, pos, 1)
+    b.getbyte(0)
+  end
+  d = case group
+      when CAT_OPERATOR
+        o = odef(str.(), opt.(str.()), str.(), str.(), commutator: opt.(str.()), negator: opt.(str.()))
+        o[:restrict] = byte.()
+        raise "an operator entry's selectivity class is unknown" if o[:restrict] > 2
+        raise "an operator entry has an empty field" if o[:name].empty? || o[:right].empty? || o[:function].empty?
+
+        o
+      when CAT_AGGREGATE
+        name = str.()
+        cb, pos = take(buf, pos, 2)
+        args = Array.new(cb.unpack1("n")) { str.() }
+        a = adef(name, args, str.(), str.(), finalfunc: opt.(str.()))
+        flags = byte.()
+        raise "an aggregate entry has unknown flag bits" unless (flags & ~1).zero?
+
+        if flags & 1 != 0
+          lb, pos = take(buf, pos, 4)
+          t, pos = take(buf, pos, lb.unpack1("N"))
+          a[:initcond] = t.dup.force_encoding("UTF-8")
+        end
+        raise "an aggregate entry has an empty field" if name.empty? || args.empty? || a[:sfunc].empty? || a[:stype].empty?
+
+        a
+      else
+        c = cdef(str.(), str.(), str.())
+        c[:context] = byte.()
+        raise "a cast entry's context is unknown" if c[:context] > 2
+
+        c
+      end
+  raise "trailing bytes in a definition entry" unless pos == buf.bytesize
+  raise "a definition entry's key is not its definition's" unless def_key_name(d).b == key_name.b
+
+  d
+end
+
 # A v55 entry that leads with `u16 name_len ‖ name`, without them.
 def strip_entry_name(entry) = entry.byteslice((2 + entry.unpack1("n"))..)
 
@@ -4631,7 +4762,7 @@ def catalog_records(types, sequences, collations, tables, root_data, index_roots
   catalog_entry_records(types, sequences, collations, tables, root_data, index_roots, views, forge: forge)
   dir = $tdir.build!
   recs = catalog_entry_records(types, sequences, collations, tables, root_data, index_roots, views, forge: forge) + dir
-  functions.each { |f| recs << [cat_key(CAT_FUNCTION, function_key_name(f)), function_entry_body(f)] }
+  functions.each { |f| recs << [cat_key(def_group(f), def_key_name(f)), def_entry_body(f)] }
   recs.sort_by!(&:first)
   recs.each_cons(2) { |a, b| raise "duplicate catalog key #{a[0].unpack1('H*')}" if a[0] == b[0] }
   recs
@@ -8030,7 +8161,7 @@ end
 # undoing the text-terminated-escape encoding; a malformed key is corruption.
 def split_catalog_key(key)
   group = key.getbyte(0) or raise "empty catalog key"
-  raise "unknown catalog group #{group}" if group > CAT_FUNCTION
+  raise "unknown catalog group #{group}" if group > CAT_CAST
 
   if group == CAT_DATABASE
     raise "the database entry's key is longer than its group byte" unless key.bytesize == 1
@@ -8149,6 +8280,8 @@ def decode_catalog(entries)
       nil # read above
     when CAT_FUNCTION
       functions << decode_function_entry(name, body)
+    when CAT_OPERATOR, CAT_AGGREGATE, CAT_CAST
+      functions << decode_def_entry(group, name, body)
     when CAT_ENUM
       et, pos = decode_enum_type_entry(name, body, 0)
       whole.call("enum type", body, pos)
@@ -9444,7 +9577,7 @@ def verify
         fail!("#{fx[:file]}: collation #{i} mismatch\n  got:  #{c.inspect}\n  want: #{want_colls[i].inspect}")
       end
     end
-    want_functions = (fx[:functions] || []).sort_by { |f| function_key_name(f).b }
+    want_functions = (fx[:functions] || []).sort_by { |f| cat_key(def_group(f), def_key_name(f)) }
     unless content_equal?(decoded[:functions], want_functions)
       fail!("#{fx[:file]}: functions mismatch\n  got:  #{decoded[:functions].inspect}\n  want: #{want_functions.inspect}")
     end

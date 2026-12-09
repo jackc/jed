@@ -1,0 +1,92 @@
+# skip: disk — a transaction spanning records cannot survive the disk-mode per-record reopen
+# (spec/design/conformance.md §3).
+# Operator, aggregate and cast definitions are transactional (builtin-registration.md D12 item 7,
+# step D12b): ROLLBACK undoes CREATE and DROP OPERATOR, AGGREGATE and CAST, and a savepoint's
+# rollback undoes what followed it. jed-only (the kernels are jed's: int64_add is PostgreSQL's
+# int8pl).
+# requires: ddl.create_operator, ddl.create_aggregate, ddl.create_cast, ddl.create_function, ddl.create_table, dml.insert, txn.explicit, txn.savepoint, query.select, query.select_no_from, query.aggregates, host.types, types.i64
+# load-extension: layouts
+
+statement ok
+CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement ok
+CREATE TABLE t (x i64)
+
+statement ok
+INSERT INTO t VALUES (1), (2)
+
+statement ok
+BEGIN
+
+statement ok
+CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64)
+
+statement ok
+CREATE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64)
+
+statement ok
+CREATE CAST (ord16 AS i64) WITH FUNCTION ord_value(ord16)
+
+# types: i64, i64, i64
+query III nosort
+SELECT 1 ### 2, (SELECT s1(x) FROM t), CAST(ord16(7::i64) AS i64)
+----
+3
+3
+7
+
+statement ok
+ROLLBACK
+
+statement error 42883
+SELECT 1 ### 2
+
+statement error 42883
+SELECT s1(x) FROM t
+
+statement error 0A000
+SELECT CAST(ord16(7::i64) AS i64)
+
+statement ok
+CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64)
+
+statement ok
+CREATE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64)
+
+statement ok
+BEGIN
+
+statement ok
+DROP OPERATOR ### (i64, i64)
+
+statement ok
+SAVEPOINT s
+
+statement ok
+DROP AGGREGATE s1(i64)
+
+statement error 42883
+SELECT s1(x) FROM t
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+# types: i64
+query I nosort
+SELECT s1(x) FROM t
+----
+3
+
+statement error 42883
+SELECT 1 ### 2
+
+statement ok
+ROLLBACK
+
+# types: i64, i64
+query II nosort
+SELECT 1 ### 2, (SELECT s1(x) FROM t)
+----
+3
+3

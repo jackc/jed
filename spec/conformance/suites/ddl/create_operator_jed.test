@@ -1,13 +1,13 @@
 # CREATE / DROP OPERATOR (spec/design/builtin-registration.md D12 item 7, step D12b; grammar.md
 # §63): a database's operator binds a symbol over two operand types (or one, a prefix operator) to a
 # function — a definition of the database (CREATE FUNCTION) or one of the environment's preloaded
-# functions — with the operator's own facts: a commutator, a negator and a restriction selectivity
-# class. Disk mode reopens before every record, so every use below reads the operator back from
-# the file. jed-only: the functions are jed's kernels (int64_add for PostgreSQL's int8pl); the query
-# blocks marked "oracle-checkable" give PostgreSQL 18's rows for the same definitions over int8pl,
-# int8eq and int8ne (checked by hand against the jed_oracle cluster, 2026-12-09: each block's rows
-# match).
-# requires: ddl.create_operator, ddl.create_function, ddl.create_table, ddl.check, ddl.view, dml.insert, query.select, query.select_no_from, query.explain, query.order_by, types.i64, types.boolean, types.text
+# functions — with the operator's own facts. Disk mode reopens before every record, so every use
+# below reads the operator back from the file. jed-only: the functions are jed's kernels (int64_add
+# for PostgreSQL's int8pl, int64_neg for int8um); the query blocks marked "oracle-checkable" give
+# PostgreSQL 18's rows for the same definitions over int8pl and int8um (checked by hand against
+# the jed_oracle cluster, 2026-12-09: each block's rows match). Commutator, negator and selectivity
+# facts over boolean functions: create_operator_facts_jed.test.
+# requires: ddl.create_operator, ddl.create_function, ddl.create_table, ddl.check, ddl.view, dml.insert, query.select, query.select_no_from, query.explain, query.order_by, query.aggregates, types.i32, types.i64, types.text, types.array
 
 statement ok
 CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
@@ -17,14 +17,15 @@ CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR 
 
 # oracle-checkable (CREATE FUNCTION add8(int8, int8) RETURNS int8 LANGUAGE internal AS 'int8pl';
 # CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = int8, RIGHTARG = int8, COMMUTATOR = ###)).
-# types: i64, i64
-query II nosort
-SELECT 1 ### 2, 40::i64 ### 2
+# types: i64, i64, i64
+query III nosort
+SELECT 1 ### 2, 40::i64 ### 2, NULL::i64 ### 1
 ----
 3
 42
+NULL
 
-# An i32 operand converts to the operator's i64, as for a function's argument.
+# An i32 operand converts to the operator's i64, as a function's argument does.
 # types: i64
 query I nosort
 SELECT 1::i32 ### 2::i32
@@ -35,15 +36,20 @@ SELECT 1::i32 ### 2::i32
 statement error 22003
 SELECT 9223372036854775807 ### 1
 
-# A prefix operator: no LEFTARG.
+# No operator of the symbol takes text: 42883.
+statement error 42883
+SELECT 'a'::text ### 'b'::text
+
+# ---- a prefix operator: no LEFTARG ------------------------------------------------------------------
+
 statement ok
 CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'
 
 statement ok
-CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64)
+CREATE OPERATOR !! (PROCEDURE = neg8, RIGHTARG = i64)
 
 # oracle-checkable (CREATE FUNCTION neg8(int8) RETURNS int8 LANGUAGE internal AS 'int8um';
-# CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = int8)).
+# CREATE OPERATOR !! (PROCEDURE = neg8, RIGHTARG = int8)).
 # types: i64, i64
 query II nosort
 SELECT !! 5, !! (2 ### 3)
@@ -51,9 +57,234 @@ SELECT !! 5, !! (2 ### 3)
 -5
 -5
 
-# EXPLAIN renders a binary operator infix and a prefix operator before its operand.
-query T nosort
-EXPLAIN (VERBOSE) SELECT 1 ### 2, !! 5
+# The symbol has no binary operator: 42883.
+statement error 42883
+SELECT 1 !! 2
+
+statement ok
+CREATE TABLE t (a i64, b i64)
+
+statement ok
+INSERT INTO t VALUES (1, 2), (3, NULL)
+
+# oracle-checkable.
+# types: i64, i64, i64
+query III nosort
+SELECT a, a ### b, !! a FROM t ORDER BY a
 ----
-Result  (cost=0.00..0.01 rows=1 width=16)
-  Output: (1 ### 2), (!! 5)
+1
+3
+-1
+3
+NULL
+-3
+
+# EXPLAIN renders a binary operator infix and a prefix operator before its operand.
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT a ### b, !! a FROM t
+----
+0
+Scan t
+Full scan; touched=2; output=[(#0 ### #1), (!! #0)]
+2
+9
+
+# ---- introspection ------------------------------------------------------------------------------------
+
+# jed_operators lists each operator with a CREATE OPERATOR statement that recreates it.
+# types: text, text, text, text, text, text, text, text
+query TTTTTTTT nosort
+SELECT name, left_type, right_type, function, commutator, negator, restrict, definition FROM jed_operators ORDER BY name
+----
+!!
+NULL
+i64
+neg8
+NULL
+NULL
+opaque
+CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64)
+###
+i64
+i64
+add8
+###
+NULL
+opaque
+CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR = ###)
+
+# ---- errors ---------------------------------------------------------------------------------------------
+
+# The symbol over the types exists: 42723, a built-in operator accepting them included.
+statement error 42723
+CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64)
+
+statement error 42723
+CREATE OPERATOR + (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64)
+
+# Comparison and pattern operators are closed (D8): 0A000.
+statement error 0A000
+CREATE OPERATOR = (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64)
+
+statement error 0A000
+CREATE OPERATOR ~~ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64)
+
+# `=>` is no operator; an operator needs a function and its argument types (42P13, as
+# PostgreSQL's; LEFTARG alone would be a postfix operator, which PostgreSQL removed).
+statement error 42601
+CREATE OPERATOR => (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64)
+
+statement error 42P13
+CREATE OPERATOR @@@ (LEFTARG = i64, RIGHTARG = i64)
+
+statement error 42P13
+CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64)
+
+statement error 42P13
+CREATE OPERATOR @@@ (FUNCTION = add8)
+
+# The function is looked up by the exact operand types: 42883 for none, 42704 for a missing type.
+statement error 42883
+CREATE OPERATOR @@@ (FUNCTION = nosuch, LEFTARG = i64, RIGHTARG = i64)
+
+statement error 42883
+CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i32, RIGHTARG = i32)
+
+statement error 42704
+CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = nosuchtype)
+
+# Operand types are built-in and host types: an array is 0A000.
+statement error 0A000
+CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64[], RIGHTARG = i64)
+
+# An attribute PostgreSQL does not know is 42601 (PostgreSQL warns and ignores it); JOIN, HASHES and
+# MERGES are 0A000.
+statement error 42601
+CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COLOR = red)
+
+statement error 0A000
+CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, HASHES)
+
+statement error 0A000
+CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, MERGES)
+
+statement error 0A000
+CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, JOIN = eqjoinsel)
+
+# A negator or a restriction selectivity needs a boolean operator, a commutator a binary one (42P13);
+# a selectivity class is match, matching or opaque (22023).
+statement error 42P13
+CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, NEGATOR = @!@)
+
+statement error 42P13
+CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, RESTRICT = match)
+
+statement error 22023
+CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, RESTRICT = eqsel)
+
+statement error 42P13
+CREATE OPERATOR @!@ (FUNCTION = neg8, RIGHTARG = i64, COMMUTATOR = @!@)
+
+# A prefix form of an arithmetic symbol is not parsed as one: 0A000.
+statement error 0A000
+CREATE OPERATOR + (FUNCTION = neg8, RIGHTARG = i64)
+
+statement error 0A000
+ALTER OPERATOR ### (i64, i64) OWNER TO someone
+
+statement error 0A000
+CREATE OPERATOR CLASS c FOR TYPE i64 USING btree AS OPERATOR 1 ###
+
+# ---- dependencies ------------------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE c (x i64 CHECK (x ### 1 > 0))
+
+statement ok
+INSERT INTO c VALUES (5)
+
+statement error 23514
+INSERT INTO c VALUES (-1)
+
+statement ok
+CREATE VIEW v AS SELECT a ### 10 AS s FROM t
+
+# oracle-checkable.
+# types: i64
+query I nosort
+SELECT s FROM v ORDER BY s
+----
+11
+13
+
+# DROP OPERATOR names the operand types (NONE for a prefix operator's left); 42601 without both.
+statement error 42601
+DROP OPERATOR ### (i64)
+
+statement error 42883
+DROP OPERATOR @@@ (i64, i64)
+
+statement ok
+DROP OPERATOR IF EXISTS @@@ (i64, i64), @@@ (nosuchtype, i64)
+
+# A built-in operator is the system's: 2BP01.
+statement error 2BP01
+DROP OPERATOR + (i64, i64)
+
+# The CHECK and the view use ###: 2BP01; CASCADE drops a view but not a CHECK (0A000).
+statement error 2BP01
+DROP OPERATOR ### (i64, i64)
+
+statement error 0A000
+DROP OPERATOR ### (i64, i64) CASCADE
+
+# The operator uses add8: DROP FUNCTION is 2BP01, ALTER FUNCTION … RENAME 0A000.
+statement error 2BP01
+DROP FUNCTION add8
+
+statement error 0A000
+ALTER FUNCTION add8 RENAME TO add9
+
+statement ok
+DROP TABLE c
+
+statement ok
+DROP OPERATOR ### (i64, i64) CASCADE
+
+statement error 42P01
+SELECT * FROM v
+
+statement error 42883
+SELECT 1 ### 2
+
+statement ok
+DROP FUNCTION add8
+
+# DROP FUNCTION … CASCADE drops the operators the function computes.
+statement ok
+DROP FUNCTION neg8 CASCADE
+
+statement error 42883
+SELECT !! 5
+
+# types: i64
+query I nosort
+SELECT count(*) FROM jed_operators
+----
+0
+
+# A prefix operator is dropped as (NONE, type).
+statement ok
+CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'
+
+statement ok
+CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64)
+
+statement error 42883
+DROP OPERATOR !! (i64, i64)
+
+statement ok
+DROP OPERATOR !! (NONE, i64)
+
+statement error 42883
+SELECT !! 5

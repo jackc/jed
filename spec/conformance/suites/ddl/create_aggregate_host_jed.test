@@ -1,0 +1,140 @@
+# CREATE AGGREGATE over host types and host kernels (spec/design/builtin-registration.md D12 item 7,
+# step D12b): the transition function may be a preloaded function — an engine kernel's (ord_plus,
+# int64_add over ord64) or a callback's (ord_add) — or a definition over a host kernel (int_sum); the
+# state may be a host type, its INITCOND read by the type's input. Each step charges the transition
+# function's declared cost, as a host aggregate's step charges its own (extensibility.md §4.2.3), and
+# a final function's call charges its declared cost once per group. Disk mode reopens before every
+# record. Cross-core-checked, not oracle-checked (the layouts types have no PostgreSQL counterpart).
+# requires: ddl.create_aggregate, ddl.create_function, host.types, host.typed_kernels, host.aggregates, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.group_by, query.order_by, types.i32, types.i64, types.text, types.enum, resource.cost_metering
+# load-extension: layouts
+
+statement ok
+CREATE TABLE a (id i32 PRIMARY KEY, o ord64, n i64)
+
+statement ok
+INSERT INTO a SELECT g, ord64(g::i64), g FROM generate_series(1, 5) g
+
+# An engine kernel's preloaded function over a host type.
+statement ok
+CREATE AGGREGATE ord_total(ord64) (SFUNC = ord_plus, STYPE = ord64)
+
+# types: text
+query T nosort
+SELECT ord_total(o)::text FROM a
+----
+#15
+
+# A callback's preloaded function from a host initial state, finished by another.
+statement ok
+CREATE AGGREGATE ord_from(i64) (SFUNC = ord_add, STYPE = ord64, FINALFUNC = ord_value, INITCOND = '#100')
+
+# types: i64, i64
+query II nosort
+SELECT ord_from(n), ord_from(n) FILTER (WHERE n > 9) FROM a
+----
+115
+100
+
+# A definition over a host kernel (int_sum, declared cost 1).
+statement ok
+CREATE FUNCTION isum(i64, i64) RETURNS i64 LANGUAGE internal AS 'jed.example/layouts.int_sum'
+
+statement ok
+CREATE AGGREGATE isum_total(i64) (SFUNC = isum, STYPE = i64)
+
+# types: i64
+query I nosort
+SELECT isum_total(n) FROM a
+----
+15
+
+# Metering over count's 12 units: isum_total charges isum's declared cost (1) per step after the
+# first (16); heavy_total charges what ord_plus's addition charges per step (1) and ord_heavy's
+# declared cost (25) once, as its final function (41).
+statement ok
+CREATE AGGREGATE heavy_total(ord64) (SFUNC = ord_plus, STYPE = ord64, FINALFUNC = ord_heavy)
+
+# types: i64
+query I nosort
+SELECT heavy_total(o) FROM a
+----
+15
+
+# cost: 12
+query I nosort
+SELECT count(n) FROM a
+----
+5
+
+# cost: 16
+query I nosort
+SELECT isum_total(n) FROM a
+----
+15
+
+# cost: 41
+query I nosort
+SELECT heavy_total(o) FROM a
+----
+15
+
+# ---- errors ---------------------------------------------------------------------------------------------
+
+# The transition function returns the state type (42804); without INITCOND the argument type is the
+# state type (42P13, PostgreSQL's rule for a strict transition function).
+statement ok
+CREATE FUNCTION isum32(i32, i32) RETURNS i64 LANGUAGE internal AS 'jed.example/layouts.int_sum'
+
+statement error 42804
+CREATE AGGREGATE bad(i32) (SFUNC = isum32, STYPE = i32)
+
+statement error 42P13
+CREATE AGGREGATE bad(i64) (SFUNC = ord_add, STYPE = ord64)
+
+# The initial condition reads by the state type's input.
+statement error 22P02
+CREATE AGGREGATE bad(i64) (SFUNC = ord_add, STYPE = ord64, INITCOND = 'x')
+
+# A transition or final function is strict and immutable: an aggregate folds PostgreSQL's strict
+# transition and reads no session input (0A000).
+statement ok
+CREATE FUNCTION described(text) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe'
+
+statement ok
+CREATE FUNCTION echoed(text) RETURNS text LANGUAGE internal AS 'jed.example/layouts.echo'
+
+statement ok
+CREATE FUNCTION glued(text, text) RETURNS text LANGUAGE internal AS 'text_concat'
+
+statement error 0A000
+CREATE AGGREGATE bad(text) (SFUNC = glued, STYPE = text, FINALFUNC = described)
+
+statement error 0A000
+CREATE AGGREGATE bad(text) (SFUNC = glued, STYPE = text, FINALFUNC = echoed)
+
+# A database's own type is no argument or state type (0A000).
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+statement error 0A000
+CREATE AGGREGATE bad(mood) (SFUNC = glued, STYPE = text)
+
+# A preloaded aggregate's name and argument types are taken (42723), and it is the system's (2BP01).
+statement error 42723
+CREATE AGGREGATE ord_sum(ord64) (SFUNC = ord_plus, STYPE = ord64)
+
+statement error 2BP01
+DROP AGGREGATE ord_sum(ord64)
+
+# types: text, text
+query TT nosort
+SELECT name, definition FROM jed_aggregates ORDER BY name
+----
+heavy_total
+CREATE AGGREGATE heavy_total(ord64) (SFUNC = ord_plus, STYPE = ord64, FINALFUNC = ord_heavy)
+isum_total
+CREATE AGGREGATE isum_total(i64) (SFUNC = isum, STYPE = i64)
+ord_from
+CREATE AGGREGATE ord_from(i64) (SFUNC = ord_add, STYPE = ord64, FINALFUNC = ord_value, INITCOND = '#100')
+ord_total
+CREATE AGGREGATE ord_total(ord64) (SFUNC = ord_plus, STYPE = ord64)

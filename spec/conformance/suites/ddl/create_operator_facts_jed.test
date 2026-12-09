@@ -1,0 +1,162 @@
+# An operator definition's facts (spec/design/builtin-registration.md D12 item 7, step D12b): its
+# commutator, negator and restriction selectivity class are the operator's own, declared by CREATE
+# OPERATOR as RegisterOperator declares a preloaded operator's (extensibility.md §4.2.2). A partner
+# not created yet is PostgreSQL's shell operator: the declaration holds and links once the partner is
+# created, the later operator taking the link too; DROP OPERATOR clears the partners' links. The
+# functions are the layouts extension's preloaded ord_near(ord64, ord64) → bool, ord_heavy(ord64)
+# → i64 and label_of. jed does not check a negator's meaning, as PostgreSQL does not, so one function
+# serves an operator and its declared negator here. Cross-core-checked, not oracle-checked (the
+# layouts types have no PostgreSQL counterpart; estimates are jed's own).
+# requires: ddl.create_operator, ddl.create_function, host.types, host.operators, host.operator_facts, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.select_no_from, query.explain, query.order_by, types.i32, types.i64, types.text, types.enum
+# load-extension: layouts
+
+statement ok
+CREATE TABLE a (id i32 PRIMARY KEY, o ord64)
+
+statement ok
+INSERT INTO a SELECT g, ord64(g::i64) FROM generate_series(1, 600) g
+
+# A boolean operator over a preloaded function, linked to itself as commutator and to a negator not
+# created yet, estimating as PostgreSQL's matchingsel.
+statement ok
+CREATE OPERATOR @~@ (FUNCTION = ord_near, LEFTARG = ord64, RIGHTARG = ord64, COMMUTATOR = @~@, NEGATOR = @!@, RESTRICT = matching)
+
+# types: i32
+query I nosort
+SELECT id FROM a WHERE o @~@ '#5' ORDER BY id
+----
+4
+5
+6
+
+# The declared class sets the estimate, the commutator letting the constant lead.
+query ITTII nosort
+EXPLAIN SELECT id FROM a WHERE o @~@ '#5'
+----
+0
+Filter
+conjuncts=1
+6
+1207
+1
+Scan a
+Full scan; touched=2
+600
+601
+
+query ITTII nosort
+EXPLAIN SELECT id FROM a WHERE '#5' @~@ o
+----
+0
+Filter
+conjuncts=1
+6
+1207
+1
+Scan a
+Full scan; touched=2
+600
+601
+
+# The negator is a shell: the symbol has no operator yet.
+statement error 42883
+SELECT o @!@ '#5' FROM a
+
+# types: text, text, text
+query TTT nosort
+SELECT name, coalesce(commutator, '-'), coalesce(negator, '-') FROM jed_operators ORDER BY name
+----
+@~@
+@~@
+@!@
+
+# Creating the negator fills in its link to @~@ (PostgreSQL's shell fill-in). It declares no class,
+# so it estimates as opaque.
+statement ok
+CREATE OPERATOR @!@ (FUNCTION = ord_near, LEFTARG = ord64, RIGHTARG = ord64)
+
+# types: text, text, text, text
+query TTTT nosort
+SELECT name, coalesce(commutator, '-'), coalesce(negator, '-'), restrict FROM jed_operators ORDER BY name
+----
+@!@
+-
+@~@
+opaque
+@~@
+@~@
+@!@
+matching
+
+# types: text
+query T nosort
+SELECT definition FROM jed_operators ORDER BY name
+----
+CREATE OPERATOR @!@ (FUNCTION = ord_near, LEFTARG = ord64, RIGHTARG = ord64, NEGATOR = @~@)
+CREATE OPERATOR @~@ (FUNCTION = ord_near, LEFTARG = ord64, RIGHTARG = ord64, COMMUTATOR = @~@, NEGATOR = @!@, RESTRICT = matching)
+
+query ITTII nosort
+EXPLAIN SELECT id FROM a WHERE o @!@ '#5'
+----
+0
+Filter
+conjuncts=1
+200
+1401
+1
+Scan a
+Full scan; touched=2
+600
+601
+
+# A partner already linked to another operator is 42P13 (the preloaded ## is its own commutator; @~@
+# is @!@'s negator), and so is an operator its own negator.
+statement error 42P13
+CREATE OPERATOR @#@ (FUNCTION = ord_near, LEFTARG = ord64, RIGHTARG = ord64, COMMUTATOR = ##)
+
+statement error 42P13
+CREATE OPERATOR @#@ (FUNCTION = ord_near, LEFTARG = ord64, RIGHTARG = ord64, NEGATOR = @~@)
+
+statement error 42P13
+CREATE OPERATOR @#@ (FUNCTION = ord_near, LEFTARG = ord64, RIGHTARG = ord64, NEGATOR = @#@)
+
+# The preloaded ## over (ord64, ord64) exists (42723) and is the system's (2BP01).
+statement error 42723
+CREATE OPERATOR ## (FUNCTION = ord_near, LEFTARG = ord64, RIGHTARG = ord64)
+
+statement error 2BP01
+DROP OPERATOR ## (ord64, ord64)
+
+# Dropping @~@ clears @!@'s link to it, as PostgreSQL's DROP OPERATOR does.
+statement ok
+DROP OPERATOR @~@ (ord64, ord64)
+
+# types: text, text, text
+query TTT nosort
+SELECT name, coalesce(commutator, '-'), coalesce(negator, '-') FROM jed_operators ORDER BY name
+----
+@!@
+-
+-
+
+# ---- a prefix operator over a host type -----------------------------------------------------------------
+
+statement ok
+CREATE OPERATOR !# (FUNCTION = ord_heavy, RIGHTARG = ord64)
+
+# types: i64
+query I nosort
+SELECT !# o FROM a WHERE id = 7
+----
+7
+
+# ---- a database's own type is no operand type ----------------------------------------------------------
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+statement ok
+CREATE FUNCTION mood_label(mood) RETURNS text LANGUAGE internal AS 'jed.example/layouts.label_of'
+
+statement error 0A000
+CREATE OPERATOR !# (FUNCTION = mood_label, RIGHTARG = mood)

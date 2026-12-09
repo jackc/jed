@@ -558,20 +558,59 @@ func (s defSet) restore(w *snapshot) {
 }
 
 // defUse is a persisted use of a definition: a stored expression (desc only), a view (dropped by
-// CASCADE), or a function definition whose DEFAULT uses it (dropped by CASCADE).
+// CASCADE), or a function definition whose DEFAULT uses it (dropped by CASCADE). print is how the
+// use resolves: its resolved expression, or its body's verbose plan, as EXPLAIN renders them, or the
+// error it fails with.
 type defUse struct {
-	desc string
-	view string
-	def  *funcDef
+	desc  string
+	view  string
+	def   *funcDef
+	print string
 }
 
-// failingUses re-resolves every persisted expression of the database — each table's CHECKs, column
-// defaults, generation expressions and index keys and predicates, each domain's CHECKs, each view's
-// body and each function definition's DEFAULTs — and lists those that do not resolve. An operator,
-// aggregate or cast is named by no text a use could be matched by (an implicit cast is named by
-// none at all), so its uses are found by resolution: what fails without it, and resolved with it,
-// depends on it (builtin-registration.md D12 item 7).
-func (db *engine) failingUses() []defUse {
+// fingerprint renders a resolution's outcome for useResolutions: the rendered expressions, or the
+// error's SQLSTATE.
+func fingerprint(err error, exprs ...*rExpr) string {
+	if err != nil {
+		return "!" + errState(err).Code()
+	}
+	var b strings.Builder
+	for _, e := range exprs {
+		if e != nil {
+			b.WriteString(renderRExpr(e))
+		}
+		b.WriteByte(0)
+	}
+	return b.String()
+}
+
+// planPrint renders a view body's verbose plan (fingerprint's form for a view).
+func (db *engine) planPrint(body *queryExpr) string {
+	plan, _, err := db.traceViewBody(body)
+	if err != nil {
+		return fingerprint(err)
+	}
+	r := &explainRender{verbose: true}
+	if err := db.renderQueryPlan(r, plan, 0); err != nil {
+		return fingerprint(err)
+	}
+	var b strings.Builder
+	for _, row := range r.rows {
+		for _, v := range row[:3] {
+			b.WriteString(v.String())
+			b.WriteByte(0)
+		}
+	}
+	return b.String()
+}
+
+// useResolutions re-resolves every persisted expression of the database — each table's CHECKs,
+// column defaults, generation expressions and index keys and predicates, each domain's CHECKs, each
+// view's body and each function definition's DEFAULTs — and renders how each resolves. An operator,
+// aggregate or cast is named by no text a use could be matched by (an implicit cast is named by none
+// at all), so its uses are found by resolution: a use that resolves otherwise without it — failing,
+// or through another function or cast — depends on it (builtin-registration.md D12 item 7).
+func (db *engine) useResolutions() []defUse {
 	var out []defUse
 	none := &paramTypes{}
 	for _, snap := range []*snapshot{db.readSnap(), db.tempSnap()} {
@@ -584,9 +623,8 @@ func (db *engine) failingUses() []defUse {
 				if ck.Unparsed {
 					continue
 				}
-				if _, _, err := resolve(singleScope(db, t), ck.Expr, nil, &aggCtx{collecting: false}, &paramTypes{}); err != nil {
-					out = append(out, defUse{desc: depConstraintDesc(ck.Name, t.Name)})
-				}
+				r, _, err := resolve(singleScope(db, t), ck.Expr, nil, &aggCtx{collecting: false}, &paramTypes{})
+				out = append(out, defUse{desc: depConstraintDesc(ck.Name, t.Name), print: fingerprint(err, r)})
 			}
 			for i, c := range t.Columns {
 				if c.Generated == nil && c.DefaultExpr == nil {
@@ -594,18 +632,23 @@ func (db *engine) failingUses() []defUse {
 				}
 				need := make([]bool, len(t.Columns))
 				need[i] = true
-				if _, err := db.resolveDefaultExprsFor(t, need, &paramTypes{}); err != nil {
-					desc := depDefaultDesc(c.Name, "table", t.Name)
-					if c.Generated != nil {
-						desc = "column " + c.Name + " of table " + quoteIdentifier(t.Name)
-					}
-					out = append(out, defUse{desc: desc})
+				exprs, err := db.resolveDefaultExprsFor(t, need, &paramTypes{})
+				desc := depDefaultDesc(c.Name, "table", t.Name)
+				if c.Generated != nil {
+					desc = "column " + c.Name + " of table " + quoteIdentifier(t.Name)
 				}
+				out = append(out, defUse{desc: desc, print: fingerprint(err, exprs...)})
 			}
 			for _, ix := range t.Indexes {
-				if _, err := db.resolveIndex(t, ix); err != nil && !ix.unparsed() {
-					out = append(out, defUse{desc: "index " + quoteIdentifier(ix.Name)})
+				if ix.unparsed() {
+					continue
 				}
+				ri, err := db.resolveIndex(t, ix)
+				exprs := []*rExpr{ri.Predicate}
+				for _, k := range ri.Keys {
+					exprs = append(exprs, k.Expr)
+				}
+				out = append(out, defUse{desc: "index " + quoteIdentifier(ix.Name), print: fingerprint(err, exprs...)})
 			}
 		}
 	}
@@ -614,22 +657,21 @@ func (db *engine) failingUses() []defUse {
 			if dm.Checks[i].Unparsed {
 				continue
 			}
-			if _, err := db.compileDomainCheck(dm, &dm.Checks[i], none); err != nil {
-				out = append(out, defUse{desc: "constraint " + dm.Checks[i].Name + " on type " + dm.Name})
-			}
+			r, err := db.compileDomainCheck(dm, &dm.Checks[i], none)
+			out = append(out, defUse{desc: "constraint " + dm.Checks[i].Name + " on type " + dm.Name, print: fingerprint(err, r)})
 		}
 	}
 	for _, v := range db.sessionViews() {
 		if v.Unparsed || v.Body == nil {
 			continue
 		}
-		if _, _, err := db.traceViewBody(v.Body); err != nil {
-			out = append(out, defUse{desc: db.viewKindWord(v.Name) + " " + quoteIdentifier(v.Name), view: v.Name})
-		}
+		out = append(out, defUse{desc: db.viewKindWord(v.Name) + " " + quoteIdentifier(v.Name), view: v.Name, print: db.planPrint(v.Body)})
 	}
 	for _, o := range db.readSnap().functionsSorted() {
+		var exprs []*rExpr
+		var err error
 		for _, p := range o.Params {
-			if p.Default == nil {
+			if p.Default == nil || err != nil {
 				continue
 			}
 			name, array := cutArraySuffix(p.Type)
@@ -637,32 +679,34 @@ func (db *engine) failingUses() []defUse {
 				name += "[]"
 			}
 			cast := exprNode{Kind: exprCast, Cast: &castExpr{Inner: p.Default.Expr, TypeName: name}}
-			if _, _, err := resolve(emptyScope(db), cast, nil, &aggCtx{collecting: false}, &paramTypes{}); err != nil {
-				out = append(out, defUse{desc: "function " + o.display(), def: o})
-				break
-			}
+			var r *rExpr
+			r, _, err = resolve(emptyScope(db), cast, nil, &aggCtx{collecting: false}, &paramTypes{})
+			exprs = append(exprs, r)
+		}
+		if exprs != nil {
+			out = append(out, defUse{desc: "function " + o.display(), def: o, print: fingerprint(err, exprs...)})
 		}
 	}
 	return out
 }
 
-// dropDefinitions drops a set of operators, aggregates and casts. Their uses (failingUses' newly
-// failing objects) make it 2BP01, or under CASCADE drop the views and function definitions among
-// them; a stored expression is 0A000 under CASCADE (DROP FUNCTION's rule, D12a). A dropped
-// operator's partners lose their link to it, as PostgreSQL's do.
+// dropDefinitions drops a set of operators, aggregates and casts. Their uses (the objects
+// useResolutions resolves otherwise without them) make it 2BP01, or under CASCADE drop the views and
+// function definitions among them; a stored expression is 0A000 under CASCADE (DROP FUNCTION's rule,
+// D12a). A dropped operator's partners lose their link to it, as PostgreSQL's do.
 func (db *engine) dropDefinitions(set defSet, cascade bool) error {
 	if set.empty() {
 		return nil
 	}
-	before := map[string]bool{}
-	for _, u := range db.failingUses() {
-		before[u.desc] = true
+	before := map[string]string{}
+	for _, u := range db.useResolutions() {
+		before[u.desc] = u.print
 	}
 	w := db.working()
 	set.remove(w)
 	var uses []defUse
-	for _, u := range db.failingUses() {
-		if !before[u.desc] {
+	for _, u := range db.useResolutions() {
+		if p, ok := before[u.desc]; ok && p != u.print {
 			uses = append(uses, u)
 		}
 	}

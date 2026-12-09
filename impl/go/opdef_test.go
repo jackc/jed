@@ -1,0 +1,148 @@
+package jed
+
+// Go-only tests for operator, aggregate and cast definitions (builtin-registration.md D12 item 7,
+// step D12b) that the corpus cannot express: the entries' bytes and their corruption at load, and a
+// file opening in an environment that lacks a definition's function. Behavior is the corpus's
+// (ddl/create_operator_jed.test, create_aggregate_jed.test, create_cast_jed.test and their siblings).
+
+import (
+	"bytes"
+	"sync"
+	"testing"
+)
+
+var (
+	operatorEnvOnce sync.Once
+	operatorEnv     *Environment
+)
+
+// operatorGoldenEnv is goldenEnv's bundles plus the host function json_len(json) → i64 (its text's
+// byte length) that backs operator_table.jed's cast.
+func operatorGoldenEnv() *Environment {
+	operatorEnvOnce.Do(func() {
+		b := NewEnvironmentBuilder()
+		if err := b.LoadUnicodeData(readSpecFixture("collation/fixtures/unicode.jucd")); err != nil {
+			panic(err)
+		}
+		if err := b.LoadTimeZoneData(readSpecFixture("tz/fixtures/tzdata.jtz")); err != nil {
+			panic(err)
+		}
+		f := NewHostFunction("json_len", []string{"json"}, "i64", func(_ *HostContext, a []Value) (Value, error) {
+			return IntValue(int64(len(a[0].String()))), nil
+		}).WithVolatility(VolatilityImmutable).WithComponentID("jed.test/json_len")
+		if err := b.RegisterFunction(f); err != nil {
+			panic(err)
+		}
+		operatorEnv = b.Build()
+	})
+	return operatorEnv
+}
+
+// operatorTableDB exercises operator, aggregate and cast definitions (format v77, catalog groups
+// 12–14, spec/fileformat/format.md *Operator entry*, *Aggregate entry*, *Cast entry*): a binary
+// operator with a commutator, a prefix operator, an aggregate without and one with a final function
+// and an initial condition, and an assignment cast over a host function.
+func operatorTableDB(t *testing.T) *Session {
+	db := mustSession(newInMemoryWithPageSize(goldenPageSize, operatorGoldenEnv()), SessionOptions{})
+	run(t, db, "CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'")
+	run(t, db, "CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'")
+	run(t, db, "CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR = ###)")
+	run(t, db, "CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64)")
+	run(t, db, "CREATE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64)")
+	run(t, db, "CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10')")
+	run(t, db, "CREATE CAST (json AS i64) WITH FUNCTION json_len(json) AS ASSIGNMENT")
+	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, n i64)")
+	run(t, db, "INSERT INTO t VALUES (1, 2)")
+	return db
+}
+
+// The entries' bodies in operator_table.jed (format.md *Operator entry*, *Aggregate entry*, *Cast
+// entry*).
+var (
+	// ###(i64,i64): symbol, left, right, function add8, commutator ###, no negator, restrict opaque.
+	hashOperEntry = []byte("\x00\x03###\x00\x03i64\x00\x03i64\x00\x04add8\x00\x03###\x00\x00\x00")
+	// s2(i64): name, one argument i64, sfunc add8, stype i64, finalfunc neg8, flags 1, initcond "10".
+	s2AggEntry = []byte("\x00\x02s2\x00\x01\x00\x03i64\x00\x04add8\x00\x03i64\x00\x04neg8\x01\x00\x00\x00\x0210")
+	// json,i64: source, target, function json_len, context assignment.
+	jsonCastEntry = []byte("\x00\x04json\x00\x03i64\x00\x08json_len\x01")
+)
+
+func TestDefinitionEntryBodies(t *testing.T) {
+	ten := "10"
+	if got := operEntryBody(&operDef{Name: "###", Left: "i64", Right: "i64", Function: "add8", Commutator: "###"}); !bytes.Equal(got, hashOperEntry) {
+		t.Fatalf("operator entry: % x", got)
+	}
+	if got := aggEntryBody(&aggDef{Name: "s2", Args: []string{"i64"}, SFunc: "add8", SType: "i64", FinalFunc: "neg8", InitCond: &ten}); !bytes.Equal(got, s2AggEntry) {
+		t.Fatalf("aggregate entry: % x", got)
+	}
+	if got := castEntryBody(&castDef{Source: "json", Target: "i64", Function: "json_len", Context: CastAssignment}); !bytes.Equal(got, jsonCastEntry) {
+		t.Fatalf("cast entry: % x", got)
+	}
+	image := fixture(t, "operator_table.jed")
+	for _, e := range [][]byte{hashOperEntry, s2AggEntry, jsonCastEntry} {
+		if !bytes.Contains(image, e) {
+			t.Fatalf("operator_table.jed holds no entry % x", e)
+		}
+	}
+}
+
+// A corrupt operator, aggregate or cast entry is XX001 at load: an unknown selectivity class, flag
+// bit or context, a body that ends early or runs past its fields, or a key that is not the
+// definition's.
+func TestDefinitionEntryCorruptionIsRejected(t *testing.T) {
+	patched := func(entry []byte, patch map[int]byte) []byte {
+		image := fixture(t, "operator_table.jed")
+		at := bytes.Index(image, entry)
+		if at < 0 {
+			t.Fatalf("locate the entry % x", entry)
+		}
+		for offset, b := range patch {
+			image[at+offset] = b
+		}
+		refreshGoldenPageCRC(image, at)
+		return image
+	}
+	for _, c := range []struct {
+		what  string
+		entry []byte
+		patch map[int]byte
+	}{
+		{"an unknown selectivity class", hashOperEntry, map[int]byte{28: 3}},
+		{"an operator key that is not the definition's", hashOperEntry, map[int]byte{2: '@'}},
+		{"an operator field past the body", hashOperEntry, map[int]byte{27: 9}},
+		{"an unknown aggregate flag bit", s2AggEntry, map[int]byte{28: 3}},
+		{"an aggregate body past its fields", s2AggEntry, map[int]byte{28: 0}},
+		{"an aggregate key that is not the definition's", s2AggEntry, map[int]byte{3: '3'}},
+		{"an unknown cast context", jsonCastEntry, map[int]byte{21: 3}},
+		{"a cast key that is not the definition's", jsonCastEntry, map[int]byte{8: 'u'}},
+	} {
+		_, err := loadEngine(patched(c.entry, c.patch), operatorGoldenEnv())
+		var ee *EngineError
+		if err == nil || !asEngineError(err, &ee) || ee.Code() != "XX001" {
+			t.Fatalf("%s: want XX001, got %v", c.what, err)
+		}
+	}
+	e, err := loadEngine(patched(hashOperEntry, nil), operatorGoldenEnv())
+	if err != nil {
+		t.Fatalf("unpatched operator_table.jed: %v", err)
+	}
+	if got := queryJoinedInternal(t, e, "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), CAST('[1]'::json AS i64)"); got != "3|-3|2|-12|3" {
+		t.Fatalf("golden uses: got %s", got)
+	}
+}
+
+// A file opens in an environment without a definition's function: the definition stays in the
+// catalog (jed_casts lists it) and SQL finds no such cast; the operators and aggregates over its
+// definitions still work.
+func TestDefinitionWithoutItsFunction(t *testing.T) {
+	e, err := loadEngine(fixture(t, "operator_table.jed"), goldenEnv())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := queryJoinedInternal(t, e, "SELECT 1 ### 2, (SELECT s2(n) FROM t), (SELECT count(*) FROM jed_casts)"); got != "3|-12|1" {
+		t.Fatalf("got %s", got)
+	}
+	if code := paramErrCode(t, e, "SELECT CAST('[1]'::json AS i64)"); code != "0A000" {
+		t.Fatalf("a cast whose function is missing: got %s, want 0A000", code)
+	}
+}

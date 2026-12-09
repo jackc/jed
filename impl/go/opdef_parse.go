@@ -350,6 +350,16 @@ func (p *parser) parseCreateAggregate() (*createAggregate, error) {
 	if p.peek().Kind == tokStar {
 		return nil, newError(FeatureNotSupported, "an aggregate over * is not supported")
 	}
+	for i, depth := p.pos, 0; i < len(p.tokens) && depth >= 0; i++ {
+		switch t := p.tokens[i]; {
+		case t.Kind == tokLParen:
+			depth++
+		case t.Kind == tokRParen:
+			depth--
+		case depth == 0 && t.Kind == tokWord && t.Word == "order":
+			return nil, newError(FeatureNotSupported, "an ordered-set aggregate is not supported")
+		}
+	}
 	if p.peek().Kind != tokRParen {
 		for {
 			if p.peekKeyword() == "order" {
