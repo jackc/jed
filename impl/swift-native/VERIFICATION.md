@@ -1,5 +1,39 @@
 # Swift experiment verification
 
+## Authorized v75 refresh (2026-12-08)
+
+The refresh targets supported-core revision `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f` (master
+through `756a8a587`): format **v75**, **922 SQL files**, **144 database fixtures**, **26 saved
+simulations**, 22 generated profiles and 34 process scenarios (input fingerprint
+`886a289cc036857c73d1b223c6955ca76f0a0d02b23dfb6b33f23c58b9de85b4`). Linux x86-64, Swift 6.4.2.
+**Every gate below ran on release builds** (`--configuration release`; the test target is built
+with `-enable-testing`), unlike the debug XCTest actors of earlier refreshes. The actor is the
+working tree that became `8966b3159`. No benchmark was run and no performance is claimed; Apple
+platforms remain unverified.
+
+| Gate | Result |
+|---|---|
+| SQL corpus, auto mode (`swift-native:test --all-sql`) | **922/922 files**, **27,457 records**, 50,762 cells, 2,815 cost / 1,209 name / 221 type assertions, 8 host actions, **0 failures**, 0 blocked. |
+| SQL corpus, memory mode | **920/920 selected files** (2 corpus-declared exclusions), **27,409 records**, **0 failures**. |
+| SQL corpus, disk mode | **812/812 selected files** (110 corpus-declared exclusions), **24,895 records**, 49,367 cells, **0 failures**. |
+| SQL corpus, disk mode with spill (`swift-native:spill`) | **812/812 selected files**, 24,895 records, **0 failures**; temp-spill variant passes. |
+| Native/API suite (`swift-native:test`) | **578 tests**, 0 failures. |
+| Parser audit | 922 files, 27,385 records: 27,013 parsed, 372 expected rejections, **0 unexpected rejections**. |
+| Exact query memory (`swift-native:query-memory`, memory/disk/disk-spill × Swift/Go/Rust/TS) | **308,508 measurements, 0 failures**, full matrix (24,895 frozen record measurements per core and disk mode). |
+| Page service (`swift-native:service`) | **149,370 records, 0 failures**, full matrix. |
+| Encrypted SQL (`swift-native:encrypted`, four cores) | **99,440 records, 0 failures**, full matrix. |
+| File interchange (`swift-native:interop`, Swift ↔ Rust/Go/TS) | **3,387/3,387 phases**, 0 failures. |
+| Process conformance (`swift-native:process`) | 34 scenarios pass (Swift pairings). |
+| Saved simulations (`swift-native:sim:regress`) | **26/26 traces** pass. |
+| Concurrency, examples, integrity CLI smoke, stress | Pass: 3 schedule tests; examples; 76 frozen integrity reports + 11 boundary probes; 5 core/storage stress runs, 20,000 snapshot checks. |
+| Codegen (`swift-native:codegen --check`) | Passes at `6788ec9b6`. |
+| Generated sweep (`swift-native:sim:sweep`, 22 profiles × seeds 1–8) | 176 traces, 459 transcript comparisons, 6,716 independently checked images; **23 failures, all from `spec/fileformat/verify.rb`** (9 "a non-spillable type was stored external", 6 `key not found: "flag"`, 5 statistics term-eligibility mismatches, 3 checker exits with no message). The images are byte-identical to the supported cores' images, which the checker rejects the same way: a spec checker gap, not a Swift difference. The gate stays red until the checker is updated. |
+
+Known residuals: upsert and table rewrite resolve a kept overflow chain eagerly where Go defers it
+(no observable: page numbers, bytes and cost agree), and the encrypted process scenario names
+backup forms (`pages`, `compact`) the spec does not define; the Swift actor follows the supported
+actors.
+
 ## Authorized v56 refresh (2026-12-01)
 
 The refresh targets supported-core revision `637bd3e7a701fcc4f571cc24b39ac6198af14d36` (master

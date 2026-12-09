@@ -1,6 +1,10 @@
 # Swift native experiment: embedding and harness acceptance matrix
 
-## Authorized refresh (2026-12-01)
+## Authorized refresh (2026-12-08)
+
+The current semantic target is **`6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`**, superseding the 2026-12-01 target `637bd3e7a701fcc4f571cc24b39ac6198af14d36`. The mechanical snapshot pins **922 SQL files**, **144 byte fixtures**, **26 simulation regressions**, 22 simulation profiles and 34 process scenarios at format **v75**. Format v57–v75 (enum types, domains, array typmods, `bpchar`, wide decimal slots, virtual generated columns, materialized views, GIN/GiST follow-ons, `time`, the host-type directory, the GIN category byte and Boolean bits) and the layout-classes host-type framework (steps 0–9: built-in scalars as preloaded host types, `inet`/`cidr` with GiST `inet_ops`, the layouts example extension, `# load-extension:`, layout-class widening, storable `jsonpath`) are implemented. SQL additions include ON CONFLICT expression elements and several arbiters, recursive-CTE set-operation terms, DISTINCT ON pushdown, the flat IN-list node, the backward index walk, PK `index_fetch` pricing, initplans on first use, constant folding of every clause, transaction-stable clocks, common-type literal adaptation, host/built-in array unification and flat `ARRAY[…]` elements unified by COALESCE's rule. The host surface adds change notifications and page-service protocol v2 (table sets, commit notices, sequence `schema_changed`), and the simulator adds `revoke`, `verify_live` and the commit-event oracle. Error fields follow error-fields.md through the dependent-object walk, input-syntax Details, CAST/collation positions and the §11.8 join-alias hint walk.
+
+### Earlier refresh (2026-12-01)
 
 The current semantic target is **`637bd3e7a701fcc4f571cc24b39ac6198af14d36`**, superseding the
 2026-11-13 target `32feb48fd961598c2d7e60f0de284ba619a74ab0` and the original November 5

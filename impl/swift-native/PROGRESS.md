@@ -1,5 +1,56 @@
 # Swift experiment progress
 
+## Authorized v75 refresh (2026-12-08)
+
+Target: `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f` (master through `756a8a587`, flat `ARRAY[…]`
+elements unified by COALESCE's rule). The mechanical snapshot contains 922 SQL files, 144
+database fixtures, 26 saved regressions, 22 generated profiles and 34 process scenarios (input
+fingerprint `886a289cc036857c73d1b223c6955ca76f0a0d02b23dfb6b33f23c58b9de85b4`). The previous
+semantic refresh was v56 at `637bd3e7a`.
+
+The format and SQL surface landed in the earlier commits of this refresh (the host-type framework
+is `6387bf400`; the flat ARRAY rule and the 6788ec9b6 repin are `fd58b4f03` and `305014919`). The
+generated simulation sweep against Go, Rust and TS then found, and these commits fixed:
+
+- `064723430` — a key-only complete-PK point lookup omitted the `index_fetch` charge past a
+  one-leaf table (cost.md §3; the corpus pins only one-leaf lookups); a cast to a domain did not
+  charge its own `operator_eval` (domain.md §3); `bpchar`, enum and varbytes host values measured
+  0 payload bytes (memory.md §3), undercharging `ARRAY[…]` growth; SET-clause host casts and a
+  text → host(n) typmod cast charged differently from the supported cores; ANALYZE skipped enum
+  columns and collected virtual generated columns; the catalog validator's GIN term eligibility
+  disagreed with the writer's for `enum[]`; an aggregate's direct-argument subqueries were folded
+  late (disk-mode `fold_clauses`).
+- `94540e758` — large-values.md §15.2: a written single root leaf is re-read from its page, a table
+  rewrite keeps unchanged stored cells, and a root leaf is faulted at open and stays in the tree
+  (Go's `readSkeleton`), so a page client's read after a revoke reaches no pool.
+- `c83c4e7a1` — the owner serves a `read_pages` a read pin covers before reporting a revocation;
+  the simulated network no longer counts `read_pages`/`pages` frames toward an armed disconnect;
+  the commit oracle resolves a lost acknowledgement past a maintenance commit; simulated
+  processes register the `inet` and layouts extensions and open storage in their host scope.
+- `ebb62ac36` — tooling: the process actor's BACKUP form names, integrity CLI counts (37 pairs, 76
+  frozen runs), Go service peers built with `-tags jedtooling`, the benchmark adapter (228
+  workloads, `--check-adapter` only; no benchmark run).
+- `55f7a916c` — release builds of the test target pass `-enable-testing`, so every gate runs in
+  release (`--configuration release`); all of this refresh's evidence is release-built.
+- `83d3fb488` — hash, merge and n-way join keys encode at the use class's key width (a host
+  integer key wraps to its class width, as Go's does); a host target with a typmod applies
+  `typmod_apply` to a literal at run time; bare host integer columns key the columnar lane.
+- `804d15993`, `8966b3159` — the query-memory matrix against the frozen Go/Rust/TS points:
+  ALTER does not carry a former key column; a NULL virtual-column check scans without a rewrite;
+  array literals into typmod'd array targets; initplans folded in CTE bodies and writable-CTE
+  mutations held for the statement and nested WITHs not folded (cost.md §3); adopted
+  set-operation literals measured by their text (memory.md §5.2); the buffered ordered lane's
+  retention; DISTINCT ON over a generalized bound buffering scan output.
+
+Residual, unported or blocked: the upsert and table-rewrite paths resolve a kept chain eagerly
+(unmetered) where Go defers it — page numbers, bytes and cost agree. `spec/fileformat/verify.rb`
+rejects 23 generated images (9 "a non-spillable type was stored external", 6 `key not found:
+"flag"`, 5 statistics term-eligibility mismatches, 3 checker exits with no message) that Go's byte-identical images fail the same way: a spec checker gap
+that keeps `swift-native:sim:sweep` red. The encrypted process scenario names backup forms
+`pages` and `compact`, which the spec does not define; the Swift actor follows the supported
+actors (anything but `page_identical` is compacted).
+
+
 ## Authorized v56 refresh (2026-12-01)
 
 Target: `637bd3e7a701fcc4f571cc24b39ac6198af14d36` (master through `5529f4deb`, the within-bucket

@@ -1,28 +1,29 @@
 # Native Swift core experiment
 
-Approved 2026-11-05; explicitly refreshed 2026-12-01 to supported-core revision
-`637bd3e7a701fcc4f571cc24b39ac6198af14d36`. The pinned inventory now contains 782 SQL
-files, 123 database fixtures and 20 saved simulation regressions, including the
-v54 exception regions, v55 generated columns and the v56 catalog tree. [VERIFICATION.md](../../impl/swift-native/VERIFICATION.md)
+Approved 2026-11-05; explicitly refreshed 2026-12-08 to supported-core revision
+`6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`. The pinned inventory contains 922 SQL
+files, 144 database fixtures, 26 saved simulation regressions, 22 generated profiles and
+34 process scenarios at format v75. [VERIFICATION.md](../../impl/swift-native/VERIFICATION.md)
 records current Linux evidence and its limits. Older implementation checkpoints and
 [BENCHMARKS.md](../../impl/swift-native/BENCHMARKS.md) retain their original actors;
 the refresh does not claim their measured performance.
 
-The explicitly requested 2026-12-01 Swift refresh targets
-`637bd3e7a701fcc4f571cc24b39ac6198af14d36` (v56, 782 SQL files, 123 byte fixtures).
-It implements format v54 (leaf region kind 6), v55 (stored generated columns) and v56
-(the copy-on-write catalog tree, with its second deferral step, migration-page rule,
-relaxed/page-client put and entry-based repair exemption), plan-time constant folding,
-`type(p[, s]) '…'` literals, numeric `generate_series`, one-expression GROUP BY terms, the
-`index_fetch` cost unit,
-operand-decided `exp`/`sinh`/`cosh`, the statistics hash finalizer, expression keys and
-HAVING on the columnar aggregate lane, within-bucket histogram interpolation (statistics.md
-§6.2), the every-clause uncorrelated-subquery fold, an aggregate BETWEEN subject as two aggregate
-occurrences (grammar.md §21), and the encryption-review fixes. Its Linux evidence (native
-suite, the whole SQL corpus in memory/auto and disk modes, the four-core file interchange,
-encrypted SQL and query-memory matrices, and the generated simulation sweep against Go) is in
-`impl/swift-native/VERIFICATION.md`; earlier verification and historical benchmarks apply only
-to their recorded actors. Swift remains opt-in and experimental.
+The 2026-12-08 refresh implements format v57–v75 (enum types, domains, array typmods,
+`bpchar`, wide decimal slots, virtual generated columns, materialized views, the GIN and GiST
+follow-ons, `time`, the host-type directory, the GIN category byte, Boolean bits and storable
+`jsonpath`) and the layout-classes host-type framework: built-in scalars as preloaded host
+types, `inet`/`cidr` with GiST `inet_ops`, the layouts example extension, `# load-extension:`,
+layout-class widening, host/built-in array unification and flat `ARRAY[…]` elements unified by
+COALESCE's rule. SQL additions include ON CONFLICT expression elements and several arbiters,
+recursive-CTE set-operation terms, DISTINCT ON pushdown, the flat IN-list node, the backward
+index walk, PK `index_fetch` pricing, initplans on first use, constant folding of every clause,
+transaction-stable clocks and common-type literal adaptation. The host surface adds change
+notifications and page-service protocol v2, and the simulator adds `revoke`, `verify_live`
+and the commit-event oracle. Error fields follow error-fields.md. The large-value rules of
+large-values.md §15.2 (upsert, table rewrite and root-leaf chain keeping) are ported; the
+upsert and rewrite still read a kept chain eagerly where Go defers it (no observable: page
+numbers, bytes and cost agree). The earlier 2026-12-01 refresh (`637bd3e7a`, v56, 782 SQL
+files) is recorded in VERIFICATION.md. Swift remains opt-in and experimental.
 
 The language-neutral specification and shared corpus define behavior. Existing cores
 provide implementation patterns, never authority over the spec. Ruby's frozen surface
