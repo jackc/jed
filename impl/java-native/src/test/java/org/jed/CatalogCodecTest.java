@@ -11,7 +11,7 @@ public final class CatalogCodecTest {
         List<String> names = List.of("unparsable_definitions", "statistics_table", "statistics_terms_table", "statistics_decimal_table", "hostfunc_index_table", "hostfunc_check_table", "gist_exclude_table", "exclude_followon_table", "gist_range_table", "gist_scalar_table", "fk_table", "collation_table", "collation_pk_table", "collation_array_table", "timezone_index_table", "gin_array_table", "gin_float_table", "gin_uuid_table", "gin_text_table", "gin_interval_table", "gin_decimal_bytea_table", "gin_jsonb_table", "gin_multi_table", "index_table", "unique_table", "expr_index_table", "partial_index_table", "ordered_index_table", "identity_table", "sequence_table", "serial_table", "view_table", "view_options_table", "check_table", "default_table", "default_expr_table", "pk_table", "nopk_table", "one_table_empty", "bool_table", "bool_pk_table",
             "text_table", "text_pk_table", "bytea_table", "bytea_pk_table", "decimal_table", "decimal_pk_table", "decimal_fixed_table",
             "float32_table", "float32_pk_table", "float64_table", "float64_pk_table", "composite_pk_table", "varchar_table", "uuid_table", "date_table", "timestamp_table", "timestamptz_table", "interval_table", "interval_pk_table", "array_table", "array_pk_table",
-            "composite_type_table", "composite_key_table", "array_composite_table", "composite_array_field_table", "nested_composite_table", "temporal_typmod_table", "json_table", "jsonb_table", "range_table", "range_pk_table", "composite_range_field_table");
+            "composite_type_table", "composite_key_table", "array_composite_table", "composite_array_field_table", "nested_composite_table", "temporal_typmod_table", "json_table", "jsonb_table", "jsonpath_table", "compact_leaf_table", "range_table", "range_pk_table", "composite_range_field_table");
         for (String name : names) {
             try (var store = FileBlockStore.open(fixtures.resolve(name + ".jed"), false)) {
                 var selected = PlaintextRecovery.recover(store);
@@ -66,7 +66,7 @@ public final class CatalogCodecTest {
             PersistentTree.Entry entry;
             while ((entry = cursor.next()) != null) {
                 var row = Encoding.row(entry, table.types());
-                for (int i = 0; i < index.keys().size(); i++) for (byte[] term : GinIndex.terms(row.get(index.keys().get(i).column()))) {
+                for (int i = 0; i < index.keys().size(); i++) for (byte[] term : GinIndex.postings(row.get(index.keys().get(i).column()))) {
                     if (index.keys().size() > 1) { byte[] tagged = new byte[term.length + 1]; tagged[0] = (byte)i; System.arraycopy(term, 0, tagged, 1, term.length); term = tagged; }
                     postings.computeIfAbsent(term, ignored -> new java.util.ArrayList<>()).add(entry.key());
                 }

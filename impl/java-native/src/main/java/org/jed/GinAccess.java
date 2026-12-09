@@ -122,11 +122,13 @@ final class GinAccess {
                 return result;
             }
             if(bound.terms().isEmpty())return result;
-            if(bound.any() || bound.terms().size()==1) {
-                for(byte[]term:bound.terms()){charge(meter,tree.rangePageCount(term,true,Indexes.after(term),false),Costs.PAGE_READ);read(tree,term,result,meter);}return result;
+            // v64: an array_ops term is stored behind its category byte.
+            List<byte[]>prefixes=bound.terms().stream().map(term->GinIndex.postingPrefix(bound.index(),term)).toList();
+            if(bound.any() || prefixes.size()==1) {
+                for(byte[]term:prefixes){charge(meter,tree.rangePageCount(term,true,Indexes.after(term),false),Costs.PAGE_READ);read(tree,term,result,meter);}return result;
             }
             int height=tree.height();List<Term>terms=new ArrayList<>();
-            for(byte[]term:bound.terms()) {
+            for(byte[]term:prefixes) {
                 long span=tree.rangePageCount(term,true,Indexes.after(term),false),records=Long.MAX_VALUE,bytes=Long.MAX_VALUE;boolean peeked=span==height;
                 if(peeked){charge(meter,span,Costs.PAGE_READ);records=0;bytes=0;try(var cursor=tree.cursor(term,true,Indexes.after(term),false)){PersistentTree.Entry entry;while((entry=cursor.next())!=null){records++;bytes+=entry.key().length;}}}
                 terms.add(new Term(term,span,records,bytes,peeked));

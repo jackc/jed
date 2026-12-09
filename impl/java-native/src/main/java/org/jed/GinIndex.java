@@ -54,6 +54,31 @@ final class GinIndex {
         else for(SqlValue element:value.asArray().elements())if(!element.isNull())terms.add(elementTerm(element));
         return List.copyOf(terms);
     }
+    /** v64 array_ops category bytes (PostgreSQL's GinNullCategory): an element term, and the empty item. */
+    static final byte CATEGORY_ELEMENT = 0, EMPTY_ITEM = 2;
+    /**
+     * The posting prefixes a row derives from one indexed value (gin.md §4, format v64): an array's element
+     * terms each behind category 0x00, plus the empty item 0x02 alone for an array with no element; a jsonb
+     * term is its flagged term. {@link #terms} stays the bare opclass term that ANALYZE counts.
+     */
+    static List<byte[]> postings(SqlValue value) {
+        if (value.isNull() || value.type().kind() == SqlType.Kind.JSONB) return terms(value);
+        List<byte[]> out = new ArrayList<>();
+        for (byte[] term : terms(value)) out.add(element(term));
+        if (value.asArray().elements().isEmpty()) out.add(new byte[] {EMPTY_ITEM});
+        return out;
+    }
+    private static byte[] element(byte[] term) {
+        byte[] out = new byte[term.length + 1]; out[0] = CATEGORY_ELEMENT; System.arraycopy(term, 0, out, 1, term.length); return out;
+    }
+    /** A query's bound term (column tag ‖ bare term) as the posting prefix stored in the index tree. */
+    static byte[] postingPrefix(Engine.Index index, byte[] term) {
+        boolean tagged = index.keys().size() > 1;
+        SqlType type = index.keys().get(tagged ? term[0] & 255 : 0).type();
+        if (type.kind() != SqlType.Kind.ARRAY) return term;
+        if (!tagged) return element(term);
+        byte[] out = new byte[term.length + 1]; out[0] = term[0]; out[1] = CATEGORY_ELEMENT; System.arraycopy(term, 1, out, 2, term.length - 1); return out;
+    }
     static byte[] elementTerm(SqlValue value) {
         return switch(value.type().kind()) {
             case TEXT -> escaped(cut(SqlText.encode(value.asText())));
@@ -93,7 +118,7 @@ final class GinIndex {
             return meter.unmetered(()->{
                 if(base.predicate!=null){SqlValue accepted=base.predicate.run(meter);if(accepted.isNull()||!accepted.asBoolean())return List.of();}
                 List<byte[]>result=new ArrayList<>();
-                for(int i=0;i<index.keys().size();i++)for(byte[]term:GinIndex.terms(row.get(index.keys().get(i).column()))) {
+                for(int i=0;i<index.keys().size();i++)for(byte[]term:GinIndex.postings(row.get(index.keys().get(i).column()))) {
                     if(index.keys().size()==1)result.add(term);else{byte[]tagged=new byte[term.length+1];tagged[0]=(byte)i;System.arraycopy(term,0,tagged,1,term.length);result.add(tagged);}
                 }
                 return result;

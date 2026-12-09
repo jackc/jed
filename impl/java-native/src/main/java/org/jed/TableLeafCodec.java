@@ -169,8 +169,8 @@ final class TableLeafCodec implements LeafCodec {
                     Encoding.Sink body = new Encoding.Sink();
                     if (type.kind() == SqlType.Kind.DECIMAL) {
                         Decimal decimal = value.asDecimal().constrain(type.precision(), type.scale());
-                        long unscaled = Long.parseLong((decimal.negative() ? "-" : "") + decimal.coefficientDigits());
-                        body.signed(unscaled, width);
+                        java.math.BigInteger unscaled = new java.math.BigInteger((decimal.negative() ? "-" : "") + decimal.coefficientDigits());
+                        body.raw(slot(unscaled, width));
                     } else Encoding.body(body, value);
                     cells[i] = body.bytes();
                 } else if (shortText(type)) {
@@ -179,7 +179,7 @@ final class TableLeafCodec implements LeafCodec {
                     System.arraycopy(content, 0, cells[i], 1, content.length);
                 } else cells[i] = Encoding.value(value);
             }
-            regions.add(width > 0 ? fixedRegion(type, cells, width, sizing) : variableRegion(type, cells, sizing));
+            regions.add(width > 0 ? boolClass(type) && count >= 2 ? bitRegion(cells, sizing) : fixedRegion(type, cells, width, sizing) : variableRegion(type, cells, sizing));
         }
         int offset = headSize + 2 * (types.size() + 1);
         for (Region region : regions) { if (!sizing) head.u16(offset); offset += region.size(); }
@@ -203,10 +203,7 @@ final class TableLeafCodec implements LeafCodec {
                 any = true;
             }
         }
-        boolean offsettable = switch (type.kind()) {
-            case I16, I32, I64, DATE, TIMESTAMP, TIMESTAMPTZ, DECIMAL -> true;
-            default -> false;
-        };
+        boolean offsettable = offsettable(type, width);
         long delta = largest - smallest;
         int offsetWidth = delta == 0 ? 0 : Long.compareUnsigned(delta, 255) <= 0 ? 1 : Long.compareUnsigned(delta, 65535) <= 0 ? 2 : Long.compareUnsigned(delta, 0xffffffffL) <= 0 ? 4 : 8;
         boolean compressed = offsettable && offsetWidth < width && (long) count * (width - offsetWidth) > width + 1;
@@ -236,6 +233,45 @@ final class TableLeafCodec implements LeafCodec {
             for (byte[] cell : cells) out.unsigned(cell == null ? 0 : new Encoding.Reader(cell).unsigned(width) - smallest, offsetWidth);
         } else for (byte[] cell : cells) out.raw(cell == null ? new byte[width] : cell);
         return Region.encoded(out.bytes());
+    }
+
+    /** A stored column of layout class bool (format.md *Leaf node*, kind 7). */
+    private static boolean boolClass(SqlType type) { return type.kind() == SqlType.Kind.BOOLEAN; }
+    /** Base plus offsets (kinds 1 and 6): integer-like slots of 2, 4 or 8 bytes, never v61's 16-byte decimal slot. */
+    private static boolean offsettable(SqlType type, int width) {
+        return width <= 8 && switch (type.kind()) { case I16, I32, I64, DATE, TIMESTAMP, TIMESTAMPTZ, DECIMAL -> true; default -> false; };
+    }
+    /** A decimal slot: the unscaled integer's two's-complement body at {@code width} bytes, sign bit flipped. */
+    private static byte[] slot(java.math.BigInteger unscaled, int width) {
+        byte[] raw = unscaled.toByteArray(), out = new byte[width];
+        if (raw.length > width) throw new IllegalArgumentException("decimal slot overflow");
+        java.util.Arrays.fill(out, 0, width - raw.length, (byte) (unscaled.signum() < 0 ? 0xFF : 0));
+        System.arraycopy(raw, 0, out, width - raw.length, raw.length);
+        out[0] ^= (byte) 0x80;
+        return out;
+    }
+    private static java.math.BigInteger unscaled(byte[] slot) {
+        byte[] raw = slot.clone(); raw[0] ^= (byte) 0x80;
+        return new java.math.BigInteger(raw);
+    }
+    /** An array element of an integer layout class takes the packed element region (kind 4; temporal since v68). */
+    private static boolean integerClass(SqlType type) {
+        return switch (type.kind()) { case I16, I32, I64, DATE, TIMESTAMP, TIMESTAMPTZ -> true; default -> false; };
+    }
+
+    /**
+     * v72 kind 7: the null bitmap, then one value bit per record (set = true), MSB-first. Its saving
+     * N − ceil(N/8) depends on N alone, so every bool-class column of a leaf of two or more records takes it.
+     */
+    private static Region bitRegion(byte[][] cells, boolean sizing) {
+        int count = cells.length, bytes = (count + 7) / 8;
+        if (sizing) return Region.measured(1 + 2 * bytes);
+        byte[] out = new byte[1 + 2 * bytes]; out[0] = 7;
+        for (int i = 0; i < count; i++) {
+            if (cells[i] == null) out[1 + i / 8] |= (byte) (128 >>> (i % 8));
+            else if (cells[i][0] != 0) out[1 + bytes + i / 8] |= (byte) (128 >>> (i % 8));
+        }
+        return Region.encoded(out);
     }
 
     private record Exceptions(long base, int offsetWidth, int[] rows) { }
@@ -286,7 +322,7 @@ final class TableLeafCodec implements LeafCodec {
     private static Region variableRegion(SqlType type, byte[][] cells, boolean sizing) {
         int plainSize = 1 + 2 * cells.length;
         for (byte[] cell : cells) if (cell != null) plainSize += cell.length;
-        if (type.kind() == SqlType.Kind.ARRAY && type.element().isInteger()) {
+        if (type.kind() == SqlType.Kind.ARRAY && integerClass(type.element())) {
             Region packed = packedArrays(type.element(), cells, sizing);
             if (packed != null && packed.size() < plainSize) return packed;
             return plainRegion(cells, plainSize, sizing);
@@ -414,8 +450,22 @@ final class TableLeafCodec implements LeafCodec {
     private void decodeRegion(byte[] region, SqlType type, StoredRow.Cell[][] rows, int column) {
         Encoding.Reader in = new Encoding.Reader(region);
         int kind = in.u8(), count = rows.length, width = Encoding.fixedWidth(type);
+        if (kind == 7) {
+            if (!boolClass(type)) throw Encoding.corrupt("bit region on a column that is not of class bool");
+            int bytes = (count + 7) / 8;
+            if (region.length != 1 + 2 * bytes) throw Encoding.corrupt("invalid bit region extent");
+            byte[] nulls = in.raw(bytes), values = in.raw(bytes);
+            for (int i = 0; i < bytes * 8; i++) {
+                boolean set = (values[i / 8] & (128 >>> (i % 8))) != 0;
+                if (i >= count) { if (set) throw Encoding.corrupt("a set value bit in the bit region's padding"); continue; }
+                boolean isNull = (nulls[i / 8] & (128 >>> (i % 8))) != 0;
+                if (isNull && set) throw Encoding.corrupt("a set value bit under a NULL");
+                rows[i][column] = StoredRow.Cell.plain(isNull ? SqlValue.nullValue(type) : SqlValue.ofBoolean(set));
+            }
+            in.end(); return;
+        }
         if (width != 0) {
-            boolean offsettable = switch (type.kind()) { case I16, I32, I64, DATE, TIMESTAMP, TIMESTAMPTZ, DECIMAL -> true; default -> false; };
+            boolean offsettable = offsettable(type, width);
             if (kind != 0 && !((kind == 1 || kind == 6) && offsettable)) throw Encoding.corrupt("invalid fixed region kind");
             byte[] bitmap = in.raw((count + 7) / 8);
             long base = kind != 0 ? in.unsigned(width) : 0;
@@ -445,11 +495,11 @@ final class TableLeafCodec implements LeafCodec {
                 }
                 if ((bitmap[i / 8] & (128 >>> (i % 8))) != 0) rows[i][column] = StoredRow.Cell.plain(SqlValue.nullValue(type));
                 else if (type.kind() == SqlType.Kind.DECIMAL) {
-                    long coefficient = new Encoding.Reader(body).signed(width);
-                    rows[i][column] = StoredRow.Cell.plain(SqlValue.ofDecimal(Decimal.parse(Long.toString(coefficient) + "e-" + type.scale())));
+                    java.math.BigInteger coefficient = unscaled(body);
+                    rows[i][column] = StoredRow.Cell.plain(SqlValue.ofDecimal(Decimal.parse(coefficient.toString() + "e-" + type.scale())));
                 } else rows[i][column] = StoredRow.Cell.plain(Encoding.readBody(new Encoding.Reader(body), type));
             }
-        } else if (kind == 4 && type.kind() == SqlType.Kind.ARRAY && type.element().isInteger()) {
+        } else if (kind == 4 && type.kind() == SqlType.Kind.ARRAY && integerClass(type.element())) {
             byte[] counts = in.raw(count); int elementWidth = Encoding.fixedWidth(type.element());
             long base = in.unsigned(elementWidth); int bits = in.u8();
             if (bits > elementWidth * 8) throw Encoding.corrupt("invalid packed array bit width");

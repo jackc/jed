@@ -257,7 +257,7 @@ final class Encoding {
             case I32, F32, DATE -> 4;
             case I64, F64, TIMESTAMP, TIMESTAMPTZ -> 8;
             case UUID, INTERVAL -> 16;
-            case DECIMAL -> type.precision() < 0 || type.precision() > 18 ? 0 : type.precision() <= 4 ? 2 : type.precision() <= 9 ? 4 : 8;
+            case DECIMAL -> type.precision() < 0 || type.precision() > 38 ? 0 : type.precision() <= 4 ? 2 : type.precision() <= 9 ? 4 : type.precision() <= 18 ? 8 : 16;
             default -> 0;
         };
     }
