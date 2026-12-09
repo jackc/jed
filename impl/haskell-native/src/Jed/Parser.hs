@@ -1133,8 +1133,9 @@ create = do
         then createTable temporary
         else do
           when temporary $ syntax "expected TABLE after TEMP"
-          s <- take' "sequence"
-          if s
+          dom <- take' "domain"
+          s <- if dom then pure False else take' "sequence"
+          if dom then createDomain else if s
             then do
               ine <- ifNotExists
               n <- qualifiedName
@@ -1565,11 +1566,114 @@ referenceAction = do
               nl <- take' "null"
               if nl then pure "set_null" else expect "default" >> pure "set_default"
 
+-- | CREATE DOMAIN name [AS] base [COLLATE c] [DEFAULT e] [[CONSTRAINT n] NOT NULL | NULL | CHECK (e)]…
+createDomain :: P Statement
+createDomain = do
+  n <- qualifiedName
+  _ <- take' "as"
+  ty <- typeName
+  let loop colls cons = do
+        t <- peek
+        if
+          | tokIs "collate" t -> advance >> identifier >>= \c -> loop (colls ++ [Just c]) cons
+          | tokIs "default" t -> do
+              _ <- advance
+              e <- storedExpression
+              loop colls (cons ++ [(emptyConstraint "default") {conExpr = Just e}])
+          | tokIs "constraint" t -> do
+              _ <- advance
+              cn <- identifier
+              c <- one
+              loop colls (cons ++ [c {conName = Just cn}])
+          | tokIs "not" t || tokIs "null" t || tokIs "check" t -> one >>= \c -> loop colls (cons ++ [c])
+          | otherwise -> pure (colls, cons)
+      one = do
+        t <- peek
+        if
+          | tokIs "not" t -> advance >> expect "null" >> pure (emptyConstraint "not_null")
+          | tokIs "null" t -> advance >> pure (emptyConstraint "null")
+          | tokIs "check" t -> do
+              _ <- advance
+              expect "("
+              e <- storedExpression
+              expect ")"
+              nv <- isAny ["not"]
+              when nv $ do
+                v <- ahead 1 "valid"
+                when v $ syntax "syntax error at or near \"VALID\""
+              pure (emptyConstraint "check") {conExpr = Just e}
+          | otherwise -> syntax ("syntax error at or near \"" ++ tText t ++ "\"")
+  (colls, cons) <- loop [] []
+  pure (SCreateDomain n ty colls cons)
+
+-- | ALTER DOMAIN name action (domain.md §5).
+alterDomain :: P Statement
+alterDomain = do
+  n <- qualifiedName
+  t <- peek
+  act <-
+    if
+      | tokIs "add" t -> do
+          _ <- advance
+          cn <- do
+            c <- take' "constraint"
+            if c then Just <$> identifier else pure Nothing
+          k <- peek
+          if
+            | tokIs "check" k -> do
+                _ <- advance
+                expect "("
+                e <- storedExpression
+                expect ")"
+                nv <- notValid
+                pure (DaAddCheck cn e nv)
+            | tokIs "not" k -> advance >> expect "null" >> notValid >>= \nv -> pure (DaAddNotNull cn nv)
+            | otherwise -> syntax ("syntax error at or near \"" ++ tText k ++ "\"")
+      | tokIs "validate" t -> advance >> expect "constraint" >> DaValidate <$> identifier
+      | tokIs "drop" t -> do
+          _ <- advance
+          k <- peek
+          if
+            | tokIs "constraint" k -> do
+                _ <- advance
+                ie <- ifExists
+                cn <- identifier
+                c <- take' "cascade"
+                unless c (() <$ take' "restrict")
+                pure (DaDropConstraint ie cn)
+            | tokIs "default" k -> advance >> pure DaDropDefault
+            | tokIs "not" k -> advance >> expect "null" >> pure DaDropNotNull
+            | otherwise -> failP (featureNotSupported "this ALTER DOMAIN form is not supported")
+      | tokIs "set" t -> do
+          _ <- advance
+          k <- peek
+          if
+            | tokIs "default" k -> advance >> DaSetDefault <$> storedExpression
+            | tokIs "not" k -> advance >> expect "null" >> pure DaSetNotNull
+            | otherwise -> failP (featureNotSupported "this ALTER DOMAIN form is not supported")
+      | tokIs "rename" t -> do
+          _ <- advance
+          c <- take' "constraint"
+          if c
+            then do
+              a <- identifier
+              expect "to"
+              DaRenameConstraint a <$> identifier
+            else expect "to" >> DaRename <$> identifier
+      | otherwise -> failP (featureNotSupported "this ALTER DOMAIN form is not supported")
+  pure (SAlterDomain n act)
+  where
+    notValid = do
+      nv <- take' "not"
+      when nv (expect "valid")
+      pure nv
+
 drop' :: P Statement
 drop' = do
   t <- peek
   kind <-
     if
+      | tokIs "domain" t -> advance >> pure "domain"
       | tokIs "sequence" t -> advance >> pure "sequence"
       | tokIs "type" t -> advance >> pure "type"
       | tokIs "table" t -> advance >> pure "table"
@@ -1583,6 +1687,7 @@ drop' = do
   pure $ case kind of
     "sequence" -> SDropSequence ns ie cascade
     "type" -> SDropType ns ie cascade
+    "domain" -> SDropDomain ns ie cascade
     "table" -> SDropTable ns ie cascade
     "view" -> SDropView ns ie cascade
     _ -> SDropIndex ns ie cascade
@@ -1915,7 +2020,8 @@ createIndex unique = do
 alter :: P Statement
 alter = do
   ty <- take' "type"
-  if ty then alterType else alter'
+  dm <- if ty then pure False else take' "domain"
+  if ty then alterType else if dm then alterDomain else alter'
 
 -- | ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'new' [BEFORE | AFTER 'existing'] (enum.md §1.1); every
 -- other ALTER TYPE form is 0A000.

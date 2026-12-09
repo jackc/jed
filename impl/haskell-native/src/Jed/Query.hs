@@ -24,6 +24,8 @@ module Jed.Query
   , storageKey
   , resolveAssignment
   , resolveAssignmentFolded
+  , compileDomainCheck
+  , domainPlanAt
   , tableRowValues
   , defaultText
   , aggregateNames
@@ -68,7 +70,7 @@ import Jed.Payload
 import Jed.Resolve
 import Jed.Estimate (ENode (..), Est (..), Units (..), Sel (..), noUnits, leafNode, estCost, literalValueOf, opNodes, satAddE, satPowE, estSel, addUnits, defaultDistinctValues, windowRows)
 import Jed.Physical
-import Jed.Parser (nestingOf)
+import Jed.Parser (nestingOf, parseExpression)
 import Jed.Access (Candidate (..), Bound (..))
 import Jed.JsonFns (jsonBinary, jsonCall, jsonResolvedOp, Raw (..), rawParse, rawText, jsonImage, jsonbImage, jsonbKeyText)
 import Jed.JsonCore (canonicalJson)
@@ -776,7 +778,61 @@ baseHooks ctx h =
     , hkNamedType = \n -> case M.lookup n (snTypes (qcSnapshot ctx)) of
         Just t -> recordDep ctx 3 n >> pure (Just t)
         Nothing -> pure Nothing
+    , hkDomainPlan = domainPlanAt ctx 0
     }
+
+-- | A declaration-site type's domain check plan (domain.md §3), built from the statement's
+-- catalog. Compiling a check that itself casts to a domain nests one level; 32 is the bound.
+domainPlanAt :: QCtx -> Int -> SqlType -> IO (Maybe (Meter -> Value -> IO ()))
+domainPlanAt ctx depth t0
+  | not (hasDomain t0) = pure Nothing
+  | otherwise = Just <$> build t0
+  where
+    types = snTypes (fromMaybe (qcSnapshot ctx) (qcCatalogBase ctx))
+    noop _ _ = pure ()
+    build ty = case tDomain ty of
+      Just d -> direct d ty
+      Nothing -> structural ty
+    structural ty
+      | tKind ty == KArray, Just et <- tElement ty, hasDomain et = do
+          f <- build et
+          pure $ \m v -> unless (isNull v) $ mapM_ (f m) (arrElems (arrOf v))
+      | tKind ty == KComposite, any (hasDomain . fieldType) (tFields ty) = do
+          fs <- forM (tFields ty) $ \fl -> if hasDomain (fieldType fl) then Just <$> build (fieldType fl) else pure Nothing
+          pure $ \m v -> unless (isNull v) $ case vDatum v of
+            DRow xs -> forM_ (zip fs xs) $ \(mf, x) -> maybe (pure ()) (\f -> f m x) mf
+            _ -> pure ()
+      | otherwise = pure noop
+    chainOf d = case M.lookup d types >>= tDomainDef of
+      Just def -> (d, def) : maybe [] chainOf (tDomain (ddBase def))
+      Nothing -> []
+    direct d ty = do
+      let chain = chainOf d
+          notNull = any (isJust . ddNotNull . snd) chain
+          base = stripDomain ty
+      inner <- structural ty {tDomain = Nothing}
+      checks <- fmap concat . forM (reverse chain) $ \(_, def) ->
+        forM (sortOn (\(n, _, _) -> n) (ddChecks def)) $ \(cn, txt, _) -> do
+          run <- compileDomainCheck ctx depth base txt
+          pure (cn, run)
+      pure $ \m v -> do
+        inner m v
+        when (notNull && isNull v) $ throwIO (sqlError "23502" ("domain " ++ d ++ " does not allow null values"))
+        forM_ checks $ \(cn, run) -> do
+          ok <- run m v
+          when (not (isNull ok) && not (boolOf ok)) $
+            throwIO (sqlError "23514" ("value for domain " ++ d ++ " violates check constraint \"" ++ cn ++ "\""))
+
+-- | One domain CHECK expression compiled with VALUE bound to the checked value.
+compileDomainCheck :: QCtx -> Int -> SqlType -> String -> IO (Meter -> Value -> IO Value)
+compileDomainCheck ctx depth base txt = do
+  when (depth >= 32) $ throwIO (sqlError "54001" "domain check plans nest more than 32 levels deep")
+  e <- either throwIO pure (parseExpression txt)
+  frame <- newFrame
+  let hooks = (queryHooks ctx) {hkDomainPlan = domainPlanAt ctx (depth + 1)}
+  r <- newResolver [] [binding [] "value" base] frame Nothing hooks (Just (qcMeter ctx))
+  ex <- resolve r e (Just tBool)
+  pure $ \m v -> setFrame frame [v] >> exRun ex m
 
 -- | ROW(...) / (a, b): an anonymous record, or the named composite its context supplies.
 rowConstructor :: Resolver -> [Expr] -> Maybe SqlType -> Bool -> IO Expression

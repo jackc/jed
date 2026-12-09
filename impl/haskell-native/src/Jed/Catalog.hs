@@ -274,7 +274,7 @@ lookupTable s n = M.lookup n (snTables s)
 
 tableBindings :: Table -> Maybe Name -> [Binding]
 tableBindings t alias =
-  [ (binding [maybe (displayName (tblName t)) id alias] (colName c) (colType c))
+  [ (binding [maybe (displayName (tblName t)) id alias] (colName c) (stripDomain (colType c)))
       { bColl = if collatable (colType c) then collImplicit (Just (colCollation c)) else collNone
       , bWholeName = colName c
       , bWholeNotNull = colNotNull c

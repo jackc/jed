@@ -81,6 +81,9 @@ isDdl = \case
   SDropSequence {} -> True
   SCreateType {} -> True
   SCreateEnum {} -> True
+  SCreateDomain {} -> True
+  SAlterDomain {} -> True
+  SDropDomain {} -> True
   SAlterTypeAddValue {} -> True
   SDropType {} -> True
   SCreateIndex {} -> True

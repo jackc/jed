@@ -19,9 +19,9 @@ import Data.IORef
 import qualified Data.IntSet as IS
 import Data.Int (Int64)
 import Data.Bits (complement, (.&.), (.|.))
-import Data.List (find, intercalate, isPrefixOf, nub, sortBy, sortOn)
+import Data.List (zip3, find, intercalate, isPrefixOf, nub, sortBy, sortOn)
 import qualified Data.Map.Strict as M
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (maybeToList, catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Jed.Ast
 import Jed.AstUtil
 import Jed.Casts
@@ -168,6 +168,10 @@ executeStatement pages committed tx hooksFor meter stmt args = case stmt of
       SCreateEnum qn _ | Just _ <- attachedOf base qn -> throwIO (featureNotSupported "a type in an attached database is not supported")
       SCreateEnum qn labels -> (,) noRows <$> createEnum base (last qn) labels
       SAlterTypeAddValue qn ine new pos -> (,) noRows <$> addEnumValue base (last qn) ine new pos
+      SCreateDomain qn _ _ _ | Just _ <- attachedOf base qn -> throwIO (featureNotSupported "a type in an attached database is not supported")
+      SCreateDomain qn tn colls cons -> (,) noRows <$> createDomain ctx {qcSnapshot = base} base (last qn) tn colls cons
+      SAlterDomain qn act -> (,) noRows <$> alterDomain ctx {qcSnapshot = base} base (last qn) act
+      SDropDomain names ifExists cascade -> (,) noRows <$> dropDomains base (map last names) ifExists cascade
       SDropType names ifExists cascade -> (,) noRows <$> dropTypes base (map last names) ifExists cascade
       SDropIndex names ifExists cascade -> foldScoped ctx names $ \sn qns -> dropIndexes sn qns ifExists cascade
       SAnalyze qn0 cols -> scoped ctx qn0 $ \c sn qn -> analyzeTable c sn qn cols
@@ -336,6 +340,9 @@ writes = \case
   SCreateType {} -> True
   SCreateEnum {} -> True
   SAlterTypeAddValue {} -> True
+  SCreateDomain {} -> True
+  SAlterDomain {} -> True
+  SDropDomain {} -> True
   SDropType {} -> True
   SAnalyze {} -> True
   SReindex {} -> True
@@ -705,7 +712,7 @@ createTable ctx snap st = do
             pure (Column (cdName d) t notNull0 dflt 0 coll Nothing False)
           _ -> do
             when (not (null defaults) || (isJust serial && isJust (cdIdentity d))) $ throwIO (syntaxError ("multiple default values specified for column \"" ++ cdName d ++ "\" of table \"" ++ name ++ "\""))
-            unless (isInteger t) $ throwIO (sqlError "22023" "identity column type must be smallint, integer, or bigint")
+            unless (isInteger t && isNothing (tDomain t)) $ throwIO (sqlError "22023" "identity column type must be smallint, integer, or bigint")
             cur <- readIORef snapRef
             let explicitName = cdIdentity d >>= idSequenceName
                 seqN = fromMaybe (autoNameReserved cur name (cdName d) "seq" (name : reserved)) explicitName
@@ -1159,7 +1166,7 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
               gen <- prepareGenerated ctx t1
               writeIORef scanned True
               t' <- rewriteTable t1 cols' (tblPrimaryKey t) (gen Nothing)
-              unless (null (tblChecks t')) $ forM_ (treeEntries (tblRows t')) $ \e -> tableRowValues t' e >>= validateRow ctx t' {tblColumns = map (\cl -> cl {colNotNull = False}) (tblColumns t')}
+              unless (null (tblChecks t')) $ forM_ (treeEntries (tblRows t')) $ \e -> tableRowValues t' e >>= validateRow' (const False) ctx t' {tblColumns = map (\cl -> cl {colNotNull = False}) (tblColumns t')}
               put t'
         "drop_expression" -> do
           i <- colIdx t (fromMaybe "" (aaName a))
@@ -1187,7 +1194,7 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
               t' <- addCheck snap t c
               rows <- validationScan t'
               let newCheck = [ck | ck <- tblChecks t', chkName ck `notElem` map chkName (tblChecks t)]
-              forM_ rows $ \vs -> validateRow ctx t' {tblChecks = newCheck} vs
+              forM_ rows $ \vs -> validateRow' (const False) ctx t' {tblChecks = newCheck} vs
               put t'
             "unique" -> do
               ords <- mapM (colIdx t) (conColumns c)
@@ -1299,8 +1306,10 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
               when (colNotNull nc && null newSeqs && isNothing (colDefault nc) && isNothing (colGenerated nc) && treeSize (tblRows t) > 0) $
                 throwIO (sqlError "23502" ("column \"" ++ colName nc ++ "\" of relation \"" ++ tname ++ "\" contains null values"))
               virtNew <- virtualEval ctx t {tblColumns = cols ++ [nc]}
+              dplan <- if colVirtual nc then pure Nothing else hkDomainPlan (queryHooks ctx) (colType nc)
               t' <- rewriteTable t (cols ++ [nc]) (tblPrimaryKey t) (\vs -> do
                 v <- if isJust (colGenerated nc) then last <$> genNew Nothing (vs ++ [nullOf (colType nc)]) else exRun dflt m
+                forM_ dplan $ \f -> f m v
                 -- a virtual slot stays NULL; its NOT NULL evaluates the expression (§4.1)
                 vchk <- if colVirtual nc then virtNew (length cols) (vs ++ [v]) else pure v
                 when (colNotNull nc && isNull vchk) $ throwIO (sqlError "23502" ("column \"" ++ colName nc ++ "\" of relation \"" ++ tname ++ "\" contains null values"))
@@ -1315,7 +1324,7 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
                     -- the backfilled rows are validated against the new CHECK (23514)
                     let newCheck = [ck | ck <- tblChecks tb', chkName ck `notElem` map chkName (tblChecks tb)]
                     rows <- forM (treeEntries (tblRows tb')) (tableRowValues tb')
-                    forM_ rows $ \vs -> validateRow ctx tb' {tblChecks = newCheck, tblColumns = map (\cl -> cl {colNotNull = False}) (tblColumns tb')} vs
+                    forM_ rows $ \vs -> validateRow' (const False) ctx tb' {tblChecks = newCheck, tblColumns = map (\cl -> cl {colNotNull = False}) (tblColumns tb')} vs
                     pure tb'
                   _ -> do
                     let ixn = fromMaybe (autoName snapSeq tname [cdName d] "key") (conName c)
@@ -1437,11 +1446,13 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
               pure (\vs -> castValue (Just m) (vs !! i) newT)
           let cols' = [if j == i then c {colType = newT} else c | (j, c) <- zip [0 ..] cols]
               ixs = [ix {ixKeys = [if ikColumn k == i then k {ikType = newT} else k | k <- ixKeys ix]} | ix <- tblIndexes t]
+          dplan <- hkDomainPlan (queryHooks ctx) newT
           t' <- rewriteTable t {tblIndexes = ixs, tblStats = M.empty} cols' (tblPrimaryKey t) (\vs -> do
             v <- conv vs
+            forM_ dplan $ \f -> f m v
             pure (take i vs ++ [v] ++ drop (i + 1) vs))
           -- the end state re-validates every CHECK and rebuilds the indexes over one scan
-          forM_ (treeEntries (tblRows t')) $ \e -> tableRowValues t' e >>= \vs -> validateRow ctx t' {tblColumns = map (\c -> c {colNotNull = False}) (tblColumns t')} vs
+          forM_ (treeEntries (tblRows t')) $ \e -> tableRowValues t' e >>= \vs -> validateRow' (const False) ctx t' {tblColumns = map (\c -> c {colNotNull = False}) (tblColumns t')} vs
           unless (null (tblIndexes t')) $ () <$ scanAll t'
           -- an identity column's sequence takes the new type (ALTER SEQUENCE … AS), also one this
           -- statement added
@@ -1458,7 +1469,7 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
               Just ident = aaIdentity a
           i <- colIdx t n
           let c = cols !! i
-          unless (isInteger (colType c)) $ throwIO (sqlError "22023" "identity column type must be smallint, integer, or bigint")
+          unless (isInteger (colType c) && isNothing (tDomain (colType c))) $ throwIO (sqlError "22023" "identity column type must be smallint, integer, or bigint")
           r <- plainResolver ctx
           let seqN = fromMaybe (autoNameReserved snap tname n "seq" [tname]) (idSequenceName ident)
           when (relationTaken snap seqN) $ throwIO (sqlError "42P07" ("relation \"" ++ seqN ++ "\" already exists"))
@@ -2139,7 +2150,10 @@ compositeDepth t = case tKind t of
   _ -> 0
 
 typeDependsOn :: Name -> SqlType -> Bool
-typeDependsOn n t = case tKind t of
+typeDependsOn n t
+  | tDomain t == Just n = True
+  | otherwise = case tKind t of
+  KDomain -> maybe False (typeDependsOn n . ddBase) (tDomainDef t)
   KArray -> maybe False (typeDependsOn n) (tElement t)
   KComposite -> tName t == Just n || any (typeDependsOn n . fieldType) (tFields t)
   KEnum -> tName t == Just n
@@ -2151,7 +2165,7 @@ dropTypes snap0 names ifExists cascade = foldM one snap0 names
     one snap n
       | not (M.member n (snTypes snap)) = if ifExists then pure snap else throwIO (sqlError "42704" ("type \"" ++ n ++ "\" does not exist"))
       | otherwise = do
-          let used = any (any (typeDependsOn n . colType) . tblColumns) (M.elems (snTables snap)) || any (\t -> tName t /= Just n && typeDependsOn n t) (M.elems (snTypes snap))
+          let used = any (any (typeDependsOn n . colType) . tblColumns) (M.elems (snTables snap)) || any (\t -> tName t /= Just n && maybe True (`notElem` names) (tName t) && typeDependsOn n t) (M.elems (snTypes snap)) || not (null (typeExprUsers snap names n))
           when used $ throwIO (sqlError (if cascade then "0A000" else "2BP01") ("cannot drop type " ++ n ++ " because other objects depend on it"))
           let views = [viewName v | v <- M.elems (snViews snap), (3, n) `elem` viewDeps v]
           snap' <- if null views then pure snap else if cascade then dropViews snap views False True else throwIO (sqlError "2BP01" ("cannot drop type " ++ n ++ " because other objects depend on it"))
@@ -2177,7 +2191,16 @@ tableOf snap qn
 
 defaultExpr :: Resolver -> Column -> IO Expression
 defaultExpr r c = case colDefault c of
-  Nothing -> pure (constExpr (nullOf (colType c)))
+  Nothing -> case tDomain (colType c) of
+    -- a column with no default of its own takes its domain's (domain.md §4.3)
+    Just d -> do
+      dt <- hkNamedType (rHooks r) d
+      case dt >>= tDomainDef >>= ddDefault of
+        Just txt -> do
+          e <- either throwIO pure (parseExpression txt)
+          resolveAssignmentFolded r e (stripDomain (colType c))
+        Nothing -> pure (constExpr (nullOf (stripDomain (colType c))))
+    Nothing -> pure (constExpr (nullOf (colType c)))
   Just (DefConst v) -> do
     v' <- castValue Nothing v (colType c)
     pure (constExpr v')
@@ -2578,7 +2601,7 @@ upsertProceed ctx up ret proposed = do
               news <- forM (zip (upTargets up) (upAssigns up)) $ \(i, x) -> (,) i <$> exRun x m
               gen <- prepareGenerated ctx t
               vals <- gen (Just (upTargets up)) [maybe v id (lookup i news) | (i, v) <- zip [0 ..] old]
-              validateRow ctx t vals
+              validateRow' (\i -> i `elem` upTargets up || isJust (colGenerated (tblColumns t !! i))) ctx t vals
               upCheck up vals
               modifyIORef' (upRemaining up) (\tr -> either (const tr) id (treeRemove tr (eKey e)))
               pure (Just (vals, Just (old, eKey e)))
@@ -2713,7 +2736,14 @@ insertRowK ctx fns t vals = do
   pure (stageWrites m t [] [Entry key row] [[IxChange Nothing (Just e) | e <- es] | (_, es) <- ixsE] t', key)
 
 validateRow :: QCtx -> Table -> [Value] -> IO ()
-validateRow ctx t vals = do
+validateRow = validateRow' (const True)
+
+-- | Row validation; the columns the predicate picks run their domain check plans first (domain.md §4).
+validateRow' :: (Int -> Bool) -> QCtx -> Table -> [Value] -> IO ()
+validateRow' domains ctx t vals = do
+  forM_ (zip3 [0 ..] (tblColumns t) vals) $ \(i, c, v) -> when (domains i && hasDomain (colType c) && not (colVirtual c)) $ do
+    plan <- hkDomainPlan (queryHooks ctx) (colType c)
+    forM_ plan $ \f -> f (qcMeter ctx) v
   -- a virtual NOT NULL column evaluates its expression over the row (generated-columns.md §3.1)
   virt <-
     if any (\c -> colVirtual c && colNotNull c) (tblColumns t)
@@ -3691,7 +3721,7 @@ updateCore ctx run snap t source assigned0 compute check ret = do
     news <- compute vals
     vals' <- gen (Just assigned0) [maybe v id (lookup i news) | (i, v) <- zip [0 ..] vals]
     key <- if null (tblPrimaryKey t) then pure (eKey e) else either throwIO pure (storageKey t vals' 0)
-    validateRow ctx t vals'
+    validateRow' (`elem` assigned) ctx t vals'
     repl <- readIORef replRef
     when (M.member key repl) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ displayName (tblName t) ++ "_pkey\""))
     cs <- stageIndexChanges fns (Just (vals, eKey e)) (Just (vals', key))
@@ -4231,7 +4261,7 @@ mergeExec ctx m t sc clauses ret check probe fullScan sourceScan source fBoth fS
               news <- forM (mcAssigns c) $ \(i, e) -> (,) i <$> exRun e m
               gen <- prepareGenerated ctx t
               vals <- gen (Just (map fst (mcAssigns c))) [maybe v id (lookup i news) | (i, v) <- zip [0 ..] old]
-              validateRow ctx t vals
+              validateRow' (\i -> i `elem` map fst (mcAssigns c) || isJust (colGenerated (tblColumns t !! i))) ctx t vals
               modifyIORef' actsRef (MUpd old key vals (map fst (mcAssigns c)) srcRow :)
   -- the hash form builds over one full target scan before the first source row (merge.md §3)
   table <- case hashForm of
@@ -4516,3 +4546,204 @@ typeNameFor :: SqlType -> TypeName
 typeNameFor t = case (tKind t, tElement t) of
   (KArray, Just et) -> (typeNameFor et) {tnDims = 1}
   _ -> TypeName (typeName t) (-1) (-1) 0 0
+
+-- Domains (domain.md) -----------------------------------------------------------------------------
+
+-- | A domain's chain from itself down to the innermost domain (domain.md §3).
+domainChain :: Snapshot -> Name -> [(Name, DomainDef)]
+domainChain snap d = case M.lookup d (snTypes snap) >>= tDomainDef of
+  Just def -> (d, def) : maybe [] (domainChain snap) (tDomain (ddBase def))
+  Nothing -> []
+
+-- | A domain CHECK expression validated as a table CHECK (domain.md §1); its source text.
+domainCheckText :: QCtx -> SqlType -> Expr -> IO String
+domainCheckText ctx base e0 = do
+  let (txt, e) = case e0 of
+        Stored s x -> (s, x)
+        x -> ("", x)
+  when (hasSubquery e) $ throwIO (featureNotSupported "cannot use subquery in check constraint")
+  forM_ (paramsIn e) $ \i -> throwIO (sqlError "42P02" ("there is no parameter $" ++ show i))
+  frame <- newFrame
+  r <- newResolver [] [binding [] "value" (stripDomain base)] frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+  ce <- resolve r e (Just tBool)
+  when (exType ce /= tBool) $ throwIO (typeMismatch "argument of CHECK must be type boolean")
+  pure txt
+
+-- | A domain DEFAULT validated as a column expression default (domain.md §1); its source text.
+domainDefaultText :: QCtx -> SqlType -> Expr -> IO String
+domainDefaultText ctx base e = do
+  frame <- newFrame
+  r <- newResolver [] [] frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+  _ <- columnDefault r e (stripDomain base)
+  pure (case e of Stored s _ -> s; _ -> "")
+
+createDomain :: QCtx -> Snapshot -> Name -> TypeName -> [Maybe Name] -> [Constraint] -> IO Snapshot
+createDomain ctx snap name tn colls cons = do
+  when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("type name \"" ++ name ++ "\" is reserved"))
+  let builtin = either (const False) (const True) (namedType name)
+  when (M.member name (snTypes snap) || builtin) $ throwIO (sqlError "42710" ("type \"" ++ name ++ "\" already exists"))
+  when (tnName tn `elem` ["serial", "bigserial", "smallserial", "serial2", "serial4", "serial8"]) $
+    throwIO (sqlError "42704" ("type \"" ++ tnName tn ++ "\" does not exist"))
+  frame <- newFrame
+  r <- newResolver [] [] frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+  base <- resolveType r tn
+  let plain = stripDomain base
+      nns = [c | c <- cons, conKind c == "not_null"]
+      nulls = [c | c <- cons, conKind c == "null"]
+      defs = [e | c <- cons, conKind c == "default", Just e <- [conExpr c]]
+      inherited = tDomain base >>= \b -> lookup b (domainChain snap b)
+  when (length nns > 1) $ throwIO (sqlError "42P17" "redundant NOT NULL constraint definition")
+  when (not (null nns) && not (null nulls)) $ throwIO (syntaxError "conflicting NULL/NOT NULL constraints")
+  when (length defs > 1) $ throwIO (syntaxError "multiple default expressions")
+  when (length colls > 1) $ throwIO (syntaxError "multiple COLLATE clauses not allowed")
+  coll <- case catMaybes colls of
+    c : _ -> do
+      unless (collatable plain) $ throwIO (typeMismatch ("collations are not supported by type " ++ typeName plain))
+      either throwIO (\_ -> pure ()) (envCollationM (qcMeter ctx) c)
+      pure (Just c)
+    [] -> pure (inherited >>= ddCollation)
+  dflt <- case defs of
+    e : _ -> Just <$> domainDefaultText ctx base e
+    [] -> pure (inherited >>= ddDefault)
+  let nnName = case nns of
+        c : _ -> Just (fromMaybe (name ++ "_not_null") (conName c))
+        [] -> Nothing
+  checks <-
+    foldM
+      ( \acc c -> do
+          txt <- domainCheckText ctx base (fromMaybe (ColName ["value"]) (conExpr c))
+          let taken = maybeToList nnName ++ [n | (n, _, _) <- acc]
+          n <- case conName c of
+            Just n -> do
+              when (n `elem` taken) $ throwIO (sqlError "42710" ("constraint \"" ++ n ++ "\" for domain \"" ++ name ++ "\" already exists"))
+              pure n
+            Nothing -> pure (head [cand | s <- [0 :: Int ..], let cand = objectName name Nothing ("check" ++ (if s == 0 then "" else show s)), cand `notElem` taken])
+          pure (acc ++ [(n, txt, True)])
+      )
+      []
+      [c | c <- cons, conKind c == "check"]
+  let def = DomainDef {ddBase = base, ddNotNull = nnName, ddChecks = checks, ddDefault = dflt, ddCollation = coll}
+  pure snap {snTypes = M.insert name tUnknown {tKind = KDomain, tName = Just name, tDomainDef = Just def} (snTypes snap)}
+
+dropDomains :: Snapshot -> [Name] -> Bool -> Bool -> IO Snapshot
+dropDomains snap names ifExists cascade = do
+  forM_ names $ \n -> case M.lookup n (snTypes snap) of
+    Just t | tKind t /= KDomain -> throwIO (sqlError "42809" ("\"" ++ n ++ "\" is not a domain"))
+    _ -> pure ()
+  dropTypes snap names ifExists cascade
+
+alterDomain :: QCtx -> Snapshot -> Name -> DomainAction -> IO Snapshot
+alterDomain ctx snap d act = do
+  (t, def) <- case M.lookup d (snTypes snap) of
+    Nothing -> throwIO (sqlError "42704" ("type \"" ++ d ++ "\" does not exist"))
+    Just t | Just def <- tDomainDef t -> pure (t, def)
+    Just _ -> throwIO (sqlError "42809" (d ++ " is not a domain"))
+  let base = ddBase def
+      plain = stripDomain base
+      put def' = pure snap {snTypes = M.insert d t {tDomainDef = Just def'} (snTypes snap)}
+      checkNames = [n | (n, _, _) <- ddChecks def]
+      names = maybeToList (ddNotNull def) ++ checkNames
+      tables = M.elems (implicitTables snap)
+      inChain d' = d `elem` map fst (domainChain snap d')
+      usesD ty = maybe False inChain (tDomain ty) || inside ty
+      inside ty = maybe False usesD (tElement ty) || any (usesD . fieldType) (tFields ty)
+      refuse = forM_ [(tb, c) | tb <- tables, c <- tblColumns tb, inside (colType c)] $ \(tb, c) ->
+        throwIO (featureNotSupported ("cannot alter type \"" ++ d ++ "\" because column \"" ++ displayName (tblName tb) ++ "." ++ colName c ++ "\" uses it"))
+      directCols = [(tb, i, c) | tb <- tables, (i, c) <- zip [0 :: Int ..] (tblColumns tb), not (colVirtual c), Just d' <- [tDomain (colType c)], inChain d']
+      scan test = forM_ directCols $ \(tb, i, c) -> forM_ (treeEntries (tblRows tb)) $ \e -> do
+        vs <- tableRowValues tb e
+        test tb c (vs !! i)
+      scanNull = scan $ \tb c v -> when (isNull v) $
+        throwIO (sqlError "23502" ("column \"" ++ colName c ++ "\" of table \"" ++ displayName (tblName tb) ++ "\" contains null values"))
+      scanCheck txt = do
+        run <- compileDomainCheck ctx 0 plain txt
+        scan $ \tb c v -> do
+          ok <- run (qcMeter ctx) v
+          when (not (isNull ok) && not (boolOf ok)) $
+            throwIO (sqlError "23514" ("column \"" ++ colName c ++ "\" of table \"" ++ displayName (tblName tb) ++ "\" contains values that violate the new constraint"))
+      setNotNull nm
+        | isJust (ddNotNull def) = pure snap
+        | otherwise = refuse >> scanNull >> put def {ddNotNull = Just (fromMaybe (d ++ "_not_null") nm)}
+      missing n = throwIO (sqlError "42704" ("constraint \"" ++ n ++ "\" of domain \"" ++ d ++ "\" does not exist"))
+  case act of
+    DaAddCheck cn e nv -> do
+      txt <- domainCheckText ctx base e
+      n <- case cn of
+        Just n -> do
+          when (n `elem` names) $ throwIO (sqlError "42710" ("constraint \"" ++ n ++ "\" for domain \"" ++ d ++ "\" already exists"))
+          pure n
+        Nothing -> pure (head [cand | s <- [0 :: Int ..], let cand = objectName d Nothing ("check" ++ (if s == 0 then "" else show s)), cand `notElem` names])
+      unless nv $ refuse >> scanCheck txt
+      put def {ddChecks = ddChecks def ++ [(n, txt, not nv)]}
+    DaAddNotNull cn nv -> do
+      when nv $ throwIO (featureNotSupported "NOT NULL constraints cannot be marked NOT VALID")
+      setNotNull cn
+    DaSetNotNull -> setNotNull Nothing
+    DaDropNotNull -> put def {ddNotNull = Nothing}
+    DaValidate n
+      | Just n == ddNotNull def -> throwIO (sqlError "42809" ("constraint \"" ++ n ++ "\" of domain \"" ++ d ++ "\" is not a check constraint"))
+      | otherwise -> case [c | c@(m, _, _) <- ddChecks def, m == n] of
+          [] -> missing n
+          (_, _, True) : _ -> pure snap
+          (_, txt, False) : _ -> do
+            refuse
+            scanCheck txt
+            put def {ddChecks = [if m == n then (m, x, True) else c | c@(m, x, _) <- ddChecks def]}
+    DaDropConstraint ie n
+      | Just n == ddNotNull def -> put def {ddNotNull = Nothing}
+      | n `elem` checkNames -> put def {ddChecks = [c | c@(m, _, _) <- ddChecks def, m /= n]}
+      | ie -> pure snap
+      | otherwise -> missing n
+    DaRenameConstraint a b -> do
+      unless (a `elem` names) $ missing a
+      when (b `elem` names) $ throwIO (sqlError "42710" ("constraint \"" ++ b ++ "\" for domain \"" ++ d ++ "\" already exists"))
+      put def {ddNotNull = fmap (\m -> if m == a then b else m) (ddNotNull def), ddChecks = [(if m == a then b else m, x, v) | (m, x, v) <- ddChecks def]}
+    DaSetDefault e -> do
+      txt <- domainDefaultText ctx base e
+      put def {ddDefault = Just txt}
+    DaDropDefault -> put def {ddDefault = Nothing}
+    DaRename new -> do
+      let builtin = either (const False) (const True) (namedType new)
+      when (M.member new (snTypes snap) || builtin) $ throwIO (sqlError "42710" ("type \"" ++ new ++ "\" already exists"))
+      when (take 4 new == "jed_") $ throwIO (sqlError "42939" ("type name \"" ++ new ++ "\" is reserved"))
+      when (any (\v -> (3, d) `elem` viewDeps v) (M.elems (snViews snap)) || not (null (typeExprUsers snap [] d))) $
+        throwIO (featureNotSupported ("cannot rename type \"" ++ d ++ "\" because a view depends on it"))
+      let ren ty =
+            ty
+              { tDomain = fmap (\x -> if x == d then new else x) (tDomain ty)
+              , tElement = fmap ren (tElement ty)
+              , tFields = [f {fieldType = ren (fieldType f)} | f <- tFields ty]
+              , tDomainDef = fmap (\dd -> dd {ddBase = ren (ddBase dd)}) (tDomainDef ty)
+              , tName = if tKind ty == KDomain && tName ty == Just d then Just new else tName ty
+              }
+          types' = M.fromList [(if k == d then new else k, ren ty) | (k, ty) <- M.toList (snTypes snap)]
+          tables' = M.map (\tb -> tb {tblColumns = [c {colType = ren (colType c)} | c <- tblColumns tb]}) (snTables snap)
+      pure snap {snTypes = types', snTables = tables'}
+
+-- | Whether an expression names a type as a cast target or typed literal (composite.md §7).
+exprNamesType :: Name -> Expr -> Bool
+exprNamesType n e = case e of
+  Cast _ tn | tnName tn == n -> True
+  Stored _ x -> exprNamesType n x
+  _ -> any (exprNamesType n) (children e)
+
+-- | The stored expressions that name a type in a cast (composite.md §7, domain.md §6): table
+-- CHECKs, defaults, generation expressions, index keys and predicates, and other domains' checks
+-- and defaults (those the same statement drops excepted).
+typeExprUsers :: Snapshot -> [Name] -> Name -> [String]
+typeExprUsers snap skip n =
+  ["table " ++ tblName t | t <- M.elems (snTables snap), any (exprNamesType n) (tableExprs t)]
+    ++ [ "type " ++ k
+       | (k, ty) <- M.toList (snTypes snap)
+       , k `notElem` skip
+       , k /= n
+       , Just def <- [tDomainDef ty]
+       , any (either (const False) (exprNamesType n) . parseExpression) ([x | (_, x, _) <- ddChecks def] ++ maybeToList (ddDefault def))
+       ]
+  where
+    tableExprs t =
+      map chkExpr (tblChecks t)
+        ++ [e | c <- tblColumns t, Just (DefExpr _ e) <- [colDefault c]]
+        ++ [e | c <- tblColumns t, Just (_, e) <- [colGenerated c]]
+        ++ [e | ix <- tblIndexes t, k <- ixKeys ix, Just (_, e) <- [ikExpr k]]
+        ++ [e | ix <- tblIndexes t, Just (_, e) <- [ixPredicate ix]]

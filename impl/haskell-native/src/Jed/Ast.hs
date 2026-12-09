@@ -175,6 +175,20 @@ data Select = Select
   }
   deriving (Eq, Show)
 
+-- | An ALTER DOMAIN form (domain.md §5).
+data DomainAction
+  = DaAddCheck (Maybe Name) Expr Bool -- ^ name, expression, NOT VALID
+  | DaAddNotNull (Maybe Name) Bool
+  | DaValidate Name
+  | DaDropConstraint Bool Name
+  | DaRenameConstraint Name Name
+  | DaSetDefault Expr
+  | DaDropDefault
+  | DaSetNotNull
+  | DaDropNotNull
+  | DaRename Name
+  deriving (Show, Eq)
+
 data Constraint = Constraint
   { conKind :: String -- ^ primary_key unique not_null null default check foreign_key exclude
   , conName :: Maybe Name
@@ -303,6 +317,9 @@ data Statement
   | SCreateType QName [ColumnDef]
   | SDropType [QName] Bool Bool
   | SCreateEnum QName [String] -- ^ CREATE TYPE … AS ENUM (enum.md §1)
+  | SCreateDomain QName TypeName [Maybe Name] [Constraint] -- ^ CREATE DOMAIN: name, base, COLLATE clauses, constraints and DEFAULT (domain.md §1)
+  | SAlterDomain QName DomainAction
+  | SDropDomain [QName] Bool Bool
   | SAlterTypeAddValue QName Bool String (Maybe (Bool, String)) -- ^ IF NOT EXISTS, new label, BEFORE (True) / AFTER the label
   | SInsert
       { insTable :: QName

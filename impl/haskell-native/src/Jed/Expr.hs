@@ -216,6 +216,7 @@ data Hooks = Hooks
   , hkQuantified :: Resolver -> String -> Expr -> String -> Statement -> IO Expression
   , hkRowComparison :: Resolver -> String -> Expr -> Expr -> IO Expression
   , hkNamedType :: String -> IO (Maybe SqlType)
+  , hkDomainPlan :: SqlType -> IO (Maybe (Meter -> Value -> IO ())) -- ^ a declaration-site type's domain check plan (domain.md §3)
   , hkBinary :: Resolver -> String -> Expr -> Expr -> IO (Maybe Expression) -- ^ family operators (json, range, array, regex, like…)
   , hkUnary :: Resolver -> String -> Expr -> IO (Maybe Expression)
   , hkJsonSql :: Resolver -> JsonSqlCall -> IO Expression
@@ -240,6 +241,7 @@ noHooks =
     , hkQuantified = \_ _ _ _ _ -> throwIO (featureNotSupported "quantified subqueries are not implemented yet")
     , hkRowComparison = \_ _ _ _ -> throwIO (featureNotSupported "row comparison is not implemented yet")
     , hkNamedType = \_ -> pure Nothing
+    , hkDomainPlan = \_ -> pure Nothing
     , hkBinary = \_ _ _ _ -> pure Nothing
     , hkUnary = \_ _ _ -> pure Nothing
     , hkJsonSql = \_ _ -> throwIO (featureNotSupported "SQL/JSON functions are not implemented yet")

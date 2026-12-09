@@ -245,6 +245,17 @@ resolveType r tn = do
     Left err -> do
       named <- hkNamedType (rHooks r) (tnName tn)
       maybe (throwIO err) pure named
+  case tDomainDef base of
+    Just def -> do
+      -- a domain reads as its fully resolved base plus the use (domain.md §2)
+      when (tnPrecision tn /= -1 || tnInterval tn /= 0) $ throwIO (syntaxError ("type modifier is not allowed for type \"" ++ tnName tn ++ "\""))
+      let b = (ddBase def) {tDomain = Just (tnName tn)}
+      when (tnDims tn /= 0 && tKind b == KArray) $ throwIO (featureNotSupported ("arrays of domain " ++ tnName tn ++ " over an array type are not supported"))
+      pure (if tnDims tn /= 0 then tArray b else b)
+    Nothing -> resolveType' r tn base
+
+resolveType' :: Resolver -> TypeName -> SqlType -> IO SqlType
+resolveType' _ tn base = do
   t1 <-
     if tKind base == KInterval
       then do
@@ -667,7 +678,18 @@ negateBool r operand =
 
 castExpr :: Resolver -> Expr -> TypeName -> IO Expression
 castExpr r value tn = do
-  target <- resolveType r tn
+  target0 <- resolveType r tn
+  let target = stripDomain target0
+  e <- castTo r value target
+  -- a cast is the value-level assignment site of a domain (domain.md §4.6)
+  plan <- if hasDomain target0 then hkDomainPlan (rHooks r) target0 else pure Nothing
+  case plan of
+    Nothing -> pure e
+    Just check ->
+      foldWith r (e {exRun = \m -> exRun e m >>= \v -> check m v >> pure v, exConstant = False, exFolded = Nothing, exNode = NAdmitted "cast" [e]})
+
+castTo :: Resolver -> Expr -> SqlType -> IO Expression
+castTo r value target =
   case value of
     Lit LString t | tKind target == KDate && isClockDate t -> pure (dateLiteralExpr t)
     RowCtor _ | isComposite target -> do

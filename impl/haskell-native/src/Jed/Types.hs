@@ -2,6 +2,9 @@
 module Jed.Types
   ( Kind (..)
   , SqlType (..)
+  , DomainDef (..)
+  , stripDomain
+  , hasDomain
   , Field (..)
   , scalar
   , tUnknown
@@ -45,6 +48,7 @@ module Jed.Types
   ) where
 
 import Data.Int (Int64)
+import Data.Maybe (isJust)
 
 data Kind
   = KBool
@@ -71,6 +75,7 @@ data Kind
   | KRecord
   | KTime
   | KEnum
+  | KDomain
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 data Field = TField {fieldName :: String, fieldType :: SqlType, fieldNotNull :: Bool}
@@ -85,6 +90,19 @@ data SqlType = SqlType
   , tName :: Maybe String -- ^ composite type name
   , tFields :: [Field]
   , tLabels :: [(String, String)] -- ^ an enum's (label, sort key) table in sort-key order (enum.md §3)
+  , tDomain :: Maybe String -- ^ a declaration site's domain use (domain.md §2); not part of the type
+  , tDomainDef :: Maybe DomainDef -- ^ a domain's catalog entry (KDomain only)
+  }
+  deriving (Show)
+
+-- | A domain's definition (domain.md §1): its base (a domain base keeps its own tDomain), NOT NULL
+-- constraint name, CHECKs (name, expression text, valid), default text and collation.
+data DomainDef = DomainDef
+  { ddBase :: SqlType
+  , ddNotNull :: Maybe String
+  , ddChecks :: [(String, String, Bool)]
+  , ddDefault :: Maybe String
+  , ddCollation :: Maybe String
   }
   deriving (Show)
 
@@ -99,7 +117,15 @@ identity :: SqlType -> (Kind, Int, Int, Int, Maybe SqlType, Maybe String, [Field
 identity t = (tKind t, tPrecision t, tScale t, tMaxLength t, tElement t, tName t, tFields t)
 
 scalar :: Kind -> SqlType
-scalar k = SqlType k (-1) (-1) (-1) Nothing Nothing [] []
+scalar k = SqlType k (-1) (-1) (-1) Nothing Nothing [] [] Nothing Nothing
+
+-- | A type with every domain use removed (an expression's type, domain.md §2).
+stripDomain :: SqlType -> SqlType
+stripDomain t = t {tDomain = Nothing, tElement = fmap stripDomain (tElement t), tFields = [f {fieldType = stripDomain (fieldType f)} | f <- tFields t]}
+
+-- | Whether a declaration-site type carries a domain use anywhere (domain.md §3).
+hasDomain :: SqlType -> Bool
+hasDomain t = isJust (tDomain t) || maybe False hasDomain (tElement t) || any (hasDomain . fieldType) (tFields t)
 
 -- | An enum type (enum.md): its name and label table.
 tEnum :: String -> [(String, String)] -> SqlType
@@ -219,6 +245,7 @@ kindName = \case
   KRecord -> "record"
   KTime -> "time"
   KEnum -> "enum"
+  KDomain -> "domain"
 
 -- | Display name with modifiers (error messages, catalog).
 typeName :: SqlType -> String
