@@ -106,6 +106,7 @@ require_relative 'jed_native/join_edges'
 require_relative 'jed_native/constant_folding'
 require_relative 'jed_native/generated_columns'
 require_relative 'jed_native/key_subqueries'
+require_relative 'jed_native/array_typmods'
 
 module JedNative
   Engine.prepend(RecordShapes)

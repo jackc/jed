@@ -11,7 +11,6 @@ module JedNative
           syntax('interval precision cannot precede a qualifier')
         end
         modifier[:precision] = [modifier[:precision], 6].min if modifier[:precision]
-        raise Error.new('0A000', 'array element type modifiers are not supported') if type.end_with?('[]')
       end
       [type, modifier]
     end

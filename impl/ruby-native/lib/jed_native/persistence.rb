@@ -226,11 +226,12 @@ module JedNative
       result = { name: column[:name], type: type, pk: !!column[:primary_key],
                  not_null: column[:nullable] == false, precision: nil, scale: nil, varchar_len: nil,
                  default: :none, default_expr: nil, identity: nil, collation: nil, temporal: nil }
-      if type == 'decimal'
+      scalar = type.delete_suffix('[]')
+      if scalar == 'decimal'
         result[:precision], result[:scale] = modifier&.values_at(:precision, :scale)
-      elsif type == 'text'
+      elsif %w[text bpchar].include?(scalar)
         result[:varchar_len] = modifier&.dig(:precision)
-      elsif %w[timestamp timestamptz interval].include?(type) && modifier
+      elsif %w[timestamp timestamptz time interval].include?(scalar) && modifier
         fields = modifier[:fields]
         fields = DateTimeUnits::INTERVAL_QUALIFIER_CODES.fetch(fields) if fields.is_a?(String)
         result[:temporal] = { precision: modifier[:precision], fields: fields || 0 }

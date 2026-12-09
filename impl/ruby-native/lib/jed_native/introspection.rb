@@ -223,7 +223,9 @@ module JedNative
       declared = column[:type]
       type = @types.key?(declared.delete_suffix('[]')) ? declared : Types.normalize(declared)
       modifier = column[:type_mod] || column[:typmod]
-      return type if !modifier || type.end_with?('[]')
+      return type unless modifier
+      return introspection_type(column.merge(type: type[0...-2])) + '[]' if type.end_with?('[]') && !@types.key?(type[0...-2])
+      return type if type.end_with?('[]')
       modifier = { precision: modifier[0], scale: modifier[1] } if modifier.is_a?(Array)
       precision = modifier[:precision]
       case type

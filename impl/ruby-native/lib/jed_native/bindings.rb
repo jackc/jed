@@ -343,7 +343,7 @@ module JedNative
 
     def assignment(node, column, scope)
       return unless column
-      constrain(node, column[:type], column[:type_mod], column[:nullable] == false)
+      constrain(node, column[:type], nil, column[:nullable] == false)
       expression(node, scope, column[:type])
     end
 

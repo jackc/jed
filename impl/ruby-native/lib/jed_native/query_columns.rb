@@ -163,7 +163,10 @@ module JedNative
       when :column
         scope.find { |column| column[:name] == expression[:name] && (expression[:table] ? column[:table] == expression[:table] : !column[:qualified_only]) }&.dig(:type_mod)
       when :cast then expression[:type_mod]
-      when :collate then query_expression_modifier(expression[:expr], scope, ctes, analyzer)
+      when :collate, :subscript then query_expression_modifier(expression[:expr], scope, ctes, analyzer)
+      when :array
+        args = expression[:args] || []
+        args.empty? ? nil : common_query_modifier(args.map { |value| query_expression_modifier(value, scope, ctes, analyzer) })
       when :subquery then view_query_columns(expression[:query], ctes, scope).first&.dig(:type_mod)
       when :field
         type = analyzer.send(:expression, expression[:expr], scope)
