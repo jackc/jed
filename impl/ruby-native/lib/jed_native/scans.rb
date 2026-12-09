@@ -139,6 +139,7 @@ module JedNative
           return [] if value.nil?
           value = normalize_scan_bound(key.type, value)
           return [] if value == :unmatchable
+          return [] if scan_term_bound(key.type, '=', value) == :empty
           if (bits = Types::INTEGER_BITS[key.type]) && !value.between?(-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
             return []
           end
@@ -158,6 +159,10 @@ module JedNative
           return [] if value.nil?
           value = normalize_scan_bound(metadata[:types][i], value)
           next if value == :unmatchable
+          adjusted = scan_term_bound(metadata[:types][i], operator, value)
+          return [] if adjusted == :empty
+          next if adjusted == :drop
+          operator, value = adjusted
           if (bits = Types::INTEGER_BITS[metadata[:types][i]])
             minimum, maximum = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
             if value < minimum
@@ -222,6 +227,7 @@ module JedNative
             end
             value = normalize_scan_bound(expression.type, value) unless value.nil?
             return [] if value == :unmatchable
+            return [] if !value.nil? && scan_term_bound(expression.type, '=', value) == :empty
             equalities << value
           else
             range = [ordinal, comparisons]
@@ -249,6 +255,10 @@ module JedNative
             return [] if value.nil?
             value = normalize_scan_bound(details[:types][ordinal], value)
             next if value == :unmatchable
+            adjusted = scan_term_bound(details[:types][ordinal], operator, value)
+            return [] if adjusted == :empty
+            next if adjusted == :drop
+            operator, value = adjusted
             key = secondary_prefix_key(stored, name, equalities + [value])
             if details[:orders][ordinal][0]
               operator = { '<' => '>', '<=' => '>=', '>' => '<', '>=' => '<=' }.fetch(operator)
@@ -351,6 +361,10 @@ module JedNative
         [operator, right]
       end
     end
+
+    # A bound term `col operator value` as the key column's class keys it: [operator, value], :empty
+    # (no key satisfies it) or :drop (every key does). Built-in keys take the term as written.
+    def scan_term_bound(_type, operator, value) = [operator, value]
 
     def normalize_scan_bound(type, value)
       if Types::INTEGER_BITS.key?(type) && value.is_a?(Decimal)

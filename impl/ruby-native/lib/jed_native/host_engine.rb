@@ -366,6 +366,38 @@ module JedNative
       end
     end
 
+    # A probe of a class-rule use (layout-classes.md §13.7 7i item 6): a value the use's class holds
+    # keeps its term; for an integer class an equality outside the range, a lower bound above it and
+    # an upper bound below it are empty, a lower bound below it and an upper bound above it drop; for
+    # bytes(n) an equality of another length is empty, and a bound of another length moves — shorter
+    # to b ‖ 0x00… (inclusive below, exclusive above), longer to b[:n] (exclusive below, inclusive
+    # above). Each keeps exactly the rows the value comparison keeps.
+    def scan_term_bound(type, operator, value)
+      return super unless value.is_a?(HostValue) && type.is_a?(HostTypmodName)
+      stand_in = HostRegistry.current.stand_in(String.new(type), type.typmod)
+      return super unless stand_in
+      lower = %w[> >=].include?(operator)
+      equality = operator == '='
+      if (width = HostCodecTypes::INT_KEY_WIDTHS[stand_in.to_s]) && value.lane.is_a?(Integer)
+        limit = 1 << (8 * width - 1)
+        n = value.lane
+        return super if n >= -limit && n < limit
+        return :empty if equality
+        above = n >= limit
+        return lower ? (above ? :empty : :drop) : (above ? :drop : :empty)
+      end
+      width = stand_in.host[:width]
+      lane = value.lane
+      return super unless lane.is_a?(String) && width && stand_in.host[:cls] != TypeDirectory::CLASS_VARBYTES
+      return super if lane.bytesize == width
+      return :empty if equality
+      if lane.bytesize < width
+        [lower ? '>=' : '<', HostValue.new(value.type_name, lane + ("\x00".b * (width - lane.bytesize)), type: value.host_type)]
+      else
+        [lower ? '>' : '<=', HostValue.new(value.type_name, lane.byteslice(0, width), type: value.host_type)]
+      end
+    end
+
     # A default is checked against the column's typmod when applied, not when it is shown.
     def introspection_default(column)
       return super unless host_column_typmod(column)
