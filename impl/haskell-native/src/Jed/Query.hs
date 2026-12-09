@@ -38,7 +38,7 @@ module Jed.Query
   ) where
 
 import Control.Exception (catch, throw, throwIO)
-import Control.Monad (foldM, forM, forM_, join, unless, when, zipWithM, zipWithM_)
+import Control.Monad (foldM, foldM_, forM, forM_, join, unless, when, zipWithM, zipWithM_)
 import qualified Data.ByteString as B
 import Data.IORef
 import qualified Data.IntSet as IS
@@ -459,10 +459,18 @@ addRecursiveCte ctx cte = do
                       produced <- maybe (pure produced1) (\p -> augmentRows m p True produced1) sc
                       chargeKeys produced
                       let fresh = if isAll then produced else dedupRows seen produced
-                      when (memActive m && not isAll) $ admitBytes m "recursive dedup entries" (sum (map entryBytes fresh))
-                      keep fresh
-                      -- the duplicates the dedup drops are discarded
-                      when (memActive m && not isAll) $ releaseBytes m "recursive duplicates" (sum (map rowBytes produced) - sum (map rowBytes fresh))
+                      if isAll
+                        then keep fresh
+                        else when (memActive m) $ do
+                          -- one row at a time, in the term's order: a duplicate is released at once,
+                          -- a kept row reserves its dedup entry, then its result copy (memory.md §5.3)
+                          let step sn row
+                                | any (rowEqNull row) sn = releaseBytes m "recursive duplicates" (rowBytes row) >> pure sn
+                                | otherwise = do
+                                    admitBytes m "recursive dedup entries" (entryBytes row)
+                                    admitBytes m "recursive result copy" (rowBytes row)
+                                    pure (row : sn)
+                          foldM_ step seen produced
                       dropWork work
                       loop (fresh : acc) (if isAll then seen else seen ++ fresh) fresh
             rs <- loop [seed] seed seed
