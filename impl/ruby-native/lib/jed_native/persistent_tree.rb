@@ -158,6 +158,10 @@ module JedNative
         keys.delete_at([index, keys.length - 1].min)
         return { keys: keys, recs: [], children: children }
       end
+      # format.md *Deferral* step 2: whether the separators are still the page's is tracked through
+      # the mutation, not compared: a merge, or a merge split back into two, edits them even when the
+      # new separator's bytes equal the old one's. An abandoned merge leaves them untouched.
+      rebalanced = false
       if children.length > 1 && 2 * node_payload(child, capacity) < capacity
         left_index = index + 1 < children.length ? index : index - 1
         left, right = children[left_index, 2]
@@ -171,17 +175,19 @@ module JedNative
           if result[0] == :whole
             children[left_index, 2] = [result[1]]
             keys.delete_at(left_index)
+            rebalanced = true
           elsif result[1].length == 2 &&
               node_payload(node, capacity) - keys[left_index].bytesize + result[2][0].bytesize <= capacity
             children[left_index, 2] = result[1]
             keys[left_index] = result[2][0]
+            rebalanced = true
           end
         rescue Error => error
           # A merge never grows the parent or produces more than two children.
           raise unless !merged[:children].empty? && error.sqlstate == '0A000'
         end
       end
-      { keys: keys, recs: [], children: children, origin: keys == node[:keys] ? (node[:origin] || (node if node[:page])) : nil }
+      { keys: keys, recs: [], children: children, origin: rebalanced ? nil : (node[:origin] || (node if node[:page])) }
     end
   end
 end
