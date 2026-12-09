@@ -12,7 +12,7 @@ final class SetPlan implements QueryPlan {
     private final boolean all;
     private final List<SqlType> types = new ArrayList<>();
     private final List<CollationDerivation> collations = new ArrayList<>();
-    private final List<SqlValue> leftAdapted = new ArrayList<>(), rightAdapted = new ArrayList<>();
+    private final List<ScalarPlan.Expression> leftAdapted = new ArrayList<>(), rightAdapted = new ArrayList<>();
     private final Path scratch;
     private final long workMem;
     private final PlanMetrics metrics = new PlanMetrics();
@@ -38,7 +38,9 @@ final class SetPlan implements QueryPlan {
             String leftLiteral = c < leftLiterals.length ? leftLiterals[c] : null, rightLiteral = c < rightLiterals.length ? rightLiterals[c] : null;
             SqlType adapted = leftLiteral != null && rightLiteral == null ? ScalarPlan.literalContext(right.types().get(c)) : rightLiteral != null && leftLiteral == null ? ScalarPlan.literalContext(left.types().get(c)) : null;
             // The literal is read through the type's input once, as the statement resolves (22P02 / 22007 here).
-            SqlValue read = adapted == null ? null : SqlCasts.literal(leftLiteral != null ? leftLiteral : rightLiteral, adapted, null);
+            // A clock word read as date ('today') is a clock read at execution, like 'today'::date.
+            String text = leftLiteral != null ? leftLiteral : rightLiteral;
+            ScalarPlan.Expression read = adapted == null ? null : adapted == SqlType.DATE && Temporal.clockDate(text) ? Temporal.dateLiteral(text) : ScalarPlan.constant(SqlCasts.literal(text, adapted, null));
             leftAdapted.add(leftLiteral != null ? read : null); rightAdapted.add(rightLiteral != null ? read : null);
             if (adapted != null) { types.add(adapted); if (!all || !operation.equals("union")) ScalarPlan.requireComparable(adapted); continue; }
             // A bare string literal arm beside a bpchar sibling adapts to it (bpchar.md §5: the first non-literal input wins).
@@ -60,10 +62,10 @@ final class SetPlan implements QueryPlan {
     @Override public List<CollationDerivation> collations() { return List.copyOf(collations); }
     @Override public List<String> names() { return left.names(); }
     @Override public List<SqlType> types() { return List.copyOf(types); }
-    private List<SqlValue> convert(Row row, CostMeter meter, List<SqlValue> adapted) {
+    private List<SqlValue> convert(Row row, CostMeter meter, List<ScalarPlan.Expression> adapted) {
         List<SqlValue> values = new ArrayList<>();
         for (int c = 0; c < types.size(); c++) {
-            SqlValue value = c < adapted.size() && adapted.get(c) != null ? adapted.get(c) : SqlCasts.cast(row.get(c), types.get(c)); values.add(value);
+            SqlValue value = c < adapted.size() && adapted.get(c) != null ? adapted.get(c).run(meter) : SqlCasts.cast(row.get(c), types.get(c)); values.add(value);
             if (!(operation.equals("union") && all)) meter.charge(MemoryAccount.payload(value) * Costs.HASH_KEY);
         }
         meter.guard(); return values;
