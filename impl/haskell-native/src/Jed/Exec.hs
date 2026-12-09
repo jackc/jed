@@ -1486,7 +1486,17 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
             Nothing -> do
               unless (castAllowed (colType (cols !! i)) newT) $ throwIO (sqlError "42804" ("column \"" ++ n ++ "\" cannot be cast automatically to type " ++ typeName newT))
               pure (\vs -> castValue (Just m) (vs !! i) newT)
-          let cols' = [if j == i then c {colType = newT} else c | (j, c) <- zip [0 ..] cols]
+          -- a default that does not take the new type as it is becomes `cast ( old as type )` (alter.md §2.4)
+          newDefault <- case colDefault (cols !! i) of
+            Just (DefExpr txt e) | colIdentity (cols !! i) == 0 -> do
+              rd <- plainResolver ctx
+              dt <- (Just . exType <$> unmetered m (resolve rd e Nothing)) `catch` \(_ :: SqlError) -> pure Nothing
+              let tn = fromMaybe (plainType "text") (aaType a)
+              pure $ if dt == Just newT || isNothing dt
+                then colDefault (cols !! i)
+                else Just (DefExpr ("cast ( " ++ txt ++ " as " ++ typeNameText tn ++ " )") (Cast e tn))
+            other -> pure other
+          let cols' = [if j == i then c {colType = newT, colDefault = newDefault} else c | (j, c) <- zip [0 ..] cols]
               ixs = [ix {ixKeys = [if ikColumn k == i then k {ikType = newT} else k | k <- ixKeys ix]} | ix <- tblIndexes t]
           dplan <- hkDomainPlan (queryHooks ctx) newT
           t' <- rewriteTable t {tblIndexes = ixs, tblStats = M.empty} cols' (tblPrimaryKey t) (\vs -> do
@@ -1896,7 +1906,14 @@ sequenceReferenced n e = case unwrap e of
     toLowerA c = if c >= 'A' && c <= 'Z' then toEnum (fromEnum c + 32) else c
 
 dropSequences :: Snapshot -> [Name] -> Bool -> Bool -> IO Snapshot
-dropSequences snap0 names ifExists cascade = foldM one snap0 names
+dropSequences snap0 names ifExists cascade = do
+  -- every name resolves first (42P01), then an identity column's sequence is refused under any
+  -- option, before any other dependency (sequences.md §13)
+  forM_ names $ \n -> unless (M.member n (snSequences snap0) || ifExists) $ throwIO (undefinedTable ("sequence \"" ++ n ++ "\" does not exist"))
+  forM_ names $ \n -> forM_ (M.lookup n (snSequences snap0) >>= seqOwner) $ \(o, i) ->
+    forM_ (M.lookup o (snTables snap0)) $ \t -> when (i < length (tblColumns t) && colIdentity (tblColumns t !! i) /= 0) $
+      throwIO (sqlError "2BP01" ("cannot drop sequence " ++ n ++ " because column " ++ colName (tblColumns t !! i) ++ " of table " ++ o ++ " requires it"))
+  foldM one snap0 names
   where
     one snap n = case M.lookup n (snSequences snap) of
       Nothing -> if ifExists then pure snap else throwIO (undefinedTable ("sequence \"" ++ n ++ "\" does not exist"))
@@ -4961,3 +4978,10 @@ alterMatview ctx snap qn ifExists actions = do
     else if relationTaken snap name
       then throwIO (sqlError "42809" ("\"" ++ name ++ "\" is not a materialized view"))
       else if ifExists then pure snap else throwIO (undefinedTable ("relation \"" ++ name ++ "\" does not exist"))
+
+-- | A type name in the canonical token rendering stored expression text uses.
+typeNameText :: TypeName -> String
+typeNameText tn =
+  tnName tn
+    ++ (if tnPrecision tn >= 0 then " ( " ++ show (tnPrecision tn) ++ (if tnScale tn > 0 || (tnScale tn == 0 && tnName tn `elem` ["numeric", "decimal"] && False) then " , " ++ show (tnScale tn) else if tnScale tn /= 0 && tnScale tn /= -1 then " , " ++ show (tnScale tn) else "") ++ " )" else "")
+    ++ concat (replicate (tnDims tn) " [ ]")
