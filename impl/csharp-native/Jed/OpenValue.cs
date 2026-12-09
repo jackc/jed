@@ -56,6 +56,7 @@ internal static class OpenValue
             SqlKind.Array => 16L * value.AsArray().Rank + value.AsArray().Values.Sum(element => 32L + PayloadBytes(element)),
             SqlKind.Composite => value.AsComposite().Fields.Sum(field => 32L + PayloadBytes(field)),
             SqlKind.Range => RangePayload(value.AsRange()),
+            SqlKind.Enum => value.AsEnum().LabelBytes,
             _ => 0
         };
     }

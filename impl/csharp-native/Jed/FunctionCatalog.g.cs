@@ -1,4 +1,4 @@
-// Generated data from 637bd3e7a701fcc4f571cc24b39ac6198af14d36.
+// Generated data from c7d5df45b37f4fb14339ef8118e4d889cc2513f1.
 // Regenerate only with mise run csharp-native:codegen.
 namespace Jed;
 
@@ -77,6 +77,10 @@ internal static class FunctionCatalog
         new("date_part", ["text", "timestamp"], "f64", "propagates", 1, false, [], [], "immutable"),
         new("date_part", ["text", "timestamptz"], "f64", "propagates", 1, false, [], [], "stable"),
         new("date_part", ["text", "interval"], "f64", "propagates", 1, false, [], [], "immutable"),
+        new("make_time", ["integer", "integer", "float"], "time", "propagates", 1, false, ["hour", "min", "sec"], [], "immutable"),
+        new("date_part", ["text", "time"], "f64", "propagates", 1, false, [], [], "immutable"),
+        new("localtime", [], "time", "propagates", 1, false, [], [], "stable"),
+        new("localtimestamp", [], "timestamp", "propagates", 1, false, [], [], "stable"),
         new("to_char", ["timestamp", "text"], "text", "propagates", 1, false, [], [], "immutable"),
         new("to_char", ["timestamptz", "text"], "text", "propagates", 1, false, [], [], "stable"),
         new("to_char", ["interval", "text"], "text", "propagates", 1, false, [], [], "immutable"),
@@ -126,6 +130,10 @@ internal static class FunctionCatalog
         new("string_to_array", ["text", "text", "text"], "text[]", "none", 1, false, [], [], "immutable"),
         new("lower", ["anyrange"], "anyelement", "propagates", 1, false, [], [], "immutable"),
         new("upper", ["anyrange"], "anyelement", "propagates", 1, false, [], [], "immutable"),
+        new("enum_first", ["anyenum"], "anyenum", "none", 1, false, [], [], "stable"),
+        new("enum_last", ["anyenum"], "anyenum", "none", 1, false, [], [], "stable"),
+        new("enum_range", ["anyenum"], "anyenumarray", "none", 1, false, [], [], "stable"),
+        new("enum_range", ["anyenum", "anyenum"], "anyenumarray", "none", 1, false, [], [], "stable"),
         new("lower", ["text"], "text", "propagates", 1, false, [], [], "immutable"),
         new("upper", ["text"], "text", "propagates", 1, false, [], [], "immutable"),
         new("length", ["text"], "i32", "propagates", 1, false, [], [], "immutable"),
@@ -134,6 +142,10 @@ internal static class FunctionCatalog
         new("character_length", ["text"], "i32", "propagates", 1, false, [], [], "immutable"),
         new("octet_length", ["text"], "i32", "propagates", 1, false, [], [], "immutable"),
         new("octet_length", ["bytea"], "i32", "propagates", 1, false, [], [], "immutable"),
+        new("length", ["bpchar"], "i32", "propagates", 1, false, [], [], "immutable"),
+        new("char_length", ["bpchar"], "i32", "propagates", 1, false, [], [], "immutable"),
+        new("character_length", ["bpchar"], "i32", "propagates", 1, false, [], [], "immutable"),
+        new("octet_length", ["bpchar"], "i32", "propagates", 1, false, [], [], "immutable"),
         new("bit_length", ["text"], "i32", "propagates", 1, false, [], [], "immutable"),
         new("bit_length", ["bytea"], "i32", "propagates", 1, false, [], [], "immutable"),
         new("substr", ["text", "integer"], "text", "propagates", 1, false, [], [], "immutable"),

@@ -52,6 +52,7 @@ internal static class StoredValues
         SqlKind.Decimal => 6, SqlKind.Bytea => 7, SqlKind.Uuid => 8, SqlKind.Timestamp => 9, SqlKind.Timestamptz => 10,
         SqlKind.Interval => 11, SqlKind.F64 => 12, SqlKind.F32 => 13, SqlKind.Composite => 14, SqlKind.Array => 15,
         SqlKind.Date => 16, SqlKind.Range => 17, SqlKind.Json => 18, SqlKind.Jsonb => 19, SqlKind.Jsonpath => 20,
+        SqlKind.Enum => 21,
         _ => throw Errors.Type("type cannot be stored")
     };
     internal static SqlType FromCode(byte code) => code switch
@@ -108,6 +109,7 @@ internal static class StoredValues
                 return;
             }
             case SqlKind.Array or SqlKind.Composite or SqlKind.Range: OpenCodec.Write(writer, value, depth); return;
+            case SqlKind.Enum: { var key = value.AsEnum().Key; writer.Byte((byte)key.Length); writer.Bytes(key); return; }
             default: throw Errors.Unsupported($"stored {value.Type.Name()} value");
         }
     }
@@ -147,6 +149,12 @@ internal static class StoredValues
                 return SqlValue.StoredDecimal(ExactDecimal.FromBase10000(flags == 1, scale, groups));
             }
             case SqlKind.Array or SqlKind.Composite or SqlKind.Range: return OpenCodec.Read(ref reader, type, depth);
+            case SqlKind.Enum:
+            {
+                var key = reader.Bytes(reader.Byte());
+                var label = type.EnumLabels?.FindKey(key) ?? throw StorageFormat.Corrupt("enum sort key names no label");
+                return SqlValue.EnumValue(type, label);
+            }
             default: throw Errors.Unsupported($"reading stored {type.Name()} value");
         }
     }
@@ -250,6 +258,7 @@ internal static class KeyEncoding
                 case SqlKind.Bytea: Escape(writer, value.ByteSpan); break;
                 case SqlKind.Decimal: writer.Bytes(Decimal(value.AsDecimal())); break;
                 case SqlKind.Array or SqlKind.Composite or SqlKind.Range: OpenCodec.Key(writer, value, collation); break;
+                case SqlKind.Enum: writer.Bytes(value.AsEnum().Key); writer.Byte(0); break;
                 default: throw Errors.Unsupported($"key of type {value.Type.Name()}");
             }
         }

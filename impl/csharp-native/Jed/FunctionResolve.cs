@@ -29,6 +29,7 @@ internal static class FunctionResolve
             return new("call", value.Type, default, operands, name, Function: fact);
         }
         if (name is "mod" or "div" or "gcd" or "lcm" or "width_bucket") return Numeric(expression);
+        if (name is "enum_first" or "enum_last" or "enum_range") return EnumFunction(expression);
         if (name is "coalesce" or "greatest" or "least" or "nullif")
         {
             if (name == "nullif" && expression.Args.Length != 2) throw Errors.Syntax("NULLIF requires two arguments");
@@ -120,6 +121,29 @@ internal static class FunctionResolve
             for (var i = 0; i < resolved.Length; i++)
                 if (resolved[i].Type == SqlType.F32) resolved[i] = new("float_widen", SqlType.F64, default, [resolved[i]]);
         return SimilarFunctions.Prepare(RegexResolve.Prepare(new("call", result, default, resolved, name, Function: chosen.Fact), expression.Context?.Unicode));
+    }
+
+    // enum.md §6: the support functions take enum arguments only; a bare NULL
+    // beside an enum argument of enum_range takes that argument's type.
+    private static Resolved EnumFunction(Expression expression)
+    {
+        var name = expression.Text;
+        if (expression.Args.Length != (name == "enum_range" ? expression.Args.Length is 1 or 2 ? expression.Args.Length : 0 : 1) || expression.Args.Any(argument => argument.Op is "named" or "variadic"))
+            throw new SqlException(SqlStates.UndefinedFunction, $"no matching function: {name}");
+        Resolved[] args;
+        if (expression.Args.Length == 2 && expression.Args.Any(argument => argument.Op == "null"))
+        {
+            var typed = expression.Args[0].Op == "null" ? 1 : 0;
+            var other = Resolve.Expr(expression.Args[typed]);
+            if (other.Type.Kind != SqlKind.Enum) throw new SqlException(SqlStates.UndefinedFunction, $"no matching function: {name}");
+            var open = Resolve.Expr(expression.Args[1 - typed], other.Type);
+            args = typed == 1 ? [open, other] : [other, open];
+        }
+        else args = expression.Args.Select(argument => Resolve.Expr(argument)).ToArray();
+        if (args.Any(argument => argument.Type.Kind != SqlKind.Enum) || args.Length == 2 && args[0].Type != args[1].Type)
+            throw new SqlException(SqlStates.UndefinedFunction, $"no matching function: {name}");
+        var fact = FunctionCatalog.Facts.First(f => f.Name == name && f.Families.Length == args.Length);
+        return new("call", name == "enum_range" ? SqlType.Array(args[0].Type) : args[0].Type, default, args, name, Function: fact);
     }
 
     private static Resolved Numeric(Expression expression)

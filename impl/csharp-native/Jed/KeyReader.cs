@@ -71,6 +71,7 @@ internal ref struct KeyReader(ReadOnlySpan<byte> key, bool descending)
                 else if (upper != 2) throw StorageFormat.Corrupt("invalid range upper marker");
                 return;
             }
+            case SqlKind.Enum: while (Byte() != 0) { } return;
             default: throw Errors.Unsupported("index key component type");
         }
     }

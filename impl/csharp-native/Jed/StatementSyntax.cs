@@ -32,7 +32,8 @@ internal sealed partial class Parser
             if (Eat("type"))
             {
                 var optional = Is("if") && Peek().Text == "exists" && Eat("if"); if (optional) Expect("exists"); var name = QualifiedName();
-                var cascade = Eat("cascade"); if (!cascade) Eat("restrict"); return new DropTypeSyntax(name, optional, cascade);
+                var more = new List<string>(); while (Eat(",")) more.Add(QualifiedName());
+                var cascade = Eat("cascade"); if (!cascade) Eat("restrict"); return new DropTypeSyntax(name, optional, cascade) { More = more.Count == 0 ? null : more.ToArray() };
             }
             if (Eat("index"))
             {

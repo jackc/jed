@@ -1,4 +1,4 @@
-// Generated data from 637bd3e7a701fcc4f571cc24b39ac6198af14d36.
+// Generated data from c7d5df45b37f4fb14339ef8118e4d889cc2513f1.
 // Regenerate only with mise run csharp-native:codegen.
 namespace Jed;
 

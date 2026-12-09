@@ -5,8 +5,27 @@ namespace Jed;
 
 internal static class ScalarFunctions
 {
+    private static SqlValue EnumCall(string name, SqlValue[] args, SqlType result)
+    {
+        var type = name == "enum_range" ? result.Element! : result;
+        var labels = type.EnumLabels!.Labels;
+        if (name != "enum_range")
+        {
+            if (labels.Length == 0) throw new SqlException(SqlStates.ObjectNotInPrerequisiteState, $"enum {type.Name()} contains no values");
+            return SqlValue.EnumValue(type, name == "enum_first" ? labels[0] : labels[^1]);
+        }
+        IEnumerable<EnumLabel> selected = labels;
+        if (args.Length == 2)
+        {
+            if (!args[0].IsNull) { var low = args[0].AsEnum().Key; selected = selected.Where(label => label.Key.AsSpan().SequenceCompareTo(low) >= 0); }
+            if (!args[1].IsNull) { var high = args[1].AsEnum().Key; selected = selected.Where(label => label.Key.AsSpan().SequenceCompareTo(high) <= 0); }
+        }
+        var values = selected.Select(label => SqlValue.EnumValue(type, label)).ToArray();
+        return SqlValue.Array(new(type, values, values.Length == 0 ? [] : [values.Length], values.Length == 0 ? [] : [1], false));
+    }
     internal static SqlValue Call(string name, SqlValue[] args, SqlType result, Meter meter)
     {
+        if (name is "enum_first" or "enum_last" or "enum_range") return EnumCall(name, args, result);
         if (name == "current_setting")
         {
             if (args.Any(argument => argument.IsNull)) return SqlValue.Null(SqlType.Text);

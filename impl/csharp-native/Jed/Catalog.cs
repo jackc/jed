@@ -103,9 +103,14 @@ internal sealed partial record Catalog(CatalogTable[] Tables, CatalogComposite[]
     internal StorageTreeShape? TreeShape { get; init; }
     internal CatalogEntry[]? TreeEntries { get; init; }
     internal Catalog() : this([]) { }
+    // enum.md §4: enum types (catalog group 8), each its current label table.
+    internal EnumDefinition[]? Enums { get; init; }
+    internal EnumDefinition? FindEnum(string name) => (Enums ?? []).FirstOrDefault(item => item.Name == name) ?? TypeParent?.FindEnum(name);
+    internal bool HasTypeName(string name) => (Types ?? []).Any(type => type.Name == name) || (Enums ?? []).Any(item => item.Name == name);
 
     internal SqlType? NamedType(string name)
     {
+        if ((Enums ?? []).FirstOrDefault(item => item.Name == name) is { } enumType) return SqlType.Enum(enumType);
         var composite = (Types ?? []).FirstOrDefault(type => type.Name == name);
         if (composite is null) return TypeParent?.NamedType(name);
         return SqlType.Composite(name, composite.Fields.Select(field => new SqlField(field.Name, field.Type.Type, field.NotNull,
@@ -119,6 +124,7 @@ internal sealed partial record Catalog(CatalogTable[] Tables, CatalogComposite[]
         {
             if (depth > 128) throw StorageFormat.Corrupt("composite dependency nesting limit");
             if (type.Kind == SqlKind.Array) return SqlType.Array(Bind(type.Element!, depth + 1));
+            if (type.Kind == SqlKind.Enum) return SqlType.Enum(FindEnum(type.Identity!) ?? throw StorageFormat.Corrupt("missing enum type"));
             if (type.Kind != SqlKind.Composite) return type;
             var name = type.Identity!;
             if (resolved.TryGetValue(name, out var existing)) return existing;
@@ -143,7 +149,7 @@ internal sealed partial record Catalog(CatalogTable[] Tables, CatalogComposite[]
         var builder = CatalogTree.Parse(entries, meta, pager.Encrypted);
         var catalog = new Catalog(builder.Tables.ToArray(), builder.Types.ToArray(),
             builder.Sequences.ToArray(), builder.Collations.ToArray(), builder.Statistics.ToArray(), builder.Views.ToArray())
-        { TreeShape = shape, TreeEntries = entries };
+        { TreeShape = shape, TreeEntries = entries, Enums = builder.Enums.ToArray() };
         catalog.Validate();
         try { return catalog.BindTypes(); }
         catch (SqlException error) when (error.SqlState == SqlStates.ProgramLimitExceeded) { throw StorageFormat.Corrupt("composite nesting exceeds format limit"); }

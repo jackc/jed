@@ -22,6 +22,7 @@ internal sealed class CatalogBuilder
     internal readonly List<CatalogCollation> Collations = [];
     internal readonly List<CatalogStatistic> Statistics = [];
     internal readonly List<CatalogView> Views = [];
+    internal readonly List<EnumDefinition> Enums = [];
 }
 
 // v56 catalog entries are (key, body) records of the catalog tree. A body is
@@ -42,7 +43,7 @@ internal static class CatalogObjectCodec
                 {
                     var field = CatalogTableCodec.Name(ref reader); if (!names.Add(field)) throw StorageFormat.Corrupt("duplicate composite field");
                     var code = reader.Byte(); TypeSpec? type = null; byte interval = 0;
-                    if (code is 14 or 15 or 17) type = CatalogTableCodec.ReadType(ref reader, code, out interval);
+                    if (code is 14 or 15 or 17 or 21) type = CatalogTableCodec.ReadType(ref reader, code, out interval);
                     var flags = reader.Byte(); if ((flags & ~1) != 0) throw StorageFormat.Corrupt("invalid composite field flags");
                     type ??= CatalogTableCodec.ReadType(ref reader, code, out interval);
                     fields[i] = new(field, type, (flags & 1) != 0, interval);
@@ -93,6 +94,20 @@ internal static class CatalogObjectCodec
                 if (check > 2 || (viewFlags & ~3) != 0) throw StorageFormat.Corrupt("invalid view options");
                 builder.Views.Add(new(name, columns, definition, dependencies, check, (viewFlags & 1) != 0, (viewFlags & 2) != 0)); break;
             }
+            case 8:
+            {
+                var count = reader.U32(); if (count > 1_000_000) throw StorageFormat.Corrupt("enum label count");
+                var labels = new EnumLabel[count]; var seen = new HashSet<string>(StringComparer.Ordinal);
+                for (var i = 0; i < labels.Length; i++)
+                {
+                    var length = reader.Byte(); if (length > EnumDefinition.MaxLabelBytes) throw StorageFormat.Corrupt("enum label too long");
+                    var label = WireReader.Utf8(reader.Bytes(length)); if (!seen.Add(label)) throw StorageFormat.Corrupt("duplicate enum label");
+                    var key = reader.Bytes(reader.Byte()).ToArray();
+                    if (!EnumDefinition.ValidKey(key) || i > 0 && labels[i - 1].Key.AsSpan().SequenceCompareTo(key) >= 0) throw StorageFormat.Corrupt("invalid enum sort key");
+                    labels[i] = new(label, key);
+                }
+                builder.Enums.Add(new(name, labels)); break;
+            }
             default: throw StorageFormat.Corrupt("unknown catalog entry group");
         }
         reader.Finish();
@@ -107,9 +122,9 @@ internal static class CatalogObjectCodec
             foreach (var field in composite.Fields)
             {
                 writer.String(field.Name); var code = StoredValues.TypeCode(field.Type.Type); writer.Byte(code);
-                if (code is 14 or 15 or 17) CatalogTableCodec.WriteType(writer, field.Type, field.IntervalFields);
+                if (code is 14 or 15 or 17 or 21) CatalogTableCodec.WriteType(writer, field.Type, field.IntervalFields);
                 writer.Byte(field.NotNull ? (byte)1 : (byte)0);
-                if (code is not (14 or 15 or 17)) CatalogTableCodec.WriteType(writer, field.Type, field.IntervalFields);
+                if (code is not (14 or 15 or 17 or 21)) CatalogTableCodec.WriteType(writer, field.Type, field.IntervalFields);
             }
             entries.Add(new(CatalogTree.Key(1, composite.Name), writer.ToArray()));
         }
@@ -151,6 +166,16 @@ internal static class CatalogObjectCodec
             }
             writer.Byte(view.CheckOption); writer.Byte((byte)((view.SecurityBarrier ? 1 : 0) | (view.SecurityInvoker ? 2 : 0)));
             entries.Add(new(CatalogTree.Key(7, view.Name), writer.ToArray()));
+        }
+        foreach (var definition in catalog.Enums ?? [])
+        {
+            var writer = new WireWriter(); writer.U32((uint)definition.Labels.Length);
+            foreach (var label in definition.Labels)
+            {
+                var bytes = TextEncoding.Utf8.GetBytes(label.Label);
+                writer.Byte((byte)bytes.Length); writer.Bytes(bytes); writer.Byte((byte)label.Key.Length); writer.Bytes(label.Key);
+            }
+            entries.Add(new(CatalogTree.Key(8, definition.Name), writer.ToArray()));
         }
         // Keys are unique per group (names are unique), so key order is total.
         entries.Sort(static (left, right) => left.Key.AsSpan().SequenceCompareTo(right.Key));

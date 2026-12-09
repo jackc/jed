@@ -207,6 +207,7 @@ internal static partial class Evaluate
     {
         if (left.Type.IsInteger() && right.Type.IsInteger()) return left.AsInteger().CompareTo(right.AsInteger());
         if (left.Type == SqlType.Jsonb) return JsonOps.Compare(left.AsJsonb(), right.AsJsonb());
+        if (left.Type.Kind == SqlKind.Enum) return left.AsEnum().Key.AsSpan().SequenceCompareTo(right.AsEnum().Key);
         if (left.Type.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range) return OpenValue.Compare(left, right);
         if (left.Type.IsFloat() && right.Type.IsFloat()) return FloatValue.Compare(left.AsFloat(), right.AsFloat());
         if (left.Type == SqlType.Decimal || right.Type == SqlType.Decimal)

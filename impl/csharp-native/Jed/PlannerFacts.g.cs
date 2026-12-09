@@ -1,4 +1,4 @@
-// Generated data from 637bd3e7a701fcc4f571cc24b39ac6198af14d36.
+// Generated data from c7d5df45b37f4fb14339ef8118e4d889cc2513f1.
 // Regenerate only with mise run csharp-native:codegen.
 namespace Jed;
 
@@ -19,7 +19,7 @@ internal static class PlannerFacts
         ("boolean", 1L, 2L),
         ("opaque", 1L, 3L),
     ];
-    internal static readonly string[] SafeFunctions = ["lower", "upper", "length", "char_length", "character_length", "octet_length", "bit_length", "btrim", "ltrim", "rtrim", "reverse", "strpos", "position", "starts_with", "ascii", "initcap", "md5"];
+    internal static readonly string[] SafeFunctions = ["pi", "sign", "scale", "min_scale", "trim_scale", "uuid_extract_version", "uuid_extract_timestamp", "lower", "upper", "length", "char_length", "character_length", "octet_length", "bit_length", "left", "right", "btrim", "ltrim", "rtrim", "reverse", "strpos", "position", "starts_with", "ascii", "initcap", "to_hex", "md5", "sha224", "sha256", "sha384", "sha512"];
     internal static readonly (SqlType, SqlType)[] SafeCasts =
     [
         (SqlType.I16, SqlType.I32),
@@ -45,11 +45,29 @@ internal static class PlannerFacts
         (SqlType.F32, SqlType.Text),
         (SqlType.F64, SqlType.Text),
         (SqlType.Boolean, SqlType.Text),
+        (SqlType.Timestamp, SqlType.Text),
+        (SqlType.Date, SqlType.Text),
+        (SqlType.Interval, SqlType.Text),
+        (SqlType.Bpchar, SqlType.Text),
+        (SqlType.Text, SqlType.Bpchar),
+        (SqlType.Uuid, SqlType.Bpchar),
+        (SqlType.I16, SqlType.Bpchar),
+        (SqlType.I32, SqlType.Bpchar),
+        (SqlType.I64, SqlType.Bpchar),
+        (SqlType.Decimal, SqlType.Bpchar),
+        (SqlType.F32, SqlType.Bpchar),
+        (SqlType.F64, SqlType.Bpchar),
+        (SqlType.Boolean, SqlType.Bpchar),
+        (SqlType.Time, SqlType.Text),
     ];
     internal static readonly (SqlType, SqlType)[] NonEqualityCasts =
     [
         (SqlType.Decimal, SqlType.Text),
         (SqlType.F32, SqlType.Text),
         (SqlType.F64, SqlType.Text),
+        (SqlType.Interval, SqlType.Text),
+        (SqlType.Decimal, SqlType.Bpchar),
+        (SqlType.F32, SqlType.Bpchar),
+        (SqlType.F64, SqlType.Bpchar),
     ];
 }

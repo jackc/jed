@@ -84,7 +84,7 @@ internal static partial class StatementExecution
     private static StatementResult CreateType(PendingDatabase pending, CreateTypeSyntax create)
     {
         if (create.Name.StartsWith("jed_", StringComparison.Ordinal)) throw new SqlException(SqlStates.ReservedName, "reserved type name");
-        if ((pending.Catalog.Types ?? []).Any(type => type.Name == create.Name)) throw new SqlException(SqlStates.DuplicateObject, "type already exists");
+        if (pending.Catalog.HasTypeName(create.Name)) throw new SqlException(SqlStates.DuplicateObject, "type already exists");
         var names = new HashSet<string>(StringComparer.Ordinal); var fields = new List<CatalogField>();
         foreach (var field in create.Fields)
         {
@@ -95,10 +95,58 @@ internal static partial class StatementExecution
         pending.Catalog = (pending.Catalog with { Types = (pending.Catalog.Types ?? []).Append(new(create.Name, fields.ToArray())).ToArray() }).BindTypes();
         pending.Changed = true; return new([], []);
     }
-    private static bool ReferencesType(SqlType type, string name) => type.Kind == SqlKind.Composite && type.Identity == name || type.Element is { } element && ReferencesType(element, name);
+    private static StatementResult CreateEnum(PendingDatabase pending, CreateEnumSyntax create)
+    {
+        if (create.Name.StartsWith("jed_", StringComparison.Ordinal)) throw new SqlException(SqlStates.ReservedName, "reserved type name");
+        if (pending.Catalog.HasTypeName(create.Name)) throw new SqlException(SqlStates.DuplicateObject, "type already exists");
+        var labels = new List<EnumLabel>(); var seen = new HashSet<string>(StringComparer.Ordinal); byte[]? prior = null;
+        foreach (var label in create.Labels)
+        {
+            EnumDefinition.CheckLabel(label);
+            if (!seen.Add(label)) throw new SqlException(SqlStates.DuplicateObject, $"enum label \"{label}\" already exists");
+            prior = EnumDefinition.Between(prior, null); labels.Add(new(label, prior));
+        }
+        pending.Catalog = (pending.Catalog with { Enums = (pending.Catalog.Enums ?? []).Append(new EnumDefinition(create.Name, labels.ToArray())).ToArray() }).BindTypes();
+        pending.Changed = true; return new([], []);
+    }
+    private static StatementResult AlterEnum(PendingDatabase pending, AlterEnumSyntax alter)
+    {
+        var definition = (pending.Catalog.Enums ?? []).FirstOrDefault(item => item.Name == alter.Name);
+        if (definition is null)
+        {
+            if ((pending.Catalog.Types ?? []).Any(type => type.Name == alter.Name)) throw new SqlException(SqlStates.WrongObjectType, $"\"{alter.Name}\" is not an enum");
+            throw new SqlException(SqlStates.UndefinedObject, $"type \"{alter.Name}\" does not exist");
+        }
+        EnumDefinition.CheckLabel(alter.Label);
+        if (definition.Find(alter.Label) is not null)
+        {
+            if (alter.IfNotExists) return new([], []);
+            throw new SqlException(SqlStates.DuplicateObject, $"enum label \"{alter.Label}\" already exists");
+        }
+        var labels = definition.Labels.ToList(); int at;
+        if (alter.Neighbor is null) at = labels.Count;
+        else
+        {
+            var neighbor = labels.FindIndex(label => label.Label == alter.Neighbor);
+            if (neighbor < 0) throw new SqlException(SqlStates.InvalidParameterValue, $"\"{alter.Neighbor}\" is not an existing enum label");
+            at = alter.Before ? neighbor : neighbor + 1;
+        }
+        var key = EnumDefinition.Between(at > 0 ? labels[at - 1].Key : null, at < labels.Count ? labels[at].Key : null);
+        if (key.Length > 255) throw new SqlException(SqlStates.ProgramLimitExceeded, $"enum \"{definition.Name}\" has no room for a new label here");
+        labels.Insert(at, new(alter.Label, key));
+        pending.Catalog = (pending.Catalog with { Enums = (pending.Catalog.Enums ?? []).Select(item => item.Name == definition.Name ? new EnumDefinition(definition.Name, labels.ToArray()) : item).ToArray() }).BindTypes();
+        pending.Changed = true; return new([], []);
+    }
+    private static bool ReferencesType(SqlType type, string name) => type.Kind is SqlKind.Composite or SqlKind.Enum && type.Identity == name || type.Element is { } element && ReferencesType(element, name);
+    private static StatementResult DropTypes(PendingDatabase pending, DropTypeSyntax drop)
+    {
+        StatementResult result = new([], []);
+        foreach (var name in new[] { drop.Name }.Concat(drop.More ?? [])) result = DropType(pending, drop with { Name = name, More = null });
+        return result;
+    }
     private static StatementResult DropType(PendingDatabase pending, DropTypeSyntax drop)
     {
-        if (!(pending.Catalog.Types ?? []).Any(type => type.Name == drop.Name))
+        if (!pending.Catalog.HasTypeName(drop.Name))
         {
             if (drop.IfExists) return new([], []);
             throw new SqlException(SqlStates.UndefinedObject, "type does not exist");
@@ -111,7 +159,7 @@ internal static partial class StatementExecution
             throw new SqlException(SqlStates.DependentObjectsStillExist, "type has dependents");
         }
         DropDependentViews(pending, drop.Name, 3, drop.Cascade);
-        pending.Catalog = pending.Catalog with { Types = (pending.Catalog.Types ?? []).Where(type => type.Name != drop.Name).ToArray() };
+        pending.Catalog = pending.Catalog with { Types = (pending.Catalog.Types ?? []).Where(type => type.Name != drop.Name).ToArray(), Enums = (pending.Catalog.Enums ?? []).Where(item => item.Name != drop.Name).ToArray() };
         pending.Changed = true; return new([], []);
     }
 

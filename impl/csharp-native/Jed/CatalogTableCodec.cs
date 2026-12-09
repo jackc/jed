@@ -19,7 +19,7 @@ internal static class CatalogTableCodec
             var generated = (flags & 128) != 0;
             if (generated && ((flags & 8) == 0 || (flags & 20) != 0)) throw StorageFormat.Corrupt("invalid generated column flags");
             var spec = ReadType(ref reader, code, out var intervalFields);
-            if (code == 14 && (flags & ~138) != 0 || code is 15 or 17 && ((flags & ~(code == 15 && spec.Type.Element == SqlType.Text ? 202 : 138)) != 0 || ((flags & 8) != 0) != generated))
+            if (code is 14 or 21 && (flags & ~138) != 0 || code is 15 or 17 && ((flags & ~(code == 15 && spec.Type.Element == SqlType.Text ? 202 : 138)) != 0 || ((flags & 8) != 0) != generated))
                 throw StorageFormat.Corrupt("invalid recursive column flags");
             SqlValue? defaultValue = (flags & 4) != 0 ? StoredValues.Decode(ref reader, spec.Type) : (SqlValue?)null;
             var defaultExpression = (flags & 8) != 0 ? reader.String() : null;
@@ -215,11 +215,12 @@ internal static class CatalogTableCodec
     {
         intervalFields = 0;
         if (code == 14) return new(SqlType.Composite(Name(ref reader)));
+        if (code == 21) return new(SqlType.Enum(new EnumDefinition(Name(ref reader), [])));
         if (code is 15 or 17)
         {
             var elementCode = reader.Byte();
             if (code == 17 && elementCode is not (2 or 3 or 6 or 9 or 10 or 16)) throw StorageFormat.Corrupt("invalid range element type");
-            var element = elementCode == 14 && code == 15 ? SqlType.Composite(Name(ref reader)) : StoredValues.FromCode(elementCode);
+            var element = elementCode == 14 && code == 15 ? SqlType.Composite(Name(ref reader)) : elementCode == 21 && code == 15 ? SqlType.Enum(new EnumDefinition(Name(ref reader), [])) : StoredValues.FromCode(elementCode);
             var rangeName = elementCode switch { 2 => "i32range", 3 => "i64range", 6 => "numrange", 9 => "tsrange", 10 => "tstzrange", 16 => "daterange", _ => "" };
             return new(code == 15 ? SqlType.Array(element) : SqlType.Range(element, rangeName));
         }
@@ -253,10 +254,10 @@ internal static class CatalogTableCodec
             case SqlKind.Text: writer.U32((uint)(spec.Length ?? 0)); break;
             case SqlKind.Timestamp: case SqlKind.Timestamptz: writer.Byte((byte)(spec.Precision ?? 255)); break;
             case SqlKind.Interval: writer.Byte(intervalFields); writer.Byte((byte)(spec.Precision ?? 255)); break;
-            case SqlKind.Composite: writer.String(spec.Type.Identity!); break;
+            case SqlKind.Composite: case SqlKind.Enum: writer.String(spec.Type.Identity!); break;
             case SqlKind.Array: case SqlKind.Range:
                 writer.Byte(StoredValues.TypeCode(spec.Type.Element!));
-                if (spec.Type.Element!.Kind == SqlKind.Composite) writer.String(spec.Type.Element.Identity!);
+                if (spec.Type.Element!.Kind is SqlKind.Composite or SqlKind.Enum) writer.String(spec.Type.Element.Identity!);
                 break;
         }
     }

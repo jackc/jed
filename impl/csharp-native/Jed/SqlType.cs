@@ -1,6 +1,6 @@
 namespace Jed;
 
-public enum SqlKind { Unknown, I16, I32, I64, Boolean, Text, Decimal, Bytea, Uuid, Timestamp, Timestamptz, Interval, F32, F64, Date, Json, Jsonb, Jsonpath, Array, Range, Composite }
+public enum SqlKind { Unknown, I16, I32, I64, Boolean, Text, Decimal, Bytea, Uuid, Timestamp, Timestamptz, Interval, F32, F64, Date, Json, Jsonb, Jsonpath, Array, Range, Composite, Bpchar, Time, Enum }
 
 public sealed record SqlField(string Name, SqlType Type, bool NotNull = false, int? Precision = null, int? Scale = null, int? Length = null, byte IntervalFields = 0);
 
@@ -12,6 +12,9 @@ public sealed record SqlType
     public string? Identity { get; }
     public IReadOnlyList<SqlField> Fields { get; }
     internal int CompositeDepth { get; }
+    // enum.md §3: the label table of an enum type. Not part of type identity:
+    // ADD VALUE rebinds the table without changing the type.
+    internal EnumDefinition? EnumLabels { get; private init; }
     private SqlType(SqlKind kind, SqlType? element = null, string? identity = null, IEnumerable<SqlField>? fields = null)
     {
         Kind = kind; Element = element; Identity = identity; Fields = System.Array.AsReadOnly(fields?.ToArray() ?? []);
@@ -37,6 +40,8 @@ public sealed record SqlType
     public static readonly SqlType Json = new(SqlKind.Json);
     public static readonly SqlType Jsonb = new(SqlKind.Jsonb);
     public static readonly SqlType Jsonpath = new(SqlKind.Jsonpath);
+    public static readonly SqlType Bpchar = new(SqlKind.Bpchar);
+    public static readonly SqlType Time = new(SqlKind.Time);
 
     public static SqlType Array(SqlType element) => new(SqlKind.Array, element.Kind == SqlKind.Array ? element.Element : element);
     public static SqlType Range(SqlType element)
@@ -46,6 +51,7 @@ public sealed record SqlType
     }
     internal static SqlType Range(SqlType element, string identity) => new(SqlKind.Range, element, identity);
     public static SqlType Composite(string identity, IEnumerable<SqlField>? fields = null) => new(SqlKind.Composite, identity: identity, fields: fields);
+    internal static SqlType Enum(EnumDefinition definition) => new(SqlKind.Enum, identity: definition.Name) { EnumLabels = definition };
     public static SqlType Record(IEnumerable<SqlField> fields) => new(SqlKind.Composite, identity: "record", fields: fields);
     public bool Equals(SqlType? other)
     {
@@ -78,7 +84,7 @@ public static class SqlTypes
     {
         SqlKind.Unknown => "unknown",
         SqlKind.Array => type.Element!.Name() + "[]",
-        SqlKind.Range or SqlKind.Composite => type.Identity!,
+        SqlKind.Range or SqlKind.Composite or SqlKind.Enum => type.Identity!,
         _ => Fact(type).Name
     };
     // Derive the hot lookup from the canonical catalog once. Value construction
@@ -140,7 +146,7 @@ public static class SqlTypes
         {
             var composite = namedType?.Invoke(baseName);
             if (composite is null) throw new SqlException(SqlStates.UndefinedObject, $"type does not exist: {baseName}");
-            if (open >= 0) throw Errors.Syntax("composite type does not take a modifier");
+            if (open >= 0) throw composite.Kind == SqlKind.Enum ? Errors.Unsupported("type modifier on an enum") : Errors.Syntax("composite type does not take a modifier");
             return new(composite);
         }
         if (open < 0) return new(fact.Type);

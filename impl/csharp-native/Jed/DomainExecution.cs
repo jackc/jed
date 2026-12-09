@@ -12,9 +12,9 @@ internal static class DomainExecution
         AlterTableSyntax value => value.Table, AlterBatchSyntax value => value.Actions[0].Table,
         CreateViewSyntax value => value.Name, AlterViewSyntax value => value.Name, DropViewSyntax value => value.Names[0],
         CreateSequenceSyntax value => value.Name, AlterSequenceSyntax value => value.Name, DropSequenceSyntax value => value.Names[0],
-        CreateTypeSyntax value => value.Name, DropTypeSyntax value => value.Name, _ => null
+        CreateTypeSyntax value => value.Name, DropTypeSyntax value => value.Name, CreateEnumSyntax value => value.Name, AlterEnumSyntax value => value.Name, _ => null
     };
-    internal static bool Creation(StatementSyntax statement) => statement is CreateTableSyntax or CreateTableAsSyntax or CreateViewSyntax or CreateSequenceSyntax or CreateTypeSyntax;
+    internal static bool Creation(StatementSyntax statement) => statement is CreateTableSyntax or CreateTableAsSyntax or CreateViewSyntax or CreateSequenceSyntax or CreateTypeSyntax or CreateEnumSyntax;
     internal static bool Temporary(StatementSyntax statement) => statement is CreateTableSyntax { Temporary: true } or CreateTableAsSyntax { Temporary: true } or CreateViewSyntax { Temporary: true };
     internal static DatabaseDomain ResolveTarget(StatementSyntax statement, DatabaseDomains domains)
     {
@@ -72,7 +72,8 @@ internal static class DomainExecution
             AlterTableSyntax value => Alter(value), AlterBatchSyntax value => value with { Actions = value.Actions.Select(Alter).ToArray() },
             CreateViewSyntax value => value with { Name = Name(value.Name) }, AlterViewSyntax value => value with { Name = Name(value.Name) }, DropViewSyntax value => value with { Names = value.Names.Select(Name).ToArray() },
             CreateSequenceSyntax value => value with { Name = Name(value.Name) }, AlterSequenceSyntax value => value with { Name = Name(value.Name) }, DropSequenceSyntax value => value with { Names = value.Names.Select(Name).ToArray() },
-            CreateTypeSyntax value => value with { Name = Name(value.Name) }, DropTypeSyntax value => value with { Name = Name(value.Name) }, _ => statement
+            CreateTypeSyntax value => value with { Name = Name(value.Name) }, DropTypeSyntax value => value with { Name = Name(value.Name), More = value.More?.Select(Name).ToArray() },
+            CreateEnumSyntax value => value with { Name = Name(value.Name) }, AlterEnumSyntax value => value with { Name = Name(value.Name) }, _ => statement
         };
     }
     internal static BoundColumn[] Infer(Parameters parameters, StatementSyntax statement, Catalog catalog, Meter meter, CancellationToken token, QueryScope? queryScope)

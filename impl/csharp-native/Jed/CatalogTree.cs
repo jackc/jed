@@ -35,7 +35,7 @@ internal static class CatalogTree
     // Returns the group, the exact name and the suffix; every malformed key is XX001.
     internal static (byte Group, string Name, byte[] Suffix) ParseKey(ReadOnlySpan<byte> key)
     {
-        if (key.IsEmpty || key[0] > 7) throw StorageFormat.Corrupt("invalid catalog key group");
+        if (key.IsEmpty || key[0] > 10) throw StorageFormat.Corrupt("invalid catalog key group");
         var group = key[0];
         if (group == 0)
         {

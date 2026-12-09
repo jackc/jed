@@ -57,7 +57,7 @@ internal static partial class StatementExecution
             foreach (var definition in query.With ?? []) if (definition.Mutation is { } mutation) ValidateCatalogTarget(mutation);
             return;
         }
-        if (statement is CreateTableSyntax or CreateTableAsSyntax or CreateViewSyntax or CreateSequenceSyntax or CreateTypeSyntax) return;
+        if (statement is CreateTableSyntax or CreateTableAsSyntax or CreateViewSyntax or CreateSequenceSyntax or CreateTypeSyntax or CreateEnumSyntax) return;
         if (DomainExecution.Target(statement) is { } target && CatalogRelations.IsCatalogName(target))
             throw new SqlException(SqlStates.WrongObjectType, "catalog relation is read-only");
     }
@@ -88,7 +88,9 @@ internal static partial class StatementExecution
             case AlterSequenceSyntax alter: return AlterSequence(pending, alter, meter);
             case DropSequenceSyntax drop: return DropSequence(pending, drop, meter);
             case CreateTypeSyntax create: return CreateType(pending, create);
-            case DropTypeSyntax drop: return DropType(pending, drop);
+            case DropTypeSyntax drop: return DropTypes(pending, drop);
+            case CreateEnumSyntax create: return CreateEnum(pending, create);
+            case AlterEnumSyntax alter: return AlterEnum(pending, alter);
             case CreateTableAsSyntax create: return await CreateTableAs(database, pending, create, meter, cancellationToken, context?.PreparedQuery).ConfigureAwait(false);
             case CreateTableSyntax create: return CreateTable(pending, create, meter);
             case CreateIndexSyntax index: return await CreateIndex(database, pending, index, meter, cancellationToken).ConfigureAwait(false);

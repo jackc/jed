@@ -4,6 +4,8 @@ namespace Jed;
 
 internal sealed record Resolved(string Op, SqlType Type, SqlValue Constant, Resolved[] Args, string Text = "", TypeSpec? Target = null, FunctionFact? Function = null, int Slot = -1, SubqueryCell? Subquery = null, OuterBinding? Outer = null, Resolved[]? GrowthOperands = null, JsonSqlSpec? Json = null, CollationDerivation? Collation = null, RegexCall? Regex = null, SimilarCall? Similar = null, bool ArrayArguments = false, bool SessionDependent = false, int ParameterIndex = 0, bool ParameterUnbound = false, bool BoundSource = false, HostFunction? HostFunction = null)
 {
+    // types.md §5: a constant read from a bare string literal, which a common-type site adapts.
+    internal bool BareLiteral { get; init; }
     internal bool NeedsAsync { get; init; } = Op is "column" or "outer" or "correlated" or "in_correlated" or "quantified_correlated" or "in_init" or "quantified_init" || Args.Any(argument => argument.NeedsAsync);
 }
 internal sealed record Projection(Resolved Expression, string Name);
@@ -25,7 +27,11 @@ internal sealed record SelectPlan(Projection[] Projections, Resolved? Filter, lo
     internal PackedSelectInput? PackedSelect { get; init; }
 }
 internal sealed record BoundColumn(string Name, SqlType Type, string? Qualifier = null, bool Hidden = false, OuterBinding? Outer = null, int Level = 0, Resolved? Projection = null, object? BaseSource = null, bool PrimaryKey = false, CollationDerivation? Collation = null,
-    string? RowName = null, bool NotNull = false, bool NullExtended = false, bool WholeRow = true, bool ScalarRelation = false, bool RecursiveHidden = false, bool LateralForbidden = false);
+    string? RowName = null, bool NotNull = false, bool NullExtended = false, bool WholeRow = true, bool ScalarRelation = false, bool RecursiveHidden = false, bool LateralForbidden = false)
+{
+    // types.md §5: the output column is a bare string literal (a set operation adapts it).
+    internal Resolved? Literal { get; init; }
+}
 
 internal static partial class Resolve
 {
@@ -231,7 +237,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             case "boolean": return Constant(SqlValue.Boolean(expression.Text == "true"));
             case "text":
                 if (hint == SqlType.Date && TemporalText.IsClockDate(expression.Text)) return new("stable_date", SqlType.Date, default, [Constant(SqlValue.Text(expression.Text))]);
-                return ReadsStringLiteral(hint) ? LiteralConstant(expression.Text, hint, expression.Context) : Constant(SqlValue.Text(expression.Text));
+                return ReadsStringLiteral(hint) ? LiteralConstant(expression.Text, hint, expression.Context) : Constant(SqlValue.Text(expression.Text)) with { BareLiteral = true };
             case "null": return Constant(SqlValue.Null(hint));
             case "star": case "field_star": throw Errors.Syntax("star expansion is only valid in a SELECT list");
             case "name": throw new SqlException(SqlStates.UndefinedColumn, $"column does not exist: {expression.Text}");
@@ -279,7 +285,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 // A parameter cast to a non-numeric scalar declares its type and is then the identity.
                 if (source.Op == "parameter" && inner.Type == target && target.Kind is SqlKind.Bytea or SqlKind.Uuid or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval && targetSpec.Precision is null && targetSpec.Scale is null && targetSpec.Length is null && targetSpec.IntervalFields == 0) return inner;
                 if (!CanCast(inner.Type, target)) throw new SqlException(
-                    inner.Type.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath || target.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath
+                    inner.Type.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath or SqlKind.Enum || target.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath or SqlKind.Enum
                         ? SqlStates.CannotCoerce : SqlStates.DatatypeMismatch, $"cannot cast {inner.Type.Name()} to {target.Name()}");
                 // Text identity is folded; numeric casts remain runtime nodes even
                 // for constants, preserving overflow timing and exact costs.
@@ -360,6 +366,8 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 if (temporalType is not null) return Node(expression.Op, temporalType, left, right);
                 if (expression.Op is "=" or "<>" or "!=" or "<" or "<=" or ">" or ">=" or "distinct" or "not_distinct" && left.Type.Kind == SqlKind.Array && right.Type.Kind == SqlKind.Array &&
                     left.Type.Element != right.Type.Element && !(left.Type.Element!.IsInteger() && right.Type.Element!.IsInteger())) throw Errors.Type("incompatible array comparison types");
+                if (left.Type != right.Type && (left.Type.Kind == SqlKind.Enum && right.Type != SqlType.Unknown || right.Type.Kind == SqlKind.Enum && left.Type != SqlType.Unknown))
+                    throw new SqlException(SqlStates.UndefinedFunction, $"operator does not exist: {left.Type.Name()} {expression.Op} {right.Type.Name()}");
                 var common = Common(left.Type, right.Type);
                 if (common.Kind is SqlKind.Array or SqlKind.Composite)
                 {
@@ -379,7 +387,9 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         }
     }
 
-    internal static bool ReadsStringLiteral(SqlType type) => type.Kind is SqlKind.Text or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Array or SqlKind.Range;
+    // types.md §5: a common type a bare string literal is read as at a common-type site.
+    internal static bool AdaptsBareLiteral(SqlType type) => type.Kind is not SqlKind.Text && (ReadsStringLiteral(type) || type.Kind == SqlKind.Enum);
+    internal static bool ReadsStringLiteral(SqlType type) => type.Kind is SqlKind.Text or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Array or SqlKind.Range or SqlKind.Enum;
 
     internal static Resolved Adapt(Expression source, Resolved resolved, SqlType hint)
     {
@@ -445,9 +455,11 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         var common = SqlType.Unknown;
         for (var i = 0; i < expressions.Length; i++)
         {
-            if (Adaptable(expressions[i]) && expressions[i].Op != "text") continue;
+            // types.md §5: a bare string literal takes no part in choosing the common type.
+            if (Adaptable(expressions[i])) continue;
             cache[i] = Expr(expressions[i]); common = Common(common, cache[i]!.Type);
         }
+        if (common == SqlType.Unknown && expressions.Any(expression => expression.Op == "text")) common = SqlType.Text;
         var values = expressions.Select((expression, index) => cache[index] ?? Expr(expression, !adaptFloatLiterals && common.IsFloat() && expression.Op is "integer" or "decimal" ? SqlType.Unknown : common)).ToArray();
         common = values.Aggregate(common, (type, value) => Common(type, value.Type));
         if (common == SqlType.Unknown) common = SqlType.Text;
@@ -458,7 +470,8 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
     {
         if (value.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("logical operation requires boolean operands");
     }
-    internal static bool CanCast(SqlType from, SqlType to) => from == SqlType.Unknown || from == to || from == SqlType.Text && to.Kind is SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath || from.Kind is SqlKind.Json or SqlKind.Jsonb && to.Kind is SqlKind.Json or SqlKind.Jsonb || CastCatalog.Pairs.Contains((from, to)) || OpenValue.CanCast(from, to);
+    internal static bool CanCast(SqlType from, SqlType to) => from == SqlType.Unknown || from == to ||
+        from.Kind == SqlKind.Enum && to == SqlType.Text || to.Kind == SqlKind.Enum && from == SqlType.Text || from == SqlType.Text && to.Kind is SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath || from.Kind is SqlKind.Json or SqlKind.Jsonb && to.Kind is SqlKind.Json or SqlKind.Jsonb || CastCatalog.Pairs.Contains((from, to)) || OpenValue.CanCast(from, to);
 
     internal static Resolved LiteralConstant(string text, SqlType target, TemporalContext? context, TypeSpec? modifier = null)
     {
@@ -470,6 +483,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
     internal static SqlValue ParseText(string text, SqlType target)
     {
         if (target == SqlType.Jsonpath) return SqlValue.Jsonpath(SqlJsonPath.Parse(text));
+        if (target.Kind == SqlKind.Enum) return target.EnumLabels!.Parse(text);
         if (target.Kind is SqlKind.Array or SqlKind.Range or SqlKind.Composite) return OpenInput.Parse(text, target);
         if (target == SqlType.Json) return SqlValue.Json(text);
         if (target == SqlType.Jsonb) return SqlValue.Jsonb(JsonInput.Parse(text));
@@ -507,6 +521,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         if (value.IsNull) return SqlValue.Null(target);
         if (value.Type == target) return value;
         if (value.Type.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range || target.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range) return OpenValue.Cast(value, target);
+        if (target.Kind == SqlKind.Enum) return value.Type == SqlType.Text ? target.EnumLabels!.Parse(value.AsText()) : throw new SqlException(SqlStates.CannotCoerce, $"cannot cast type {value.Type.Name()} to {target.Name()}");
         if (value.Type == SqlType.Json && target == SqlType.Jsonb) return SqlValue.Jsonb(JsonInput.Parse(value.AsJsonText()));
         if (value.Type == SqlType.Jsonb && target == SqlType.Json) return SqlValue.Json(value.AsJsonb().ToString());
         if (target == SqlType.Text) return SqlValue.Text(value.ToString());

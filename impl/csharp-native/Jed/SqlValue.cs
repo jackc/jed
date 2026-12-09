@@ -51,6 +51,11 @@ public readonly partial struct SqlValue
     public static SqlValue Array(SqlArray array) => new(SqlType.Array(array.ElementType), true, payload: array);
     public static SqlValue Range(SqlRange range) => new(range.Type, true, payload: range);
     public static SqlValue Composite(SqlComposite composite) => new(composite.Type, true, payload: composite);
+    internal static SqlValue EnumValue(SqlType type, EnumLabel label) => new(type, true, payload: label);
+    internal EnumLabel AsEnum()
+    {
+        RequireValue(); if (Type.Kind != SqlKind.Enum) throw Errors.Type("value is not an enum"); return (EnumLabel)payload!;
+    }
     public SqlArray AsArray()
     {
         RequireValue(); if (Type.Kind != SqlKind.Array) throw Errors.Type("value is not an array"); return (SqlArray)payload!;
@@ -157,6 +162,7 @@ public readonly partial struct SqlValue
         SqlKind.Array => ((SqlArray)payload!).ToString(),
         SqlKind.Range => ((SqlRange)payload!).ToString(),
         SqlKind.Composite => ((SqlComposite)payload!).ToString(),
+        SqlKind.Enum => ((EnumLabel)payload!).Label,
         SqlKind.F32 or SqlKind.F64 => FloatValue.Render(AsFloat(), Type == SqlType.F32),
         SqlKind.Bytea => "\\x" + Convert.ToHexStringLower((byte[])payload!),
         SqlKind.Uuid => new Guid((byte[])payload!, bigEndian: true).ToString("D", CultureInfo.InvariantCulture),

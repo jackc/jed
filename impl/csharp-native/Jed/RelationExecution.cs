@@ -60,7 +60,14 @@ if (set.Operation != "union" || !set.All)
         Resolve.RequireOrderable(pair.First.Type); Resolve.RequireOrderable(pair.Second.Type);
         CollationRules.Require(CollationRules.Merge(new[] { pair.First.Collation, pair.Second.Collation }), true);
     }
-var columns = left.Columns.Select((column, index) => column with { Type = Resolve.Common(column.Type, right.Columns[index].Type), Qualifier = null,
+                SqlType Column(BoundColumn a, BoundColumn b)
+                {
+                    // types.md §5: a bare string literal column is read as the other arm's type.
+                    if (a.Literal is { } literal && Resolve.AdaptsBareLiteral(b.Type)) { _ = Resolve.Cast(literal.Constant, b.Type); return b.Type; }
+                    if (b.Literal is { } other && Resolve.AdaptsBareLiteral(a.Type)) { _ = Resolve.Cast(other.Constant, a.Type); return a.Type; }
+                    return Resolve.Common(a.Type, b.Type);
+                }
+var columns = left.Columns.Select((column, index) => column with { Type = Column(column, right.Columns[index]), Qualifier = null, Literal = null,
                     Collation = CollationRules.Merge(new[] { column.Collation, right.Columns[index].Collation })?.Implicit() }).ToArray();
                 return SetPlanning.Build(left, right, columns, set.Operation, set.All, meter, cancellationToken);
             }
@@ -477,7 +484,7 @@ var columns = left.Columns.Select((column, index) => column with { Type = Resolv
         dependencies.UnionWith(inputDependencies);
         foreach (var buffer in buffers) dependencies.UnionWith(buffer.Dependencies);
         dependencies.Remove(frame);
-var outputColumns = plan.Projections.Select(projection => new BoundColumn(projection.Name, projection.Expression.Type, Collation: projection.Expression.Collation)).ToArray();
+var outputColumns = plan.Projections.Select(projection => new BoundColumn(projection.Name, projection.Expression.Type, Collation: projection.Expression.Collation) { Literal = projection.Expression.BareLiteral ? projection.Expression : null }).ToArray();
 PreparedRelation Build(SelectPlan requested)
 {
     var active = requested;

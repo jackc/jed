@@ -1,7 +1,12 @@
 namespace Jed;
 
 internal sealed record CreateTypeSyntax(string Name, ColumnSyntax[] Fields) : StatementSyntax;
-internal sealed record DropTypeSyntax(string Name, bool IfExists, bool Cascade) : StatementSyntax;
+internal sealed record DropTypeSyntax(string Name, bool IfExists, bool Cascade) : StatementSyntax
+{
+    internal string[]? More { get; init; }
+}
+internal sealed record CreateEnumSyntax(string Name, string[] Labels) : StatementSyntax;
+internal sealed record AlterEnumSyntax(string Name, string Label, bool IfNotExists, string? Neighbor, bool Before) : StatementSyntax;
 
 internal sealed record ConstraintSyntax(string Kind, string? Name, string[] Columns, Expression? Expression = null,
     string? Text = null, string? Parent = null, string[]? ParentColumns = null, byte OnDelete = 0, byte OnUpdate = 0, bool MatchFull = false, ExclusionSyntax? Exclusion = null);
@@ -64,7 +69,14 @@ internal sealed partial class Parser
         if (Eat("sequence")) return CreateSequence();
         if (Eat("type"))
         {
-            var name = QualifiedName(); Expect("as"); Expect("("); var fields = new List<ColumnSyntax>();
+            var name = QualifiedName(); Expect("as");
+            if (Eat("enum"))
+            {
+                Expect("("); var labels = new List<string>();
+                if (!Is(")")) do { labels.Add(StringLiteral()); } while (Eat(","));
+                Expect(")"); return new CreateEnumSyntax(name, labels.ToArray());
+            }
+            Expect("("); var fields = new List<ColumnSyntax>();
             do
             {
                 var field = Name(); var type = TypeName(); var notNull = Eat("not"); if (notNull) Expect("null");
@@ -215,8 +227,23 @@ internal sealed partial class Parser
         if (Eat("cascade")) return 2;
         Expect("set"); if (Eat("null")) return 3; Expect("default"); return 4;
     }
+    private string StringLiteral()
+    {
+        if (token.Kind != TokenKind.String) throw Errors.Syntax("expected string literal");
+        return Take().Text;
+    }
     private StatementSyntax AlterDefinition()
     {
+        if (Eat("type"))
+        {
+            var typeName = QualifiedName();
+            if (!Eat("add")) throw Errors.Unsupported("this ALTER TYPE form");
+            Expect("value"); var ifNotExists = Is("if") && Eat("if"); if (ifNotExists) { Expect("not"); Expect("exists"); }
+            var label = StringLiteral(); string? neighbor = null; var before = false;
+            if (Eat("before")) { before = true; neighbor = StringLiteral(); }
+            else if (Eat("after")) neighbor = StringLiteral();
+            return new AlterEnumSyntax(typeName, label, ifNotExists, neighbor, before);
+        }
         if (Eat("view")) return AlterView();
         if (Eat("sequence")) return AlterSequence();
         Expect("table"); var optional = Is("if") && Peek().Text == "exists" && Eat("if"); if (optional) Expect("exists");
