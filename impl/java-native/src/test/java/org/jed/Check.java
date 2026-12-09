@@ -54,6 +54,7 @@ public final class Check {
                 GinPostingRunsTest.main(new String[] { Path.of(args.length == 2 ? args[1] : "spec", "encoding/gin_posting_runs.toml").toString() });
                 EncodingTest.main(new String[0]);
                 JsonbKeyTest.main(new String[] { Path.of(args.length == 2 ? args[1] : "spec", "encoding/jsonb.toml").toString() });
+                EnumVectorsTest.main(new String[] { Path.of(args.length == 2 ? args[1] : "spec", "encoding/enum.toml").toString() });
                 RowSpoolTest.main(new String[0]);
                 StoredRowTest.main(new String[] { Path.of(args.length == 2 ? args[1] : "spec", "fileformat/fixtures").toString() });
                 TableLeafCodecTest.main(new String[] { Path.of(args.length == 2 ? args[1] : "spec", "fileformat/fixtures").toString() });

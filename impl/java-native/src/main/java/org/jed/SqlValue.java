@@ -154,6 +154,8 @@ public final class SqlValue {
     }
     public String asText() {
         if (isNull) throw new SqlException("22004", "SQL NULL has no payload");
+        // An enum value reads into a string as its label (api.md §11.2).
+        if (type.kind() == SqlType.Kind.ENUM) return ((EnumLabels.Label) payload).text;
         if (type.kind() != SqlType.Kind.TEXT && type.kind() != SqlType.Kind.BPCHAR) throw SqlException.typeMismatch("expected TEXT, got " + type);
         return (String) payload;
     }
@@ -177,6 +179,7 @@ public final class SqlValue {
             case F32 -> (float) Double.longBitsToDouble(bits);
             case F64 -> Double.longBitsToDouble(bits);
             case BYTEA -> ((byte[]) payload).clone();
+            case ENUM -> ((EnumLabels.Label) payload).text;
             default -> payload;
         };
     }
