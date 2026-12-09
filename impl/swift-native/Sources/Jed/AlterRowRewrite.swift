@@ -58,6 +58,9 @@ internal enum AlterRowRewrite {
             try context.meter.step(); context.meter.charge(1)
             let source = ScanRecord(record, types: original.tree.types, pager: original.tree.pool?.pager)
             var values = try original.tree.types.indices.map { try source.value($0) }
+            // Each new column's source column when no step replaced its value
+            // (large-values.md §15.2): such a value keeps its stored form and chain.
+            var origins: [Int?] = Array(original.tree.types.indices)
             for (stepIndex, step) in steps.enumerated() {
                 switch step {
                 case .append(let column, let type, let expression):
@@ -69,12 +72,12 @@ internal enum AlterRowRewrite {
                         try plan.apply(value, context: context)
                     }
                     if column.notNull && !column.generatedVirtual && value.isNull { throw JedError("23502", "column \(column.name) contains null values").object(table: table.name, column: column.name) }
-                    values.append(value)
-                case .remove(let ordinal): values.remove(at: ordinal)
+                    values.append(value); origins.append(nil)
+                case .remove(let ordinal): values.remove(at: ordinal); origins.remove(at: ordinal)
                 case .convert(let ordinal, let expression):
                     var execution = context; let stable = values
                     execution.column = { stable[$0] }
-                    values[ordinal] = try execution.evaluate(expression)
+                    values[ordinal] = try execution.evaluate(expression); origins[ordinal] = nil
                 }
             }
             for (index, expression) in virtualNotNull {
@@ -97,7 +100,15 @@ internal enum AlterRowRewrite {
             guard keys.insert(key).inserted else { throw JedError("23505", "duplicate key value violates primary key of \(table.name)")
                 .object(table: table.name, constraint: CatalogSQL.objectName(table.name, label: "pkey"),
                     detail: context.errorDetail?.primary(table, types: types, value: { values[$0] }, ending: "is duplicated.")) }
-            let rewritten = try RecordDisposition.plan(key: key, values: values.map(RecordInput.value), types: types,
+            // A copied value of a column outside the new primary key, of an
+            // unchanged stored type, is settled as an UPDATE's carried value is.
+            let inputs = values.indices.map { index -> RecordInput in
+                if let origin = origins[index], !table.primaryKey.contains(index), types[index] == original.tree.types[origin] {
+                    return .kept(record.cells[origin], pending: record.overflows[origin])
+                }
+                return .value(values[index])
+            }
+            let rewritten = try RecordDisposition.plan(key: key, values: inputs, types: types,
                 codec: original.tree.codec, layout: .table(types: types, primaryKey: table.primaryKey), meter: compression, pager: original.tree.pool?.pager)
             rows.append(Row(key: key, values: values, record: rewritten))
         }

@@ -53,9 +53,10 @@ final class RootResidencyBoundaryTests: XCTestCase {
         return (reopened, try XCTUnwrap(reopened.prepare(working, verifyLiveCount: true)))
     }
 
-    func testMixedRootDropsEveryPayloadCacheAfterPersistenceButFreshRootRetainsIt() throws {
+    func testPersistedRootDropsEveryPayloadCacheFreshOrMixed() throws {
         let freshDevice = RootRefaultDevice(), fresh = try seeded(freshDevice)
-        XCTAssertFalse(try XCTUnwrap(fresh.committed.tables[tableName]?.get(key(1))).overflows.isEmpty)
+        // A root of only resident values is re-faulted too (large-values.md §15.2, 2026-12).
+        XCTAssertTrue(try XCTUnwrap(fresh.committed.tables[tableName]?.get(key(1))).overflows.isEmpty)
         let device = RootRefaultDevice(), (domain, plan) = try mixed(device)
         XCTAssertFalse(try XCTUnwrap(plan.snapshot.tables[tableName]?.get(key(2))).overflows.isEmpty)
         let committed = try domain.persist(plan)

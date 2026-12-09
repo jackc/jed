@@ -323,7 +323,7 @@ final class StorageDomainBoundaryTests: XCTestCase {
         XCTAssertGreaterThan(try domain.pager.allocationSnapshot(reuseAllowed: true).persistedFree.count, 0)
     }
 
-    func testResidentRootRewritesFreshChainsUntilReload() throws {
+    func testResidentRootKeepsChainsAcrossCommits() throws {
         let device = MemoryBlockStore(), domain = try StorageDomain.create(store: device, kind: .file, catalogID: 40, pageSize: 256)
         var working = domain.committed
         try table("t", snapshot: &working, blob: true)
@@ -334,11 +334,13 @@ final class StorageDomainBoundaryTests: XCTestCase {
         let t = try name("t"), old = domain.committed
         guard case .resident(let root) = old.tables[t]!.tree.root else { return XCTFail("root leaf must stay resident") }
         XCTAssertTrue(root.isLeaf)
-        XCTAssertNotNil(try old.tables[t]!.get(key(1))!.overflows[1])
+        // The root is re-read from the page its commit wrote (large-values.md
+        // §15.2): its rows hold their chains, not the written payloads.
+        XCTAssertTrue(try old.tables[t]!.get(key(1))!.overflows.isEmpty)
         working = old; var store = working.tables[t]!
         try store.remove(key(3)); working.setTableStore(t, store)
         let plan = try XCTUnwrap(domain.prepare(working, verifyLiveCount: true))
-        XCTAssertEqual(plan.pages.body.filter { $0.bytes[0] == 4 }.count, 6)
+        XCTAssertEqual(plan.pages.body.filter { $0.bytes[0] == 4 }.count, 0)
         _ = try domain.persist(plan)
         guard case .bytea(let pinned) = try old.tables[t]!.get(key(3))!.materialize(column: 1, type: TypeDescriptor(.scalar(.bytea)), pager: domain.pager) else {
             return XCTFail("pinned overflow value changed kind")

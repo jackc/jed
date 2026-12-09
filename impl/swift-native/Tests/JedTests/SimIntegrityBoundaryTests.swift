@@ -3,7 +3,7 @@ import XCTest
 @testable import Jed
 
 final class SimIntegrityBoundaryTests: XCTestCase {
-    func testRetainedRootPayloadMustMatchItsSealedChain() throws {
+    func testCommittedRootRetainsNoPayloadOnlyItsChain() throws {
         let device = MemoryBlockStore(), storage = try StorageDomain.create(store: device, kind: .file, catalogID: 1, pageSize: 512)
         let name = try SQLText("t"), integer = TypeDescriptor(.scalar(.i64)), bytes = TypeDescriptor(.scalar(.bytea))
         var snapshot = storage.committed, image = snapshot.catalog
@@ -20,17 +20,11 @@ final class SimIntegrityBoundaryTests: XCTestCase {
         _ = try storage.persist(XCTUnwrap(storage.prepare(snapshot)))
         let tree = try XCTUnwrap(storage.committed.tables[name]).tree
         let root = try tree.resolve(XCTUnwrap(tree.root))
-        XCTAssertFalse(root.pending.isEmpty)
+        // A committed root is re-read from its page (large-values.md §15.2):
+        // it retains no payload, only the reference to its sealed chain.
+        XCTAssertTrue(root.pending.isEmpty)
+        XCTAssertNotNil(try root.record(at: 0).cells[1].largeFacts(encrypted: false)?.external)
         try SimIntegrity.live(storage)
-        let head = try XCTUnwrap(root.record(at: 0).cells[1].largeFacts(encrypted: false)?.external)
-        var changed = try storage.pager.readBody(head)
-        changed[16] ^= 1
-        let sealed = try storage.pager.codec.sealBody(pageIndex: head.index, plaintext: changed, salt: [])
-        try device.write(at: UInt64(head.index) * UInt64(storage.pager.pageSize), bytes: sealed.bytes)
-        XCTAssertThrowsError(try SimIntegrity.live(storage)) {
-            XCTAssertEqual(($0 as? JedError)?.code, "XX001")
-            XCTAssertTrue(String(describing: $0).contains("cache differs from its committed chain"))
-        }
     }
 
     func testFrozenStaleRootRegressionChecksResidentReferences() throws {

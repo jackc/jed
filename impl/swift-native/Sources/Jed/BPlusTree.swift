@@ -259,8 +259,14 @@ internal struct BPlusTree: Sendable {
             return tree
         }
         var seen: Set<UInt32> = []
-        tree.root = try tree.loadSkeleton(reference, pageCount: pageCount, lower: nil, upper: nil,
+        let root = try tree.loadSkeleton(reference, pageCount: pageCount, lower: nil, upper: nil,
                                          depth: 1, seen: &seen)
+        // A root leaf has no parent to hold an on-disk reference, so it is
+        // faulted at open and stays in the tree (large-values.md §15.2), as a
+        // root written by a commit does: a later read of it reaches no pool.
+        if case .onDisk(let leaf, _, _) = root {
+            tree.root = .resident(TreeNode(leaf: try pool.load(leaf, types: types, layout: layout), reference: leaf))
+        } else { tree.root = root }
         return tree
     }
 
@@ -647,21 +653,25 @@ internal struct BPlusTree: Sendable {
         return true
     }
 
-    /// A mixed resident root is re-faulted after persistence when any unchanged
-    /// external value was inherited from disk. That converts the entire leaf
-    /// to stored references, including fresh values serialized beside it.
-    /// A root containing only resident values keeps those payloads instead.
+    /// A root leaf has no parent to hold an on-disk reference, so it stays in
+    /// the tree, re-faulted from the page the commit just wrote: its rows
+    /// become the stored forms on disk, and the next commit that rewrites the
+    /// leaf keeps their chains as it does for any other leaf (large-values.md
+    /// §15.2). A failed re-fault is fatal (the caller poisons the writer) only
+    /// when the resident rows name inherited chains the commit may have freed;
+    /// otherwise the root stays as it is and a later read reports the page.
     mutating func refaultRoot(afterWriting written: Set<UInt32>,
                              read: (PageReference, [TypeDescriptor], LeafLayout) throws -> PackedLeaf) throws {
         guard pool != nil, case .resident(let node) = root, node.isLeaf,
               let reference = node.reference, written.contains(reference.index) else { return }
-        for row in 0..<node.entryCount {
-            let record = node.record(at: row)
-            for column in record.cells.indices where record.overflows[column] == nil {
-                if try record.cells[column].largeFacts(encrypted: codec.reservedBytes != 0)?.external != nil {
-                    let leaf = try read(reference, types, layout)
-                    root = .resident(TreeNode(leaf: leaf, reference: reference))
-                    return
+        do {
+            let leaf = try read(reference, types, layout)
+            root = .resident(TreeNode(leaf: leaf, reference: reference))
+        } catch {
+            for row in 0..<node.entryCount {
+                let record = node.record(at: row)
+                for column in record.cells.indices where record.overflows[column] == nil {
+                    if try record.cells[column].largeFacts(encrypted: codec.reservedBytes != 0)?.external != nil { throw error }
                 }
             }
         }

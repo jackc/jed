@@ -27,7 +27,7 @@ final class CursorAdmissionBoundaryTests: XCTestCase {
         let storage = try StorageDomain.create(store: device, kind: .file, catalogID: Database.allocateCatalogID(), pageSize: 512)
         let seed = Database(core: DatabaseCore(storage: storage), environment: environment)
         try seed.execute("CREATE TABLE t(id i32 PRIMARY KEY, value text)")
-        try seed.execute("INSERT INTO t SELECT i,'value' FROM generate_series(1,80) g(i)")
+        try seed.execute("INSERT INTO t SELECT i * 2,'value' FROM generate_series(1,400) g(i)")
         try seed.close()
         let reopened = try StorageDomain.open(store: device, kind: .file, catalogID: Database.allocateCatalogID(), cacheBytes: 1,
             validateCatalog: { try CatalogEnvironment.validate($0, environment: environment) })
@@ -45,29 +45,32 @@ final class CursorAdmissionBoundaryTests: XCTestCase {
     func testFixedPointChargesAtOpenAndDefersLeafFaultAndRowCost() throws {
         let (database, device) = try fixture(); defer { try? database.close() }
         let height = Int64(try tree(database).height)
-        XCTAssertGreaterThan(height, 0)
+        XCTAssertGreaterThan(height, 1, "the fixture spans several leaves")
+        // A point lookup past a one-leaf table charges its descent and one
+        // index_fetch (cost.md §3, bounded scan / point lookup).
+        let point = height + ScanCost.indexFetchWeight
         device.reset(reject: true)
         let rows = try database.query("SELECT id FROM t WHERE id=40 ORDER BY id")
-        XCTAssertEqual(rows.cost, height); XCTAssertEqual(device.reads, 0)
+        XCTAssertEqual(rows.cost, point); XCTAssertEqual(device.reads, 0)
         fails("58030") { try rows.next() }
         XCTAssertTrue(rows.isClosed); XCTAssertEqual(rows.error?.code, "58030")
         XCTAssertEqual(database.core.livePinCount, 0)
         device.reset()
         let session = try database.session(); defer { session.close() }
-        session.maxCost = height
+        session.maxCost = point
         let atCeiling = try session.query("SELECT id FROM t WHERE id=40 ORDER BY id")
-        XCTAssertEqual(atCeiling.cost, height); XCTAssertEqual(device.reads, 0)
+        XCTAssertEqual(atCeiling.cost, point); XCTAssertEqual(device.reads, 0)
         fails("54P01") { try atCeiling.next() }
-        XCTAssertEqual(atCeiling.cost, height)
-        session.maxCost = height + 1
+        XCTAssertEqual(atCeiling.cost, point)
+        session.maxCost = point + 1
         let limited = try session.query("SELECT id FROM t WHERE id=40 ORDER BY id")
-        XCTAssertEqual(limited.cost, height)
+        XCTAssertEqual(limited.cost, point)
         fails("54P01") { try limited.next() }
-        XCTAssertEqual(limited.cost, height + 1)
+        XCTAssertEqual(limited.cost, point + 1)
         XCTAssertEqual(database.core.livePinCount, 0)
         session.maxCost = 1
-        let missed = try session.query("SELECT id FROM t WHERE id=400 ORDER BY id")
-        XCTAssertEqual(missed.cost, height); XCTAssertNil(try missed.next())
+        let missed = try session.query("SELECT id FROM t WHERE id=41 ORDER BY id")
+        XCTAssertEqual(missed.cost, point); XCTAssertNil(try missed.next())
         let zero = try session.query("SELECT id FROM t ORDER BY id LIMIT 0")
         XCTAssertEqual(zero.cost, Int64(try tree(database).nodeCount)); XCTAssertNil(try zero.next())
     }
@@ -81,13 +84,13 @@ final class CursorAdmissionBoundaryTests: XCTestCase {
         device.reset()
         let rows = try database.query("SELECT value FROM t WHERE id=40 ORDER BY id")
         XCTAssertEqual(device.reads, 1, "resident interior skeleton leaves one fused point fault")
-        XCTAssertEqual(rows.cost, Int64(try tree(database).height))
+        XCTAssertEqual(rows.cost, Int64(try tree(database).height) + ScanCost.indexFetchWeight)
         database.core.storage.pool.invalidateAll(); device.reset(reject: true)
         XCTAssertEqual(try rows.nextRow()?.get(0, as: String.self), "value")
         XCTAssertNil(try rows.next()); XCTAssertEqual(device.reads, 0)
         device.reset()
-        let missing = try database.query("SELECT value FROM t WHERE id=400 ORDER BY id")
-        XCTAssertEqual(missing.cost, Int64(try tree(database).height))
+        let missing = try database.query("SELECT value FROM t WHERE id=41 ORDER BY id")
+        XCTAssertEqual(missing.cost, Int64(try tree(database).height) + ScanCost.indexFetchWeight)
         XCTAssertNil(try missing.next())
     }
 
