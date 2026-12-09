@@ -98,7 +98,8 @@ module JedNative
     # A candidate's order is a structural fact. No expression is evaluated here.
     def scan_candidate_order(statement, stored, candidate)
       return :blocking unless statement && streaming_select_shape?(statement)
-      orders = statement[:order_by] || []
+      orders = stream_order_by(statement)
+      return :blocking unless orders
       return :none if orders.empty?
       secondary = %i[secondary secondary_interval].include?(candidate[:kind])
       metadata = secondary ? stored[:native_secondary_metadata][candidate[:name]] : stored[:native_primary_metadata]
@@ -314,7 +315,8 @@ module JedNative
       work = access[:kind] == :gin ? rows : access[:kind] == :gist ? pages : 0
       original_rows = rows
       order = scan_candidate_order(statement, stored, access)
-      limit = statement && statement[:limit] && plan_constant(plan_compile(statement[:limit], []))
+      # A DISTINCT ON plan is chosen without its LIMIT/OFFSET (planner.md §4).
+      limit = statement && !statement[:distinct_on] && statement[:limit] && plan_constant(plan_compile(statement[:limit], []))
       offset = statement && statement[:offset] ? plan_constant(plan_compile(statement[:offset], [])) || 0 : 0
       if order != :blocking && limit.is_a?(Integer)
         target = [limit + offset, 0].max

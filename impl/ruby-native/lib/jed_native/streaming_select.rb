@@ -18,13 +18,19 @@ module JedNative
       resolved = resolved_read_plan(statement, stored)
       scope, projections, expressions, columns = resolved.scope, resolved.projections, resolved.expressions, resolved.columns
       return super if expressions.any? { |expression| aggregate_expr?(expression) }
-      validate_aggregate_scope(statement, scope, false) if statement[:distinct]
+      validate_aggregate_scope(statement, scope, false) if statement[:distinct] && !statement[:distinct_on]
       predicate = resolved.predicate
       # Budget/profile lanes retain their original incremental charge schedule.
       point = resolved.point unless @explain_profile_frames || @max_cost.positive? || @lifetime_max_cost.positive? || @query_memory
       access = scan_access_plan(stored, predicate, statement) unless point
       order = point ? :none : access[:order]
-      return super if order == :blocking
+      return super if order == :blocking || statement[:distinct_on] && order == :none
+      # DISTINCT ON over its own sort order (planner.md §4): the previous kept
+      # row's ON key decides each row's run, compared unmetered.
+      if statement[:distinct_on]
+        distinct_keys = stream_distinct_on_keys(statement, scope, projections)
+        return super unless distinct_keys
+      end
       pipeline_mode = :stream unless resolved.point || statement[:distinct] || @query_memory ||
                                       @explain_profile_frames || @native_pipeline_disabled
       kernels = native_compiled_kernels(resolved, predicate, expressions, pipeline: pipeline_mode,
@@ -55,10 +61,11 @@ module JedNative
       scan_resume = @cost if @explain_profile_frames
       output = cursor_output(columns)
       memory_owner = query_memory_owner if @query_memory && query_memory_collect_result?
-      if statement[:distinct]
+      if statement[:distinct] && !distinct_keys
         seen = spill_available? ? SpillStateMap.new(self) : {}
         seen_owner = query_memory_owner if @query_memory && seen.is_a?(Hash)
       end
+      previous_key = nil
       unless limit == 0
         if pipeline
           pipeline.call(self, input, @params, output, offset, limit)
@@ -72,6 +79,13 @@ module JedNative
               accepted = !predicate || (predicate_kernel ? predicate_kernel.call(self, row, @params) : evaluate(predicate, row)) == true
               profile_accumulate(:filter, @cost - filter_start) if @explain_profile_frames
               next unless accepted
+              if distinct_keys
+                metered = @cost
+                key = distinct_keys.map { |expression| evaluate(expression, row) }
+                @cost = metered
+                next if previous_key && distinct_keys.each_index.all? { |i| order_compare(key[i], previous_key[i], {}).zero? }
+                previous_key = key
+              end
               if seen
                 result_row = projection_kernel ? projection_kernel.call(self, row, @params) : expressions.map { |expression| evaluate(expression, row) }
                 charge_hash_keys(result_row)
@@ -99,6 +113,7 @@ module JedNative
         end
       end
       profile_inherit(:filter, :scan) if @explain_profile_frames
+      profile_inherit(:distinct, predicate ? :filter : :scan) if @explain_profile_frames && distinct_keys
       profile_checkpoint(:root) if @explain_profile_frames
       result = Relation.new(columns: columns, rows: output)
       query_memory_attach(result, memory_owner) if memory_owner
@@ -119,11 +134,66 @@ module JedNative
       name = statement[:from][0][:name]
       return false unless @tables.key?(name) && !@ctes.key?(name)
       return false if columnar_cursor?(statement)
-      return false unless statement[:limit] || statement[:offset] || !(statement[:order_by] || []).empty? || cursor_output? || statement[:columns].any? { |column| column[:expr][:kind] != :column && column[:expr][:kind] != :star }
+      return false unless statement[:limit] || statement[:offset] || !(statement[:order_by] || []).empty? || statement[:distinct_on] || cursor_output? || statement[:columns].any? { |column| column[:expr][:kind] != :column && column[:expr][:kind] != :star }
       true
     end
 
+    # The sort a scan must yield to serve a statement: its ORDER BY, and for
+    # DISTINCT ON the ORDER BY with the unmatched ON keys appended (planner.md
+    # §4). nil when DISTINCT ON keys do not lead the ORDER BY (42P10, raised by
+    # the sorting path) or a key cannot be resolved here.
+    def stream_order_by(statement)
+      orders = statement[:order_by] || []
+      return orders unless statement[:distinct_on]
+      @native_distinct_on_orders ||= {}.compare_by_identity
+      return @native_distinct_on_orders[statement] if @native_distinct_on_orders.key?(statement)
+      @native_distinct_on_orders.shift if @native_distinct_on_orders.length >= 64
+      @native_distinct_on_orders[statement] = distinct_on_effective_orders(statement, orders)
+    end
+
+    def stream_distinct_on_keys(statement, scope, projections)
+      statement[:distinct_on].map do |node|
+        node = distinct_on_key_node(node, projections)
+        return nil unless node && metadata_expression?(node)
+        compile(node, scope)
+      end
+    end
+
     private
+
+    def distinct_on_key_node(node, projections)
+      if node[:kind] == :literal && node[:value].is_a?(Integer)
+        projections[node[:value] - 1]&.dig(:expr)
+      elsif node[:kind] == :column && !node[:table] && (projection = projections.find { |entry| (entry[:alias] || expression_name(entry[:expr])) == node[:name] })
+        projection[:expr]
+      else
+        node
+      end
+    end
+
+    def distinct_on_effective_orders(statement, orders)
+      source = statement[:from].first
+      stored = @tables[source[:name]]
+      return nil unless stored
+      scope = table_columns(stored, source[:alias] || source[:name])
+      projections = expand_stars(statement[:columns], scope)
+      resolve = lambda do |node|
+        node = distinct_on_key_node(node, projections)
+        node && metadata_expression?(node) ? compile(node, scope) : nil
+      end
+      keys = statement[:distinct_on].map { |node| [node, resolve.call(node)] }
+      return nil if keys.any? { |_, expression| expression.nil? }
+      keys = keys.uniq { |_, expression| expression }
+      ordered = orders.map { |order| resolve.call(order[:expr]) }
+      member = ->(expression) { expression && keys.any? { |_, key| same_key_expression?(key, expression) } }
+      leading = ordered.take_while { |expression| member.call(expression) }
+      unmatched = keys.reject { |_, key| ordered.any? { |expression| expression && same_key_expression?(expression, key) } }
+      in_leading = keys.all? { |_, key| leading.any? { |expression| same_key_expression?(expression, key) } }
+      return nil if !in_leading && leading.length < ordered.length
+      orders + unmatched.map { |node, _| { expr: node, direction: :asc } }
+    rescue Error
+      nil
+    end
 
     def streaming_query_projection?(node)
       pending = [node]
@@ -141,8 +211,8 @@ module JedNative
     end
 
     def streaming_select_syntax?(statement)
-      return false unless statement[:kind] == :select && !statement[:with] && !statement[:distinct_on] && !statement[:having]
-      return false if statement[:distinct] && (statement[:order_by] || []).empty?
+      return false unless statement[:kind] == :select && !statement[:with] && !statement[:having]
+      return false if statement[:distinct] && !statement[:distinct_on] && (statement[:order_by] || []).empty?
       return false unless (statement[:joins] || []).empty? && (statement[:group_by] || []).empty? && (statement[:windows] || {}).empty?
       sources = statement[:from] || []
       return false unless sources.length == 1 && sources[0][:kind] == :table

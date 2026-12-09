@@ -93,7 +93,7 @@ module JedNative
     end
 
     def rewrite_body_predicate(query, indexed, output_types, equality_preserved)
-      return if query[:limit] || query[:offset] || query[:with] || query[:distinct_on]
+      return if query[:limit] || query[:offset] || query[:with]
       indices = body_slot_indices(indexed).uniq
       if %i[set_operation setop].include?(query[:kind])
         return if !equality_preserved && !(query[:op].to_s == 'union' && query[:all])
@@ -120,6 +120,20 @@ module JedNative
       partition_slots = windows.map do |window|
         resolve_window_spec(window[:over], definitions)[:partition_by].filter_map { |key| compile(key, scope).value if key[:kind] == :column }
       end
+      # DISTINCT ON (planner.md §3): only a bare ON key's column moves, so a
+      # conjunct keeps or drops whole key classes.
+      if query[:distinct_on]
+        on_slots = query[:distinct_on].filter_map do |key|
+          if key[:kind] == :literal && key[:value].is_a?(Integer)
+            key = projections[key[:value] - 1]&.dig(:expr)
+          elsif key[:kind] == :column && !key[:table] && (projection = projections.find { |entry| (entry[:alias] || expression_name(entry[:expr])) == key[:name] })
+            key = projection[:expr]
+          end
+          next unless key && key[:kind] == :column
+          compiled = compile(key, scope)
+          compiled.value if compiled.kind == :column
+        end
+      end
       replacements = {}
       indices.each do |index|
         expression = projections[index]&.dig(:expr)
@@ -127,6 +141,7 @@ module JedNative
         compiled = compile(expression, scope)
         return unless compiled.kind == :column
         return if grouped && !group_slots.include?(compiled.value)
+        return if on_slots && !on_slots.include?(compiled.value)
         return unless partition_slots.all? { |slots| slots.include?(compiled.value) }
         target = output_types[index]
         return unless body_widening?(compiled.type, target)

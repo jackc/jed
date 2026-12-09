@@ -253,7 +253,6 @@ module JedNative
       raise Error.new('42804', 'WHERE requires boolean') if predicate && !%w[boolean unknown].include?(predicate.type)
       node = stored ? plan_scan(stored, predicate, statement) : plan_node('Result', '-', 1, 0, [], :scan)
       streaming_order = node.access ? node.access[:order] : :blocking
-      streaming_order = :blocking if statement[:distinct_on]
       if %i[forward reverse].include?(streaming_order)
         node.detail += if %i[secondary secondary_interval].include?(node.access[:kind])
           "; ordered: index order: #{node.access[:name]}"
