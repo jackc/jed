@@ -19,6 +19,7 @@ import qualified Data.Map.Strict as M
 import Data.Maybe (isJust, isNothing)
 import qualified Data.Set as S
 import Jed.Ast
+import Jed.Gen.Keywords (reservedKeywords)
 import Jed.Error
 import Jed.Lexer
 
@@ -2561,6 +2562,8 @@ nameOrCall t = do
     | p -> advance >> functionCall n bare
     | otherwise -> do
         s <- peek
+        -- a reserved word never heads a typed literal (grammar.md §36)
+        when (tKind s == TString && bare && n `elem` reservedKeywords) $ syntax ("syntax error at or near \"" ++ tText s ++ "\"")
         if tKind s == TString
           then do
             _ <- advance

@@ -82,6 +82,8 @@ outputs["ArgCoercion.hs"] = body
 keywords = TomlRB.load_file(File.join(spec, "grammar/pg_keywords.toml")).fetch("keywords").map { _1.fetch("word") }
 body = header.call("Keywords", "spec/grammar/pg_keywords.toml")
 body += "-- | PostgreSQL keywords quote_ident double-quotes (every non-unreserved keyword).\nquotedKeywords :: [String]\nquotedKeywords =\n  #{list.call(keywords)}\n"
+reserved = TomlRB.load_file(File.join(spec, "grammar/pg_keywords.toml")).fetch("keywords").select { _1.fetch("category") == "reserved" }.map { _1.fetch("word") }
+body += "\n-- | PostgreSQL's reserved keywords: never the head of a typed string literal (grammar.md §36).\nreservedKeywords :: [String]\nreservedKeywords =\n  #{list.call(reserved)}\n"
 outputs["Keywords.hs"] = body
 
 fmt = TomlRB.load_file(File.join(spec, "types/formatting.toml"))

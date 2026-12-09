@@ -32,6 +32,8 @@ module Jed.Resolve
   , lookupName
   , exprNodes
   , exprCorrelated
+  , literalAdapts
+  , isBareString
   ) where
 
 import Control.Exception (catch, throwIO, try)
@@ -1385,7 +1387,13 @@ nullIf _ _ = throwIO (syntaxError "NULLIF requires two arguments")
 
 extrema :: Resolver -> String -> [Expr] -> IO Expression
 extrema r kind as = do
-  args <- mapM (\a -> resolve r a Nothing) as
+  args0 <- mapM (\a -> resolve r a Nothing) as
+  -- bare string literals take no part in choosing the common type (types.md §5)
+  let others = [exType e | (a, e) <- zip as args0, not (isBareString a), not (isNullLit a)]
+  hint <- if any isBareString as && not (null others) then either (const Nothing) Just <$> pure (foldl (\acc t -> acc >>= \x -> common x t) (Right tUnknown) others) else pure Nothing
+  args <- forM (zip as args0) $ \(a, e) -> case hint of
+    Just h | isBareString a && literalAdapts h -> resolve r a (Just h)
+    _ -> pure e
   t0 <- throwR (foldl (\acc e -> acc >>= \t -> common t (exType e)) (Right tUnknown) args)
   let rt = if tKind t0 == KUnknown then tText else t0
   throwR (requireComparable rt)
@@ -1415,10 +1423,20 @@ conditional r input arms otherwise' context = do
   tStart <- readIORef (rTouched r)
   (inp, inpT) <- capture (mapM (\i -> resolve r i Nothing) input)
   armTs <- newIORef []
-  (conds, results, rtype) <- go armTs arms context [] []
-  (other, otherT) <- capture (resolve r otherwise' rtype)
+  (conds, results0, rtype) <- go armTs arms context [] []
+  (other0, otherT) <- capture (resolve r otherwise' rtype)
   armT <- readIORef armTs
-  rtype' <- if isNullLit otherwise' then pure rtype else Just <$> maybe (pure (exType other)) (\t -> throwR (common t (exType other))) rtype
+  rtype0 <- if isNullLit otherwise' || (isBareString otherwise' && isNothing rtype) then pure rtype else Just <$> maybe (pure (exType other0)) (\t -> throwR (common t (exType other0))) rtype
+  let deferred = [res | (_, res) <- arms, isBareString res] ++ [otherwise' | isBareString otherwise']
+  rtype' <- case rtype0 of
+    Just h | not (null deferred) && not (literalAdapts h) -> Just <$> throwR (common h tText)
+    Nothing | not (null deferred) -> pure (Just tText)
+    _ -> pure rtype0
+  let adaptLit res e = case rtype' of
+        Just h | isBareString res && literalAdapts h && exType e /= h -> resolve r res (Just h)
+        _ -> pure e
+  results <- zipWithM adaptLit (map snd arms) results0
+  other <- adaptLit otherwise' other0
   let selected0 = fromMaybe tText rtype'
       selected =
         if isNullLit otherwise'
@@ -1492,10 +1510,22 @@ conditional r input arms otherwise' context = do
           throwR (compatible (exType ie) (exType cr))
           if tKind (exType ie) == KF64 && tKind (exType cr) == KF32 then widenFloat r cr else pure cr
       result <- resolve r res rt
-      rt' <- if isNullLit res then pure rt else Just <$> maybe (pure (exType result)) (\t -> throwR (common t (exType result))) rt
+      -- a bare string literal ahead of every typed result waits for their type (types.md §5)
+      rt' <- if isNullLit res || (isBareString res && isNothing rt) then pure rt else Just <$> maybe (pure (exType result)) (\t -> throwR (common t (exType result))) rt
       pure (c, result, rt')
      modifyIORef armTs (++ [d])
      go armTs rest rt' (c : cs) (result : rs)
+
+-- | A bare string literal: at a common-type site it takes the type the other inputs choose.
+isBareString :: Expr -> Bool
+isBareString e = case e of
+  Lit LString _ -> True
+  _ -> False
+
+-- | A common type a bare string literal is read as (types.md §5): string-native (category U, D, T),
+-- an enum, an array or a range; numbers, boolean and text keep it text.
+literalAdapts :: SqlType -> Bool
+literalAdapts t = tKind t `elem` [KBytea, KUuid, KDate, KTime, KTimestamp, KTimestamptz, KInterval, KJson, KJsonb, KJsonpath, KArray, KRange]
 
 -- | COALESCE argument pruning (planner.md §3.7): constant NULLs drop, the first non-NULL constant
 -- ends the list.
@@ -1525,12 +1555,23 @@ callExpr r f = do
     Nothing
       | fName f == "coalesce" -> do
           when (null (fArgs f)) $ throwIO (syntaxError "COALESCE requires at least one argument")
+          -- bare string literals resolve after the other inputs choose the type (types.md §5)
           let loop [] t acc = pure (reverse acc, t)
-              loop (a : rest) t acc = do
-                e <- resolve r a t
-                t' <- if isNullLit a then pure t else Just <$> maybe (pure (exType e)) (\x -> throwR (common x (exType e))) t
-                loop rest t' (e : acc)
-          (args0, t) <- loop (fArgs f) Nothing []
+              loop (a : rest) t acc
+                | isBareString a = loop rest t (Nothing : acc)
+                | otherwise = do
+                    e <- resolve r a t
+                    t' <- if isNullLit a then pure t else Just <$> maybe (pure (exType e)) (\x -> throwR (common x (exType e))) t
+                    loop rest t' (Just e : acc)
+          (pre, tPre) <- loop (fArgs f) Nothing []
+          let fill [] t acc = pure (reverse acc, t)
+              fill ((a, me) : rest) t acc = case me of
+                Just e -> fill rest t (e : acc)
+                Nothing -> do
+                  e <- resolve r a (case t of Just h | literalAdapts h -> Just h; _ -> Nothing)
+                  t' <- Just <$> maybe (pure (exType e)) (\x -> throwR (common x (exType e))) t
+                  fill rest t' (e : acc)
+          (args0, t) <- fill (zip (fArgs f) pre) tPre []
           let rt = fromMaybe tText t
           prune <- (&& tKind rt /= KDecimal) <$> readIORef (rFold r)
           let args = if prune then pruneCoalesce args0 else args0

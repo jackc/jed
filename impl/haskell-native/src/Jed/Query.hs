@@ -408,7 +408,7 @@ addRecursiveCte ctx cte = do
       _ -> throwIO (sqlError "42P21" ("recursive query \"" ++ name ++ "\" column has a collation in the non-recursive term that the recursive term changes"))
   forM_ (zip3 [1 :: Int ..] types (plTypes recPlan)) $ \(i, at, rt) -> do
     let unified = either (const Nothing) Just (common at rt)
-        same = unified == Just at || (tKind rt == KUnknown)
+        same = unified == Just at || (tKind rt == KUnknown) || (bareStrCol (i - 1) recSt' && literalAdapts at)
     unless same $ throwIO (typeMismatch ("recursive query \"" ++ name ++ "\" column " ++ show i ++ " has type " ++ typeName at ++ " in non-recursive term but type " ++ maybe (typeName rt) typeName unified ++ " overall"))
   rows <- newIORef Nothing
   let run m sink = do
@@ -4204,7 +4204,13 @@ planValuesRel ctx rows = do
   exprs0 <- forM rows $ \row -> forM row $ \e -> case e of
     Default -> throwIO (syntaxError "DEFAULT is not allowed in this context")
     _ -> resolve r e Nothing
-  types0 <- forM [0 .. width - 1] $ \c -> either throwIO pure (foldl (\acc row -> acc >>= \t -> common t (exType (row !! c))) (Right tUnknown) exprs0)
+  -- bare string literals take the type the other rows choose when it adapts (types.md §5)
+  types0 <- forM [0 .. width - 1] $ \c -> do
+    let others = [exType (es !! c) | (row, es) <- zip rows exprs0, not (isBareString (row !! c))]
+        hasLit = any (\row -> isBareString (row !! c)) rows
+    case foldl (\acc t -> acc >>= \x -> common x t) (Right tUnknown) others of
+      Right h | hasLit && literalAdapts h -> pure h
+      _ -> either throwIO pure (foldl (\acc row -> acc >>= \t -> common t (exType (row !! c))) (Right tUnknown) exprs0)
   -- a column keeps the typmod every row has, else none (create-table-as.md §2)
   let modOf t = (tPrecision t, tScale t, tMaxLength t)
       agreed c t = all (\row -> modOf (exType (row !! c)) == modOf t) exprs0
@@ -4321,6 +4327,15 @@ allNullCol i st = case st of
   SValues rows _ _ _ -> not (null rows) && all (\row -> case drop i row of { (e : _) -> isNullLit e; [] -> False }) rows
   _ -> False
 
+-- | A set-operation column that is a bare string literal in every row of that arm (types.md §5).
+bareStrCol :: Int -> Statement -> Bool
+bareStrCol i st = case st of
+  SSelect sel -> case drop i (selItems sel) of
+    (it : _) -> isBareString (itemExpr it)
+    [] -> False
+  SValues rows _ _ _ -> not (null rows) && all (\row -> case drop i row of { (e : _) -> isBareString e || isNullLit e; [] -> False }) rows && any (\row -> case drop i row of { (e : _) -> isBareString e; [] -> False }) rows
+  _ -> False
+
 planSetOp :: QCtx -> Statement -> [Order] -> Maybe Expr -> Maybe Expr -> IO Plan
 planSetOp ctx stmt ords lim off = do
   p <- setOp stmt
@@ -4333,7 +4348,10 @@ planSetOp ctx stmt ords lim off = do
         when (length (plTypes lp) /= length (plTypes rp)) $ throwIO (syntaxError ("each " ++ map toUpperC kind ++ " query must have the same number of columns"))
         -- an all-untyped-NULL column stays unknown (conformance.md §1); unknown literals resolve to text
         types <- forM (zip3 [0 :: Int ..] (plTypes lp) (plTypes rp)) $ \(i, a, b) -> do
-          t <- either throwIO pure (common a b)
+          t <- case (bareStrCol i l, bareStrCol i r) of
+            (True, False) | literalAdapts b -> pure b
+            (False, True) | literalAdapts a -> pure a
+            _ -> either throwIO pure (common a b)
           pure (if tKind t == KUnknown && not (allNullCol i s) then tText else t)
         -- an explicit COLLATE in an arm wins over an implicit one; two different implicit ones
         -- conflict, an error at once for every form that compares rows (collation.md §1)

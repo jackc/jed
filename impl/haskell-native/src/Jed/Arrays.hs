@@ -73,9 +73,13 @@ arrayCtor r elems ctx = do
           scalarTyped = [() | (e, p) <- zip elems parts0, not (isStrLit e), not (isNullLiteral e), tKind (exType p) `notElem` [KArray, KUnknown]]
       -- array-valued elements beside non-array ones do not unify (array.md §11: 42804)
       when (not (null arrayTyped) && not (null scalarTyped)) $ throwIO (typeMismatch "ARRAY types cannot be matched")
-      -- a string literal beside array-valued elements is an array literal of their type
-      parts <- case arrayTyped of
-        (at : _) | elemHint == Nothing -> forM (zip elems parts0) $ \(e, p) -> if isStrLit e then resolve r e (Just at) else pure p
+      -- a bare string literal takes the type the other elements choose (types.md §5)
+      let others = [exType p | (e, p) <- zip elems parts0, not (isStrLit e), not (isNullLiteral e), tKind (exType p) /= KUnknown]
+          hint = case others of
+            (x : xs) | elemHint == Nothing -> either (const Nothing) Just (foldl (\acc y -> acc >>= \a -> common a y) (Right x) xs)
+            _ -> Nothing
+      parts <- case hint of
+        Just h | literalAdapts h -> forM (zip elems parts0) $ \(e, p) -> if isStrLit e then resolve r e (Just h) else pure p
         _ -> pure parts0
       let typed = [exType p | (e, p) <- zip elems parts, not (isNullLiteral e), tKind (exType p) /= KUnknown]
       -- explicitly typed elements keep their type; the hint applies when none is typed
@@ -221,6 +225,10 @@ quantArray r op lhs quant arrE = do
   -- `x op ANY ($N)` types $N as the array of x's type (api.md §5)
   arr0 <- case arrE of
     Param _ | tKind (exType x0) `notElem` [KUnknown, KRecord] -> resolve r arrE (Just (tArray (exType x0)))
+    -- an ARRAY[…] of bare literals beside a string-native operand takes its type (types.md §5)
+    ArrayCtor es Nothing
+      | not (null es) && all (\e -> isBareString e || isNullLiteral e) es && any isBareString es && literalAdapts (exType x0) && tKind (exType x0) /= KArray ->
+          resolve r arrE (Just (tArray (exType x0)))
     _ -> resolve r arrE Nothing
   arr <-
     if tKind (exType arr0) == KArray || tKind (exType x0) == KUnknown
