@@ -16,7 +16,8 @@ final class GistIndex {
     }
     static Engine.Index definition(SqlParser.CreateIndex syntax, Engine.Table table, Engine.Snapshot snapshot, QueryEnvironment environment, Database database) {
         if (syntax.unique()) throw new SqlException("0A000", "GiST does not support unique indexes");
-        if (syntax.keys().size() != 1) throw new SqlException("0A000", "multi-column GiST requires an exclusion constraint");
+        // Up to 32 key columns, PostgreSQL's INDEX_MAX_KEYS (gist.md §5.2).
+        if (syntax.keys().size() > 32) throw new SqlException("54011", "cannot use more than 32 columns in an index");
         List<Engine.IndexKey> keys = new ArrayList<>(); List<String> parts = new ArrayList<>();
         for (var key : syntax.keys()) {
             var expression = DefaultExpression.unwrap(key.expression());

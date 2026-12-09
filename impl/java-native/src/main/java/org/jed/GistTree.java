@@ -137,6 +137,7 @@ final class GistTree {
         for (Entry entry : node.entries) {
             boolean matches = true;
             for (int i = 0; i < query.size(); i++) { Component bound = entry.bound.get(i); SqlValue value = query.get(i); String strategy = strategies.get(i);
+                if ("any".equals(strategy)) continue;
                 if (value.isNull()) { matches = false; break; }
                 if (bound.range != null) {
                     SqlRange range = value.asRange(); matches = node.leaf && strategy.equals("@>") ? bound.range.contains(range) : bound.range.overlaps(range);

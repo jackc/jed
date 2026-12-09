@@ -3,9 +3,15 @@ package org.jed;
 import java.io.IOException;
 import java.util.List;
 
-/** Single-column GiST bounds, behind primary and ordered bounds and before GIN. */
+/** GiST bounds (one component per key column), behind primary and ordered bounds and before GIN. */
 final class GistAccess {
-    record Bound(Engine.Index index, SqlValue query, String strategy) {}
+    /**
+     * One query and strategy per key column. Strategy {@code any} leaves a column unconstrained (an empty
+     * {@code @>} query in a multi-column bound, gist.md §5.2); a {@code null} query is an operand deferred
+     * to first use at plan time.
+     */
+    record Bound(Engine.Index index, List<SqlValue> queries, List<String> strategies) {}
+    private record Component(SqlValue query, String strategy) {}
     private GistAccess() {}
     static Bound find(Engine.Table table, List<String> names, String alias, SqlParser.Expr predicate, ScalarPlan.Resolver constants, CostMeter meter) {
         return find(table, names, alias, predicate, constants, meter, true);
@@ -13,30 +19,47 @@ final class GistAccess {
     /**
      * {@code evaluate} false is plan time: an operand holding an uncorrelated subquery is a constant the
      * statement runs on first use, so planning estimates it as an unknown value without running it.
+     * A multi-column index is a candidate only when every key column has an accelerable conjunct, since
+     * a row with a NULL key column has no leaf entry (gist.md §5.2).
      */
     static Bound find(Engine.Table table, List<String> names, String alias, SqlParser.Expr predicate, ScalarPlan.Resolver constants, CostMeter meter, boolean evaluate) {
-        for (Engine.Index index : table.indexes().stream().filter(value -> StoredDefinitions.parsed(value) && value.kind() == 2 && value.keys().size() == 1).sorted((a, b) -> SqlText.compare(a.name(), b.name())).toList()) {
-            Engine.IndexKey key = index.keys().getFirst(); String name = names.get(key.column()); boolean range = key.type().kind() == SqlType.Kind.RANGE;
-            for (SqlParser.Expr term : FilterRules.terms(predicate)) {
-                if (!(term instanceof SqlParser.Binary binary)) continue;
-                String strategy = binary.op(); SqlParser.Expr operand;
-                if (column(binary.left(), name, alias)) operand = binary.right();
-                else if (column(binary.right(), name, alias) && List.of("&&", "=", "<@").contains(strategy)) { operand = binary.left(); if (strategy.equals("<@")) strategy = "@>"; }
-                else continue;
-                if (range ? !List.of("&&", "@>").contains(strategy) : !strategy.equals("=")) continue;
-                ScalarPlan.Expression expression;
-                try { expression = constants.resolve(operand, key.type()); }
-                catch (SqlException failure) { if (List.of("42703", "42P01").contains(failure.sqlState())) continue; throw failure; }
-                if (!expression.constant() && !(operand instanceof SqlParser.Name)) continue;
-                // A partial index holds only its qualifying rows: it serves only a WHERE implying its predicate (gist.md §5.1).
-                if (!admits(table, index, names, alias, predicate, constants, meter)) continue;
-                if (!evaluate && GinAccess.subquery(operand)) return new Bound(index, null, strategy);
-                SqlValue query = meter.unmetered(() -> expression.run(meter));
-                if (range && !query.isNull() && query.type().kind() != SqlType.Kind.RANGE) continue;
-                if (range && !query.isNull() && query.asRange().isEmpty() && strategy.equals("@>")) continue;
-                if (!query.isNull() && !query.type().equals(key.type())) { try { query = SqlCasts.cast(query, key.type()); } catch (SqlException failure) { if (failure.sqlState().equals("22003")) continue; throw failure; } }
-                return new Bound(index, query, strategy);
+        for (Engine.Index index : table.indexes().stream().filter(value -> StoredDefinitions.parsed(value) && value.kind() == 2).sorted((a, b) -> SqlText.compare(a.name(), b.name())).toList()) {
+            boolean multi = index.keys().size() > 1;
+            java.util.ArrayList<SqlValue> queries = new java.util.ArrayList<>(); java.util.ArrayList<String> strategies = new java.util.ArrayList<>();
+            for (Engine.IndexKey key : index.keys()) {
+                Component component = component(key, names, alias, predicate, constants, meter, evaluate, multi);
+                if (component == null) break;
+                queries.add(component.query()); strategies.add(component.strategy());
             }
+            if (queries.size() != index.keys().size()) continue;
+            // A partial index holds only its qualifying rows: it serves only a WHERE implying its predicate (gist.md §5.1).
+            if (!admits(table, index, names, alias, predicate, constants, meter)) continue;
+            // A bound with no constrained column left falls back to the full scan.
+            if (strategies.stream().allMatch("any"::equals)) continue;
+            return new Bound(index, java.util.Collections.unmodifiableList(queries), List.copyOf(strategies));
+        }
+        return null;
+    }
+    /** The first AND-chain conjunct accelerating one key column, or null. */
+    private static Component component(Engine.IndexKey key, List<String> names, String alias, SqlParser.Expr predicate, ScalarPlan.Resolver constants, CostMeter meter, boolean evaluate, boolean multi) {
+        String name = names.get(key.column()); boolean range = key.type().kind() == SqlType.Kind.RANGE;
+        for (SqlParser.Expr term : FilterRules.terms(predicate)) {
+            if (!(term instanceof SqlParser.Binary binary)) continue;
+            String strategy = binary.op(); SqlParser.Expr operand;
+            if (column(binary.left(), name, alias)) operand = binary.right();
+            else if (column(binary.right(), name, alias) && List.of("&&", "=", "<@").contains(strategy)) { operand = binary.left(); if (strategy.equals("<@")) strategy = "@>"; }
+            else continue;
+            if (range ? !List.of("&&", "@>").contains(strategy) : !strategy.equals("=")) continue;
+            ScalarPlan.Expression expression;
+            try { expression = constants.resolve(operand, key.type()); }
+            catch (SqlException failure) { if (List.of("42703", "42P01").contains(failure.sqlState())) continue; throw failure; }
+            if (!expression.constant() && !(operand instanceof SqlParser.Name)) continue;
+            if (!evaluate && GinAccess.subquery(operand)) return new Component(null, strategy);
+            SqlValue query = meter.unmetered(() -> expression.run(meter));
+            if (range && !query.isNull() && query.type().kind() != SqlType.Kind.RANGE) continue;
+            if (range && !query.isNull() && query.asRange().isEmpty() && strategy.equals("@>")) { if (multi) return new Component(query, "any"); continue; }
+            if (!query.isNull() && !query.type().equals(key.type())) { try { query = SqlCasts.cast(query, key.type()); } catch (SqlException failure) { if (failure.sqlState().equals("22003")) continue; throw failure; } }
+            return new Component(query, strategy);
         }
         return null;
     }
@@ -52,10 +75,13 @@ final class GistAccess {
     static GinAccess.Candidates gather(Bound bound, CostMeter meter) throws IOException {
         GinAccess.Candidates candidates = new GinAccess.Candidates(meter);
         try {
-            if (bound.query().isNull() || bound.query().type().kind() == SqlType.Kind.RANGE && bound.query().asRange().isEmpty()) return candidates;
+            // A NULL query, or an empty && query, in any component gathers nothing.
+            for (int i = 0; i < bound.queries().size(); i++) { SqlValue query = bound.queries().get(i);
+                if (bound.strategies().get(i).equals("any")) continue;
+                if (query.isNull() || query.type().kind() == SqlType.Kind.RANGE && query.asRange().isEmpty()) return candidates; }
             Engine.Index index = bound.index(); GistTree tree = index.gist();
             if (tree == null) tree = GistTree.build(index.keys().stream().map(Engine.IndexKey::type).toList(), index.entries(), null);
-            tree.search(List.of(bound.query()), List.of(bound.strategy()), meter, candidates::add); return candidates;
+            tree.search(bound.queries(), bound.strategies(), meter, candidates::add); return candidates;
         } catch (IOException | RuntimeException failure) { candidates.close(); throw failure; }
     }
 }
