@@ -172,7 +172,12 @@ module JedNative
     def host_value? = true
 
     def <=>(other)
-      return nil unless other.is_a?(HostValue) && other.type_name == @type_name
+      return nil unless other.is_a?(HostValue)
+      if other.type_name != @type_name
+        # Two host types reconciled by an implicit cast (§5.2) where no expression carried it.
+        converted = HostValue.reconcile(self, other)
+        return converted ? converted[0] <=> converted[1] : nil
+      end
       if @host_type && !@host_type.comparable?
         raise Error.new('42883', "could not identify an ordering operator for type #{@type_name}")
       end
@@ -182,6 +187,19 @@ module JedNative
     end
 
     def ==(other) = other.is_a?(HostValue) && other.type_name == @type_name && other.sort_key == @sort_key
+
+    def self.reconcile(left, right)
+      registry = HostRegistry.current
+      forward = registry.cast(left.type_name, right.type_name)
+      backward = registry.cast(right.type_name, left.type_name)
+      forward = nil unless forward&.context == :implicit
+      backward = nil unless backward&.context == :implicit
+      if forward && !backward
+        [registry.convert(forward, left), right]
+      elsif backward && !forward
+        [left, registry.convert(backward, right)]
+      end
+    end
     def eql?(other) = self == other
     def hash = [@type_name, @sort_key].hash
     def to_s = @host_type ? @host_type.render(@lane) : (@lane.is_a?(String) ? @lane.unpack1('H*') : @lane.to_s)
@@ -236,6 +254,13 @@ module JedNative
     def type(name) = @types[name]
     def type?(name) = @types.key?(name)
     def cast(source, target) = @casts[[source, target]]
+
+    # A value through a registered cast's function, bound to the cast's target type (uncharged).
+    def convert(cast, value)
+      result = cast.function.call_one(value)
+      host = @types[cast.function.result]
+      host && result.is_a?(HostValue) ? host.value(result.lane) : result
+    end
     def operators_for(symbol) = @operators.fetch(symbol, [])
 
     # The registry of the statement running on this thread (Types-level casts and parses need it).

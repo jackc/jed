@@ -352,7 +352,7 @@ module JedNative
         parts = access[:parts].flat_map do |part|
           name = stored[:columns][part[:key].value][:name]
           part[:comparisons].map do |operator, source|
-            value = source && (source.kind == :literal && source.value.nil? ? '<value>' : plan_expression(source))
+            value = source && (source.kind == :literal && !plan_bound_literal?(source.value) ? '<value>' : plan_expression(source))
             "#{name} #{operator}#{source ? ' ' + value : ''}"
           end
         end
@@ -500,6 +500,13 @@ module JedNative
       when :json_sql then plan_json_expression(expression)
       else raise Error.new('0A000', "resolved expression #{expression.kind} has no EXPLAIN renderer")
       end
+    end
+
+    # A key bound's constant renders as an integer, boolean, decimal, float or text token; any other
+    # value (bytea, uuid, a datetime, a host value, NULL) renders as <value>.
+    def plan_bound_literal?(value)
+      return true if value.is_a?(Integer) || value == true || value == false || value.is_a?(Decimal) || value.is_a?(Float)
+      value.is_a?(String) && !value.is_a?(Bytea) && !value.is_a?(UUID)
     end
 
     def plan_string(value)

@@ -407,6 +407,11 @@ module JedNative
       if HYPOTHETICAL.include?(name)
         raise Error.new('42883', 'hypothetical row and ordering keys must have equal widths') unless args.length == orders.length
         args.zip(orders).each do |arg, (key, _)|
+          # A bare string literal takes an adopting key's type (host-types.md §5.3 step 1).
+          if arg.kind == :literal && arg.extra.is_a?(Hash) && arg.extra[:untyped] && arg.value.is_a?(String) && literal_adopting?(key.type)
+            arg.value = cast_value(arg.value, key.type, source_type: 'text')
+            arg.type = key.type
+          end
           common_type(arg.type, key.type)
         end
         type = %w[rank dense_rank].include?(name) ? 'i64' : 'f64'
