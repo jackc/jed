@@ -132,6 +132,14 @@ module JedNative
     INT_KEY_WIDTHS = { 'i16' => 2, 'i32' => 4 }.freeze
 
     def key_body(type, value, collation = nil)
+      # A custom key (host-types.md §2.3) keys the host's key bytes, not the body.
+      if value.is_a?(HostValue) && value.key_type&.custom_key? && value.lane.is_a?(String)
+        return super(host_codec_type(type), Bytea.new(value.sort_key), collation)
+      end
+      if value.is_a?(String) && type.is_a?(String) && !type.is_a?(HostStandIn) &&
+         (host = HostRegistry.current.type(type)) && host.custom_key?
+        return super(host_codec_type(type), Bytea.new(host.key_of(value.b)), collation)
+      end
       type = host_codec_type(type)
       value = host_codec_value(type, value)
       # A probe outside an integer use's class (layout-classes.md §13.7 7i item 6): below the range
@@ -269,6 +277,9 @@ module JedNative
       end
       if node[:kind] == :quantified && (rebuilt = adopt_quantified_literals(node, columns))
         return super(rebuilt, columns)
+      end
+      if node[:kind] == :case && node[:operand] && (rebuilt = adopt_case_operand_literals(node, columns))
+        return compile(rebuilt, columns)
       end
       if UNIFYING_KINDS.include?(node[:kind]) && (rebuilt = compile_unifying(node, columns))
         return super(rebuilt, columns)
@@ -812,6 +823,18 @@ module JedNative
       unless operator
         # anynonarray || text renders the host value by its output (host-types.md §4).
         return host_text_concatenation(left, right) if op == '||' && host_text_concatenable?(left, right)
+        # The array operators over arrays of a host type are the built-in ones.
+        if %w[@> <@ && ||].include?(op) && [left, right].any? { |operand| operand.type.to_s.end_with?('[]') }
+          if %i[string].include?(host_argument_kind(right)) && left.type.to_s.end_with?('[]')
+            right = Expression.new(kind: :literal, type: left.type, value: cast_value(right.value, left.type, source_type: 'text'), extra: { kind: :literal })
+            return [left, right]
+          end
+          if %i[string].include?(host_argument_kind(left)) && right.type.to_s.end_with?('[]')
+            left = Expression.new(kind: :literal, type: right.type, value: cast_value(left.value, right.type, source_type: 'text'), extra: { kind: :literal })
+            return [left, right]
+          end
+          return :builtin_first
+        end
         raise Error.new('42883', "operator does not exist: #{left.type} #{op} #{right.type}")
       end
       arguments = adopt_host_slots([left, right], [operator.left, operator.right])
@@ -1119,6 +1142,21 @@ module JedNative
       node.merge(left: { kind: :resolved_expression, expression: left }, right: { kind: :resolved_expression, expression: right })
     end
 
+    # CASE x WHEN 'lit': a bare string literal compared with a host operand reads as the operand's type.
+    def adopt_case_operand_literals(node, columns)
+      branches = node[:branches]
+      return nil if host_registry.types.empty? || !branches.is_a?(Array)
+      return nil unless branches.any? { |condition, _| untyped_string_node?(condition) }
+      return nil if host_subquery_node?(node[:operand])
+      type = compile(node[:operand], columns).type
+      return nil unless host_type?(type.to_s) && !type.to_s.end_with?('[]')
+      adopted = branches.map do |condition, value|
+        condition = { kind: :cast, expr: condition, type: type, type_mod: nil, adopted_literal: true } if untyped_string_node?(condition)
+        [condition, value]
+      end
+      node.merge(branches: adopted)
+    end
+
     def adopt_quantified_literals(node, columns)
       array = node[:right]
       return nil unless array.is_a?(Hash) && array[:kind] == :array && array[:args].is_a?(Array) && !array[:args].empty?
@@ -1289,6 +1327,8 @@ module JedNative
         case statement[:kind]
         when :create_type, :create_enum, :create_domain
           raise Error.new('42710', "type \"#{name}\" already exists") if host_type?(name.to_s)
+        when :create_table then host_refuse_incomparable_keys(statement)
+        when :create_index then host_refuse_incomparable_index(statement)
         when :drop_type
           raise Error.new('2BP01', "cannot drop type #{name} because the environment requires it") if host_type?(name.to_s)
         when :drop_domain, :alter_type
@@ -1302,6 +1342,57 @@ module JedNative
       end
       result
     end
+
+    def host_incomparable?(type)
+      host = host_type(type.to_s.sub(/(\[\])+\z/, ''))
+      host && !host.comparable?
+    end
+
+    # A not-comparable type has no B-tree key: a primary key, UNIQUE or B-tree index over it is
+    # 0A000, a GIN index over an array of it 42883 (host-types.md §2.3).
+    def host_refuse_incomparable_keys(statement)
+      columns = statement[:columns]
+      return unless columns.is_a?(Array)
+      types = columns.to_h { |column| [column[:name], column[:type]] }
+      keyed = columns.select { |column| column[:primary_key] || column[:unique] }.map { |column| column[:name] }
+      (statement[:constraints] || []).each do |constraint|
+        keyed.concat(Array(constraint[:columns])) if %i[primary_key unique].include?(constraint[:kind])
+      end
+      keyed.each do |name|
+        type = types[name]
+        next unless type && host_incomparable?(type)
+        raise Error.new('0A000', "type #{type} has no key: it cannot be a primary key or unique column")
+      end
+    end
+
+    def host_refuse_incomparable_index(statement)
+      stored = @tables[statement[:table]] || @tables[statement[:table].to_s.sub(/\Amain\./, '')]
+      return unless stored.is_a?(Hash) && stored[:columns]
+      Array(statement[:columns]).each do |name|
+        column = stored[:columns].find { |candidate| candidate[:name] == name }
+        next unless column && host_incomparable?(column[:type])
+        if statement[:method].to_s == 'gin'
+          raise Error.new('42883', "type #{column[:type]} has no equality for a GIN index")
+        end
+        raise Error.new('0A000', "type #{column[:type]} has no key: it cannot be indexed")
+      end
+    end
+
+    # GIN and GiST admit a host type by its class (layout-classes.md §13.7 7i): the element class of a
+    # GIN array, the scalar `=` GiST opclass of a constant-width class.
+    def auxiliary_type_gate(method, type)
+      base = type.to_s.sub(/(\[\])+\z/, '')
+      host = host_type(base)
+      return super unless host
+      raise Error.new('42883', "could not identify an equality operator for type #{host.name}") unless host.comparable?
+      if method == 'gin'
+        raise Error.new('42704', "#{type} has no GIN operator class") unless type.to_s.end_with?('[]')
+        return
+      end
+      return if host.gist
+      raise Error.new('42704', "#{type} has no supported GiST operator class") if type.to_s.end_with?('[]') || host.cls == TypeDirectory::CLASS_VARBYTES
+    end
+    private :auxiliary_type_gate
 
     HOST_TAGGED_KINDS = %i[create_table create_table_as alter_table select_into].freeze
 

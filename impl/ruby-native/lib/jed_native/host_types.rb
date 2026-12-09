@@ -147,14 +147,15 @@ module JedNative
   # binds a value a kernel built by name to the registered type.
   class HostValue
     include Comparable
-    attr_reader :type_name, :lane, :form, :host_type, :sort_key
+    attr_reader :type_name, :lane, :form, :host_type, :sort_key, :key_type
 
     def initialize(type_name, body, type: nil, form: :bytes)
       @type_name = String(type_name).dup.freeze
       @form = form
       @lane = form == :bytes && body.is_a?(String) ? (body.frozen? && body.encoding == Encoding::BINARY ? body : body.b.freeze) : body
       @host_type = type
-      @sort_key = if type&.custom_key? && @lane.is_a?(String) then type.key_of(@lane).freeze
+      @key_type = type || (form == :bytes && body.is_a?(String) ? HostRegistry.current.type(@type_name) : nil)
+      @sort_key = if @key_type&.custom_key? && @lane.is_a?(String) then @key_type.key_of(@lane).freeze
                   elsif @lane == true then 1
                   elsif @lane == false then 0
                   else @lane
@@ -178,7 +179,7 @@ module JedNative
         converted = HostValue.reconcile(self, other)
         return converted ? converted[0] <=> converted[1] : nil
       end
-      if @host_type && !@host_type.comparable?
+      if @key_type && !@key_type.comparable?
         raise Error.new('42883', "could not identify an ordering operator for type #{@type_name}")
       end
       a, b = @sort_key, other.sort_key
@@ -201,7 +202,14 @@ module JedNative
       end
     end
     def eql?(other) = self == other
-    def hash = [@type_name, @sort_key].hash
+
+    # A not-comparable type has no equality to hash by (DISTINCT, GROUP BY, UNION, PARTITION BY).
+    def hash
+      if @key_type && !@key_type.comparable?
+        raise Error.new('42883', "could not identify an equality operator for type #{@type_name}")
+      end
+      [@type_name, @sort_key].hash
+    end
     def to_s = @host_type ? @host_type.render(@lane) : (@lane.is_a?(String) ? @lane.unpack1('H*') : @lane.to_s)
     def inspect = "#<HostValue #{@type_name} #{@lane.inspect}>"
     def bytesize = @lane.is_a?(String) ? @lane.bytesize : (@form == :bool ? 1 : 8)
