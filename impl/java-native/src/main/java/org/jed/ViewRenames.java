@@ -11,6 +11,8 @@ import java.util.Set;
 final class ViewRenames {
     private ViewRenames() {}
     static Engine.Snapshot apply(Engine.Snapshot snapshot, String relation, String replacement, String oldColumn, String newColumn, List<String> oldColumns) {
+        // A column rename's alias list covers positions 0 … k, k the renamed column's (views.md §7).
+        if (oldColumn != null && oldColumns.indexOf(oldColumn) >= 0) oldColumns = oldColumns.subList(0, oldColumns.indexOf(oldColumn) + 1);
         for (Engine.View view : snapshot.views().values()) {
             if (view.dependencies().stream().noneMatch(d -> (d.kind() == 0 || d.kind() == 1) && d.name().equals(relation))) continue;
             view.query();
