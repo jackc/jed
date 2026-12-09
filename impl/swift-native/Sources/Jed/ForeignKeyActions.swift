@@ -145,7 +145,7 @@ internal enum ForeignKeyActions {
                         guard offset < entry.key.count else { throw JedError.corruption("missing foreign-key child storage key") }
                         let key = Array(entry.key.dropFirst(offset))
                         let point = ScanAccess(lower: TreeBound(key), upper: TreeBound(key), isEmpty: false)
-                        try ScanCost.charge(store, touched: touched, meter: scratch, access: point)
+                        try ScanCost.charge(store, touched: touched, meter: scratch, access: point, pointFetches: false)
                         scratch.charge(ScanCost.indexFetchWeight) // the child index hit's table fetch
                         guard let record = try store.get(key) else { throw JedError.corruption("foreign-key child index points to a missing row") }
                         records[key] = record

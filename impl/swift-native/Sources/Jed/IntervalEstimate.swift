@@ -19,6 +19,9 @@ internal struct IntervalEstimate {
     private let members: [Member]
     private let fullUniquePoints: Int64?
     private let partial: [ResolvedExpression]
+    /// The canonical intervals execution would build, when every source is
+    /// readable at plan time (estimator.md §8.1).
+    let readableAccess: ScanAccess?
 
     init(plan: IntervalPlan, table: CatalogTable, snapshot: DomainSnapshot,
          parameters: [SQLValue]?, context: ExpressionContext) throws {
@@ -53,6 +56,9 @@ internal struct IntervalEstimate {
             consumed.append(item); product = QueryEstimate.multiply(product, count)
         }
         self.members = consumed
+        if let readable = plan.readable({ model.known($0) }, subqueryValues: { context.subqueries.values($0) }) {
+            readableAccess = try? readable.bind(context: context)
+        } else { readableAccess = nil }
         let unique = plan.index?.index.unique ?? true
         fullUniquePoints = unique && consumed.count == plan.keyCount && consumed.allSatisfy { $0.plan.point } ? product : nil
         if let predicate = plan.index?.predicate {
@@ -159,6 +165,23 @@ internal struct IntervalEstimate {
         }
         return result
     }
+    /// A PK interval set's point descents (estimator.md §8.1): exact from the
+    /// readable canonical intervals, else structural.
+    func pointProbes(_ tree: BPlusTree) -> Int64 {
+        guard plan.index == nil, tree.height >= 2 else { return 0 }
+        if let readableAccess { return readableAccess.pointFetches(tree) }
+        if plan.keyCount == 1 {
+            guard let parts = members.first?.parts else { return 0 }
+            return Int64(parts.filter { !$0.empty && $0.allEqual }.count)
+        }
+        var product: Int64 = 1
+        for member in members {
+            if member.empty { return 0 }
+            guard member.plan.point else { return 0 }
+            product = QueryEstimate.multiply(product, member.count)
+        }
+        return members.count == plan.keyCount ? product : 0
+    }
     func estimate(store: TableStore, index: TableStore?, tableRows: Int64) throws -> PlanEstimate {
         let rows = try rows(tableRows), tree = index?.tree ?? store.tree
         let nodes = Int64(tree.nodeCount), height = Int64(tree.height)
@@ -169,7 +192,7 @@ internal struct IntervalEstimate {
         // canonical interval. estimator.md's per-interval estimate prose is a
         // separately tracked baseline discrepancy; do not alter fixture costs.
         let work = CandidateEstimate(kind: index == nil ? .primaryIntervals : .orderedIntervals,
-            scanRows: rows, outputRows: rows, accessPages: pages, tableHeight: fetch)
+            scanRows: rows, outputRows: rows, accessPages: pages, tableHeight: fetch, pointProbes: pointProbes(store.tree))
         return PlanEstimate(rows: rows, cost: work.cost,
             logicalRows: tableRows, prefix: .init(scanPages: pages, minimumScanPages: height,
                 pointFetchPagesPerRow: fetch, pagePolicy: index == nil ? .clamped : .retained))

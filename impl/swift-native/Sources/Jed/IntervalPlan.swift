@@ -22,6 +22,46 @@ internal struct IntervalPlan {
         let clip: [Term]
         var point: Bool { clip.contains { $0.operation == "=" } || set?.allSatisfy(\.point) == true }
     }
+    /// This plan with every source replaced by its plan-time value, or nil
+    /// when one is not readable then (estimator.md §8.1 "readable at plan time").
+    func readable(_ known: (ResolvedExpression) -> SQLValue?,
+                  subqueryValues: (ResolvedSubquery) -> [[SQLValue]]?) -> IntervalPlan? {
+        func constant(_ source: ResolvedExpression) -> ResolvedExpression? {
+            guard let value = known(source) else { return nil }
+            return ResolvedExpression(type: source.type, node: .constant(value), position: source.position)
+        }
+        func term(_ input: Term) -> Term? {
+            constant(input.source).map { Term(operation: input.operation, source: $0, expression: input.expression) }
+        }
+        var output: [Member] = []
+        for member in members {
+            var clip: [Term] = []
+            for item in member.clip { guard let value = term(item) else { return nil }; clip.append(value) }
+            var set: [Disjunct]?
+            if let parts = member.set {
+                var rebuilt: [Disjunct] = []
+                for part in parts {
+                    var terms: [Term] = []
+                    for item in part.terms { guard let value = term(item) else { return nil }; terms.append(value) }
+                    var array: ArraySource?
+                    switch part.array {
+                    case nil: array = nil
+                    case .value(let source)?: guard let value = constant(source) else { return nil }; array = .value(value)
+                    case .elements(let elements)?:
+                        var values: [ResolvedExpression] = []
+                        for element in elements { guard let value = constant(element) else { return nil }; values.append(value) }
+                        array = .elements(values)
+                    case .subquery(let query)?:
+                        guard subqueryValues(query) != nil else { return nil }; array = .subquery(query)
+                    }
+                    rebuilt.append(Disjunct(terms: terms, array: array))
+                }
+                set = rebuilt
+            }
+            output.append(Member(column: member.column, type: member.type, options: member.options, set: set, clip: clip))
+        }
+        return IntervalPlan(members: output, keyCount: keyCount, index: index, fixedWidth: fixedWidth, replacesContiguous: replacesContiguous)
+    }
     static let maximumProbes = 65_536
     let members: [Member]
     let keyCount: Int

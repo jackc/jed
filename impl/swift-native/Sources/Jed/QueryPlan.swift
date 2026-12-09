@@ -797,14 +797,15 @@ internal final class SelectExecution {
 }
 
 internal enum ScanCost {
-    static func charge(_ store: TableStore, touched: [Int], meter: CostMeter, access: ScanAccess = .full) throws {
-        meter.charge(try units(store, touched: touched, meter: meter, access: access)); try meter.guardCost()
+    static func charge(_ store: TableStore, touched: [Int], meter: CostMeter, access: ScanAccess = .full, pointFetches: Bool = true) throws {
+        meter.charge(try units(store, touched: touched, meter: meter, access: access, pointFetches: pointFetches)); try meter.guardCost()
     }
-    static func units(_ store: TableStore, touched: [Int], meter: CostMeter, access: ScanAccess = .full) throws -> Int64 {
+    static func units(_ store: TableStore, touched: [Int], meter: CostMeter, access: ScanAccess = .full, pointFetches: Bool = true) throws -> Int64 {
         guard !access.isEmpty else { return 0 }
         // Read the store's facts once: this loop visits every row in range.
         let tree = store.tree
         var units = access.pages(tree)
+        if pointFetches { units = saturatingAdd(units, QueryEstimate.multiply(access.pointFetches(tree), indexFetchWeight)) }
         let variable = touched.filter { LeafValue.width(tree.types[$0]) == nil }
         if !variable.isEmpty {
             let slab = tree.codec.capacity, encrypted = tree.codec.reservedBytes != 0
@@ -834,6 +835,7 @@ internal enum ScanCost {
         let tree = store.tree
         let probe = try tree.probe(key)
         var units = Int64(probe.nodes)
+        if tree.height >= 2 { units = saturatingAdd(units, indexFetchWeight) }
         if !variable.isEmpty, let position = probe.position {
             try meter.pollStep()
             units = saturatingAdd(units, try payload(position, slab: tree.codec.capacity,
@@ -861,7 +863,8 @@ internal enum ScanCost {
     static func primaryPoint(_ key: [UInt8], store: TableStore, touched: [Int]) throws -> (record: PackedRecord?, units: Int64) {
         let record = try store.get(key)
         let units = try record.map { try payload($0, store: store, touched: touched) } ?? 0
-        return (record, saturatingAdd(Int64(store.tree.height), units))
+        let fetch = store.tree.height >= 2 ? indexFetchWeight : 0
+        return (record, saturatingAdd(saturatingAdd(Int64(store.tree.height), fetch), units))
     }
     private static func payload(_ record: PackedRecord, store: TableStore, touched: [Int]) throws -> Int64 {
         let tree = store.tree, cells = record.cells

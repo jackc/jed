@@ -178,8 +178,11 @@ internal struct ScanCandidate {
         let nodes = Int64(tree.nodeCount), height = Int64(tree.height)
         let pages = rows == 0 ? 0 : access == nil && partial.isEmpty ? nodes
             : min(nodes, max(height, try selected(nodes)))
+        // A whole-key PK equality is one point descent (estimator.md §8.1).
+        var pointProbes: Int64 = 0
+        if case .primary(let bound) = path, unique, tree.height >= 2 { pointProbes = 1 }
         let work = CandidateEstimate(kind: estimateKind, scanRows: rows, outputRows: rows,
-            accessPages: pages, tableHeight: pointPages)
+            accessPages: pages, tableHeight: pointPages, pointProbes: pointProbes)
         return PlanEstimate(rows: rows, cost: work.cost,
             logicalRows: table.rowCount, prefix: .init(scanPages: pages, minimumScanPages: height, pointFetchPagesPerRow: pointPages,
                 pagePolicy: ordered.map { $0.bounded || $0.definition.predicate != nil } == true ? .retained : .clamped))

@@ -222,6 +222,19 @@ internal struct ScanAccess {
               lower.key == upper.key else { return nil }
         return lower.key
     }
+    /// The PK point descents a scan of this access makes, each one
+    /// `index_fetch`: a whole-key point interval, none into a one-leaf tree
+    /// (cost.md §3 "index_fetch").
+    func pointFetches(_ tree: BPlusTree) -> Int64 {
+        guard !isEmpty, tree.height >= 2 else { return 0 }
+        if let intervals {
+            return Int64(intervals.filter { interval in
+                guard let lower = interval.lower, let upper = interval.upper else { return false }
+                return lower.inclusive && upper.inclusive && lower.key == upper.key
+            }.count)
+        }
+        return pointKey == nil ? 0 : 1
+    }
     func pages(_ tree: BPlusTree) -> Int64 {
         guard !isEmpty, tree.root != nil else { return 0 }
         if let intervals {
