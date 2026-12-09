@@ -32,11 +32,12 @@ functions.each do |name, entries|
 end
 casts = TomlRB.load_file(File.join(root, 'spec/types/casts.toml')).fetch('cast')
 safe_casts = casts.select { |entry| entry['traps'] == false }.map { |entry| entry.values_at('from', 'to') }
+lossy_casts = casts.select { |entry| entry['preserves_equality'] == false }.map { |entry| entry.values_at('from', 'to') }
 scalars = TomlRB.load_file(File.join(root, 'spec/types/scalars.toml')).fetch('type')
 opclasses = scalars.filter_map { |entry| [entry.fetch('id'), entry['btree_opclass']] if entry['btree_opclass'] }.to_h
 coercions = TomlRB.load_file(File.join(root, 'spec/types/compare.toml')).fetch('arg_coercion')
 coercions = coercions.to_h { |entry| [entry.values_at('from', 'to'), entry.fetch('cost')] }
-lines.concat(["    }.freeze", "    # Implicit argument-coercion costs (compare.toml [[arg_coercion]], arg-coercion.md §3).", "    ARG_COERCIONS = #{coercions.inspect}.freeze", "    SAFE_CASTS = #{safe_casts.inspect}.freeze", "    CAST_MODES = #{casts.to_h { |entry| [entry.values_at('from', 'to'), entry.fetch('mode')] }.inspect}.freeze", "    BTREE_OPCLASSES = #{opclasses.inspect}.freeze", "  end", "end", ""])
+lines.concat(["    }.freeze", "    # Implicit argument-coercion costs (compare.toml [[arg_coercion]], arg-coercion.md §3).", "    ARG_COERCIONS = #{coercions.inspect}.freeze", "    SAFE_CASTS = #{safe_casts.inspect}.freeze", "    # Casts whose equal sources can give unequal results (casts.toml preserves_equality = false).", "    EQUALITY_LOSSY_CASTS = #{lossy_casts.inspect}.freeze", "    CAST_MODES = #{casts.to_h { |entry| [entry.values_at('from', 'to'), entry.fetch('mode')] }.inspect}.freeze", "    BTREE_OPCLASSES = #{opclasses.inspect}.freeze", "  end", "end", ""])
 File.write(File.join(root, 'impl/ruby-native/lib/jed_native/function_catalog.rb'), lines.join("\n"))
 formatting = TomlRB.load_file(File.join(root, 'spec/types/formatting.toml'))
 lines = ["# frozen_string_literal: true", "# Generated from spec/types/formatting.toml; processors are handwritten.", "module JedNative", "  module FormattingTables"]
