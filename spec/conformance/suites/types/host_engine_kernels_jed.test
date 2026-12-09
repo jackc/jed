@@ -3,8 +3,8 @@
 # (host-types.md §11.1): ord_plus, ord_minus, ord_quot, ord_negate and ord_magnitude (int64_add,
 # int64_sub, int64_div, int64_neg, int64_abs over ord64), ord16_plus (int16_add over ord16), i64_plus
 # (int64_add over i64), ord_from_sum (int64_add from two i64 to an ord64), shout, glue and clip
-# (text_upper, text_concat and text_btrim over text) and ord_plus_stable (int64_add declared STABLE),
-# with the operators `ord64 + ord64`, `ord64 - ord64`, `ord64 / ord64` and `ord16 + ord16`. A call is
+# (text_upper, text_concat and text_btrim over text) and ord_plus_restated (int64_add restating its
+# kernel's facts, which a registration may restate but never change: D12), with the operators `ord64 + ord64`, `ord64 - ord64`, `ord64 / ord64` and `ord16 + ord16`. A call is
 # bound as the built-in that uses its kernel: the same evaluation, the same cost on the same shape,
 # the same folding and EXPLAIN form, rendered by the function's name or the operator's symbol. An
 # integer kernel over a host type returns that type, raising the type's own out-of-range error.
@@ -217,13 +217,13 @@ filter=((#1 = '#3') and (#5 = 'AB')); output=[#0]
 Scan k
 Full scan; touched=3
 
-# ord_plus_stable declares STABLE, weaker than its immutable kernel: it is not folded.
+# ord_plus_restated restates its kernel's facts (IMMUTABLE among them): its call folds the same.
 query ITT nosort
-EXPLAIN (VERBOSE, COSTS FALSE) SELECT id FROM k WHERE a = ord_plus_stable('#1', '#2')
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT id FROM k WHERE a = ord_plus_restated('#1', '#2')
 ----
 0
 Filter
-filter=(#1 = ord_plus_stable('#1', '#2')); output=[#0]
+filter=(#1 = '#3'); output=[#0]
 1
 Scan k
 Full scan; touched=2
@@ -270,7 +270,7 @@ Index bound: using ki_a; touched=2
 
 # ... and not another registration's call of the same kernel.
 query ITT nosort
-EXPLAIN (COSTS FALSE) SELECT id FROM ki WHERE ord_plus_stable(a, a) = '#20'
+EXPLAIN (COSTS FALSE) SELECT id FROM ki WHERE ord_plus_restated(a, a) = '#20'
 ----
 0
 Filter
@@ -279,8 +279,24 @@ conjuncts=1
 Scan ki
 Full scan; touched=2
 
-statement error 42P17 functions in index expression must be marked IMMUTABLE
-CREATE INDEX ki_stable ON ki (ord_plus_stable(a, a))
+# An index over its own call serves it.
+statement ok
+CREATE INDEX ki_restated ON ki (ord_plus_restated(a, a))
+
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM ki WHERE ord_plus_restated(a, a) = '#20'
+----
+0
+Filter
+conjuncts=1
+1
+Scan ki
+Index bound: using ki_restated; touched=2
+
+query I nosort
+SELECT id FROM ki WHERE ord_plus_restated(a, a) = '#20'
+----
+10
 
 statement ok
 CREATE TABLE kc (id i32 PRIMARY KEY, a ord64, b ord64, CHECK (a + b > '#0'))

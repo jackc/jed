@@ -7,9 +7,9 @@
 // A registration naming a kernel resolves to the built-in's own node ("arith" for int64_add,
 // "casing" for text_lower, …), so it is evaluated, charged, folded, planned and estimated exactly as
 // the built-in call is: it pays no callback path. What the registration adds rides on the node's
-// `kreg`: its identity (a persisted expression's dependency, EXPLAIN's label), a host result type
-// (an integer kernel over a host type of its class) and any facts it declares weaker than the
-// kernel's.
+// `kreg`: its identity (a persisted expression's dependency, EXPLAIN's label) and a host result type
+// (an integer kernel over a host type of its class). Its facts are the kernel's, so the built-in
+// node's own facts are the registration's (builtin-registration.md D12).
 
 import type { BinaryOp } from "./ast.ts";
 import { EngineError, engineError } from "./errors.ts";
@@ -28,7 +28,6 @@ import {
   type EngineKernelSlot as KernelSlotRow,
 } from "./kernels_gen.ts";
 import type { LayoutClass } from "./layout_gen.ts";
-import type { TrapClass } from "./trap_class.ts";
 import type { ScalarType } from "./types.ts";
 import type { Value } from "./value.ts";
 
@@ -164,13 +163,6 @@ export interface KernelBinding {
   // The declared result type when it is a host type: the node computes at the class's carrier and
   // binds the value to it, with the type's own out-of-range error.
   readonly hostResult: HostTypeEntry | null;
-  // The registration's volatility: the kernel's, or a weaker one it declared.
-  readonly volatility: Volatility;
-  // Whether the registration declared facts weaker than the kernel's (a less stable volatility,
-  // traps where the kernel cannot, no equality preservation where it has it); trap is then the
-  // registration's declared trap class, which the planner reads in place of the built-in node's.
-  readonly weakened: boolean;
-  readonly trap: TrapClass;
 }
 
 // kregOf is a node's kernel binding, or undefined for every node a built-in call or a callback's
@@ -232,15 +224,7 @@ export function kernelArgs(e: RExpr): RExpr[] {
   }
 }
 
-const VOLATILITY_RANK: Record<Volatility, number> = { immutable: 0, stable: 1, volatile: 2 };
-
-// volatilityName is a volatility as SQL spells it, for a message.
-function volatilityName(v: Volatility): string {
-  return v.toUpperCase();
-}
-
-// The facts a registration naming an engine kernel resolves to: the kernel's for each fact the spec
-// leaves undeclared, the declared (weaker or equal) one otherwise.
+// The facts a registration naming an engine kernel resolves to: always the kernel's.
 export interface EngineKernelFacts {
   readonly kernel: EngineKernelRow;
   readonly volatility: Volatility;
@@ -250,10 +234,11 @@ export interface EngineKernelFacts {
 }
 
 // resolveEngineKernel checks host function spec, which names an engine kernel, against the kernel's
-// contract and facts (builtin-registration.md D2, D3) and returns the facts its entry takes: an
+// contract and facts (builtin-registration.md D2, D3, D12) and returns the facts its entry takes: an
 // unknown kernel is 42883; an arity, argument or result type the contract does not admit, a fact
-// declared stronger than the kernel's, or a declared cost is 22023. argTypes and result are the
-// spec's resolved types.
+// declared other than the kernel's (weaker or stronger), or a declared cost is 22023. A fact left
+// undeclared is the kernel's, so the registration's facts are always exactly the kernel's. argTypes
+// and result are the spec's resolved types.
 export function resolveEngineKernel(
   spec: HostFunctionSpec,
   argTypes: readonly HostSig[],
@@ -287,23 +272,29 @@ export function resolveEngineKernel(
   if (spec.cost !== undefined || spec.sizeCost !== undefined) {
     throw fail("charges its own cost; a function naming it declares none");
   }
-  const volatility = spec.volatility ?? k.volatility;
-  if (VOLATILITY_RANK[volatility] < VOLATILITY_RANK[k.volatility]) {
-    throw fail(
-      `is ${volatilityName(k.volatility)}; the function cannot be declared ${volatilityName(volatility)}`,
+  const mismatch = (fact: string, kernel: string, declared: string): EngineError =>
+    fail(`has ${fact} = ${kernel}; the registration declares ${fact} = ${declared}`);
+  if (spec.volatility !== undefined && spec.volatility !== k.volatility) {
+    throw mismatch("volatility", k.volatility, spec.volatility);
+  }
+  if (spec.traps !== undefined && spec.traps !== k.traps) {
+    throw mismatch("traps", String(k.traps), String(spec.traps));
+  }
+  if (spec.preservesEquality !== undefined && spec.preservesEquality !== k.preservesEquality) {
+    throw mismatch(
+      "preserves_equality",
+      String(k.preservesEquality),
+      String(spec.preservesEquality),
     );
   }
-  const traps = spec.traps ?? k.traps;
-  if (!traps && k.traps) {
-    throw fail("may raise an error; the function cannot be declared not to trap");
+  if (spec.strict !== undefined && spec.strict !== k.strict) {
+    throw mismatch("strict", String(k.strict), String(spec.strict));
   }
-  const preservesEquality = spec.preservesEquality ?? k.preservesEquality;
-  if (preservesEquality && !k.preservesEquality) {
-    throw fail("does not preserve equality; the function cannot be declared to");
-  }
-  const strict = spec.strict ?? k.strict;
-  if (!strict && k.strict) {
-    throw fail("is strict; the function cannot be declared to receive NULL arguments");
-  }
-  return { kernel: k, volatility, traps, preservesEquality, strict };
+  return {
+    kernel: k,
+    volatility: k.volatility,
+    traps: k.traps,
+    preservesEquality: k.preservesEquality,
+    strict: k.strict,
+  };
 }

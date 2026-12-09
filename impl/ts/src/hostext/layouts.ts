@@ -753,12 +753,19 @@ function contextFunctions(): ContextFn[] {
 }
 
 // KernelFn is one of the functions registered after the context functions, each naming an engine
-// kernel (engineKernelFunctions); stable declares it STABLE, weaker than its immutable kernel.
-type KernelFn = { name: string; args: string[]; result: string; kernel: string; stable?: boolean };
+// kernel (engineKernelFunctions); restated declares every one of the kernel's facts (IMMUTABLE,
+// traps, strict, no equality preservation), which a registration may restate but not change.
+type KernelFn = {
+  name: string;
+  args: string[];
+  result: string;
+  kernel: string;
+  restated?: boolean;
+};
 
 // engineKernelFunctions name engine kernels (extensibility.md §4.2.5), registered in this order after
 // the context functions: the integer kernels over ord64, ord16 and i64, three text kernels over text,
-// and ord_plus_stable, int64_add declared STABLE. ord_plus, ord_minus, ord_quot and ord16_plus also
+// and ord_plus_restated, int64_add restating the kernel's facts. ord_plus, ord_minus, ord_quot and ord16_plus also
 // back the operators `ord64 + ord64`, `ord64 - ord64`, `ord64 / ord64` and `ord16 + ord16`
 // (registerLayouts).
 function engineKernelFunctions(): KernelFn[] {
@@ -775,7 +782,7 @@ function engineKernelFunctions(): KernelFn[] {
     { name: "shout", args: ["text"], result: "text", kernel: "text_upper" },
     { name: "glue", args: ["text", "text"], result: "text", kernel: "text_concat" },
     { name: "clip", args: ["text"], result: "text", kernel: "text_btrim" },
-    { name: "ord_plus_stable", args: o64, result: "ord64", kernel: "int64_add", stable: true },
+    { name: "ord_plus_restated", args: o64, result: "ord64", kernel: "int64_add", restated: true },
   ];
 }
 
@@ -1056,7 +1063,14 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
       result: f.result,
       engineKernel: f.kernel,
       componentId: componentOf(f.name, f.args),
-      ...(f.stable === true ? { volatility: "stable" as const } : {}),
+      ...(f.restated === true
+        ? {
+            volatility: "immutable" as const,
+            traps: true,
+            strict: true,
+            preservesEquality: false,
+          }
+        : {}),
     });
   }
   b.registerOperator({

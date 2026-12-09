@@ -1388,10 +1388,6 @@ func discardSafe(e *rExpr) bool {
 	if e == nil {
 		return true
 	}
-	if e.kreg != nil && e.kreg.volatility == VolatilityVolatile {
-		// A registration naming an engine kernel that declares itself volatile.
-		return false
-	}
 	switch e.kind {
 	case reColumn, reParam, reConstInt, reConstBool, reConstText, reConstDecimal, reConstFloat32,
 		reConstFloat64, reConstTimestamp, reConstTimestamptz, reConstDate,

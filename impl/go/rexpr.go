@@ -1550,7 +1550,7 @@ type rExpr struct {
 	// kreg marks a built-in node kind (reArith, reNeg, reScalarFunc, reCasing) bound from a host
 	// registration that names an engine kernel (engine_kernel.go; builtin-registration.md D3): the
 	// node evaluates exactly as the built-in's, and kreg carries what the registration adds — its
-	// identity (dependencies, EXPLAIN), a host result type and any weaker declared facts. nil on
+	// identity (dependencies, EXPLAIN) and a host result type; its facts are the built-in's. nil on
 	// every built-in call.
 	kreg *kernelBinding
 }

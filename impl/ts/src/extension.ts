@@ -197,12 +197,12 @@ export interface HostFunctionSpec {
   // call is evaluated exactly as the built-in that uses the kernel: `{ name: "money_add", argTypes:
   // ["money", "money"], result: "money", engineKernel: "int64_add" }` adds two values of an
   // int64-class host type as `i64 + i64` adds, at the same cost, and raises money's own out-of-range
-  // error on overflow. The function takes its volatility, strictness and planner facts from the
-  // kernel; it may declare a weaker one (volatility "stable" on an immutable kernel, `traps: true` on
-  // one that cannot fail), which then governs the call, but not a stronger one: registering it fails
-  // with 22023, as it does when an argument or the result type does not meet the kernel's contract,
-  // the argument count differs from the kernel's, or the spec declares `cost` or `sizeCost` — the
-  // kernel charges its own. An unknown kernel name (the empty one included) fails with 42883. A
+  // error on overflow. The function's volatility, strictness and planner facts are the kernel's; the
+  // spec may restate one, but a declared fact that differs from the kernel's, weaker or stronger
+  // (volatility "stable" on an immutable kernel, `traps: false` on one that can fail), fails
+  // registration with 22023, as it does when an argument or the result type does not meet the
+  // kernel's contract, the argument count differs from the kernel's, or the spec declares `cost` or
+  // `sizeCost` — the kernel charges its own. An unknown kernel name (the empty one included) fails with 42883. A
   // function naming a kernel cannot back a registered cast (0A000).
   engineKernel?: string;
   // A cost that scales with the size of the arguments (default 0n, none): each call also charges

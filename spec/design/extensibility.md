@@ -1017,11 +1017,14 @@ apply as to any host function). At `RegisterFunction`:
   naming the kernel and the failing slot (*host function F: engine kernel int64_add does not accept
   small as argument 2 (it takes a type of class int64)*, *… does not return text (it returns a type
   of class int64)*, *… takes 2 arguments, not 1*);
-- each fact the function does not declare is the kernel's (D2). A declared fact may be **weaker**
-  than the kernel's, and then governs the call; a **stronger** one is `22023`. Stronger means: a more
-  stable volatility (`immutable` over `stable` over `volatile`), `traps = false` on a kernel that
-  traps, `preserves_equality = true` on one that does not, and non-strict on a strict kernel (a
-  strict kernel never sees a NULL);
+- the function's facts **are** the kernel's (D2; [builtin-registration.md](builtin-registration.md)
+  D12 sub-question (c)): volatility, strictness, `traps` and `preserves_equality`. Each fact the
+  function does not declare is the kernel's; a declared one may restate the kernel's and must match
+  it. A declared fact that differs, weaker or stronger, is `22023` (*host function F: engine kernel
+  int64_add has volatility = immutable; the registration declares volatility = stable*, and likewise
+  `traps`, `preserves_equality` and `strict`, each value as kernels.toml spells it). A weaker fact
+  is refused too: it has no real use (an immutable kernel declared `stable` only loses folding and
+  index use it is entitled to), and it would make a fact belong to two places;
 - a declared cost (`WithCost`, `WithSizeCost`) is `22023`: the kernel charges its own cost, the
   built-in's, which the function cannot change;
 - a registered cast cannot name such a function yet (`0A000`; casts through engine kernels are
@@ -1034,8 +1037,8 @@ resolved as any host call, then bound to **the built-in's own node**: `int64_add
 it never takes the callback path. The registration rides on the node: EXPLAIN renders the call as
 it is spelled (`ord_plus(#1, #2)`, or `(#1 + #2)` for an operator), a persisted expression treats
 it as a host call (an index or `CHECK` records the function as a dependency, §7.1, §8.1; a `DEFAULT`
-resolves it by name), an expression index matches only the same function's call, and a declared weaker fact is read in place of the built-in
-node's (a `stable` registration does not fold and cannot back an index, `42P17`). A generation
+resolves it by name), and an expression index matches only the same function's call. Its facts
+are the built-in node's, since they are the kernel's. A generation
 expression calling one is `0A000`, as for any host function.
 
 **Enumeration.** `jed.EngineKernels() []EngineKernelInfo` lists every kernel in catalog order — its

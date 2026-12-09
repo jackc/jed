@@ -2376,10 +2376,6 @@ func rexprAvailable(e *rExpr, colOK func(int) bool, outer bool) bool {
 	if e == nil {
 		return true
 	}
-	if e.kreg != nil && e.kreg.volatility == VolatilityVolatile {
-		// A registration naming an engine kernel that declares itself volatile.
-		return false
-	}
 	switch e.kind {
 	case reColumn:
 		return colOK(e.index)

@@ -39857,8 +39857,6 @@ export function rexprAvailable(
   outer: boolean,
 ): boolean {
   const av = (x: RExpr): boolean => rexprAvailable(x, colOk, outer);
-  // A registration naming an engine kernel that declares itself volatile.
-  if (kregOf(e)?.volatility === "volatile") return false;
   switch (e.kind) {
     case "column":
       return colOk(e.index);
@@ -45798,7 +45796,7 @@ export type RExpr =
   // `kreg` (on "neg", "arith", "scalarFunc" and "casing") marks a built-in node bound from a host
   // registration that names an engine kernel (engine_kernel.ts; builtin-registration.md D3): the
   // node evaluates exactly as the built-in's, and kreg carries what the registration adds — its
-  // identity (dependencies, EXPLAIN), a host result type and any weaker declared facts. Absent on
+  // identity (dependencies, EXPLAIN) and a host result type; its facts are the built-in's. Absent on
   // every built-in call.
   | { kind: "neg"; result: ScalarType; operand: RExpr; kreg?: KernelBinding }
   | { kind: "not"; operand: RExpr }
@@ -56099,8 +56097,6 @@ export function initInList(slot: InitPlanSlot): Value[] | null {
 // compile is charged once per node) — is not safe, and such a statement keeps the row path under a
 // ceiling.
 export function discardSafe(e: RExpr): boolean {
-  // A registration naming an engine kernel that declares itself volatile.
-  if (kregOf(e)?.volatility === "volatile") return false;
   switch (e.kind) {
     case "column":
     case "param":

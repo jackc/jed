@@ -527,12 +527,12 @@ impl HostFunction {
     /// "int64_add")` adds two values of an int64-class host type as `i64 + i64` adds, at the same
     /// cost, and raises money's own out-of-range error on overflow.
     ///
-    /// The function takes its volatility, strictness and planner facts from the kernel. It may
-    /// declare a weaker volatility or fact with the builder setters (`Stable` on an immutable
-    /// kernel, `traps(true)` on one that cannot fail), which then governs the call, but not a
-    /// stronger one: registering it fails with `22023`, as it does when an argument or the result
-    /// type does not meet the kernel's contract, the argument count differs from the kernel's, or
-    /// the function declares a cost ([`cost`](Self::cost), [`size_cost`](Self::size_cost)) — the
+    /// The function's volatility, strictness and planner facts are the kernel's. The builder
+    /// setters may restate one, but a declared fact that differs from the kernel's, weaker or
+    /// stronger (`Stable` on an immutable kernel, `traps(false)` on one that can fail), fails
+    /// registration with `22023`, as it does when an argument or the result type does not meet the
+    /// kernel's contract, the argument count differs from the kernel's, or the function declares a
+    /// cost ([`cost`](Self::cost), [`size_cost`](Self::size_cost)) — the
     /// kernel charges its own. An unknown kernel name fails with `42883`. A function naming a kernel
     /// cannot back a registered cast (`0A000`).
     pub fn engine_kernel<A: Into<DeclaredType>>(

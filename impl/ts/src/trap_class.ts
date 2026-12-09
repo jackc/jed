@@ -8,7 +8,6 @@
 
 import type { QueryPlan, RExpr, ResolvedType } from "./executor.ts";
 import type { HostFuncEntry } from "./extension.ts";
-import { kregOf } from "./engine_kernel.ts";
 import {
   estimatorIsNull,
   estimatorLiteral,
@@ -104,9 +103,6 @@ const FUNCTION_TRAPS: ReadonlyMap<string, TrapClass> = (() => {
 // its catalog name — the classification is name-level); a host call's declared class, recorded at
 // resolve.
 function nodeTrapClass(e: RExpr): TrapClass {
-  const kreg = kregOf(e);
-  // A registration naming an engine kernel with facts declared weaker than the kernel's.
-  if (kreg?.weakened) return kreg.trap;
   switch (e.kind) {
     case "column":
     case "param":

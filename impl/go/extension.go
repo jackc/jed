@@ -288,12 +288,12 @@ func NewHostLaneFunction(name string, argTypes []string, resultType string, kern
 // "money"}, "money", "int64_add") adds two values of an int64-class host type as `i64 + i64` adds,
 // at the same cost, and raises money's own out-of-range error on overflow.
 //
-// The function takes its volatility, strictness and planner facts from the kernel. It may declare a
-// weaker volatility or fact with the With methods (VolatilityStable on an immutable kernel,
-// WithTraps(true) on one that cannot fail), which then governs the call, but not a stronger one:
-// registering it fails with SQLSTATE 22023, as it does when an argument or the result type does not
-// meet the kernel's contract, the argument count differs from the kernel's, or the function
-// declares a cost (WithCost, WithSizeCost) — the kernel charges its own. An unknown kernel name
+// The function's volatility, strictness and planner facts are the kernel's. The With methods may
+// restate one, but a declared fact that differs from the kernel's, weaker or stronger
+// (VolatilityStable on an immutable kernel, WithTraps(false) on one that can fail), fails
+// registration with SQLSTATE 22023, as it does when an argument or the result type does not meet
+// the kernel's contract, the argument count differs from the kernel's, or the function declares a
+// cost (WithCost, WithSizeCost) — the kernel charges its own. An unknown kernel name
 // fails with SQLSTATE 42883. A function naming a kernel cannot back a registered cast (0A000).
 func NewEngineKernelFunction(name string, argTypes []string, resultType string, kernel string) *HostFunction {
 	return &HostFunction{

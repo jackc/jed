@@ -1264,7 +1264,7 @@ no declared fact except where the table says so (each takes its kernel's facts):
 | `shout(text)` → `text` | `text_upper` | |
 | `glue(text, text)` → `text` | `text_concat` | |
 | `clip(text)` → `text` | `text_btrim` | |
-| `ord_plus_stable(ord64, ord64)` → `ord64` | `int64_add` | **stable** (weaker than the kernel's immutable) |
+| `ord_plus_restated(ord64, ord64)` → `ord64` | `int64_add` | restates the kernel's facts: immutable, traps, strict, no equality preservation (a registration may restate a fact, never change it) |
 
 Then four operators over them, in this order: `+ (ord64, ord64)` → `ord_plus` (its own commutator),
 `- (ord64, ord64)` → `ord_minus`, `/ (ord64, ord64)` → `ord_quot`, and `+ (ord16, ord16)` →

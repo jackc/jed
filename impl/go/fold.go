@@ -187,10 +187,6 @@ func pruneArms(e *rExpr) {
 
 // foldAdmitted is the admitted interior node set (planner.md §3.7).
 func foldAdmitted(db *engine, e *rExpr) bool {
-	if e.kreg != nil && e.kreg.volatility != VolatilityImmutable {
-		// A registration naming an engine kernel that declares itself less than immutable.
-		return false
-	}
 	switch e.kind {
 	case reCast, reNeg, reNot, reArith, reCompare, reAnd, reOr, reIsNull, reDistinct,
 		reCase, reCoalesce, reGreatestLeast, reArray, reLike, reCasing:

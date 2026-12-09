@@ -738,13 +738,14 @@ type kernelFunction struct {
 	args   []string
 	result string
 	kernel string
-	// stable declares the function STABLE, weaker than its immutable kernel.
-	stable bool
+	// restated declares every one of the kernel's facts (IMMUTABLE, traps, strict, no equality
+	// preservation), which a registration may restate but not change.
+	restated bool
 }
 
 // engineKernelFunctions name engine kernels (extensibility.md §4.2.5), registered in this order
 // after the context functions: the integer kernels over ord64, ord16 and i64, three text kernels
-// over text, and ord_plus_stable, int64_add declared STABLE. ord_plus, ord_minus, ord_quot and
+// over text, and ord_plus_restated, int64_add restating the kernel's facts. ord_plus, ord_minus, ord_quot and
 // ord16_plus also back the operators `ord64 + ord64`, `ord64 - ord64`, `ord64 / ord64` and
 // `ord16 + ord16` (Register).
 func engineKernelFunctions() []kernelFunction {
@@ -761,7 +762,7 @@ func engineKernelFunctions() []kernelFunction {
 		{name: "shout", args: []string{"text"}, result: "text", kernel: "text_upper"},
 		{name: "glue", args: []string{"text", "text"}, result: "text", kernel: "text_concat"},
 		{name: "clip", args: []string{"text"}, result: "text", kernel: "text_btrim"},
-		{name: "ord_plus_stable", args: o64, result: "ord64", kernel: "int64_add", stable: true},
+		{name: "ord_plus_restated", args: o64, result: "ord64", kernel: "int64_add", restated: true},
 	}
 }
 
@@ -881,8 +882,8 @@ func Register(b *jed.EnvironmentBuilder) error {
 	for _, f := range engineKernelFunctions() {
 		hf := jed.NewEngineKernelFunction(f.name, f.args, f.result, f.kernel).
 			WithComponentID(componentOf(f.name, f.args))
-		if f.stable {
-			hf.WithVolatility(jed.VolatilityStable)
+		if f.restated {
+			hf.WithVolatility(jed.VolatilityImmutable).WithTraps(true).WithStrict(true).WithPreservesEquality(false)
 		}
 		if err := b.RegisterFunction(hf); err != nil {
 			return err

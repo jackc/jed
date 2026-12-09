@@ -3,6 +3,7 @@ package jed
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -16,8 +17,8 @@ import (
 // reCasing for text_lower, …), so it is evaluated, charged, folded, planned, estimated and run in
 // the lanes exactly as the built-in call is: it pays no callback path. What the registration adds
 // rides on the node's kreg: its identity (a persisted expression's dependency, EXPLAIN's label), a
-// host result type (an integer kernel over a host type of its class) and any facts it declares
-// weaker than the kernel's.
+// host result type (an integer kernel over a host type of its class). Its facts are the kernel's,
+// so the built-in node's own facts are the registration's (builtin-registration.md D12).
 
 // EngineKernelSlot is one slot of an engine kernel's contract: the types an argument or the result
 // of a registration naming the kernel may have. A host type meets it when its layout class is one
@@ -187,13 +188,6 @@ type kernelBinding struct {
 	// hostResult is the declared result type when it is a host type: the node computes at the
 	// class's carrier and binds the value to it, with the type's own out-of-range error.
 	hostResult *hostTypeEntry
-	// volatility is the registration's: the kernel's, or a weaker one it declared.
-	volatility Volatility
-	// weakened reports declared facts weaker than the kernel's (a less stable volatility, traps
-	// where the kernel cannot, no equality preservation where it has it); trap is then the
-	// registration's declared trap class, which the planner reads in place of the built-in node's.
-	weakened bool
-	trap     trapClass
 }
 
 // engineKernelCallNode binds a call of host function id, which names an engine kernel, to the
@@ -207,12 +201,9 @@ func engineKernelCallNode(reg *hostRegistry, id int, label string, rargs []*rExp
 		carrier = fn.result.scalar
 	}
 	node := engineKernelBinders[fn.ekernel.name](rargs, carrier)
-	k := &kernelBinding{fn: id, label: label, op: op, volatility: fn.volatility}
+	k := &kernelBinding{fn: id, label: label, op: op}
 	if fn.result.isHost() {
 		k.hostResult = fn.result.host
-	}
-	if fn.volatility != fn.ekernel.volatility || fn.traps != fn.ekernel.traps || fn.preservesEquality != fn.ekernel.preservesEquality {
-		k.weakened, k.trap = true, hostTrapClass(fn)
 	}
 	node.kreg = k
 	return node, fn.result.resolved()
@@ -252,22 +243,23 @@ const (
 	declSizeCost
 )
 
-// volatilityName is a volatility as SQL spells it, for a message.
+// volatilityName is a volatility as kernels.toml spells it, for a message.
 func volatilityName(v Volatility) string {
 	switch v {
 	case VolatilityImmutable:
-		return "IMMUTABLE"
+		return "immutable"
 	case VolatilityStable:
-		return "STABLE"
+		return "stable"
 	}
-	return "VOLATILE"
+	return "volatile"
 }
 
 // resolveEngineKernel checks host function f, which names an engine kernel, against the kernel's
-// contract and facts and fills entry's facts from them (builtin-registration.md D2, D3): an unknown
-// kernel is 42883; an arity, argument or result type the contract does not admit, a fact declared
-// stronger than the kernel's, or a declared cost is 22023. argTypes and result are f's resolved
-// types.
+// contract and facts and fills entry's facts from them (builtin-registration.md D2, D3, D12): an
+// unknown kernel is 42883; an arity, argument or result type the contract does not admit, a fact
+// declared other than the kernel's (weaker or stronger), or a declared cost is 22023. A fact left
+// undeclared is the kernel's, so the registration's facts are always exactly the kernel's.
+// argTypes and result are f's resolved types.
 func resolveEngineKernel(f *HostFunction, entry *hostFuncEntry) error {
 	k, ok := engineKernelNamed(f.engineKernel)
 	if !ok {
@@ -290,26 +282,22 @@ func resolveEngineKernel(f *HostFunction, entry *hostFuncEntry) error {
 	if f.declared&(declCost|declSizeCost) != 0 {
 		return fail("charges its own cost; a function naming it declares none")
 	}
-	if f.declared&declVolatility == 0 {
-		entry.volatility = k.volatility
-	} else if f.volatility < k.volatility {
-		return fail("is %s; the function cannot be declared %s", volatilityName(k.volatility), volatilityName(f.volatility))
+	mismatch := func(fact, kernel, declared string) error {
+		return fail("has %s = %s; the registration declares %s = %s", fact, kernel, fact, declared)
 	}
-	if f.declared&declTraps == 0 {
-		entry.traps = k.traps
-	} else if !f.traps && k.traps {
-		return fail("may raise an error; the function cannot be declared not to trap")
+	if f.declared&declVolatility != 0 && f.volatility != k.volatility {
+		return mismatch("volatility", volatilityName(k.volatility), volatilityName(f.volatility))
 	}
-	if f.declared&declPreservesEquality == 0 {
-		entry.preservesEquality = k.preservesEquality
-	} else if f.preservesEquality && !k.preservesEquality {
-		return fail("does not preserve equality; the function cannot be declared to")
+	if f.declared&declTraps != 0 && f.traps != k.traps {
+		return mismatch("traps", strconv.FormatBool(k.traps), strconv.FormatBool(f.traps))
 	}
-	if f.declared&declStrict == 0 {
-		entry.strict = k.strict
-	} else if !f.strict && k.strict {
-		return fail("is strict; the function cannot be declared to receive NULL arguments")
+	if f.declared&declPreservesEquality != 0 && f.preservesEquality != k.preservesEquality {
+		return mismatch("preserves_equality", strconv.FormatBool(k.preservesEquality), strconv.FormatBool(f.preservesEquality))
 	}
+	if f.declared&declStrict != 0 && f.strict != k.strict {
+		return mismatch("strict", strconv.FormatBool(k.strict), strconv.FormatBool(f.strict))
+	}
+	entry.volatility, entry.traps, entry.preservesEquality, entry.strict = k.volatility, k.traps, k.preservesEquality, k.strict
 	entry.cost, entry.perByte = k.cost, 0
 	entry.ekernel = k
 	return nil

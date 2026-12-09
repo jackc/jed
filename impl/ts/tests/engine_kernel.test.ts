@@ -233,20 +233,38 @@ test("a registration takes the kernel's facts for every fact it does not declare
   });
 });
 
-test("a declared fact may be weaker than the kernel's; a stronger one or a cost is 22023", () => {
+// A declared fact must equal the kernel's: one that differs, weaker or stronger, is 22023, as is any
+// declared cost (builtin-registration.md D12 sub-question c).
+test("a declared fact must equal the kernel's; a different one or a cost is 22023", () => {
   const m2 = ["money", "money"];
   const cases: [HostFunctionSpec, string][] = [
     [
       kf("f", m2, "money", "int64_add", { traps: false }),
-      "may raise an error; the function cannot be declared not to trap",
+      "host function f: engine kernel int64_add has traps = true; the registration declares traps = false",
     ],
     [
       kf("f", m2, "money", "int64_add", { preservesEquality: true }),
-      "does not preserve equality; the function cannot be declared to",
+      "has preserves_equality = false; the registration declares preserves_equality = true",
     ],
     [
       kf("f", m2, "money", "int64_add", { strict: false }),
-      "is strict; the function cannot be declared to receive NULL arguments",
+      "has strict = true; the registration declares strict = false",
+    ],
+    [
+      kf("f", m2, "money", "int64_add", { volatility: "stable" }),
+      "host function f: engine kernel int64_add has volatility = immutable; the registration declares volatility = stable",
+    ],
+    [
+      kf("f", m2, "money", "int64_add", { volatility: "volatile" }),
+      "has volatility = immutable; the registration declares volatility = volatile",
+    ],
+    [
+      kf("f", ["text"], "text", "text_upper", { traps: true }),
+      "engine kernel text_upper has traps = false; the registration declares traps = true",
+    ],
+    [
+      kf("f", ["text"], "text", "text_upper", { preservesEquality: false }),
+      "has preserves_equality = true; the registration declares preserves_equality = false",
     ],
     [kf("f", m2, "money", "int64_add", { cost: 1n }), "charges its own cost"],
     [kf("f", ["text"], "text", "text_upper", { sizeCost: 1n }), "charges its own cost"],
@@ -257,39 +275,38 @@ test("a declared fact may be weaker than the kernel's; a stronger one or a cost 
     assert.equal(err.code(), "22023");
     assert.ok(err.message.includes(message), `${err.message} should contain ${message}`);
   }
-  // Every kernel is immutable today, so no declared volatility is stronger than one; each weaker one
-  // is accepted and recorded, as are a trap on a kernel that cannot fail, no equality preservation
-  // on one that has it, and the kernel's own facts restated.
+  // Restating the kernel's own facts is accepted, and the call is the built-in's: it folds and backs
+  // an index.
   const b = kernelTypesBuilder();
-  b.registerFunction(kf("v_add", m2, "money", "int64_add", { volatility: "volatile" }));
-  b.registerFunction(kf("s_add", m2, "money", "int64_add", { volatility: "stable" }));
   b.registerFunction(
     kf("i_add", m2, "money", "int64_add", {
       volatility: "immutable",
       traps: true,
       strict: true,
       preservesEquality: false,
+      componentId: "test/i_add",
     }),
   );
   b.registerFunction(
-    kf("t_upper", ["text"], "text", "text_upper", { traps: true, preservesEquality: false }),
+    kf("t_upper", ["text"], "text", "text_upper", { traps: false, preservesEquality: true }),
   );
   const reg = b.build().hostFunctions()!;
-  assert.equal(reg.functionAt(0).volatility, "volatile");
-  assert.equal(reg.functionAt(1).volatility, "stable");
-  assert.equal(reg.functionAt(3).traps, true);
-  assert.equal(reg.functionAt(3).preservesEquality, false);
+  ["int64_add", "text_upper"].forEach((name, i) => {
+    const hf = reg.functionAt(i);
+    const k = engineKernelNamed(name)!;
+    assert.equal(hf.volatility, k.volatility, name);
+    assert.equal(hf.traps, k.traps, name);
+    assert.equal(hf.preservesEquality, k.preservesEquality, name);
+    assert.equal(hf.strict, k.strict, name);
+  });
   const s = dbExt(b, [
     "CREATE TABLE t (id i64 PRIMARY KEY, a money, s text)",
     "INSERT INTO t VALUES (1, '$2', 'x'), (2, '$3', 'y')",
   ]);
-  // The volatile registration is not folded and not admitted to an index expression.
-  const vol = explainText(s, "EXPLAIN (VERBOSE, COSTS FALSE) SELECT v_add('$1', '$2')");
-  assert.ok(vol.includes("v_add('$1', '$2')"), `volatile kernel call folded: ${vol}`);
   const imm = explainText(s, "EXPLAIN (VERBOSE, COSTS FALSE) SELECT i_add('$1', '$2')");
   assert.ok(imm.includes("'$3'"), `immutable kernel call not folded: ${imm}`);
-  assert.equal(errOf(() => s.execute("CREATE INDEX t_v ON t (v_add(a, a))")).code(), "42P17");
-  assert.equal(oneVal(s, "SELECT v_add(a, a) FROM t WHERE id = 2"), "$6");
+  s.execute("CREATE INDEX t_i ON t (i_add(a, a))");
+  assert.equal(oneVal(s, "SELECT i_add(a, a) FROM t WHERE id = 2"), "$6");
 });
 
 test("a call binds to the built-in's own node, with the registration on its kreg", () => {
@@ -307,16 +324,13 @@ test("a call binds to the built-in's own node, with the registration on its kreg
     const reg = b.build().hostFunctions()!;
     const rargs: RExpr[] = args.map((_, i) => ({ kind: "column", index: i }));
     const { node, type } = hostCallNode(reg, 0, "f", rargs, false);
-    const kreg = (
-      node as { kreg?: { fn: number; label: string; hostResult: unknown; weakened: boolean } }
-    ).kreg;
+    const kreg = (node as { kreg?: { fn: number; label: string; hostResult: unknown } }).kreg;
     assert.equal(node.kind, kind, kernel);
     assert.ok(kreg !== undefined, `${kernel}: no kreg`);
     assert.equal(kreg.fn, 0);
     assert.equal(kreg.label, "f");
     assert.equal(kreg.hostResult !== null, result === "money", `${kernel}: host result`);
     assert.equal(type.kind === "host", result === "money", `${kernel}: result type`);
-    assert.equal(kreg.weakened, false, `${kernel}: the kernel's own facts marked weakened`);
   }
 });
 

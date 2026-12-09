@@ -128,29 +128,21 @@ pub(crate) const DECL_STRICT: u8 = 1 << 3;
 pub(crate) const DECL_COST: u8 = 1 << 4;
 pub(crate) const DECL_SIZE_COST: u8 = 1 << 5;
 
-/// A volatility as SQL spells it, for a message.
+/// A volatility as kernels.toml spells it, for a message.
 fn volatility_name(v: Volatility) -> &'static str {
     match v {
-        Volatility::Immutable => "IMMUTABLE",
-        Volatility::Stable => "STABLE",
-        Volatility::Volatile => "VOLATILE",
-    }
-}
-
-/// A volatility's stability rank: immutable over stable over volatile.
-fn volatility_rank(v: Volatility) -> u8 {
-    match v {
-        Volatility::Immutable => 0,
-        Volatility::Stable => 1,
-        Volatility::Volatile => 2,
+        Volatility::Immutable => "immutable",
+        Volatility::Stable => "stable",
+        Volatility::Volatile => "volatile",
     }
 }
 
 /// Check host function `f`, which names the engine kernel `kernel` and whose argument and result
 /// types are resolved, against the kernel's contract and facts, and fill its facts from them
-/// (builtin-registration.md D2, D3): an unknown kernel is `42883`; an arity, argument or result type
-/// the contract does not admit, a fact declared stronger than the kernel's, or a declared cost is
-/// `22023`. Returns the kernel's row.
+/// (builtin-registration.md D2, D3, D12): an unknown kernel is `42883`; an arity, argument or result
+/// type the contract does not admit, a fact declared other than the kernel's (weaker or stronger),
+/// or a declared cost is `22023`. A fact left undeclared is the kernel's, so the registration's
+/// facts are always exactly the kernel's. Returns the kernel's row.
 pub(crate) fn resolve_engine_kernel(
     f: &mut HostFunction,
     kernel: &str,
@@ -202,37 +194,44 @@ pub(crate) fn resolve_engine_kernel(
             "charges its own cost; a function naming it declares none".to_string(),
         ));
     }
+    let mismatch = |fact: &str, kernel: &str, declared: &str| {
+        fail(format!(
+            "has {fact} = {kernel}; the registration declares {fact} = {declared}"
+        ))
+    };
     let kv = kernel_volatility(k);
-    if f.declared & DECL_VOLATILITY == 0 {
-        f.volatility = kv;
-    } else if volatility_rank(f.volatility) < volatility_rank(kv) {
-        return Err(fail(format!(
-            "is {}; the function cannot be declared {}",
+    if f.declared & DECL_VOLATILITY != 0 && f.volatility != kv {
+        return Err(mismatch(
+            "volatility",
             volatility_name(kv),
-            volatility_name(f.volatility)
-        )));
-    }
-    if f.declared & DECL_TRAPS == 0 {
-        f.traps = k.traps;
-    } else if !f.traps && k.traps {
-        return Err(fail(
-            "may raise an error; the function cannot be declared not to trap".to_string(),
+            volatility_name(f.volatility),
         ));
     }
-    if f.declared & DECL_PRESERVES_EQUALITY == 0 {
-        f.preserves_equality = k.preserves_equality;
-    } else if f.preserves_equality && !k.preserves_equality {
-        return Err(fail(
-            "does not preserve equality; the function cannot be declared to".to_string(),
+    if f.declared & DECL_TRAPS != 0 && f.traps != k.traps {
+        return Err(mismatch(
+            "traps",
+            &k.traps.to_string(),
+            &f.traps.to_string(),
         ));
     }
-    if f.declared & DECL_STRICT == 0 {
-        f.strict = k.strict;
-    } else if !f.strict && k.strict {
-        return Err(fail(
-            "is strict; the function cannot be declared to receive NULL arguments".to_string(),
+    if f.declared & DECL_PRESERVES_EQUALITY != 0 && f.preserves_equality != k.preserves_equality {
+        return Err(mismatch(
+            "preserves_equality",
+            &k.preserves_equality.to_string(),
+            &f.preserves_equality.to_string(),
         ));
     }
+    if f.declared & DECL_STRICT != 0 && f.strict != k.strict {
+        return Err(mismatch(
+            "strict",
+            &k.strict.to_string(),
+            &f.strict.to_string(),
+        ));
+    }
+    f.volatility = kv;
+    f.traps = k.traps;
+    f.preserves_equality = k.preserves_equality;
+    f.strict = k.strict;
     f.cost = k.cost;
     f.per_byte = 0;
     Ok(k)

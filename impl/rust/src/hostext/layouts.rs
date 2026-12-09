@@ -716,13 +716,14 @@ struct KernelFunction {
     args: Vec<&'static str>,
     result: &'static str,
     kernel: &'static str,
-    /// Declares the function STABLE, weaker than its immutable kernel.
-    stable: bool,
+    /// Declares every one of the kernel's facts (IMMUTABLE, traps, strict, no equality
+    /// preservation), which a registration may restate but not change.
+    restated: bool,
 }
 
 /// The functions naming engine kernels (extensibility.md §4.2.5), registered in this order after
 /// the context functions: the integer kernels over ord64, ord16 and i64, three text kernels over
-/// text, and `ord_plus_stable`, int64_add declared STABLE. `ord_plus`, `ord_minus`, `ord_quot` and
+/// text, and `ord_plus_restated`, int64_add restating the kernel's facts. `ord_plus`, `ord_minus`, `ord_quot` and
 /// `ord16_plus` also back the operators `ord64 + ord64`, `ord64 - ord64`, `ord64 / ord64` and
 /// `ord16 + ord16` ([`register`]).
 fn engine_kernel_functions() -> Vec<KernelFunction> {
@@ -731,7 +732,7 @@ fn engine_kernel_functions() -> Vec<KernelFunction> {
         args: args.to_vec(),
         result,
         kernel,
-        stable: false,
+        restated: false,
     };
     let o64 = ["ord64", "ord64"];
     vec![
@@ -747,8 +748,8 @@ fn engine_kernel_functions() -> Vec<KernelFunction> {
         f("glue", &["text", "text"], "text", "text_concat"),
         f("clip", &["text"], "text", "text_btrim"),
         KernelFunction {
-            stable: true,
-            ..f("ord_plus_stable", &o64, "ord64", "int64_add")
+            restated: true,
+            ..f("ord_plus_restated", &o64, "ord64", "int64_add")
         },
     ]
 }
@@ -1152,8 +1153,12 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         let id = component_of(f.name, &f.args);
         let mut hf =
             HostFunction::engine_kernel(f.name, f.args, f.result, f.kernel).component_id(id);
-        if f.stable {
-            hf = hf.volatility(Volatility::Stable);
+        if f.restated {
+            hf = hf
+                .volatility(Volatility::Immutable)
+                .traps(true)
+                .strict(true)
+                .preserves_equality(false);
         }
         b = b.register_function(hf)?;
     }

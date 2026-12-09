@@ -241,19 +241,7 @@ function engineKernelCallNode(
     carrier = fn.result;
   }
   const node = ENGINE_KERNEL_BINDERS.get(k.name)!(args, carrier);
-  const weakened =
-    fn.volatility !== k.volatility ||
-    fn.traps !== k.traps ||
-    fn.preservesEquality !== k.preservesEquality;
-  const kreg: KernelBinding = {
-    fn: id,
-    label,
-    op,
-    hostResult,
-    volatility: fn.volatility,
-    weakened,
-    trap: weakened ? hostTrapClass(fn) : "may",
-  };
+  const kreg: KernelBinding = { fn: id, label, op, hostResult };
   (node as { kreg?: KernelBinding }).kreg = kreg;
   return { node, type: sigResolved(fn.result) };
 }

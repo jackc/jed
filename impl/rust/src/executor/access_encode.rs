@@ -5504,10 +5504,6 @@ pub(crate) fn rexpr_is_sibling_expression(e: &RExpr, col_ok: &dyn Fn(usize) -> b
 /// Is `e` evaluable once before the scan — reading only the columns `col_ok` admits, outer columns
 /// when `outer`, literals, params, and non-volatile operations over them, built-in or host?
 pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: bool) -> bool {
-    if kreg_volatile(e) {
-        // A registration naming an engine kernel that declares itself volatile.
-        return false;
-    }
     match e {
         RExpr::Column(i) => col_ok(*i),
         RExpr::OuterColumn { .. } => outer,
@@ -8876,10 +8872,6 @@ pub(crate) fn end_attempt_inits(accepted: bool) {
 /// node), JSON/array/range operators — is not safe, and such a statement keeps the row path
 /// wherever the lane would be an attempt.
 pub(crate) fn discard_safe(e: &RExpr) -> bool {
-    if kreg_volatile(e) {
-        // A registration naming an engine kernel that declares itself volatile.
-        return false;
-    }
     match e {
         RExpr::Column(_)
         | RExpr::Param(_)

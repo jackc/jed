@@ -1730,11 +1730,11 @@ A function may instead name an **engine kernel** — jed's own compiled routine 
 the public catalog `spec/functions/kernels.toml` (`int64_add`, `text_upper`, …; listed by
 `EngineKernels()`) — and is then evaluated exactly as that built-in, at its cost, with no callback
 ([extensibility.md](extensibility.md) §4.2.5). Its argument and result types must meet the
-kernel's contract (`22023`; an unknown name is `42883`), it takes the kernel's facts unless it
-declares weaker ones (a stronger claim, or any declared cost, is `22023`), and an integer kernel
-over a host type of its class returns that type, with the type's own out-of-range error. Such a
-function is inside jed's untrusted-query guarantee, as the built-in is (step 2b of
-[builtin-registration.md](builtin-registration.md)).
+kernel's contract (`22023`; an unknown name is `42883`), its facts are the kernel's (a declared
+fact may restate one; one that differs, weaker or stronger, is `22023`, as is any declared cost),
+and an integer kernel over a host type of its class returns that type, with the type's own
+out-of-range error. Such a function is inside jed's untrusted-query guarantee, as the built-in is
+(step 2b of [builtin-registration.md](builtin-registration.md)).
 
 A signature may be **generic** ([extensibility.md](extensibility.md) §4.2.6): an argument type may be
 a family (`family:integer`, every member at no cost), a polymorphic pseudo-type (`anyelement`,

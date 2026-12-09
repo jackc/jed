@@ -135,12 +135,6 @@ fn function_trap_class(e: &RExpr) -> TrapClass {
 /// or literal; the cast's recorded class; a function's catalog class; a host call's declared class,
 /// recorded at resolve.
 fn node_trap_class(e: &RExpr) -> TrapClass {
-    if let Some(k) = e.kreg()
-        && k.weakened
-    {
-        // A registration naming an engine kernel with facts declared weaker than the kernel's.
-        return k.trap;
-    }
     match e {
         RExpr::Column(_) | RExpr::Param(_) => TrapClass::None,
         // A composite cast records `None` only for host → text (resolve_func.rs `cast_to_text`);

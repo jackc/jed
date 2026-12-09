@@ -54,12 +54,11 @@ schema_version = 1
 #                 argument types and the row's result type meet the kernel's contract. This is what
 #                 lets registerBuiltins name the kernel (builtin-registration.md §7 step 6).
 #
-# A registration naming a kernel takes these facts as its defaults; a claim STRONGER than the
-# kernel's is 22023 at registration (builtin-registration.md D2): a more stable volatility
-# (immutable on a stable kernel), traps = false on a trapping kernel, preserves_equality = true on
-# a kernel without it, non-strict on a strict kernel. A weaker claim is allowed and governs the call
-# (folding, index admission, plan-time constants, conjunct movement), as any registration's does.
-# The cost is the kernel's alone: a registration naming a kernel declares none (22023).
+# A registration naming a kernel has exactly these facts (builtin-registration.md D2, D12
+# sub-question c): a fact it leaves undeclared is the kernel's, and a declared one may restate the
+# kernel's but must match it. A declared volatility, strictness, traps or preserves_equality that
+# differs, weaker or stronger, is 22023 at registration. The cost is the kernel's alone: a
+# registration naming a kernel declares none (22023).
 # -----------------------------------------------------------------------------
 
 # --- integer arithmetic ----------------------------------------------------

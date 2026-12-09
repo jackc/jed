@@ -174,8 +174,8 @@ func TestEngineKernelFactsDefaultFromCatalog(t *testing.T) {
 	}
 }
 
-// A declared fact may be weaker than the kernel's, and governs the call; a stronger one, or any
-// declared cost, is 22023.
+// A declared fact must equal the kernel's: one that differs, weaker or stronger, is 22023, as is
+// any declared cost (builtin-registration.md D12 sub-question c).
 func TestEngineKernelDeclaredFacts(t *testing.T) {
 	t.Parallel()
 	m2 := []string{"money", "money"}
@@ -183,9 +183,13 @@ func TestEngineKernelDeclaredFacts(t *testing.T) {
 		f       *HostFunction
 		message string
 	}{
-		{NewEngineKernelFunction("f", m2, "money", "int64_add").WithTraps(false), "may raise an error; the function cannot be declared not to trap"},
-		{NewEngineKernelFunction("f", m2, "money", "int64_add").WithPreservesEquality(true), "does not preserve equality; the function cannot be declared to"},
-		{NewEngineKernelFunction("f", m2, "money", "int64_add").WithStrict(false), "is strict; the function cannot be declared to receive NULL arguments"},
+		{NewEngineKernelFunction("f", m2, "money", "int64_add").WithTraps(false), "host function f: engine kernel int64_add has traps = true; the registration declares traps = false"},
+		{NewEngineKernelFunction("f", m2, "money", "int64_add").WithPreservesEquality(true), "has preserves_equality = false; the registration declares preserves_equality = true"},
+		{NewEngineKernelFunction("f", m2, "money", "int64_add").WithStrict(false), "has strict = true; the registration declares strict = false"},
+		{NewEngineKernelFunction("f", m2, "money", "int64_add").WithVolatility(VolatilityStable), "host function f: engine kernel int64_add has volatility = immutable; the registration declares volatility = stable"},
+		{NewEngineKernelFunction("f", m2, "money", "int64_add").WithVolatility(VolatilityVolatile), "has volatility = immutable; the registration declares volatility = volatile"},
+		{NewEngineKernelFunction("f", []string{"text"}, "text", "text_upper").WithTraps(true), "engine kernel text_upper has traps = false; the registration declares traps = true"},
+		{NewEngineKernelFunction("f", []string{"text"}, "text", "text_upper").WithPreservesEquality(false), "has preserves_equality = true; the registration declares preserves_equality = false"},
 		{NewEngineKernelFunction("f", m2, "money", "int64_add").WithCost(1), "charges its own cost"},
 		{NewEngineKernelFunction("f", []string{"text"}, "text", "text_upper").WithSizeCost(1), "charges its own cost"},
 	} {
@@ -196,42 +200,34 @@ func TestEngineKernelDeclaredFacts(t *testing.T) {
 			t.Fatalf("message %q, want it to contain %q", err.Error(), c.message)
 		}
 	}
-	// Every kernel is immutable today, so no declared volatility is stronger than one; each weaker
-	// one is accepted and recorded, as are a trap on a kernel that cannot fail, no equality
-	// preservation on one that has it, and the kernel's own facts restated.
+	// Restating the kernel's own facts is accepted, and the call is the built-in's: it folds and
+	// backs an index.
 	b := kernelTypesBuilder(t)
 	for _, f := range []*HostFunction{
-		NewEngineKernelFunction("v_add", m2, "money", "int64_add").WithVolatility(VolatilityVolatile),
-		NewEngineKernelFunction("s_add", m2, "money", "int64_add").WithVolatility(VolatilityStable),
-		NewEngineKernelFunction("i_add", m2, "money", "int64_add").WithVolatility(VolatilityImmutable).WithTraps(true).WithStrict(true).WithPreservesEquality(false),
-		NewEngineKernelFunction("t_upper", []string{"text"}, "text", "text_upper").WithTraps(true).WithPreservesEquality(false),
+		NewEngineKernelFunction("i_add", m2, "money", "int64_add").WithVolatility(VolatilityImmutable).WithTraps(true).WithStrict(true).WithPreservesEquality(false).WithComponentID("test/i_add"),
+		NewEngineKernelFunction("t_upper", []string{"text"}, "text", "text_upper").WithTraps(false).WithPreservesEquality(true),
 	} {
 		if err := b.RegisterFunction(f); err != nil {
 			t.Fatalf("%s: %v", f.name, err)
 		}
 	}
 	env := b.Build()
-	if hf := env.hosts.function(0); hf.volatility != VolatilityVolatile {
-		t.Fatalf("v_add volatility %v", hf.volatility)
-	}
-	if hf := env.hosts.function(1); hf.volatility != VolatilityStable {
-		t.Fatalf("s_add volatility %v", hf.volatility)
-	}
-	if hf := env.hosts.function(3); !hf.traps || hf.preservesEquality {
-		t.Fatalf("t_upper traps %v preserves %v", hf.traps, hf.preservesEquality)
+	for i, name := range []string{"int64_add", "text_upper"} {
+		hf := env.hosts.function(i)
+		k, _ := engineKernelNamed(name)
+		if hf.volatility != k.volatility || hf.traps != k.traps || hf.preservesEquality != k.preservesEquality || hf.strict != k.strict {
+			t.Fatalf("%s: entry facts differ from the kernel's", name)
+		}
 	}
 	s := dbExt(t, env, "CREATE TABLE t (id i64 PRIMARY KEY, a money, s text)", "INSERT INTO t VALUES (1, '$2', 'x'), (2, '$3', 'y')")
-	// The volatile registration is not folded and not admitted to an index expression.
-	if got := explainText(t, s, "EXPLAIN (VERBOSE, COSTS FALSE) SELECT v_add('$1', '$2')"); !strings.Contains(got, "v_add('$1', '$2')") {
-		t.Fatalf("volatile kernel call folded: %s", got)
-	}
 	if got := explainText(t, s, "EXPLAIN (VERBOSE, COSTS FALSE) SELECT i_add('$1', '$2')"); !strings.Contains(got, "'$3'") {
 		t.Fatalf("immutable kernel call not folded: %s", got)
 	}
-	_, err := queryOutcome(s, "CREATE INDEX t_v ON t (v_add(a, a))", nil)
-	wantCode(t, err, "42P17")
-	if v := oneVal(t, s, "SELECT v_add(a, a) FROM t WHERE id = 2"); v.String() != "$6" {
-		t.Fatalf("v_add: %v", v)
+	if _, err := queryOutcome(s, "CREATE INDEX t_i ON t (i_add(a, a))", nil); err != nil {
+		t.Fatal(err)
+	}
+	if v := oneVal(t, s, "SELECT i_add(a, a) FROM t WHERE id = 2"); v.String() != "$6" {
+		t.Fatalf("i_add: %v", v)
 	}
 }
 
@@ -280,9 +276,6 @@ func TestEngineKernelBindsBuiltinNode(t *testing.T) {
 		}
 		if (node.kreg.hostResult != nil) != (c.result == "money") || (ty.kind == rtHost) != (c.result == "money") {
 			t.Fatalf("%s: host result %v, type %+v", c.kernel, node.kreg.hostResult, ty)
-		}
-		if node.kreg.weakened {
-			t.Fatalf("%s: the kernel's own facts marked weakened", c.kernel)
 		}
 	}
 }

@@ -302,7 +302,9 @@ so.
    integer arithmetic per width, eight text functions), codegen'd per core and cross-checked against
    the built-in catalog by verify.rb; `NewEngineKernelFunction(name, args, result, kernel)`, bound to
    the built-in's own node; a contract slot names layout classes or built-in types; an unknown kernel
-   is `42883`, a contract mismatch, a stronger declared fact or a declared cost `22023`;
+   is `42883`, a contract mismatch, a declared fact that differs from the kernel's (weaker or
+   stronger: D12 sub-question (c), which removed the first build's honoring of a weaker one) or a
+   declared cost `22023`;
    `EngineKernels()` enumerates the catalog. A cast naming one is not built (§3.5 item 3, `0A000`),
    nor is any kernel a `types`-only slot keeps from a host type (the text kernels need valid UTF-8,
    which no layout class guarantees).
@@ -888,7 +890,8 @@ weakens the first and third.
   changed (`22023`); `LEAKPROOF` spells `traps = false`; `preserves_equality` has no SQL spelling;
   `CREATE OPERATOR` declares its own `COMMUTATOR`, `NEGATOR` and `RESTRICT` class (item 2). The
   same rule reaches the preloaded tier: a preloaded definition naming an engine kernel no longer
-  weakens its facts, so step 2b's "weaker facts are honored" path is removed in all three cores.
+  weakens its facts, so step 2b's "weaker facts are honored" path is removed in all three cores
+  (*built 2026-12-09*).
 - (d) *Settled 2026-12-09:* kernels keep jed's names; they do not also answer to PostgreSQL's
   `prosrc` names. Definition DDL is jed surface.
 - (e) *Settled 2026-12-09:* a SQL `DEFAULT` is any expression, as in PostgreSQL.
@@ -972,7 +975,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    - **3c** (§3.2 items 3–4): typed kernels and prepare hooks, and `VARIADIC "any"` (§3.1 item 4),
      which needs the typed kernels.
    Under D12 (decided) 3a and 3b's resolution serves SQL definitions and their builder API serves
-   the preloaded tier; 2b's weaker-facts path is removed (D12 sub-question c); D12a and D12b follow
+   the preloaded tier; 2b's weaker-facts path is removed (D12 sub-question c; *built 2026-12-09*
+   in all three cores: a differing declared fact is `22023`); D12a and D12b follow
    3c (§4 D12 item 7).
 4. **Kinds** (§3.4 items 1–5 and 8), each its own sub-step. Item 8, generic operator lexing (D11),
    depends on no other step and landed first (**built**, all three cores): it changes which SQL

@@ -314,12 +314,12 @@ functions `text_lower`, `text_upper`, `text_length`, `text_concat`, `text_btrim`
 takes `text` only. Registering a function whose argument or result types break the contract fails
 with `22023`; naming an unknown kernel fails with `42883`.
 
-The function takes the kernel's volatility, strictness and planner facts. It may declare a weaker
-one, such as `WithVolatility(jed.VolatilityStable)`, which then applies: the call is not folded and
-cannot back an index. It may not claim more than the kernel guarantees, for example
-`WithTraps(false)` on `int64_add`, which can overflow. It may not declare a cost either, because the
-kernel charges the built-in's. Both fail with `22023`. Bind an operator to the function as to any
-host function.
+The function's volatility, strictness and planner facts are the kernel's. You may restate one, but
+it must match: declaring a different fact fails with `22023`, whether it is weaker, such as
+`WithVolatility(jed.VolatilityStable)` on the immutable `int64_add`, or stronger, such as
+`WithTraps(false)` on `int64_add`, which can overflow. You may not declare a cost either, because
+the kernel charges the built-in's (also `22023`). Bind an operator to the function as to any host
+function.
 
 <CodeTabs topic="host-engine-kernels" />
 

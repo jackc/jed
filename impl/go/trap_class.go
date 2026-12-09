@@ -141,10 +141,6 @@ func functionTrapClass(e *rExpr) trapClass {
 // column, parameter, or literal; the cast's recorded class; a function's catalog class; a host
 // call's declared class, recorded at resolve.
 func nodeTrapClass(e *rExpr) trapClass {
-	if e.kreg != nil && e.kreg.weakened {
-		// A registration naming an engine kernel with facts declared weaker than the kernel's.
-		return e.kreg.trap
-	}
 	switch e.kind {
 	case reColumn, reParam:
 		return trapNone

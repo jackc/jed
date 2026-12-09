@@ -330,30 +330,44 @@ fn engine_kernel_facts_default_from_catalog() {
     }
 }
 
-// A declared fact may be weaker than the kernel's, and governs the call; a stronger one, or any
-// declared cost, is 22023.
+// A declared fact must equal the kernel's: one that differs, weaker or stronger, is 22023, as is
+// any declared cost (builtin-registration.md D12 sub-question c).
 #[test]
 fn engine_kernel_declared_facts() {
     let m2 = || vec!["money", "money"];
     let add = || HostFunction::engine_kernel("f", m2(), "money", "int64_add");
+    let upper = || HostFunction::engine_kernel("f", vec!["text"], "text", "text_upper");
     for (f, message) in [
         (
             add().traps(false),
-            "may raise an error; the function cannot be declared not to trap",
+            "host function f: engine kernel int64_add has traps = true; the registration declares traps = false",
         ),
         (
             add().preserves_equality(true),
-            "does not preserve equality; the function cannot be declared to",
+            "has preserves_equality = false; the registration declares preserves_equality = true",
         ),
         (
             add().strict(false),
-            "is strict; the function cannot be declared to receive NULL arguments",
+            "has strict = true; the registration declares strict = false",
+        ),
+        (
+            add().volatility(Volatility::Stable),
+            "host function f: engine kernel int64_add has volatility = immutable; the registration declares volatility = stable",
+        ),
+        (
+            add().volatility(Volatility::Volatile),
+            "has volatility = immutable; the registration declares volatility = volatile",
+        ),
+        (
+            upper().traps(true),
+            "engine kernel text_upper has traps = false; the registration declares traps = true",
+        ),
+        (
+            upper().preserves_equality(false),
+            "has preserves_equality = true; the registration declares preserves_equality = false",
         ),
         (add().cost(1), "charges its own cost"),
-        (
-            HostFunction::engine_kernel("f", vec!["text"], "text", "text_upper").size_cost(1),
-            "charges its own cost",
-        ),
+        (upper().size_cost(1), "charges its own cost"),
     ] {
         let e = register_err(f);
         assert_eq!(e.state, SqlState::InvalidParameterValue, "{}", e.message);
@@ -363,46 +377,44 @@ fn engine_kernel_declared_facts() {
             e.message
         );
     }
-    // Every kernel is immutable today, so no declared volatility is stronger than one; each weaker
-    // one is accepted and recorded, as are a trap on a kernel that cannot fail, no equality
-    // preservation on one that has it, and the kernel's own facts restated.
+    // Restating the kernel's own facts is accepted, and the call is the built-in's: it folds and
+    // backs an index.
     let env = register(
         kernel_types_builder(),
         vec![
-            HostFunction::engine_kernel("v_add", m2(), "money", "int64_add")
-                .volatility(Volatility::Volatile),
-            HostFunction::engine_kernel("s_add", m2(), "money", "int64_add")
-                .volatility(Volatility::Stable),
             HostFunction::engine_kernel("i_add", m2(), "money", "int64_add")
                 .volatility(Volatility::Immutable)
                 .traps(true)
                 .strict(true)
-                .preserves_equality(false),
+                .preserves_equality(false)
+                .component_id("test/i_add"),
             HostFunction::engine_kernel("t_upper", vec!["text"], "text", "text_upper")
-                .traps(true)
-                .preserves_equality(false),
+                .traps(false)
+                .preserves_equality(true),
         ],
     )
     .build();
     let reg = env.functions();
-    assert_eq!(reg.function(0).volatility, Volatility::Volatile);
-    assert_eq!(reg.function(1).volatility, Volatility::Stable);
-    assert!(reg.function(3).traps && !reg.function(3).preserves_equality);
+    for (i, name) in ["int64_add", "text_upper"].into_iter().enumerate() {
+        let k = crate::engine_kernel::engine_kernel_named(name).unwrap();
+        let hf = reg.function(i);
+        assert_eq!(
+            (hf.volatility, hf.traps, hf.preserves_equality, hf.strict),
+            (
+                crate::engine_kernel::kernel_volatility(k),
+                k.traps,
+                k.preserves_equality,
+                k.strict
+            ),
+            "{name}"
+        );
+    }
     let mut s = db_ext(
         env,
         &[
             "CREATE TABLE t (id i64 PRIMARY KEY, a money, s text)",
             "INSERT INTO t VALUES (1, '$2', 'x'), (2, '$3', 'y')",
         ],
-    );
-    // The volatile registration is not folded and not admitted to an index expression.
-    let got = explain_text(
-        &mut s,
-        "EXPLAIN (VERBOSE, COSTS FALSE) SELECT v_add('$1', '$2')",
-    );
-    assert!(
-        got.contains("v_add('$1', '$2')"),
-        "volatile kernel call folded: {got}"
     );
     let got = explain_text(
         &mut s,
@@ -412,10 +424,10 @@ fn engine_kernel_declared_facts() {
         got.contains("'$3'"),
         "immutable kernel call not folded: {got}"
     );
-    let e = err_of(&mut s, "CREATE INDEX t_v ON t (v_add(a, a))");
-    assert_eq!(e.state.code(), "42P17", "{}", e.message);
+    s.query_outcome("CREATE INDEX t_i ON t (i_add(a, a))", &[])
+        .unwrap_or_else(|e| panic!("CREATE INDEX: {}", e.message));
     assert_eq!(
-        one_val(&mut s, "SELECT v_add(a, a) FROM t WHERE id = 2"),
+        one_val(&mut s, "SELECT i_add(a, a) FROM t WHERE id = 2"),
         "$6"
     );
 }
@@ -457,10 +469,6 @@ fn engine_kernel_binds_builtin_node() {
             matches!(ty, crate::executor::ResolvedType::Host(_)),
             host,
             "{kernel}"
-        );
-        assert!(
-            !k.weakened,
-            "{kernel}: the kernel's own facts marked weakened"
         );
     }
 }

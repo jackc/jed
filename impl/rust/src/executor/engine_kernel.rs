@@ -7,11 +7,12 @@
 //! `int64_add`, `RExpr::Casing` for `text_lower`, …), so it is evaluated, charged, folded, planned
 //! and estimated exactly as the built-in call is: it pays no callback path. What the registration
 //! adds rides on the node's `kreg`: its identity (a persisted expression's dependency, EXPLAIN's
-//! label), a host result type (an integer kernel over a host type of its class) and any facts it
-//! declares weaker than the kernel's.
+//! label) and a host result type (an integer kernel over a host type of its class). Its facts are
+//! the kernel's, so the built-in node's own facts are the registration's (builtin-registration.md
+//! D12).
 
 use super::*;
-use crate::extension::{ExtensionRegistry, Volatility};
+use crate::extension::ExtensionRegistry;
 
 /// What a host registration naming an engine kernel adds to the built-in node it binds to (the
 /// node's `kreg`).
@@ -27,13 +28,6 @@ pub(crate) struct KernelBinding {
     /// The declared result type when it is a host type: the node computes at the class's carrier
     /// and binds the value to it, with the type's own out-of-range error.
     pub(crate) host_result: Option<HostEntry>,
-    /// The registration's volatility: the kernel's, or a weaker one it declared.
-    pub(crate) volatility: Volatility,
-    /// Whether declared facts are weaker than the kernel's (a less stable volatility, traps where
-    /// the kernel cannot, no equality preservation where it has it); `trap` is then the
-    /// registration's declared trap class, which the planner reads in place of the built-in node's.
-    pub(crate) weakened: bool,
-    pub(crate) trap: TrapClass,
 }
 
 /// The built-in node shape a kernel binds to.
@@ -157,21 +151,11 @@ pub(crate) fn engine_kernel_call_node(
         (None, SigType::Scalar(s)) => *s,
         (None, SigType::Host(_)) => unreachable!("a host result has its entry"),
     };
-    let kv = crate::engine_kernel::kernel_volatility(k);
-    let weakened =
-        f.volatility != kv || f.traps != k.traps || f.preserves_equality != k.preserves_equality;
     let kreg = Box::new(KernelBinding {
         func: id,
         label: label.to_string(),
         op,
         host_result,
-        volatility: f.volatility,
-        weakened,
-        trap: if weakened {
-            host_trap_class(f)
-        } else {
-            TrapClass::May
-        },
     });
     let binder = ENGINE_KERNEL_BINDERS
         .iter()
@@ -298,13 +282,6 @@ impl RExpr {
             _ => None,
         }
     }
-}
-
-/// Whether `e` is bound from a registration naming an engine kernel that declares itself volatile:
-/// never a plan-time constant nor safe to discard, as a volatile built-in is not.
-pub(crate) fn kreg_volatile(e: &RExpr) -> bool {
-    e.kreg()
-        .is_some_and(|k| k.volatility == Volatility::Volatile)
 }
 
 /// Whether two nodes' kernel bindings are the same registration (or both absent), so an index
