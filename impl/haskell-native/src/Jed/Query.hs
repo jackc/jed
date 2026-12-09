@@ -5612,6 +5612,24 @@ recordSrf r fname defs args = do
             Nothing -> pure (if populate then base !! i else nullOf t)
             Just JNull -> pure (nullOf t)
             Just item -> coerceJsonItem m item t
+      -- a json document's member converts from its source text (json-table.md §2)
+      rawItem m raw t = case raw of
+        RScal JNull _ -> pure (nullOf t)
+        RScal (JString str) _ -> case tKind t of
+          KJson -> pure (Value t (DJson (renderJson (JString str))))
+          KJsonb -> pure (Value t (DJsonb (JString str)))
+          _ -> coerceJsonItem m (JString str) t
+        _ -> case tKind t of
+          KJson -> pure (Value t (DJson (rawText raw)))
+          KJsonb -> either throwIO (\j -> pure (Value t (DJsonb j))) (parseJson True (rawText raw))
+          KComposite -> throwIO (featureNotSupported "a composite/array record column is not supported yet")
+          KArray -> throwIO (featureNotSupported "a composite/array record column is not supported yet")
+          _ -> unmetered m (literalValue (Just m) (rawText raw) t)
+      rawRowFor m base raw = case raw of
+        RObj ms _ -> forM (zip [0 :: Int ..] cols) $ \(i, (n, t)) -> case lookup n (reverse ms) of
+          Nothing -> pure (if populate then base !! i else nullOf t)
+          Just item -> rawItem m item t
+        _ -> throwIO (sqlError "22023" ("cannot call " ++ fnLabel ++ " on a non-object"))
       parsed m v = case vDatum v of
         DJsonb j -> pure j
         DJson t -> do
@@ -5643,10 +5661,10 @@ recordSrf r fname defs args = do
                 Just (RArr xs _) ->
                   let go [] = pure ()
                       go (x : rest) = do
-                        item <- case x of
+                        _ <- case x of
                           RArr _ _ -> throwIO (sqlError "22023" ("cannot call " ++ fnLabel ++ " on a non-object"))
                           _ -> either throwIO pure (parseJson True (rawText x))
-                        row <- rowFor m base item
+                        row <- rawRowFor m base x
                         c <- emitRow m sink row
                         when c (go rest)
                    in go xs
@@ -5662,7 +5680,9 @@ recordSrf r fname defs args = do
                    in go xs
                 _ -> throwIO (sqlError "22023" ("cannot call " ++ fnLabel ++ " on a non-array"))
               else do
-                row <- rowFor m base j
+                row <- case vDatum dv of
+                  DJson t | Just raw <- rawParse t -> rawRowFor m base raw
+                  _ -> rowFor m base j
                 () <$ emitRow m sink row
   _ <- pure width
   pure (cols, True, gen)
