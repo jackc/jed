@@ -1,6 +1,6 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: proposed (2026-12-09); D3 revised, D4–D7 decided 2026-12-09, the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
+> **Status: proposed (2026-12-09); D3 revised, D4–D8 decided 2026-12-09, the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
 > Nothing here is built. The contract docs describe what the cores do today; §7's steps would
 > change them, each in the same change as its code.
 >
@@ -243,7 +243,9 @@ so.
 4. **Ordered-set and hypothetical-set aggregates** (`WITHIN GROUP`, direct arguments). L.
 5. **Window functions**: a partition, peer-group and frame accessor, the `frame_sensitive` and
    `requires_order` flags. L.
-6. **Comparison and pattern operators** (`=`, `<`, `LIKE`, `~`, `IS DISTINCT FROM`): see §4 D8.
+6. **Comparison and pattern operators** (`=`, `<`, `LIKE`, `~`, `IS DISTINCT FROM`): not a kind a
+   host registers (§4 D8). A type's custom equality, order or key defines them; cross-type
+   comparison comes from implicit casts.
 7. **GIN opclasses** and an `=` strategy for GiST (so `EXCLUDE` takes a host opclass); opclasses for
    the integer and `bool` classes. L; a format change (a persisted opclass identity).
 
@@ -276,7 +278,9 @@ so.
    built-in's identity on disk stays what format.md already writes. The empty component is
    rejected for host functions now (`WithComponentID("")` is accepted today). S.
 4. **Collatable host types** (a `citext`): a `collatable` property of the `varbytes` class with its
-   key image. M, possibly a format change.
+   key image. Under D8 a case-insensitive `LIKE` for such a type comes from its collation, not an
+   operator overload; whether jed's `LIKE` honors a collation's case rules is to be checked here.
+   M, possibly a format change.
 5. **Retire the non-role `scalarType` members** (D6). About 22 members today (`types.go`); only the
    role types keep one. Each switch on the enum for `uuid`, `date`, `json`, `jsonb`, `jsonpath`,
    `bytea`, `time`, `timestamp`, `timestamptz`, `interval`, `float4` and the rest dispatches on the
@@ -383,10 +387,28 @@ marked; D4 is decided, the rest are not.
   immutable and `traps = false` for every registrant (it couples folding to the reordering fact,
   inviting a false `traps = false`, and takes folding away from host calls for no safety gain, since
   a raise is never folded), and keeping two rules.
-- **D8. Comparison and pattern operators.** *Recommended: keep them closed.* Their meaning is the
-  type's class or custom key (layout-classes §4), and the planner relies on it. Cross-type
-  comparisons (compare.toml `[[comparable]]`) become registrable as declared comparable pairs
-  instead of overloads.
+- **D8. Comparison and pattern operators — decided 2026-12-09: closed, with no new concept.** The
+  comparison forms (`=` `<>` `<` `<=` `>` `>=`, `IS [NOT] DISTINCT FROM`, and `IN`, `BETWEEN`, the
+  simple `CASE` and quantified comparisons built on them) and the pattern operators (`LIKE`,
+  `ILIKE`, `~` and kin) take no host overload. Within one type their meaning is the type's layout
+  class or its custom equality, order or key (layout-classes §4), one definition shared by the
+  B-tree key, stored-bytes equality, `GROUP BY` and `DISTINCT`, the prover and the estimator, as
+  PostgreSQL's default B-tree opclass is. Two different types compare when D9's unification brings
+  them to one type through implicit casts, for built-in and host types alike; a host gets a
+  cross-type comparison by registering an implicit cast, as `inet = cidr` does today (host-types.md
+  §5.2). compare.toml's `[[comparable]]` rows stop being an independent rule: the eleven same-family
+  rows are the types' own comparisons, and the cross-family ones (integer widening, integer to
+  `decimal`, `f32` to `f64`, `bpchar` and `text`) are exactly casts.toml's nine implicit casts, so
+  every pair without one stays `42804` (`int = float`, `timestamp = timestamptz`). Comparing
+  `bpchar` with `text` as `text` needs D9's preferred-type rule, since both directions are
+  implicit; if D9 cannot reproduce it, that row is D9's recorded exception. A host type reaches
+  the pattern operators through a cast to `text`; a case-insensitive `LIKE` for a `citext`-like
+  type is a matter for the type's collation (§3.6 item 4), not an overload. Rejected: a separate
+  registrable comparable pair (a second mechanism beside implicit casts that could disagree with
+  them), and PostgreSQL's open comparison operators tied to operator families (the planner trusts
+  `=` and `<` to match the key image, so an overload that disagreed would give wrong index results;
+  making it safe needs strategy and cross-type consistency declarations a custom key already
+  supplies).
 - **D9. Unknown-argument and unification rules.** Today PostgreSQL's category and preferred-type
   rules run only when a host type is involved (`host_unify.go`, host-types.md §6.2), and built-in
   resolution follows functions.md §9.1's family rule. *Recommended: one algorithm*, with the
@@ -444,7 +466,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
 5. **Casts and types** (§3.5, §3.6 items 1–3 and 5): the role list in `scalars.toml` (D6);
    preloaded types and casts through `RegisterType` and `RegisterCast` naming engine kernels, role
    types first; one registry seeded by `registerBuiltins`; the non-role `scalarType` members
-   retired one type at a time; D9.
+   retired one type at a time; D9, with compare.toml's `[[comparable]]` rows derived from the
+   implicit casts or cross-checked against them (D8).
 6. **Functions and operators through the registry**: catalog.toml codegen emits `registerBuiltins`
    calls instead of resolver tables; resolution reads only the registry (D1); dedicated resolvers
    become resolver hooks (§3.1 item 7), then retire one by one as step 3's language covers them.
