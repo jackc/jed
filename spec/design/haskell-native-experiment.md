@@ -21,6 +21,57 @@ evaluation is the one property no current core has.
   page service — then an independent review. Evaluator findings settle before storage builds on
   them.
 
+### Refresh toward `c7d5df45b`, 2026-12-08 (partial)
+
+Explicitly requested, breadth-first and best-effort. Master had moved from `637bd3e7a` (format v56)
+to `c7d5df45b` (format v75): nineteen format versions and the layout-classes work. The branch
+`claude/haskell-native-sync-086836` starts at `c7d5df45b`; the Haskell core was brought forward from
+the spec docs and corpus, not by porting another core. No file that passed at `637bd3e7a` regressed.
+Added or brought up to date:
+
+- **Formats.** Images up to v75 open: the type directory, bool bits, 16-byte decimal slots, time
+  columns (type code 24); a forged fixed slot faults on touch.
+- **Types.** Enums (`CREATE TYPE AS ENUM`, `ADD VALUE` sort keys, casts, `enum_first`/`enum_last`/
+  `enum_range`, text parameters bound through `enum_in`); domains (`CREATE`/`ALTER`/`DROP DOMAIN`,
+  check plans at assignment sites and casts, defaults, type-expression dependencies); array element
+  typmods (on assignment, CTAS, `jed_columns`); `bpchar`/`char(n)` (pad/cut casts, compare, keys and
+  collation with trailing spaces stripped, text interplay, padded `LIKE`); signed decimal scales
+  with PostgreSQL's typmod messages; `time` (parse/render, `time(p)`, arithmetic, casts,
+  `extract`/`date_part`, `make_time`, `LOCALTIME`/`LOCALTIMESTAMP`/`CURRENT_TIMESTAMP(p)`, `timetz`
+  `0A000`); built-in arrays unify by element type (`42846`); jsonpath columns through CTAS,
+  materialized views and parameters.
+- **Schema objects.** VIRTUAL generated columns (`SET EXPRESSION`, `ALTER TYPE`, whole-row and
+  `excluded.*` references, the NULL-extension guard, the domain/enum/user-type checks); materialized
+  views (`CREATE`/`REFRESH [CONCURRENTLY]`/`DROP`/`ALTER … RENAME`, the unpopulated gate, write
+  refusals, `jed_matviews`, EXPLAIN, privileges); `EXCLUDE` on temporary tables; `DROP INDEX temp.`/
+  `main.` domains; identity sequences refused first by `DROP SEQUENCE`; `ALTER COLUMN TYPE` wrapping
+  an unconverted default in a cast.
+- **Planner and cost.** Plan-time folding of non-trapping calls, `LIKE`, datetime subtrees and
+  `CASE`/`COALESCE` arms (planner.md §3.7) and conjunct order on the folded tree (§3.0); PK point
+  descents charging `index_fetch` and the `LIMIT` order statistic; backward secondary-index walks;
+  `DISTINCT ON` streaming and pushdown; the partial-index prover's negation, refutation, boolean,
+  integer/decimal and bound-parameter rules (indexes.md §9.1); quantified comparisons weighing their
+  known elements; the IN-list expansion gate in place of the 1000-element cap (cost.md §7f);
+  `NOT IN (SELECT)` estimates; recursive CTE lists in dependency order; GIN element terms for
+  `bpchar`, enum, keyable composite and `jsonb` array elements (gin.md §4.6) and GIN `<@`/`= '{}'`
+  through the empty item.
+- **Resolution.** Polymorphic NULL and parameter arguments for array and range functions
+  (functions.md §9.1), parameters an earlier occurrence typed, bare string literals at common-type
+  sites, the transaction-stable clock, set-operation and recursive literal adoption.
+
+**Not yet done** (each a failing corpus file): ON CONFLICT expression elements and several
+arbiters (`dml/insert_on_conflict_inference.test`); set-operation recursive terms and recursive
+references in derived tables (`cte/recursive_setop.test`); the GIN and GiST follow-ons (bitmap OR,
+multi-column and correlated GIN, the term statistics and record-operand gathers of container
+elements, partial and multi-column GiST,
+GiST over float/interval scalars); host types and layout classes (`inet`/`cidr`, the `types/host_*`
+files, `query/layout_class_widening.test`); the clause resolution order for parameters (FINDINGS 57);
+derived-body folding and safe-conjunct proofs (`subquery/fold_bodies*`, `joins/safe_conjunct_proofs*`);
+several memory-accounting pins (`resource/query_memory_*`, `resource/storage_memory_catalog_*`,
+`aggregates/blocking_spill.test`). New findings 55–58.
+
+Result at branch tip: 855 of 904 applicable corpus files pass in memory mode (913 files, 9 inapplicable; 25,994 of 27,291 records). At the `637bd3e7a` sync point the count was 779 of 779; the corpus has grown by 134 files since.
+
 ### Refresh to `637bd3e7a`, 2026-12-01 (second pass)
 
 Also explicitly requested. The experiment branch was rebased onto master `637bd3e7a` without
