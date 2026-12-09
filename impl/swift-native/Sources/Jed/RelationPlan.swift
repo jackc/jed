@@ -818,7 +818,10 @@ internal final class SelectInput {
                             context.meter.charge(point.units)
                         } else {
                             pointFeed = .deferred(lower.key)
-                            context.meter.charge(Int64(store.tree.height))
+                            // The descent, plus one index_fetch past a one-leaf
+                            // table (cost.md §3, bounded scan / point lookup).
+                            let fetch = store.tree.height >= 2 ? ScanCost.indexFetchWeight : 0
+                            context.meter.charge(saturatingAdd(Int64(store.tree.height), fetch))
                         }
                     } else if directCursor {
                         context.meter.charge(try ScanCost.units(store, touched: plan.touched, meter: context.meter, access: access))

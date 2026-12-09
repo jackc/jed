@@ -74,13 +74,9 @@ internal extension CatalogImage {
             case .host(let host): distribution = host.comparable
             default: distribution = false
             }
-            let termEligible: Bool
-            switch type.type {
-            case .scalar(.jsonb): termEligible = true
-            case .array(.scalar(let scalar)): termEligible = scalar != .json && scalar != .jsonb && scalar != .jsonpath
-            case .array(.host(let host)): termEligible = host.comparable
-            default: termEligible = false
-            }
+            // The writer's rule (AnalyzeExecution.collect): a column is term-eligible
+            // exactly when a GIN opclass admits it, enum and range elements included.
+            let termEligible = (try? GinOpclass(type: type)) != nil
             guard stats.distributionEligible == distribution, stats.termEligible == termEligible else {
                 throw JedError.corruption("statistics eligibility disagrees with column type")
             }

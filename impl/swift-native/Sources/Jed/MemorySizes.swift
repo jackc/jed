@@ -2,7 +2,13 @@
 internal enum MemorySizes {
     static func payload(_ value: SQLValue) -> Int64 {
         switch value {
-        case .text(let text), .json(let text), .jsonpath(let text): Int64(text.utf8.count)
+        case .text(let text), .bpchar(let text), .json(let text), .jsonpath(let text): Int64(text.utf8.count)
+        // An enum counts its label's UTF-8 length, the text it renders (memory.md §3).
+        case .enumValue(let value): Int64(value.label.utf8.count)
+        // A host value counts as its class: a fixed-width class (an integer, bool or
+        // bytes(n) body) as a fixed scalar, varbytes by body length (memory.md §3).
+        case .host(let host):
+            if case .bytes(let body) = host.payload, host.type.registeredClass == .varbytes { Int64(body.count) } else { 0 }
         case .bytea(let bytes): Int64(bytes.count)
         case .decimal(let decimal): Int64(decimal.canonicalDigitGroupCount) * GeneratedSpec.memoryDecimalGroup
         case .array(let array):

@@ -29,6 +29,9 @@ internal enum AnalyzeExecution {
                 columns.append(ordinal)
             }
         }
+        // A virtual generated column is never analyzed, named or not
+        // (generated-columns.md §8, statistics.md §8).
+        columns.removeAll { table.columns[$0].generatedVirtual }
         let types = try snapshot.tableTypes(table)
         var facts: [CatalogStatistics] = []
         for column in columns {
@@ -65,7 +68,8 @@ internal enum AnalyzeExecution {
     private static func eligible(_ type: SQLType) -> Bool {
         switch type {
         case .scalar(.json), .scalar(.jsonb), .scalar(.jsonpath): false
-        case .scalar, .range: true
+        // An enum keys its facts by its label's sort key (statistics.md §4.1, enum.md §6).
+        case .scalar, .range, .enumType: true
         // A comparable host type keeps its class's statistics (layout-classes.md §13.1).
         case .host(let host): host.comparable
         default: false

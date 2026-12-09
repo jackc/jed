@@ -155,6 +155,9 @@ internal enum BlockingAggregate {
             guard let packed = try groups.get(key), case .integer(let group) = packed[0] else { throw JedError("58030", "missing aggregate group") }
             var row = Array(repeating: SQLValue.null, count: aggregate.keys.count)
             for (position, index) in members.enumerated() { row[index] = key[position] }
+            // A direct argument's subquery runs on first use, charged to the statement
+            // (as the streaming path does); the per-group evaluation below stays unmetered.
+            try context.subqueries.foldReached(aggregate.calls.flatMap(\.direct), context: context)
             for (ordinal, call) in aggregate.calls.enumerated() {
                 guard case .composite(let fields) = packed[ordinal + 1] else { throw JedError("58030", "invalid accumulator tuple") }
                 let state = AggregateState(plan: call.plan, context: context, bounded: true)

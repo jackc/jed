@@ -96,7 +96,11 @@ internal enum ContainerCasts {
             case .null: return .null
             case .text(let text), .bpchar(let text):
                 let parsed = try type.parse(text)
-                if let typmod = target.hostTypmod, case .host(let host) = parsed { return try type.applyTypmod(host, typmod: typmod, explicit: true) }
+                if let typmod = target.hostTypmod, case .host(let host) = parsed {
+                    // The typmod_apply call charges one operator_eval beside the cast node (host-types.md §2.5).
+                    context.meter?.charge(1); try context.meter?.guardCost()
+                    return try type.applyTypmod(host, typmod: typmod, explicit: true)
+                }
                 return parsed
             default: return nil
             }
@@ -207,8 +211,10 @@ internal enum ContainerCasts {
             }
             let admitted = try type.admit(host)
             if let typmod = target.hostTypmod, case .host(let value) = admitted {
-                // A store's typmod_apply call charges one operator_eval (host-types.md §2.5).
-                if !explicit { context.meter?.charge(1); try context.meter?.guardCost() }
+                // Each typmod_apply call charges one operator_eval (host-types.md §2.5):
+                // a store's, and an explicit cast's from another type beside its
+                // cast node (a same-type `x::H(n)` applies in Expression instead).
+                context.meter?.charge(1); try context.meter?.guardCost()
                 return try type.applyTypmod(value, typmod: typmod, explicit: explicit)
             }
             return admitted

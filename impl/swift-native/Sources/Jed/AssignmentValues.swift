@@ -77,6 +77,13 @@ internal enum AssignmentValues {
         return expression
     }
 
+    /// The registered cast an assignment of `source` into `target` calls, if any
+    /// (host-types.md §5.2), as ContainerCasts.cast selects it.
+    static func registeredCast(from source: TypeDescriptor?, to target: TypeDescriptor, context: ScalarCasts.Context) -> HostCast? {
+        guard let source, source.type != target.type, let hosts = context.hosts ?? HostScope.registry, !hosts.casts.isEmpty else { return nil }
+        if case .scalar(let old) = source.type, case .scalar(let new) = target.type, TypeRules.hasBuiltinCast(from: old, to: new) { return nil }
+        return hosts.cast(from: source.type, to: target.type, admitting: .assignment)
+    }
     static func store(_ value: SQLValue, expression: ResolvedExpression, to target: TypeDescriptor,
                       context: ExpressionContext) throws -> SQLValue {
         if value.isNull { return .null }

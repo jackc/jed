@@ -115,7 +115,7 @@ extension MergeExecutor {
                     guard let old else { throw JedError("XX000", "MERGE UPDATE has no target") }
                     var values: [Int: SQLValue] = [:]
                     for (column, expression) in changes {
-                        values[column] = try relation.coerce(row.evaluate(expression), expression: expression, column: column, context: context)
+                        values[column] = try relation.coerce(row.evaluate(expression), expression: expression, column: column, context: context, setClause: true)
                     }
                     let recompute = GeneratedColumns.recomputed(plan.generated, assigned: Set(changes.map { $0.0 }))
                     if !recompute.isEmpty {
@@ -138,7 +138,7 @@ extension MergeExecutor {
                     for column in relation.types.indices {
                         let expression = expressions[column]
                         let value = try evaluated[column] ?? row.evaluate(expression)
-                        values[column] = try rowRelation.coerce(value, expression: expression, column: column, context: context)
+                        values[column] = try rowRelation.coerce(value, expression: expression, column: column, context: context, setClause: true)
                     }
                     if !plan.generated.isEmpty {
                         var full = relation.types.indices.map { values[$0]! }

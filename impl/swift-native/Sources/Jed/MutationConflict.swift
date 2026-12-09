@@ -188,7 +188,7 @@ extension MutationExecutor {
                 if let predicate = plan.predicate, try !row.matches(predicate) { continue }
                 var replacements: [Int: SQLValue] = [:]
                 for (column, expression) in plan.changes {
-                    replacements[column] = try relation.coerce(row.evaluate(expression), expression: expression, column: column, context: context)
+                    replacements[column] = try relation.coerce(row.evaluate(expression), expression: expression, column: column, context: context, setClause: true)
                 }
                 var changed = try relation.types.indices.map { try replacements[$0] ?? oldRow.value($0) }
                 if !plan.generated.isEmpty {

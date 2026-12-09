@@ -276,7 +276,9 @@ internal struct ExpressionContext {
         case .convert(let source, let target):
             return try convert(evaluate(source), from: source.type?.type, to: target)
         case .domainCheck(let source, let plan):
-            if case .cast = source.node {} else { meter.charge(1); try meter.step() }
+            // A cast to a domain is one operator_eval of its own, after its
+            // base conversion; the plan charges only its checks (domain.md §3).
+            meter.charge(1); try meter.step()
             let value = try evaluate(source)
             try plan.apply(value, context: self)
             return value

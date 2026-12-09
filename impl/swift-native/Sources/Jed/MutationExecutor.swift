@@ -74,9 +74,19 @@ internal enum MutationExecutor {
             for column in table.primaryKey { key += try KeyEncoding.encode(values[column], type: types[column], collatedKey: collatedKey) }
             return key
         }
-        func coerce(_ value: SQLValue, expression: ResolvedExpression, column: Int, context: ExpressionContext) throws -> SQLValue {
+        /// `setClause`: a SET assignment (UPDATE, ON CONFLICT DO UPDATE, MERGE), whose
+        /// registered store cast is a call node of the assigned expression (host-types.md
+        /// §5.2): it charges each evaluation, a NULL's too, and over a constant it folds at
+        /// plan time and charges nothing at run time.
+        func coerce(_ value: SQLValue, expression: ResolvedExpression, column: Int, context: ExpressionContext,
+                    setClause: Bool = false) throws -> SQLValue {
+            var storing = context
+            if setClause, let cast = AssignmentValues.registeredCast(from: expression.type, to: types[column], context: context.scalar) {
+                if case .constant = expression.node { storing.scalar.meter = nil }
+                else if value.isNull { context.meter.charge(cast.cost); try context.meter.guardCost() }
+            }
             let stored: SQLValue
-            do { stored = try AssignmentValues.store(value, expression: expression, to: types[column], context: context) }
+            do { stored = try AssignmentValues.store(value, expression: expression, to: types[column], context: storing) }
             catch let error as JedError { throw error.storing(table: table.name, column: table.columns[column], type: types[column]) }
             if let plan = try domainPlans.plan(column, type: types[column], namespace: namespace, context: context) {
                 try plan.apply(stored, context: context)
@@ -776,7 +786,7 @@ internal enum MutationExecutor {
                     let value: SQLValue
                     if let target, let targetPosition, let mapped = try target.mapped(targetPosition, column: column, context: context) { value = mapped }
                     else { value = evaluated }
-                    replacements[column] = try relation.coerce(value, expression: expression, column: column, context: context)
+                    replacements[column] = try relation.coerce(value, expression: expression, column: column, context: context, setClause: true)
                 }
                 if !plan.generated.isEmpty {
                     let needed = plan.generated.reduce(into: Set<Int>()) { $0.formUnion($1.references) }
