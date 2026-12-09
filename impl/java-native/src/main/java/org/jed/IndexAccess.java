@@ -73,7 +73,7 @@ final class IndexAccess {
             boolean ordinary = FilterRules.terms(access).stream().anyMatch(term -> term instanceof SqlParser.Binary binary && List.of("=", "<", "<=", ">", ">=").contains(binary.op()));
             if (!sets && allowPartialFull && index.predicate() != null && !ordinary) {
                 SqlParser.Expr partial = WindowSyntax.map(normalize(index.predicate(), table.columns().stream().map(Engine.Column::name).toList(), table.name()), node -> node instanceof SqlParser.ColumnSlot slot ? new SqlParser.Name(List.of(alias, names.get(slot.index()))) : node);
-                long rows = PlanEstimate.rows(partial, n, List.of());
+                long rows = partialScanRows(index, n, names, alias, table, statistics);
                 long pages = PlanEstimate.add(index.entries().structuralFacts().nodeCount(), PlanEstimate.mul(rows, tableFacts.height()));
                 long cost = PlanEstimate.add(pages, PlanEstimate.mul(rows, 1 + Costs.INDEX_FETCH + PlanEstimate.operations(predicate, constants, meter)));
                 if (candidates != null) candidates.add(new Selection(index, null, rows, pages, cost));
@@ -84,8 +84,8 @@ final class IndexAccess {
             if (!usable && index.predicate() == null) continue;
             List<String> unique = index.unique() && index.keys().size() == 1 && index.keys().getFirst().column() >= 0 ? List.of(names.get(index.keys().getFirst().column())) : List.of();
             if (access == null || sets && !interval(access)) continue;
-            long rows = partialRows(index, access, names, alias, table, statistics.rows(access, n, unique)); var facts = index.entries().structuralFacts();
-            long pages = rows == 0 ? 0 : Math.min(facts.nodeCount(), Math.max(facts.height(), partialRows(index, access, names, alias, table, statistics.rows(access, facts.nodeCount(), unique))));
+            long rows = partialRows(index, access, names, alias, table, statistics.rows(access, n, unique), statistics); var facts = index.entries().structuralFacts();
+            long pages = rows == 0 ? 0 : Math.min(facts.nodeCount(), Math.max(facts.height(), partialRows(index, access, names, alias, table, statistics.rows(access, facts.nodeCount(), unique), statistics)));
             pages = PlanEstimate.add(pages, PlanEstimate.mul(rows, tableFacts.height()));
             long cost = PlanEstimate.add(pages, PlanEstimate.mul(rows, 1 + Costs.INDEX_FETCH + PlanEstimate.operations(predicate, constants, meter)));
             if (candidates != null) candidates.add(new Selection(index, access, rows, pages, cost));
@@ -102,15 +102,28 @@ final class IndexAccess {
     static boolean interval(SqlParser.Expr access) {
         return FilterRules.terms(access).stream().anyMatch(term -> term instanceof SqlParser.In || term instanceof SqlParser.Quantified || term instanceof SqlParser.Binary binary && binary.op().equals("or"));
     }
-    static long partialRows(Engine.Index index, SqlParser.Expr access, List<String> names, String alias, Engine.Table table, long rows) {
+    static long partialRows(Engine.Index index, SqlParser.Expr access, List<String> names, String alias, Engine.Table table, long rows, StatisticsEstimate statistics) {
         if (index.predicate() == null) return rows;
         java.util.Set<Integer> constrained = new java.util.HashSet<>();
         WindowSyntax.map(normalize(access, names, alias), node -> { if (node instanceof SqlParser.ColumnSlot slot) constrained.add(slot.index()); return node; });
         for (SqlParser.Expr term : FilterRules.terms(normalize(index.predicate(), table.columns().stream().map(Engine.Column::name).toList(), table.name()))) {
             boolean[] overlaps = {false};
             WindowSyntax.map(term, node -> { if (node instanceof SqlParser.ColumnSlot slot && constrained.contains(slot.index())) overlaps[0] = true; return node; });
-            if (!overlaps[0]) rows = PlanEstimate.rows(term, rows, List.of());
+            if (!overlaps[0]) rows = predicateRows(term, rows, names, alias, statistics);
         }
+        return rows;
+    }
+    /**
+     * One index-predicate conjunct estimated as a WHERE conjunct of the relation: structural, refined
+     * by column statistics once the table is analyzed (estimator.md §7).
+     */
+    private static long predicateRows(SqlParser.Expr term, long rows, List<String> names, String alias, StatisticsEstimate statistics) {
+        SqlParser.Expr named = WindowSyntax.map(term, node -> node instanceof SqlParser.ColumnSlot slot ? new SqlParser.Name(List.of(alias, names.get(slot.index()))) : node);
+        return statistics.rows(named, rows, List.of());
+    }
+    private static long partialScanRows(Engine.Index index, long n, List<String> names, String alias, Engine.Table table, StatisticsEstimate statistics) {
+        long rows = n;
+        for (SqlParser.Expr term : FilterRules.terms(normalize(index.predicate(), table.columns().stream().map(Engine.Column::name).toList(), table.name()))) rows = predicateRows(term, rows, names, alias, statistics);
         return rows;
     }
     static Bound find(Engine.Table table, List<String> names, String alias, SqlParser.Expr predicate, ScalarPlan.Resolver constants, CostMeter meter) throws IOException {

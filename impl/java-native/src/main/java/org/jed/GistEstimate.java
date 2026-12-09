@@ -33,7 +33,7 @@ final class GistEstimate {
                 rows = PlanEstimate.scale(rows, key.type().kind() == SqlType.Kind.RANGE ? EstimatorFacts.MATCHING : EstimatorFacts.EQUALITY);
                 keyColumns = FilterRules.and(keyColumns, new SqlParser.ColumnSlot(key.column()));
             }
-            rows = IndexAccess.partialRows(index, keyColumns, names, alias, table, rows);
+            rows = IndexAccess.partialRows(index, keyColumns, names, alias, table, rows, new StatisticsEstimate(table, names, alias, constants, meter));
             long nodes = facts.nodeCount();
             for (Engine.IndexKey key : index.keys()) nodes = PlanEstimate.scale(nodes, key.type().kind() == SqlType.Kind.RANGE ? EstimatorFacts.MATCHING : EstimatorFacts.EQUALITY);
             long entries = rows == 0 ? 0 : Math.min(facts.nodeCount(), Math.max(facts.height(), nodes));
