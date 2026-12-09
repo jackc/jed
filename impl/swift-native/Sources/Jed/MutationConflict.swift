@@ -174,6 +174,7 @@ extension MutationExecutor {
                     }
                     return try proposed ? values[column] : oldRow.value(column)
                 }
+                try relation.view?.requireVisible(oldRow.value, context: context)
                 if let predicate = plan.predicate, try !row.matches(predicate) { continue }
                 var replacements: [Int: SQLValue] = [:]
                 for (column, expression) in plan.changes {

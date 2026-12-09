@@ -264,6 +264,16 @@ internal struct UpdatableView {
         row.column = { try self.value($0, level: level, base: base, context: context) }
         return try row.matches(expression)
     }
+    /// ON CONFLICT DO UPDATE through a view: the existing row must be visible
+    /// through every view in the chain, nearest the table first (views.md §15.7).
+    func requireVisible(_ base: @escaping (Int) throws -> SQLValue, context: ExpressionContext) throws {
+        for index in layers.indices.reversed() {
+            guard let predicate = layers[index].predicate else { continue }
+            guard try matches(predicate, level: index + 1, base: base, context: context) else {
+                throw JedError("55000", "conflicting row is not visible through view \"\(layers[index].view.name)\"")
+            }
+        }
+    }
     func validateNew(_ base: @escaping (Int) throws -> SQLValue, context: ExpressionContext) throws {
         for check in checked {
             guard try matches(check.expression, level: check.level, base: base, context: context) else {

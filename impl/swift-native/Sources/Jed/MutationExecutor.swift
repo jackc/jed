@@ -338,6 +338,16 @@ internal enum MutationExecutor {
                     throw JedError("42804", "INSERT source type cannot be assigned to \(target.type.name)").at(projected.location).hinted(ErrorHints.assignment)
                 }
             } catch let error as JedError { sourceValidationError = error }
+            // An adapting bare string literal converts when the statement is
+            // analyzed, before the source runs (grammar.md §24).
+            for ordinal in inputLiterals.sorted() {
+                let projected = sourcePlan!.projections[ordinal]
+                guard case .constant(.text(let text)) = projected.node else { continue }
+                var input = baseContext.scalar
+                input.statementMicros = nil; input.statementClock = nil
+                do { _ = try ScalarCasts.input(text, to: relation.types[destinations[ordinal]], explicit: false, context: input) }
+                catch let error as JedError where error.code.hasPrefix("22") { throw error.at(projected.location) }
+            }
         }
         var slots: [InsertSlot] = [], defaults: [Int: ResolvedExpression] = [:]
         func defaultSlot(_ index: Int) throws -> ResolvedExpression {
