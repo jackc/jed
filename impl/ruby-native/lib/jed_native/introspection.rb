@@ -125,7 +125,7 @@ module JedNative
             method = index[:method] || 'btree'
             descending = elements.map { |element| method == 'btree' && element[:direction] == :desc }
             nulls = elements.each_with_index.map { |element, ordinal| method == 'btree' && (element[:nulls] ? element[:nulls] == :first : descending[ordinal]) }
-            [index[:name], table[:name], catalog_array(elements.map { |element| catalog_expression(element[:expr]) }), !!index[:unique], method,
+            [index[:local_name] || index[:name], table[:name], catalog_array(elements.map { |element| catalog_expression(element[:expr]) }), !!index[:unique], method,
              index[:where] && catalog_expression(index[:where]), catalog_array(descending, 'boolean'), catalog_array(nulls, 'boolean')]
           end
         end

@@ -218,6 +218,47 @@ module JedNative
       result
     end
 
+    # DROP INDEX db.name (indexes.md §2): the qualifier names the one database
+    # to look in — `main.` (never the temporary domain), `temp.` (only it), or
+    # an attachment — with the bare form's checks applied inside it.
+    def drop_index(statement)
+      targets = statement[:targets]
+      return super unless targets&.any? { |target| target[:database] || target[:native_database] }
+      if targets.length > 1
+        targets.each do |target|
+          drop_index(statement.merge(name: target[:name], names: [target[:name]], targets: [target],
+                                     database: target[:database], native_database: target[:native_database]))
+        end
+        return Result.new
+      end
+      target = targets.first
+      return super unless target[:database] || target[:native_database]
+      domain = target[:native_database] || target[:database]
+      local = target[:native_local_name] || target[:name]
+      tables = @tables.values.select do |table|
+        case domain
+        when 'main' then !table[:database] && !table[:temporary]
+        when 'temp' then !table[:database] && table[:temporary]
+        else table[:database] == domain
+        end
+      end
+      relation = tables.any? { |table| (table[:local_name] || table[:name]) == local }
+      if %w[main temp].include?(domain)
+        relation ||= [@views[local], @sequences[local]].compact.any? { |object| !!object[:temporary] == (domain == 'temp') }
+      end
+      raise Error.new('42809', 'relation is not an index') if relation
+      if tables.any? { |table| table[:constraints].any? { |constraint| %i[unique exclude].include?(constraint[:kind]) && constraint[:name] == local } }
+        raise Error.new('2BP01', 'a constraint owns this index')
+      end
+      owner = tables.find { |table| table[:indexes].any? { |index| (index[:local_name] || index[:name]) == local } }
+      unless owner
+        return Result.new if statement[:if_exists]
+        raise Error.new('42704', 'index does not exist')
+      end
+      name = owner[:indexes].find { |index| (index[:local_name] || index[:name]) == local }[:name]
+      super(statement.merge(name: name, names: [name], targets: [{ name: name }], database: nil, native_database: target[:native_database]))
+    end
+
     def create_view(statement)
       attached = statement[:native_database]
       visit_view_nodes(statement[:query]) { |node| attached ||= node[:native_database] }
