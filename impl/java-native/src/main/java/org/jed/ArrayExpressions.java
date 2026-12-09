@@ -90,6 +90,8 @@ final class ArrayExpressions {
                 return quantifiedHost(syntax, subject, pair[1], resolver);
             }
         }
+        HostRegistry.Cast elementCast = hostArrayCast(syntax, subject, resolver);
+        if (elementCast != null) return quantifiedHost(syntax, subject, HostCasts.arrayCast(resolver.resolve(syntax.array(), null), elementCast, SqlType.array(subject.type())), resolver);
         try { array = resolver.resolve(syntax.array(), subject.type() == SqlType.UNKNOWN ? null : SqlType.array(subject.type())); }
         catch (SqlException failure) { if (failure.sqlState().equals("42804")) throw new SqlException("42883", "quantified comparison element types are incompatible"); throw failure; }
         if (syntax.array() instanceof SqlParser.Parameter && subject.type() != SqlType.UNKNOWN && (array.type() == SqlType.UNKNOWN || array.type() == SqlType.TEXT)) {
@@ -104,6 +106,15 @@ final class ArrayExpressions {
         try { if (subject.type() != SqlType.UNKNOWN && !(syntax.array() instanceof SqlParser.Parameter)) array = resolver.resolve(syntax.array(), SqlType.array(subject.type())); }
         catch (SqlException failure) { if (failure.sqlState().equals("42804")) throw new SqlException("42883", "quantified comparison element types are incompatible"); throw failure; }
         return quantifiedHost(syntax, subject, array, resolver);
+    }
+    /** A built-in subject beside a host array: the implicit cast converting each element to the subject's type (host-types.md §5.2), or null. */
+    static HostRegistry.Cast hostArrayCast(SqlParser.Quantified syntax, ScalarPlan.Expression subject, ScalarPlan.Resolver resolver) {
+        if (syntax.query() != null || syntax.array() instanceof SqlParser.Parameter || subject.type() == SqlType.UNKNOWN || subject.type().kind() == SqlType.Kind.HOST || subject.type().kind() == SqlType.Kind.ARRAY) return null;
+        HostRegistry registry = HostCasts.registry(resolver);
+        if (registry == null || registry.casts.isEmpty()) return null;
+        SqlType bare = resolver.resolve(syntax.array(), null).type();
+        if (bare.kind() != SqlType.Kind.ARRAY || bare.element().kind() != SqlType.Kind.HOST) return null;
+        return HostCasts.find(registry, bare.element(), subject.type(), HostRegistry.CastContext.IMPLICIT);
     }
     private static ScalarPlan.Expression quantifiedHost(SqlParser.Quantified syntax, ScalarPlan.Expression subject, ScalarPlan.Expression array, ScalarPlan.Resolver resolver) {
         try { ScalarPlan.compatible(subject.type(), array.type().element()); }

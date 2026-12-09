@@ -127,7 +127,7 @@ final class TableExplanation {
                 String limits = (limit == Long.MAX_VALUE ? "" : "limit=" + limit) + (query.offset() == null ? "" : (limit == Long.MAX_VALUE ? "" : " ") + "offset=" + offset);
                 if (!limits.isEmpty()) node = node.wrap("Limit", limits, Math.min(limit, Math.max(0, node.rows() - offset)), 0);
             }
-            long output = 0; for (SqlParser.Expr expression : projections) output = PlanEstimate.add(output, PlanEstimate.operations(expression));
+            long output = 0; for (SqlParser.Expr expression : projections) output = PlanEstimate.add(output, PlanEstimate.add(PlanEstimate.operations(expression), PlanEstimate.hostWork(expression, resolver)));
             long hidden = 0; if (resolver.queryEnvironment() != null) for (SqlParser.Expr expression : projections) hidden = PlanEstimate.add(hidden, resolver.queryEnvironment().hiddenEstimate(expression, node.rows()));
             String rootDetail = node.detail(); if (verbose && emit) rootDetail = append(rootDetail, "output=[" + printer.list(projections) + "]");
             return node.finish(rootDetail, PlanEstimate.add(hidden, PlanEstimate.mul(node.rows(), PlanEstimate.add(emit ? Costs.ROW_PRODUCED : 0, output))), sort || distinct || projections.stream().anyMatch(TableExplanation::mutates) ? "buffered" : "streaming");

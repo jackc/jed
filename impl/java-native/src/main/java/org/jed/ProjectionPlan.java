@@ -108,7 +108,7 @@ final class ProjectionPlan implements QueryPlan {
         }
         if (distinctOn != null) node = node.wrap("Distinct", "on=" + distinctOn.keys.size(), PlanEstimate.groups(node.rows(), distinctOn.keys.size()), actual ? metrics.phase("Distinct") : 0);
         if (querySyntax.limit() != null || querySyntax.offset() != null) node = node.wrap("Limit", (take == Long.MAX_VALUE ? "" : "limit=" + take) + (querySyntax.offset() == null ? "" : (take == Long.MAX_VALUE ? "" : " ") + "offset=" + skip), Math.min(take, Math.max(0, node.rows() - skip)), 0);
-        long work = produce ? 1 : 0; for (SqlParser.Expr output : outputMetadata) work = PlanEstimate.add(work, PlanEstimate.operations(output));
+        long work = produce ? 1 : 0; for (SqlParser.Expr output : outputMetadata) work = PlanEstimate.add(work, PlanEstimate.add(PlanEstimate.operations(output), PlanEstimate.hostWork(output, resolverMetadata)));
         String detail = verbose ? TableExplanation.append(node.detail(), "output=[" + printer.list(outputMetadata) + "]") : node.detail();
         return actual ? new PlanNode(node.label(), detail, node.rows(), metrics.total(), node.children(), "buffered") : node.finish(detail, PlanEstimate.mul(node.rows(), work), "buffered");
     }

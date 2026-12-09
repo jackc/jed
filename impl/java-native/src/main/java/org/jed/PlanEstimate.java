@@ -65,8 +65,40 @@ final class PlanEstimate {
                 if ((a.kind() == SqlType.Kind.HOST || b.kind() == SqlType.Kind.HOST) && a != SqlType.UNKNOWN && b != SqlType.UNKNOWN && !HostCasts.base(a).equals(HostCasts.base(b))) count = add(count, 1);
             } catch (SqlException ignored) { }
         }
+        if (constants != null && HostCasts.registry(constants) != null && !HostCasts.registry(constants).casts.isEmpty()) count = add(count, hostConversions(syntax, constants));
         for (SqlParser.Expr child : DefaultExpression.children(syntax)) count = add(count, operations(child, constants, meter));
         return count;
+    }
+    /** Every registered-cast call an expression's unifications and built-in slots add, one node each. */
+    static long hostWork(SqlParser.Expr syntax, ScalarPlan.Resolver constants) {
+        if (syntax == null || constants == null || HostCasts.registry(constants) == null || HostCasts.registry(constants).casts.isEmpty()) return 0;
+        syntax = DefaultExpression.unwrap(syntax);
+        long n = hostConversions(syntax, constants);
+        for (SqlParser.Expr child : DefaultExpression.children(syntax)) n = add(n, hostWork(child, constants));
+        return n;
+    }
+    /** The registered-cast calls a unifying expression or a built-in call's slot adds (host-types.md §5.2), one node each. */
+    private static long hostConversions(SqlParser.Expr syntax, ScalarPlan.Resolver constants) {
+        try {
+            List<SqlParser.Expr> inputs;
+            if (syntax instanceof SqlParser.Call call && !call.name().equals("coalesce")) {
+                SqlParser.Call converted = constants.hostConverted(call);
+                if (converted == null) return 0;
+                long n = 0; for (int i = 0; i < call.args().size(); i++) if (converted.args().get(i) != call.args().get(i)) n++;
+                return n;
+            }
+            if (syntax instanceof SqlParser.Call call) inputs = call.args();
+            else if (syntax instanceof SqlParser.Conditional conditional) { inputs = new java.util.ArrayList<>(conditional.results()); if (conditional.otherwise() != null) inputs.add(conditional.otherwise()); }
+            else if (syntax instanceof SqlParser.Extrema extrema) inputs = extrema.args();
+            else return 0;
+            SqlType result = constants.resolve(syntax, null).type(); long n = 0;
+            for (SqlParser.Expr input : inputs) {
+                SqlType type = constants.resolve(input, null).type();
+                if (type.kind() == SqlType.Kind.HOST && !HostCasts.base(type).equals(HostCasts.base(result))
+                    && HostCasts.find(HostCasts.registry(constants), type, result, HostRegistry.CastContext.IMPLICIT) != null) n++;
+            }
+            return n;
+        } catch (SqlException ignored) { return 0; }
     }
     /**
      * estimator.md §8.3: a filtered stream delivering {@code target} of {@code survivors} placed at

@@ -101,7 +101,11 @@ final class ExplainExpression {
         }
         if (expression instanceof SqlParser.Subquery) return "scalar(<subquery>)";
         if (expression instanceof SqlParser.Exists) return "exists(<subquery>)";
-        if (expression instanceof SqlParser.Quantified quantified) return print(quantified.subject()) + " " + quantified.operator() + " " + quantified.quantifier() + "(" + (quantified.query() == null ? print(quantified.array()) : "<subquery>") + ")";
+        if (expression instanceof SqlParser.Quantified quantified) {
+            String array = quantified.query() == null ? print(quantified.array()) : "<subquery>";
+            try { if (quantified.query() == null && ArrayExpressions.hostArrayCast(quantified, resolver.resolve(quantified.subject(), null), resolver) != null) array = "array_cast(" + array + ")"; } catch (SqlException ignored) { }
+            return print(quantified.subject()) + " " + quantified.operator() + " " + quantified.quantifier() + "(" + array + ")";
+        }
         if (expression instanceof SqlParser.Between between) {
             String subject = print(between.subject());
             String comparison = "((" + subject + " >= " + print(between.lower()) + ") and (" + subject + " <= " + print(between.upper()) + "))";
@@ -140,13 +144,15 @@ final class ExplainExpression {
             }
             if (kept.isEmpty()) return "NULL";
             if (kept.size() == 1) return print(kept.getFirst());
-            return "coalesce(" + list(kept) + ")";
+            return "coalesce(" + unified(kept, call) + ")";
         }
         if (expression instanceof SqlParser.Call call) {
+            SqlParser.Call converted = resolver.hostConverted(call);
+            if (converted != null) call = converted;
             call = NamedFunctions.normalize(call);
             return (call.name().equals("substring") ? "substr" : call.name().equals("position") ? "strpos" : call.name()) + "(" + (call.distinct() ? "distinct " : "") + (call.star() ? "*" : list(call.args())) + ")";
         }
-        if (expression instanceof SqlParser.Extrema extrema) return extrema.kind() + "(" + list(extrema.args()) + ")";
+        if (expression instanceof SqlParser.Extrema extrema) return extrema.kind() + "(" + unified(extrema.args(), extrema) + ")";
         if (expression instanceof SqlParser.ArrayConstructor array && array.query() == null) return "array[" + list(array.values()) + "]";
         if (expression instanceof SqlParser.RowConstructor row) return "row(" + list(row.values()) + ")";
         if (expression instanceof SqlParser.Conditional conditional) {
@@ -164,9 +170,9 @@ final class ExplainExpression {
             for (int i = 0; i < conditions.size(); i++) {
                 String condition = print(conditions.get(i));
                 if (conditional.input() != null) condition = "(" + print(conditional.input()) + " = " + condition + ")";
-                text.append(" when ").append(condition).append(" then ").append(print(results.get(i)));
+                text.append(" when ").append(condition).append(" then ").append(printAs(results.get(i), conditional));
             }
-            text.append(" else ").append(otherwise == null ? "NULL" : print(otherwise));
+            text.append(" else ").append(otherwise == null ? "NULL" : printAs(otherwise, conditional));
             return text.append(" end)").toString();
         }
         if (expression instanceof SqlParser.In in) {
@@ -258,6 +264,24 @@ final class ExplainExpression {
         if (value instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) return "default " + typed(value, output);
         if (value instanceof SqlParser.StoredValue stored && stored.origin() instanceof SqlParser.Cast) return "default " + print(value);
         return "default cast(" + print(value) + " as " + output + ")";
+    }
+
+    /** An input of a unifying expression, shown through the registered cast that unifies it (host-types.md §5.2). */
+    private String printAs(SqlParser.Expr input, SqlParser.Expr whole) {
+        String text = print(input);
+        try {
+            SqlType type = resolver.resolve(input, null).type(), result = resolver.resolve(whole, null).type();
+            if (type.kind() == SqlType.Kind.HOST && !HostCasts.base(type).equals(HostCasts.base(result))) {
+                HostRegistry.Cast cast = HostCasts.find(HostCasts.registry(resolver), type, result, HostRegistry.CastContext.IMPLICIT);
+                if (cast != null) return cast.function().name() + "(" + text + ")";
+            }
+        } catch (SqlException ignored) { }
+        return text;
+    }
+    private String unified(java.util.List<SqlParser.Expr> inputs, SqlParser.Expr whole) {
+        java.util.List<String> parts = new java.util.ArrayList<>();
+        for (SqlParser.Expr input : inputs) parts.add(printAs(input, whole));
+        return String.join(", ", parts);
     }
 
 }

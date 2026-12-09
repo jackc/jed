@@ -122,7 +122,7 @@ final class ScalarPlan implements QueryPlan {
         long offset = TableExplanation.boundEstimate(syntax.offset(), 0, explainResolver, explainEnvironment.meter()), limit = TableExplanation.boundEstimate(syntax.limit(), Long.MAX_VALUE, explainResolver, explainEnvironment.meter());
         if (syntax.limit() != null || syntax.offset() != null) node = node.wrap("Limit", (limit == Long.MAX_VALUE ? "" : "limit=" + limit) + (syntax.offset() == null ? "" : (limit == Long.MAX_VALUE ? "" : " ") + "offset=" + offset), Math.min(limit, Math.max(0, rows - offset)), 0);
         List<SqlParser.Expr> output = syntax.items().stream().map(SqlParser.Item::expression).toList(); long work = 1;
-        for (SqlParser.Expr expression : output) work = PlanEstimate.add(work, PlanEstimate.operations(expression));
+        for (SqlParser.Expr expression : output) work = PlanEstimate.add(work, PlanEstimate.add(PlanEstimate.operations(expression), PlanEstimate.hostWork(expression, explainResolver)));
         return node.finish(verbose ? TableExplanation.append(node.detail(), "output=[" + printer.list(output) + "]") : node.detail(), PlanEstimate.mul(node.rows(), work), "buffered");
     }
 
@@ -1113,7 +1113,36 @@ final class ScalarPlan implements QueryPlan {
                 Expression sequence = environment.sequences().resolve(syntax, this, environment);
                 if (sequence != null) return sequence;
             }
-            return normalizedCall(NamedFunctions.normalize(syntax));
+            try { return normalizedCall(NamedFunctions.normalize(syntax)); }
+            catch (SqlException failure) {
+                // A host argument fills a built-in slot through its implicit cast to a built-in type (host-types.md §5.2).
+                if (!failure.sqlState().equals("42883")) throw failure;
+                SqlParser.Call converted = implicitlyCast(syntax);
+                if (converted == null) throw failure;
+                return normalizedCall(NamedFunctions.normalize(converted));
+            }
+        }
+        /** The call with its host arguments implicitly cast, when only that form resolves (EXPLAIN shows the casts). */
+        SqlParser.Call hostConverted(SqlParser.Call syntax) {
+            if (hostFunctions().stream().anyMatch(function -> function.name().equals(syntax.name()))) return null;
+            SqlParser.Call converted = implicitlyCast(syntax);
+            if (converted == null) return null;
+            try { if (meter() == null) normalizedCall(NamedFunctions.normalize(syntax)); else meter().unmetered(() -> normalizedCall(NamedFunctions.normalize(syntax))); return null; }
+            catch (SqlException failure) { return failure.sqlState().equals("42883") ? converted : null; }
+        }
+        private SqlParser.Call implicitlyCast(SqlParser.Call syntax) {
+            HostRegistry registry = HostCasts.registry(this);
+            if (registry == null || registry.casts.isEmpty()) return null;
+            List<SqlParser.Expr> args = new ArrayList<>(); boolean changed = false;
+            for (SqlParser.Expr arg : syntax.args()) {
+                SqlType type = arg instanceof SqlParser.NamedArgument ? null : resolve(arg, null).type();
+                HostRegistry.Cast only = null; int count = 0;
+                if (type != null && type.kind() == SqlType.Kind.HOST)
+                    for (HostRegistry.Cast cast : registry.casts) if (cast.context() == HostRegistry.CastContext.IMPLICIT && cast.source().equals(type.hostBase()) && cast.target().kind() != SqlType.Kind.HOST) { only = cast; count++; }
+                if (count == 1) { args.add(new SqlParser.Cast(arg, new SqlParser.TypeName(only.target().toString(), -1, -1, 0))); changed = true; }
+                else args.add(arg);
+            }
+            return changed ? new SqlParser.Call(syntax.name(), args, syntax.distinct(), syntax.star(), syntax.order(), syntax.filter(), syntax.withinGroup()) : null;
         }
         private Expression normalizedCall(SqlParser.Call syntax) {
             Expression formatting = Formatting.resolve(syntax, this); if (formatting != null) return formatting;
