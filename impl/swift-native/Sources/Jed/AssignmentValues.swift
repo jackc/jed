@@ -4,6 +4,10 @@ internal enum AssignmentValues {
     static func admits(_ source: SQLType?, to target: SQLType) -> Bool {
         guard let source else { return true }
         if source == target { return true }
+        if let hosts = HostScope.registry, !hosts.casts.isEmpty {
+            if hosts.cast(from: source, to: target, admitting: .assignment) != nil { return true }
+            if case .array(let a) = source, case .array(let b) = target, hosts.cast(from: a, to: b, admitting: .assignment) != nil { return true }
+        }
         switch (source, target) {
         case (.scalar(let a), .scalar(let b)):
             return a.integerWidth != nil && (b.integerWidth != nil || b == .decimal)

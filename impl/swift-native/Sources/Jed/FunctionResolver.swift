@@ -3,8 +3,8 @@
 internal struct HostFunctionSignature {
     let id: UInt64
     let name: SQLText
-    let arguments: [ScalarType]
-    let result: ScalarType
+    let arguments: [SQLType]
+    let result: SQLType
     var cost: Int64 = 1
     var nullBehavior: String = "propagates"
     var volatility: String = "volatile"
@@ -21,6 +21,8 @@ internal struct ResolvedFunction {
     var hostID: UInt64?
     var hostCallIdentity: HostCallIdentity?
     var variadicArray = false
+    /// A host operator's call renders as `(l SYMBOL r)` (host-types.md §6).
+    var hostOperator = false
     var regex: ResolvedRegexFunction?
     var name: String { metadata.name }
     var nullBehavior: String { FunctionResolver.text(metadata.metadata, "null") ?? "propagates" }
@@ -109,21 +111,34 @@ internal enum FunctionResolver {
         }
         func hostsMatching(coercing: Bool) -> [Candidate] {
             guard call.arguments.allSatisfy({ $0.name == nil && !$0.variadic }) else { return [] }
-            return hostRows.compactMap { host in
+            let matched = hostRows.compactMap { host -> Candidate? in
                 var score = 0
                 for (index, target) in host.arguments.enumerated() {
-                    guard case .scalar(let source) = original[index].type?.type else { return nil }
-                    if source == target { continue }
-                    let literal = numericLiteral(call.arguments[index].value)
-                    guard coercing, let cost = TypeRules.argumentCoercion(from: source, to: target, literal: literal),
-                          literalFits(original[index], target: target, literal: literal) else { return nil }
-                    score += cost
+                    let syntax = call.arguments[index].value
+                    // An unknown argument (a bare string, NULL or an untyped
+                    // parameter) fills any slot (host-types.md §6.2).
+                    if original[index].type == nil || HostCoercion.unknown(syntax, target: target) { continue }
+                    let sourceType = original[index].type!.type
+                    if sourceType == target { continue }
+                    guard coercing else { return nil }
+                    if case .scalar(let source) = sourceType, case .scalar(let scalarTarget) = target {
+                        let literal = numericLiteral(syntax)
+                        guard let cost = TypeRules.argumentCoercion(from: source, to: scalarTarget, literal: literal),
+                              literalFits(original[index], target: scalarTarget, literal: literal) else { return nil }
+                        score += cost
+                    } else if HostScope.registry?.implicitCast(from: sourceType, to: target) != nil {
+                        score += 10
+                    } else { return nil }
                 }
                 let fact = FunctionSpecFact(category: "host", name: call.name.description, kind: "function", metadata: [
                     "result": .text(host.result.name), "null": .text(host.nullBehavior), "cost": .integer(host.cost), "volatility": .text(host.volatility)])
-                let placed = Placement(syntax: call.arguments.map(\.value), source: original.indices.map { Optional($0) }, families: host.arguments.map { TypeRules.family($0) })
-                return Candidate(fact: fact, placement: placed, targets: host.arguments.map { Optional($0) }, score: score, host: host)
+                let families = host.arguments.map { type -> String in if case .scalar(let s) = type { TypeRules.family(s) } else { "host" } }
+                let placed = Placement(syntax: call.arguments.map(\.value), source: original.indices.map { Optional($0) }, families: families)
+                let targets = host.arguments.map { type -> ScalarType? in if case .scalar(let s) = type { s } else { nil } }
+                return Candidate(fact: fact, placement: placed, targets: targets, score: score, host: host)
             }
+            return HostCoercion.narrow(matched, syntax: call.arguments.map(\.value), original: original,
+                                       slots: { $0.host!.arguments })
         }
         let selected: Candidate
         var adoptingParameterContext = false
@@ -154,6 +169,15 @@ internal enum FunctionResolver {
             }
         }
         var arguments: [ResolvedExpression] = []
+        if let host = selected.host, host.arguments.contains(where: { if case .scalar = $0 { false } else { true } })
+            || { if case .scalar = host.result { false } else { true } }() {
+            for (index, slot) in host.arguments.enumerated() {
+                arguments.append(try HostCoercion.convert(original[index], syntax: call.arguments[index].value, to: TypeDescriptor(slot), resolve: resolve))
+            }
+            return ResolvedFunction(metadata: selected.fact, arguments: arguments, resultType: TypeDescriptor(host.result),
+                                    evaluationOrder: Array(arguments.indices), constantArguments: arguments.map(isConstant),
+                                    hostID: host.id, hostCallIdentity: HostCallIdentity())
+        }
         for index in selected.placement.syntax.indices {
             let syntax = selected.placement.syntax[index], target = selected.targets[index]
             let initial = selected.placement.source[index].map { original[$0] }

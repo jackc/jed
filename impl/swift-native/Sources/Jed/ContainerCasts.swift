@@ -4,10 +4,16 @@ internal enum ContainerCasts {
     static func cast(_ value: SQLValue, from source: TypeDescriptor, to target: TypeDescriptor,
                      mode: TypeRules.CastMode = .explicit, context: ScalarCasts.Context = .init(),
                      growth: Bool = true) throws -> SQLValue {
-        if case .scalar(let scalar) = source.type, case .scalar = target.type {
+        if case .scalar(let scalar) = source.type, case .scalar(let new) = target.type {
+            // A registered cast between two built-in types jed has no cast for
+            // (layout-classes.md §13.9).
+            if !TypeRules.hasBuiltinCast(from: scalar, to: new),
+               let output = try registeredCast(value, from: source, to: target, mode: mode, context: context) { return output }
             return try ScalarCasts.cast(value, from: scalar, to: target, mode: mode, context: context)
         }
         if source.type == target.type { return try store(value, to: target, explicit: mode == .explicit, context: context) }
+        if let output = try registeredCast(value, from: source, to: target, mode: mode, context: context) { return output }
+        if let output = try hostCast(value, from: source, to: target, context: context) { return output }
         if let output = try enumCast(value, from: source, to: target, mode: mode, context: context) { return output }
         if case .range = source.type { throw JedError("0A000", "runtime casts from ranges are not supported") }
         if case .range = target.type { throw JedError("0A000", "runtime casts to ranges are not supported") }
@@ -49,6 +55,66 @@ internal enum ContainerCasts {
             return output
         }
         throw cannotCast(source.type, target.type)
+    }
+
+    /// A registered cast applied at run time (an assignment from a query
+    /// source): a charged call of its function, then the target's typmod.
+    private static func registeredCast(_ value: SQLValue, from source: TypeDescriptor, to target: TypeDescriptor,
+                                       mode: TypeRules.CastMode, context: ScalarCasts.Context) throws -> SQLValue? {
+        guard let hosts = context.hosts ?? HostScope.registry, !hosts.casts.isEmpty else { return nil }
+        let admitting: HostCastContext = mode == .explicit ? .explicit : mode == .assignment ? .assignment : .implicit
+        if let cast = hosts.cast(from: source.type, to: target.type, admitting: admitting) {
+            if value.isNull { return .null }
+            guard let call = context.hostCall else { throw JedError("55000", "host function is unavailable") }
+            context.meter?.charge(cast.cost); try context.meter?.guardCost()
+            let result = try call(cast.function, [value])
+            return try store(result, to: target, explicit: mode == .explicit, context: context)
+        }
+        if case .array(let old) = source.type, case .array(let new) = target.type,
+           let cast = hosts.cast(from: old, to: new, admitting: admitting) {
+            guard case .array(let array) = value else { return value.isNull ? .null : nil }
+            guard let call = context.hostCall else { throw JedError("55000", "host function is unavailable") }
+            let element = ContainerText.elementDescriptor(target, element: new)
+            var values: [SQLValue] = []
+            for item in array.elements {
+                if item.isNull { values.append(.null); continue }
+                context.meter?.charge(cast.cost); try context.meter?.guardCost()
+                values.append(try store(try call(cast.function, [item]), to: element, explicit: mode == .explicit, context: context))
+            }
+            return .array(try SQLArray(dimensions: array.dimensions, lowerBounds: array.lowerBounds, elements: values))
+        }
+        return nil
+    }
+
+    /// The I/O casts every host type has (host-types.md §5.1) and their
+    /// one-level array forms. Registered casts resolve to calls instead.
+    private static func hostCast(_ value: SQLValue, from source: TypeDescriptor, to target: TypeDescriptor,
+                                 context: ScalarCasts.Context) throws -> SQLValue? {
+        switch (source.type, target.type) {
+        case (.scalar(let scalar), .host(let type)) where scalar == .text || scalar == .bpchar:
+            switch value {
+            case .null: return .null
+            case .text(let text), .bpchar(let text):
+                let parsed = try type.parse(text)
+                if let typmod = target.hostTypmod, case .host(let host) = parsed { return try type.applyTypmod(host, typmod: typmod, explicit: true) }
+                return parsed
+            default: return nil
+            }
+        case (.host, .scalar(let scalar)) where scalar == .text || scalar == .bpchar:
+            guard case .host(let host) = value else { return value.isNull ? .null : nil }
+            let text = SQLText(validatedUTF8: Array(host.text.utf8))
+            return try ScalarCasts.applyTypmod(scalar == .bpchar ? .bpchar(text) : .text(text), descriptor: target, explicit: true)
+        case (.array(let old), .array(let new)):
+            switch (old, new) {
+            case (.scalar(.text), .host), (.host, .scalar(.text)), (.scalar(.bpchar), .host), (.host, .scalar(.bpchar)): break
+            default: return nil
+            }
+            guard case .array(let array) = value else { return value.isNull ? .null : nil }
+            let from = ContainerText.elementDescriptor(source, element: old), to = ContainerText.elementDescriptor(target, element: new)
+            let values = try array.elements.map { try $0.isNull ? .null : cast($0, from: from, to: to, mode: .explicit, context: context) }
+            return .array(try SQLArray(dimensions: array.dimensions, lowerBounds: array.lowerBounds, elements: values))
+        default: return nil
+        }
     }
 
     /// text/varchar <-> enum and their one-level array forms (enum.md §2).
@@ -135,6 +201,17 @@ internal enum ContainerCasts {
                 throw JedError("42804", "value does not match its static type \(type.name)")
             }
             return value
+        case .host(let type):
+            guard case .host(let host) = value, host.type.name == type.name else {
+                throw JedError("42804", "value does not match its static type \(type.name)")
+            }
+            let admitted = try type.admit(host)
+            if let typmod = target.hostTypmod, case .host(let value) = admitted {
+                // A store's typmod_apply call charges one operator_eval (host-types.md §2.5).
+                if !explicit { context.meter?.charge(1); try context.meter?.guardCost() }
+                return try type.applyTypmod(value, typmod: typmod, explicit: explicit)
+            }
+            return admitted
         case .composite, .record:
             guard case .composite(let values) = value, let fields = TypeRules.fields(target.type), fields.count == values.count else {
                 throw JedError("42846", "composite value does not match \(target.type.name)")

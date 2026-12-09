@@ -43,6 +43,10 @@ extension CatalogDDL {
                 guard element.op == "=" else { throw JedError("42809", "operator \(element.op) is not a commutative member of the btree operator family") }
                 strategy = 1
             } else {
+                if case .host(let reference) = type.type, reference.gist != nil {
+                    // EXCLUDE with a host opclass is a follow-on (host-types.md §7.2).
+                    throw JedError("0A000", "an exclusion constraint over a host GiST operator class is not supported yet")
+                }
                 switch element.op {
                 case "&&":
                     guard case .range = type.type else { throw JedError("42704", "type \(type.type.name) has no GiST operator class accepting &&") }

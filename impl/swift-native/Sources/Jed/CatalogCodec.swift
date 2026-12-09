@@ -47,6 +47,7 @@ internal enum CatalogCodec {
     private static func typeRest(_ use: CatalogTypeUse, _ type: CatalogType, _ dir: TypeDirectory, _ w: inout ByteWriter) throws {
         switch type {
         case .scalar(let scalar): w.u16(try dir.rank(scalar)); w.i32(use.packedTypmod)
+        case .host(let host): w.u16(try dir.rank(host)); w.i32(use.hostTypmod ?? -1)
         case .composite(let name), .enumType(let name), .domain(let name): try short(name, &w)
         case .array(let element):
             guard element.code != 15, element.code != 17 else { throw JedError.corruption("invalid array element descriptor") }
@@ -58,7 +59,16 @@ internal enum CatalogCodec {
     private static func typeRest(_ code: UInt8, _ use: inout CatalogTypeUse, _ dir: TypeDirectory, _ r: inout ByteReader) throws -> CatalogType {
         switch code {
         case 26:
-            let scalar = try dir.scalar(at: r.u16()), typmod = try r.i32()
+            let resolved = try dir.type(at: r.u16()), typmod = try r.i32()
+            guard case .scalar(let scalar) = resolved else {
+                guard typmod >= -1 else { throw JedError.corruption("a typmod below -1") }
+                if typmod >= 0, case .host(let host) = resolved {
+                    // A use stores in its typmod's class (layout-classes.md §13.7 7i).
+                    use.hostTypmod = typmod
+                    return .host(host.forUse(typmod: typmod))
+                }
+                return resolved
+            }
             let outer = use.type
             use.type = .scalar(scalar)
             try use.unpackTypmod(typmod)
@@ -132,6 +142,8 @@ internal enum CatalogCodec {
         switch raw {
         case .composite, .enumType:
             guard flags & ~138 == 0 else { throw JedError.corruption("invalid composite column flags") }
+        case .host:
+            guard flags & ~143 == 0 else { throw JedError.corruption("invalid host column flags") }
         case .domain:
             guard flags & ~202 == 0 else { throw JedError.corruption("invalid domain column flags") }
         case .array(let element):
@@ -163,21 +175,28 @@ internal enum CatalogCodec {
     /// list before every list it is a prefix of.
     static func hostOrder(_ a: CatalogHostDependency, _ b: CatalogHostDependency) -> Bool {
         if a.name != b.name { return a.name < b.name }
-        let left = a.arguments.map { Array($0.name.utf8) }, right = b.arguments.map { Array($0.name.utf8) }
+        let left = a.arguments.map { Array($0.typeName.utf8) }, right = b.arguments.map { Array($0.typeName.utf8) }
         return left.lexicographicallyPrecedes(right) { $0.lexicographicallyPrecedes($1) }
     }
     private static func hosts(_ values: [CatalogHostDependency], _ dir: TypeDirectory, _ w: inout ByteWriter) throws {
         try count(values.count, &w)
         for value in values.sorted(by: hostOrder) {
             try short(value.name, &w); try count(value.arguments.count, &w)
-            for argument in value.arguments { w.u8(26); w.u16(try dir.rank(argument)); w.i32(-1) }
-            w.u8(26); w.u16(try dir.rank(value.result)); w.i32(-1)
+            func signature(_ type: CatalogType) throws {
+                switch type {
+                case .scalar(let scalar): w.u16(try dir.rank(scalar))
+                case .host(let host): w.u16(try dir.rank(host))
+                default: throw JedError.corruption("invalid host dependency type")
+                }
+            }
+            for argument in value.arguments { w.u8(26); try signature(argument); w.i32(-1) }
+            w.u8(26); try signature(value.result); w.i32(-1)
             try short(value.component, &w); w.u32(value.version)
         }
     }
-    private static func signatureType(_ dir: TypeDirectory, _ r: inout ByteReader) throws -> ScalarType {
+    private static func signatureType(_ dir: TypeDirectory, _ r: inout ByteReader) throws -> CatalogType {
         guard try r.u8() == 26 else { throw JedError.corruption("invalid host dependency type reference") }
-        let type = try dir.scalar(at: r.u16())
+        let type = try dir.type(at: r.u16())
         guard try r.i32() == -1 else { throw JedError.corruption("a typmod in a host function signature") }
         return type
     }
@@ -187,7 +206,7 @@ internal enum CatalogCodec {
         guard count > 0 else { throw JedError.corruption("empty host dependency list") }
         for _ in 0..<count {
             let name = try short(&r), arity = Int(try r.u16())
-            var arguments: [ScalarType] = []
+            var arguments: [CatalogType] = []
             for _ in 0..<arity { arguments.append(try signatureType(dir, &r)) }
             let result = try signatureType(dir, &r), component = try short(&r), version = try r.u32()
             guard !name.utf8.isEmpty, !component.utf8.isEmpty else { throw JedError.corruption("empty host dependency identity") }

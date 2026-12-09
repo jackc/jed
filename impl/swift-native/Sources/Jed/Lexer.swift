@@ -67,7 +67,7 @@ internal struct SQLLexer {
     private static let maximumIdentifierBytes = 63
     private static let maximumParameter = 65_535
     private static let multiSymbols: [[UInt8]] = [
-        "->>", "#>>", "!~*", "-|-", "<=", ">=", "<>", "!=", "||", "::", "=>",
+        "<<=", ">>=", "->>", "#>>", "!~*", "-|-", "<=", ">=", "<>", "!=", "||", "::", "=>",
         "<@", "<<", ">>", "!~", "~*", "@>", "@?", "@@", "#>", "#-", "?|", "?&",
         "&&", "&<", "&>", "->",
     ].map { Array($0.utf8) }

@@ -71,12 +71,14 @@ internal extension CatalogImage {
             case .range, .enumType: distribution = true
             case .scalar(.json), .scalar(.jsonb), .scalar(.jsonpath): distribution = false
             case .scalar: distribution = true
+            case .host(let host): distribution = host.comparable
             default: distribution = false
             }
             let termEligible: Bool
             switch type.type {
             case .scalar(.jsonb): termEligible = true
             case .array(.scalar(let scalar)): termEligible = scalar != .json && scalar != .jsonb && scalar != .jsonpath
+            case .array(.host(let host)): termEligible = host.comparable
             default: termEligible = false
             }
             guard stats.distributionEligible == distribution, stats.termEligible == termEligible else {

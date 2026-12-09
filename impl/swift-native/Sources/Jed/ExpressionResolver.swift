@@ -203,8 +203,12 @@ internal final class ExpressionResolver {
                 var unbounded = expected; unbounded.textLimit = nil
                 return result(unbounded, .constant(.bpchar(text)))
             }
-            if let expected, adaptsString(to: expected.type) {
-                return try literalInput(text, type: expected, position: syntax.position)
+            if var expected, adaptsString(to: expected.type) {
+                // An unknown literal adopts the type, not its typmod: a store
+                // applies that (host-types.md §2.5).
+                expected.hostTypmod = nil
+                // A host typmod nested in a container is the store's to apply.
+                return try literalInput(text, type: expected, position: syntax.position, explicit: !TypeRules.hostInvolved(expected.type))
             }
             return result(TypeDescriptor(.scalar(.text)), .constant(.text(text)))
         case .boolean(let value): return result(boolean, .constant(.boolean(value)))
@@ -235,6 +239,8 @@ internal final class ExpressionResolver {
             guard !candidates.isEmpty else { throw JedError("42703", "column does not exist: \(name)") }
             if candidates[0].lateralDenied { throw JedError("42P10", "invalid reference to FROM-clause entry in a lateral outer join").detailed(ErrorHints.lateralDetail) }
             guard candidates.count == 1 else { throw JedError("42702", "column reference is ambiguous: \(name)") }
+            // A column of an unavailable host type is XX002 (host-types.md §9).
+            try HostTypeReference.requireAvailable(candidates[0].type.type)
             // A virtual column's slot is never read: its expansion's columns are.
             if candidates[0].virtual == nil || !expandsVirtual { referencedColumns.insert(candidates[0].index) }
             if let virtual = candidates[0].virtual, expandsVirtual {
@@ -334,7 +340,30 @@ internal final class ExpressionResolver {
                 return result(function.resultType, .call(function))
             }
             if ["~", "~*", "!~", "!~*"].contains(op) { return try patternExpression(op, left, right, position: syntax.position) }
-            let lhs = Operand(left, resolver: self), rhs = Operand(right, resolver: self)
+            if let hosted = try hostBinary(op, left, right, position: syntax.position, builtin: { lhs, rhs in
+                try self.builtinBinary(syntax, op, left, right, lhs, rhs)
+            }) { return hosted }
+            return try builtinBinary(syntax, op, left, right, Operand(left, resolver: self), Operand(right, resolver: self))
+        default: throw JedError("XX000", "invalid expression resolver dispatch")
+        }
+    }
+
+    private func builtinBinary(_ syntax: SQLExpression, _ op: String, _ left: SQLExpression, _ right: SQLExpression,
+                               _ lhs: Operand, _ rhs: Operand) throws -> ResolvedExpression {
+        func result(_ type: TypeDescriptor?, _ node: ResolvedExpression.Node) -> ResolvedExpression {
+            ResolvedExpression(type: type, node: node, position: syntax.position)
+        }
+        let boolean = TypeDescriptor(.scalar(.boolean))
+        do {
+            // The built-in operators reject a host operand (host-types.md §3):
+            // anything but a comparison is `operator does not exist`.
+            if !["=", "<>", "<", ">", "<=", ">=", "||", "and", "or"].contains(op) {
+                for operand in [lhs, rhs] where !adaptable(operand.syntax) {
+                    if case .host(let host) = try operand.resolve().type?.type {
+                        throw JedError("42883", "operator does not exist: \(host.name) \(op)")
+                    }
+                }
+            }
             if let json = try jsonOperation(op, lhs, rhs, position: syntax.position) { return json }
             if let container = try containerOperation(op, lhs, rhs, position: syntax.position) { return container }
             if op == "||" { return try concatenate(lhs, rhs, position: syntax.position) }
@@ -343,8 +372,9 @@ internal final class ExpressionResolver {
                 try requireBoolean(a); try requireBoolean(b)
                 return result(boolean, .binary(op, a, b, boolean))
             }
-            let (a, b, type) = try pair(left, right, operation: op, operands: (lhs, rhs))
+            var (a, b, type) = try pair(left, right, operation: op, operands: (lhs, rhs))
             if ["=", "<>", "<", ">", "<=", ">="].contains(op) {
+                if let (x, y) = reconcileHost(a, b) { a = x; b = y; type = x.type ?? type }
                 try TypeRules.comparable(a.type?.type, b.type?.type)
                 return result(boolean, .binary(op, a, b, type))
             }
@@ -359,7 +389,6 @@ internal final class ExpressionResolver {
                 guard ["+", "-", "*", "/", "%"].contains(op) else { throw JedError("42883", "operator does not exist: \(op)") }
             }
             return result(type, .binary(op, a, b, type))
-        default: throw JedError("XX000", "invalid expression resolver dispatch")
         }
     }
 
@@ -436,6 +465,7 @@ internal final class ExpressionResolver {
                 guard args.count == 2 else { throw JedError("42601", "NULLIF requires two arguments") }
                 var (a, b, type) = try pair(args[0], args[1], floatCast: false, operation: "=", promoteValues: false)
                 try TypeRules.comparable(a.type?.type, b.type?.type)
+                if let (x, y) = reconcileHost(a, b) { a = x; b = y; type = x.type ?? type }
                 if type.type == .scalar(.decimal), case .scalar(let left) = a.type?.type, left.integerWidth != nil {
                     a = try promote(a, to: type, floatCast: false)
                 }
@@ -517,9 +547,30 @@ internal final class ExpressionResolver {
             if let window = try resolveWindow?(call, syntax.position) { return window }
             if let aggregate = try resolveAggregate?(call, syntax.position) { return aggregate }
             let arguments = callArguments(call)
-            var function = try JsonFunctionResolver.resolve(call, resolve: arguments)
-                ?? ContainerFunctionResolver.resolve(call, resolve: arguments)
-                ?? FunctionResolver.resolve(call, hosts: hostFunctions, resolve: arguments)
+            func resolveFunction(_ arguments: @escaping FunctionResolver.Resolve) throws -> ResolvedFunction {
+                try JsonFunctionResolver.resolve(call, resolve: arguments)
+                    ?? ContainerFunctionResolver.resolve(call, resolve: arguments)
+                    ?? FunctionResolver.resolve(call, hosts: hostFunctions, resolve: arguments)
+            }
+            var function: ResolvedFunction
+            do { function = try resolveFunction(arguments) }
+            catch let error as JedError where error.code == "42883" {
+                // A host argument fills a built-in slot through its implicit
+                // cast to a built-in type (host-types.md §5.2).
+                guard let registry = HostScope.registry, !registry.casts.isEmpty else { throw error }
+                var converted = false
+                let hosted: FunctionResolver.Resolve = { syntax, expected in
+                    let value = try arguments(syntax, expected)
+                    func builtinTarget(_ cast: HostCast) -> Bool { if case .scalar = cast.target.type { return true }; return false }
+                    guard case .host? = value.type?.type, let source = value.type?.type,
+                          let cast = registry.casts.first(where: { $0.context == .implicit && $0.source.type == source && builtinTarget($0) })
+                    else { return value }
+                    converted = true
+                    return HostCoercion.castCall(value, cast)
+                }
+                guard let retried = try? resolveFunction(hosted), converted else { throw error }
+                function = retried
+            }
             function.regex = try ResolvedRegexFunction.prepare(function, unicode: unicode)
             try checkFunction?(call.name)
             return result(function.resultType, .call(function))
@@ -565,6 +616,7 @@ internal final class ExpressionResolver {
             hint = nil
         }
         let child = try resolve(source, expected: hint)
+        if let hosted = try hostCast(child, to: type) { return hosted }
         if child.type?.type == type.type {
             switch type.type {
             case .range, .composite, .enumType: return child
@@ -590,12 +642,92 @@ internal final class ExpressionResolver {
             }
         }
         if let from = child.type?.type, !TypeRules.admitsCast(from: from, to: type.type, mode: .explicit) {
+            // uuid and bytea are preloaded host types: the host conventions apply
+            // (layout-classes.md §13.1, host-types.md §5).
+            if case .array(.scalar(.uuid)) = type.type { throw JedError("42804", "cannot cast \(from.name) to \(type.type.name)") }
+            if from == .scalar(.uuid) || from == .scalar(.bytea), case .scalar(let target) = type.type,
+               target.integerWidth != nil || [.decimal, .f32, .f64].contains(target) {
+                throw JedError("0A000", "casting from \(from.name) is not supported yet")
+            }
+            // A boolean element pair is a forbidden pair, as for the scalars (42804).
+            if case .array(.scalar(let a)) = from, case .array(.scalar(let b)) = type.type, a == .boolean || b == .boolean,
+               a != b, !TypeRules.hasBuiltinCast(from: a, to: b) {
+                throw JedError("42804", "cannot cast \(from.name) to \(type.type.name)")
+            }
             if case .array = from, case .array = type.type { throw JedError("0A000", "this array element cast is not supported") }
             if case .range = from { throw JedError("0A000", "range casts are not supported") }
             throw JedError(type.type == .scalar(.jsonpath) || TypeRules.fields(from) != nil || TypeRules.fields(type.type) != nil
                            || TypeRules.involvesEnum(from) || TypeRules.involvesEnum(type.type) ? "42846" : "42804", "cannot cast \(from.name) to \(type.type.name)")
         }
         return result(type, .cast(child, type, .explicit))
+    }
+
+    /// A cast with a host type on either side (host-types.md §5): identity,
+    /// a registered cast's call, or the I/O casts.
+    private func hostCast(_ child: ResolvedExpression, to type: TypeDescriptor) throws -> ResolvedExpression? {
+        guard let from = child.type?.type else { return nil }
+        func hostInvolved(_ type: SQLType) -> Bool {
+            switch type { case .host: true; case .array(let element): hostInvolved(element); default: false }
+        }
+        func registered() -> ResolvedExpression? {
+            guard let registry = HostScope.registry else { return nil }
+            if let cast = registry.cast(from: from, to: type.type) {
+                let call = HostCoercion.castCall(child, cast)
+                // The target's typmod step follows the cast function (host-types.md §2.5, §5.2).
+                if type.decimal != nil || type.textLimit != nil || type.temporal != nil || type.hostTypmod != nil {
+                    return ResolvedExpression(type: type, node: .cast(call, type, .explicit), position: child.position)
+                }
+                return call
+            }
+            // Element-wise over arrays (host-types.md §5.1).
+            if case .array(let a) = from, case .array(let b) = type.type, a != b, registry.cast(from: a, to: b) != nil {
+                return ResolvedExpression(type: type, node: .cast(child, type, .explicit), position: child.position)
+            }
+            return nil
+        }
+        guard hostInvolved(from) || hostInvolved(type.type) else {
+            // A registered cast between two built-in types where jed has none
+            // (layout-classes.md §13.9 item 5).
+            if case .scalar(let a) = from, case .scalar(let b) = type.type, TypeRules.hasBuiltinCast(from: a, to: b) { return nil }
+            if case .array(.scalar(let a)) = from, case .array(.scalar(let b)) = type.type, TypeRules.hasBuiltinCast(from: a, to: b) { return nil }
+            return registered()
+        }
+        if from == type.type, case .host = from {
+            // A cast naming a typmod its operand lacks applies it (host-types.md §2.5).
+            if let typmod = type.hostTypmod, child.type?.hostTypmod != typmod {
+                return ResolvedExpression(type: type, node: .cast(child, type, .explicit), position: child.position)
+            }
+            var value = child; value.type = type; return value
+        }
+        if let hosted = registered() { return hosted }
+        let textual: (SQLType) -> Bool = { $0 == .scalar(.text) || $0 == .scalar(.bpchar) }
+        switch (from, type.type) {
+        case (.host, let target) where textual(target):
+            return ResolvedExpression(type: type, node: .cast(child, type, .explicit), position: child.position)
+        case (let source, .host) where textual(source):
+            return ResolvedExpression(type: type, node: .cast(child, type, .explicit), position: child.position)
+        case (.array(let a), .array(let b)) where (textual(a) && { if case .host = b { true } else { false } }())
+                                               || (textual(b) && { if case .host = a { true } else { false } }()):
+            return ResolvedExpression(type: type, node: .cast(child, type, .explicit), position: child.position)
+        case (.array(let a), .array(let b)) where a == b:
+            if let typmod = type.hostTypmod, child.type?.hostTypmod != typmod {
+                return ResolvedExpression(type: type, node: .cast(child, type, .explicit), position: child.position)
+            }
+            var value = child; value.type = type; return value
+        // An array renders to text by each element's output (array.md §7).
+        case (.array, let target) where textual(target):
+            return ResolvedExpression(type: type, node: .cast(child, type, .explicit), position: child.position)
+        default: break
+        }
+        if case .host = type.type { throw JedError("42804", "cannot cast \(from.name) to \(type.type.name)") }
+        if case .array(.host) = type.type { throw JedError("42804", "cannot cast \(from.name) to \(type.type.name)") }
+        // Casting FROM a host type with no cast to the target is deferred
+        // (0A000), except to boolean, a forbidden pair (layout-classes.md §13.1).
+        if case .host = from {
+            if type.type == .scalar(.boolean) { throw JedError("42804", "cannot cast \(from.name) to boolean") }
+            throw JedError("0A000", "casting from \(from.name) is not supported yet")
+        }
+        throw JedError("42846", "cannot cast type \(from.name) to \(type.type.name)")
     }
 
     private func requireBoolean(_ expression: ResolvedExpression) throws {
@@ -607,7 +739,7 @@ internal final class ExpressionResolver {
     private func nullLiteral(_ expression: SQLExpression) -> Bool {
         switch expression.kind { case .null: true; case .parenthesized(let child): nullLiteral(child); default: false }
     }
-    private func literalInput(_ text: SQLText, type: TypeDescriptor, position: Int) throws -> ResolvedExpression {
+    private func literalInput(_ text: SQLText, type: TypeDescriptor, position: Int, explicit: Bool = true) throws -> ResolvedExpression {
         if type.type == .scalar(.date), ["today", "tomorrow", "yesterday", "now"].contains(String(decoding: Temporal.trimmed(text.utf8).map(Temporal.asciiLower), as: UTF8.self)) {
             return ResolvedExpression(type: type, node: .dateInput(text), position: position)
         }
@@ -616,7 +748,7 @@ internal final class ExpressionResolver {
         var nonimmutable = false
         context.sessionDependency = { nonimmutable = true }
         do {
-            let value = try ContainerText.input(text, to: type, explicit: true, context: context)
+            let value = try ContainerText.input(text, to: type, explicit: explicit, context: context)
             return LiteralExpression.make(value, type: type, position: position, nonimmutable: nonimmutable)
         } catch let error as JedError { throw error.at(position) }
     }
@@ -645,7 +777,7 @@ internal final class ExpressionResolver {
     func literalTarget(_ type: TypeDescriptor?) -> TypeDescriptor? {
         guard var target = type else { return nil }
         switch target.type {
-        case .enumType, .array, .range: break
+        case .enumType, .array, .range, .host: break
         case .scalar(let scalar):
             guard [.bytea, .uuid, .json, .jsonb, .jsonpath, .date, .time, .timestamp, .timestamptz, .interval, .bpchar].contains(scalar) else { return nil }
         default: return nil
@@ -683,7 +815,8 @@ internal final class ExpressionResolver {
         defer { columns = savedColumns; groupedColumns = savedGrouped; rewriteResolved = savedRewrite; outerScopes = savedOuter }
         var expression = try AssignmentValues.resolve(syntax, to: virtual.target, resolver: self)
         let target = virtual.target
-        if expression.type?.type != target.type || target.decimal != nil || target.textLimit != nil || target.temporal != nil {
+        if expression.type?.type != target.type || target.decimal != nil || target.textLimit != nil || target.temporal != nil
+            || target.hostTypmod != nil {
             expression = ResolvedExpression(type: target, node: .cast(expression, target, .assignment), position: position)
         }
         expression.position = position
@@ -719,7 +852,7 @@ internal final class ExpressionResolver {
     private func adaptsString(to type: SQLType) -> Bool {
         switch type {
         case .scalar(let scalar): [.bytea, .uuid, .timestamp, .timestamptz, .date, .interval, .time, .f32, .f64, .json, .jsonb, .jsonpath].contains(scalar)
-        case .array, .range, .composite, .enumType: true
+        case .array, .range, .composite, .enumType, .host: true
         case .record: false
         }
     }
@@ -771,6 +904,9 @@ internal final class ExpressionResolver {
             // not the unification rule's 42846 (types.md §4).
             if let operation, ["=", "<>", "!=", "<", ">", "<=", ">="].contains(operation),
                case .array = a.type?.type, case .array = b.type?.type { try TypeRules.comparable(a.type?.type, b.type?.type) }
+            // So does a host operand (host-types.md §5.2): 42804, not 42846.
+            if let operation, ["=", "<>", "!=", "<", ">", "<=", ">="].contains(operation),
+               TypeRules.hostInvolved(a.type?.type) || TypeRules.hostInvolved(b.type?.type) { try TypeRules.comparable(a.type?.type, b.type?.type) }
             type = TypeDescriptor(try TypeRules.common(a.type?.type, b.type?.type) ?? .scalar(.text))
         }
         if !promoteValues { return (a, b, type) }
@@ -836,6 +972,8 @@ internal final class ExpressionResolver {
             }
             switch value.type?.type {
             case .scalar, .enumType: break
+            // A host value renders by its output (anytextcat), not a registered cast.
+            case .host: return ResolvedExpression(type: text, node: .cast(value, text, .implicitCast), position: syntax.position)
             default: throw JedError("0A000", "container text concatenation is not supported")
             }
             return ResolvedExpression(type: text, node: .cast(value, text, .explicit), position: syntax.position)
@@ -866,6 +1004,10 @@ internal final class ExpressionResolver {
             || expression.type?.type == .scalar(.text) && target.type == .scalar(.bpchar) {
             // An implicit bpchar/text conversion is an ordinary charged cast (bpchar.md §11).
             return ResolvedExpression(type: target, node: .cast(expression, target, .implicitCast), position: expression.position, location: expression.location)
+        }
+        if let source = expression.type?.type, let cast = HostScope.registry?.implicitCast(from: source, to: target.type) {
+            // A unifying implicit cast is a call of its function (host-types.md §5.3).
+            return HostCoercion.castCall(expression, cast)
         }
         if expression.type?.type == .scalar(.f32) && target.type == .scalar(.f64) && floatCast {
             return ResolvedExpression(type: target, node: .cast(expression, target, .implicitCast), position: expression.position, location: expression.location)

@@ -50,6 +50,13 @@ internal enum SpillRowCodec {
                 case .jsonb(let value): tasks.append(.json(value))
                 case .enumValue(let value): writer.u8(18); bytes(value.label.utf8, &writer); bytes(value.sortKey, &writer)
                 case .bpchar(let value): writer.u8(19); bytes(value.utf8, &writer)
+                case .host(let value):
+                    writer.u8(21); writer.u32(HostSpillTable.shared.index(value.type))
+                    switch value.payload {
+                    case .bytes(let body): writer.u8(0); bytes(body, &writer)
+                    case .integer(let v): writer.u8(1); writer.i64(v)
+                    case .boolean(let v): writer.u8(2); writer.u8(v ? 1 : 0)
+                    }
                 }
             case .json(let value):
                 switch value {
@@ -162,6 +169,14 @@ internal enum SpillRowCodec {
         case 16: return .value(.json(try text(&reader)))
         case 17: return .value(.jsonpath(try text(&reader)))
         case 18: return .value(.enumValue(SQLEnumValue(label: try text(&reader), sortKey: try bytes(&reader))))
+        case 21:
+            guard let type = HostSpillTable.shared.reference(try reader.u32()) else { throw JedError("58030", "invalid scratch host type") }
+            switch try reader.u8() {
+            case 0: return .value(.host(SQLHostValue(type: type, payload: .bytes(try bytes(&reader)))))
+            case 1: return .value(.host(SQLHostValue(type: type, payload: .integer(try reader.i64()))))
+            case 2: return .value(.host(SQLHostValue(type: type, payload: .boolean(try bool(&reader)))))
+            default: throw JedError("58030", "invalid scratch host value")
+            }
         case 32: return .value(.jsonb(.null))
         case 33: return .value(.jsonb(.boolean(try bool(&reader))))
         case 34: return .value(.jsonb(.string(try text(&reader))))

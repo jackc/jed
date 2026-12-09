@@ -110,6 +110,13 @@ internal enum ParameterBinding {
         case .enumType(let type):
             guard case .enumValue = value else { throw JedError("42804", "parameter does not match type \(type.name)") }
             return try ContainerCasts.store(value, to: type.descriptor, context: context)
+        case .host(let type):
+            // A host value of the type, or text its input reads (host-types.md §3).
+            switch value {
+            case .host(let host) where host.type.name == type.name: return try type.admit(host)
+            case .text(let text): return try type.parse(text)
+            default: throw JedError("42804", "parameter does not match type \(type.name)")
+            }
         case .record: throw JedError("42P18", "anonymous record cannot type a parameter")
         }
     }

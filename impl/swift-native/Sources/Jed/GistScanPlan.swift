@@ -94,7 +94,15 @@ internal struct GistScanPlan {
                     if isKey(a), let plan = result(b, .overlaps) { return plan }
                     if isKey(b), let plan = result(a, .overlaps) { return plan }
                 } else if operation == "@>", isKey(a), let plan = result(b, .contains) { return plan }
-            case .binary("=", let a, let b, _) where !opclass.isRange:
+            case .call(let function) where opclass.isHost && function.hostOperator && function.arguments.count == 2:
+                // `col SYMBOL q`, col uncast, over a listed (symbol, right type) (host-types.md §7.2).
+                guard case .column(let ordinal) = function.arguments[0].node, ordinal == column,
+                      function.arguments[0].type?.type == opclass.type.type,
+                      let right = function.arguments[1].type?.type.name,
+                      opclass.host!.operators.contains(where: { $0.symbol == function.name && $0.right == right }),
+                      isSource(function.arguments[1]) else { continue }
+                return Component(column: column, opclass: opclass, operand: function.arguments[1], strategy: .host(function.name))
+            case .binary("=", let a, let b, _) where !opclass.isRange && !opclass.isHost:
                 if isKey(a), let plan = result(b, .equal) { return plan }
                 if isKey(b), let plan = result(a, .equal) { return plan }
             default: break
@@ -143,7 +151,7 @@ internal struct GistScanPlan {
         func selected(_ population: Int64) throws -> Int64 {
             var rows = population
             for component in components {
-                rows = QueryEstimate.fraction(component.opclass.isRange ? "matching" : "equality", rows: rows)
+                rows = QueryEstimate.fraction(component.opclass.isRange || component.opclass.isHost ? "matching" : "equality", rows: rows)
             }
             for conjunct in partialConjuncts { rows = try partial(conjunct, rows) }
             return rows

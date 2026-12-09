@@ -191,6 +191,8 @@ internal enum PredicateImplication {
     private static func provable(_ value: SQLValue) -> SQLValue? {
         switch value {
         case .integer, .decimal, .text, .date, .timestamp, .timestamptz, .boolean, .uuid: return value
+        // A comparable host constant orders by its type (host-types.md §2.3).
+        case .host(let host) where host.type.comparable: return value
         default: return nil
         }
     }
@@ -307,6 +309,7 @@ internal enum PredicateImplication {
         case (.timestamp(let a), .timestamp(let b)), (.timestamptz(let a), .timestamptz(let b)): return order(a, b)
         case (.boolean(let a), .boolean(let b)): return a == b ? 0 : a ? 1 : -1
         case (.uuid(let a), .uuid(let b)): return a.bytes == b.bytes ? 0 : a.bytes.lexicographicallyPrecedes(b.bytes) ? -1 : 1
+        case (.host(let a), .host(let b)) where a.type == b.type: return try? a.compare(b)
         default: return nil
         }
     }

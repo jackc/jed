@@ -30,9 +30,12 @@ internal enum KeyEncoding {
         case .scalar(.json), .scalar(.jsonb), .scalar(.jsonpath), .record:
             throw JedError("0A000", "type has no persisted ordered-key encoding")
         case .scalar, .enumType: return
+        case .host(let type):
+            guard type.comparable else { throw JedError("0A000", "type \(type.name) has no ordered-key encoding") }
         case .range(let element): _ = try ValueCodec.rangeElement(element)
         case .array(let element):
             if case .enumType = element { return }
+            if case .host = element { try validateType(element, depth: depth); return }
             guard case .scalar = element else { throw JedError("0A000", "array element has no ordered-key encoding") }
             try validateType(element, depth: depth)
         case .composite(let composite):
@@ -71,6 +74,16 @@ internal enum KeyEncoding {
             }
             return terminated(text.utf8)
         case (.scalar(.bytea), .bytea(let bytes)): return terminated(bytes)
+        case (.host(let type), .host(let value)):
+            // The class's key image of the body (host-types.md §4); a custom
+            // key under the bytea framing (§2.3).
+            switch (type.layoutClass, value.payload) {
+            case (.varbytes, .bytes): return terminated(value.orderBytes!)
+            case (.bytes, .bytes(let body)): return body
+            default:
+                guard let carrier = type.carrierType else { throw JedError("42804", "value does not match its static type") }
+                return try encodeBody(value.carrier, type: carrier, depth: depth, collatedKey: collatedKey)
+            }
         case (.enumType, .enumValue(let value)): return value.sortKey + [0]
         case (.scalar(.decimal), .decimal(let value)): return try value.keyBytes()
         case (.scalar(.f32), .f32(let raw)):

@@ -31,6 +31,8 @@ public enum SQLValue: Sendable {
     case jsonpath(SQLText)
     /// An enum value: the label and its sort key (enum.md §3).
     case enumValue(SQLEnumValue)
+    /// A value of a host-registered type (host-types.md §3).
+    case host(SQLHostValue)
 
     public var isNull: Bool {
         if case .null = self { return true }

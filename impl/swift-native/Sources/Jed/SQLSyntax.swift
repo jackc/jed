@@ -78,6 +78,8 @@ internal struct SQLOrderTerm: Sendable {
     /// and parenthesized expression keys from bare column spelling.
     var directionSpecified = false
     var indexExpression = false
+    /// An index key's operator-class name (host-types.md §7.3).
+    var opclass: SQLText?
 }
 internal struct SQLWindow: Sendable {
     var baseName: SQLText?

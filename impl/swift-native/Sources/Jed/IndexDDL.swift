@@ -20,6 +20,8 @@ extension CatalogDDL {
         }
         let resolver = try resolver(snapshot: snapshot, settings: settings, context: context, table: table)
         resolver.storageCollation = true
+        // CREATE INDEX on a table with an unavailable host-typed column is XX002 (host-types.md §9).
+        for column in resolver.columns { try HostTypeReference.requireAvailable(column.type.type) }
         var keys: [CatalogIndexKey] = [], expressions: [ResolvedExpression] = [], parts: [SQLText] = [], options: [UInt8] = []
         func unwrapped(_ expression: SQLExpression) -> SQLExpression {
             if case .parenthesized(let child) = expression.kind { return unwrapped(child) }
@@ -44,6 +46,12 @@ extension CatalogDDL {
             }
             _ = try IndexDependencies.resolve([resolved], environment: settings.environment)
             guard let type = resolved.type else { throw JedError("42P18", "could not determine index expression type") }
+            if let name = key.opclass {
+                // Only the default opclass's own name is accepted (host-types.md §7.3).
+                var accepted = false
+                if kind == 2, case .host(let reference) = type.type, reference.gist?.name == name.description { accepted = true }
+                guard accepted else { throw JedError("42704", "operator class \"\(name)\" does not exist for access method \"\(method)\"") }
+            }
             if kind != 0 {
                 if kind == 1 { _ = try GinOpclass(type: type) }
                 else { _ = try GistOpclass(type: type) }

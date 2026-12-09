@@ -14,10 +14,11 @@ extension ExpressionResolver {
         switch value.type?.type {
         case .scalar(let scalar): hint = TypeDescriptor(.array(.scalar(scalar)))
         case .composite(let composite): hint = TypeDescriptor(.array(.composite(composite)))
+        case .host(let host): hint = TypeDescriptor(.array(.host(host)))
         default: hint = nil
         }
         let scalarHint: TypeDescriptor?
-        if case .scalar = value.type?.type { scalarHint = hint } else { scalarHint = nil }
+        switch value.type?.type { case .scalar?, .host?: scalarHint = hint; default: scalarHint = nil }
         var array: ResolvedExpression
         do { array = try rhs.resolve() }
         catch let error as JedError where error.code == "42P18" && constructor(source) && !adaptable(operand) && scalarHint != nil {
@@ -45,6 +46,22 @@ extension ExpressionResolver {
         let compared: SQLType
         if let left = value.type?.type, TypeRules.fields(left) != nil, TypeRules.fields(element) != nil { compared = element }
         else { compared = try TypeRules.common(value.type?.type, element) ?? element }
+        if case .array = compared {} else if element != compared, TypeRules.hostInvolved(element),
+            HostScope.registry?.implicitCast(from: element, to: compared) != nil {
+            // An implicit cast from the host element converts the array element-wise.
+            let target = TypeDescriptor(.array(compared))
+            array = ResolvedExpression(type: target, node: .convert(array, target), position: array.position, location: array.location)
+        }
+        if case .host = compared {
+            // A reconciling implicit cast converts the side it reaches (host-types.md §5.2).
+            if let source = value.type?.type, source != compared {
+                value = ResolvedExpression(type: TypeDescriptor(compared), node: .convert(value, TypeDescriptor(compared)), position: value.position, location: value.location)
+            }
+            if element != compared {
+                let target = TypeDescriptor(.array(compared))
+                array = ResolvedExpression(type: target, node: .convert(array, target), position: array.position, location: array.location)
+            }
+        }
         if compared == .scalar(.text) {
             // bpchar against text compares as text, the bpchar side stripped (bpchar.md §5).
             value = ExpressionResolver.strippedBpchar(value)

@@ -108,6 +108,7 @@ internal struct BaseScanPlan {
                 guard target.admits(number) else { continue }; value = .integer(number)
             } else if types[column].type == .scalar(.decimal), case .integer(let number) = input { value = .decimal(SQLDecimal(number)) }
             else { value = input }
+            guard case .probe = IntervalPlan.useProbe(value, operation: "=", type: types[column]) else { continue }
             let key = try KeyEncoding.encode(value, type: types[column], collatedKey: context.collatedKey)
             if let lower = clip.lower, key.lexicographicallyPrecedes(lower.key) || key == lower.key && !lower.inclusive { continue }
             if let upper = clip.upper, upper.key.lexicographicallyPrecedes(key) || key == upper.key && !upper.inclusive { continue }
@@ -139,11 +140,20 @@ internal struct BaseScanPlan {
             default: throw JedError("XX000", "invalid constant scan operand")
             }
         }
-        func encoded(_ term: Term, column: Int) throws -> [UInt8]? {
+        enum Probe: Error { case empty }
+        /// The term's key and (possibly moved) operation; nil widens, and a
+        /// probe its use's class cannot hold may be empty (layout-classes.md §13.7 7i item 6).
+        func encoded(_ term: Term, column: Int) throws -> ([UInt8], String)? {
             let input = try value(term.source)
             guard let value = IntervalPlan.pointValue(input, type: types[column]) else { return nil }
-            return try KeyEncoding.encode(value, type: types[column], collatedKey: context.collatedKey)
+            switch IntervalPlan.useProbe(value, operation: term.operation, type: types[column]) {
+            case .none: throw Probe.empty
+            case .skip: return nil
+            case .probe(let moved, let operation):
+                return (try KeyEncoding.encode(moved, type: types[column], collatedKey: context.collatedKey), operation)
+            }
         }
+        do {
         func tightenLower(_ bound: TreeBound) {
             if lower == nil || lower!.key.lexicographicallyPrecedes(bound.key) || lower!.key == bound.key && !bound.inclusive { lower = bound }
         }
@@ -155,7 +165,7 @@ internal struct BaseScanPlan {
             if !equalities.isEmpty {
                 var agreed: [UInt8]?
                 for term in equalities {
-                    guard let key = try encoded(term, column: column) else { return .empty }
+                    guard let key = try encoded(term, column: column)?.0 else { return .empty }
                     if let agreed, agreed != key { return .empty }
                     agreed = key
                 }
@@ -164,10 +174,10 @@ internal struct BaseScanPlan {
                 // while NULL or a contradictory endpoint makes this probe empty.
                 for term in candidates where term.operation != "=" {
                     if try value(term.source).isNull { return .empty }
-                    guard let endpoint = try encoded(term, column: column) else { continue }
+                    guard let (endpoint, operation) = try encoded(term, column: column) else { continue }
                     let less = agreed!.lexicographicallyPrecedes(endpoint), equal = agreed! == endpoint
-                    if term.operation == ">" && (less || equal) || term.operation == ">=" && less ||
-                        term.operation == "<" && !less || term.operation == "<=" && !less && !equal { return .empty }
+                    if operation == ">" && (less || equal) || operation == ">=" && less ||
+                        operation == "<" && !less || operation == "<=" && !less && !equal { return .empty }
                 }
                 prefix += agreed!; bounded = true
                 if ordinal + 1 == keys.count { return ScanAccess(lower: TreeBound(prefix), upper: TreeBound(prefix), isEmpty: false) }
@@ -179,9 +189,9 @@ internal struct BaseScanPlan {
             }
             for term in candidates {
                 if try value(term.source).isNull { return .empty }
-                guard let encoded = try encoded(term, column: column) else { continue }
+                guard let (encoded, operation) = try encoded(term, column: column) else { continue }
                 let endpoint = prefix + encoded; bounded = true
-                switch term.operation {
+                switch operation {
                 case ">=": tightenLower(TreeBound(endpoint))
                 case ">":
                     guard let successor = OrderedIndexPlan.successor(endpoint) else { return .empty }
@@ -193,6 +203,7 @@ internal struct BaseScanPlan {
             }
             break
         }
+        } catch Probe.empty { return .empty }
         if !bounded { return .full }
         if let lower, let upper, upper.key.lexicographicallyPrecedes(lower.key) ||
             (upper.key == lower.key && (!lower.inclusive || !upper.inclusive)) { return .empty }

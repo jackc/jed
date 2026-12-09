@@ -184,7 +184,7 @@ internal final class WindowQueryBuilder {
         guard !call.distinct, call.orderBy.isEmpty, call.withinGroup.isEmpty else {
             throw JedError("0A000", "DISTINCT, aggregate ORDER BY, and ordered-set OVER are not supported")
         }
-        let aggregate = AggregateQueryPlan.names.contains(name)
+        let aggregate = AggregateQueryPlan.names.contains(name) || AggregatePlan.isHostAggregate(name)
         if call.filter != nil && !aggregate { throw JedError("0A000", "FILTER is not implemented for non-aggregate window functions") }
         guard call.arguments.allSatisfy({ $0.name == nil && !$0.variadic }) else { throw JedError("42883", "named window arguments are not supported") }
         let previous = resolver.resolveWindow

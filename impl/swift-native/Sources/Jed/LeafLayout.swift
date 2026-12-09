@@ -15,6 +15,9 @@ internal struct LeafLayout: Sendable, Equatable {
                  .scalar(.timestamp), .scalar(.timestamptz), .scalar(.time), .scalar(.boolean), .scalar(.uuid):
                 result.keyOffsets[column] = offset
                 offset += ValueCodec.fixedWidth(types[column].type)!
+            case .host(let host) where host.layoutClass.fixedKeyWidth:
+                result.keyOffsets[column] = offset
+                offset += ValueCodec.fixedWidth(types[column].type)!
             default: break
             }
             if result.keyOffsets[column] == nil { break }
@@ -38,12 +41,16 @@ internal enum LeafValue {
         return ValueCodec.fixedWidth(type.type)
     }
     static func bare(_ type: SQLType) -> Bool {
-        type == .scalar(.text) || type == .scalar(.bytea) || type == .scalar(.json) || type == .scalar(.bpchar)
+        if case .host(let host) = type { return host.layoutClass == .varbytes }
+        return type == .scalar(.text) || type == .scalar(.bytea) || type == .scalar(.json) || type == .scalar(.jsonpath) || type == .scalar(.bpchar)
     }
     static func integer(_ type: TypeDescriptor) -> Bool {
         switch type.type {
         case .scalar(.i16), .scalar(.i32), .scalar(.i64), .scalar(.date), .scalar(.timestamp), .scalar(.timestamptz), .scalar(.time): true
         case .scalar(.decimal): width(type).map { $0 <= 8 } ?? false
+        // bytes(2/4/8) takes kinds 1 and 6 over the integer its body would
+        // encode (format.md v68 notes).
+        case .host(let host): host.layoutClass.lane == .integer || [.bytes(2), .bytes(4), .bytes(8)].contains(host.layoutClass)
         default: false
         }
     }

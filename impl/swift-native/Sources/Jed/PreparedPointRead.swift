@@ -104,7 +104,8 @@ internal final class PreparedPointRead {
             case .integer, .uuid: break
             default: return nil
             }
-            guard let value = IntervalPlan.pointValue(bound[part.parameter], type: part.type) else { return nil }
+            guard let value = IntervalPlan.pointValue(bound[part.parameter], type: part.type),
+                  case .probe = IntervalPlan.useProbe(value, operation: "=", type: part.type) else { return nil }
             key += try KeyEncoding.encode(value, type: part.type)
         }
         return key

@@ -22,7 +22,10 @@ internal extension GistTree {
             return GistOpen(tree: GistTree(opclasses: opclasses, root: nil), pages: [])
         }
         var visited: Set<UInt32> = [], pages: [UInt32] = [], leafKeys: [[UInt8]] = []
-        func visit(_ reference: PageReference, depth: Int) throws {
+        // An unavailable own-GiST type has no union to rebuild with: the
+        // stored shape is kept as read (host-types.md §9).
+        let keepShape = opclasses.contains { $0.host?.placeholder == true }
+        func visit(_ reference: PageReference, depth: Int) throws -> GistNode? {
             guard depth <= maximumDepth, reference.index >= codec.firstBodyPage,
                   reference.index < pageCount, reference.tag.count == tagLength,
                   visited.insert(reference.index).inserted else {
@@ -39,23 +42,38 @@ internal extension GistTree {
             guard count <= codec.capacity / (leaf ? 4 : 6 + tagLength) else {
                 throw JedError.corruption("GiST item count overruns page")
             }
-            var reader = ByteReader(bytes[16...]), children: [PageReference] = []
+            var reader = ByteReader(bytes[16...]), children: [PageReference] = [], bounds: [[UInt8]] = []
             for _ in 0..<count {
                 let boundSize = Int(try reader.u16()), bound = Array(try reader.take(boundSize))
                 if leaf {
                     let keySize = Int(try reader.u16()), key = Array(try reader.take(keySize))
                     leafKeys.append(bound + key)
                 } else {
+                    bounds.append(bound)
                     // Open reconstructs the canonical resident tree from leaf
                     // entries. Persisted routing-bound agreement belongs to the
                     // host integrity operation, which inspects the stored pages.
                     children.append(PageReference(try reader.u32(), tag: Array(try reader.take(tagLength))))
                 }
             }
-            for child in children { try visit(child, depth: depth + 1) }
+            var nodes: [GistNode] = []
+            for child in children { if let node = try visit(child, depth: depth + 1) { nodes.append(node) } }
             pages.append(reference.index)
+            guard keepShape else { return nil }
+            if leaf {
+                let entries = try leafKeys.suffix(count).map { try GistEntry.decode($0, opclasses: opclasses) }
+                return try GistNode(entries: entries, opclasses: opclasses)
+            }
+            let stored = try bounds.map { bytes -> [GistBound] in
+                var reader = ByteReader(bytes)
+                let bound = try GistTuple.decode(&reader, ops: opclasses, leaf: false)
+                guard reader.remaining == 0 else { throw JedError.corruption("trailing GiST bound bytes") }
+                return bound
+            }
+            return try GistNode(children: nodes, bounds: stored)
         }
-        try visit(root, depth: 1)
+        let kept = try visit(root, depth: 1)
+        if keepShape, let kept { return GistOpen(tree: GistTree(opclasses: opclasses, root: kept), pages: pages) }
         // The same rebuild is used on open and after statement mutation. An
         // incidental persisted shape cannot change deterministic descent costs.
         let tree = try build(opclasses: opclasses, leafKeys: leafKeys)

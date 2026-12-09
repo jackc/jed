@@ -36,6 +36,23 @@ internal final class GistNode: Sendable {
         }
         bound = union; minimumStorageKey = minimum
     }
+    /// A stored node kept as read: its children's bounds are the page's
+    /// (an unavailable own-GiST type, host-types.md §9).
+    init(children: [GistNode], bounds: [[GistBound]]) throws {
+        guard let first = children.first, children.count == bounds.count, children.allSatisfy({ $0.height == first.height }) else {
+            throw JedError.corruption("empty or unbalanced GiST interior")
+        }
+        entries = []; height = first.height + 1
+        nodeCount = 1 + children.reduce(0) { $0 + $1.nodeCount }
+        recordCount = children.reduce(0) { $0 + $1.recordCount }
+        self.children = zip(children, bounds).map { GistNode(copying: $0, bound: $1) }
+        bound = self.children[0].bound
+        minimumStorageKey = self.children.map(\.minimumStorageKey).min { $0.lexicographicallyPrecedes($1) }!
+    }
+    private init(copying node: GistNode, bound: [GistBound]) {
+        entries = node.entries; children = node.children; height = node.height; nodeCount = node.nodeCount
+        recordCount = node.recordCount; minimumStorageKey = node.minimumStorageKey; self.bound = bound
+    }
     init(children: [GistNode], opclasses: [GistOpclass]) throws {
         guard let first = children.first, children.allSatisfy({ $0.height == first.height }) else {
             throw JedError.corruption("empty or unbalanced GiST interior")
@@ -152,6 +169,7 @@ internal struct GistTree: Sendable {
             switch (opclasses[index].isRange, queries[index], strategies[index]) {
             case (true, .range(let range), .contains): unconstrained[index] = range.isEmpty
             case (true, .range(let range), .overlaps): impossible = impossible || range.isEmpty
+            case (false, .host, .host): break
             case (false, .scalar(let key), .equal):
                 _ = try opclasses[index].matches(.scalar(min: key, max: key), query: queries[index], strategy: .equal, leaf: true)
             default: throw JedError("0A000", "GiST strategy does not match its operator class")

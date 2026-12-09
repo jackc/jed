@@ -31,6 +31,7 @@ internal enum RecordDisposition {
     private static func shortLength(_ type: SQLType) -> Bool {
         switch type {
         case .scalar(.text), .scalar(.bytea), .scalar(.json), .scalar(.jsonpath), .scalar(.bpchar): true
+        case .host(let host): host.layoutClass == .varbytes
         default: false
         }
     }

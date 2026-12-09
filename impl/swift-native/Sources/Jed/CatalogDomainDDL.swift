@@ -54,6 +54,11 @@ internal extension CatalogDDL {
             var scoped = settings; scoped.targetDomain = owner
             let name = try CatalogDomain.name(input, settings: scoped)
             if ["table", "view", "materialized view"].contains(definition.object) { try SystemRelationPlan.rejectTarget(name, dropping: true) }
+            // A host type belongs to the environment (host-types.md §3).
+            if typeLike, HostScope.type(name) != nil {
+                if definition.object == "domain" { throw JedError("42809", "\"\(name)\" is not a domain") }
+                throw JedError("2BP01", "cannot drop type \(name) because it is registered by the environment")
+            }
             let exists: Bool
             switch definition.object {
             case "table":

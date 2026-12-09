@@ -2035,6 +2035,7 @@ enum GeneratedSpec {
         .init(category: "set_returning", name: "regexp_split_to_table", kind: "set_returning", metadata: ["arg_families": .array([.text("text"), .text("text"), .text("text")]), "arg_resolution": .text("none"), "arity": .integer(3), "column": .text("regexp_split_to_table"), "column_source": .text("function"), "errors": .array([.text("2201B"), .text("22023")]), "kind": .text("set_returning"), "name": .text("regexp_split_to_table"), "null": .text("empty_on_null"), "result": .text("text"), "surface": .text("regexp_split_to_table")]),
     ]
     static let functions: [FunctionSpecFact] = [functionGroup0, functionGroup1, functionGroup2, functionGroup3, functionGroup4, functionGroup5, functionGroup6, functionGroup7, functionGroup8, functionGroup9, functionGroup10].flatMap { $0 }
+    static let overloadableOperators: [String] = ["+", "-", "*", "/", "%", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "<<=", ">>=", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"]
     static let ranges: [RangeSpecFact] = [
         .init(id: "i32range", element: "i32", aliases: ["int4range"], discrete: true),
         .init(id: "i64range", element: "i64", aliases: ["int8range"], discrete: true),

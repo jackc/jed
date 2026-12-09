@@ -19,7 +19,7 @@ final class CatalogTests: XCTestCase {
         let paths = GeneratedSpec.sourceHashes.keys.filter {
             $0.hasPrefix("spec/fileformat/fixtures/") && !$0.contains("/cow_") && !$0.contains("/malformed_")
         }.sorted()
-        XCTAssertEqual(paths.count, 93)
+        XCTAssertEqual(paths.count, 109)
         for path in paths {
             let name = String(path.split(separator: "/").last!.dropLast(4))
             do {
@@ -53,7 +53,7 @@ final class CatalogTests: XCTestCase {
         XCTAssertEqual(CatalogTree.key(CatalogTree.groupView, SQLText(validatedUTF8: [0x61, 0, 0x62])), [7, 0x61, 0, 0xFF, 0x62, 0, 1])
         XCTAssertEqual(try CatalogTree.split([7, 0x61, 0x62, 0, 1]).name, try SQLText("ab"))
         XCTAssertEqual(try CatalogTree.split([6, 0x61, 0, 1, 0, 2, 1, 0, 3]).suffix, [0, 2, 1, 0, 3])
-        for bad: [UInt8] in [[8, 0, 1], [7, 0x61], [7, 0x61, 0, 2], [7, 0x61, 0, 1, 9], [6, 0x61, 0, 1, 0], [0, 0]] {
+        for bad: [UInt8] in [[11, 0, 1], [7, 0x61], [7, 0x61, 0, 2], [7, 0x61, 0, 1, 9], [6, 0x61, 0, 1, 0], [0, 0]] {
             XCTAssertThrowsError(try CatalogTree.split(bad)) { XCTAssertEqual(($0 as? JedError)?.code, "XX001") }
         }
         // A view body longer than a page goes to an overflow chain.
@@ -77,7 +77,7 @@ final class CatalogTests: XCTestCase {
         tables.tables = [CatalogTable(name: try SQLText("t"), columns: [CatalogColumn(name: try SQLText("a"), type: CatalogTypeUse(.scalar(.i32)))],
             root: PageReference(0))]
         let paired = try CatalogTree.entries(tables, encrypted: false)
-        XCTAssertEqual(paired.map { $0.key.first! }, [0, 4, 5])
+        XCTAssertEqual(paired.map { $0.key.first! }, [0, 4, 5, 10])
         XCTAssertThrowsError(try CatalogTree.decode(paired.filter { $0.key.first != 5 }, encrypted: false, pageCount: 100, capacity: codec.capacity)) {
             XCTAssertEqual(($0 as? JedError)?.code, "XX001")
         }

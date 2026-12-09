@@ -356,6 +356,7 @@ extension SQLParser {
             else { key = expressionNode(.column(qualifier: nil, name: try identifier()), from: start) }
             var term = SQLOrderTerm(expression: key, span: span(start))
             term.indexExpression = isExpression
+            if isIdentifier(), !["asc", "desc", "nulls"].contains(word()) { term.opclass = try identifier() }
             term.directionSpecified = word() == "desc" || word() == "asc"
             term.descending = eat("desc"); if !term.descending { eat("asc") }
             if eat("nulls") { term.nullsFirst = eat("first"); if term.nullsFirst == false { try expect("last") } }

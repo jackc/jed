@@ -71,7 +71,7 @@ internal enum CatalogDDL {
         guard settings.targetDomain == DomainNames.main else { throw JedError("0A000", "composite types must be created in the main database") }
         let name = try CatalogDomain.name(definition.name, settings: settings)
         try CatalogSQL.reserved(name, kind: "type")
-        guard !snapshot.types.contains(name: name), TypeRules.scalar(named: name) == nil,
+        guard !snapshot.types.contains(name: name), TypeRules.scalar(named: name) == nil, HostScope.type(name) == nil,
               !GeneratedSpec.ranges.contains(where: { $0.id == name.description || $0.aliases.contains(name.description) }) else {
             throw JedError("42710", "type \(name) already exists")
         }
@@ -114,6 +114,7 @@ internal enum CatalogDDL {
         let name = try CatalogDomain.name(definition.name, settings: settings)
         var image = snapshot.catalog
         guard let index = image.enums.firstIndex(where: { $0.name == name }) else {
+            if HostScope.type(name) != nil { throw JedError("42809", "\(name) is not an enum") }
             if snapshot.types.contains(name: name) {
                 if definition.label == nil { throw JedError("0A000", "this form of ALTER TYPE is not supported") }
                 throw JedError("42809", "\(name) is not an enum")
@@ -397,7 +398,7 @@ internal enum CatalogDDL {
         if case .range = target.type { throw JedError("0A000", "range columns support only DEFAULT NULL") }
         let resolved = try AssignmentValues.resolve(expression, to: target, resolver: resolver, assignmentPosition: 0)
         switch target.type {
-        case .composite, .enumType: return .expression(try CatalogSQL.expression(expression, source: source))
+        case .composite, .enumType, .host: return .expression(try CatalogSQL.expression(expression, source: source))
         default: break
         }
         switch literal.kind {

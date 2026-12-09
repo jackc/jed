@@ -12,12 +12,32 @@ internal enum TypeRules {
         return result
     }()
     static func scalar(named name: SQLText) -> ScalarType? { scalarNames[name] }
+    /// A casts.toml row (or a hand-written semantic cast) exists between two built-ins.
+    static func hasBuiltinCast(from source: ScalarType, to target: ScalarType) -> Bool {
+        admitsCast(from: .scalar(source), to: .scalar(target), mode: .explicit)
+    }
     static func resolve(_ syntax: SQLTypeSyntax, composites: TypeNamespace) throws -> TypeDescriptor {
         var result: TypeDescriptor
         if ["timetz", "time with time zone"].contains(syntax.name.description) {
             throw JedError("0A000", "type time with time zone is not supported")
         }
         if let scalar = scalar(named: syntax.name) { result = TypeDescriptor(.scalar(scalar)) }
+        else if let host = HostScope.type(syntax.name) {
+            // Host types resolve after the built-ins and before the
+            // database's own types (host-types.md §2).
+            result = TypeDescriptor(.host(host))
+            if !syntax.modifiers.isEmpty || !syntax.intervalFields.isEmpty {
+                guard let typmod = host.typmod, syntax.intervalFields.isEmpty else {
+                    throw JedError("0A000", "a type modifier is not supported for type \(host.name)")
+                }
+                let modifiers = try syntax.modifiers.map(signedLiteral)
+                let packed = try typmod.input(modifiers)
+                guard packed >= 0 else { throw JedError("22023", "host type \(host.name): a typmod must be non-negative") }
+                result = TypeDescriptor(.host(host.forUse(typmod: packed)))
+                result.hostTypmod = packed
+            }
+            return try finishArray(result, syntax)
+        }
         else if let range = GeneratedSpec.ranges.first(where: { fact in
             ([fact.id] + fact.aliases).contains { Array($0.utf8) == syntax.name.utf8 }
         }), let element = scalarNames[SQLText(validatedUTF8: Array(range.element.utf8))] {
@@ -75,6 +95,7 @@ internal enum TypeRules {
         _ = try ValueCodec.arrayElement(element.type)
         var result = TypeDescriptor(.array(element.type))
         result.decimal = element.decimal; result.textLimit = element.textLimit; result.temporal = element.temporal
+        result.hostTypmod = element.hostTypmod
         if case .direct(let name) = element.domain { result.domain = .element(name) }
         return result
     }
@@ -135,13 +156,32 @@ internal enum TypeRules {
         }
         return nil
     }
+    static func hostInvolved(_ type: SQLType?) -> Bool {
+        switch type { case .host?: true; case .array(let element)?: hostInvolved(element); default: false }
+    }
     static func comparable(_ left: SQLType?, _ right: SQLType?) throws {
         for type in [left, right] {
             if type == .scalar(.json) || type == .scalar(.jsonpath) {
                 throw JedError("42883", "operator does not exist: \(type!.name) is not comparable")
             }
         }
+        for type in [left, right] {
+            if case .host(let host)? = type, !host.comparable {
+                throw JedError("42883", "operator does not exist: \(host.name) is not comparable")
+            }
+        }
         guard let left, let right else { return }
+        // Two types an implicit cast reconciles compare as the common type
+        // (host-types.md §5.2); the comparison converts the other side.
+        if left != right, let registry = HostScope.registry,
+           registry.implicitCast(from: left, to: right) != nil || registry.implicitCast(from: right, to: left) != nil { return }
+        if case .host(let a) = left {
+            guard case .host(let b) = right, a.name == b.name else {
+                throw JedError("42804", "cannot compare a \(a.name) value with a non-\(a.name) value")
+            }
+            return
+        }
+        if case .host(let b) = right { throw JedError("42804", "cannot compare a \(b.name) value with a non-\(b.name) value") }
         if let a = fields(left), let b = fields(right) {
             guard a.count == b.count else { throw JedError("42804", "cannot compare rows of different sizes").hinted(nil) }
             for (a, b) in zip(a, b) { try comparable(a.descriptor.type, b.descriptor.type) }
@@ -168,6 +208,7 @@ internal enum TypeRules {
         guard let left else { return right }
         guard let right else { return left }
         if left == right { return left }
+        if let hosted = try hostCommon(left, right) { return hosted }
         switch (left, right) {
         case (.scalar(let a), .scalar(let b)):
             switch scalarComparison(a, b) {
@@ -181,6 +222,30 @@ internal enum TypeRules {
         default: break
         }
         throw JedError("42804", "cannot match types \(left.name) and \(right.name)")
+    }
+    /// PostgreSQL's select_common_type over the implicit casts when a host type
+    /// is among two inputs (host-types.md §5.3); nil when none is.
+    static func hostCommon(_ left: SQLType, _ right: SQLType) throws -> SQLType? {
+        func hosted(_ type: SQLType) -> Bool {
+            switch type { case .host: true; case .array(let element): hosted(element); default: false }
+        }
+        guard hosted(left) || hosted(right) else { return nil }
+        let registry = HostScope.registry
+        func reaches(_ x: SQLType, _ y: SQLType) -> Bool {
+            if x == y { return true }
+            if case .array(let a) = x, case .array(let b) = y { return reaches(a, b) }
+            if registry?.implicitCast(from: x, to: y) != nil { return true }
+            if !hosted(x) && !hosted(y) { return (try? common(x, y)) == y }
+            return false
+        }
+        let (leftCategory, leftPreferred) = HostRegistry.category(left)
+        let (rightCategory, _) = HostRegistry.category(right)
+        guard leftCategory == rightCategory else { throw JedError("42804", "cannot match types \(left.name) and \(right.name)") }
+        var candidate = left
+        if !leftPreferred && reaches(left, right) && !reaches(right, left) { candidate = right }
+        let other = candidate == left ? right : left
+        guard reaches(other, candidate) else { throw JedError("42846", "could not convert type \(other.name) to \(candidate.name)") }
+        return candidate
     }
     /// Two array types unify by their element types under the scalar rule,
     /// each input converted element-wise; element types that do not unify are

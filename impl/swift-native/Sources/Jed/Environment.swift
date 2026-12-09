@@ -110,30 +110,100 @@ public struct HostFunction: Sendable {
     public enum Volatility: String, Sendable { case immutable, stable, volatile }
     public typealias Kernel = @Sendable ([SQLValue]) throws -> SQLValue
     public typealias BatchKernel = @Sendable ([[SQLValue]], inout [SQLValue]) throws -> Void
+    /// A lane kernel (extensibility.md §4.2.1 "Lane kernels"): fails at a row
+    /// by throwing `HostLaneError`.
+    public typealias LaneKernel = @Sendable ([HostLane], inout HostLaneOutput) throws -> Void
     public let name: SQLText
-    public let arguments: [ScalarType]
-    public let result: ScalarType
+    /// The built-in argument and result types; a host-typed slot is named in
+    /// `argumentNames`/`resultName` and resolved when registered.
+    public var arguments: [ScalarType] { argumentTypes.map { if case .scalar(let s) = $0 { s } else { .bytea } } }
+    public var result: ScalarType { if case .scalar(let s) = resultType { s } else { .bytea } }
+    internal private(set) var argumentTypes: [SQLType]
+    internal private(set) var resultType: SQLType
+    private var argumentNames: [String]?
+    private var resultName: String?
     public var cost: Int64
     public var volatility: Volatility
     public var crossCore: Bool
     public var componentID: SQLText?
     public var semanticVersion: UInt32?
     public let kernel: Kernel?
-    public let batchKernel: BatchKernel?
+    public private(set) var batchKernel: BatchKernel?
+    public let laneKernel: LaneKernel?
     public init(name: SQLText, arguments: [ScalarType], result: ScalarType, cost: Int64 = 1,
                 volatility: Volatility = .volatile, crossCore: Bool = false,
                 componentID: SQLText? = nil, semanticVersion: UInt32? = nil,
                 kernel: Kernel? = nil, batchKernel: BatchKernel? = nil) {
-        self.name = name; self.arguments = arguments; self.result = result; self.cost = cost
+        self.name = name; argumentTypes = arguments.map { .scalar($0) }; resultType = .scalar(result); self.cost = cost
         self.volatility = volatility; self.crossCore = crossCore; self.componentID = componentID
-        self.semanticVersion = semanticVersion; self.kernel = kernel; self.batchKernel = batchKernel
+        self.semanticVersion = semanticVersion; self.kernel = kernel; self.batchKernel = batchKernel; laneKernel = nil
     }
-    internal func validateResult(_ value: SQLValue) throws -> SQLValue {
-        if case .integer(let number) = value, result.integerWidth != nil, !result.admits(number) {
-            throw JedError("22003", "value out of range for type \(result.name)").withDataType(result.name)
+    /// A function whose argument and result types are named: a built-in
+    /// type's name or a registered host type's (host-types.md §2).
+    public init(name: String, argumentTypes: [String], resultType: String, cost: Int64 = 1,
+                volatility: Volatility = .volatile, crossCore: Bool = false,
+                componentID: String? = nil, semanticVersion: UInt32? = nil,
+                kernel: Kernel? = nil, batchKernel: BatchKernel? = nil, laneKernel: LaneKernel? = nil) {
+        self.name = SQLText(validatedUTF8: Array(name.utf8)); self.argumentTypes = []; self.resultType = .scalar(.bytea)
+        argumentNames = argumentTypes; resultName = resultType; self.cost = cost
+        self.volatility = volatility; self.crossCore = crossCore
+        self.componentID = componentID.map { SQLText(validatedUTF8: Array($0.utf8)) }
+        self.semanticVersion = semanticVersion; self.kernel = kernel; self.batchKernel = batchKernel; self.laneKernel = laneKernel
+    }
+    internal mutating func resolveNames(_ hosts: HostRegistry) throws {
+        guard let argumentNames, let resultName else { return }
+        func slot(_ name: String) throws -> SQLType {
+            guard let found = hosts.resolveSlot(name) else { throw JedError("42704", "type does not exist: \(name)") }
+            return found.type
         }
-        do { return try ContainerCasts.store(value, to: TypeDescriptor(.scalar(result))) }
-        catch { throw JedError("22000", "host function returned a value outside its declared type") }
+        argumentTypes = try argumentNames.map(slot); resultType = try slot(resultName)
+        self.argumentNames = nil; self.resultName = nil
+        if let laneKernel { batchKernel = try Self.laneBatch(laneKernel, name: name, arguments: argumentTypes, result: resultType) }
+    }
+
+    /// A lane kernel is a batch kernel to every rule (extensibility.md §4.2.1):
+    /// the lanes are built from the argument columns, and a failure at row i
+    /// answers the rows before it.
+    static func laneBatch(_ kernel: @escaping LaneKernel, name: SQLText, arguments: [SQLType], result: SQLType) throws -> BatchKernel {
+        func form(_ type: SQLType) throws -> HostLaneForm {
+            guard let form = HostLaneForm(type) else { throw JedError("22023", "host function \(name): a lane kernel cannot take type \(type.name)") }
+            return form
+        }
+        let forms = try arguments.map(form), output = try form(result)
+        return { columns, out in
+            let rows = columns.first?.count ?? 1
+            let lanes = try zip(forms, columns).map { try $0.lane($1) }
+            var lane = output.output(rows: rows)
+            do { try kernel(lanes, &lane) }
+            catch let failure as HostLaneError {
+                guard failure.row >= 0, failure.row < rows else { throw JedError("22000", "host lane kernel named a row outside its run") }
+                for row in 0 ..< failure.row { out.append(try output.value(lane, row: row, type: result)) }
+                throw failure.error
+            }
+            for row in 0 ..< rows {
+                do { out.append(try output.value(lane, row: row, type: result)) }
+            }
+        }
+    }
+    internal func validateResult(_ value: SQLValue) throws -> SQLValue { try Self.check(value, type: resultType) }
+    /// A host-produced value checked against its declared type (§4.2): 22000
+    /// wrong kind, 22003 out of width, a host type's class check.
+    internal static func check(_ value: SQLValue, type resultType: SQLType) throws -> SQLValue {
+        if value.isNull { return .null }
+        switch resultType {
+        case .host(let type):
+            guard case .host(let host) = value, host.type.name == type.name else {
+                throw JedError("22000", "host function returned a value outside its declared type")
+            }
+            return try type.admit(host)
+        case .scalar(let result):
+            if case .integer(let number) = value, result.integerWidth != nil, !result.admits(number) {
+                throw JedError("22003", "value out of range for type \(result.name)").withDataType(result.name)
+            }
+            do { return try ContainerCasts.store(value, to: TypeDescriptor(.scalar(result))) }
+            catch { throw JedError("22000", "host function returned a value outside its declared type") }
+        default: throw JedError("22000", "host function returned a value outside its declared type")
+        }
     }
     internal func evaluate(_ values: [SQLValue]) throws -> SQLValue {
         guard values.count == arguments.count else { throw JedError("22000", "host function argument count mismatch") }
@@ -157,11 +227,12 @@ public final class Environment: Sendable {
     internal let unicode: UnicodeDatabase
     internal let timezones: TimeZoneDatabase
     internal let functions: [HostFunction]
+    internal let hosts: HostRegistry
     public let randomSource: any RandomSource
     public let clockSource: any ClockSource
     fileprivate let keySeed: UInt64?
     fileprivate init(_ builder: EnvironmentBuilder) {
-        unicode = builder.unicode; timezones = builder.timezones; functions = builder.functions
+        unicode = builder.unicode; timezones = builder.timezones; functions = builder.functions; hosts = builder.hosts.detached()
         randomSource = builder.randomSource; clockSource = builder.clockSource; keySeed = builder.keySeed
     }
     public static func builder() -> EnvironmentBuilder { EnvironmentBuilder() }
@@ -176,8 +247,8 @@ public final class Environment: Sendable {
     }
     internal var signatures: [HostFunctionSignature] {
         functions.enumerated().map { index, function in
-            HostFunctionSignature(id: UInt64(index), name: function.name, arguments: function.arguments,
-                                  result: function.result, cost: function.cost, volatility: function.volatility.rawValue)
+            HostFunctionSignature(id: UInt64(index), name: function.name, arguments: function.argumentTypes,
+                                  result: function.resultType, cost: function.cost, volatility: function.volatility.rawValue)
         }
     }
     internal func call(_ id: UInt64, arguments: [SQLValue]) throws -> SQLValue {
@@ -190,12 +261,14 @@ public struct EnvironmentBuilder {
     fileprivate var unicode = UnicodeDatabase()
     fileprivate var timezones = TimeZoneDatabase()
     fileprivate var functions: [HostFunction] = []
+    fileprivate var hosts = HostRegistry()
     fileprivate var randomSource: any RandomSource = OSRandomSource()
     fileprivate var clockSource: any ClockSource = WallClock()
     fileprivate var keySeed: UInt64?
     public init() {}
     fileprivate init(_ environment: Environment) {
         unicode = environment.unicode; timezones = environment.timezones; functions = environment.functions
+        hosts = environment.hosts.detached()
         randomSource = environment.randomSource; clockSource = environment.clockSource; keySeed = environment.keySeed
     }
     public mutating func loadUnicodeData(_ bytes: [UInt8]) throws { try unicode.load(bytes) }
@@ -209,13 +282,75 @@ public struct EnvironmentBuilder {
     @_spi(JedTooling) public mutating func useInsecureKeyEntropy(seed: UInt64) { keySeed = seed }
     public mutating func useOSKeyEntropy() { keySeed = nil }
     public mutating func register(_ function: HostFunction) throws {
+        var function = function
+        try function.resolveNames(hosts)
         guard function.cost >= 0, (function.kernel == nil) != (function.batchKernel == nil) else {
             throw JedError("22023", "host function requires a nonnegative cost and exactly one kernel")
         }
-        guard !functions.contains(where: { $0.name == function.name && $0.arguments == function.arguments }) else {
+        guard !hosts.aggregates.contains(where: { $0.name == function.name.description }) else {
+            throw JedError("42723", "function \(function.name) already exists as a host aggregate")
+        }
+        guard !functions.contains(where: { $0.name == function.name && $0.argumentTypes == function.argumentTypes }) else {
             throw JedError("42723", "host function signature already exists")
         }
         functions.append(function)
+    }
+    /// Registers a host type (host-types.md §2) and returns its reference.
+    @discardableResult public mutating func register(_ type: HostType) throws -> HostTypeReference {
+        try hosts.register(type)
+    }
+    public func hostType(named name: String) -> HostTypeReference? { hosts.type(named: name) }
+    /// Registers a cast backed by a registered one-argument function (host-types.md §5.2).
+    public mutating func registerCast(source: String, target: String, function: String, context: HostCastContext) throws {
+        try hosts.registerCast(source: source.lowercased(), target: target.lowercased(), function: function, context: context, functions: functions)
+    }
+    /// Binds a binary symbol to a registered two-argument function (host-types.md §6).
+    public mutating func registerOperator(symbol: String, function: String, left: String, right: String) throws {
+        try hosts.registerOperator(symbol: symbol, function: function, left: left.lowercased(), right: right.lowercased(), functions: functions)
+    }
+    /// Registers a type's default GiST operator class (host-types.md §7).
+    /// A host aggregate (extensibility.md §4.2.3).
+    public mutating func registerAggregate(_ aggregate: HostAggregate) throws {
+        var aggregate = aggregate
+        func slot(_ name: String) throws -> SQLType {
+            guard let found = hosts.resolveSlot(name) else { throw JedError("42704", "type does not exist: \(name)") }
+            return found.type
+        }
+        aggregate.argumentTypes = try aggregate.argumentNames.map(slot)
+        aggregate.stateType = try slot(aggregate.stateName)
+        aggregate.resultType = try slot(aggregate.resultName)
+        guard aggregate.cost >= 0, !aggregate.argumentTypes.isEmpty else { throw JedError("22023", "host aggregate \(aggregate.name): invalid declaration") }
+        if aggregate.laneStep != nil {
+            for type in aggregate.argumentTypes where HostLaneForm(type) == nil {
+                throw JedError("22023", "host aggregate \(aggregate.name): a lane step cannot take type \(type.name)")
+            }
+        }
+        if aggregate.final == nil, aggregate.stateType != aggregate.resultType {
+            throw JedError("22023", "host aggregate \(aggregate.name): without a final function the state type must be the result type")
+        }
+        if aggregate.initial == nil, aggregate.argumentTypes[0] != aggregate.stateType {
+            throw JedError("22023", "host aggregate \(aggregate.name): without an initial state the first argument must be of the state type")
+        }
+        if let initial = aggregate.initial {
+            guard !initial.isNull, let checked = try? HostFunction.check(initial, type: aggregate.stateType) else {
+                throw JedError("22023", "host aggregate \(aggregate.name): the initial state is not a value of its state type")
+            }
+            aggregate.initial = checked
+        }
+        let names = aggregate.argumentTypes.map(\.name)
+        if hosts.aggregates.contains(where: { $0.name == aggregate.name && $0.argumentTypes.map(\.name) == names })
+            || functions.contains(where: { $0.name.description == aggregate.name })
+            || (GeneratedSpec.functions.contains { $0.name == aggregate.name && $0.kind != "aggregate" }
+                && !GeneratedSpec.functions.contains { $0.name == aggregate.name && $0.kind == "aggregate" }) {
+            throw JedError("42723", "function \(aggregate.name) already exists with the same argument types")
+        }
+        hosts.aggregates.append(aggregate)
+    }
+    public mutating func registerGistOpclass(type: String, _ opclass: HostGistOpclass) throws {
+        let operators = hosts.operators
+        try hosts.registerGist(type.lowercased(), opclass) { symbol, left, right in
+            operators.contains { $0.symbol == symbol && $0.left.type == left.type && $0.right.type == right.type }
+        }
     }
     public func build() -> Environment { Environment(self) }
 }

@@ -18,6 +18,12 @@ internal enum ContainerText {
             return try ScalarCasts.input(text, to: descriptor, explicit: explicit, context: context)
         case .enumType(let type):
             return try type.input(text)
+        case .host(let type):
+            let parsed = try type.parse(text)
+            if explicit, let typmod = descriptor.hostTypmod, case .host(let host) = parsed {
+                return try type.applyTypmod(host, typmod: typmod, explicit: true)
+            }
+            return parsed
         case .array(let element):
             _ = try ValueCodec.arrayElement(element)
             var parser = ArrayInput(bytes: text.utf8)
@@ -54,7 +60,7 @@ internal enum ContainerText {
     static func elementDescriptor(_ array: TypeDescriptor, element: SQLType) -> TypeDescriptor {
         var result = TypeDescriptor(element)
         result.decimal = array.decimal; result.textLimit = array.textLimit
-        result.temporal = array.temporal; result.collation = array.collation
+        result.temporal = array.temporal; result.collation = array.collation; result.hostTypmod = array.hostTypmod
         return result
     }
 
@@ -62,6 +68,7 @@ internal enum ContainerText {
                        context: ScalarCasts.Context = .init(), growth: Bool = false) throws -> SQLText {
         if case .scalar = type.type { return try ScalarCasts.render(value, context: context, growth: growth) }
         if case .enumType = type.type { return try ScalarCasts.render(value, context: context) }
+        if case .host = type.type { return try ScalarCasts.render(value, context: context) }
         let result = try renderContainer(value, type: type, context: context, depth: 0)
         if growth && !value.isNull { context.meter?.charge(Int64(result.utf8.count)); try context.meter?.guardCost() }
         return result
@@ -93,6 +100,7 @@ internal enum ContainerText {
         }
         switch (value, type.type) {
         case (.enumValue(let value), .enumType): return value.label
+        case (.host(let value), .host): return SQLText(validatedUTF8: Array(value.text.utf8))
         case (.array(let array), .array(let element)):
             if array.elements.isEmpty { return SQLText(validatedUTF8: [123, 125]) }
             let elementType = elementDescriptor(type, element: element)

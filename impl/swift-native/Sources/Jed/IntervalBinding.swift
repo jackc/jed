@@ -36,6 +36,40 @@ extension IntervalPlan {
         }
         return value
     }
+    /// A probe from another use, encoded into the indexed use's class
+    /// (layout-classes.md §13.7 7i item 6): `nil` matches nothing, `.skip`
+    /// drops the bound, otherwise the (possibly moved) value and operation.
+    enum UseProbe { case none, skip, probe(SQLValue, String) }
+    static func useProbe(_ value: SQLValue, operation: String, type: TypeDescriptor) -> UseProbe {
+        guard case .host(let use) = type.type, case .host(let host) = value else { return .probe(value, operation) }
+        switch (use.layoutClass, host.payload) {
+        case (.bytes(let width), .bytes(let body)) where body.count != width:
+            let lower = operation == ">" || operation == ">="
+            switch operation {
+            case "=": return .none
+            case ">", ">=", "<", "<=":
+                let moved: [UInt8], inclusive: Bool
+                if body.count < width {
+                    moved = body + Array(repeating: 0, count: width - body.count); inclusive = lower
+                } else {
+                    moved = Array(body.prefix(width)); inclusive = !lower
+                }
+                let op = lower ? (inclusive ? ">=" : ">") : (inclusive ? "<=" : "<")
+                return .probe(.host(SQLHostValue(type: host.type, payload: .bytes(moved))), op)
+            default: return .probe(value, operation)
+            }
+        case (let layout, .integer(let number)):
+            guard let range = layout.integerRange, !range.contains(number) else { return .probe(value, operation) }
+            let below = number < range.lowerBound
+            switch operation {
+            case "=": return .none
+            case ">", ">=": return below ? .skip : .none
+            case "<", "<=": return below ? .none : .skip
+            default: return .probe(value, operation)
+            }
+        default: return .probe(value, operation)
+        }
+    }
     private func encode(_ value: SQLValue, member: Member, context: ExpressionContext) throws -> Encoded {
         if value.isNull { return .absent }
         if case .integer(let number) = value, case .scalar(let scalar) = member.type.type,
@@ -62,19 +96,25 @@ extension IntervalPlan {
         var result: ScanInterval? = interval
         for term in terms {
             guard let current = result else { return nil }
-            let value = try Self.read(term.source, context: context)
+            var value = try Self.read(term.source, context: context)
+            var termOperation = term.operation
+            switch Self.useProbe(value, operation: term.operation, type: member.type) {
+            case .none: return nil
+            case .skip: continue
+            case .probe(let moved, let op): value = moved; termOperation = op
+            }
             let encoded = try encode(value, member: member, context: context)
             let bound: ScanInterval
             switch encoded {
             case .absent: return nil
             case .below:
-                if ["=", "<", "<="].contains(term.operation) { return nil }; continue
+                if ["=", "<", "<="].contains(termOperation) { return nil }; continue
             case .above:
-                if ["=", ">", ">="].contains(term.operation) { return nil }; continue
+                if ["=", ">", ">="].contains(termOperation) { return nil }; continue
             case .unmapped:
-                if term.operation == "=" { return nil }; continue
+                if termOperation == "=" { return nil }; continue
             case .key(let key):
-                let operation = index != nil && member.options & 1 != 0 ? Self.reversed(term.operation) : term.operation
+                let operation = index != nil && member.options & 1 != 0 ? Self.reversed(termOperation) : termOperation
                 switch operation {
                 case "=": bound = ScanInterval(lower: TreeBound(key), upper: TreeBound(key))
                 case ">", ">=": bound = ScanInterval(lower: TreeBound(key, inclusive: operation == ">="), upper: nil)
@@ -104,6 +144,7 @@ extension IntervalPlan {
             if let source = part.array, let values = try values(source, context: context) {
                 for value in values {
                     guard let value = Self.pointValue(value, type: member.type),
+                          case .probe = Self.useProbe(value, operation: "=", type: member.type),
                           case .key(let key) = try encode(value, member: member, context: context),
                           let point = Self.intersection(base, ScanInterval(lower: TreeBound(key), upper: TreeBound(key))) else { continue }
                     intervals.append(point)

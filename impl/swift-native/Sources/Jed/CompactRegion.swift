@@ -8,6 +8,15 @@ internal enum CompactRegion {
         (0..<width).map { UInt8(truncatingIfNeeded: value >> ((width - $0 - 1) * 8)) }
     }
     static func arrayWidth(_ type: SQLType) -> Int? {
+        // An integer-class host element packs as the integer of its width.
+        if case .array(.host(let host)) = type {
+            switch host.layoutClass {
+            case .int16: return 2
+            case .int32: return 4
+            case .int64: return 8
+            default: return nil
+            }
+        }
         guard case .array(.scalar(let element)) = type else { return nil }
         // Kind 4 serves every int-be-signflip element body (format v68).
         switch element {
@@ -17,7 +26,10 @@ internal enum CompactRegion {
         }
     }
     /// Layout class `bool` (format v72 kind 7).
-    static func isBoolClass(_ type: TypeDescriptor) -> Bool { type.type == .scalar(.boolean) }
+    static func isBoolClass(_ type: TypeDescriptor) -> Bool {
+        if case .host(let host) = type.type { return host.layoutClass == .bool }
+        return type.type == .scalar(.boolean)
+    }
     static func arrayBodies(_ cell: StoredCell, width: Int) -> [UInt64]? {
         guard let bytes = cell.bytes else { return [] }
         var reader = ByteReader(bytes)

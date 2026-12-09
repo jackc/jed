@@ -332,6 +332,8 @@ internal enum MutationExecutor {
                        [.uuid, .bytea, .date, .timestamp, .timestamptz, .interval, .time, .json, .jsonb].contains(type) {
                         inputLiterals.insert(ordinal); continue
                     }
+                    // A host type reads a bare string by its input, as a preloaded one does.
+                    if case .host = target.type, stringLiterals.contains(ordinal) { inputLiterals.insert(ordinal); continue }
                     if case .record = projected.type?.type, case .composite = target.type {
                         throw JedError("42846", "cannot cast type record to \(target.type.name)")
                     }
@@ -345,7 +347,7 @@ internal enum MutationExecutor {
                 guard case .constant(.text(let text)) = projected.node else { continue }
                 var input = baseContext.scalar
                 input.statementMicros = nil; input.statementClock = nil
-                do { _ = try ScalarCasts.input(text, to: relation.types[destinations[ordinal]], explicit: false, context: input) }
+                do { _ = try ContainerText.input(text, to: relation.types[destinations[ordinal]], explicit: false, context: input) }
                 catch let error as JedError where error.code.hasPrefix("22") { throw error.at(projected.location) }
             }
         }
@@ -478,7 +480,7 @@ internal enum MutationExecutor {
                     // spelling is eligible for the target's input function.
                     var input = context.scalar
                     input.statementMicros = nil; input.statementClock = nil
-                    value = try ScalarCasts.input(text, to: relation.types[column], explicit: false, context: input)
+                    value = try ContainerText.input(text, to: relation.types[column], explicit: false, context: input)
                 }
                 values[column] = value
             }

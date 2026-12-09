@@ -120,6 +120,7 @@ internal enum ConflictArbiter {
         case .range: return "range_ops"
         case .composite, .record: return "record_ops"
         case .enumType: return "enum_ops"
+        case .host(let type): return type.name + "_ops"
         }
     }
     func key(_ values: [SQLValue], relation: MutationExecutor.Relation, indexes: [StoredIndexPlan],

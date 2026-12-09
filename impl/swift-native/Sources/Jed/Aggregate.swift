@@ -3,9 +3,12 @@
 /// function name on every pack and restore.
 internal enum AggregateStateShape {
     case count, pairs, floatMoments, exactMoments, floatSum, average, integerSum, exactSum, current
+    /// A host aggregate's `[state or NULL, started]` (extensibility.md §4.2.3).
+    case host
     var width: Int {
         switch self {
         case .count, .current: 1
+        case .host: 2
         case .pairs: 6
         case .floatMoments, .exactMoments: 3
         case .floatSum: 5
@@ -70,6 +73,53 @@ internal struct AggregatePlan {
             kernel: AggregateKernel.resolve(name: name, result: resultType.type, ordered: !withinGroup.isEmpty),
             stateShape: AggregateStateShape(name: name, result: resultType.type))
     }
+    private init(host: HostAggregate) {
+        let metadata = FunctionSpecFact(category: "host", name: host.name, kind: "aggregate", metadata: [
+            "cost": .integer(host.cost), "order_dependent": .boolean(host.orderDependent)])
+        storage = Storage(metadata: metadata, name: host.name, inputTypes: host.argumentTypes.map { TypeDescriptor($0) },
+            directTypes: [], withinGroup: [], resultType: TypeDescriptor(host.resultType), star: false,
+            kernel: .host(host), stateShape: .host)
+    }
+    var host: HostAggregate? { if case .host(let host) = kernel { return host }; return nil }
+
+    /// A host aggregate of `name` over the argument types (§4.2.3 resolution:
+    /// an exact match, then unknown arguments), after the built-ins.
+    static func resolveHost(name: String, inputTypes: [TypeDescriptor?]) -> Self? {
+        guard let registry = HostScope.registry else { return nil }
+        let candidates = registry.aggregates.filter { $0.name == name && $0.argumentTypes.count == inputTypes.count }
+        if let exact = candidates.first(where: { zip($0.argumentTypes, inputTypes).allSatisfy { $0 == $1?.type } }) {
+            return Self(host: exact)
+        }
+        let loose = candidates.filter { zip($0.argumentTypes, inputTypes).allSatisfy { $1 == nil || $0 == $1?.type } }
+        return loose.count == 1 ? Self(host: loose[0]) : nil
+    }
+    /// The coercion pass over host aggregates: unknown arguments adopt the
+    /// slot, others coerce by the built-in numeric rule or an implicit cast.
+    static func coerceHost(name: String, arguments: [ResolvedExpression], syntax: [SQLExpression],
+                           resolve: @escaping (SQLExpression, TypeDescriptor?) throws -> ResolvedExpression) throws -> (Self, [ResolvedExpression])? {
+        guard let registry = HostScope.registry else { return nil }
+        let candidates = registry.aggregates.filter { aggregate in
+            aggregate.name == name && aggregate.argumentTypes.count == arguments.count
+                && zip(aggregate.argumentTypes, zip(arguments, syntax)).allSatisfy { slot, pair in
+                    let (argument, source) = pair
+                    if HostCoercion.unknown(source, target: slot) { return true }
+                    guard let type = argument.type?.type else { return true }
+                    if type == slot { return true }
+                    if case .scalar(let a) = type, case .scalar(let b) = slot,
+                       TypeRules.argumentCoercion(from: a, to: b, literal: FunctionResolver.numericLiteral(source)) != nil { return true }
+                    return registry.implicitCast(from: type, to: slot) != nil
+                }
+        }
+        guard candidates.count == 1 else { return nil }
+        let chosen = candidates[0]
+        let converted = try zip(chosen.argumentTypes, zip(arguments, syntax)).map { slot, pair in
+            try HostCoercion.convert(pair.0, syntax: pair.1, to: TypeDescriptor(slot), resolve: resolve)
+        }
+        return (Self(host: chosen), converted)
+    }
+    static func isHostAggregate(_ name: String) -> Bool {
+        HostScope.registry?.aggregates.contains { $0.name == name } ?? false
+    }
 
     static func resolve(name: String, inputTypes: [TypeDescriptor], star: Bool = false,
                         withinGroup: [AggregateOrder] = [], directTypes: [TypeDescriptor] = []) throws -> Self {
@@ -120,7 +170,10 @@ internal struct AggregatePlan {
             if FunctionResolver.text(row.metadata, "arg") == "star" { return star && inputTypes.isEmpty }
             let families = FunctionResolver.strings(row.metadata, "arg_families")
             return !star && families.count == inputTypes.count && zip(families, inputTypes).allSatisfy { accepts($0, $1.type) }
-        }) else { throw JedError("42883", "aggregate does not exist: \(name)") }
+        }) else {
+            if let host = resolveHost(name: name, inputTypes: inputTypes) { return host }
+            throw JedError("42883", "aggregate does not exist: \(name)")
+        }
         if name == "min" || name == "max" { try TypeRules.comparable(inputTypes[0].type, inputTypes[0].type) }
         let result: TypeDescriptor
         switch FunctionResolver.text(metadata.metadata, "result") {
@@ -148,6 +201,8 @@ internal struct AggregatePlan {
         }
     }
     static func hypotheticalCompatible(_ argument: SQLType, _ key: SQLType) -> Bool {
+        // A comparable host type compares with itself (host-types.md §2.3).
+        if case .host(let host) = key { return argument == key && host.comparable }
         guard case .scalar(let a) = argument, case .scalar(let b) = key else { return false }
         if a.integerWidth != nil && b.integerWidth != nil { return true }
         if [ScalarType.f32, .f64].contains(a) && [ScalarType.f32, .f64].contains(b) { return true }
@@ -174,6 +229,7 @@ internal enum AggregateKernel {
     case exactMoments, floatMoments
     case extreme(minimum: Bool), boolean(or: Bool), bit(Bit)
     case collection, orderedSet, unsupported
+    case host(HostAggregate)
 
     static func resolve(name: String, result: SQLType, ordered: Bool) -> Self {
         if ordered { return .orderedSet }
@@ -221,6 +277,10 @@ internal final class AggregateState {
                 meter.charge(saturatingAdd(Int64(x.scalarCount), Int64(y.scalarCount)))
             } else { meter.charge(Int64(max(0, min(x.scalarCount, y.scalarCount) - 1))) }
             try meter.guardCost()
+        case (.host(let a), .host(let b)):
+            if let x = a.body, let y = b.body, case .varbytes = a.type.registeredClass {
+                meter.charge(Int64(max(0, min(x.count, y.count) - 1))); try meter.guardCost()
+            }
         case (.bytea(let x), .bytea(let y)):
             meter.charge(Int64(max(0, min(x.count, y.count) - 1))); try meter.guardCost()
         default: break
@@ -237,6 +297,8 @@ internal final class AggregateState {
     private var sum = SQLDecimal(0)
     private var squares = SQLDecimal(0)
     private var current: SQLValue = .null
+    /// A host aggregate's state has been set (an initial state, or the first row).
+    private var started = false
     private var float = AggregateFloatSum()
     private var moments = AggregateFloatMoments()
     private var collection: AggregateCollection?
@@ -246,6 +308,7 @@ internal final class AggregateState {
         self.plan = plan; meter = context.meter; collatedKey = context.collatedKey
         shape = plan.stateShape
         kernel = plan.kernel; inputWidth = plan.inputTypes.count
+        if case .host(let host) = kernel, let initial = host.initial { current = initial; started = true }
         if case .collection = kernel { collection = AggregateCollection(plan: plan, context: context, measured: !bounded) }
         if case .orderedSet = kernel { orderedSet = AggregateOrderedSet(plan: plan, context: context, measured: !bounded) }
     }
@@ -308,6 +371,7 @@ internal final class AggregateState {
         case .integerSum: return [.integer(integer), .boolean(count > 0)]
         case .exactSum: return [.decimal(sum), .boolean(count > 0)]
         case .current: return [current]
+        case .host: return [current, .boolean(started)]
         }
     }
     func restore(_ values: [SQLValue]) throws {
@@ -343,6 +407,7 @@ internal final class AggregateState {
         case .integerSum: self.integer = try integer(0); count = try boolean(1) ? 1 : 0
         case .exactSum: sum = try decimal(0); count = try boolean(1) ? 1 : 0
         case .current: current = values[0]
+        case .host: current = values[0]; started = try boolean(1)
         }
     }
     func drainRetained(_ visit: ([SQLValue]) throws -> Void) rethrows {
@@ -364,6 +429,7 @@ internal final class AggregateState {
     func fold(_ values: [SQLValue]) throws {
         try checkFold(width: values.count)
         switch kernel {
+        case .host(let host): try foldHost(host, values)
         case .orderedSet: try orderedSet!.fold(values)
         case .collection: try collection!.fold(values)
         case .countStar: try increment()
@@ -382,6 +448,7 @@ internal final class AggregateState {
     func foldScalar(_ value: SQLValue) throws {
         try checkFold(width: 1)
         switch kernel {
+        case .host(let host): try foldHost(host, [value])
         case .orderedSet: try orderedSet!.fold([value])
         case .collection: try collection!.fold([value])
         default: try foldValue(value)
@@ -399,6 +466,18 @@ internal final class AggregateState {
         try checkFold(width: 0)
         guard case .countStar = kernel else { throw JedError("XX000", "aggregate is missing its argument") }
         try increment()
+    }
+
+    /// PostgreSQL's strict transition (extensibility.md §4.2.3): a NULL
+    /// argument skips the row; with no state yet the first value is adopted
+    /// uncharged; a NULL state stays NULL; otherwise the declared cost is
+    /// charged, with a guard, before the step, whose state is checked.
+    private func foldHost(_ host: HostAggregate, _ values: [SQLValue]) throws {
+        if values.contains(where: \.isNull) { return }
+        if !started { started = true; current = values[0]; return }
+        if current.isNull { return }
+        meter.charge(host.cost); try meter.guardCost()
+        current = try HostFunction.check(try host.call(current, values), type: host.stateType)
     }
 
     /// All scalar entry forms share these transitions and their existing
@@ -469,6 +548,11 @@ internal final class AggregateState {
         if let orderedSet { return try orderedSet.finish(direct: direct) }
         guard direct.isEmpty else { throw JedError("XX000", "ordinary aggregate has direct arguments") }
         if let collection { return try collection.finish() }
+        if case .host(let host) = kernel {
+            if current.isNull { return .null }
+            guard let final = host.final else { return current }
+            return try HostFunction.check(try final(current), type: host.resultType)
+        }
         let name = plan.name
         if AggregateStatistics.pairs.contains(name) { return moments.finishPair(name) }
         if AggregateStatistics.moments.contains(name) {

@@ -35,8 +35,16 @@ internal enum ExplainExpression {
             case .currentDate: pieces = [.text("current_date")]
             case .dateInput(let text): pieces = [.text("cast(\(quote(text.description)) as date)")]
             case .cast(let source, let target, _):
-                pieces = [.text("cast("), .node(source), .text(" as \(SystemRelationPlan.typeText(target)))")]
-            case .convert(let source, _): pieces = [.node(source)]
+                // A built-in target renders by its name alone; a host typmod is
+                // part of the name it is spelled with (host-types.md §2.5).
+                var named = target; named.decimal = nil; named.textLimit = nil; named.temporal = nil
+                pieces = [.text("cast("), .node(source), .text(" as \(SystemRelationPlan.typeText(named)))")]
+            case .convert(let source, let target):
+                // An element-wise unifying host cast renders as array_cast (host-types.md §5.2).
+                if case .array(let from)? = source.type?.type, case .array(let to) = target.type, from != to,
+                   TypeRules.hostInvolved(from) || TypeRules.hostInvolved(to) {
+                    pieces = [.text("array_cast("), .node(source), .text(")")]
+                } else { pieces = [.node(source)] }
             case .domainCheck(let source, _):
                 if case .cast = source.node { pieces = [.node(source)] }
                 else { pieces = [.text("cast("), .node(source), .text(" as \(SystemRelationPlan.typeText(expression.type ?? TypeDescriptor(.scalar(.text)))))")] }
@@ -73,7 +81,10 @@ internal enum ExplainExpression {
                 }
                 pieces = result
             case .quantified(let op, let all, let a, let b, _):
-                pieces = [.text("("), .node(a), .text(" \(op) \(all ? "all" : "any")("), .node(b), .text("))")]
+                pieces = [.node(a), .text(" \(op) \(all ? "all" : "any")("), .node(b), .text(")")]
+            case .call(let call) where call.hostID != nil:
+                // A host call (operator included) renders as its label's call (extensibility.md §5.1).
+                pieces = list(call.arguments, start: call.name + "(", end: ")")
             case .call(let call):
                 if call.arguments.count == 2, case .array = call.arguments[0].type?.type,
                    let name = ["@>": "contains", "<@": "contained_by", "&&": "overlaps"][call.name] {

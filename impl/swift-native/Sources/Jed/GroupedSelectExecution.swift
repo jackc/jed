@@ -564,6 +564,16 @@ internal enum ValueEqualityKey {
             }
         case .jsonb(let value): writer.u8(16); try json(value, to: &writer)
         case .enumValue(let value): writer.u8(17); bytes(value.sortKey, to: &writer)
+        case .host(let value):
+            guard value.type.comparable else {
+                throw JedError("42883", "could not identify an equality operator for type \(value.type.name)")
+            }
+            writer.u8(21)
+            switch value.payload {
+            case .bytes: bytes(value.orderBytes!, to: &writer)
+            case .integer(let v): writer.u64(UInt64(bitPattern: v))
+            case .boolean(let v): writer.u8(v ? 1 : 0)
+            }
         case .json, .jsonpath: throw JedError("42883", "type has no equality operator")
         }
     }

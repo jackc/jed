@@ -89,6 +89,7 @@ internal enum CatalogSQL {
                 guard case .scalar(let scalar) = element else { throw JedError("0A000", "unsupported range element type") }
                 return .range(scalar)
             case .enumType(let type): return .enumType(type.name)
+            case .host(let type): return .host(type)
             case .record: throw JedError("42P16", "anonymous record is not a stored type")
             }
         }
@@ -99,7 +100,7 @@ internal enum CatalogSQL {
         case nil: break
         }
         var result = CatalogTypeUse(stored)
-        result.decimal = descriptor.decimal; result.textLimit = descriptor.textLimit
+        result.decimal = descriptor.decimal; result.textLimit = descriptor.textLimit; result.hostTypmod = descriptor.hostTypmod
         result.temporal = descriptor.temporal; result.collation = descriptor.collation
         return result
     }
@@ -128,7 +129,8 @@ internal enum CatalogExpressionPolicy {
                 if call.over != nil || call.overName != nil {
                     throw JedError("42P20", isDefault ? "window functions are not allowed in DEFAULT expressions" : "window functions are not allowed in check constraints")
                 }
-                if GeneratedSpec.functions.contains(where: { $0.name == call.name.description && $0.kind == "aggregate" }) {
+                if GeneratedSpec.functions.contains(where: { $0.name == call.name.description && $0.kind == "aggregate" })
+                    || AggregatePlan.isHostAggregate(call.name.description) {
                     throw JedError("42803", isDefault ? "aggregate functions are not allowed in DEFAULT expressions" : "aggregate functions are not allowed in check constraints")
                 }
             default: break

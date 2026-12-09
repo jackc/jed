@@ -117,9 +117,15 @@ internal struct OrderedIndexBound {
             for term in terms[ordinal] {
                 let input = try value(term.source)
                 if input.isNull { return .empty }
-                guard let input = IntervalPlan.pointValue(input, type: type) else {
+                guard var input = IntervalPlan.pointValue(input, type: type) else {
                     if term.operation == "=" { return .empty }
                     continue
+                }
+                var termOperation = term.operation
+                switch IntervalPlan.useProbe(input, operation: term.operation, type: type) {
+                case .none: return .empty
+                case .skip: continue
+                case .probe(let moved, let op): input = moved; termOperation = op
                 }
                 let encoded: [UInt8]
                 do {
@@ -130,11 +136,11 @@ internal struct OrderedIndexBound {
                     // An unmapped probe cannot match a stored collated key.
                     // A range remains a sound superset; its residual owns any
                     // comparison failure on a row actually visited.
-                    if term.operation == "=" { return .empty }
+                    if termOperation == "=" { return .empty }
                     continue
                 }
                 let endpoint = prefix + encoded
-                let operation = descending ? Self.reversed(term.operation) : term.operation
+                let operation = descending ? Self.reversed(termOperation) : termOperation
                 switch operation {
                 case "=":
                     if let equality, equality != encoded { return .empty }

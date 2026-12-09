@@ -43,7 +43,7 @@ struct SQLCorpusFile {
         "max_storage_bytes", "max_temp_storage_bytes", "work_mem", "default_privileges", "grant", "revoke",
         "allow_ddl", "allow_temp_ddl",
     ]
-    static let fileDirectives: Set<String> = ["requires", "load-collation", "load-timezone", "fixture", "skip", "format", "attach"]
+    static let fileDirectives: Set<String> = ["requires", "load-collation", "load-timezone", "fixture", "skip", "format", "attach", "load-extension"]
     static let actions: Set<String> = ["upgrade-collations"]
 
     func skips(_ mode: String) -> Bool {
@@ -195,6 +195,12 @@ final class SQLCorpusRunner {
         for directive in file.environment {
             switch directive.name {
             case "load-collation", "load-timezone", "attach", "fixture": break
+            case "load-extension":
+                switch directive.value.trimmingCharacters(in: .whitespaces) {
+                case "inet": try JedInetExtension.register(&builder)
+                case "layouts": try JedLayoutsExtension.register(&builder)
+                default: throw SQLCorpusError("line \(directive.line): unknown extension \(directive.value)")
+                }
             case "skip":
                 guard let name = directive.value.split(whereSeparator: \.isWhitespace).first,
                       ["memory", "disk", "encrypted"].contains(String(name)) else {

@@ -97,7 +97,7 @@ internal struct AggregateQueryPlan {
         .union(["json_object_agg", "jsonb_object_agg", "json_object_agg_unique", "jsonb_object_agg_unique",
                 "mode", "percentile_disc", "percentile_cont", "grouping"])
     static func isAggregate(_ call: SQLCall) -> Bool {
-        names.contains(call.name.description) || (!call.withinGroup.isEmpty && ["rank", "dense_rank", "percent_rank", "cume_dist"].contains(call.name.description))
+        names.contains(call.name.description) || AggregatePlan.isHostAggregate(call.name.description) || (!call.withinGroup.isEmpty && ["rank", "dense_rank", "percent_rank", "cume_dist"].contains(call.name.description))
     }
     static func containsAggregate(_ expression: SQLExpression) -> Bool {
         var work = [expression]
@@ -324,7 +324,14 @@ internal struct AggregateQueryPlan {
             if ["min", "max"].contains(call.name.description), !arguments.isEmpty {
                 types[0].collation = try ExpressionCollation.derive(arguments[0]).comparisonName()
             }
-            let plan = try AggregatePlan.resolve(name: call.name.description, inputTypes: types, star: call.star)
+            let plan: AggregatePlan
+            do { plan = try AggregatePlan.resolve(name: call.name.description, inputTypes: types, star: call.star) }
+            catch let error as JedError where error.code == "42883" && !call.star {
+                // A host aggregate's coercion pass (extensibility.md §4.2.3).
+                guard let (hosted, converted) = try AggregatePlan.coerceHost(name: call.name.description,
+                        arguments: arguments, syntax: call.arguments.map(\.value), resolve: { try resolver.resolve($0, expected: $1) }) else { throw error }
+                plan = hosted; arguments = converted
+            }
             let order = try call.orderBy.map { term -> ResolvedOrderTerm in
                 let expression = try resolver.resolve(term.expression)
                 if call.distinct, !arguments.contains(where: { ExpressionIdentity.same($0, expression) }) {

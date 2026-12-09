@@ -131,6 +131,9 @@ extension Database {
     }
 
     public static func open(_ path: String, options: OpenOptions = OpenOptions()) throws -> Database {
+        try HostScope.with(options.environment) { try openScoped(path, options: options) }
+    }
+    private static func openScoped(_ path: String, options: OpenOptions) throws -> Database {
         #if os(Linux) || canImport(Darwin)
         #if os(Linux)
         if options.locking == .automatic {
@@ -144,6 +147,9 @@ extension Database {
     }
 
     public static func deserialize(_ bytes: [UInt8], options: DeserializeOptions = DeserializeOptions()) throws -> Database {
+        try HostScope.with(options.environment) { try deserializeScoped(bytes, options: options) }
+    }
+    private static func deserializeScoped(_ bytes: [UInt8], options: DeserializeOptions) throws -> Database {
         let store = MemoryBlockStore(), catalogID = allocateCatalogID()
         try store.write(at: 0, bytes: bytes)
         let storage = try StorageDomain.open(store: store, kind: .memory, catalogID: catalogID,

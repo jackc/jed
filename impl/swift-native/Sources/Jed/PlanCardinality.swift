@@ -280,6 +280,8 @@ internal struct PlanCardinality {
     }
     /// The column types with the numeric distance §6.2 interpolates over.
     private static func interpolates(_ type: TypeDescriptor) -> Bool {
+        // An integer class interpolates as its built-in (host-types.md §4).
+        if case .host(let host) = type.type { return host.registeredClass.integerRange != nil }
         guard case .scalar(let scalar) = type.type else { return false }
         return [.i16, .i32, .i64, .date, .timestamp, .timestamptz, .time, .decimal].contains(scalar)
     }
@@ -306,6 +308,7 @@ internal struct PlanCardinality {
             switch value {
             case .integer(let number), .timestamp(let number), .timestamptz(let number), .time(let number): number
             case .date(let days): Int64(days)
+            case .host(let host): { if case .integer(let number) = host.payload { number } else { nil } }()
             default: nil
             }
         }

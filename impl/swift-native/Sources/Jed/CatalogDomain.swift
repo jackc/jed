@@ -48,6 +48,10 @@ internal enum CatalogDomain {
         for type in types where main.types.domains[type.name] != nil && !snapshot.types.contains(name: type.name) {
             throw JedError("0A000", "domain columns are not supported on an attached table")
         }
+        // Composite and enum types are main-catalog objects too (layout-classes.md §13.8 item 8).
+        for type in types where main.types.contains(name: type.name) && !snapshot.types.contains(name: type.name) {
+            throw JedError("0A000", "composite and enum columns are not supported on an attached table")
+        }
     }
     static func validateTable(_ table: CatalogTable, sequences: [CatalogSequence] = [],
                               settings: SessionSettings, types: TypeNamespace) throws {

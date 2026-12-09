@@ -50,6 +50,8 @@ internal final class StatementServices {
         context.functions.unicode = environment.unicode
         context.functions.timezones = environment.timezones
         context.functions.hostCall = { try environment.call($0, arguments: $1) }
+        context.scalar.hosts = environment.hosts
+        context.scalar.hostCall = { try environment.call($0, arguments: $1) }
         context.functions.hostFunctions = environment.functions
         context.functions.stateCall = { name, values in
             switch name {

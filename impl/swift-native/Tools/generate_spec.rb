@@ -250,6 +250,7 @@ module SwiftSpecGenerator
       end
     end
     text << "    static let functions: [FunctionSpecFact] = [#{groups.each_index.map { |i| "functionGroup#{i}" }.join(', ')}].flatMap { $0 }\n"
+    text << "    static let overloadableOperators: [String] = #{strings(catalog.fetch('overloadable_operators'))}\n"
     text << array("ranges", "RangeSpecFact", ranges) do |row|
       ".init(id: #{swift_string(row.fetch('id'))}, element: #{swift_string(row.fetch('element'))}, aliases: #{strings(row.fetch('aliases'))}, discrete: #{row.fetch('discrete')})"
     end

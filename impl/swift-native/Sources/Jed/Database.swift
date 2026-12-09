@@ -86,7 +86,8 @@ public final class Database: Sendable {
     }
     public func flush() throws { try checkOpen(); try core.maintenance { try core.storage.pager.flush() } }
     public func attach(_ name: SQLText, source: AttachSource, readOnly: Bool) throws {
-        try checkOpen(); try domains.attach(name, source: source, readOnly: readOnly, main: self)
+        try checkOpen()
+        try HostScope.with(environment) { try domains.attach(name, source: source, readOnly: readOnly, main: self) }
     }
     public func detach(_ name: SQLText) throws { try checkOpen(); try domains.detach(name) }
     public func setMaxStorageBytes(_ name: SQLText, _ limit: Int64) throws {
@@ -319,6 +320,9 @@ public final class Session {
         return true
     }
     public func commit() throws {
+        try HostScope.with(settings.environment) { try commitScoped() }
+    }
+    private func commitScoped() throws {
         try checkOpen()
         guard !scoped else { throw JedError("2D000", "cannot end a scoped transaction") }
         guard let active = transaction else { return }
@@ -366,6 +370,15 @@ public final class Session {
     public func queryPrepared(_ prepared: PreparedStatement, parameters: [SQLValue] = [],
                               cancellation: CancellationToken? = nil) throws -> Rows {
         try checkOpen()
+        let environment = settings.environment
+        let rows = try HostScope.with(environment) {
+            try queryPreparedScoped(prepared, parameters: parameters, cancellation: cancellation)
+        }
+        rows.environment = environment
+        return rows
+    }
+    private func queryPreparedScoped(_ prepared: PreparedStatement, parameters: [SQLValue],
+                                     cancellation: CancellationToken?) throws -> Rows {
         do {
             let text = prepared.source, statement = prepared.statement
             switch statement {

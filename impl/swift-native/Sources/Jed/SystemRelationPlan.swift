@@ -201,6 +201,7 @@ internal struct SystemRelationPlan {
         case .scalar(.text) where type.textLimit != nil: return "varchar(\(type.textLimit!))"
         case .scalar(.bpchar) where type.textLimit != nil: return "bpchar(\(type.textLimit!))"
         case .scalar(.decimal) where type.decimal != nil: return "decimal(\(type.decimal!.precision),\(type.decimal!.scale))"
+        case .host(let host): return host.spelled(typmod: type.hostTypmod)
         default: break
         }
         var result = type.type.name

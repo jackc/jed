@@ -33,6 +33,8 @@ internal enum MutationTarget {
             relation = try MutationExecutor.Relation(name, snapshot: snapshot, domain: settings.targetDomain)
         }
         if inherited.targetDomain != DomainNames.temporary { try inherited.privileges.require(privilege, on: relation.table.name) }
+        // A write to a table with a column of an unavailable host type (host-types.md §9).
+        for type in relation.types { try HostTypeReference.requireAvailable(type.type) }
         return Prepared(relation: relation, settings: inherited)
     }
 }

@@ -137,12 +137,15 @@ internal struct IntervalPlan {
         switch type {
         case .scalar(let scalar): return ![.json, .jsonb, .jsonpath].contains(scalar)
         case .enumType: return true
+        case .host(let type): return type.comparable && type.customKey == nil
         case .array(let element), .range(let element): return steppableKey(element)
         case .composite(let composite): return composite.fields.allSatisfy { steppableKey($0.descriptor.type) }
         case .record: return false
         }
     }
     static func scalarKey(_ type: SQLType) -> Bool {
+        // A comparable host type keys as the built-in type of its class (host-types.md §4).
+        if case .host(let host) = type { return host.comparable }
         guard case .scalar(let scalar) = type else { return false }
         return ![.json, .jsonb, .jsonpath].contains(scalar)
     }

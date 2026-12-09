@@ -44,17 +44,17 @@ final class FunctionBoundaryTests: XCTestCase {
     }
     func testHostCatalogPrecedenceAndCoercionStayIndependentOfRegistrationOrder() throws {
         let name = try SQLText("host_probe")
-        let signatures = [HostFunctionSignature(id: 1, name: name, arguments: [.i64], result: .i64),
-                          HostFunctionSignature(id: 2, name: name, arguments: [.i32], result: .i32),
-                          HostFunctionSignature(id: 3, name: name, arguments: [.decimal], result: .decimal)]
+        let signatures = [HostFunctionSignature(id: 1, name: name, arguments: [.scalar(.i64)], result: .scalar(.i64)),
+                          HostFunctionSignature(id: 2, name: name, arguments: [.scalar(.i32)], result: .scalar(.i32)),
+                          HostFunctionSignature(id: 3, name: name, arguments: [.scalar(.decimal)], result: .scalar(.decimal))]
         for hosts in [signatures, signatures.reversed().map { $0 }] {
             let resolved = try bind("host_probe(1::i16)", hosts: hosts)
             XCTAssertEqual(resolved.hostID, 2)
             XCTAssertEqual(resolved.arguments[0].type?.type, .scalar(.i32))
         }
-        let sqrtHost = HostFunctionSignature(id: 4, name: try SQLText("sqrt"), arguments: [.i64], result: .i64)
+        let sqrtHost = HostFunctionSignature(id: 4, name: try SQLText("sqrt"), arguments: [.scalar(.i64)], result: .scalar(.i64))
         XCTAssertEqual(try bind("sqrt(2)", hosts: [sqrtHost]).hostID, 4)
-        let sqrtDecimal = HostFunctionSignature(id: 5, name: try SQLText("sqrt"), arguments: [.decimal], result: .decimal)
+        let sqrtDecimal = HostFunctionSignature(id: 5, name: try SQLText("sqrt"), arguments: [.scalar(.decimal)], result: .scalar(.decimal))
         XCTAssertNil(try bind("sqrt(2)", hosts: [sqrtDecimal]).hostID)
         XCTAssertThrowsError(try bind("host_probe($1)", hosts: signatures)) { XCTAssertEqual(($0 as? JedError)?.code, "42883") }
     }
@@ -85,7 +85,7 @@ final class FunctionBoundaryTests: XCTestCase {
     }
     func testHostNullDisciplineAndCallbackBoundary() throws {
         var calls = 0
-        let signature = HostFunctionSignature(id: 8, name: try SQLText("host_probe"), arguments: [.i64], result: .i64)
+        let signature = HostFunctionSignature(id: 8, name: try SQLText("host_probe"), arguments: [.scalar(.i64)], result: .scalar(.i64))
         let function = try bind("host_probe(NULL::i64)", hosts: [signature])
         var environment = ScalarFunctions.Environment()
         environment.hostCall = { id, _ in calls += 1; XCTAssertEqual(id, 8); return .integer(9) }

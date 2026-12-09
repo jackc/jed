@@ -360,6 +360,8 @@ internal struct SelectPlan {
                 if item.qualifier != nil { selected.sort { $0.index < $1.index } }
                 guard !selected.isEmpty else { throw JedError(item.qualifier == nil ? "42601" : "42P01", "wildcard has no matching relation") }
                 for column in selected {
+                    // An unavailable host type fails where a column of it is read (host-types.md §9).
+                    try HostTypeReference.requireAvailable(column.type.type)
                     if let expansion = try resolver.starExpansion(column, position: item.span.position) {
                         projections.append(expansion)
                     } else {

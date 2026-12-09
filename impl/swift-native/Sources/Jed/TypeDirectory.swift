@@ -56,6 +56,13 @@ internal struct TypeDirectory: Sendable {
                          version: 1, classCode: code, width: width, flags: flags)
         }
 
+        static func host(_ type: HostTypeReference) -> Entry {
+            // A file whose entry is unavailable keeps it as read (host-types.md §9).
+            if var recorded = type.recordedEntry { recorded.pairs = []; return recorded }
+            return Entry(name: type.sqlName, component: type.componentID, version: type.version,
+                  classCode: type.registeredClass.code, width: type.registeredClass.width, flags: type.directoryFlags)
+        }
+
         func encode(_ w: inout ByteWriter) {
             w.u16(UInt16(component.utf8.count)); w.append(component.utf8); w.u32(version)
             w.u8(classCode); if let width { w.u8(width) }
@@ -111,37 +118,65 @@ internal struct TypeDirectory: Sendable {
 
     private(set) var entries: [Entry] = []
     private var ranks: [SQLText: Int] = [:]
+    private var resolvedHosts: [SQLText: HostTypeReference] = [:]
 
     init() {}
     init(entries: [Entry]) {
         self.entries = entries
-        for (rank, entry) in entries.enumerated() { ranks[entry.name] = rank }
+        for (rank, entry) in entries.enumerated() {
+            ranks[entry.name] = rank
+            if !entry.component.utf8.isEmpty { resolvedHosts[entry.name] = Self.resolveHost(entry) }
+        }
     }
 
     /// The directory a catalog image needs: every scalar type it references.
     static func build(_ image: CatalogImage) throws -> TypeDirectory {
-        var names: Set<ScalarType> = []
-        func visit(_ type: CatalogType) {
+        var names: Set<ScalarType> = [], hosts: [SQLText: HostTypeReference] = [:], typmods: [SQLText: Set<Int32>] = [:]
+        func visit(_ type: CatalogType, typmod: Int32? = nil) {
             switch type {
             case .scalar(let scalar), .range(let scalar): names.insert(scalar)
-            case .array(let element): visit(element)
+            case .host(let host):
+                hosts[host.sqlName] = host
+                if let typmod, typmod >= 0 { typmods[host.sqlName, default: []].insert(typmod) }
+            case .array(let element): visit(element, typmod: typmod)
             case .composite, .enumType, .domain: break
             }
         }
-        for composite in image.composites { for field in composite.fields { visit(field.type.type) } }
-        for domain in image.domains { visit(domain.base.type) }
+        func visit(_ use: CatalogTypeUse) { visit(use.type, typmod: use.hostTypmod) }
+        for composite in image.composites { for field in composite.fields { visit(field.type) } }
+        for domain in image.domains { visit(domain.base) }
         for table in image.tables {
-            for column in table.columns { visit(column.type.type) }
-            for check in table.checks { for host in check.hosts { host.arguments.forEach { names.insert($0) }; names.insert(host.result) } }
-            for index in table.indexes { for host in index.hosts { host.arguments.forEach { names.insert($0) }; names.insert(host.result) } }
+            for column in table.columns { visit(column.type) }
+            for check in table.checks { for host in check.hosts { host.arguments.forEach { visit($0) }; visit(host.result) } }
+            for index in table.indexes { for host in index.hosts { host.arguments.forEach { visit($0) }; visit(host.result) } }
         }
-        let sorted = names.map(Entry.preloaded).sorted { $0.name < $1.name }
+        // Pairs record the 7i class rule (format.md *Type directory entry*):
+        // one per used typmod whose class is not the entry's.
+        let hostEntries = hosts.values.map { host -> Entry in
+            var entry = Entry.host(host)
+            let used = (typmods[host.sqlName] ?? []).sorted()
+            if let recorded = host.recordedEntry {
+                entry.pairs = recorded.pairs.filter { used.contains($0.typmod) }
+            } else {
+                for typmod in used {
+                    let use = host.useClass(typmod: typmod)
+                    if use != host.registeredClass { entry.pairs.append(Pair(typmod: typmod, classCode: use.code, width: use.width)) }
+                }
+            }
+            return entry
+        }
+        let sorted = (names.map(Entry.preloaded) + hostEntries).sorted { $0.name < $1.name }
         guard sorted.count <= Int(UInt16.max) else { throw JedError("0A000", "a catalog names more than 65535 scalar types") }
         return TypeDirectory(entries: sorted)
     }
 
-    func rank(_ scalar: ScalarType) throws -> UInt16 {
-        guard let rank = ranks[SQLText(validatedUTF8: Array(scalar.name.utf8))] else {
+    func rank(_ scalar: ScalarType) throws -> UInt16 { try rank(SQLText(validatedUTF8: Array(scalar.name.utf8))) }
+    func rank(_ host: HostTypeReference) throws -> UInt16 {
+        // A file whose entry for this name is unavailable keeps its entry as read.
+        try rank(host.sqlName)
+    }
+    func rank(_ name: SQLText) throws -> UInt16 {
+        guard let rank = ranks[name] else {
             throw JedError.corruption("a type reference outside the type directory")
         }
         return UInt16(rank)
@@ -151,13 +186,52 @@ internal struct TypeDirectory: Sendable {
     /// that does not match is unavailable; for a class a host could not claim
     /// the open fails (format.md *Resolution*).
     func scalar(at index: UInt16) throws -> ScalarType {
+        guard case .scalar(let scalar) = try type(at: index) else { throw JedError.corruption("a host type where a built-in type is required") }
+        return scalar
+    }
+    /// Resolves an entry: a preloaded type, or a host type against the
+    /// handle's registry once (host-types.md §9). An unregistered or changed
+    /// host type resolves to an unavailable reference, so only its uses fail.
+    func type(at index: UInt16) throws -> CatalogType {
         guard Int(index) < entries.count else { throw JedError.corruption("a type reference past the type directory") }
         let entry = entries[Int(index)]
+        if !entry.component.utf8.isEmpty {
+            if let resolved = resolvedHosts[entry.name] { return .host(resolved) }
+            return .host(Self.resolveHost(entry))
+        }
         guard entry.component.utf8.isEmpty, let scalar = TypeRules.scalar(named: entry.name), scalar.name == entry.name.description else {
             throw JedError("XX002", "type \(entry.name) is not available")
         }
         guard Entry.preloaded(scalar) == entry else { throw JedError("XX002", "type \(entry.name) is not available") }
-        return scalar
+        return .scalar(scalar)
+    }
+
+    static func resolveHost(_ entry: Entry) -> HostTypeReference {
+        let name = entry.name.description
+        let recorded = HostLayoutClass.decode(code: entry.classCode, width: entry.width) ?? .varbytes
+        func placeholder(_ reason: String) -> HostTypeReference {
+            let reference = HostTypeReference(placeholder: name, layoutClass: recorded, unavailable: reason, ownGist: entry.flags & 0x40 != 0)
+            reference.recordedEntry = entry
+            reference.recordedPairs = entry.pairs.compactMap { pair in
+                HostLayoutClass.decode(code: pair.classCode, width: pair.width).map { (pair.typmod, $0) }
+            }
+            return reference
+        }
+        guard let registered = HostScope.type(entry.name) else {
+            return placeholder("not registered")
+        }
+        if registered.componentID != entry.component || registered.version != entry.version {
+            return placeholder("registered with a different component or version")
+        }
+        if registered.layoutClass.code != entry.classCode || registered.layoutClass.width != entry.width
+            || registered.directoryFlags != entry.flags
+            || entry.pairs.contains(where: { pair in
+                let use = registered.useClass(typmod: pair.typmod)
+                return use.code != pair.classCode || use.width != pair.width
+            }) {
+            return placeholder("registered with a different layout")
+        }
+        return registered
     }
 }
 

@@ -10,7 +10,8 @@ internal enum StoredExpressionDependencies {
             let host = environment.functions[Int(id)]
             guard let component = host.componentID else { throw JedError("42P17", "persisted expression requires host function component identity") }
             guard !immutable || host.volatility == .immutable else { throw JedError("42P17", "functions in index expressions must be marked IMMUTABLE") }
-            result.append(CatalogHostDependency(name: host.name, arguments: host.arguments, result: host.result,
+            result.append(CatalogHostDependency(name: host.name, arguments: host.argumentTypes.map(CatalogType.init(signature:)),
+                                                result: CatalogType(signature: host.resultType),
                                                 component: component, version: host.semanticVersion ?? 0))
         }
         return result.sorted(by: precedes)
@@ -35,13 +36,13 @@ internal enum StoredExpressionDependencies {
             return
         }
         for dependency in stored {
-            guard let host = environment.functions.first(where: { $0.name == dependency.name && $0.arguments == dependency.arguments }),
-                  host.result == dependency.result, host.componentID == dependency.component,
+            guard let host = environment.functions.first(where: { $0.name == dependency.name && $0.argumentTypes.map(CatalogType.init(signature:)) == dependency.arguments }),
+                  CatalogType(signature: host.resultType) == dependency.result, host.componentID == dependency.component,
                   (host.semanticVersion ?? 0) == dependency.version else { throw mismatch() }
         }
     }
     private static func precedes(_ a: CatalogHostDependency, _ b: CatalogHostDependency) -> Bool {
-        a.name != b.name ? a.name < b.name : a.arguments.map(\.rawValue).lexicographicallyPrecedes(b.arguments.map(\.rawValue))
+        a.name != b.name ? a.name < b.name : a.arguments.map(\.typeName).lexicographicallyPrecedes(b.arguments.map(\.typeName))
     }
     static func walk(_ expressions: [ResolvedExpression], queryBodies: Bool = false, visit: (ResolvedExpression) throws -> Void) rethrows {
         var work = Array(expressions.reversed())

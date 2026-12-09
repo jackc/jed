@@ -143,7 +143,16 @@ internal final class SubqueryExecution {
                     left = try context.convert(left, from: operand.type?.type, to: type)
                     right = try context.convert(right, from: query.plan.columns[0].type?.type, to: type)
                 }
-                try context.comparisonWork(operation, left, right, type: type)
+                // IN charges a decimal pair's decimal_work alone (cost.md §3); ANY/ALL
+                // charge as the comparison does.
+                if !membership { try context.comparisonWork(operation, left, right, type: type) }
+                else {
+                    switch (left, right) {
+                    case (.decimal, .decimal), (.integer, .decimal), (.decimal, .integer):
+                        try context.comparisonWork(operation, left, right, type: type)
+                    default: break
+                    }
+                }
                 let comparison = try ValueComparison.sql(operation, left, right, type: type, collatedKey: context.collatedKey)
                 if case .boolean(let value) = comparison, value != all {
                     if !membership { return .boolean(negated ? !value : value) }

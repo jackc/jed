@@ -7,6 +7,10 @@ internal enum ScalarCasts {
         var statementClock: (() throws -> Int64)?
         var sessionDependency: (() -> Void)?
         var meter: CostMeter?
+        /// The environment's registered casts and their calls, for an
+        /// assignment through a registered cast (host-types.md §5.2).
+        var hosts: HostRegistry?
+        var hostCall: ((UInt64, [SQLValue]) throws -> SQLValue)?
     }
 
     static func input(_ text: SQLText, to descriptor: TypeDescriptor,
@@ -205,6 +209,7 @@ internal enum ScalarCasts {
         case .decimal(let n): text = n.description
         case .text(let s), .json(let s), .jsonpath(let s), .bpchar(let s): return s
         case .enumValue(let value): return value.label
+        case .host(let value): return SQLText(validatedUTF8: Array(value.text.utf8))
         case .jsonb(let json): return try SQLJSON.render(json, meter: context.meter, growth: growth)
         case .f32, .f64: return try FloatText.render(value)
         case .timestamp, .timestamptz, .date, .interval, .time: return try Temporal.render(value, timezone: context.timezone, meter: context.meter)

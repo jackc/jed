@@ -119,6 +119,8 @@ public enum SQLType: Sendable, Equatable {
     indirect case range(SQLType)
     case record([TypeField])
     indirect case enumType(EnumType)
+    /// A host-registered type (host-types.md); identity is the name.
+    case host(HostTypeReference)
 
     public var name: String {
         switch self {
@@ -127,6 +129,7 @@ public enum SQLType: Sendable, Equatable {
         case .array(let element): element.name + "[]"
         case .record: "record"
         case .enumType(let type): type.name.description
+        case .host(let type): type.name
         case .range(let element):
             switch element {
             case .scalar(.i32): "i32range"
@@ -178,5 +181,7 @@ public struct TypeDescriptor: Sendable, Equatable {
     /// Where a domain was declared (domain.md §2): the domain is erased from
     /// `type`, and this records the use whose check plan an assignment runs.
     internal var domain: DomainUse?
+    /// A host type use's (or a host array element's) typmod (host-types.md §2.5).
+    public var hostTypmod: Int32?
     public init(_ type: SQLType) { self.type = type }
 }

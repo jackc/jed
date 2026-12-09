@@ -284,6 +284,21 @@ internal struct ExpressionContext {
             meter.charge(1); try meter.step()
             return try evaluateBinary(op, left, right, expression)
         case .call(let function): meter.charge(function.cost); try meter.step()
+        case .cast(let source, let target, .explicit) where target.hostTypmod != nil && source.type?.type == target.type:
+            // A host typmod coercion charges one operator_eval per typmod_apply
+            // call, per non-NULL element of an array (host-types.md §2.5).
+            let value = try evaluate(source)
+            func apply(_ value: SQLValue, _ descriptor: TypeDescriptor) throws -> SQLValue {
+                guard case .host(let host) = value, case .host(let type) = descriptor.type, let typmod = descriptor.hostTypmod else { return value }
+                meter.charge(1); try meter.step()
+                return try type.applyTypmod(host, typmod: typmod, explicit: true)
+            }
+            if case .array(let array) = value, case .array(let element) = target.type {
+                let descriptor = ContainerText.elementDescriptor(target, element: element)
+                return .array(try SQLArray(dimensions: array.dimensions, lowerBounds: array.lowerBounds,
+                                           elements: array.elements.map { try apply($0, descriptor) }))
+            }
+            return try apply(value, target)
         case .inList(let items):
             // The chain's n − 1 OR charges come before any operand; the
             // operands then fold left to right by the Kleene OR (cost.md §7f).
@@ -469,7 +484,14 @@ internal struct ExpressionContext {
             let a = try evaluate(left), b = try evaluate(right)
             let equal: Bool
             if a.isNull || b.isNull { equal = a.isNull && b.isNull }
-            else { try comparisonWork("=", a, b, type: type); equal = try ValueComparison.total(a, b, type: type, collatedKey: collatedKey, equality: true) == 0 }
+            else {
+                // Only a decimal pair's decimal_work: no varlen_compare (cost.md §3).
+                switch (a, b) {
+                case (.decimal, .decimal), (.integer, .decimal), (.decimal, .integer): try comparisonWork("=", a, b, type: type)
+                default: break
+                }
+                equal = try ValueComparison.total(a, b, type: type, collatedKey: collatedKey, equality: true) == 0
+            }
             return .boolean(negated ? equal : !equal)
         default: throw JedError("XX000", "invalid expression evaluator dispatch")
         }
@@ -578,6 +600,12 @@ internal struct ExpressionContext {
         if value.isNull { return .null }
         if source == target.type { return value }
         if case .text(let text) = value, case .enumType(let type) = target.type { return try type.input(text) }
+        if let source, let hosts = scalar.hosts ?? HostScope.registry, let cast = hosts.implicitCast(from: source, to: target.type) {
+            // A unifying or reconciling implicit cast is a charged call (host-types.md §5.3).
+            guard let call = functions.hostCall else { throw JedError("55000", "host function is unavailable") }
+            meter.charge(cast.cost); try meter.guardCost()
+            return try ContainerCasts.store(try call(cast.function, [value]), to: target, explicit: false, context: scalar)
+        }
         if case .scalar(let source) = source, case .scalar = target.type {
             return try ScalarCasts.cast(value, from: source, to: target, mode: .implicitCast, context: scalar)
         }
@@ -606,6 +634,11 @@ internal struct ExpressionContext {
             try comparisonWork(op, .text(a.strippedTrailingSpaces), .text(b.strippedTrailingSpaces), type: type)
         case (.bytea(let a), .bytea(let b)):
             meter.charge(Int64(max(0, min(a.count, b.count) - 1))); try meter.guardCost()
+        case (.host(let a), .host(let b)):
+            // A varbytes host value compares as a bytea does (host-types.md §10).
+            if let x = a.body, let y = b.body, case .varbytes = a.type.registeredClass {
+                meter.charge(Int64(max(0, min(x.count, y.count) - 1))); try meter.guardCost()
+            }
         case (.array(let a), .array(let b)):
             if type.type == .array(.scalar(.text)), let name = type.collation, name.utf8 != [67], op != "=" && op != "<>" {
                 var element = TypeDescriptor(.scalar(.text)); element.collation = name

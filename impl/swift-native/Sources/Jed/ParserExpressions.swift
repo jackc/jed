@@ -21,7 +21,7 @@ extension SQLParser {
             case 1: if word() == "and" { op = "and" }
             case 3:
                 if case .symbol(let s) = peek().kind,
-                   ["||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"].contains(s) { op = s }
+                   ["||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@", "<<=", ">>="].contains(s) { op = s }
             case 4:
                 if case .symbol(let s) = peek().kind, ["+", "-"].contains(s) { op = s }
             case 5:

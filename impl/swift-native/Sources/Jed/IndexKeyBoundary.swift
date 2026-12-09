@@ -107,6 +107,13 @@ internal enum IndexKeyBoundary {
         case .enumType:
             // An enum's sort key runs through its only 0x00.
             while try read(&offset) != 0 {}
+        case .host(let host):
+            // The class's key image (host-types.md §4): varbytes under the
+            // bytea framing, every other class its carrier's body.
+            if case .varbytes = host.layoutClass { try terminated(&offset); return }
+            guard let carrier = host.carrierType else { throw JedError.corruption("type has no ordered index key body") }
+            var child = carrier; child.collation = type.collation
+            try body(bytes, offset: &offset, type: child, inverted: inverted, depth: depth)
         default: throw JedError.corruption("type has no ordered index key body")
         }
     }

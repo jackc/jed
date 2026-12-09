@@ -66,6 +66,8 @@ internal enum AnalyzeExecution {
         switch type {
         case .scalar(.json), .scalar(.jsonb), .scalar(.jsonpath): false
         case .scalar, .range: true
+        // A comparable host type keeps its class's statistics (layout-classes.md §13.1).
+        case .host(let host): host.comparable
         default: false
         }
     }

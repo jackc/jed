@@ -6,7 +6,7 @@ final class JSONBoundaryTests: XCTestCase {
     /// expose the lazy boundary without relying on a SQL clock or random seed.
     func testSQLJSONRetainsLazyHostCallbacksAndEscapingCallbackErrors() throws {
         let resolver = ExpressionResolver()
-        resolver.hostFunctions = [HostFunctionSignature(id: 42, name: try SQLText("next_value"), arguments: [], result: .i32)]
+        resolver.hostFunctions = [HostFunctionSignature(id: 42, name: try SQLText("next_value"), arguments: [], result: .scalar(.i32))]
         var calls = 0
         var execution = ExpressionContext(meter: CostMeter())
         execution.functions.hostCall = { id, values in

@@ -145,6 +145,11 @@ internal enum ConstantFolding {
     private static func admitted(_ expression: ResolvedExpression) -> Bool {
         switch expression.node {
         case .cast(let source, let target, _):
+            // A host typmod coercion is host code under the purity rule (host-types.md §2.5, §10).
+            if case .host = target.type, target.hostTypmod != nil, source.type?.type == target.type { return HostScope.environment != nil }
+            // A host type's I/O casts are immutable (host-types.md §5.1).
+            if case .host = target.type { return source.type == nil || source.type?.type == .scalar(.text) || source.type?.type == .scalar(.bpchar) }
+            if case .host = source.type?.type { return target.type == .scalar(.text) }
             // Scalar to scalar only: array and composite casts are not folded.
             guard case .scalar = target.type else { return false }
             if let type = source.type?.type, case .scalar = type { return true }
@@ -155,6 +160,10 @@ internal enum ConstantFolding {
         case .isNull, .distinct, .conditional, .coalesce, .extreme, .array: return true
         case .pattern(let pattern): return pattern.like && !pattern.similar
         case .call(let function):
+            // Host code declared immutable folds (planner.md §3.7).
+            if function.hostID != nil {
+                return HostScope.environment != nil && function.metadata.metadata["volatility"] == .text("immutable")
+            }
             // A built-in the catalog classifies traps = false (functions.md §15).
             guard function.hostID == nil, function.regex == nil,
                   !["||", "text_concat", "bytea_concat"].contains(function.name) else { return false }
@@ -198,7 +207,7 @@ internal enum ConstantFolding {
     /// arrays of those.
     static func inDomain(_ value: SQLValue) -> Bool {
         switch value {
-        case .null, .integer, .boolean, .text, .decimal, .bytea, .uuid, .f32, .f64, .date, .timestamp, .interval: return true
+        case .null, .integer, .boolean, .text, .decimal, .bytea, .uuid, .f32, .f64, .date, .timestamp, .interval, .host: return true
         case .array(let array):
             return array.elements.allSatisfy {
                 if case .array = $0 { return false }
@@ -211,6 +220,12 @@ internal enum ConstantFolding {
     private static func evaluate(_ expression: ResolvedExpression, unicode: UnicodeDatabase) -> SQLValue? {
         var context = ExpressionContext(meter: CostMeter(limit: costLimit))
         context.functions.unicode = unicode
+        if let environment = HostScope.environment {
+            context.functions.hostCall = { try environment.call($0, arguments: $1) }
+            context.functions.hostFunctions = environment.functions
+            context.scalar.hosts = environment.hosts
+            context.scalar.hostCall = context.functions.hostCall
+        }
         context.collatedKey = { try unicode.key($0, collation: $1) }
         return try? context.evaluate(expression)
     }

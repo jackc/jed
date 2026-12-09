@@ -49,6 +49,7 @@ internal enum ValueCodec {
              (.scalar(.bpchar), .bpchar(let text)):
             return text.utf8
         case (.scalar(.bytea), .bytea(let bytes)): return bytes
+        case (.host(let host), .host(let value)) where host.layoutClass == .varbytes: return value.body ?? []
         default: return try encodeBody(value, type: type)
         }
     }
@@ -62,6 +63,7 @@ internal enum ValueCodec {
             if type.type == .scalar(.bpchar) { return .bpchar(text) }
             return type.type == .scalar(.json) ? .json(text) : .jsonpath(text)
         case .scalar(.bytea): return .bytea(bytes)
+        case .host(let host) where host.layoutClass == .varbytes: return .host(SQLHostValue(type: host, payload: .bytes(bytes)))
         default: return try decodeBody(bytes, type: type)
         }
     }
@@ -78,6 +80,15 @@ internal enum ValueCodec {
         case .scalar(.i32), .scalar(.date), .scalar(.f32): 4
         case .scalar(.i64), .scalar(.timestamp), .scalar(.timestamptz), .scalar(.f64), .scalar(.time): 8
         case .scalar(.uuid), .scalar(.interval): 16
+        case .host(let host):
+            switch host.layoutClass {
+            case .varbytes: nil
+            case .bytes(let width): width
+            case .bool: 1
+            case .int16: 2
+            case .int32: 4
+            case .int64: 8
+            }
         default: nil
         }
     }
@@ -86,7 +97,7 @@ internal enum ValueCodec {
 
     static func arrayElement(_ type: SQLType) throws -> TypeDescriptor {
         switch type {
-        case .scalar, .composite, .enumType: return TypeDescriptor(type)
+        case .scalar, .composite, .enumType, .host: return TypeDescriptor(type)
         default: throw JedError("0A000", "unsupported array element type")
         }
     }
@@ -169,6 +180,17 @@ internal enum ValueCodec {
             if let upper = range.upper { try writeBody(upper, type: element, depth: depth, into: &writer) }
         case (.enumType, .enumValue(let value)):
             writer.u8(UInt8(value.sortKey.count)); writer.append(value.sortKey)
+        case (.host(let type), .host(let value)):
+            // A host value's bytes are its class's (host-types.md §8).
+            switch (type.layoutClass, value.payload) {
+            case (.varbytes, .bytes(let body)): try writeShort(body, into: &writer)
+            case (.bytes(let width), .bytes(let body)):
+                guard body.count == width else { throw mismatch() }
+                writer.append(body)
+            default:
+                guard let carrier = type.carrierType else { throw mismatch() }
+                try writeBody(value.carrier, type: carrier, depth: depth, into: &writer)
+            }
         case (.record, _): throw JedError("0A000", "anonymous records cannot be stored")
         default: throw mismatch()
         }
@@ -271,6 +293,12 @@ internal enum ValueCodec {
             let key = try reader.take(count)
             guard let label = type.label(sortKey: key) else { throw JedError.corruption("stored enum key names no label of \(type.name)") }
             return .enumValue(SQLEnumValue(label: label.label, sortKey: label.sortKey))
+        case .host(let type):
+            switch type.layoutClass {
+            case .varbytes: let count = Int(try reader.u16()); return .host(SQLHostValue(type: type, payload: .bytes(Array(try reader.take(count)))))
+            case .bytes(let width): return .host(SQLHostValue(type: type, payload: .bytes(Array(try reader.take(width)))))
+            default: return try type.wrap(carrier: readBody(&reader, type: type.carrierType!, depth: depth))
+            }
         case .record: throw JedError.corruption("anonymous record in stored type")
         }
     }

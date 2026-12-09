@@ -9,7 +9,7 @@ internal enum DomainTypeDDL {
     private static func text(_ value: String) -> SQLText { SQLText(validatedUTF8: Array(value.utf8)) }
 
     static func typeNameTaken(_ name: SQLText, snapshot: DomainSnapshot) -> Bool {
-        snapshot.types.contains(name: name) || TypeRules.scalar(named: name) != nil
+        snapshot.types.contains(name: name) || TypeRules.scalar(named: name) != nil || HostScope.type(name) != nil
             || GeneratedSpec.ranges.contains(where: { $0.id == name.description || $0.aliases.contains(name.description) })
     }
 

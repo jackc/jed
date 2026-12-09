@@ -79,6 +79,10 @@ internal struct GinOpclass: Sendable {
             case .scalar(.json): throw JedError("42883", "could not identify a comparison function for type json")
             case .scalar(.jsonpath): throw JedError("0A000", "GIN array element type is not supported")
             case .scalar(let scalar): element = scalar
+            // A host element keys by its class's terms (gin.md §1, host-types.md §4).
+            case .host(let host):
+                guard host.comparable else { throw JedError("42883", "could not identify a comparison function for type \(host.name)") }
+                element = nil
             // Enum, keyable composite and jsonb elements key by their own keys (gin.md §4.6).
             case .enumType: element = nil
             case .composite:
@@ -95,6 +99,24 @@ internal struct GinOpclass: Sendable {
     func elementTerm(_ value: SQLValue) throws -> [UInt8] {
         guard let elementType else { throw JedError("42804", "array term requires an array operator class") }
         let cut = GinTerms.maximumContentBytes
+        if case .host(let host) = value {
+            // A host element's term is its class's term (layout-classes.md §13.1).
+            // The indexed use's class (layout-classes.md §13.7 7i item 3).
+            var useType = host.type
+            if case .host(let element) = elementType { useType = element }
+            let use = useType.layoutClass
+            switch (use, host.payload) {
+            case (.varbytes, .bytes): return GinTerms.terminated(host.orderBytes!.prefix(cut))
+            case (.bytes, .bytes(let body)): return body
+            default:
+                guard let carrier = useType.carrierType, case .scalar(let scalar) = carrier.type else {
+                    throw JedError.corruption("a key value does not match its column type")
+                }
+                let carried = host.carrier
+                if scalar == .decimal, case .decimal(let decimal) = carried { return Array(decimal.keyBytes().prefix(cut)) }
+                return try KeyEncoding.encode(carried, type: carrier)
+            }
+        }
         switch (element, value) {
         case (.text, .text(let text)): return GinTerms.terminated(text.utf8.prefix(cut))
         // bpchar strips its trailing spaces before the cut (gin.md §4.2).

@@ -204,6 +204,10 @@ internal enum ForeignKeyValidation {
             let number = Double(bitPattern: bits), narrow = Float(number)
             guard number.isNaN || Double(narrow) == number else { return nil }
             return .f32(narrow.bitPattern)
+        // A value its use's class cannot hold has no key there (layout-classes.md §13.7 7i item 6).
+        case (.host, .host):
+            guard case .probe = IntervalPlan.useProbe(value, operation: "=", type: TypeDescriptor(type)) else { return nil }
+            return value
         default: return value
         }
     }

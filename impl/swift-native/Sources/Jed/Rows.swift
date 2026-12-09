@@ -22,6 +22,8 @@ public final class Rows {
     private let command: String
     private let affected: Int64?
     private var rowCount: Int64 = 0
+    /// The environment the statement ran under; a lazy pull resolves under it.
+    internal var environment: Environment?
     public private(set) var error: JedError?
     public var cost: Int64 { meter.accrued }
     public var isClosed: Bool { pull == nil }
@@ -43,7 +45,7 @@ public final class Rows {
         guard let pull else { return nil }
         do {
             if guardCostOnPull { try meter.checkpoint() } else { try meter.poll() }
-            guard let row = try pull() else { close(); return nil }
+            guard let row = try HostScope.with(environment, pull) else { close(); return nil }
             rowCount = saturatingAdd(rowCount, 1)
             return row
         } catch {

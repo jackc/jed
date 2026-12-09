@@ -45,6 +45,7 @@ internal enum ValueComparison {
         case (.interval(let a), .interval(let b)): return order(a.comparisonSpan, b.comparisonSpan)
         case (.jsonb(let a), .jsonb(let b)): return SQLJSON.compare(a, b)
         case (.enumValue(let a), .enumValue(let b)): return bytes(a.sortKey, b.sortKey)
+        case (.host(let a), .host(let b)): return try a.compare(b)
         case (.composite(let a), .composite(let b)):
             guard let fields = TypeRules.fields(type.type), a.count == fields.count, b.count == fields.count else {
                 throw JedError("42804", "composite value does not match comparison type")

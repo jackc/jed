@@ -52,7 +52,7 @@ extension ExpressionResolver {
         case .parenthesized(let child), .collate(let child, _): return mayProduceJSON(child)
         case .call(let call):
             return call.name.description.hasPrefix("json") || ["to_json", "to_jsonb", "row_to_json", "array_to_json"].contains(call.name.description)
-                || hostFunctions.contains { $0.name == call.name && ($0.result == .json || $0.result == .jsonb) }
+                || hostFunctions.contains { $0.name == call.name && ($0.result == .scalar(.json) || $0.result == .scalar(.jsonb)) }
         case .json(let expression): return expression.name == "json" || expression.name == "json_query" || expression.returning.map { ["json", "jsonb"].contains($0.name.description) } == true
         case .binary(let op, let a, let b): return ["->", "#>"].contains(op) || ["||", "-", "#-"].contains(op) && (mayProduceJSON(a) || mayProduceJSON(b))
         case .conditionalFunction(_, let children): return children.contains(where: mayProduceJSON)

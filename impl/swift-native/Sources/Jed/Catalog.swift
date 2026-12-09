@@ -5,9 +5,12 @@ import Synchronization
 internal indirect enum CatalogType: Sendable, Equatable {
     case scalar(ScalarType), composite(SQLText), array(CatalogType), range(ScalarType)
     case enumType(SQLText), domain(SQLText)
+    /// A host type, resolved against the handle's registry when the type
+    /// directory was read (host-types.md §8, §9).
+    case host(HostTypeReference)
     var code: UInt8 {
         switch self {
-        case .scalar: 26
+        case .scalar, .host: 26
         case .composite: 14
         case .enumType: 21
         case .domain: 22
@@ -23,6 +26,8 @@ internal struct CatalogTypeUse: Sendable {
     var textLimit: Int?
     var temporal: TemporalTypmod?
     var collation: SQLText?
+    /// A host type use's typmod (host-types.md §2.5).
+    var hostTypmod: Int32?
 
     init(_ type: CatalogType) { self.type = type }
     func resolve(_ types: TypeNamespace) throws -> TypeDescriptor {
@@ -36,6 +41,7 @@ internal struct CatalogTypeUse: Sendable {
                 guard let found = types.enums[name] else { throw JedError.corruption("missing enum type") }
                 return .enumType(found)
             case .array(let element): return .array(try resolveType(element))
+            case .host(let type): return .host(type)
             case .range(let element): return .range(.scalar(element))
             case .domain(let name):
                 guard let found = types.domains[name] else { throw JedError.corruption("missing domain") }
@@ -52,14 +58,14 @@ internal struct CatalogTypeUse: Sendable {
         if case .array(.domain(let name)) = type {
             guard let found = types.domains[name] else { throw JedError.corruption("missing domain") }
             var result = TypeDescriptor(.array(found.erased.type))
-            result.decimal = found.erased.decimal; result.textLimit = found.erased.textLimit; result.temporal = found.erased.temporal
+            result.decimal = found.erased.decimal; result.textLimit = found.erased.textLimit; result.temporal = found.erased.temporal; result.hostTypmod = found.erased.hostTypmod
             result.collation = collation ?? found.erased.collation
             result.domain = .element(name)
             return result
         }
         var result = TypeDescriptor(try resolveType(type))
         result.decimal = decimal; result.textLimit = textLimit
-        result.temporal = temporal; result.collation = collation
+        result.temporal = temporal; result.collation = collation; result.hostTypmod = hostTypmod
         return result
     }
 }
@@ -124,10 +130,29 @@ internal struct CatalogComposite: Sendable {
     var fields: [CatalogColumn]
 }
 
+extension CatalogType {
+    /// The name a host dependency signature sorts by.
+    var typeName: String {
+        switch self {
+        case .scalar(let scalar), .range(let scalar): scalar.name
+        case .host(let host): host.name
+        case .composite(let name), .enumType(let name), .domain(let name): name.description
+        case .array(let element): element.typeName + "[]"
+        }
+    }
+    init(signature type: SQLType) {
+        switch type {
+        case .host(let host): self = .host(host)
+        case .scalar(let scalar): self = .scalar(scalar)
+        default: self = .scalar(.bytea)
+        }
+    }
+}
+
 internal struct CatalogHostDependency: Sendable {
     var name: SQLText
-    var arguments: [ScalarType]
-    var result: ScalarType
+    var arguments: [CatalogType]
+    var result: CatalogType
     var component: SQLText
     var version: UInt32
 }
