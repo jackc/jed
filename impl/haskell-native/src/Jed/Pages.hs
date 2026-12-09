@@ -37,6 +37,8 @@ import Jed.Storage.Cell
 import Jed.Storage.Leaf (Entry (..))
 import Jed.Storage.Tree
 import Jed.Types
+import Jed.Lz4 (lz4Compress)
+import qualified Jed.Utf8 as U
 import System.Mem.StableName
 import System.Environment (lookupEnv)
 import System.IO (hPutStrLn, stderr)
@@ -205,7 +207,70 @@ data CatKey = CatKey !Int Name [Int]
 -- | One catalog entry as this model sees it: its key, its estimated record bytes (the key plus the
 -- body), a textual fingerprint and the identities of the objects it records. An entry changed when
 -- its fingerprint or any identity differs from the committed one.
-data CatRec = CatRec {crKey :: CatKey, crBody :: Int, crText :: String, crIds :: [SN]}
+data CatRec = CatRec {crKey :: CatKey, crBody :: Int, crText :: String, crIds :: [SN], crPayload :: Maybe B.ByteString}
+
+-- | An entry whose body length is estimated (no payload to compress).
+catRec :: CatKey -> Int -> String -> [SN] -> CatRec
+catRec k b t i = CatRec k b t i Nothing
+
+-- | An entry whose body is encoded exactly (format.md "Catalog"): the planner may compress it.
+catRecExact :: CatKey -> B.ByteString -> String -> [SN] -> CatRec
+catRecExact k b t i = CatRec k (B.length b) t i (Just b)
+
+u8B :: Int -> B.ByteString
+u8B n = B.singleton (fromIntegral n)
+
+u16B :: Int -> B.ByteString
+u16B n = B.pack [fromIntegral (n `div` 256 `mod` 256), fromIntegral (n `mod` 256)]
+
+u32B :: Int -> B.ByteString
+u32B n = B.pack [fromIntegral ((n `div` (256 ^ i)) `mod` 256) | i <- [3, 2, 1, 0 :: Int]]
+
+strB :: String -> B.ByteString
+strB x = let b = U.encode x in u16B (B.length b) <> b
+
+str32B :: String -> B.ByteString
+str32B x = let b = U.encode x in u32B (B.length b) <> b
+
+-- | A type reference's bytes (format.md "Type reference", v74): code 26 then the directory index and
+-- typmod; containers and user types by their codes. The directory index is not tracked (0).
+typeRefB :: SqlType -> B.ByteString
+typeRefB t = case tKind t of
+  KArray -> u8B 15 <> maybe (u8B 26 <> u16B 0 <> u32B 0xFFFFFFFF) typeRefB (tElement t)
+  KRange -> u8B 17 <> u8B 26 <> u16B 0 <> u32B 0xFFFFFFFF
+  KComposite -> u8B 14 <> strB (maybe "" id (tName t))
+  KEnum -> u8B 21 <> strB (maybe "" id (tName t))
+  _ -> u8B 26 <> u16B 0 <> u32B (if tMaxLength t >= 0 then tMaxLength t else if tPrecision t >= 0 then tPrecision t else 0xFFFFFFFF)
+
+-- | A table definition entry's body (group 4), as tableP reads it.
+tableDefB :: Table -> B.ByteString
+tableDefB t =
+  B.concat
+    ( [u16B (length (tblColumns t))]
+        ++ [ strB (colName c) <> (\r -> B.take 1 r <> u8B (colFlags c) <> B.drop 1 r) (typeRefB (colType c))
+               <> maybe B.empty (const (B.replicate 16 0)) (colDefault c)
+               <> (if colCollation c /= "C" then strB (colCollation c) else B.empty)
+           | c <- tblColumns t
+           ]
+        ++ [u16B (length (tblPrimaryKey t))] ++ map u16B (tblPrimaryKey t)
+        ++ [u16B (length (tblChecks t))] ++ [strB (chkName c) <> strB (chkText c) <> u8B 0 | c <- tblChecks t]
+        ++ [u16B (length (tblIndexes t))] ++ [strB (ixName ix) <> u16B (length (ixKeys ix)) <> B.concat [u16B (max 0 (ikColumn k)) | k <- ixKeys ix] <> u8B 0 <> u8B (ixKind ix) | ix <- tblIndexes t]
+        ++ [u16B (length (tblForeignKeys t))] ++ [strB (fkName f) <> u16B (length (fkLocal f)) <> B.concat (map u16B (fkLocal f)) <> strB (fkParent f) <> u16B (length (fkReferenced f)) <> B.concat (map u16B (fkReferenced f)) <> u8B 0 | f <- tblForeignKeys t]
+        ++ [u16B 0]
+    )
+  where
+    colFlags c = (if maybe False (const True) (colDefault c) then 8 else 0) + (if colCollation c /= "C" then 0x40 else 0) + (if colNotNull c then 2 else 0)
+
+-- | A view entry's body (group 7), as viewP reads it.
+viewB :: View -> B.ByteString
+viewB v =
+  B.concat
+    ( [u16B (length (viewColumns v))]
+        ++ [strB (vcName c) <> u8B 0 | c <- viewColumns v]
+        ++ [str32B (viewDefinition v), u16B (length (viewDeps v))]
+        ++ [u8B k <> strB dn <> u16B 0 | (k, dn) <- viewDeps v]
+        ++ [u8B (viewCheckOption v), u8B (viewFlags v)]
+    )
 
 -- | The catalog entries of a domain, in key order. Body sizes follow the entry layouts of
 -- format.md (estimated where a field's length is not tracked, e.g. a CHECK's text).
@@ -215,8 +280,8 @@ catalogEntries d s = do
       main = d == "main"
       base t = maybe (tblName t) snd (splitAttachKey (tblName t))
       str x = 2 + length x
-  types <- if main then forM (M.toList (snTypes s)) (\(n, ty) -> CatRec (CatKey 1 n []) 64 "" . pure <$> nameOf ty) else pure []
-  seqs <- if main then forM (M.toList (snSequences s)) (\(n, q) -> CatRec (CatKey 2 n []) (8 * 6 + 1 + 4) "" . pure <$> nameOf q) else pure []
+  types <- if main then forM (M.toList (snTypes s)) (\(n, ty) -> catRec (CatKey 1 n []) 64 "" . pure <$> nameOf ty) else pure []
+  seqs <- if main then forM (M.toList (snSequences s)) (\(n, q) -> catRec (CatKey 2 n []) (8 * 6 + 1 + 4) "" . pure <$> nameOf q) else pure []
   defs <- forM ts $ \t -> do
     let body =
           2
@@ -229,14 +294,14 @@ catalogEntries d s = do
         text =
           show [(colName c, show (colType c), colCollation c, isJustDefault c) | c <- tblColumns t]
             ++ show (tblPrimaryKey t, map chkName (tblChecks t), [(ixName ix, length (ixKeys ix)) | ix <- tblIndexes t], map fkName (tblForeignKeys t))
-    pure (CatRec (CatKey 4 (base t) []) body text [])
+    pure ((catRecExact (CatKey 4 (base t) []) (tableDefB t) text []) {crBody = max body (B.length (tableDefB t))})
   states <- forM ts $ \t -> do
     roots <- mapM treeId (tblRows t : map ixTree (tblIndexes t))
-    pure (CatRec (CatKey 5 (base t) []) (12 + 4 * length (tblIndexes t)) (show (tCount (tblRows t))) roots)
+    pure (catRec (CatKey 5 (base t) []) (12 + 4 * length (tblIndexes t)) (show (tCount (tblRows t))) roots)
   stats <- fmap concat . forM ts $ \t -> do
     sid <- nameOf (tblStats t)
     pure
-      [ CatRec (CatKey 6 (base t) [o, kind, item]) size "" [sid]
+      [ catRec (CatKey 6 (base t) [o, kind, item]) size "" [sid]
       | (o, cs) <- M.toList (tblStats t)
       , (kind, item, size) <-
           (0, 0, 41 + maybe 0 (const 18) (csTerms cs))
@@ -244,8 +309,8 @@ catalogEntries d s = do
             ++ [(2, i, 3 + B.length k) | (i, (_, k)) <- zip [0 ..] (csHistogram cs)]
             ++ [(3, i, 10 + B.length term) | (i, (term, _)) <- zip [0 ..] (maybe [] tsEntries (csTerms cs))]
       ]
-  views <- if main then forM (M.toList (snViews s)) (\(n, v) -> CatRec (CatKey 7 n []) (2 + sum [str c + 1 | c <- map vcName (viewColumns v)] + 4 + length (viewDefinition v) + 2 + sum [3 + str dn + 2 | (_, dn) <- viewDeps v] + 2) "" . pure <$> nameOf v) else pure []
-  pure (CatRec (CatKey 0 "" []) 0 "" [] : types ++ seqs ++ sortOn crKey (defs ++ states) ++ stats ++ views)
+  views <- if main then forM (M.toList (snViews s)) (\(n, v) -> catRecExact (CatKey 7 n []) (viewB v) "" . pure <$> nameOf v) else pure []
+  pure (catRec (CatKey 0 "" []) 0 "" [] : types ++ seqs ++ sortOn crKey (defs ++ states) ++ stats ++ views)
   where
     isJustDefault c = maybe False (const True) (colDefault c)
     treeId tr = case tRoot tr of
@@ -261,7 +326,15 @@ catRecordSize r =
       body = crBody r
       target = (pageSize - 16 - 12 - 16) `div` 2
       cap = fromIntegral (chainCapacity pageSize)
-   in if body > target then (key + 4 + 20, (body + cap - 1) `div` cap) else (key + 4 + body, 0)
+      -- the compress pass (format.md "Large values"): a payload of 32+ bytes adopts its LZ4 block
+      -- when 7 + comp_len is smaller than its 3-byte-framed plain form
+      compressed = case crPayload r of
+        Just p | body > target && B.length p >= 32 -> let c = B.length (lz4Compress p) in if 7 + c < 3 + body then Just c else Nothing
+        _ -> Nothing
+   in case compressed of
+        Just c | c + 4 <= target -> (key + 4 + c + 4, 0)
+        Just c -> (key + 4 + 24, (c + cap - 1) `div` cap)
+        Nothing -> if body > target then (key + 4 + 20, (body + cap - 1) `div` cap) else (key + 4 + body, 0)
 
 -- | Pack the entries into leaves in key order: each entry's leaf index, and the leaf count.
 catalogLeaves :: [CatRec] -> ([Int], Int)
@@ -307,7 +380,14 @@ catalogWritten d old new = do
       -- a deleted key's leaf: the leaf of the last surviving key before it
       keyed = zip (map crKey news) leafOf
       deletedLeaves = [maybe 0 snd (lastBefore k keyed) | k <- M.keys oldMap, not (S.member k newKeys)]
-      dirtyLeaves = S.fromList (map fst dirtyPut ++ deletedLeaves)
+      -- copy-on-write splits (format.md "Fan-out"): every new leaf holding a key of a dirty old leaf
+      -- (one a put lands in or a delete leaves) is written, so a split writes both halves
+      (oldLeafOf, _) = catalogLeaves olds
+      oldStarts = [crKey r | (i, (l, r)) <- zip [0 :: Int ..] (zip oldLeafOf olds), i == 0 || oldLeafOf !! (i - 1) /= l]
+      oldLeafIx k = max 0 (length (takeWhile (<= k) oldStarts) - 1)
+      dirtyOld = S.fromList ([oldLeafIx (crKey r) | (_, r) <- dirtyPut] ++ [oldLeafIx k | k <- M.keys oldMap, not (S.member k newKeys)])
+      splitLeaves = [l | (l, r) <- zip leafOf news, not (null olds), S.member (oldLeafIx (crKey r)) dirtyOld]
+      dirtyLeaves = S.fromList (map fst dirtyPut ++ deletedLeaves ++ splitLeaves)
       chains = sum [snd (catRecordSize r) | (_, r) <- dirtyPut]
       written = if S.null dirtyLeaves then 0 else S.size dirtyLeaves + (if leaves > 1 then levels leaves else 0) + chains
       grows = or [maybe True (\o -> crBody r > crBody o) (M.lookup (crKey r) oldMap) | r <- news]
