@@ -54,6 +54,7 @@ final class ParameterBindings {
             var elements = new ArrayList<SqlValue>(); for (SqlValue element : value.asArray().elements()) elements.add(value(element, target.element(), meter));
             return SqlValue.ofArray(target, new SqlArray(value.asArray().dims(), value.asArray().lowerBounds(), elements));
         }
+        if (source.isString() && target.kind() == SqlType.Kind.BPCHAR) return SqlCasts.assign(value, target, meter);
         boolean allowed = source.kind() == target.kind() || source.isInteger() && (target.isInteger() || target == SqlType.DECIMAL || target.isFloat()) || (source.isFloat() || source == SqlType.DECIMAL) && target.isFloat()
             || source.kind() == SqlType.Kind.TEXT && (target.kind() == SqlType.Kind.ARRAY || target.kind() == SqlType.Kind.RANGE || target.isComposite() || List.of(SqlType.Kind.BYTEA, SqlType.Kind.UUID, SqlType.Kind.DATE, SqlType.Kind.TIME, SqlType.Kind.TIMESTAMP, SqlType.Kind.TIMESTAMPTZ, SqlType.Kind.INTERVAL, SqlType.Kind.JSON, SqlType.Kind.JSONB, SqlType.Kind.JSONPATH).contains(target.kind()));
         if (!allowed) throw SqlException.typeMismatch("parameter value is incompatible with " + target);

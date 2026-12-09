@@ -13,6 +13,30 @@ final class ScalarPlan implements QueryPlan {
         Expression(SqlType type, Eval eval) { this(type, eval, false); }
         SqlValue run(CostMeter meter) { return eval.run(meter); }
     }
+    /** The implicit bpchar → text cast (bpchar.md §5): strips trailing spaces, charged as a cast node. */
+    static Expression stripped(Expression expression) {
+        if (expression.type().kind() != SqlType.Kind.BPCHAR) return expression;
+        return new Expression(SqlType.TEXT, meter -> {
+            meter.operation(); SqlValue value = expression.run(meter);
+            return value.isNull() ? SqlValue.nullValue(SqlType.TEXT) : SqlValue.ofText(Bpchar.strip(value.asText()));
+        }, expression.constant(), expression.collation());
+    }
+    /** A bpchar LIKE / regex subject read padded as text (bpchar.md §7): an identity cast node. */
+    static Expression paddedText(Expression expression) {
+        if (expression.type().kind() != SqlType.Kind.BPCHAR) return expression;
+        return new Expression(SqlType.TEXT, meter -> {
+            meter.operation(); SqlValue value = expression.run(meter);
+            return value.isNull() ? SqlValue.nullValue(SqlType.TEXT) : SqlValue.ofText(value.asText());
+        }, expression.constant(), expression.collation());
+    }
+    /** The implicit text → bpchar cast: the value unchanged, charged as a cast node. */
+    static Expression padded(Expression expression) {
+        if (expression.type().kind() != SqlType.Kind.TEXT) return expression;
+        return new Expression(SqlType.BPCHAR, meter -> {
+            meter.operation(); SqlValue value = expression.run(meter);
+            return value.isNull() ? SqlValue.nullValue(SqlType.BPCHAR) : SqlValue.ofBpcharStored(SqlType.BPCHAR, value.asText());
+        }, expression.constant(), expression.collation());
+    }
     record WholeField(String name, boolean notNull, boolean nullable, boolean allowed) {}
     record Binding(List<String> qualifier, String name, SqlType type, boolean qualifiedOnly, boolean scalarFunction, CollationDerivation collation, WholeField whole) {
         Binding(List<String> qualifier, String name, SqlType type, boolean qualifiedOnly, boolean scalarFunction, CollationDerivation collation) { this(qualifier, name, type, qualifiedOnly, scalarFunction, collation, new WholeField(name, false, false, !qualifiedOnly)); }
@@ -329,7 +353,8 @@ final class ScalarPlan implements QueryPlan {
                     case DECIMAL -> constant(context != null && context.isFloat()
                         ? SqlCasts.cast(SqlValue.ofDecimal(Decimal.parse(literal.text())), context)
                         : SqlValue.ofDecimal(Decimal.parse(literal.text())));
-                    case STRING -> context == SqlType.DATE && Temporal.clockDate(literal.text()) ? Temporal.dateLiteral(literal.text()) : constant(context != null && switch (context.kind()) {
+                    case STRING -> context == SqlType.DATE && Temporal.clockDate(literal.text()) ? Temporal.dateLiteral(literal.text())
+                        : context != null && context.kind() == SqlType.Kind.BPCHAR ? constant(SqlValue.ofBpcharStored(SqlType.BPCHAR, literal.text())) : constant(context != null && switch (context.kind()) {
                         case BYTEA, UUID, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, JSONPATH, ARRAY, RANGE, COMPOSITE -> true;
                         default -> false;
                     } ? SqlCasts.literal(literal.text(), context, environment == null ? null : environment.meter()) : SqlValue.ofText(literal.text()));
@@ -412,7 +437,14 @@ final class ScalarPlan implements QueryPlan {
                 if (in.query() != null && environment != null) return environment.membership(in, this);
                 if (in.query() != null) throw new SqlException("0A000", "IN subquery execution is not connected yet");
                 List<Expression> comparisons = new ArrayList<>();
-                for (SqlParser.Expr candidate : in.values()) comparisons.add(binary(new SqlParser.Binary("=", in.subject(), candidate), false));
+                // The common type of a bpchar subject and its list reads a text element as bpchar (bpchar.md §5).
+                boolean bpcharSubject = !unknown(in.subject()) && !(in.subject() instanceof SqlParser.Parameter) && resolve(in.subject(), null).type.kind() == SqlType.Kind.BPCHAR;
+                for (SqlParser.Expr candidate : in.values()) {
+                    SqlParser.Expr element = candidate;
+                    if (bpcharSubject && !(candidate instanceof SqlParser.Literal) && !(candidate instanceof SqlParser.Parameter) && resolve(candidate, null).type.kind() == SqlType.Kind.TEXT)
+                        element = new SqlParser.Cast(candidate, new SqlParser.TypeName("bpchar", -1, -1, 0));
+                    comparisons.add(binary(new SqlParser.Binary("=", in.subject(), element), false));
+                }
                 Expression result = new Expression(SqlType.BOOLEAN, meter -> {
                     for (int i = 1; i < comparisons.size(); i++) meter.operation();
                     boolean unknown = false;
@@ -659,6 +691,8 @@ final class ScalarPlan implements QueryPlan {
                 a = resolve(syntax.left(), null);
                 b = resolve(syntax.right(), temporalStringContext(op, syntax.right(), a.type) ? SqlType.INTERVAL : unknown(syntax.right()) && a.type.kind() == SqlType.Kind.INTERVAL && (op.equals("*") || op.equals("/")) ? SqlType.DECIMAL : unknown(syntax.right()) || adaptableLiteral(syntax.right()) ? a.type : null);
             }
+            if (a.type.kind() == SqlType.Kind.BPCHAR && b.type.kind() == SqlType.Kind.TEXT) a = stripped(a);
+            else if (b.type.kind() == SqlType.Kind.BPCHAR && a.type.kind() == SqlType.Kind.TEXT) b = stripped(b);
             if (a.type.isComposite() && b.type.isComposite()) {
                 a = resolve(CompositeExpressions.comparisonNulls(syntax.left(), b.type), null);
                 b = resolve(CompositeExpressions.comparisonNulls(syntax.right(), a.type), null);
@@ -780,6 +814,8 @@ final class ScalarPlan implements QueryPlan {
             Expression otherwise = resolve(syntax.otherwise(), resultType);
             if (!unknown(syntax.otherwise())) resultType = resultType == null ? otherwise.type : common(resultType, otherwise.type);
             SqlType selected = resultType == null ? SqlType.TEXT : resultType;
+            // CASE considers its ELSE result first (PostgreSQL's transformCaseExpr): it decides a bpchar/text mix.
+            if (selected.isString() && !unknown(syntax.otherwise()) && otherwise.type.isString() && otherwise.type.kind() != selected.kind()) selected = otherwise.type.kind() == SqlType.Kind.BPCHAR ? SqlType.BPCHAR : SqlType.TEXT;
             if (unknown(syntax.otherwise())) selected = switch (selected.kind()) {
                 case TEXT -> SqlType.TEXT; case DECIMAL -> SqlType.DECIMAL; case TIMESTAMP -> SqlType.TIMESTAMP; case TIMESTAMPTZ -> SqlType.TIMESTAMPTZ; case INTERVAL -> SqlType.INTERVAL; default -> selected;
             };
@@ -833,9 +869,15 @@ final class ScalarPlan implements QueryPlan {
                 if (syntax.args().isEmpty()) throw new SqlException("42601", "COALESCE requires arguments");
                 List<Expression> args = new ArrayList<>();
                 SqlType type = null;
+                boolean literalText = true;
                 for (SqlParser.Expr arg : syntax.args()) {
                     Expression resolved = resolve(arg, type); args.add(resolved);
-                    if (!unknown(arg)) type = type == null ? resolved.type : common(type, resolved.type);
+                    // A string literal ahead of a bpchar input adapts to it (bpchar.md §5).
+                    if (type != null && type.kind() == SqlType.Kind.TEXT && literalText && resolved.type.kind() == SqlType.Kind.BPCHAR && !(arg instanceof SqlParser.Literal)) type = SqlType.BPCHAR;
+                    if (!unknown(arg)) {
+                        if (!(arg instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) && resolved.type.kind() == SqlType.Kind.TEXT) literalText = false;
+                        type = type == null ? resolved.type : common(type, resolved.type);
+                    }
                 }
                 SqlType resultType = type == null ? SqlType.TEXT : type;
                 return new Expression(resultType, meter -> {
@@ -869,8 +911,10 @@ final class ScalarPlan implements QueryPlan {
         if (a.kind() == b.kind()) return switch (a.kind()) {
             case TEXT -> SqlType.TEXT; case DECIMAL -> SqlType.DECIMAL;
             case TIMESTAMP -> SqlType.TIMESTAMP; case TIMESTAMPTZ -> SqlType.TIMESTAMPTZ;
-            case INTERVAL -> SqlType.INTERVAL; default -> a;
+            case INTERVAL -> SqlType.INTERVAL; case BPCHAR -> SqlType.BPCHAR; case TIME -> SqlType.TIME; default -> a;
         };
+        // bpchar and text cast implicitly both ways: the first input's type wins (bpchar.md §5).
+        if (a.isString() && b.isString()) return a.kind() == SqlType.Kind.BPCHAR ? SqlType.BPCHAR : SqlType.TEXT;
         if (!(a.isNumeric() && b.isNumeric()) || a.isFloat() != b.isFloat()) throw SqlException.typeMismatch("types must be compatible");
         return numeric(a, b);
     }
@@ -880,10 +924,10 @@ final class ScalarPlan implements QueryPlan {
         if (a.kind() == SqlType.Kind.RANGE || b.kind() == SqlType.Kind.RANGE) { if (!a.equals(b)) throw SqlException.typeMismatch("different range types"); return; }
         if (a.isComposite() || b.isComposite()) { CompositeExpressions.compatible(a, b); return; }
         if (a.kind() == SqlType.Kind.ARRAY && b.kind() == SqlType.Kind.ARRAY) {
-            if (!a.element().equals(b.element()) && !(a.element().isInteger() && b.element().isInteger())) throw SqlException.typeMismatch("incompatible array element types");
+            if (!a.element().withoutModifiers().equals(b.element().withoutModifiers()) && !(a.element().isInteger() && b.element().isInteger())) throw SqlException.typeMismatch("incompatible array element types");
             return;
         }
-        if (a.kind() == b.kind()) return;
+        if (a.kind() == b.kind() || a.isString() && b.isString()) return;
         if (a.isInteger() && b.isInteger() || (a.isInteger() || a.kind() == SqlType.Kind.DECIMAL) && (b.isInteger() || b.kind() == SqlType.Kind.DECIMAL) || a.isFloat() && b.isFloat()) return;
         throw SqlException.typeMismatch("cannot compare " + a + " and " + b);
     }
@@ -961,6 +1005,11 @@ final class ScalarPlan implements QueryPlan {
         if (a.type() == SqlType.UUID) return a.asUuid().compareTo(b.asUuid());
         if (a.type() == SqlType.DATE) return Integer.compare(a.asDate(), b.asDate());
         if (a.type().kind() == SqlType.Kind.TIME) return Long.compare(a.asTime(), b.asTime());
+        if (a.type().kind() == SqlType.Kind.BPCHAR || b.type().kind() == SqlType.Kind.BPCHAR) {
+            String x = a.type().kind() == SqlType.Kind.BPCHAR ? Bpchar.strip(a.asText()) : a.asText(), y = b.type().kind() == SqlType.Kind.BPCHAR ? Bpchar.strip(b.asText()) : b.asText();
+            if (meter != null) { meter.charge(Math.max(0, Math.min(SqlText.length(x), SqlText.length(y)) - 1L) * Costs.VARLEN_COMPARE); meter.guard(); }
+            return SqlText.compare(x, y);
+        }
         if (a.type().kind() == SqlType.Kind.INTERVAL) return a.asInterval().compareTo(b.asInterval());
         if (a.type().kind() == SqlType.Kind.TIMESTAMP || a.type().kind() == SqlType.Kind.TIMESTAMPTZ) return Long.compare(a.asTimestamp(), b.asTimestamp());
         if (a.type().kind() == SqlType.Kind.TEXT) {

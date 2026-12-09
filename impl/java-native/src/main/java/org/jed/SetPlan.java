@@ -19,14 +19,19 @@ final class SetPlan implements QueryPlan {
     public PlanNode actualPlan(boolean verbose) { PlanNode node = explain(verbose); return new PlanNode(node.label(), node.detail(), node.rows(), metrics.total(), List.of(left.actualPlan(verbose), right.actualPlan(verbose)), node.lane()); }
     private RowSpool output;
     private RowSpool.Cursor cursor;
-    SetPlan(QueryPlan left, QueryPlan right, String operation, boolean all, Path scratch, long workMem) {
+    SetPlan(QueryPlan left, QueryPlan right, String operation, boolean all, Path scratch, long workMem) { this(left, right, operation, all, scratch, workMem, List.of(), List.of()); }
+    SetPlan(QueryPlan left, QueryPlan right, String operation, boolean all, Path scratch, long workMem, List<Boolean> leftLiterals, List<Boolean> rightLiterals) {
         this.left = left; this.right = right; this.operation = operation; this.all = all; this.scratch = scratch; this.workMem = workMem;
         if (left.types().size() != right.types().size()) throw new SqlException("42601", "set operands have different column counts");
         for (int c = 0; c < left.types().size(); c++) {
             CollationDerivation collation = CollationDerivation.merge(left.collations().get(c), right.collations().get(c));
             if ((!all || !operation.equals("union")) && collation.conflict()) throw new SqlException("42P21", "set operands have different collations");
             collations.add(collation);
-            try { types.add(ScalarPlan.common(left.types().get(c), right.types().get(c))); }
+            // A bare string literal arm adapts to a bpchar sibling (bpchar.md §5: the first non-literal input wins).
+            SqlType a = left.types().get(c), b = right.types().get(c);
+            if (a.kind() == SqlType.Kind.TEXT && b.kind() == SqlType.Kind.BPCHAR && c < leftLiterals.size() && leftLiterals.get(c)) a = SqlType.BPCHAR;
+            if (b.kind() == SqlType.Kind.TEXT && a.kind() == SqlType.Kind.BPCHAR && c < rightLiterals.size() && rightLiterals.get(c)) b = SqlType.BPCHAR;
+            try { types.add(ScalarPlan.common(a, b)); }
             catch (SqlException error) { throw SqlException.typeMismatch("incompatible set operand types"); }
             if (!all || !operation.equals("union")) ScalarPlan.requireComparable(types.getLast());
         }

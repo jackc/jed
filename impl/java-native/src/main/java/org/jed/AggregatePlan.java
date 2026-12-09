@@ -397,7 +397,7 @@ final class AggregatePlan implements QueryPlan {
         } else if (call.name().equals("string_agg")) {
             ScalarPlan.Expression value = input.resolve(call.args().get(0), null);
             SqlType family = value.type() == SqlType.BYTEA ? SqlType.BYTEA : SqlType.TEXT;
-            value = input.resolve(call.args().get(0), family); ScalarPlan.Expression delimiter = input.resolve(call.args().get(1), family);
+            value = ScalarPlan.stripped(input.resolve(call.args().get(0), family)); ScalarPlan.Expression delimiter = ScalarPlan.stripped(input.resolve(call.args().get(1), family));
             if (value.type() != family && value.type() != SqlType.UNKNOWN || delimiter.type() != family && delimiter.type() != SqlType.UNKNOWN) throw new SqlException("42883", "string_agg argument families do not match");
             SqlType tuple = SqlType.record(List.of(new SqlType.Field("value", family), new SqlType.Field("delimiter", family)));
             ScalarPlan.Expression first = value;
@@ -425,7 +425,7 @@ final class AggregatePlan implements QueryPlan {
             case "corr", "covar_pop", "covar_samp", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy", "regr_slope", "regr_intercept", "regr_r2" -> SqlType.F64;
             case "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp" -> { if (!type.isNumeric()) throw new SqlException("42883", "statistical aggregate requires numeric input"); yield type.isFloat() ? SqlType.F64 : SqlType.DECIMAL; }
             case "string_agg" -> type.fields().getFirst().type();
-            case "min", "max" -> switch (type.kind()) { case TEXT -> SqlType.TEXT; case DECIMAL -> SqlType.DECIMAL; case TIMESTAMP -> SqlType.TIMESTAMP; case TIMESTAMPTZ -> SqlType.TIMESTAMPTZ; case INTERVAL -> SqlType.INTERVAL; default -> type; };
+            case "min", "max" -> switch (type.kind()) { case TEXT -> SqlType.TEXT; case BPCHAR -> SqlType.BPCHAR; case TIME -> SqlType.TIME; case DECIMAL -> SqlType.DECIMAL; case TIMESTAMP -> SqlType.TIMESTAMP; case TIMESTAMPTZ -> SqlType.TIMESTAMPTZ; case INTERVAL -> SqlType.INTERVAL; default -> type; };
             case "json_agg", "json_agg_strict", "json_object_agg", "json_object_agg_strict", "json_object_agg_unique", "json_object_agg_unique_strict" -> SqlType.JSON;
             case "jsonb_agg", "jsonb_agg_strict", "jsonb_object_agg", "jsonb_object_agg_strict", "jsonb_object_agg_unique", "jsonb_object_agg_unique_strict" -> SqlType.JSONB;
             case "array_agg" -> { if (type == SqlType.UNKNOWN) throw new SqlException("42725", "array_agg input type is ambiguous"); yield type.kind() == SqlType.Kind.ARRAY ? type : SqlType.array(type); }

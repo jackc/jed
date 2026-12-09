@@ -92,6 +92,7 @@ final class GinIndex {
     static byte[] elementTerm(SqlValue value) {
         return switch(value.type().kind()) {
             case TEXT -> escaped(cut(SqlText.encode(value.asText())));
+            case BPCHAR -> escaped(cut(SqlText.encode(Bpchar.strip(value.asText()))));
             case BYTEA -> escaped(cut(value.asBytes()));
             // Composite and jsonb elements term by the first 128 bytes of their key (gin.md §4.6).
             case DECIMAL,COMPOSITE,JSONB -> cut(Encoding.key(value));

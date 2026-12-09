@@ -64,8 +64,9 @@ final class ScalarFunctions {
                 SqlType destination = target;
                 boolean widenFloat = argument.type() == SqlType.F32 && target == SqlType.F64;
                 if (widenFloat && argument.folded()) { converted.add(ConstantFolding.coerced(argument, target)); continue; }
+                boolean strip = argument.type().kind() == SqlType.Kind.BPCHAR;
                 converted.add(new ScalarPlan.Expression(target, meter -> {
-                    if (widenFloat) meter.operation();
+                    if (widenFloat || strip) meter.operation();
                     return SqlCasts.cast(argument.run(meter), destination);
                 }, argument.constant()));
             } else converted.add(argument);
@@ -272,7 +273,7 @@ final class ScalarFunctions {
                 return SqlValue.ofText(output.toString());
             }
             case "length", "char_length", "character_length":
-                return integer(bytes ? first.asBytes().length : SqlText.length(text));
+                return integer(bytes ? first.asBytes().length : SqlText.length(first.type().kind() == SqlType.Kind.BPCHAR ? Bpchar.strip(text) : text));
             case "octet_length", "bit_length": {
                 long length = bytes ? first.asBytes().length : SqlText.encode(text).length;
                 return integer(length * (name.equals("bit_length") ? 8L : 1));

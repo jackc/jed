@@ -14,7 +14,7 @@ final class JsonImages {
             case I16, I32, I64 -> JsonNode.number(Decimal.of(value.asInteger()));
             case DECIMAL -> JsonNode.number(value.asDecimal());
             case F32, F64 -> Double.isFinite(value.asFloat()) ? JsonNode.number(Decimal.parse(value.toString())) : JsonNode.string(value.toString());
-            case TEXT -> JsonNode.string(value.asText());
+            case TEXT, BPCHAR -> JsonNode.string(value.asText());
             case ARRAY -> array(value.asArray(), 0, 0, meter);
             case COMPOSITE, RECORD -> {
                 var members = new ArrayList<JsonNode.Member>();

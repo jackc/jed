@@ -8,7 +8,7 @@ final class LikePatterns {
     private LikePatterns() {}
     static ScalarPlan.Expression binary(SqlParser.Binary syntax, ScalarPlan.Resolver resolver) {
         if (!Set.of("like", "not like", "ilike", "not ilike").contains(syntax.op())) return null;
-        ScalarPlan.Expression left = resolver.resolve(syntax.left(), SqlType.TEXT), right = resolver.resolve(syntax.right(), SqlType.TEXT);
+        ScalarPlan.Expression left = ScalarPlan.paddedText(resolver.resolve(syntax.left(), SqlType.TEXT)), right = ScalarPlan.stripped(resolver.resolve(syntax.right(), SqlType.TEXT));
         if (left.type().kind() != SqlType.Kind.TEXT || right.type().kind() != SqlType.Kind.TEXT) throw new SqlException("42804", "LIKE requires text operands");
         return new ScalarPlan.Expression(SqlType.BOOLEAN, meter -> {
             meter.operation(); SqlValue a = left.run(meter), b = right.run(meter); if (a.isNull() || b.isNull()) return SqlValue.nullValue(SqlType.BOOLEAN);

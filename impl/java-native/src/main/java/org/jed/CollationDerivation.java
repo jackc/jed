@@ -9,7 +9,7 @@ record CollationDerivation(String name, int strength, boolean conflict, boolean 
     static CollationDerivation implicit(String name) { return name == null ? NONE : new CollationDerivation(name, 1, false); }
     static CollationDerivation explicit(String name) { return new CollationDerivation(name, 2, false); }
     CollationDerivation asColumn() { return conflict ? new CollationDerivation(null, 0, true, true) : strength == 0 ? this : implicit(name); }
-    static boolean collatable(SqlType type) { return type.kind() == SqlType.Kind.TEXT || type.kind() == SqlType.Kind.ARRAY && type.element().kind() == SqlType.Kind.TEXT; }
+    static boolean collatable(SqlType type) { return type.isString() || type.kind() == SqlType.Kind.ARRAY && type.element().isString(); }
     static CollationDerivation merge(CollationDerivation a, CollationDerivation b) {
         if (a.strength == 2 && b.strength == 2 && !a.name.equals(b.name)) throw new SqlException("42P21", "collation mismatch between explicit collations");
         if (a.strength == 2) return a; if (b.strength == 2) return b;
@@ -51,9 +51,10 @@ record CollationDerivation(String name, int strength, boolean conflict, boolean 
         return SqlValue.ofBytes(key(value, collation, meter));
     }
     static byte[] key(SqlValue value, Collation collation, CostMeter meter) {
-        if (value.type().kind() == SqlType.Kind.TEXT) {
-            if (meter != null) { meter.charge(SqlText.length(value.asText()) * Costs.COLLATE); meter.guard(); }
-            return collation.sortKey(value.asText());
+        if (value.type().isString()) {
+            String text = value.type().kind() == SqlType.Kind.BPCHAR ? Bpchar.strip(value.asText()) : value.asText();
+            if (meter != null) { meter.charge(SqlText.length(text) * Costs.COLLATE); meter.guard(); }
+            return collation.sortKey(text);
         }
         Encoding.Sink out = new Encoding.Sink(); SqlArray array = value.asArray();
         for (SqlValue element : array.elements()) { out.u8(element.isNull() ? 2 : 1); if (!element.isNull()) out.raw(key(element, collation, meter)); }
@@ -63,9 +64,11 @@ record CollationDerivation(String name, int strength, boolean conflict, boolean 
     }
     static int compare(SqlValue a, SqlValue b, CostMeter meter, Collation collation) {
         if (collation == Collation.C || !collatable(a.type())) return ScalarPlan.compare(a, b, meter);
-        if (a.type().kind() == SqlType.Kind.TEXT) {
-            if (meter != null) { meter.charge((SqlText.length(a.asText()) + (long)SqlText.length(b.asText())) * Costs.COLLATE); meter.guard(); }
-            return collation.compare(a.asText(), b.asText());
+        if (a.type().isString()) {
+            boolean padded = a.type().kind() == SqlType.Kind.BPCHAR;
+            String x = padded ? Bpchar.strip(a.asText()) : a.asText(), y = padded ? Bpchar.strip(b.asText()) : b.asText();
+            if (meter != null) { meter.charge((SqlText.length(x) + (long)SqlText.length(y)) * Costs.COLLATE); meter.guard(); }
+            return collation.compare(x, y);
         }
         SqlArray left = a.asArray(), right = b.asArray();
         for (int i = 0; i < Math.min(left.size(), right.size()); i++) {

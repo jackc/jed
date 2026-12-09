@@ -27,7 +27,7 @@ final class SimilarFunctions {
     }
     static ScalarPlan.Expression binary(SqlParser.Binary syntax,ScalarPlan.Resolver resolver) {
         if (!syntax.op().equals("similar") && !syntax.op().equals("not similar")) return null;
-        var left=resolver.resolve(syntax.left(),SqlType.TEXT); SqlParser.Call translation=(SqlParser.Call)syntax.right(); var pattern=resolver.resolve(translation.args().get(0),SqlType.TEXT); var escape=translation.args().size()==1 ? ScalarPlan.constant(SqlValue.ofText("\\")) : resolver.resolve(translation.args().get(1),SqlType.TEXT);
+        var left=ScalarPlan.paddedText(resolver.resolve(syntax.left(),SqlType.TEXT)); SqlParser.Call translation=(SqlParser.Call)syntax.right(); var pattern=ScalarPlan.stripped(resolver.resolve(translation.args().get(0),SqlType.TEXT)); var escape=translation.args().size()==1 ? ScalarPlan.constant(SqlValue.ofText("\\")) : resolver.resolve(translation.args().get(1),SqlType.TEXT);
         if(left.type().kind()!=SqlType.Kind.TEXT || pattern.type().kind()!=SqlType.Kind.TEXT || escape.type().kind()!=SqlType.Kind.TEXT) throw new SqlException("42804","SIMILAR TO operands must be text");
         String p=literal(translation.args().get(0)), e=translation.args().size()==1?"\\":literal(translation.args().get(1)); Translation constant=p!=null && e!=null?translate(p,e):null;
         RegexFunctions.ProgramSite site=new RegexFunctions.ProgramSite(syntax,constant==null?null:constant.text,"s",pattern.constant()&&escape.constant(),false);

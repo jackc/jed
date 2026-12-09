@@ -41,7 +41,7 @@ final class ArrayFunctions {
         SqlType type = la ? left.type() : right.type();
         try { left = resolver.resolve(syntax.left(), type); right = resolver.resolve(syntax.right(), type); }
         catch (SqlException failure) { if (failure.sqlState().equals("42804")) throw missing(); throw failure; }
-        if (!left.type().equals(right.type()) || left.type().kind() != SqlType.Kind.ARRAY) throw missing();
+        if (!left.type().withoutModifiers().equals(right.type().withoutModifiers()) || left.type().kind() != SqlType.Kind.ARRAY) throw missing();
         CollationDerivation.comparison(left.collation(), right.collation()).require();
         ScalarPlan.Expression a = left, b = right;
         return new ScalarPlan.Expression(SqlType.BOOLEAN, meter -> {

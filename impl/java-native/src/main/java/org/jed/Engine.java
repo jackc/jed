@@ -1904,7 +1904,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         if (query instanceof SqlParser.Values values) return environment.wrap(values(values, args, environment));
         if (query instanceof SqlParser.SetOperation set) {
             QueryPlan left = read(set.left(), snapshot, args, environment), right = null;
-            try { right = read(set.right(), snapshot, args, environment); return environment.wrap(new SetPlan(left, right, set.kind(), set.all(), database.scratchDirectory(), session.workMem())); }
+            try { right = read(set.right(), snapshot, args, environment); return environment.wrap(new SetPlan(left, right, set.kind(), set.all(), database.scratchDirectory(), session.workMem(), stringLiterals(set.left()), stringLiterals(set.right()))); }
             catch (RuntimeException | Error failure) { left.close(); if (right != null) right.close(); throw failure; }
         }
         if (query instanceof SqlParser.QueryTail tail) {
@@ -1938,6 +1938,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         boolean[] bareNulls = new boolean[width];
         List<CollationDerivation> collations = new ArrayList<>();
         for (int c = 0; c < width; c++) { types.add(null); names.add("column" + (c + 1)); collations.add(CollationDerivation.NONE); }
+        boolean[] literalOnly = new boolean[width]; java.util.Arrays.fill(literalOnly, true);
         for (List<SqlParser.Expr> row : values.rows()) {
             if (row.size() != width) throw new SqlException("42601", "VALUES rows have different widths");
             List<ScalarPlan.Expression> expressions = new ArrayList<>();
@@ -1945,6 +1946,10 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 if (row.get(c) instanceof SqlParser.Default) throw new SqlException("42601", "DEFAULT is only valid in INSERT VALUES");
                 bareNulls[c] |= row.get(c) instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null");
                 ScalarPlan.Expression expression = resolver.resolve(row.get(c), types.get(c)); expressions.add(expression); collations.set(c, CollationDerivation.merge(collations.get(c), expression.collation()));
+                // A column typed only by string literals so far adapts to a later bpchar row (bpchar.md §5).
+                boolean literal = row.get(c) instanceof SqlParser.Literal cell && cell.kind() == Lexer.Kind.STRING;
+                if (types.get(c) != null && types.get(c).kind() == SqlType.Kind.TEXT && literalOnly[c] && expression.type().kind() == SqlType.Kind.BPCHAR) types.set(c, SqlType.BPCHAR);
+                if (!literal && !(row.get(c) instanceof SqlParser.Literal word && word.kind() == Lexer.Kind.WORD && word.text().equals("null"))) literalOnly[c] = false;
                 try { types.set(c, types.get(c) == null ? expression.type() : ScalarPlan.common(types.get(c), expression.type())); }
                 catch (SqlException failure) { if (failure.sqlState().equals("42883")) throw SqlException.typeMismatch("VALUES column types cannot be matched"); throw failure; }
             }
@@ -1982,24 +1987,36 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         SqlParser.Select wrapper = new SqlParser.Select(List.of(new SqlParser.Item(new SqlParser.Star(List.of()), null)), null, values.order(), values.limit(), values.offset(), false);
         return new ProjectionPlan(wrapper, relation, bindings, environment, database.scratchDirectory(), session.workMem());
     }
+    /** The output columns of a set-operation arm that are bare string literals (unknown-typed in PostgreSQL). */
+    private static List<Boolean> stringLiterals(SqlParser.Statement arm) {
+        if (!(arm instanceof SqlParser.Select select)) return List.of();
+        List<Boolean> literals = new ArrayList<>();
+        for (SqlParser.Item item : select.items()) literals.add(item.expression() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING);
+        return literals;
+    }
     static ScalarPlan.Expression assignment(ScalarPlan.Resolver resolver, SqlParser.Expr syntax, SqlType target) {
         SqlParser.Expr unwrapped = DefaultExpression.unwrap(syntax);
         SqlType context = target.isComposite() && !(unwrapped instanceof SqlParser.RowConstructor || unwrapped instanceof SqlParser.Literal || unwrapped instanceof SqlParser.Parameter) ? null : target;
+        // A char(n)[] target reads its source unbounded, then pads each element or traps 22001 (bpchar.md §3).
+        boolean bpcharArray = target.kind() == SqlType.Kind.ARRAY && target.element().kind() == SqlType.Kind.BPCHAR;
+        if (bpcharArray && context != null) context = target.withoutModifiers();
         if (unwrapped instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING && (target.isInteger() || target.kind() == SqlType.Kind.DECIMAL || target == SqlType.BOOLEAN))
             throw SqlException.typeMismatch("text literal cannot be assigned to " + target);
         ScalarPlan.Expression source = unwrapped instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING && target.isFloat()
             ? ScalarPlan.constant(SqlCasts.literal(literal.text(), target, null)) : resolver.resolve(syntax, context);
         if (target.isComposite() && source.type().kind() == SqlType.Kind.RECORD) throw CompositeValues.cannotCast();
-        if ((target.kind() == SqlType.Kind.ARRAY && source.type().kind() == SqlType.Kind.ARRAY || target.kind() == SqlType.Kind.RANGE && source.type().kind() == SqlType.Kind.RANGE) && !source.type().equals(target)) throw SqlException.typeMismatch("array assignment requires the same element type");
+        if ((target.kind() == SqlType.Kind.ARRAY && source.type().kind() == SqlType.Kind.ARRAY || target.kind() == SqlType.Kind.RANGE && source.type().kind() == SqlType.Kind.RANGE) && !source.type().equals(target)
+                && !(bpcharArray && source.type().element().isString())) throw SqlException.typeMismatch("array assignment requires the same element type");
         if (source.type() != SqlType.UNKNOWN && !source.type().equals(target) && !(source.type().isInteger() && target.isInteger())
                 && !(source.type().isInteger() && target.kind() == SqlType.Kind.DECIMAL)
                 && !(source.type() == SqlType.F32 && target == SqlType.F64)
                 && !(source.type() == SqlType.JSONB && target == SqlType.JSON)
+                && !(source.type().isString() && target.isString())
                 && source.type().kind() != target.kind()) throw SqlException.typeMismatch("cannot assign " + source.type() + " to " + target);
         return new ScalarPlan.Expression(target, meter -> {
             SqlValue value = source.run(meter);
             if (!value.isNull() && target.kind() == SqlType.Kind.TEXT && target.maxLength() >= 0) {
-                String text = value.asText();
+                String text = value.type().kind() == SqlType.Kind.BPCHAR ? Bpchar.strip(value.asText()) : value.asText();
                 if (SqlText.length(text) > target.maxLength()) {
                     int cut = text.offsetByCodePoints(0, target.maxLength());
                     for (int i = cut; i < text.length(); i++) if (text.charAt(i) != ' ') throw new SqlException("22001", "value too long for " + target);
@@ -2007,7 +2024,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 }
                 return SqlValue.ofText(target, text);
             }
-            return SqlCasts.cast(value, target);
+            return SqlCasts.assign(value, target, meter);
         }, source.constant());
     }
     static SqlParser.Expr defaultOf(Column column) { return column.defaultValue == null ? new SqlParser.Literal(Lexer.Kind.WORD, "null") : column.defaultValue; }

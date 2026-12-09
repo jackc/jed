@@ -21,6 +21,7 @@ final class TextBuilders {
                 spread = true; syntax = unary.value();
             }
             ScalarPlan.Expression value = resolver.resolve(syntax, i < fixed ? SqlType.TEXT : null);
+            if (i < fixed) value = ScalarPlan.stripped(value);
             if (i < fixed && value.type() != SqlType.UNKNOWN && value.type().kind() != SqlType.Kind.TEXT) throw new SqlException("42883", "text builder requires a text first argument");
             if (spread && value.type().kind() != SqlType.Kind.ARRAY) throw SqlException.typeMismatch("VARIADIC argument must be an array");
             args.add(value);

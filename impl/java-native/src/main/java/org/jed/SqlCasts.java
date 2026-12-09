@@ -42,6 +42,12 @@ public final class SqlCasts {
             return SqlValue.ofComposite(target, fields);
         }
         if (target.kind() == SqlType.Kind.ARRAY) return SqlValue.ofArray(target, from.kind() == SqlType.Kind.ARRAY ? source.asArray().cast(target.element(), meter) : ArrayInput.parse(source.asText(), target.element(), meter));
+        if (target.kind() == SqlType.Kind.BPCHAR) {
+            String text = from.kind() == SqlType.Kind.TEXT || from.kind() == SqlType.Kind.BPCHAR ? source.asText()
+                : (from.kind() == SqlType.Kind.ARRAY || from.isComposite() || from.kind() == SqlType.Kind.TIMESTAMPTZ) && meter != null
+                    ? cast(source, SqlType.TEXT, meter).asText() : source.toString();
+            return SqlValue.ofBpcharStored(target, Bpchar.explicit(text, target.maxLength()));
+        }
         if (target.kind() == SqlType.Kind.TEXT) {
             String text;
             if ((from.kind() == SqlType.Kind.ARRAY || from.isComposite()) && meter != null) {
@@ -50,7 +56,7 @@ public final class SqlCasts {
             } else if (from.kind() == SqlType.Kind.TIMESTAMPTZ && meter != null) {
                 if (!TemporalOps.infinite(source.asTimestamp())) { meter.charge(Costs.TIMEZONE); meter.guard(); }
                 text = Temporal.renderValue(source, meter.zone());
-            } else text = from.kind() == SqlType.Kind.TEXT ? source.asText() : source.toString();
+            } else text = from.kind() == SqlType.Kind.TEXT ? source.asText() : from.kind() == SqlType.Kind.BPCHAR ? Bpchar.strip(source.asText()) : source.toString();
             if (target.maxLength() >= 0 && SqlText.length(text) > target.maxLength()) {
                 text = text.substring(0, text.offsetByCodePoints(0, target.maxLength()));
             }
@@ -75,7 +81,7 @@ public final class SqlCasts {
         }
         if (target.isFloat()) {
             if (from.isFloat()) return SqlValue.ofFloat(target, source.asFloat());
-            if (from.kind() == SqlType.Kind.TEXT) return parseFloat(source.asText(), target);
+            if (from.kind() == SqlType.Kind.TEXT || from.kind() == SqlType.Kind.BPCHAR) return parseFloat(source.asText(), target);
             if (from.isInteger()) return SqlValue.ofFloat(target, target == SqlType.F32 ? (double)(float)source.asInteger() : (double)source.asInteger());
             return parseFloat(source.asDecimal().toString(), target);
         }
@@ -107,19 +113,19 @@ public final class SqlCasts {
         }
         if (target.kind() == SqlType.Kind.DATE) {
             if (from.kind() == SqlType.Kind.DATE) return source;
-            if (from.kind() == SqlType.Kind.TEXT) return SqlValue.ofDate(meter != null && Temporal.clockDate(source.asText()) ? Temporal.clockDate(source.asText(), meter) : Temporal.parseDate(source.asText()));
+            if (from.kind() == SqlType.Kind.TEXT || from.kind() == SqlType.Kind.BPCHAR) return SqlValue.ofDate(meter != null && Temporal.clockDate(source.asText()) ? Temporal.clockDate(source.asText(), meter) : Temporal.parseDate(source.asText()));
             long micros = source.asTimestamp();
             if (from.kind() == SqlType.Kind.TIMESTAMPTZ && meter != null && !TemporalOps.infinite(micros)) { meter.charge(Costs.TIMEZONE); meter.guard(); micros = meter.zone().toLocal(micros); }
             return SqlValue.ofDate(micros == Long.MIN_VALUE ? Integer.MIN_VALUE : micros == Long.MAX_VALUE ? Integer.MAX_VALUE : (int) Math.floorDiv(micros, Temporal.DAY_MICROS));
         }
         if (target.kind() == SqlType.Kind.TIMESTAMP || target.kind() == SqlType.Kind.TIMESTAMPTZ) {
             long micros;
-            if (from.kind() == SqlType.Kind.TEXT) micros = Temporal.parseTimestamp(source.asText(), target.kind() == SqlType.Kind.TIMESTAMPTZ, meter == null ? null : meter.zone(), meter);
+            if (from.kind() == SqlType.Kind.TEXT || from.kind() == SqlType.Kind.BPCHAR) micros = Temporal.parseTimestamp(source.asText(), target.kind() == SqlType.Kind.TIMESTAMPTZ, meter == null ? null : meter.zone(), meter);
             else if (from.kind() == SqlType.Kind.DATE) {
                 int day = source.asDate();
                 micros = day == Integer.MIN_VALUE ? Long.MIN_VALUE : day == Integer.MAX_VALUE ? Long.MAX_VALUE : Temporal.assemble(day, 0);
             } else micros = source.asTimestamp();
-            if (meter != null && from.kind() != SqlType.Kind.TEXT && !TemporalOps.infinite(micros)) {
+            if (meter != null && from.kind() != SqlType.Kind.TEXT && from.kind() != SqlType.Kind.BPCHAR && !TemporalOps.infinite(micros)) {
                 if (from.kind() == SqlType.Kind.TIMESTAMPTZ && target.kind() == SqlType.Kind.TIMESTAMP) { meter.charge(Costs.TIMEZONE); meter.guard(); micros = meter.zone().toLocal(micros); }
                 else if (from.kind() != SqlType.Kind.TIMESTAMPTZ && target.kind() == SqlType.Kind.TIMESTAMPTZ) { meter.charge(Costs.TIMEZONE); meter.guard(); micros = meter.zone().toInstant(micros); }
             }
@@ -138,10 +144,35 @@ public final class SqlCasts {
         throw new SqlException("0A000", "cast not yet implemented: " + from + " to " + target);
     }
 
+    /** An assignment cast: a char(n) target (also as a composite field or array element) pads or traps 22001 (bpchar.md §3). */
+    static SqlValue assign(SqlValue source, SqlType target, CostMeter meter) {
+        if (source.isNull()) return cast(source, target, meter);
+        if (target.kind() == SqlType.Kind.BPCHAR && source.type().isString())
+            return SqlValue.ofBpcharStored(target, Bpchar.assign(source.asText(), target.maxLength(), target));
+        if (target.isComposite() && source.type().isComposite() && hasBpchar(target)) {
+            var fields = new java.util.ArrayList<SqlValue>();
+            for (int i = 0; i < target.fields().size(); i++) fields.add(assign(source.asComposite().get(i), target.fields().get(i).type(), meter));
+            return SqlValue.ofComposite(target, fields);
+        }
+        if (target.kind() == SqlType.Kind.ARRAY && source.type().kind() == SqlType.Kind.ARRAY && hasBpchar(target)) {
+            SqlArray array = source.asArray();
+            var elements = new java.util.ArrayList<SqlValue>();
+            for (SqlValue element : array.elements()) elements.add(assign(element, target.element(), meter));
+            return SqlValue.ofArray(target, new SqlArray(array.dims(), array.lowerBounds(), elements));
+        }
+        return cast(source, target, meter);
+    }
+    private static boolean hasBpchar(SqlType type) {
+        if (type.kind() == SqlType.Kind.BPCHAR) return type.maxLength() >= 0;
+        if (type.kind() == SqlType.Kind.ARRAY) return hasBpchar(type.element());
+        if (type.isComposite()) return type.fields().stream().anyMatch(field -> hasBpchar(field.type()));
+        return false;
+    }
+
     public static boolean allowed(SqlType from, SqlType to) {
         if (from.kind() == SqlType.Kind.UNKNOWN) return true;
-        if (to == SqlType.JSONPATH) return from.kind() == SqlType.Kind.TEXT || from == SqlType.JSONPATH;
-        if (to == SqlType.JSON || to == SqlType.JSONB) return from == SqlType.TEXT || from == SqlType.JSON || from == SqlType.JSONB;
+        if (to == SqlType.JSONPATH) return from.isString() || from == SqlType.JSONPATH;
+        if (to == SqlType.JSON || to == SqlType.JSONB) return from == SqlType.TEXT || from.kind() == SqlType.Kind.BPCHAR || from == SqlType.JSON || from == SqlType.JSONB;
         if (to.kind() == SqlType.Kind.RANGE) return from.equals(to) || from.kind() == SqlType.Kind.TEXT;
         if (from.kind() == SqlType.Kind.RANGE) return from.equals(to);
         if (from.isComposite() || to.isComposite()) {

@@ -146,7 +146,7 @@ final class Upsert implements AutoCloseable {
             if (!columns.contains(ordinal)) columns.add(ordinal);
             if (element.collation() != null) {
                 meter.environment().collation(element.collation());
-                decorationsMatch &= element.collation().equals(table.columns().get(ordinal).collation()) && (type.kind() == SqlType.Kind.TEXT || type.kind() == SqlType.Kind.ARRAY && type.element().kind() == SqlType.Kind.TEXT);
+                decorationsMatch &= element.collation().equals(table.columns().get(ordinal).collation()) && (type.isString() || type.kind() == SqlType.Kind.ARRAY && type.element().isString());
             }
             if (element.opclass() != null) {
                 String opclass = requireOpclass(element.opclass());

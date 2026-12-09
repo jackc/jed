@@ -14,7 +14,7 @@ final class ArrayConversions {
         if (call.args().size() < 2 || call.args().size() > 3) throw missing();
         boolean join = call.name().equals("array_to_string");
         List<ScalarPlan.Expression> args = new ArrayList<>();
-        for (int i = 0; i < call.args().size(); i++) args.add(resolver.resolve(call.args().get(i), join && i == 0 ? null : SqlType.TEXT));
+        for (int i = 0; i < call.args().size(); i++) { ScalarPlan.Expression arg = resolver.resolve(call.args().get(i), join && i == 0 ? null : SqlType.TEXT); args.add(join && i == 0 ? arg : ScalarPlan.stripped(arg)); }
         if (join && args.getFirst().type().kind() != SqlType.Kind.ARRAY) {
             if (args.getFirst().type() == SqlType.UNKNOWN || call.args().getFirst() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING || call.args().getFirst() instanceof SqlParser.Parameter) throw new SqlException("42804", "cannot determine polymorphic array type");
             throw missing();
