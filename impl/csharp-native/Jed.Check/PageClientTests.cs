@@ -29,7 +29,7 @@ internal static class PageClientTests
             await using var stream = new NetworkStream(socket, ownsSocket: false);
             var hello = (await PageWire.ReadAsync(stream, cancellationToken: timeout.Token))!;
             Corpus.Equal((byte)1, hello.Code, "hello first"); Corpus.Equal((byte)0, hello.Get<PageWireCredential>("credential").Kind, "local credential stripped");
-            await PageWire.WriteAsync(stream, PageClientConnection.Message(0x41, hello.RequestId, ("protocol", (ushort)1),
+            await PageWire.WriteAsync(stream, PageClientConnection.Message(0x41, hello.RequestId, ("protocol", PageWire.ProtocolVersion),
                 ("format_version", StorageFormat.Version), ("page_size", 4096u), ("connection_id", 1ul), ("flags", (byte)0), ("max_read_pages", 1024u)), cancellationToken: timeout.Token);
             var write = (await PageWire.ReadAsync(stream, 4096, timeout.Token))!;
             Corpus.Equal((byte)5, write.Code, "writer waits"); pendingWriteSeen.SetResult();

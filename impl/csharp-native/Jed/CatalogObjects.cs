@@ -40,7 +40,7 @@ internal sealed class CatalogBuilder
 // the loader receives those from the decoded key (format.md *Catalog*).
 internal static class CatalogObjectCodec
 {
-    internal static void Read(byte group, string name, ref WireReader reader, CatalogBuilder builder)
+    internal static void Read(byte group, string name, ref WireReader reader, CatalogBuilder builder, TypeDirectory directory)
     {
         switch (group)
         {
@@ -52,10 +52,9 @@ internal static class CatalogObjectCodec
                 for (var i = 0; i < fields.Length; i++)
                 {
                     var field = CatalogTableCodec.Name(ref reader); if (!names.Add(field)) throw StorageFormat.Corrupt("duplicate composite field");
-                    var code = reader.Byte(); TypeSpec? type = null; byte interval = 0;
-                    if (CatalogTableCodec.Structural(code)) type = CatalogTableCodec.ReadType(ref reader, code, out interval);
+                    // v74: the field's whole type reference, then its flags byte.
+                    var type = directory.ReadRest(ref reader, reader.Byte(), out var interval);
                     var flags = reader.Byte(); if ((flags & ~1) != 0) throw StorageFormat.Corrupt("invalid composite field flags");
-                    type ??= CatalogTableCodec.ReadType(ref reader, code, out interval);
                     fields[i] = new(field, type, (flags & 1) != 0, interval);
                 }
                 builder.Types.Add(new(name, fields)); break;
@@ -124,8 +123,7 @@ internal static class CatalogObjectCodec
             }
             case 9:
             {
-                var code = reader.Byte();
-                var baseSpec = CatalogTableCodec.ReadType(ref reader, code, out var interval);
+                var baseSpec = directory.ReadRest(ref reader, reader.Byte(), out var interval);
                 if (interval != 0) baseSpec = baseSpec with { IntervalFields = interval };
                 var flags = reader.Byte(); if ((flags & ~7) != 0) throw StorageFormat.Corrupt("invalid domain flags");
                 var notNull = (flags & 1) != 0 ? reader.String() : null;
@@ -149,15 +147,15 @@ internal static class CatalogObjectCodec
     internal static List<CatalogEntry> Entries(Catalog catalog, bool encrypted = false)
     {
         var entries = new List<CatalogEntry> { new(CatalogTree.DatabaseKey, []) };
+        var directory = TypeDirectory.Build(catalog);
+        foreach (var entry in directory.Entries) entries.Add(new(CatalogTree.Key(10, entry.Name), TypeDirectory.Body(entry)));
         foreach (var composite in catalog.Types ?? [])
         {
             var writer = new WireWriter(); CatalogTableCodec.Count(writer, composite.Fields.Length);
             foreach (var field in composite.Fields)
             {
-                writer.String(field.Name); var code = CatalogTableCodec.SpecCode(field.Type); writer.Byte(code);
-                if (CatalogTableCodec.Structural(code)) CatalogTableCodec.WriteType(writer, field.Type, field.IntervalFields);
+                writer.String(field.Name); directory.Write(writer, field.Type, field.IntervalFields);
                 writer.Byte(field.NotNull ? (byte)1 : (byte)0);
-                if (!CatalogTableCodec.Structural(code)) CatalogTableCodec.WriteType(writer, field.Type, field.IntervalFields);
             }
             entries.Add(new(CatalogTree.Key(1, composite.Name), writer.ToArray()));
         }
@@ -178,7 +176,7 @@ internal static class CatalogObjectCodec
         }
         foreach (var table in catalog.Tables)
         {
-            entries.Add(new(CatalogTree.Key(4, table.Name), CatalogTableCodec.Write(table)));
+            entries.Add(new(CatalogTree.Key(4, table.Name), CatalogTableCodec.Write(table, directory)));
             entries.Add(new(CatalogTree.Key(5, table.Name), CatalogTableCodec.WriteState(table, encrypted)));
         }
         foreach (var statistic in catalog.Statistics ?? [])
@@ -212,8 +210,7 @@ internal static class CatalogObjectCodec
         }
         foreach (var domain in catalog.Domains ?? [])
         {
-            var writer = new WireWriter(); writer.Byte(CatalogTableCodec.SpecCode(domain.Base));
-            CatalogTableCodec.WriteType(writer, domain.Base, domain.Base.IntervalFields);
+            var writer = new WireWriter(); directory.Write(writer, domain.Base, domain.Base.IntervalFields);
             writer.Byte((byte)((domain.NotNullName is not null ? 1 : 0) | (domain.Default is not null ? 2 : 0) | (domain.Collation is not null ? 4 : 0)));
             if (domain.NotNullName is { } notNull) writer.String(notNull);
             if (domain.Default is { } defaultText) writer.String(defaultText);

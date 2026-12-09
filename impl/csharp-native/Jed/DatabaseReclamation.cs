@@ -9,7 +9,10 @@ public sealed partial class Database
     {
         CheckRole(role);
         var before = committer.Current;
-        if (!before.ReclamationDue) return;
+        // Also due when the free list ends at the high-water: a client commit never lowers it, and
+        // the maintenance commit truncates it (format.md *Trailing truncation*).
+        var endsFree = before.FreePages.Count > 0 && before.FreePages.Max == before.Meta.PageCount - 1;
+        if (!before.ReclamationDue && !endsFree) return;
         lock (gate)
         {
             var oldest = pins.Count == 0 ? ulong.MaxValue : pins.Keys.Min();

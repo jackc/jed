@@ -78,7 +78,7 @@ internal static partial class StatementExecution
         {
             var type = column.Type.Type;
             if (type.Identity == "record" || type.Element?.Identity == "record") throw new SqlException(SqlStates.InvalidTableDefinition, "anonymous record cannot be a table column");
-            if (type.Kind == SqlKind.Jsonpath || type.Kind == SqlKind.Array && type.Element!.Kind is SqlKind.Array or SqlKind.Range) throw Errors.Unsupported("table column type");
+            if (type.Kind == SqlKind.Array && type.Element!.Kind is SqlKind.Array or SqlKind.Range) throw Errors.Unsupported("table column type");
         }
         var table = new CatalogTable(create.Name, columns, []);
         Put(pending, table);

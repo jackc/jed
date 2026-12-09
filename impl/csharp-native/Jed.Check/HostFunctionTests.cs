@@ -27,8 +27,10 @@ internal static class HostFunctionTests
         await Error("22000", () => session.ExecuteAsync("SELECT missing(1)"));
         Corpus.Equal("2", (await session.QueryFirstOrDefaultAsync("SELECT decimal_arg(2)"))![0].ToString(), "host argument widening");
         Corpus.Equal(3L, (await session.QueryFirstOrDefaultAsync("SELECT abs(-3::i64)"))![0].AsInteger(), "builtin exact wins");
-        try { await using var result = await session.QueryAsync("SELECT twice(1)", new QueryOptions { MaxCost = 6 }); await foreach (var _ in result) { } throw new InvalidDataException("host cost guard missing"); }
+        try { await using var result = await session.QueryAsync("SELECT twice(n) FROM (VALUES (1::i64)) v(n)", new QueryOptions { MaxCost = 6 }); await foreach (var _ in result) { } throw new InvalidDataException("host cost guard missing"); }
         catch (SqlException error) when (error.SqlState == SqlStates.CostLimitExceeded) { }
+        // An immutable call over constants folds at plan time on its own meter (planner.md §3.7),
+        // so the ceiling is pinned on a row value.
         Corpus.Equal(1, calls, "cost ceiling before host callback");
         await session.ExecuteAsync("CREATE TABLE h (id i64 PRIMARY KEY, v i64, CONSTRAINT positive CHECK (twice(v) > 0))");
         await session.ExecuteAsync("CREATE INDEX h_twice ON h ((twice(v)))");

@@ -109,6 +109,8 @@ internal sealed partial class StorageTree
     internal StorageTreeShape? SerializedShape { get; private set; }
     internal StorageRecord[]? SerializedRootRecords { get; private set; }
     internal bool IsEmpty => root is null;
+    // change-notifications.md §2.1: whether this tree's rows differ from the committed root's.
+    internal bool ChangedFrom(uint committedRoot) => root is null ? committedRoot != 0 : root.Page != committedRoot || root.Dirty is not null;
     internal int PageDelta => DirtyCount(root) - retired.Count;
     internal IReadOnlySet<uint> RetiredPages => retired;
 
@@ -444,18 +446,9 @@ internal sealed partial class StorageTree
             Node? resident = null;
             if (retainResident)
             {
-                // As the supported cores do (Go demoteCleanLeaves): a root whose rows
-                // still reference an existing chain is taken as written, so every
-                // external value, including one this commit wrote, is a reference a
-                // later rewrite keeps. A root of resident values stays resident and a
-                // later rewrite of its leaf writes them to fresh chains.
-                var referencesChain = false;
-                foreach (var row in original)
-                    for (var c = 0; c < row.Cells.Length && !referencesChain; c++)
-                        referencesChain = schema.Columns[c].Width == 0 && StorageLargeValues.External(row.Cells[c]) && row.FreshChains?[c] is null;
-                if (!referencesChain && !ReferenceEquals(rows, original))
-                    for (var i = 0; i < rows.Length; i++)
-                        if (!ReferenceEquals(rows[i], original[i])) rows[i] = rows[i] with { FreshChains = original[i].FreshChains };
+                // large-values.md §15.2 (2026-12): a committed root leaf's rows are re-read as the
+                // commit wrote them, so every external value, including one this commit wrote, is a
+                // chain reference a later rewrite of the leaf keeps.
                 resident = new(Rows: rows);
             }
             return new(id, Tag: allocation.Tag(id), Shape: new(id, allocation.Tag(id)), Resident: resident);

@@ -16,6 +16,8 @@ public sealed partial class Database
         var plans = new List<(DatabaseDomain Domain, PreparedCommit Prepared)>();
         foreach (var domain in changed)
         {
+            // change-notifications.md: temp work is never reported.
+            if (domain.Name != "temp") domain.Pending!.TableSet = domain.Database.NotificationTableSet(domain.Pending!);
             if (domain.Name == "temp") domain.Pending!.Catalog = scope.BindCatalog(domain);
             plans.Add((domain, await domain.Database.PrepareCommitAsync(domain.Pending!, domain.Name, cancellationToken, durability: true).ConfigureAwait(false)));
         }
@@ -31,7 +33,10 @@ public sealed partial class Database
             var durable = plans.FirstOrDefault(item => !item.Domain.Database.ephemeral);
             if (durable.Domain is not null)
                 publication = await durable.Domain.Database.CommitFileOrMemoryAsync(durable.Prepared.Pending, durable.Prepared.Plan, cancellationToken).ConfigureAwait(false);
-            // No cancellation or fallible storage work after the durable point.
+            // No cancellation or fallible storage work after the durable point. Events: main
+            // first, then the attachments by name (bytewise).
+            foreach (var item in plans.Where(item => item.Domain.Name != "temp").OrderBy(item => item.Domain.Name == "main" ? 0 : 1).ThenBy(item => item.Domain.Name, Utf8NameComparer.Instance))
+                item.Domain.Database.QueueCommitEvent(item.Prepared.Pending, item.Prepared.Plan.Meta.TransactionId);
             foreach (var item in plans)
             {
                 var database = item.Domain.Database;
@@ -40,6 +45,8 @@ public sealed partial class Database
             }
         }
         finally { publication?.Dispose(); publicationGate.Release(); }
+        foreach (var item in plans.Where(item => item.Domain.Name != "temp").OrderBy(item => item.Domain.Name == "main" ? 0 : 1).ThenBy(item => item.Domain.Name, Utf8NameComparer.Instance))
+            await item.Domain.Database.FlushCommitNoticesAsync().ConfigureAwait(false);
         foreach (var item in plans.Where(item => item.Prepared.Pending.FileWrite?.ResolvedAfterRoleChange == true))
             await item.Domain.Database.RefreshAfterResolvedCommitAsync(cancellationToken).ConfigureAwait(false);
     }

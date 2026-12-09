@@ -17,7 +17,7 @@ internal sealed record PageOwnerRecord(bool Serving, uint Uid, byte[] Incarnatio
 internal static class PageWire
 {
     internal const int MaximumFrameLength = 16777216;
-    internal const ushort ProtocolVersion = 1;
+    internal const ushort ProtocolVersion = 2;
     internal static readonly UTF8Encoding Utf8 = new(false, true);
     internal readonly record struct Definition(byte Code, string Name, string Fields);
     internal static readonly Definition[] Definitions =
@@ -29,15 +29,17 @@ internal static class PageWire
         new(0x05, "begin_write", "incarnation:id16 last_txid:u64 lock_timeout_ms:u64 flags:u8"),
         new(0x06, "commit_begin", "txid:u64 meta:page manifest_pages:indexed_page_list"),
         new(0x07, "commit_pages", "pages:indexed_page_list"),
-        new(0x08, "commit_end", ""), new(0x09, "abort", ""),
+        new(0x08, "commit_end", "flags:u8 tables:string_list"), new(0x09, "abort", ""),
         new(0x0a, "commit_status", "txid:u64 digest:u64"),
         new(0x0b, "request_ownership", ""), new(0x0c, "snapshot_stream", ""), new(0x0d, "subscribe", ""),
+        new(0x0e, "watch_commits", "flags:u8"),
         new(0x41, "hello_ok", "protocol:u16 format_version:u16 page_size:u32 connection_id:u64 flags:u8 max_read_pages:u32"),
         new(0x42, "read_begun", "incarnation:id16 txid:u64 invalidate:u8 indices:u32_list meta:page"),
         new(0x43, "pages", "pages:page_list"),
         new(0x45, "write_begun", "incarnation:id16 txid:u64 invalidate:u8 indices:u32_list reuse_grant:bool meta:page pending:digest_list reuse:u32_list"),
         new(0x48, "committed", "txid:u64"), new(0x4a, "commit_status_reply", "status:u8"),
-        new(0x4b, "ownership_reply", "status:u8"), new(0x7e, "notice", "kind:u8 connection_id:u64"),
+        new(0x4b, "ownership_reply", "status:u8"), new(0x4e, "commits_watched", "txid:u64"),
+        new(0x7d, "commit_notice", "txid:u64 flags:u8 tables:string_list"), new(0x7e, "notice", "kind:u8 connection_id:u64"),
         new(0x7f, "error", "sqlstate:sqlstate message:string detail:string flags:u8")
     ];
     internal static Definition Find(byte code)
@@ -117,7 +119,7 @@ internal static class PageWire
     }
     private static void CheckId(byte code, uint requestId)
     {
-        if (code == 0x7e ? requestId != 0 : requestId == 0 && code != 0x7f) throw Invalid("invalid request id");
+        if (code is 0x7d or 0x7e ? requestId != 0 : requestId == 0 && code != 0x7f) throw Invalid("invalid request id");
     }
 
     internal static byte[] EncodeOwner(PageOwnerRecord owner)
@@ -150,7 +152,7 @@ internal static class PageWire
         catch (SqlException error) when (error.SqlState == SqlStates.ProtocolViolation) { return null; }
     }
 
-    private static long Size(string kind, object value, int pageSize)
+    internal static long Size(string kind, object value, int pageSize)
     {
         switch (kind)
         {
@@ -164,6 +166,7 @@ internal static class PageWire
             case "id16": if (((byte[])value).Length != 16) throw Invalid("invalid incarnation"); return 16;
             case "page": if (pageSize <= 0 || ((byte[])value).Length != pageSize) throw Invalid("invalid page size"); return pageSize;
             case "u32_list": return 4L + ((uint[])value).Length * 4L;
+            case "string_list": { long total = 4; foreach (var item in (string[])value) total += Size("string", item, pageSize); return total; }
             case "digest_list": return 4L + ((PageWireDigest[])value).Length * 12L;
             case "page_list":
                 foreach (var page in (byte[][])value) _ = Size("page", page, pageSize);
@@ -222,6 +225,9 @@ internal static class PageWire
                     foreach (var c in state) if (c is not (>= (byte)'0' and <= (byte)'9') and not (>= (byte)'A' and <= (byte)'Z')) throw Invalid("invalid SQLSTATE");
                     return Encoding.ASCII.GetString(state);
                 case "page": if (pageSize <= 0) throw Invalid("page size not negotiated"); return Raw(pageSize).ToArray();
+                case "string_list":
+                    // An item is at least its 4-byte length (README.md §2).
+                    var strings = new string[Count(4)]; for (var i = 0; i < strings.Length; i++) strings[i] = String(); return strings;
                 case "u32_list":
                     var integers = new uint[Count(4)]; for (var i = 0; i < integers.Length; i++) integers[i] = U32(); return integers;
                 case "digest_list":
@@ -261,6 +267,7 @@ internal static class PageWire
                 case "string": String((string)value); break;
                 case "sqlstate": foreach (var c in (string)value) U8((byte)c); break;
                 case "id16": case "page": Raw((byte[])value); break;
+                case "string_list": var strings = (string[])value; U32((uint)strings.Length); foreach (var item in strings) String(item); break;
                 case "u32_list": var integers = (uint[])value; U32((uint)integers.Length); foreach (var item in integers) U32(item); break;
                 case "digest_list": var digests = (PageWireDigest[])value; U32((uint)digests.Length); foreach (var item in digests) { U32(item.Index); U64(item.Digest); } break;
                 case "page_list": var pages = (byte[][])value; U32((uint)pages.Length); foreach (var page in pages) Raw(page); break;

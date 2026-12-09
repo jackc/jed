@@ -183,9 +183,10 @@ internal static class StoredValues
             if (Width(spec) == 16) return KeyEncoding.Integer128(number.ToUnscaledInt128(spec.Scale.Value));
             return KeyEncoding.Integer(number.ToUnscaledInt64(spec.Scale.Value), Width(spec));
         }
-        if (spec.Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Json)
+        if (spec.Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Json or SqlKind.Jsonpath)
         {
-            var content = spec.Type == SqlType.Bytea ? value.AsBytes() : TextEncoding.Utf8.GetBytes(spec.Type == SqlType.Json ? value.AsJsonText() : value.AsText());
+            var content = spec.Type == SqlType.Bytea ? value.AsBytes() : TextEncoding.Utf8.GetBytes(spec.Type == SqlType.Json ? value.AsJsonText() :
+                spec.Type == SqlType.Jsonpath ? value.AsJsonpath().Text : value.AsText());
             return [5, .. content];
         }
         var encoded = Encode(value);
@@ -206,6 +207,7 @@ internal static class StoredValues
         }
         if (spec.Type == SqlType.Decimal && Width(spec) > 0)
             return SqlValue.Decimal(bytes.Length == 16 ? ExactDecimal.FromUnscaled(KeyEncoding.ReadInteger128(bytes), spec.Scale!.Value) : ExactDecimal.FromUnscaled(KeyEncoding.ReadInteger(bytes), spec.Scale!.Value));
+        if (spec.Type == SqlType.Jsonpath && bytes.Length > 0 && bytes[0] == 5) return SqlValue.Jsonpath(SqlJsonPath.Parse(WireReader.Utf8(bytes[1..])));
         if (spec.Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Json && bytes.Length > 0 && bytes[0] == 5)
             return spec.Type == SqlType.Bytea ? SqlValue.OwnedBytes(bytes[1..].ToArray()) : spec.Type == SqlType.Json ? SqlValue.StoredJson(WireReader.Utf8(bytes[1..])) : spec.Type == SqlType.Bpchar ? SqlValue.Bpchar(WireReader.Utf8(bytes[1..])) : SqlValue.Text(WireReader.Utf8(bytes[1..]));
         var reader = new WireReader(bytes);

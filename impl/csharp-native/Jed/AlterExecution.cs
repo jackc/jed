@@ -244,7 +244,16 @@ internal static partial class StatementExecution
                     var changedColumn = columns[ordinal] with { Type = type, IntervalFields = type.IntervalFields };
                     if (!CollationRules.Collatable(type.Type)) changedColumn = changedColumn with { Collation = null, CollationData = null, CollationSkew = false };
                     else if (!CollationRules.Collatable(columns[ordinal].Type.Type)) changedColumn = ColumnCollation(pending, changedColumn, null, meter);
-                    if (changedColumn.Default is { } constant) changedColumn = changedColumn with { Default = Evaluate.Expr(new("cast", type.Type, default, [new Resolved("constant", constant.Type, constant, [])], Target: type), meter) };
+                    if (changedColumn.Default is { } constant && (type.Domain is not null || type.Type.Kind == SqlKind.Enum))
+                    {
+                        // enum.md §4, domain.md §7: an enum or domain column keeps no constant default; the
+                        // converted value becomes the expression default of its literal, NULL no default.
+                        var converted = Evaluate.Expr(new("cast", type.Type, default, [new Resolved("constant", constant.Type, constant, [])], Target: type with { Domain = null }), meter);
+                        var literal = converted.IsNull ? null : converted.Type.IsInteger() || converted.Type.Kind is SqlKind.Boolean or SqlKind.Decimal && converted.Type.Host is null
+                            ? converted.ToString() : "'" + converted.ToString().Replace("'", "''", StringComparison.Ordinal) + "'";
+                        changedColumn = changedColumn with { Default = null, DefaultExpression = literal };
+                    }
+                    else if (changedColumn.Default is { } constant2) changedColumn = changedColumn with { Default = Evaluate.Expr(new("cast", type.Type, default, [new Resolved("constant", constant2.Type, constant2, [])], Target: type), meter) };
                     if (changedColumn.DefaultExpression is { } defaultText)
                     {
                         _ = StoredExpression(defaultText);
@@ -391,11 +400,20 @@ internal static partial class StatementExecution
             if (rewrite) result = database.Tree(table with { Root = 0 }, null, pending.Before);
             var checks = (table.Checks ?? []).Where(check => rowSteps.Any(step => step.Operation is "type" or "set") || !(original.Checks ?? []).Any(prior => prior.Name == check.Name && prior.Expression == check.Expression)).ToArray();
             long rewrittenRowid = -1;
+            var keptChains = new HashSet<uint>();
             await foreach (var record in source.ScanAsync(token).ConfigureAwait(false))
             {
                 meter.Charge(Costs.StorageRowRead);
                 meter.Checkpoint();
                 var row = original.DecodeRow(await source.MaterializeRecordAsync(record, token).ConfigureAwait(false));
+                // large-values.md §15.2: the source column each new column copies unchanged (-1: replaced).
+                var origin = Enumerable.Range(0, row.Length).ToArray();
+                foreach (var step in rowSteps)
+                {
+                    if (step.Operation == "add") origin = [.. origin, -1];
+                    else if (step.Operation == "drop") origin = origin.Where((_, ordinal) => ordinal != step.Ordinal).ToArray();
+                    else origin[step.Ordinal] = -1;
+                }
                 foreach (var step in rowSteps)
                 {
                     if (step.Operation == "add") row = [.. row, step.Expression is { } generation ? GeneratedValue(step.Added!, generation, row, meter, pending.Catalog) : step.Added!.Generated is not null ? SqlValue.Null(step.Added.Type.Type) : DefaultValue(step.Added!, meter, pending.Catalog)];
@@ -411,14 +429,24 @@ internal static partial class StatementExecution
                 if (rewrite)
                 {
                     var encoded = result.PrepareRecord(table.EncodeRow(row, original.PrimaryKey.Length == 0 ? KeyEncoding.ReadInteger(record.Key) : checked(++rewrittenRowid)), meter);
+                    // A copied value of a column outside the new primary key keeps its stored chain
+                    // where the new plan stores it in the same form.
+                    var previous = new StorageRecord(record.Key, origin.Select(source => source < 0 ? null : record.Cells[source]).ToArray())
+                    { FreshChains = record.FreshChains is null ? null : origin.Select(source => source < 0 ? null : record.FreshChains[source]).ToArray() };
+                    var unchanged = Enumerable.Range(0, origin.Length).Where(slot => origin[slot] >= 0 && !table.PrimaryKey.Contains(slot)).ToHashSet();
+                    if (unchanged.Count > 0)
+                    {
+                        encoded = result.KeepUnchangedChains(encoded, previous, unchanged);
+                        await result.KeptChainPagesAsync(encoded, keptChains, token).ConfigureAwait(false);
+                    }
                     if (await result.FindAsync(encoded.Key, token).ConfigureAwait(false) is not null) throw new SqlException(SqlStates.UniqueViolation, "rewritten primary key duplicates");
                     result = await result.UpsertAsync(encoded, token).ConfigureAwait(false);
                 }
             }
             if (rewrite)
             {
-                var cleared = await source.ClearAsync(token).ConfigureAwait(false); pending.RetiredPages.UnionWith(cleared.RetiredPages);
-                pending.Trees.Remove(original.Name);
+                var cleared = await source.ClearAsync(token).ConfigureAwait(false); pending.RetiredPages.UnionWith(cleared.RetiredPages.Where(page => !keptChains.Contains(page)));
+                pending.Trees.Remove(original.Name); pending.Rewritten.Add(table.Name);
             }
         }
         if (rewrite && table.Columns.Select((column, i) => (Column: column, Source: values[i].Original)).Any(item => item.Source >= 0 && !original.Columns[item.Source].NotNull && item.Column.NotNull))

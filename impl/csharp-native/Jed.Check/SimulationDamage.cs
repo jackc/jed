@@ -13,7 +13,7 @@ internal sealed partial class SimulationRunner
         selectedProcess = 0;
         database = await Database.OpenFileAsync("sim.jed", processOptions = Options());
         if (trace.Service) processes.Add(0, new(database, processOptions));
-        Configure();
+        await Configure();
         if (attachments) await ReattachDomains();
     }
     private async Task DiscardImageProbe(bool opened)

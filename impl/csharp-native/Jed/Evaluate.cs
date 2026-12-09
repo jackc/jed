@@ -176,7 +176,7 @@ internal static partial class Evaluate
                 if (!left.IsNull && left.Type == SqlType.Text && expression.Type == SqlType.Jsonpath)
                 { meter.Charge(System.Text.Encoding.UTF8.GetByteCount(left.AsText()) * Costs.JsonpathCompile); meter.Guard(); }
                 // host-types.md §2.5: each element's typmod_apply is a call; the node paid for one.
-                if (expression.Target!.Typmod is not null && cast.Type.Kind == SqlKind.Array && HostTypmods.Calls(cast, expression.Target) is > 1 and var calls)
+                if (expression.Target?.Typmod is not null && cast.Type.Kind == SqlKind.Array && HostTypmods.Calls(cast, expression.Target) is > 1 and var calls)
                 { meter.Charge((calls - 1) * Costs.OperatorEval); meter.Guard(); }
                 return Resolve.ApplyModifier(cast, expression.Target!);
             case "is_boolean":

@@ -55,7 +55,7 @@ public sealed partial class Database
             if (options.Credential is not null) throw new SqlException(SqlStates.CredentialNotApplicable, "credential does not apply to a plaintext file");
             var recovered = await StorageRecovery.OpenAsync(store, token).ConfigureAwait(false);
             var pager = new StoragePager(store, recovered.Meta.PageSize, options.CacheBytes);
-            var catalog = await Catalog.ReadAsync(pager, recovered.Meta, token).ConfigureAwait(false);
+            var catalog = await Catalog.ReadAsync(pager, recovered.Meta, token, options.Environment!.Hosts).ConfigureAwait(false);
             catalog = BindEnvironment(catalog, options.Environment!);
             catalog = await StorageTree.ValidateCatalogSpinesAsync(pager, catalog, recovered.Meta, token).ConfigureAwait(false);
             return new(pager, recovered, catalog, null);
@@ -64,7 +64,7 @@ public sealed partial class Database
         try
         {
             var pager = new StoragePager(store, encrypted.Meta.Header.PageSize, options.CacheBytes, encrypted.Codec);
-            var catalog = await Catalog.ReadAsync(pager, encrypted.Meta, token).ConfigureAwait(false);
+            var catalog = await Catalog.ReadAsync(pager, encrypted.Meta, token, options.Environment!.Hosts).ConfigureAwait(false);
             catalog = BindEnvironment(catalog, options.Environment!);
             catalog = await StorageTree.ValidateCatalogSpinesAsync(pager, catalog, encrypted.Meta.Header, token).ConfigureAwait(false);
             return new(pager, encrypted.Recovered, catalog, encrypted.KeyBlock);
@@ -118,7 +118,7 @@ public sealed partial class Database
 
     private static async ValueTask<Catalog> ReadServedCatalogAsync(StoragePager pager, ServedStorage served, DatabaseEnvironment environment, CancellationToken token)
     {
-        var catalog = served.Encrypted is { } encrypted ? await Catalog.ReadAsync(pager, encrypted, token).ConfigureAwait(false) : await Catalog.ReadAsync(pager, served.Meta, token).ConfigureAwait(false);
+        var catalog = served.Encrypted is { } encrypted ? await Catalog.ReadAsync(pager, encrypted, token, environment.Hosts).ConfigureAwait(false) : await Catalog.ReadAsync(pager, served.Meta, token, environment.Hosts).ConfigureAwait(false);
         catalog = BindEnvironment(catalog, environment);
         catalog = await StorageTree.ValidateCatalogSpinesAsync(pager, catalog, served.Meta, token).ConfigureAwait(false);
         return catalog;

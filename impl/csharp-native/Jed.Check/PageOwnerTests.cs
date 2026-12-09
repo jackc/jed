@@ -122,7 +122,7 @@ internal static class PageOwnerTests
         {
             foreach (var page in pages) { validation!.Receive(page.Index, page.Bytes); await store.WriteAsync((long)page.Index * before.PageSize, page.Bytes, cancellationToken); }
         }
-        public async ValueTask<ulong> CompleteCommitAsync(CancellationToken cancellationToken)
+        public async ValueTask<ulong> CompleteCommitAsync(CommitTableSet tables, ulong connection, CancellationToken cancellationToken)
         {
             validation!.Complete(); ledger.BeginPublication();
             var meta = validation.MetaForSlot(0);

@@ -79,7 +79,14 @@ public sealed partial class Session : IAsyncDisposable
         QueryCore(sql, maxCost, cancellationToken, null);
     public Task<Rows> QueryAsync(string sql, QueryOptions options, CancellationToken cancellationToken = default) =>
         QueryCore(sql, (options ?? throw new ArgumentNullException(nameof(options))).MaxCost, cancellationToken, options);
+    // change-notifications.md §2.3: the call delivers queued commit events after its statement
+    // has released the writer gate and every lock, before returning to the host.
     private async Task<Rows> QueryCore(string sql, long maxCost, CancellationToken cancellationToken, QueryOptions? queryOptions, PreparedStatement? prepared = null)
+    {
+        try { return await QueryStatement(sql, maxCost, cancellationToken, queryOptions, prepared).ConfigureAwait(false); }
+        finally { database?.DeliverCommitEvents(); }
+    }
+    private async Task<Rows> QueryStatement(string sql, long maxCost, CancellationToken cancellationToken, QueryOptions? queryOptions, PreparedStatement? prepared)
     {
         using var operation = Enter();
         ArgumentNullException.ThrowIfNull(sql);

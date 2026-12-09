@@ -15,7 +15,7 @@ internal interface IPageOwnerWrite : IAsyncDisposable
     uint[] Reuse { get; }
     ValueTask BeginCommitAsync(ulong transactionId, byte[] meta, PageWirePage[] manifest, CancellationToken cancellationToken);
     ValueTask WritePagesAsync(PageWirePage[] pages, CancellationToken cancellationToken);
-    ValueTask<ulong> CompleteCommitAsync(CancellationToken cancellationToken);
+    ValueTask<ulong> CompleteCommitAsync(CommitTableSet tables, ulong connection, CancellationToken cancellationToken);
     ValueTask AfterAcknowledgementAsync() => ValueTask.CompletedTask;
 }
 internal sealed record PageOwnerOptions(bool ReadOnly = false, bool Yields = false, int MaxConnections = 0,
@@ -42,6 +42,12 @@ internal sealed class PageOwnerServer(PageOwnerBackend ownerBackend, PageOwnerOp
     private Task? accepting;
     private int disposed;
     internal Action? BeforeAcknowledgementForTesting;
+    // simulation-testing.md §5 `revoke`: every connection's write transaction is revoked, as the
+    // idle-in-transaction timeout would (owner timers are off in the simulation).
+    internal async Task RevokeWritesForTesting()
+    {
+        foreach (var connection in connections.OrderBy(pair => pair.Key).Select(pair => pair.Value)) await connection.RevokeForTesting().ConfigureAwait(false);
+    }
     internal int ConnectionCount => connections.Count;
     internal bool HasConnection(ulong id) => connections.TryGetValue(id, out var connection) && connection.IsOpen;
     internal void Abort()
@@ -90,6 +96,33 @@ internal sealed class PageOwnerServer(PageOwnerBackend ownerBackend, PageOwnerOp
             finally { connections.TryRemove(id, out _); }
         }
     }
+    // README.md §3.1: a hello is answered only once no client commit past its point of no return is
+    // still finishing (published, acknowledged, and its cap flush, adoption and maintenance commit).
+    private int finishing;
+    private TaskCompletionSource finishedCommits = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private void BeginFinishing() { lock (identityGate) if (finishing++ == 0) finishedCommits = new(TaskCreationOptions.RunContinuationsAsynchronously); }
+    private void EndFinishing()
+    {
+        TaskCompletionSource? done = null;
+        lock (identityGate) if (--finishing == 0) done = finishedCommits;
+        done?.TrySetResult();
+    }
+    private Task CommitsFinished() { lock (identityGate) return finishing == 0 ? Task.CompletedTask : finishedCommits.Task; }
+    // README.md §3.8: one lock orders a watch's start against the commits whose notices it gets.
+    private readonly object noticeLock = new();
+    /// <summary>Queue a reported commit's notice on every watcher but its committer.</summary>
+    internal void QueueCommitNotice(ulong transactionId, CommitTableSet tables, ulong committer = 0)
+    {
+        lock (noticeLock)
+            foreach (var connection in connections.Values.OrderBy(connection => connection.ConnectionId))
+                if (connection.ConnectionId != committer) connection.QueueNotice(transactionId, tables);
+    }
+    /// <summary>Write every queued commit notice, connection by connection in id order.</summary>
+    internal async Task FlushCommitNoticesAsync()
+    {
+        foreach (var connection in connections.Values.OrderBy(connection => connection.ConnectionId).ToArray())
+            await connection.FlushNoticesAsync().ConfigureAwait(false);
+    }
     internal async ValueTask BroadcastNoticeAsync(byte kind, ulong requester = 0, CancellationToken cancellationToken = default)
     {
         foreach (var connection in connections.Values)
@@ -111,6 +144,42 @@ internal sealed class PageOwnerServer(PageOwnerBackend ownerBackend, PageOwnerOp
     private sealed class Connection(PageOwnerServer server, ulong id, Stream stream) : IAsyncDisposable
     {
         private ulong Id => id;
+        internal ulong ConnectionId => id;
+        private readonly object noticeGate = new();
+        private readonly Queue<(ulong TransactionId, CommitTableSet Tables)> notices = new();
+        private bool watching;
+        // Called under the server's notice lock: queue, fold past 256 (README.md §3.8), and write
+        // apart from the committing path.
+        internal void QueueNotice(ulong transactionId, CommitTableSet tables)
+        {
+            lock (noticeGate)
+            {
+                if (!watching || !IsOpen) return;
+                notices.Enqueue((transactionId, tables));
+                if (notices.Count > 256) { notices.Clear(); notices.Enqueue((transactionId, CommitTableSet.Unknown)); }
+            }
+        }
+        internal async Task FlushNoticesAsync()
+        {
+            try
+            {
+                await sends.WaitAsync(stopped.Token).ConfigureAwait(false);
+                try { await WriteNoticesLockedAsync(stopped.Token).ConfigureAwait(false); }
+                finally { sends.Release(); }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception error) when (TransportError(error)) { Close(); }
+        }
+        private async ValueTask WriteNoticesLockedAsync(CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                (ulong TransactionId, CommitTableSet Tables) next;
+                lock (noticeGate) { if (notices.Count == 0) return; next = notices.Dequeue(); }
+                await PageWire.WriteAsync(stream, PageClientConnection.Message(0x7d, 0, ("txid", next.TransactionId), ("flags", next.Tables.Flags),
+                    ("tables", next.Tables.WireTables)), Backend.Ledger.PageSize, cancellationToken).ConfigureAwait(false);
+            }
+        }
         private readonly SemaphoreSlim sends = new(1);
         private readonly SemaphoreSlim writeState = new(1);
         private readonly CancellationTokenSource stopped = CancellationTokenSource.CreateLinkedTokenSource(server.stopping.Token);
@@ -141,8 +210,8 @@ internal sealed class PageOwnerServer(PageOwnerBackend ownerBackend, PageOwnerOp
                 if (hello.Code != 1) { await ErrorAsync(hello.RequestId, PageWire.Invalid("first request must be hello"), true).ConfigureAwait(false); return; }
                 if (hello.Get<PageWireCredential>("credential").Kind != 0)
                 { await ErrorAsync(hello.RequestId, PageWire.Invalid("owner endpoint accepts no credential"), true).ConfigureAwait(false); return; }
-                if (hello.Get<ushort>("protocol_min") > 1 || hello.Get<ushort>("protocol_max") < 1 || hello.Get<ushort>("format_version") != StorageFormat.Version)
-                { await ErrorAsync(hello.RequestId, new(SqlStates.FeatureNotSupported, $"page service requires protocol 1 and format {StorageFormat.Version}"), true).ConfigureAwait(false); return; }
+                if (hello.Get<ushort>("protocol_min") > PageWire.ProtocolVersion || hello.Get<ushort>("protocol_max") < PageWire.ProtocolVersion || hello.Get<ushort>("format_version") != StorageFormat.Version)
+                { await ErrorAsync(hello.RequestId, new(SqlStates.FeatureNotSupported, $"page service requires protocol {PageWire.ProtocolVersion} and format {StorageFormat.Version}"), true).ConfigureAwait(false); return; }
                 // Admission and counting are atomic across concurrent hellos.
                 bool refused;
                 lock (server.identityGate)
@@ -152,7 +221,8 @@ internal sealed class PageOwnerServer(PageOwnerBackend ownerBackend, PageOwnerOp
                 }
                 if (refused) { await ErrorAsync(hello.RequestId, new(SqlStates.TooManyConnections, "page-service connection limit reached"), true).ConfigureAwait(false); return; }
                 readOnly = (hello.Get<byte>("flags") & 1) != 0;
-                await ReplyAsync(0x41, hello.RequestId, ("protocol", (ushort)1), ("format_version", StorageFormat.Version),
+                await server.CommitsFinished().WaitAsync(stopped.Token).ConfigureAwait(false);
+                await ReplyAsync(0x41, hello.RequestId, ("protocol", PageWire.ProtocolVersion), ("format_version", StorageFormat.Version),
                     ("page_size", (uint)Backend.Ledger.PageSize), ("connection_id", id),
                     ("flags", (byte)((readOnly ? 1 : 0) | (Options.ReadOnly ? 2 : 0) | (Options.Yields ? 4 : 0))),
                     ("max_read_pages", (uint)PageWire.MaxReadPages(Backend.Ledger.PageSize))).ConfigureAwait(false);
@@ -218,6 +288,14 @@ internal sealed class PageOwnerServer(PageOwnerBackend ownerBackend, PageOwnerOp
                     try { await ReplyAsync(0x4b, request.RequestId, ("status", ownership)).ConfigureAwait(false); }
                     finally { if (ownership == 0) Backend.OwnershipAnswered?.Invoke(id); }
                     break;
+                case 0x0e:
+                {
+                    var flags = request.Get<byte>("flags");
+                    if ((flags & ~1) != 0) throw PageWire.Invalid("invalid watch_commits flags");
+                    ulong version;
+                    lock (server.noticeLock) { lock (noticeGate) watching = (flags & 1) != 0; version = Backend.Ledger.CurrentTransactionId; }
+                    await ReplyAsync(0x4e, request.RequestId, ("txid", version)).ConfigureAwait(false); break;
+                }
                 default: throw PageWire.Invalid("unknown client request");
             }
             deferred.RemoveAll(task => task.IsCompletedSuccessfully);
@@ -327,16 +405,21 @@ internal sealed class PageOwnerServer(PageOwnerBackend ownerBackend, PageOwnerOp
                 else
                 {
                     if (!commitStarted) throw PageWire.Invalid("commit_end before commit_begin");
+                    // README.md §3.5 check C: the table set's shape (never its truth).
+                    var setFlags = request.Get<byte>("flags"); var setTables = request.Get<string[]>("tables");
+                    if (rejectedDelta is null && !CommitTableSet.WellFormed(setFlags, setTables)) rejectedDelta = PageWire.Invalid("malformed commit table set");
                     if (rejectedDelta is not null) { var failure = rejectedDelta; await ReleaseWriteAsync().ConfigureAwait(false); throw failure; }
                     completing = true;
                     var committed = false;
+                    server.BeginFinishing();
                     try
                     {
                         // A disconnect must not cancel storage after Check C.
-                        var version = await writer.CompleteCommitAsync(CancellationToken.None).ConfigureAwait(false);
+                        var version = await writer.CompleteCommitAsync(CommitTableSet.FromWire(setFlags, setTables), id, CancellationToken.None).ConfigureAwait(false);
                         committed = true;
                         Interlocked.Exchange(ref server.BeforeAcknowledgementForTesting, null)?.Invoke();
-                        await ReplyAsync(0x48, request.RequestId, ("txid", version)).ConfigureAwait(false);
+                        try { await ReplyAsync(0x48, request.RequestId, ("txid", version)).ConfigureAwait(false); }
+                        finally { await server.FlushCommitNoticesAsync().ConfigureAwait(false); } // right after `committed`
                     }
                     catch (SqlException error) when (error.SqlState == SqlStates.ProtocolViolation) { throw; }
                     catch { Close(); throw; }
@@ -350,9 +433,19 @@ internal sealed class PageOwnerServer(PageOwnerBackend ownerBackend, PageOwnerOp
                             if (committed) await writer.AfterAcknowledgementAsync().ConfigureAwait(false);
                         }
                         catch { Close(); throw; }
-                        finally { completing = false; await ReleaseWriteAsync().ConfigureAwait(false); }
+                        finally { completing = false; try { await ReleaseWriteAsync().ConfigureAwait(false); } finally { server.EndFinishing(); } }
                     }
                 }
+            }
+            finally { writeState.Release(); }
+        }
+        internal async Task RevokeForTesting()
+        {
+            await writeState.WaitAsync(stopped.Token).ConfigureAwait(false);
+            try
+            {
+                if (writer is null || completing) return;
+                revokedVersion = writer.Pin.Snapshot.TransactionId; await ReleaseWriteAsync().ConfigureAwait(false); revoked = true;
             }
             finally { writeState.Release(); }
         }
@@ -424,7 +517,12 @@ internal sealed class PageOwnerServer(PageOwnerBackend ownerBackend, PageOwnerOp
         private async ValueTask SendAsync(PageWireMessage message, CancellationToken cancellationToken)
         {
             await sends.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try { await PageWire.WriteAsync(stream, message, Backend.Ledger.PageSize, cancellationToken).ConfigureAwait(false); }
+            try
+            {
+                // A connection's queued notices are written before any reply written after them.
+                await WriteNoticesLockedAsync(cancellationToken).ConfigureAwait(false);
+                await PageWire.WriteAsync(stream, message, Backend.Ledger.PageSize, cancellationToken).ConfigureAwait(false);
+            }
             finally { sends.Release(); }
         }
         internal void Close()

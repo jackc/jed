@@ -38,7 +38,11 @@ internal sealed partial class SimulationRunner
     }
     private DatabaseFileOptions Options()
     {
-        var environment = DatabaseEnvironment.Builder().WithInsecureKeySeed(SimulationFileSystem.Decide(trace.Seed, 14, openings++, (ulong)selectedProcess, 0)).Build();
+        // Every simulated opening registers the inet and layouts extensions, so `host_inet` and
+        // `host_layouts` traces can use their columns (simulation-testing.md, host-types.md §11).
+        var builder = DatabaseEnvironment.Builder().WithInsecureKeySeed(SimulationFileSystem.Decide(trace.Seed, 14, openings++, (ulong)selectedProcess, 0));
+        Jed.HostExtensions.Inet.Register(builder); Jed.HostExtensions.Layouts.Register(builder);
+        var environment = builder.Build();
         return new() { FileHost = fs, ScratchDevices = fs, Locking = trace.Service ? FileLocking.Auto : FileLocking.None,
             RoleHost = trace.Service ? roles.Host(selectedProcess) : null,
             IdleTransactionMilliseconds = 0, IdleSessionMilliseconds = 0, ShutdownGraceMilliseconds = 1000,
@@ -59,19 +63,20 @@ internal sealed partial class SimulationRunner
         // Reject unsupported driver modes explicitly, before running a partial
         // history. A passing trace always executes every requested operation.
         foreach (var step in trace.Steps)
-            if (step.Operation is not ("open" or "on" or "commit" or "rollback" or "close" or "fault" or "crash" or "reopen" or "compact" or "check" or "clock" or "change_key" or "rekey" or "attach" or "spawn" or "disconnect" or "kill" or "exit" or "backup" or "corrupt" or "replay" or "restore"))
+            if (step.Operation is not ("open" or "on" or "commit" or "rollback" or "close" or "fault" or "crash" or "reopen" or "compact" or "check" or "clock" or "change_key" or "rekey" or "revoke" or "attach" or "spawn" or "disconnect" or "kill" or "exit" or "backup" or "corrupt" or "replay" or "restore"))
                 throw new NotSupportedException("simulation operation " + step.Operation);
+        Database.ClientCommitPlannedForTesting = null;
         database = await Database.CreateFileAsync("sim.jed", Options() with { RoleHost = null, Locking = FileLocking.None }, trace.PageSize);
         await database.DisposeAsync();
         database = await Database.OpenFileAsync("sim.jed", processOptions = Options());
         if (trace.Service) processes.Add(0, new(database, processOptions));
-        Configure(); version = floor = attempted = database.Version;
+        await Configure(); version = floor = attempted = database.Version;
         AddHistory(version, await Digest());
         foreach (var step in trace.Steps)
         {
             if (System.Environment.GetEnvironmentVariable("JED_SIM_PROGRESS") is { Length: > 0 } progress)
                 File.AppendAllText(progress, $"{trace.Name}:{step.Index} {step.Operation}\n");
-            try { await Step(step); }
+            try { await Step(step); CheckCommitEvents(); }
             catch (Exception error)
             {
                 var prefix = Path.Combine(Path.GetTempPath(), "jed-csharp-simulation-failure-" + trace.Name);
@@ -80,10 +85,39 @@ internal sealed partial class SimulationRunner
                 throw new InvalidDataException($"{trace.Name}:{step.Line}, step {step.Index} ({step.Operation}): {error.Message}; image {prefix}.img", error);
             }
         }
+        Database.ClientCommitPlannedForTesting = null; // an armed revocation that never fired is dropped
         await CloseClean(); json.Dispose(); foreach (var credential in keys) credential.Dispose();
     }
-    private void Configure()
+    // simulation-testing.md §5 commit events: every opened handle records its commit events, and
+    // after each step each handle's events must name, per database, strictly increasing versions,
+    // none past the latest attempted (change-notifications.md §2.3).
+    private sealed class CommitEventLog { internal readonly List<CommitEvent> Events = []; internal readonly Dictionary<string, ulong> Last = new(StringComparer.Ordinal); }
+    private readonly Dictionary<Database, CommitEventLog> commitEvents = new(ReferenceEqualityComparer.Instance);
+    private async Task WatchCommits()
     {
+        if (commitEvents.ContainsKey(database)) return;
+        var log = new CommitEventLog(); commitEvents.Add(database, log);
+        await database.SetCommitHookAsync(e => { lock (log.Events) log.Events.Add(e); });
+    }
+    private void CheckCommitEvents()
+    {
+        foreach (var log in commitEvents.Values)
+        {
+            CommitEvent[] events;
+            lock (log.Events) { events = log.Events.ToArray(); log.Events.Clear(); }
+            foreach (var e in events)
+            {
+                var last = log.Last.GetValueOrDefault(e.Database);
+                SimulationStorageChecks.Require(e.Txid > last, $"told of version {e.Txid} of {e.Database} after version {last}");
+                log.Last[e.Database] = e.Txid;
+                var latest = e.Database == "main" ? attempted : attached.TryGetValue(e.Database, out var attachment) ? attachment.Attempted : ulong.MaxValue;
+                SimulationStorageChecks.Require(e.Txid <= latest, $"told of version {e.Txid} of {e.Database}, which was never attempted (latest attempted {latest})");
+            }
+        }
+    }
+    private async Task Configure()
+    {
+        await WatchCommits();
         database.MaxStorageBytes = trace.MaxStorage; database.SetWorkMem(trace.WorkMemory);
         var storage = database.CommittedStorageForTesting();
         growthBound = Math.Max(0, storage.LeakedPages); previousReclaimed = false;
@@ -149,7 +183,7 @@ internal sealed partial class SimulationRunner
         }
         var mainBatchOpen = BatchOpen(database, "sim.jed");
         var attachmentBatches = attached.ToDictionary(pair => pair.Key, pair => BatchOpen(pair.Value.Database, pair.Value.File), StringComparer.Ordinal);
-        var start = version; var acknowledged = false;
+        var start = version; var acknowledged = false; var staleKey = false;
         if (step.Operation is "corrupt" or "replay" or "restore")
         {
             if (step.Operation == "corrupt") await CorruptImage(step);
@@ -199,6 +233,7 @@ internal sealed partial class SimulationRunner
                 case "on":
                     if (!sessions.TryGetValue(args[0], out var querying)) { json.Flag("skip", true); break; }
                     var rows = await SimulationRows.Query(querying.Session, step.Sql!);
+                    if (System.Environment.GetEnvironmentVariable("JED_SIM_ROWS") is { Length: > 0 }) foreach (var r in rows.Rendered) Console.Error.WriteLine("ROW " + r);
                     json.Number("rows", rows.Rendered.Length).Number("affected", rows.Affected).Text("hash", rows.Hash).Number("cost", rows.Cost); break;
                 case "commit":
                     if (!sessions.Remove(args[0], out var committing)) { json.Flag("skip", true); break; }
@@ -225,7 +260,13 @@ internal sealed partial class SimulationRunner
                         acknowledged = true;
                         var publication = database.PublishedStateForTesting();
                         var acknowledgedAttachments = AttachmentVersions(published: true);
-                        version = publication.Version;
+                        version = publication.Version; var reported = version;
+                        // A page client whose acknowledgement a disconnect dropped reconnects at the
+                        // version its commit's finish left the owner at (pageservice/README.md §3.1):
+                        // one past its own when a maintenance commit followed, which joins the history
+                        // as it does when the acknowledgement arrives (ObserveMaintenance).
+                        if (trace.Service && network.Disconnected && start < ulong.MaxValue - 1 && version == start + 2 && database.FileRole == "client" &&
+                            roles.DatabaseOf("sim.jed") is { } maintained && maintained.Version == version) version = start + 1;
                         SimulationStorageChecks.Require(version == start || start < ulong.MaxValue && version == start + 1,
                             "commit published an invalid generation transition");
                         SimulationStorageChecks.Require(version == start || pendingDigest is not null,
@@ -249,7 +290,7 @@ internal sealed partial class SimulationRunner
                         if (!(trace.Synchronous == "off" && fs.Fired != "none") && (!trace.Service || database.FileRole == "owner"))
                             await Oracle(() => SimulationStorageChecks.Live(database));
                         if (version != start && !trace.Service) CheckGrowth(beforeCommit, active is null && sessions.Count == 0);
-                        json.Number("version", version);
+                        json.Number("version", reported);
                         await FinishAttachedCommit(attachedBefore, acknowledgedAttachments, active is null && sessions.Count == 0);
                         if (trace.Service) json.Text("role", database.FileRole); break;
                     }
@@ -272,8 +313,9 @@ internal sealed partial class SimulationRunner
                     finally { await closing.Session.DisposeAsync(); }
                     break;
                 case "clock": clock = checked(clock + long.Parse(args[0], CultureInfo.InvariantCulture)); break;
+                case "revoke": await Revoke(args.Length > 0 && args[0] == "commit"); break;
                 case "reopen":
-                    await CloseClean(); database = await Database.OpenFileAsync("sim.jed", processOptions = Options()); Configure(); await ReattachDomains();
+                    await CloseClean(); database = await Database.OpenFileAsync("sim.jed", processOptions = Options()); await Configure(); await ReattachDomains();
                     if (trace.Service) processes.Add(0, new(database, processOptions));
                     version = database.Version; var reopened = await Digest();
                     SimulationStorageChecks.Require(history[version].Contains(reopened), "clean reopen changed contents");
@@ -301,7 +343,7 @@ internal sealed partial class SimulationRunner
                     else await database.CompactAsync();
                     version = database.Version;
                     SimulationStorageChecks.Require(version == start + 1 && pendingDigest == await Digest(), "compaction changed contents or generation incorrectly");
-                    AddHistory(version, pendingDigest); floor = version; Configure(); json.Number("version", version); break;
+                    AddHistory(version, pendingDigest); floor = version; await Configure(); json.Number("version", version); break;
                 case "check":
                     if (!trace.Service || database.FileRole == "owner") await Oracle(() => SimulationStorageChecks.Live(database));
                     await Fields(false); await AttachedFields(false); break;
@@ -319,8 +361,12 @@ internal sealed partial class SimulationRunner
             if (System.Environment.GetEnvironmentVariable("JED_SIM_DIAGNOSTICS") == "1") Console.Error.WriteLine($"simulation step {step.Index}: {error}");
             if (error.SqlState == SqlStates.DataCorrupted) throw new InvalidDataException("unexpected corruption outside corruption mode", error);
             json.Text("error", error.SqlState); RecordAttempt(start);
+            staleKey = step.Operation == "open" && trace.Service && trace.Encrypted && error.SqlState is SqlStates.StaleKey or "28P02";
         }
         Emit();
+        // A session that finds its process's data key stale fails to open, and the host reopens the
+        // process with the database's current key (S13, encrypted.md §14). Its sessions end.
+        if (staleKey) { await ReopenProcess(selectedProcess); json.Start(step.Index, "reopened").Number("pid", selectedProcess); Emit(); return; }
         if (trace.Service)
         {
             await network.SettleAsync();
@@ -415,7 +461,7 @@ internal sealed partial class SimulationRunner
         SimulationStorageChecks.Require(opened, "recovery cannot unlock with any authorized simulation key");
         if (trace.Service) processes.Add(0, new(database, processOptions));
         if (key != oldKey || keyAttempt is not null) { json.Start(step, "unlocked").Number("key", key); Emit(); }
-        Configure(); version = database.Version;
+        await Configure(); version = database.Version;
         await ReattachDomains();
         SimulationStorageChecks.Require(version >= floor && version <= attempted, $"recovered generation {version} outside durability window {floor}..{attempted}");
         var digest = await Digest();

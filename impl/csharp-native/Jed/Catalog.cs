@@ -14,7 +14,7 @@ internal sealed record CatalogColumn(string Name, TypeSpec Type, bool NotNull = 
     // §5: a virtual generated column (format v62 flag bit 0); its slot is always NULL.
     internal bool Virtual { get; init; }
 }
-internal sealed record CatalogHostDependency(string Name, byte[] Arguments, byte Result, string Component, uint Version);
+internal sealed record CatalogHostDependency(string Name, SqlType[] Arguments, SqlType Result, string Component, uint Version);
 internal sealed record CatalogCheck(string Name, string Expression, CatalogHostDependency[]? HostDependencies = null);
 internal sealed record CatalogIndexKey(int Column, string? Expression = null, byte Options = 0)
 {
@@ -70,10 +70,18 @@ internal sealed record CatalogTable(string Name, CatalogColumn[] Columns, int[] 
             if (fixedKey > ushort.MaxValue) fixedKey = 0;
         }
         return new(Columns.Select((column, index) => new StorageColumn(StoredValues.Width(column.Type), keyOffsets[index],
-            column.Type.Type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time || column.Type.Type.Kind == SqlKind.Decimal && StoredValues.Width(column.Type) is > 0 and <= 8,
-            column.Type.Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Json,
-            column.Type.Type.Kind == SqlKind.Array && column.Type.Type.Element!.IsInteger() ? StoredValues.Width(new(column.Type.Type.Element!)) : 0)).ToArray(), fixedKey);
+            (column.Type.Type.IsHost ? IntegerLayout(HostCarrier.UseClass(column.Type)) : IntegerLayout(column.Type.Type)) || column.Type.Type.Kind == SqlKind.Decimal && StoredValues.Width(column.Type) is > 0 and <= 8,
+            column.Type.Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Json or SqlKind.Jsonpath || column.Type.Type.IsHost && HostCarrier.UseClass(column.Type).Kind == HostClassKind.Varbytes,
+            column.Type.Type.Kind == SqlKind.Array && IntegerLayout(column.Type.Type.Element!) ? StoredValues.Width(new(column.Type.Type.Element!)) : 0,
+            column.Type.Type.Kind == SqlKind.Boolean || column.Type.Type.IsHost && HostCarrier.UseClass(column.Type).Kind == HostClassKind.Bool)).ToArray(), fixedKey);
     }
+    // layout-classes.md §3: integer-class bodies (the integer types, temporal instants, integer-class
+    // host types and bytes(2/4/8)) take kinds 1/6 as scalars and kind 4 as array elements (format v68).
+    private static bool IntegerLayout(SqlType type) =>
+        type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time ||
+        type.Host is { } host && IntegerLayout(host.Class);
+    private static bool IntegerLayout(HostClass hostClass) =>
+        hostClass is { Kind: HostClassKind.Int16 or HostClassKind.Int32 or HostClassKind.Int64 } or { Kind: HostClassKind.Bytes, Width: 2 or 4 or 8 };
 
     internal StorageRecord EncodeRow(IReadOnlyList<SqlValue> values, long rowid = 0)
     {
@@ -194,18 +202,21 @@ internal sealed partial record Catalog(CatalogTable[] Tables, CatalogComposite[]
         };
     }
 
-    internal static ValueTask<Catalog> ReadAsync(StoragePager pager, StorageMeta meta, CancellationToken cancellationToken = default) => ReadAsync(pager, meta, default, cancellationToken);
-    internal static ValueTask<Catalog> ReadAsync(StoragePager pager, StorageEncryptedMeta meta, CancellationToken cancellationToken = default) => ReadAsync(pager, meta.Header, meta.RootTag, cancellationToken);
-    private static async ValueTask<Catalog> ReadAsync(StoragePager pager, StorageMeta meta, ReadOnlyMemory<byte> rootTag, CancellationToken cancellationToken)
+    internal static ValueTask<Catalog> ReadAsync(StoragePager pager, StorageMeta meta, CancellationToken cancellationToken = default, HostRegistry? hosts = null) => ReadAsync(pager, meta, default, cancellationToken, hosts);
+    internal static ValueTask<Catalog> ReadAsync(StoragePager pager, StorageEncryptedMeta meta, CancellationToken cancellationToken = default, HostRegistry? hosts = null) => ReadAsync(pager, meta.Header, meta.RootTag, cancellationToken, hosts);
+    private static async ValueTask<Catalog> ReadAsync(StoragePager pager, StorageMeta meta, ReadOnlyMemory<byte> rootTag, CancellationToken cancellationToken, HostRegistry? hosts)
     {
         var (shape, entries) = await CatalogTree.ReadAsync(pager, meta, rootTag, cancellationToken).ConfigureAwait(false);
-        var builder = CatalogTree.Parse(entries, meta, pager.Encrypted);
+        var builder = CatalogTree.Parse(entries, meta, pager.Encrypted, hosts);
         var catalog = new Catalog(builder.Tables.ToArray(), builder.Types.ToArray(),
             builder.Sequences.ToArray(), builder.Collations.ToArray(), builder.Statistics.ToArray(), builder.Views.ToArray())
         { TreeShape = shape, TreeEntries = entries, Enums = builder.Enums.ToArray(), Domains = builder.Domains.Count == 0 ? null : builder.Domains.ToArray() };
-        catalog.Validate();
-        try { return catalog.BindTypes(); }
+        Catalog bound;
+        try { bound = catalog.BindTypes(); }
         catch (SqlException error) when (error.SqlState == SqlStates.ProgramLimitExceeded) { throw StorageFormat.Corrupt("composite nesting exceeds format limit"); }
+        // Validation decodes statistic values, so an enum column's type needs its labels bound first.
+        bound.Validate();
+        return bound;
     }
 
     // The entries of this catalog in key order; validation precedes encoding.

@@ -36,12 +36,34 @@ internal sealed partial class SimulationRunner
         selectedProcess = pid;
         var options = Options();
         var opened = await Database.OpenFileAsync("sim.jed", options);
-        processes.Add(pid, new(opened, options)); database = opened; processOptions = options; Configure();
+        processes.Add(pid, new(opened, options)); database = opened; processOptions = options; await Configure();
         await ReattachDomains();
         var digest = await Digest(); var observed = database.Version;
         SimulationStorageChecks.Require(observed >= floor && observed <= attempted && history.TryGetValue(observed, out var values) && values.Contains(digest),
             "spawned process observed unrecorded contents or generation");
         json.Number("version", observed); WriteAttachmentVersions(AttachmentVersions());
+    }
+    // simulation-testing.md §5 `revoke [commit]`: main's owner revokes every page client's write
+    // transaction now, or (armed) inside the next page client's commit once it has planned.
+    private async Task Revoke(bool atCommit)
+    {
+        var owner = processes.Values.Select(process => process.Database).FirstOrDefault(candidate => candidate.OwnsPageServiceForTesting);
+        if (owner is null) { json.Flag("skip", true); return; }
+        if (atCommit) { Database.ClientCommitPlannedForTesting = owner.RevokePageClientWritesForTesting; json.Text("at", "commit"); return; }
+        await owner.RevokePageClientWritesForTesting();
+        // Every page client's cache is emptied, so its next page read reaches the owner.
+        foreach (var process in processes.Values) if (process.Database.HasPageClient) process.Database.DropPageCacheForTesting();
+        await network.SettleAsync();
+    }
+    private async Task ReopenProcess(int pid)
+    {
+        if (!processes.Remove(pid, out var process)) return;
+        await FinishProcess(pid, process, false);
+        selectedProcess = pid;
+        var options = Options();
+        var opened = await Database.OpenFileAsync("sim.jed", options);
+        processes.Add(pid, new(opened, options)); database = opened; processOptions = options; await Configure();
+        await ReattachDomains();
     }
     private async Task DisconnectProcess(int pid)
     {

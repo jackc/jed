@@ -50,7 +50,7 @@ internal static class PageWireTests
             Corpus.Equal<PageWireMessage?>(null, await PageWire.ReadAsync(fragmented, pageSize), "clean stream EOF");
             frames++;
         }
-        if (frames != 27 || owners != 2 || malformed != 14) throw new InvalidDataException($"changed wire fixture coverage: {frames}/{owners}/{malformed}");
+        if (frames != 34 || owners != 2 || malformed != 16) throw new InvalidDataException($"changed wire fixture coverage: {frames}/{owners}/{malformed}");
         using (var hostile = new FragmentedStream(Convert.FromHexString("0100000100000000")))
         {
             try { _ = await PageWire.ReadAsync(hostile); }
@@ -69,6 +69,7 @@ internal static class PageWireTests
         "u32" => uint.Parse(value, CultureInfo.InvariantCulture), "u64" => ulong.Parse(value, CultureInfo.InvariantCulture),
         "bool" => bool.Parse(value), "string" or "sqlstate" => value, "id16" => Convert.FromHexString(value),
         "page" => Page(value, pageSize),
+        "string_list" => value.Length == 0 ? Array.Empty<string>() : value.Split(','),
         "u32_list" => Split(value, ',').Select(v => uint.Parse(v, CultureInfo.InvariantCulture)).ToArray(),
         "digest_list" => Split(value, ',').Select(v => { var pair = v.Split('='); return new PageWireDigest(uint.Parse(pair[0], CultureInfo.InvariantCulture), ulong.Parse(pair[1], CultureInfo.InvariantCulture)); }).ToArray(),
         "page_list" => Split(value, ';').Select(v => Page(v, pageSize)).ToArray(),

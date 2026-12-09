@@ -3,7 +3,8 @@ namespace Jed;
 internal static partial class StatementExecution
 {
     private sealed record ConflictArbiter(bool Primary, CatalogIndex? Index, CatalogExclusion? Exclusion = null);
-    private sealed record UpsertRow(StorageRecord? Old, StorageRecord Record, SqlValue[] Values, byte[]? ArbiterKey);
+    // Unchanged: DO UPDATE's columns that keep the stored row's chains (large-values.md §15.2).
+    private sealed record UpsertRow(StorageRecord? Old, StorageRecord Record, SqlValue[] Values, byte[]? ArbiterKey, StorageRecord? Stored = null, IReadOnlySet<int>? Unchanged = null);
     private static string BtreeClass(SqlType type) => type.Kind switch
     {
         SqlKind.I16 => "int2_ops", SqlKind.I32 => "int4_ops", SqlKind.I64 => "int8_ops", SqlKind.Boolean => "bool_ops",
@@ -190,6 +191,7 @@ internal static partial class StatementExecution
             }
             if (assignments is null) continue;
             if (conflictsWithPlanned) throw new SqlException(SqlStates.CardinalityViolation, "ON CONFLICT cannot affect the same row twice");
+            var stored = existing!;
             existing = await readTree.MaterializeRecordAsync(existing!, token).ConfigureAwait(false);
             var before = table.DecodeRow(existing); var scope = before.Concat(values).ToArray();
             // views.md §15.7: under DO UPDATE the existing row must be visible through every view
@@ -210,7 +212,12 @@ internal static partial class StatementExecution
             Generate(table, after, meter, pending.Catalog, assignments.Where(assignment => table.Columns[assignment.Slot].Generated is null).Select(assignment => assignment.Slot).ToArray());
             Validate(table, after, meter, pending.Catalog); await ValidateViewChecks(insert.ViewChecks, after, meter).ConfigureAwait(false);
             var encoded = table.EncodeRow(after, table.PrimaryKey.Length == 0 ? KeyEncoding.ReadInteger(existing!.Key) : 0);
-            updated.Add(Convert.ToHexString(existing!.Key)); planned.Add(new(existing, encoded, after, null));
+            // large-values.md §15.2: a column the action neither assigns nor recomputes (as a generated
+            // column), outside the primary key, keeps its stored chain as an UPDATE's does.
+            var written = assignments.Select(assignment => assignment.Slot).Concat(RecomputedColumns(table,
+                assignments.Where(assignment => table.Columns[assignment.Slot].Generated is null).Select(assignment => assignment.Slot).ToArray())).ToHashSet();
+            var unchanged = Enumerable.Range(0, table.Columns.Length).Where(slot => !table.PrimaryKey.Contains(slot) && !written.Contains(slot)).ToHashSet();
+            updated.Add(Convert.ToHexString(existing!.Key)); planned.Add(new(existing, encoded, after, null, stored, unchanged));
         }
         // Phase two preserves the specified physical history: all inserts, then
         // replacements, each retaining its phase-one source order.
@@ -257,7 +264,9 @@ internal static partial class StatementExecution
         {
             if (await tree.FindAsync(row.Record.Key, token).ConfigureAwait(false) is not null &&
                 (row.Old is null || !inPlace.Contains(Convert.ToHexString(row.Old.Key)))) throw new SqlException(SqlStates.UniqueViolation, "duplicate primary key");
-            tree = await tree.UpsertAsync(tree.PrepareRecord(row.Record, meter), token).ConfigureAwait(false);
+            var prepared = tree.PrepareRecord(row.Record, meter);
+            if (row.Stored is not null && row.Unchanged is not null) prepared = tree.KeepUnchangedChains(prepared, row.Stored, row.Unchanged);
+            tree = await tree.UpsertAsync(prepared, token).ConfigureAwait(false);
             var indexTable = row.Old is null ? table : changedIndexes.GetValueOrDefault(Convert.ToHexString(row.Old.Key), table);
             if (!rekeys && row.Old is not null && priorRecords.TryGetValue(Convert.ToHexString(row.Old.Key), out var prior))
                 await RemoveIndexes(database, pending, indexTable, prior, meter, token, row.Values, row.Record.Key).ConfigureAwait(false);

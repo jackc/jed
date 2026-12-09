@@ -42,6 +42,11 @@ internal static class ProcessActor
                 _ => throw new SqlException("0A000", "actor transport is not implemented: " + action)
             };
             var activeDatabase = database;
+            // change-notifications.md: COMMIT_HOOK records events, COMMIT_EVENTS returns and clears them.
+            var events = new List<string>();
+            static string Render(CommitEvent e) =>
+                $"{e.Database} {e.Txid} {(e.Tables is null ? "?" : e.Tables.Count == 0 ? "-" : string.Join(',', e.Tables))}{(e.SchemaChanged ? " schema" : "")}";
+            string Drain() { lock (events) { var text = string.Join("; ", events); events.Clear(); return text; } }
             Console.WriteLine("READY"); await Console.Out.FlushAsync().ConfigureAwait(false);
             while (await Console.In.ReadLineAsync().ConfigureAwait(false) is { } line)
             {
@@ -109,6 +114,19 @@ internal static class ProcessActor
                                 finally { activeDatabase.ReleaseAttachmentRegistry(); }
                             }
                             break;
+                        case "DATA_VERSION":
+                            value = (await activeDatabase.DataVersionAsync(argument.Length == 0 ? "main" : argument).ConfigureAwait(false)).ToString(CultureInfo.InvariantCulture); break;
+                        case "COMMIT_HOOK":
+                            await activeDatabase.SetCommitHookAsync(e => { lock (events) events.Add(Render(e)); }).ConfigureAwait(false); break;
+                        case "COMMIT_EVENTS": value = Drain(); break;
+                        case "COMMIT_EVENTS_WAIT":
+                        {
+                            // Another process's commits arrive on a delivery task (at most 10 s).
+                            var want = int.Parse(argument, CultureInfo.InvariantCulture);
+                            var deadline = DateTime.UtcNow.AddSeconds(10);
+                            while (DateTime.UtcNow < deadline) { lock (events) if (events.Count >= want) break; await Task.Delay(5).ConfigureAwait(false); }
+                            value = Drain(); break;
+                        }
                         case "HANGUP_NEXT_ACK": activeDatabase.BeforeNextAcknowledgementForTesting(() => throw new IOException("injected lost acknowledgement")); break;
                         case "CRASH_NEXT_ACK": activeDatabase.BeforeNextAcknowledgementForTesting(() => System.Environment.Exit(86)); break;
                         case "CLOSE":

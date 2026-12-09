@@ -11,23 +11,36 @@ internal static class HostDependencies
             {
                 if (string.IsNullOrEmpty(function.ComponentId) || immutable && function.Volatility != FunctionVolatility.Immutable)
                     throw new SqlException(SqlStates.InvalidObjectDefinition, "stored host function requires a component identity and permitted volatility");
-                var entry = new CatalogHostDependency(function.Name, function.Arguments.Select(StoredValues.TypeCode).ToArray(),
-                    StoredValues.TypeCode(function.Result), function.ComponentId, function.SemanticVersion ?? 0);
-                if (!entries.Any(prior => prior.Name == entry.Name && prior.Arguments.SequenceEqual(entry.Arguments))) entries.Add(entry);
+                var entry = new CatalogHostDependency(function.Name, function.Arguments.ToArray(), function.Result, function.ComponentId, function.SemanticVersion ?? 0);
+                if (!entries.Any(prior => prior.Name == entry.Name && Same(prior.Arguments, entry.Arguments))) entries.Add(entry);
             }
             foreach (var argument in expression.Args) Visit(argument);
         }
         foreach (var expression in expressions) Visit(expression);
-        return entries.Count == 0 ? null : entries.OrderBy(entry => entry.Name, Utf8NameComparer.Instance)
-            .ThenBy(entry => Convert.ToHexString(entry.Arguments), StringComparer.Ordinal).ToArray();
+        return entries.Count == 0 ? null : entries.OrderBy(entry => entry, Order.Instance).ToArray();
     }
+    // format.md v74: by name, then the argument types' names one by one, a list before every
+    // list it is a prefix of.
+    internal sealed class Order : IComparer<CatalogHostDependency>
+    {
+        internal static readonly Order Instance = new();
+        public int Compare(CatalogHostDependency? left, CatalogHostDependency? right)
+        {
+            var order = Utf8NameComparer.Instance.Compare(left!.Name, right!.Name);
+            for (var i = 0; order == 0 && i < Math.Min(left.Arguments.Length, right.Arguments.Length); i++)
+                order = Utf8NameComparer.Instance.Compare(TypeDirectory.NameOf(left.Arguments[i]), TypeDirectory.NameOf(right.Arguments[i]));
+            return order != 0 ? order : left.Arguments.Length.CompareTo(right.Arguments.Length);
+        }
+    }
+    internal static bool Same(IReadOnlyList<SqlType> left, IReadOnlyList<SqlType> right) =>
+        left.Count == right.Count && left.Zip(right).All(pair => TypeDirectory.NameOf(pair.First) == TypeDirectory.NameOf(pair.Second));
     internal static void Verify(CatalogHostDependency[]? pins, DatabaseEnvironment? environment)
     {
         foreach (var pin in pins ?? [])
         {
-            var function = environment?.Functions.FirstOrDefault(function => function.Name == pin.Name && function.Arguments.Select(StoredValues.TypeCode).SequenceEqual(pin.Arguments));
+            var function = environment?.Functions.FirstOrDefault(function => function.Name == pin.Name && Same(function.Arguments, pin.Arguments));
             if (function is null) throw new SqlException(SqlStates.UndefinedFunction, "stored expression host function is missing: " + pin.Name);
-            if (StoredValues.TypeCode(function.Result) != pin.Result || function.ComponentId != pin.Component || (function.SemanticVersion ?? 0) != pin.Version)
+            if (TypeDirectory.NameOf(function.Result) != TypeDirectory.NameOf(pin.Result) || function.ComponentId != pin.Component || (function.SemanticVersion ?? 0) != pin.Version)
                 throw new SqlException(SqlStates.CollationVersionMismatch, "stored host function component or version changed: " + pin.Name);
         }
     }
@@ -40,14 +53,14 @@ internal static class HostDependencies
             if (node.HostFunction is { } function)
             {
                 seen.Add(function);
-                if (!(pins ?? []).Any(pin => pin.Name == function.Name && pin.Arguments.SequenceEqual(function.Arguments.Select(StoredValues.TypeCode)) &&
-                    pin.Result == StoredValues.TypeCode(function.Result) && pin.Component == function.ComponentId && pin.Version == (function.SemanticVersion ?? 0)))
+                if (!(pins ?? []).Any(pin => pin.Name == function.Name && Same(pin.Arguments, function.Arguments) &&
+                    TypeDirectory.NameOf(pin.Result) == TypeDirectory.NameOf(function.Result) && pin.Component == function.ComponentId && pin.Version == (function.SemanticVersion ?? 0)))
                     throw new SqlException(SqlStates.CollationVersionMismatch, "stored expression resolves to a different host function");
             }
             foreach (var argument in node.Args) Visit(argument);
         }
         foreach (var expression in expressions) Visit(expression);
-        if ((pins ?? []).Any(pin => !seen.Any(function => function.Name == pin.Name && pin.Arguments.SequenceEqual(function.Arguments.Select(StoredValues.TypeCode)))))
+        if ((pins ?? []).Any(pin => !seen.Any(function => function.Name == pin.Name && Same(pin.Arguments, function.Arguments))))
             throw new SqlException(SqlStates.CollationVersionMismatch, "stored host function was captured by a different overload");
     }
 

@@ -723,14 +723,19 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
     }
     internal static bool HasModifier(TypeSpec spec) => spec.Precision is not null || spec.Scale is not null || spec.Length is not null || spec.IntervalFields != 0 || spec.Typmod is not null;
     internal static HostRegistry HostRegistryOf(Expression expression) => expression.Context?.Environment?.Hosts ?? HostRegistry.Current.Value ?? HostRegistry.Empty;
+    // Separate so the element lambda's closure is not allocated on every scalar ApplyModifier.
+    private static SqlValue ApplyElementModifier(SqlArray array, TypeSpec spec, bool explicitCast)
+    {
+        var element = spec with { Type = array.ElementType, Domain = null, Plan = null };
+        return SqlValue.Array(new SqlArray(array.ElementType, array.Values.Select(item => ApplyModifier(item, element, explicitCast)), array.Dimensions, array.LowerBounds));
+    }
     internal static SqlValue ApplyModifier(SqlValue value, TypeSpec spec, bool explicitCast = true)
     {
         if (value.IsNull) return value;
         if (value.Type.Kind == SqlKind.Array)
         {
             if (!HasModifier(spec)) return value;
-            var array = value.AsArray(); var element = spec with { Type = array.ElementType, Domain = null, Plan = null };
-            return SqlValue.Array(new SqlArray(array.ElementType, array.Values.Select(item => ApplyModifier(item, element, explicitCast)), array.Dimensions, array.LowerBounds));
+            return ApplyElementModifier(value.AsArray(), spec, explicitCast);
         }
         if (value.Type.IsHost && spec.Typmod is { } typmod) return HostTypmods.Apply(value, typmod, explicitCast);
         if (value.Type == SqlType.Interval) return SqlValue.Interval(IntervalInput.Adjust(value.AsInterval(), spec.IntervalFields, spec.Precision));

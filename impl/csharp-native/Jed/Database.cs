@@ -13,6 +13,10 @@ internal sealed class PendingDatabase(DatabaseSnapshot before)
     internal HashSet<uint> RetiredPages = [];
     internal bool Changed;
     internal bool TrackMemory;
+    // change-notifications.md §2.1: relations rewritten wholesale (a refresh, a rewriting ALTER)
+    // whose rows may equal the committed ones, and the commit's table set once computed.
+    internal HashSet<string> Rewritten = new(StringComparer.Ordinal);
+    internal CommitTableSet? TableSet;
     internal long PendingBytes => Trees.Values.Concat(IndexTrees.Values).Aggregate(0L, (bytes, tree) => Meter.Add(bytes, tree.PendingBytes));
     internal void ForgetPendingKeys()
     {
@@ -23,7 +27,7 @@ internal sealed class PendingDatabase(DatabaseSnapshot before)
     internal StorageRecovered? StorageBefore;
     internal long Role;
     internal Database.FileWriteContext? FileWrite;
-    internal PendingDatabase Fork() => new(Before) { Catalog = Catalog, Trees = new(Trees, StringComparer.Ordinal), IndexTrees = new(IndexTrees, StringComparer.Ordinal), RetiredPages = new(RetiredPages), Changed = Changed, TrackMemory = TrackMemory, WriterGate = WriterGate, StorageBefore = StorageBefore, Role = Role, FileWrite = FileWrite };
+    internal PendingDatabase Fork() => new(Before) { Catalog = Catalog, Trees = new(Trees, StringComparer.Ordinal), IndexTrees = new(IndexTrees, StringComparer.Ordinal), RetiredPages = new(RetiredPages), Rewritten = new(Rewritten, StringComparer.Ordinal), Changed = Changed, TrackMemory = TrackMemory, WriterGate = WriterGate, StorageBefore = StorageBefore, Role = Role, FileWrite = FileWrite };
 }
 
 /// <summary>A shared database handle. Sessions serialize their own operations; readers retain a committed snapshot.</summary>
@@ -83,7 +87,7 @@ public sealed partial class Database : IAsyncDisposable
         {
             var recovered = await StorageRecovery.OpenAsync(store, cancellationToken).ConfigureAwait(false);
             var pager = new StoragePager(store, recovered.Meta.PageSize);
-            var catalog = await Catalog.ReadAsync(pager, recovered.Meta, cancellationToken).ConfigureAwait(false);
+            var catalog = await Catalog.ReadAsync(pager, recovered.Meta, cancellationToken, environment?.Hosts).ConfigureAwait(false);
             catalog = await StorageTree.ValidateCatalogSpinesAsync(pager, catalog, recovered.Meta, cancellationToken).ConfigureAwait(false);
             return new(pager, recovered, catalog, environment) { ephemeral = ephemeral };
         }
@@ -111,8 +115,12 @@ public sealed partial class Database : IAsyncDisposable
     {
         lock (gate) { Check(); return new(this, options); }
     }
-    internal ValueTask<SnapshotPin> PinAsync(CancellationToken cancellationToken = default) =>
-        fileState is null ? PinMemoryAsync(cancellationToken) : PinFileAsync(cancellationToken);
+    internal async ValueTask<SnapshotPin> PinAsync(CancellationToken cancellationToken = default)
+    {
+        var pin = fileState is null ? await PinMemoryAsync(cancellationToken).ConfigureAwait(false) : await PinFileAsync(cancellationToken).ConfigureAwait(false);
+        ObserveVersion(pin.Snapshot.Meta.TransactionId);
+        return pin;
+    }
     private async ValueTask<SnapshotPin> PinMemoryAsync(CancellationToken token)
     {
         while (true)
@@ -189,7 +197,13 @@ public sealed partial class Database : IAsyncDisposable
     }
     internal async ValueTask<PendingDatabase> BeginWriteAsync(CancellationToken cancellationToken)
     {
-        if (fileState is not null) return await BeginFileWriteAsync(cancellationToken).ConfigureAwait(false);
+        if (fileState is not null)
+        {
+            // change-notifications.md §4: a writer observes its base before it commits on top of it.
+            var pending = await BeginFileWriteAsync(cancellationToken).ConfigureAwait(false);
+            ObserveVersion(pending.Before.Meta.TransactionId);
+            return pending;
+        }
         await writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try { lock (gate) { Check(); return new(current) { WriterGate = writer, StorageBefore = committer.Current }; } }
         catch { writer.Release(); throw; }
@@ -220,6 +234,7 @@ public sealed partial class Database : IAsyncDisposable
     {
         CheckPendingRole(pending);
         if (!pending.Changed) return;
+        pending.TableSet = NotificationTableSet(pending);
         var prepared = await PrepareCommitAsync(pending, "main", cancellationToken, durability: true).ConfigureAwait(false);
         await DomainPublication.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -227,19 +242,36 @@ public sealed partial class Database : IAsyncDisposable
             if (ephemeral)
             {
                 await committer.StageMemoryAsync(prepared.Plan, cancellationToken).ConfigureAwait(false);
-                committer.AdoptStagedMemory(prepared.Plan); AdoptPreparedCommit(prepared);
+                committer.AdoptStagedMemory(prepared.Plan); QueueCommitEvent(pending, prepared.Plan.Meta.TransactionId); AdoptPreparedCommit(prepared);
             }
             else
             {
                 using var publication = await CommitFileOrMemoryAsync(pending, prepared.Plan, cancellationToken).ConfigureAwait(false);
+                QueueCommitEvent(pending, prepared.Plan.Meta.TransactionId);
                 if (pending.FileWrite?.ResolvedAfterRoleChange != true) AdoptPreparedCommit(prepared);
             }
         }
         finally { DomainPublication.Release(); }
+        await FlushCommitNoticesAsync().ConfigureAwait(false);
         // A lost acknowledgement resolved as committed through a new role: the
         // old snapshot cannot be adopted, so publish the committed generation
         // the new role serves.
         if (pending.FileWrite?.ResolvedAfterRoleChange == true) await RefreshAfterResolvedCommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+    // change-notifications.md §4: once durable, before the new root is visible, queue the event
+    // (a duplicate of one a page client already queued from its reply is ignored).
+    internal void QueueCommitEvent(PendingDatabase pending, ulong transactionId)
+    {
+        if (pending.TableSet is not { } tables) return;
+        Notifier.Commit(NotifyName, transactionId, tables);
+        // An owner's own commit is sent to its watchers (README.md §3.8).
+        if (pending.FileWrite is null && fileState?.Server is { } server) server.QueueCommitNotice(transactionId, tables);
+    }
+    // simulation-testing.md (service lane): an owner's commit notices are written by the publishing
+    // thread right after its publication, in connection-id order.
+    internal async ValueTask FlushCommitNoticesAsync()
+    {
+        if (fileState?.Server is { } server) await server.FlushCommitNoticesAsync().ConfigureAwait(false);
     }
     internal async ValueTask RefreshAfterResolvedCommitAsync(CancellationToken cancellationToken)
     {

@@ -24,7 +24,12 @@ internal sealed class HostRegistry
     internal static HostCast? Find(SqlType source, SqlType target, HostCastContext context) => For(source, target).Cast(source, target, context);
     internal bool IsEmpty => Types.Count == 0 && Casts.Count == 0 && Operators.Count == 0;
     internal HostType? Find(string name) => byName.GetValueOrDefault(name);
-    internal HostCast? Cast(SqlType source, SqlType target) => Casts.FirstOrDefault(cast => cast.Source == source && cast.Target == target);
+    // A loop, not a capturing LINQ predicate: this runs on every scalar cast (no allocation).
+    internal HostCast? Cast(SqlType source, SqlType target)
+    {
+        for (var i = 0; i < Casts.Count; i++) if (Casts[i].Source == source && Casts[i].Target == target) return Casts[i];
+        return null;
+    }
     /// <summary>A registered cast usable in <paramref name="context"/> (explicit admits all three).</summary>
     internal HostCast? Cast(SqlType source, SqlType target, HostCastContext context)
         => Cast(source, target) is { } cast && cast.Context >= context ? cast : null;

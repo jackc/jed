@@ -88,9 +88,10 @@ internal static class TableAccess
             var before = prefix.ToArray();
             var low = lower is null ? before.Length == 0 ? null : before : before.Concat(lower).ToArray();
             var high = upper is null ? before.Length == 0 ? null : Successor(before) : before.Concat(upper).ToArray();
-            var complete = ordinal == table.PrimaryKey.Length - 1;
-            if (!complete && low is not null && lower is not null && !lowerInclusive) { low = Successor(low); lowerInclusive = true; if (low is null) return new(Empty: true); }
-            if (!complete && high is not null && upper is not null && upperInclusive) { high = Successor(high); upperInclusive = false; }
+            // A range term's endpoints are half-open, [lo, successor(hi)) (cost.md §3 "index_fetch"):
+            // only equalities make a point bound, so `id BETWEEN 5 AND 5` is a range.
+            if (low is not null && lower is not null && !lowerInclusive) { low = Successor(low); lowerInclusive = true; if (low is null) return new(Empty: true); }
+            if (high is not null && upper is not null && upperInclusive && Successor(high) is { } next) { high = next; upperInclusive = false; }
             if (upper is null) upperInclusive = false;
             return new(low, lowerInclusive, high, upperInclusive);
         }

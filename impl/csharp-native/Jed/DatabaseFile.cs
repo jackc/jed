@@ -381,13 +381,13 @@ public sealed partial class Database
             if (state.Reconnect is { } reconnect)
             {
                 var remote = await reconnect(token).ConfigureAwait(false);
-                lock (gate) { EndFileRole(); state.Client = remote; state.NeedsElection = false; }
+                lock (gate) { EndFileRole(); state.Client = remote; state.NeedsElection = false; } AttachWatch(remote);
                 ObserveClient(remote); return;
             }
             if (state.Options.RoleHost is { } roleHost)
             {
                 var elected = await roleHost.ElectAsync(state.Path, state.Options.ReadOnly, token).ConfigureAwait(false);
-                lock (gate) { EndFileRole(); state.Client = elected; state.Ledger = null; state.NeedsElection = false; }
+                lock (gate) { EndFileRole(); state.Client = elected; state.Ledger = null; state.NeedsElection = false; } AttachWatch(elected);
                 if (elected is null)
                 {
                     await AdoptElectedOwnerAsync(token).ConfigureAwait(false);
@@ -400,7 +400,7 @@ public sealed partial class Database
             PageClientConnection? connection;
             try { connection = await ElectAsync(bundle, state.Options, state.PauseUntil, token).ConfigureAwait(false); }
             catch { bundle.Dispose(); throw; }
-            lock (gate) { EndFileRole(); state.Client = connection; state.Bundle = connection is null ? bundle : null; state.Ledger = null; state.NeedsElection = false; }
+            lock (gate) { EndFileRole(); state.Client = connection; state.Bundle = connection is null ? bundle : null; state.Ledger = null; state.NeedsElection = false; } AttachWatch(connection);
             if (connection is null)
             {
                 await AdoptElectedOwnerAsync(token).ConfigureAwait(false);
@@ -471,7 +471,7 @@ public sealed partial class Database
                 using var pin = pinned;
                 var encrypted = ownedCodec is null ? null : StorageCryptoMeta.Parse(pin.Snapshot.Meta, long.MaxValue) ?? throw StorageFormat.Corrupt("invalid published encrypted meta");
                 var meta = encrypted?.Header ?? ParseServedMeta(pin.Snapshot.Meta);
-                var catalog = encrypted is null ? await Catalog.ReadAsync(snapshotPager, meta, token).ConfigureAwait(false) : await Catalog.ReadAsync(snapshotPager, encrypted, token).ConfigureAwait(false);
+                var catalog = encrypted is null ? await Catalog.ReadAsync(snapshotPager, meta, token, Environment.Hosts).ConfigureAwait(false) : await Catalog.ReadAsync(snapshotPager, encrypted, token, Environment.Hosts).ConfigureAwait(false);
                 catalog = BindEnvironment(catalog, Environment);
                 catalog = await StorageTree.ValidateCatalogSpinesAsync(snapshotPager, catalog, meta, token).ConfigureAwait(false);
                 lock (gate)
@@ -632,7 +632,12 @@ public sealed partial class Database
             if (pending.FileWrite is { } remote)
             {
                 var endWritten = false;
-                try { await remote.Connection.CommitAsync(plan, token, () => endWritten = true).ConfigureAwait(false); }
+                if (Interlocked.Exchange(ref ClientCommitPlannedForTesting, null) is { } planned) await planned().ConfigureAwait(false);
+                try
+                {
+                    await remote.Connection.CommitAsync(plan, token, () => endWritten = true, pending.TableSet ?? CommitTableSet.Unknown,
+                        transactionId => QueueCommitEvent(pending, transactionId)).ConfigureAwait(false);
+                }
                 catch (Exception error) when (endWritten && (error is IOException or OperationCanceledException || error is SqlException { SqlState: SqlStates.ConnectionFailure }))
                 {
                     // Election takes RoleGate. Close takes that gate before
@@ -746,7 +751,7 @@ public sealed partial class Database
                 catch (Exception error) { database.PoisonFile(error); throw new SqlException(SqlStates.IoError, error.Message); }
             }
         }
-        public async ValueTask<ulong> CompleteCommitAsync(CancellationToken token)
+        public async ValueTask<ulong> CompleteCommitAsync(CommitTableSet tables, ulong connection, CancellationToken token)
         {
             database.CheckRole(role); validation!.Complete();
             var dependencies = validation.WrittenIndices.ToHashSet();
@@ -787,7 +792,12 @@ public sealed partial class Database
                     foreach (var index in free) if (!before.FreePages.Contains(index)) database.retiredAt[index] = validation.Meta.TransactionId;
                     foreach (var index in database.retiredAt.Keys.Where(index => !free.Contains(index)).ToArray()) database.retiredAt.Remove(index);
                     state.Ledger.Publish(meta, validation.WrittenIndices);
+                    // change-notifications.md §4: the owner queues a client commit's event (from its
+                    // commit_end) and every other watcher's notice before its sessions adopt it.
+                    database.Notifier.Commit(database.NotifyName, validation.Meta.TransactionId, tables);
+                    state.Server?.QueueCommitNotice(validation.Meta.TransactionId, tables, connection);
                 }
+                database.Notifier.DeliverDetached();
                 return validation.Meta.TransactionId;
             }
             catch (Exception error) { state.Ledger!.FailPublication(error); database.PoisonFile(error); throw; }

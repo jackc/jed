@@ -38,6 +38,9 @@ internal sealed record PackedAggregateInput(CatalogTable Table, StorageTree Tree
         long folded = 0;
         SqlException? filterError = null;
         var settleErrors = !AggregateLanePlan.RequiresAttempt(plan, meter);
+        // A bare count(*) with no filter reads no column, so it decodes no value (a corrupt cell
+        // is XX001 only where a statement touches it, storage.md).
+        var decode = plan.Filter is not null || aggregates.Any(aggregate => aggregate.Argument is not null);
         if (!Scan.Empty && !plan.Empty)
         {
             meter.Checkpoint(token);
@@ -50,7 +53,7 @@ internal sealed record PackedAggregateInput(CatalogTable Table, StorageTree Tree
                 for (var index = Reverse ? chunk.Until - 1 : chunk.From; Reverse ? index >= chunk.From : index < chunk.Until; index += Reverse ? -1 : 1)
                 {
                     meter.Charge(Costs.StorageRowRead); meter.Checkpoint(token);
-                    chunk.DecodeFixedInto(Table, Tree, index, values);
+                    if (decode) chunk.DecodeFixedInto(Table, Tree, index, values);
                     if (filterError is not null) continue;
                     bool keep;
                     try { keep = QueryExecution.Keeps(plan.Filter, values, meter); }

@@ -6,7 +6,7 @@ namespace Jed;
 // Raw storage classes, independent of SQL value ownership. Fixed cells are bare
 // value bodies; variable cells are the leaf's tagged bytes; null is SQL NULL.
 internal sealed record StorageColumn(int Width = 0, int KeyOffset = -1,
-    bool Integer = false, bool Dictionary = false, int ArrayElementWidth = 0);
+    bool Integer = false, bool Dictionary = false, int ArrayElementWidth = 0, bool Bits = false);
 internal sealed record StorageLeafSchema(StorageColumn[] Columns, int FixedKeyWidth = 0);
 internal sealed record StorageRecord(byte[] Key, byte[]?[] Cells)
 {
@@ -119,6 +119,7 @@ internal sealed partial class StorageLeaf
         return bytes.Slice(keyBlob + start, end - start);
     }
 
+    private static readonly ReadOnlyMemory<byte> BitTrue = new byte[] { 1 }, BitFalse = new byte[] { 0 };
     internal ReadOnlyMemory<byte>? Cell(int row, int column)
     {
         if (row < 0 || row >= Count) throw new ArgumentOutOfRangeException(nameof(row));
@@ -130,6 +131,7 @@ internal sealed partial class StorageLeaf
             var bitmap = (Count + 7) / 8;
             if ((bytes[1 + row / 8] & (0x80 >> (row % 8))) != 0) return null;
             if (bytes[0] == 0) return region.Slice(1 + bitmap + row * descriptor.Width, descriptor.Width);
+            if (bytes[0] == 7) return (bytes[1 + bitmap + row / 8] & (0x80 >> (row % 8))) != 0 ? BitTrue : BitFalse;
             return WriteUnsigned(OffsetValue(bytes, Count, descriptor.Width, row), descriptor.Width);
         }
         if (bytes[0] == 0)
@@ -202,6 +204,11 @@ internal sealed partial class StorageLeaf
                     values[column] = StoredValues.FromLeafBytes(bytes.Slice(1 + bitmap + row * descriptor.Width, descriptor.Width), spec);
                     continue;
                 }
+                if (bytes[0] == 7)
+                {
+                    values[column] = StoredValues.FromLeafBytes(((bytes[1 + bitmap + row / 8] & (0x80 >> (row % 8))) != 0 ? BitTrue : BitFalse).Span, spec);
+                    continue;
+                }
                 var value = OffsetValue(bytes, Count, descriptor.Width, row);
                 for (var i = destination.Length - 1; i >= 0; i--) { destination[i] = unchecked((byte)value); value >>= 8; }
             }
@@ -239,6 +246,18 @@ internal sealed partial class StorageLeaf
         if (bytes.IsEmpty) throw StorageFormat.Corrupt("missing column region");
         var kind = bytes[0];
         if (descriptor.Width > 0 && kind == 6) { ValidateExceptionRegion(bytes, descriptor); return; }
+        if (kind == 7)
+        {
+            // format.md v72: kind 7, a null bitmap then a value bitmap, on a bool-class column.
+            var bitmap = (Count + 7) / 8;
+            if (!descriptor.Bits || bytes.Length != 1 + 2 * bitmap) throw StorageFormat.Corrupt("invalid bit region");
+            for (var row = 0; row < bitmap * 8; row++)
+            {
+                var set = (bytes[1 + bitmap + row / 8] & (0x80 >> (row % 8))) != 0;
+                if (set && (row >= Count || (bytes[1 + row / 8] & (0x80 >> (row % 8))) != 0)) throw StorageFormat.Corrupt("set value bit under NULL or padding");
+            }
+            return;
+        }
         if (descriptor.Width > 0 && kind is 0 or 1)
         {
             var bitmap = (Count + 7) / 8;
@@ -354,6 +373,7 @@ internal sealed partial class StorageLeaf
             return 0;
         }
         if (descriptor.Width == 0) return MeasureVariableRegion(descriptor, rows, column);
+        if (descriptor.Bits && rows.Count >= 2) return 1L + 2L * ((rows.Count + 7) / 8);
         var extremes = descriptor.Integer ? new IntegerExtremes() : null;
         for (var i = 0; i < rows.Count; i++)
         {
@@ -681,6 +701,13 @@ internal sealed partial class StorageLeaf
         {
             if (cells[i] is not { } value) { bitmap[i / 8] |= (byte)(0x80 >> (i % 8)); continue; }
             if (value.Length != width) throw new ArgumentException("wrong fixed cell width");
+        }
+        if (descriptor.Bits && count >= 2)
+        {
+            // format.md v72: kind 7 for every bool-class column of a leaf of two or more records.
+            var bits = new byte[1 + 2 * bitmap.Length]; bits[0] = 7; bitmap.CopyTo(bits, 1);
+            for (var i = 0; i < count; i++) if (cells[i] is { } value && value[0] != 0) bits[1 + bitmap.Length + i / 8] |= (byte)(0x80 >> (i % 8));
+            return bits;
         }
         var layout = new IntegerLayout(0, 0, width, 0);
         if (descriptor.Integer)

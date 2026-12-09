@@ -102,16 +102,21 @@ internal static class StorageTests
     private static async Task Catalogs(string fixtureRoot)
     {
         var count = 0;
+        // host-types.md §9: the host-type goldens resolve their directories against the example
+        // extensions (inet, layouts) that wrote them.
+        var builder = DatabaseEnvironment.Builder();
+        Jed.HostExtensions.Inet.Register(builder); Jed.HostExtensions.Layouts.Register(builder);
+        var hosts = builder.Build().Hosts;
         foreach (var fixture in Directory.EnumerateFiles(fixtureRoot, "*.jed").Order(StringComparer.Ordinal))
         {
             var name = Path.GetFileName(fixture);
             if (name.StartsWith("encrypted_", StringComparison.Ordinal) || name == "cow_invalid_free_list.jed") continue;
             await using var device = new FileBlockStore(fixture, FileMode.Open, readOnly: true);
             var before = await StorageRecovery.OpenAsync(device); var pager = new StoragePager(device, before.Meta.PageSize);
-            if (name is "malformed_missing_type.jed" or "malformed_fk_type.jed" or "malformed_generated_flags.jed")
+            if (name is "malformed_missing_type.jed" or "malformed_fk_type.jed" or "malformed_generated_flags.jed" or "malformed_virtual_flags.jed" or "malformed_decimal_scale.jed")
             { await Corrupt(async () => { _ = await Catalog.ReadAsync(pager, before.Meta); }); continue; }
             Catalog catalog;
-            try { catalog = await Catalog.ReadAsync(pager, before.Meta); }
+            try { catalog = await Catalog.ReadAsync(pager, before.Meta, hosts: hosts); }
             catch (Exception error) { throw new InvalidDataException($"catalog read {name}", error); }
             // v56: every stored entry (key and body) re-encodes byte for byte.
             var stored = catalog.TreeEntries!; var encoded = catalog.Entries(false);
@@ -181,11 +186,11 @@ internal static class StorageTests
         {
             ["pk_table.jed"] = [new([integer, new(2, Integer: true)], 4)],
             ["text_table.jed"] = [new([integer, new(Dictionary: true)], 4)],
-            ["bool_table.jed"] = [new([integer, new(1)], 4)],
+            ["bool_table.jed"] = [new([integer, new(1, Bits: true)], 4)],
             ["compact_leaf_table.jed"] = [
                 new([new(4, 0, Integer: true), new(8, 4, Integer: true), new(Dictionary: true),
                     new(8, Integer: true), new(8, Integer: true), new(ArrayElementWidth: 4), new(Dictionary: true)], 12),
-                new([new(Dictionary: true), new(2, Integer: true), new(1), new(4, Integer: true)]), new([])]
+                new([new(Dictionary: true), new(2, Integer: true), new(1, Bits: true), new(4, Integer: true)]), new([])]
         };
         var count = 0;
         foreach (var (name, schemas) in cases)

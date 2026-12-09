@@ -245,6 +245,14 @@ internal sealed partial class StorageTree
                 await StorageLargeValues.WalkChainAsync(record.Cells[i]!, pager, pageCount, (id, _) => dead.Add(id), token).ConfigureAwait(false);
             }
     }
+    // The pages of the existing chains a record carries (not its fresh ones).
+    internal async ValueTask KeptChainPagesAsync(StorageRecord record, HashSet<uint> into, CancellationToken token)
+    {
+        for (var i = 0; i < record.Cells.Length; i++)
+            if (schema.Columns[i].Width == 0 && StorageLargeValues.External(record.Cells[i]) && record.FreshChains?[i] is null &&
+                StorageLargeValues.Inspect(record.Cells[i]!, pager.Encrypted).First != 0)
+                await StorageLargeValues.WalkChainAsync(record.Cells[i]!, pager, pageCount, (id, _) => into.Add(id), token).ConfigureAwait(false);
+    }
     private async ValueTask RetainMovedChains(StorageRecord record, HashSet<uint> dead, CancellationToken token)
     {
         // A re-key deletes the old row before inserting its replacement. Undo

@@ -36,6 +36,8 @@ internal sealed class StoragePager(IBlockStore store, int pageSize, long cacheBy
     internal int PointerSize => Encrypted ? 20 : 4;
     internal int ResidentPages { get { lock (gate) return resident.Count; } }
     internal void Revoke() => Interlocked.Exchange(ref revoked, 1);
+    // simulation-testing.md §5 `revoke`: empty the cache so the next read reaches the store.
+    internal void DropResidentForTesting() { lock (gate) { resident.Clear(); clock.Clear(); hand = null; } }
     private void CheckLive()
     {
         if (Volatile.Read(ref revoked) != 0) throw new SqlException(SqlStates.IoError, "storage was revoked after a failed durable barrier");

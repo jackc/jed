@@ -7,6 +7,7 @@ try
     if (args is ["stress", var stressInput, var stressStorage]) { await StressRunner.Run(stressInput, stressStorage); return 0; }
     if (args is ["native-api"]) { await NativeApiTests.Run(); return 0; }
     if (args is ["host-functions"]) { await HostFunctionTests.Run(); return 0; }
+    if (args is ["change-notifications"]) { await ChangeNotificationTests.Run(); return 0; }
     if (args is ["incremental-reclaim"]) { await IncrementalReclaimTests.Run(); return 0; }
     if (args is ["packed-overwrite"]) { StorageLeafOverwriteTests.Run(); return 0; }
     if (args is ["storage-v53", var storageRoot]) { await StorageV53Tests.Run(storageRoot); return 0; }
@@ -25,6 +26,7 @@ try
         LikeTests.Run();
         await EnvironmentHostTests.Run(root);
         await HostFunctionTests.Run();
+        await ChangeNotificationTests.Run();
         await DatabaseTests.Run();
         StorageLeafOverwriteTests.Run();
         DecimalTests.Run();

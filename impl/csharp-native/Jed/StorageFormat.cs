@@ -15,7 +15,7 @@ internal static class StorageFormat
 {
     // Pinned semantic baseline's format version; never follow a supported-core
     // prototype or a later version implicitly.
-    internal const ushort Version = 56;
+    internal const ushort Version = 75;
     internal const int HeaderSize = 16;
     internal const int DefaultPageSize = 8192;
     private static readonly uint[] Crc32Table = BuildCrc32Table();

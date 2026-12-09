@@ -92,12 +92,15 @@ internal static class CatalogTree
         return (shape, entries.ToArray());
     }
 
-    internal static CatalogBuilder Parse(CatalogEntry[] entries, StorageMeta meta, bool encrypted)
+    internal static CatalogBuilder Parse(CatalogEntry[] entries, StorageMeta meta, bool encrypted, HostRegistry? hosts = null)
     {
         if (entries.Length == 0 || !entries[0].Key.AsSpan().SequenceEqual(DatabaseKey)) throw StorageFormat.Corrupt("missing catalog database entry");
         if (entries[0].Body.Length != 0) throw StorageFormat.Corrupt("nonempty catalog database entry");
         var builder = new CatalogBuilder();
         var definitions = new List<CatalogTable>(); var states = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        // format.md v74: the type directory (group 10, last in key order) resolves first.
+        var directory = TypeDirectory.Read(entries.Skip(1).Where(entry => entry.Key[0] == 10)
+            .Select(entry => (ParseKey(entry.Key).Name, entry.Body)), hosts ?? HostRegistry.Current.Value);
         for (var i = 1; i < entries.Length; i++)
         {
             var (group, name, suffix) = ParseKey(entries[i].Key);
@@ -105,14 +108,16 @@ internal static class CatalogTree
             switch (group)
             {
                 case 0: throw StorageFormat.Corrupt("duplicate catalog database entry");
-                case 4: definitions.Add(CatalogTableCodec.Read(name, ref reader)); break;
+                case 10: continue;
+                case 4: definitions.Add(CatalogTableCodec.Read(name, ref reader, directory)); break;
                 case 5: states.Add(name, entries[i].Body); break;
                 case 6:
                     builder.Statistics.Add(CatalogObjectCodec.ReadStatistic(name, (suffix[0] << 8) | suffix[1], suffix[2], (suffix[3] << 8) | suffix[4], ref reader));
                     break;
-                default: CatalogObjectCodec.Read(group, name, ref reader, builder); break;
+                default: CatalogObjectCodec.Read(group, name, ref reader, builder, directory); break;
             }
         }
+        directory.VerifyUsed();
         if (states.Count != definitions.Count) throw StorageFormat.Corrupt("table state entry has no definition");
         foreach (var definition in definitions)
         {

@@ -13,6 +13,14 @@ public sealed partial class Database
                 throw new SqlException(SqlStates.ObjectInUse, "acknowledgement hook already armed");
         }
     }
+    // simulation-testing.md §5 `revoke commit`: fires in a page client's commit once it has planned.
+    internal static Func<Task>? ClientCommitPlannedForTesting;
+    internal async Task RevokePageClientWritesForTesting()
+    {
+        if (fileState?.Server is { } server) await server.RevokeWritesForTesting().ConfigureAwait(false);
+    }
+    internal bool OwnsPageServiceForTesting => fileState?.Server is not null;
+    internal void DropPageCacheForTesting() { lock (gate) { pager.DropResidentForTesting(); current.Pager?.DropResidentForTesting(); } }
     /// <summary>The currently published main-domain storage generation.</summary>
     public ulong Version { get { lock (gate) { Check(); return current.Meta.TransactionId; } } }
     /// <summary>The oldest retained main-domain snapshot, or the current generation.</summary>

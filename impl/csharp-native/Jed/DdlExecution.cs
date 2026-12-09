@@ -69,7 +69,8 @@ internal static partial class StatementExecution
         if (expression.Op is "null" or "integer" or "decimal" or "text" or "boolean")
         {
             var constant = Assign(expression, column.Type with { Domain = null }, [], [], meter, catalog);
-            return column.Type.Domain is null ? column with { Default = constant, DefaultExpression = null }
+            // enum.md §4: an enum column keeps no constant default, only its expression text.
+            return column.Type.Domain is null && column.Type.Type.Kind != SqlKind.Enum ? column with { Default = constant, DefaultExpression = null }
                 : column with { Default = null, DefaultExpression = text ?? throw new InvalidOperationException("missing persisted default text") };
         }
         var resolved = Resolve.Expr(expression, column.Type.Type); Assignable(resolved.Type, column.Type.Type);

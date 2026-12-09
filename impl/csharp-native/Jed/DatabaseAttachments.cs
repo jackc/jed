@@ -34,7 +34,7 @@ public sealed partial class Database
         try
         {
             created = await CreateInMemoryAsync(cancellationToken: cancellationToken, environment: Environment).ConfigureAwait(false);
-            lock (gate) { Check(); if (attachmentsClosing) throw new SqlException(SqlStates.ObjectInUse, "database is closing"); attachments.Add(name, new(name, created, readOnly)); created = null; }
+            lock (gate) { Check(); if (attachmentsClosing) throw new SqlException(SqlStates.ObjectInUse, "database is closing"); attachments.Add(name, new(name, created, readOnly)); created.ReportTo(Notifier, name); Notifier.Start(name, created.Version); created = null; }
         }
         finally
         {
@@ -59,7 +59,7 @@ public sealed partial class Database
                     throw new SqlException(SqlStates.ObjectNotInPrerequisiteState, "encrypted attachment requires encrypted scratch storage");
                 if (DomainLockOrder == opened.DomainLockOrder || attachments.Values.Any(item => item.Database.DomainLockOrder == opened.DomainLockOrder))
                     throw new SqlException(SqlStates.DuplicateObject, "file is already attached");
-                attachments.Add(name, new(name, opened, options?.ReadOnly == true)); opened = null;
+                attachments.Add(name, new(name, opened, options?.ReadOnly == true)); opened.ReportTo(Notifier, name); Notifier.Start(name, opened.Version); opened = null;
             }
         }
         finally
@@ -78,7 +78,7 @@ public sealed partial class Database
             if (name is "main" or "temp") throw new SqlException(SqlStates.InvalidParameterValue, "cannot detach a built-in domain");
             if (!attachments.TryGetValue(name, out attached!)) throw new SqlException(SqlStates.UndefinedObject, "database is not attached");
             if (domainLeases != 0) throw new SqlException(SqlStates.ObjectInUse, "attachment has live transactions or cursors");
-            attachments.Remove(name); attaching.Add(name);
+            attachments.Remove(name); attaching.Add(name); Notifier.Forget(name);
         }
         try { await attached.Database.DisposeAsync().ConfigureAwait(false); }
         catch { lock (gate) attachments.Add(name, attached); throw; }

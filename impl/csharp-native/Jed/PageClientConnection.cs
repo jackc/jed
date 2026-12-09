@@ -16,6 +16,7 @@ internal sealed class PageClientConnection : IAsyncDisposable
         internal byte ExpectedCode { get; } = expectedCode;
         internal TaskCompletionSource<PageWireMessage> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int Released;
+        internal Action<PageWireMessage>? OnReply { get; init; }
     }
     private void ReleaseSlot(Pending request)
     { if (Interlocked.Exchange(ref request.Released, 1) == 0) requestSlots.Release(); }
@@ -36,6 +37,15 @@ internal sealed class PageClientConnection : IAsyncDisposable
     internal bool OwnerReadOnly { get; }
     internal bool OwnerYields { get; }
     internal event Action<byte, ulong>? Notice;
+    internal event Action<ulong, CommitTableSet>? CommitNotice;
+    internal event Action? Closed;
+    /// <summary>README.md §3.8: start or stop this connection's commit notices; the owner's
+    /// published txid when the setting took effect.</summary>
+    internal async ValueTask<ulong> WatchCommitsAsync(bool on, CancellationToken cancellationToken = default)
+    {
+        var reply = await RequestAsync(0x0e, 0x4e, [("flags", (byte)(on ? 1 : 0))], cancellationToken).ConfigureAwait(false);
+        return reply.Get<ulong>("txid");
+    }
 
     private PageClientConnection(Stream stream, PageWireMessage hello)
     {
@@ -141,7 +151,8 @@ internal sealed class PageClientConnection : IAsyncDisposable
     // Hold the send gate for the entire delta: no independent read request can
     // enter between commit_begin and commit_end. Caller resolves a lost reply by
     // reconnecting and asking commit_status; we never retry a commit blindly.
-    internal async ValueTask<ulong> CommitAsync(StorageCommitPlan plan, CancellationToken cancellationToken = default, Action? commitEndWritten = null)
+    internal async ValueTask<ulong> CommitAsync(StorageCommitPlan plan, CancellationToken cancellationToken = default, Action? commitEndWritten = null,
+        CommitTableSet? tables = null, Action<ulong>? committed = null)
     {
         if (plan.Meta.PageSize != PageSize) throw new ArgumentException("wrong commit page size");
         if (writeEnded) throw new SqlException(SqlStates.IdleInTransactionSessionTimeout, "page-service write transaction expired");
@@ -154,7 +165,11 @@ internal sealed class PageClientConnection : IAsyncDisposable
         catch (SqlException error) when (error.SqlState == SqlStates.ProtocolViolation) { throw new SqlException(SqlStates.ProgramLimitExceeded, "commit manifest does not fit one page-service frame"); }
         _ = beginBytes;
         await requestSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
-        var request = new Pending(0x48);
+        // README.md §3.8: the client's own commit is queued when its `committed` reply is read,
+        // before any later notice on the same stream.
+        var request = new Pending(0x48) { OnReply = committed is null ? null : reply => committed(reply.Get<ulong>("txid")) };
+        var set = tables ?? CommitTableSet.Unknown;
+        if (set.Tables is not null && PageWire.Size("string_list", set.WireTables, PageSize) > PageWire.MaximumFrameLength - 64) set = CommitTableSet.Unknown;
         var acquired = false;
         try
         {
@@ -166,7 +181,7 @@ internal sealed class PageClientConnection : IAsyncDisposable
                 var batch = plan.Body.Skip(from).Take(batchSize).Select(p => new PageWirePage(p.Page, p.Bytes)).ToArray();
                 await WriteLockedAsync(7, new Dictionary<string, object> { ["pages"] = batch }, cancellationToken).ConfigureAwait(false);
             }
-            await RegisterAndWriteAsync(8, request, new Dictionary<string, object>(), cancellationToken).ConfigureAwait(false);
+            await RegisterAndWriteAsync(8, request, new Dictionary<string, object> { ["flags"] = set.Flags, ["tables"] = set.WireTables }, cancellationToken).ConfigureAwait(false);
             commitEndWritten?.Invoke();
         }
         catch (Exception error) { if (acquired) Fail(error); ReleaseSlot(request); if (acquired && error is IOException or SocketException or ObjectDisposedException) ThrowFailed(); throw; }
@@ -240,6 +255,12 @@ internal sealed class PageClientConnection : IAsyncDisposable
             while (true)
             {
                 var reply = await PageWire.ReadAsync(stream, PageSize, stopping.Token).ConfigureAwait(false) ?? throw Lost();
+                if (reply.Code == 0x7d)
+                {
+                    var flags = reply.Get<byte>("flags"); var tables = reply.Get<string[]>("tables");
+                    if (!CommitTableSet.WellFormed(flags, tables)) throw PageWire.Invalid("malformed commit notice");
+                    CommitNotice?.Invoke(reply.Get<ulong>("txid"), CommitTableSet.FromWire(flags, tables)); continue;
+                }
                 if (reply.Code == 0x7e)
                 {
                     Notice?.Invoke(reply.Get<byte>("kind"), reply.Get<ulong>("connection_id")); continue;
@@ -255,7 +276,7 @@ internal sealed class PageClientConnection : IAsyncDisposable
                 {
                     var error = PageWire.Invalid("unexpected reply code"); request.Completion.TrySetException(error); throw error;
                 }
-                else request.Completion.TrySetResult(reply);
+                else { request.OnReply?.Invoke(reply); request.Completion.TrySetResult(reply); }
             }
         }
         catch (Exception error) { Fail(error); }
@@ -269,6 +290,7 @@ internal sealed class PageClientConnection : IAsyncDisposable
         var failure = error is SqlException ? error : new SqlException(SqlStates.ConnectionFailure, "page-service connection lost: " + error.Message);
         if (Interlocked.CompareExchange(ref failed, failure, null) is not null) return;
         stopping.Cancel(); stream.Dispose();
+        try { Closed?.Invoke(); } catch (Exception) { }
         foreach (var pair in pending)
             if (pending.TryRemove(pair.Key, out var request)) { ReleaseSlot(request); request.Completion.TrySetException(failure); }
     }

@@ -4,28 +4,30 @@ internal static class CatalogTableCodec
 {
     // v56: a table definition body (format.md *Table definition entry*). Its
     // name comes from the entry key; roots and the row count are state.
-    internal static CatalogTable Read(string name, ref WireReader reader)
+    internal static CatalogTable Read(string name, ref WireReader reader, TypeDirectory directory)
     {
         var columnCount = reader.U16();
-        if (columnCount == 0) throw StorageFormat.Corrupt("table has no columns");
         var columns = new CatalogColumn[columnCount]; var names = new HashSet<string>(StringComparer.Ordinal);
         for (var i = 0; i < columns.Length; i++)
         {
             var columnName = Name(ref reader); if (!names.Add(columnName)) throw StorageFormat.Corrupt("duplicate column name");
             var code = reader.Byte(); var flags = reader.Byte();
             if ((flags & 0x01) != 0 && (flags & 128) == 0 || (flags & 12) == 12 || ((flags & 32) != 0 && (flags & 16) == 0) ||
-                ((flags & 16) != 0 && (code is < 1 or > 3 || (flags & 10) != 10))) throw StorageFormat.Corrupt("invalid column flags");
+                ((flags & 16) != 0 && (code != TypeDirectory.ScalarCode || (flags & 10) != 10))) throw StorageFormat.Corrupt("invalid column flags");
             // v55 bit 7 is_generated: requires bit 3 (its text), excludes bits 2 and 4.
             var generated = (flags & 128) != 0;
             if (generated && ((flags & 8) == 0 || (flags & 20) != 0)) throw StorageFormat.Corrupt("invalid generated column flags");
-            var spec = ReadType(ref reader, code, out var intervalFields);
-            if (code is 14 or 21 && (flags & ~138) != 0 || code == 22 && (flags & ~202) != 0 || code is 15 or 17 && ((flags & ~(code == 15 && spec.Type.Element == SqlType.Text ? 203 : 139)) != 0 || ((flags & 8) != 0) != generated))
-                throw StorageFormat.Corrupt("invalid recursive column flags");
+            var spec = directory.ReadRest(ref reader, code, out var intervalFields);
+            var textual = spec.Domain is not null || spec.Type.Kind is SqlKind.Text or SqlKind.Bpchar && !spec.Type.IsHost;
+            var textualArray = spec.Type.Kind == SqlKind.Array && (spec.Domain is not null || spec.Type.Element!.Kind is SqlKind.Text or SqlKind.Bpchar && !spec.Type.Element.IsHost);
+            if (code is 14 or 21 && (flags & ~138) != 0 || code == 22 && (flags & ~202) != 0 || code is 15 or 17 && ((flags & ~(code == 15 && textualArray ? 203 : 139)) != 0 || ((flags & 8) != 0) != generated) ||
+                code == TypeDirectory.ScalarCode && spec.Type.IsHost && (flags & 112) != 0 ||
+                (flags & 16) != 0 && spec.Type.Kind is not (SqlKind.I16 or SqlKind.I32 or SqlKind.I64) ||
+                (flags & 64) != 0 && !(textual || textualArray))
+                throw StorageFormat.Corrupt("invalid column flags for its type");
             SqlValue? defaultValue = (flags & 4) != 0 ? StoredValues.Decode(ref reader, spec.Type) : (SqlValue?)null;
             var defaultExpression = (flags & 8) != 0 ? reader.String() : null;
             var collation = (flags & 64) != 0 ? Name(ref reader) : null;
-            if (collation is not null && code is not (4 or 22) && !(code == 15 && (spec.Type.Element == SqlType.Text || spec.Domain is not null)))
-                throw StorageFormat.Corrupt("collation on nontext column");
             columns[i] = new(columnName, spec, (flags & 2) != 0, defaultValue, generated ? null : defaultExpression,
                 (flags & 16) != 0, (flags & 32) != 0, collation, intervalFields) { Generated = generated ? defaultExpression : null, Virtual = (flags & 1) != 0 };
         }
@@ -35,7 +37,7 @@ internal static class CatalogTableCodec
         {
             var checkName = Name(ref reader); var expression = reader.String(); var flags = reader.Byte();
             if ((flags & ~1) != 0) throw StorageFormat.Corrupt("invalid check flags");
-            checks[i] = new(checkName, expression, (flags & 1) != 0 ? HostDependencies(ref reader) : null);
+            checks[i] = new(checkName, expression, (flags & 1) != 0 ? HostDependencies(ref reader, directory) : null);
         }
         var indexes = new CatalogIndex[reader.U16()];
         for (var i = 0; i < indexes.Length; i++)
@@ -53,7 +55,7 @@ internal static class CatalogTableCodec
             if ((flags & 192) != 0 || kind > 2 || (kind != 0 && ((flags & 61) != 0 || keys.Any(key => key.Expression is not null))) ||
                 ((flags & 32) != 0 && (flags & 1) == 0) || (kind == 1 && (flags & 2) != 0)) throw StorageFormat.Corrupt("invalid index metadata");
             var predicate = (flags & 2) != 0 ? reader.String() : null;
-            var hosts = (flags & 4) != 0 ? HostDependencies(ref reader) : null;
+            var hosts = (flags & 4) != 0 ? HostDependencies(ref reader, directory) : null;
             CatalogTimezoneDependency[]? zones = null; var dynamic = false;
             if ((flags & 8) != 0)
             {
@@ -106,9 +108,6 @@ internal static class CatalogTableCodec
                 throw StorageFormat.Corrupt("invalid exclusion backing index");
             exclusions[i] = new(exclusionName, indexName, elements, operators);
         }
-        foreach (var index in indexes)
-            if (index.Kind == 2 && index.Predicate is not null && !exclusions.Any(exclusion => exclusion.Index == index.Name))
-                throw StorageFormat.Corrupt("partial GiST index has no exclusion");
         reader.Finish();
         return new(name, columns, primaryKey, 0, 0, checks, indexes, foreignKeys, exclusions);
     }
@@ -148,15 +147,15 @@ internal static class CatalogTableCodec
         return writer.ToArray();
     }
 
-    internal static byte[] Write(CatalogTable table)
+    internal static byte[] Write(CatalogTable table, TypeDirectory directory)
     {
         var writer = new WireWriter(); Count(writer, table.Columns.Length);
         foreach (var column in table.Columns)
         {
-            writer.String(column.Name); var code = SpecCode(column.Type); writer.Byte(code);
+            writer.String(column.Name);
             var flags = (column.NotNull ? 2 : 0) | (column.Default is not null ? 4 : 0) | (column.DefaultExpression is not null || column.Generated is not null ? 8 : 0) |
                 (column.Identity ? 16 : 0) | (column.IdentityAlways ? 32 : 0) | (column.Collation is not null ? 64 : 0) | (column.Generated is not null ? 128 : 0) | (column.Virtual ? 1 : 0);
-            writer.Byte((byte)flags); WriteType(writer, column.Type, column.IntervalFields);
+            directory.Write(writer, column.Type, column.IntervalFields, (byte)flags);
             if (column.Default is { } value) writer.Bytes(StoredValues.Encode(value));
             if ((column.DefaultExpression ?? column.Generated) is { } expression) writer.String(expression);
             if (column.Collation is { } collation) writer.String(collation);
@@ -166,7 +165,7 @@ internal static class CatalogTableCodec
         foreach (var check in checks)
         {
             writer.String(check.Name); writer.String(check.Expression); writer.Byte((byte)((check.HostDependencies?.Length ?? 0) > 0 ? 1 : 0));
-            if (check.HostDependencies is { Length: > 0 } hosts) HostDependencies(writer, hosts);
+            if (check.HostDependencies is { Length: > 0 } hosts) HostDependencies(writer, hosts, directory);
         }
         var indexes = (table.Indexes ?? []).OrderBy(index => index.Name, Utf8NameComparer.Instance).ToArray(); Count(writer, indexes.Length);
         foreach (var index in indexes)
@@ -181,7 +180,7 @@ internal static class CatalogTableCodec
                 (index.TimezoneDependencies is not null ? 8 : 0) | (index.Keys.Any(key => key.Options != 0) ? 16 : 0) | (index.IsConstraint ? 32 : 0);
             writer.Byte((byte)flags); writer.Byte(index.Kind);
             if (index.Predicate is { } predicate) writer.String(predicate);
-            if ((flags & 4) != 0) HostDependencies(writer, index.HostDependencies!);
+            if ((flags & 4) != 0) HostDependencies(writer, index.HostDependencies!, directory);
             if (index.TimezoneDependencies is { } zones)
             {
                 writer.Byte(index.DynamicTimezone ? (byte)1 : (byte)0); Count(writer, zones.Length);
@@ -211,99 +210,37 @@ internal static class CatalogTableCodec
         writer.Bytes(tag);
     }
 
-    // domain.md §7: a Direct domain use persists as code 22 + name; Element as an array of 22.
-    internal static byte SpecCode(TypeSpec spec) => spec.Domain is { Element: false } ? (byte)22 : spec.Domain is { Element: true } ? (byte)15 : StoredValues.TypeCode(spec.Type);
-    internal static bool Structural(byte code) => code is 14 or 15 or 17 or 21 or 22;
-    internal static TypeSpec ReadType(ref WireReader reader, byte code, out byte intervalFields)
-    {
-        intervalFields = 0;
-        if (code == 22) return new(SqlType.I32) { Domain = new(Name(ref reader), false) };
-        if (code == 14) return new(SqlType.Composite(Name(ref reader)));
-        if (code == 21) return new(SqlType.Enum(new EnumDefinition(Name(ref reader), [])));
-        if (code is 15 or 17)
-        {
-            var elementCode = reader.Byte();
-            if (elementCode == 22 && code == 15) return new(SqlType.Array(SqlType.I32)) { Domain = new(Name(ref reader), true) };
-            if (code == 17 && elementCode is not (2 or 3 or 6 or 9 or 10 or 16)) throw StorageFormat.Corrupt("invalid range element type");
-            var element = elementCode == 14 && code == 15 ? SqlType.Composite(Name(ref reader)) : elementCode == 21 && code == 15 ? SqlType.Enum(new EnumDefinition(Name(ref reader), [])) : StoredValues.FromCode(elementCode);
-            var rangeName = elementCode switch { 2 => "i32range", 3 => "i64range", 6 => "numrange", 9 => "tsrange", 10 => "tstzrange", 16 => "daterange", _ => "" };
-            if (code == 15 && elementCode is 4 or 6 or 9 or 10 or 11 or 24)
-            {
-                // v59: a scalar element's typmod follows its descriptor.
-                var elementSpec = ReadTypmod(ref reader, elementCode, element, out intervalFields);
-                return elementSpec with { Type = SqlType.Array(element) };
-            }
-            return new(code == 15 ? SqlType.Array(element) : SqlType.Range(element, rangeName));
-        }
-        return ReadTypmod(ref reader, code, StoredValues.FromCode(code), out intervalFields);
-    }
-    private static TypeSpec ReadTypmod(ref WireReader reader, byte code, SqlType type, out byte intervalFields)
-    {
-        intervalFields = 0;
-        if (code == 6)
-        {
-            var precision = reader.U16(); var scale = (short)reader.U16();
-            if (precision > 1000 || scale is < -1000 or > 1000 || (precision == 0 && scale != 0)) throw StorageFormat.Corrupt("invalid decimal typmod");
-            return precision == 0 ? new(type) : new(type, precision, scale);
-        }
-        if (code == 4)
-        {
-            var length = reader.U32(); if (length > 10485760) throw StorageFormat.Corrupt("invalid varchar length");
-            return new(type, Length: length == 0 ? null : (int)length);
-        }
-        if (code is 9 or 10 or 11 or 24)
-        {
-            if (code == 11) { intervalFields = reader.Byte(); if (intervalFields > 13) throw StorageFormat.Corrupt("invalid interval qualifier"); }
-            var precision = reader.Byte(); if (precision != 255 && (precision > 6 || code == 11 && intervalFields is not (0 or 6 or 10 or 12 or 13)))
-                throw StorageFormat.Corrupt("invalid temporal precision");
-            return new(type, precision == 255 ? null : precision, IntervalFields: intervalFields);
-        }
-        return new(type);
-    }
-
-    internal static void WriteType(WireWriter writer, TypeSpec spec, byte intervalFields)
-    {
-        if (spec.Domain is { } use)
-        {
-            if (use.Element) writer.Byte(22);
-            writer.String(use.Name); return;
-        }
-        switch (spec.Type.Kind)
-        {
-            case SqlKind.Decimal: Count(writer, spec.Precision ?? 0); writer.U16(unchecked((ushort)(short)(spec.Scale ?? 0))); break;
-            case SqlKind.Text: writer.U32((uint)(spec.Length ?? 0)); break;
-            case SqlKind.Timestamp: case SqlKind.Timestamptz: case SqlKind.Time: writer.Byte((byte)(spec.Precision ?? 255)); break;
-            case SqlKind.Interval: writer.Byte(intervalFields); writer.Byte((byte)(spec.Precision ?? 255)); break;
-            case SqlKind.Composite: case SqlKind.Enum: writer.String(spec.Type.Identity!); break;
-            case SqlKind.Array: case SqlKind.Range:
-                writer.Byte(StoredValues.TypeCode(spec.Type.Element!));
-                if (spec.Type.Element!.Kind is SqlKind.Composite or SqlKind.Enum) writer.String(spec.Type.Element.Identity!);
-                else if (spec.Type.Kind == SqlKind.Array && spec.Type.Element.Kind is SqlKind.Decimal or SqlKind.Text or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Interval)
-                    WriteType(writer, spec with { Type = spec.Type.Element }, intervalFields);
-                break;
-        }
-    }
-
-    private static CatalogHostDependency[] HostDependencies(ref WireReader reader)
+    // v74: a dependency's argument and result are type references, code 26 with typmod -1.
+    private static CatalogHostDependency[] HostDependencies(ref WireReader reader, TypeDirectory directory)
     {
         var entries = new CatalogHostDependency[reader.U16()];
         if (entries.Length == 0) throw StorageFormat.Corrupt("empty host dependency list");
+        SqlType Signature(ref WireReader input)
+        {
+            if (input.Byte() != TypeDirectory.ScalarCode) throw StorageFormat.Corrupt("invalid host dependency type");
+            var (type, typmod) = directory.ReadScalar(ref input);
+            if (typmod != -1) throw StorageFormat.Corrupt("typmod in a host dependency signature");
+            return type;
+        }
         for (var i = 0; i < entries.Length; i++)
         {
-            var name = Name(ref reader); var arguments = reader.Bytes(reader.U16()).ToArray(); var result = reader.Byte();
+            var name = Name(ref reader); var arguments = new SqlType[reader.U16()];
+            for (var a = 0; a < arguments.Length; a++) arguments[a] = Signature(ref reader);
+            var result = Signature(ref reader);
             var component = Name(ref reader); var version = reader.U32();
-            foreach (var code in arguments.Append(result)) _ = StoredValues.FromCode(code);
             entries[i] = new(name, arguments, result, component, version);
+            if (i > 0 && Jed.HostDependencies.Order.Instance.Compare(entries[i - 1], entries[i]) >= 0) throw StorageFormat.Corrupt("unordered host dependencies");
         }
         return entries;
     }
-    private static void HostDependencies(WireWriter writer, CatalogHostDependency[] entries)
+    private static void HostDependencies(WireWriter writer, CatalogHostDependency[] entries, TypeDirectory directory)
     {
         Count(writer, entries.Length);
-        foreach (var dependency in entries)
+        foreach (var dependency in entries.OrderBy(entry => entry, Jed.HostDependencies.Order.Instance))
         {
-            writer.String(dependency.Name); Count(writer, dependency.Arguments.Length); writer.Bytes(dependency.Arguments);
-            writer.Byte(dependency.Result); writer.String(dependency.Component); writer.U32(dependency.Version);
+            writer.String(dependency.Name); Count(writer, dependency.Arguments.Length);
+            foreach (var argument in dependency.Arguments) directory.WriteScalar(writer, argument, -1);
+            directory.WriteScalar(writer, dependency.Result, -1); writer.String(dependency.Component); writer.U32(dependency.Version);
         }
     }
     private static int[] Ordinals(ref WireReader reader, int columns, bool allowEmpty, bool distinct)

@@ -52,7 +52,7 @@ internal static partial class StatementExecution
         {
             var type = column.Type.Type;
             if (type.Identity == "record" || type.Element?.Identity == "record") throw new SqlException(SqlStates.InvalidTableDefinition, "column has pseudo-type record");
-            if (type.Kind == SqlKind.Jsonpath || type.Kind == SqlKind.Array && type.Element!.Kind is SqlKind.Array or SqlKind.Range) throw Errors.Unsupported("table column type");
+            if (type.Kind == SqlKind.Array && type.Element!.Kind is SqlKind.Array or SqlKind.Range) throw Errors.Unsupported("table column type");
         }
         if (columns.Length == 0) throw new SqlException(SqlStates.FeatureNotSupported, "a materialized view must have at least one column");
         // 6. Freeze every `*`.
@@ -90,7 +90,7 @@ internal static partial class StatementExecution
         var table = Table(pending.Catalog, name);
         var cleared = await database.Tree(table, pending, pending.Before).ClearAsync(token).ConfigureAwait(false);
         pending.RetiredPages.UnionWith(cleared.RetiredPages);
-        pending.Trees.Remove(name);
+        pending.Trees.Remove(name); pending.Rewritten.Add(name);
         var empty = table with { Root = 0, RowCount = 0 };
         Put(pending, empty, database.Tree(empty, null, pending.Before));
         var indexes = new List<CatalogIndex>();

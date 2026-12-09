@@ -22,7 +22,7 @@ internal sealed record SimulationTrace(string Name, ulong Seed, int PageSize, lo
                 {
                     var key = text[1..colon].Trim();
                     if (key is "format" or "profile" or "seed" or "page_size" or "cache_bytes" or "clock" or "sector" or "synchronous" or
-                        "flush_interval_ms" or "work_mem" or "temp_buffers" or "max_query_memory_bytes" or "max_storage_bytes" or "encrypted" or "processes")
+                        "flush_interval_ms" or "work_mem" or "temp_buffers" or "max_query_memory_bytes" or "max_storage_bytes" or "encrypted" or "processes" or "verify_live")
                     {
                         if (!settings.TryAdd(key, text[(colon + 1)..].Trim())) throw Invalid(line, "duplicate header " + key);
                     }
@@ -43,7 +43,7 @@ internal sealed record SimulationTrace(string Name, ulong Seed, int PageSize, lo
             {
                 "open" => 3, "commit" or "rollback" or "close" or "clock" or "attach" or "restore" or "replay" or "spawn" or "exit" or "kill" or "disconnect" => 2,
                 "fault" or "crash" or "backup" or "change_key" or "rekey" => 2,
-                "reopen" or "compact" or "check" or "corrupt" => 1,
+                "reopen" or "compact" or "check" or "corrupt" or "revoke" => 1,
                 _ => throw Invalid(line, "unknown operation " + fields[0])
             };
             if (fields.Length < minimum) throw Invalid(line, "missing arguments for " + fields[0]);
