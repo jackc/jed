@@ -308,7 +308,7 @@ final class AggregatePlan implements QueryPlan {
     }
     private ScalarPlan.Binding groupBinding(int index) {
         if (grouping.get(index) instanceof SqlParser.Name name) {
-            for (ScalarPlan.Binding binding : sourceBindings) if (binding.name().equals(name.parts().getLast()) && (name.parts().size() == 1 || binding.qualifier().equals(name.parts().subList(0, name.parts().size() - 1)))) return binding;
+            for (ScalarPlan.Binding binding : sourceBindings) if (binding.name().equals(name.parts().getLast()) && (name.parts().size() == 1 || binding.qualifier().equals(name.parts().subList(0, name.parts().size() - 1)))) return binding.virtual() ? binding.relation(null, null) : binding;
         }
         return new ScalarPlan.Binding(List.of(), "$group" + index, keys.get(index).type(), false, false, keys.get(index).collation());
     }

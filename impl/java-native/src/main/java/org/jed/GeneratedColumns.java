@@ -22,9 +22,9 @@ final class GeneratedColumns {
         ScalarPlan.Resolver resolver = null;
         for (int c = 0; c < expressions.length; c++) {
             Engine.Column column = table.columns().get(c);
-            if (!column.isGenerated() || need != null && !need[c]) continue;
+            if (!column.isGenerated() || column.isVirtual() || need != null && !need[c]) continue;
             StoredDefinitions.require(column.generated(), "generation expression of column \"" + column.name() + "\" of table \"" + table.name() + "\"");
-            if (resolver == null) resolver = environment.resolver(table.bindings(null), frame);
+            if (resolver == null) resolver = environment.resolver(table.rawBindings(null), frame);
             expressions[c] = Engine.assignment(resolver, column.generated(), column.type());
             found = true;
         }
@@ -42,7 +42,7 @@ final class GeneratedColumns {
         boolean[] need = new boolean[table.columns().size()];
         for (int c = 0; c < need.length; c++) {
             Engine.Column column = table.columns().get(c);
-            if (!column.isGenerated() || !StoredDefinitions.parsed(column.generated())) continue;
+            if (!column.isGenerated() || column.isVirtual() || !StoredDefinitions.parsed(column.generated())) continue;
             boolean[] references = references(table, column.generated(), environment);
             for (int r = 0; r < references.length; r++) if (references[r] && assigned[r]) need[c] = true;
         }
@@ -50,7 +50,7 @@ final class GeneratedColumns {
     }
 
     static boolean[] references(Engine.Table table, SqlParser.Expr expression, QueryEnvironment environment) {
-        ScalarPlan.Resolver resolver = environment.resolver(table.bindings(null), new ScalarPlan.Frame());
+        ScalarPlan.Resolver resolver = environment.resolver(table.rawBindings(null), new ScalarPlan.Frame());
         environment.meter().unmetered(() -> resolver.resolve(expression, null));
         return resolver.touched();
     }
@@ -88,7 +88,7 @@ final class GeneratedColumns {
         Engine.Column column = table.columns().get(ordinal);
         SqlParser.StoredExpression expression = column.generated();
         structure(expression.expression());
-        ScalarPlan.Resolver resolver = environment.resolver(table.bindings(null), new ScalarPlan.Frame()).persisted();
+        ScalarPlan.Resolver resolver = environment.resolver(table.rawBindings(null), new ScalarPlan.Frame()).persisted();
         resolver.resolve(expression, column.type().isComposite() ? null : column.type());
         boolean[] touched = resolver.touched();
         for (int c = 0; c < touched.length; c++) if (touched[c] && table.columns().get(c).isGenerated())
@@ -99,10 +99,57 @@ final class GeneratedColumns {
             if (failure.sqlState().equals("42P17")) throw new SqlException("42P17", "generation expression is not immutable");
             throw failure;
         }
+        if (column.isVirtual()) {
+            if (!HostDependencies.collect(expression, resolver, true).isEmpty()) throw new SqlException("0A000", "generation expression uses user-defined function");
+            if (usesUserType(expression.expression(), table, environment)) throw new SqlException("0A000", "generation expression uses user-defined type");
+        }
         if (!HostDependencies.collect(expression, resolver, true).isEmpty()) throw new SqlException("0A000", "a host function in a column generation expression is not supported yet");
         if (zones.present()) throw new SqlException("0A000", "a time zone dependency in a column generation expression is not supported yet");
-        Engine.assignment(environment.resolver(table.bindings(null), new ScalarPlan.Frame()), expression, column.type());
+        Engine.assignment(environment.resolver(table.rawBindings(null), new ScalarPlan.Frame()), expression, column.type());
     }
+
+    /** A user-defined type for §2.1 / §2.3 step 5: a composite (an enum or domain once the core has them), or an array of one. */
+    static boolean userDefined(SqlType type) {
+        return type.kind() == SqlType.Kind.COMPOSITE || type.kind() == SqlType.Kind.ARRAY && userDefined(type.element());
+    }
+
+    /** generated-columns.md §2.1: a virtual column's declared type, PostgreSQL's CheckAttributeType walk. */
+    static void checkVirtualType(String name, SqlType type) {
+        if (type.kind() == SqlType.Kind.COMPOSITE) for (SqlType.Field field : type.fields()) checkVirtualType(field.name(), field.type());
+        else if (type.kind() == SqlType.Kind.ARRAY || type.kind() == SqlType.Kind.RANGE) checkVirtualType(name, type.element());
+        if (type.kind() == SqlType.Kind.COMPOSITE) throw new SqlException("0A000", "virtual generated column \"" + name + "\" cannot have a user-defined type");
+    }
+
+    /** §2.3 step 5: a column reference of a user-defined type, or a cast / typed literal to one. */
+    private static boolean usesUserType(SqlParser.Expr expression, Engine.Table table, QueryEnvironment environment) {
+        expression = DefaultExpression.unwrap(expression);
+        if (expression == null) return false;
+        if (expression instanceof SqlParser.Name name) {
+            for (Engine.Column column : table.columns()) if (column.name().equals(name.parts().getLast())) return userDefined(column.type());
+            return false;
+        }
+        if (expression instanceof SqlParser.Cast cast) {
+            SqlType target;
+            try { target = environment.resolver().type(cast.target()); } catch (SqlException failure) { target = null; }
+            if (target != null && userDefined(target)) return true;
+        }
+        for (SqlParser.Expr child : DefaultExpression.children(expression)) if (usesUserType(child, table, environment)) return true;
+        return false;
+    }
+
+    /** The column names a row-level expression references (the last part of each name). */
+    static java.util.Set<String> names(SqlParser.Expr expression) {
+        java.util.Set<String> result = new java.util.HashSet<>(); collectNames(expression, result); return result;
+    }
+    private static void collectNames(SqlParser.Expr expression, java.util.Set<String> into) {
+        expression = DefaultExpression.unwrap(expression);
+        if (expression == null) return;
+        if (expression instanceof SqlParser.Name name) { into.add(name.parts().getLast()); return; }
+        for (SqlParser.Expr child : DefaultExpression.children(expression)) collectNames(child, into);
+    }
+
+    /** generated-columns.md §2.2: a value derived from a virtual column may not be persisted. */
+    static SqlException virtualUse(String what) { return new SqlException("0A000", what + " on virtual generated columns are not supported"); }
 
     private static void structure(SqlParser.Expr expression) {
         expression = DefaultExpression.unwrap(expression);

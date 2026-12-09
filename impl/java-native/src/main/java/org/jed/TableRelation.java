@@ -76,7 +76,8 @@ final class TableRelation implements RelationPlan {
         if (syntax.columns().size() > table.columns().size()) throw new SqlException("42P10", "too many table column aliases");
         String alias = syntax.alias() == null ? table.name() : syntax.alias();
         for (int c = 0; c < table.columns().size(); c++) bindings.add(new ScalarPlan.Binding(List.of(alias), c < syntax.columns().size() ? syntax.columns().get(c) : table.columns().get(c).name(), table.columns().get(c).type(), false, false, CollationDerivation.collatable(table.columns().get(c).type()) ? CollationDerivation.implicit(table.columns().get(c).collation()) : CollationDerivation.NONE).catalog(table.columns().get(c).name(), table.columns().get(c).notNull()));
-        resolver = environment.resolver(bindings, frame);
+        List<ScalarPlan.Binding> marked = table.relation(bindings); bindings.clear(); bindings.addAll(marked);
+        resolver = environment.resolver(bindings, frame); this.predicate = predicate = resolver.expandSyntax(predicate);
         where = predicate == null ? null : predicate instanceof SqlParser.Binary b && b.op().equals("and") ? resolver.binary(b, true) : resolver.resolve(predicate, SqlType.BOOLEAN);
         if (where != null && where.type() != SqlType.BOOLEAN) throw SqlException.typeMismatch("relation filter requires boolean");
         touched = new boolean[bindings.size()]; Arrays.fill(touched, true);
@@ -108,12 +109,12 @@ final class TableRelation implements RelationPlan {
         for (int c = 0; c < touched.length; c++) touched[c] |= predicateColumns[c];
         environment.viewTable(table, touched);
     }
-    void accessWhere(SqlParser.Expr filter) { accessOptions = null; accessWhere = FilterRules.and(accessWhere, filter); }
+    void accessWhere(SqlParser.Expr filter) { accessOptions = null; accessWhere = FilterRules.and(accessWhere, resolver.expandSyntax(filter)); }
     private SqlParser.Expr accessFilter() { return FilterRules.and(predicate, accessWhere); }
     public boolean push(SqlParser.Expr filter) {
         if (!FilterRules.safe(filter, resolver) || !FilterRules.belongs(filter, bindings)) return false;
         if (scan != null) throw new IllegalStateException("relation already opened");
-        accessOptions = null; predicate = FilterRules.and(predicate, filter);
+        accessOptions = null; predicate = FilterRules.and(predicate, resolver.expandSyntax(filter));
         where = predicate instanceof SqlParser.Binary b && b.op().equals("and") ? resolver.binary(b, true) : resolver.resolve(predicate, SqlType.BOOLEAN);
         return true;
     }

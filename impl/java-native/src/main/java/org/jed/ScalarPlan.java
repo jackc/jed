@@ -37,13 +37,20 @@ final class ScalarPlan implements QueryPlan {
             return value.isNull() ? SqlValue.nullValue(SqlType.BPCHAR) : SqlValue.ofBpcharStored(SqlType.BPCHAR, value.asText());
         }, expression.constant(), expression.collation());
     }
-    record WholeField(String name, boolean notNull, boolean nullable, boolean allowed) {}
+    /** {@code relation} identifies one FROM item's columns; {@code virtual} marks a virtual generated column (generated-columns.md §5). */
+    record WholeField(String name, boolean notNull, boolean nullable, boolean allowed, Object relation, Virtual virtual) {
+        WholeField(String name, boolean notNull, boolean nullable, boolean allowed) { this(name, notNull, nullable, allowed, null, null); }
+    }
+    /** A virtual generated column's expansion source: its table, catalog name, generation expression, and declared type. */
+    record Virtual(String table, String column, SqlParser.StoredExpression expression, SqlType type) {}
     record Binding(List<String> qualifier, String name, SqlType type, boolean qualifiedOnly, boolean scalarFunction, CollationDerivation collation, WholeField whole) {
         Binding(List<String> qualifier, String name, SqlType type, boolean qualifiedOnly, boolean scalarFunction, CollationDerivation collation) { this(qualifier, name, type, qualifiedOnly, scalarFunction, collation, new WholeField(name, false, false, !qualifiedOnly)); }
-        Binding catalog(String fieldName, boolean notNull) { return new Binding(qualifier, name, type, qualifiedOnly, scalarFunction, collation, new WholeField(fieldName, notNull, whole.nullable(), whole.allowed())); }
-        Binding extendNulls(boolean nullable) { return new Binding(qualifier, name, type, qualifiedOnly, scalarFunction, collation, new WholeField(whole.name(), whole.notNull(), nullable || whole.nullable(), whole.allowed())); }
+        Binding catalog(String fieldName, boolean notNull) { return new Binding(qualifier, name, type, qualifiedOnly, scalarFunction, collation, new WholeField(fieldName, notNull, whole.nullable(), whole.allowed(), whole.relation(), whole.virtual())); }
+        Binding extendNulls(boolean nullable) { return new Binding(qualifier, name, type, qualifiedOnly, scalarFunction, collation, new WholeField(whole.name(), whole.notNull(), nullable || whole.nullable(), whole.allowed(), whole.relation(), whole.virtual())); }
         Binding hidden(boolean hidden) { return new Binding(qualifier, name, type, hidden, scalarFunction, collation, whole); }
-        Binding wholeAllowed(boolean allowed) { return new Binding(qualifier, name, type, qualifiedOnly, scalarFunction, collation, new WholeField(whole.name(), whole.notNull(), whole.nullable(), allowed)); }
+        Binding wholeAllowed(boolean allowed) { return new Binding(qualifier, name, type, qualifiedOnly, scalarFunction, collation, new WholeField(whole.name(), whole.notNull(), whole.nullable(), allowed, whole.relation(), whole.virtual())); }
+        Binding relation(Object relation, Virtual virtual) { return new Binding(qualifier, name, type, qualifiedOnly, scalarFunction, collation, new WholeField(whole.name(), whole.notNull(), whole.nullable(), whole.allowed(), relation, virtual)); }
+        boolean virtual() { return whole.virtual() != null; }
         Binding(List<String> qualifier, String name, SqlType type, boolean qualifiedOnly, boolean scalarFunction) { this(qualifier, name, type, qualifiedOnly, scalarFunction, CollationDerivation.NONE); }
         Binding(List<String> qualifier, String name, SqlType type) { this(qualifier, name, type, false, false); }
         Binding(List<String> qualifier, String name, SqlType type, boolean qualifiedOnly) { this(qualifier, name, type, qualifiedOnly, false); }
@@ -317,7 +324,7 @@ final class ScalarPlan implements QueryPlan {
             if (syntax instanceof SqlParser.Extrema extrema) return extrema(extrema);
             if (syntax instanceof SqlParser.JsonSql json) return JsonSqlFunctions.resolve(json, this);
             if (syntax instanceof SqlParser.Window) throw new SqlException("42P20", "window function is not allowed here");
-            if (syntax instanceof SqlParser.ColumnSlot slot) { markTouched(slot.index()); return new Expression(bindings.get(slot.index()).type(), ignored -> frame.values.get(slot.index()), false, bindings.get(slot.index()).collation()); }
+            if (syntax instanceof SqlParser.ColumnSlot slot) return columnAt(slot.index());
             if (syntax instanceof SqlParser.Collate collate) {
                 Expression value = resolve(collate.value(), context == null && unknown(collate.value()) ? SqlType.TEXT : context);
                 if (!CollationDerivation.collatable(value.type())) throw SqlException.typeMismatch("COLLATE requires text or text array");
@@ -467,6 +474,10 @@ final class ScalarPlan implements QueryPlan {
                 return call(call);
             }
             if (syntax instanceof SqlParser.Conditional conditional) return conditional(conditional, context);
+            if (syntax instanceof SqlParser.Assigned assigned) {
+                Expression coerced = Engine.assignment(this, assigned.value(), assigned.type());
+                return new Expression(assigned.type(), meter -> { meter.operation(); return coerced.run(meter); }, false, coerced.collation());
+            }
             throw new SqlException("0A000", "expression is not implemented yet");
         }
         List<Binding> metadataBindings() { return bindings; }
@@ -490,13 +501,14 @@ final class ScalarPlan implements QueryPlan {
                     || name.parts().size() > 1 && name.parts().get(name.parts().size() - 2).equals(excludedLocalAlias)) return null;
 
                 if (wholeRow) {
-                    var positions = new ArrayList<Integer>(); var fields = new ArrayList<SqlType.Field>();
+                    var positions = new ArrayList<Integer>(); var fields = new ArrayList<SqlType.Field>(); var virtuals = new java.util.HashMap<Integer, Expression>();
                     boolean nullable = false; int sentinel = -1;
                     for (int i = 0; i < bindings.size(); i++) {
                         Binding binding = bindings.get(i);
                         if (!binding.whole().allowed() || !binding.qualifier().equals(name.parts())) continue;
                         if (binding.scalarFunction()) { markTouched(i); int column = i; return new Expression(binding.type(), ignored -> frame.values.get(column), false, binding.collation()); }
                         positions.add(i); fields.add(new SqlType.Field(binding.whole().name(), binding.type()));
+                        if (binding.virtual()) virtuals.put(i, virtualExpansion(i));
                         nullable |= binding.whole().nullable(); if (sentinel < 0 && binding.whole().notNull()) sentinel = i;
                     }
                     if (!positions.isEmpty()) {
@@ -506,7 +518,7 @@ final class ScalarPlan implements QueryPlan {
                         return new Expression(type, meter -> {
                             if (guard >= 0) { meter.operation(); meter.operation(); if (frame.values.get(guard).isNull()) return SqlValue.nullValue(type); }
                             meter.operation(); var values = new ArrayList<SqlValue>(positions.size());
-                            for (int position : positions) values.add(frame.values.get(position));
+                            for (int position : positions) values.add(virtuals.containsKey(position) ? virtuals.get(position).run(meter) : frame.values.get(position));
                             return SqlValue.ofComposite(type, values);
                         });
                     }
@@ -538,9 +550,123 @@ final class ScalarPlan implements QueryPlan {
                     }
                     return null;
                 }
-                int index = found;
-                markTouched(index);
-                return new Expression(bindings.get(index).type, ignored -> frame.values.get(index), false, bindings.get(index).collation());
+                return columnAt(found);
+        }
+        /** The column at {@code index}: its slot, or a virtual generated column's expansion (generated-columns.md §5). */
+        Expression columnAt(int index) {
+            markTouched(index);
+            Binding binding = bindings.get(index);
+            if (binding.virtual()) return virtualExpansion(index);
+            return new Expression(binding.type, ignored -> frame.values.get(index), false, binding.collation());
+        }
+        /**
+         * A virtual column's expansion (generated-columns.md §5.1–§5.3): its generation expression over the same
+         * relation instance under the catalog column names, coerced to the column's type and typmod, guarded on a
+         * NULL-extendable relation.
+         */
+        private Expression virtualExpansion(int index) {
+            Binding binding = bindings.get(index);
+            Virtual virtual = binding.whole().virtual();
+            Object relation = binding.whole().relation();
+            StoredDefinitions.require(virtual.expression(), "generation expression of column \"" + virtual.column() + "\" of table \"" + virtual.table() + "\"");
+            List<Binding> scope = new ArrayList<>(bindings.size());
+            int guard = -1;
+            for (Binding other : bindings) {
+                boolean same = relation != null && other.whole().relation() == relation;
+                if (same) scope.add(new Binding(List.of(virtual.table()), other.whole().name(), other.type(), false, false, other.collation()));
+                else scope.add(new Binding(List.of("\u0000"), "\u0000", other.type(), true, false, other.collation()));
+                if (same && guard < 0 && other.whole().notNull() && !other.virtual()) guard = scope.size() - 1;
+            }
+            boolean nullable = binding.whole().nullable() && !nullPropagating(virtual.expression().expression());
+            if (nullable && guard < 0) throw new SqlException("0A000", "cannot read virtual generated column \"" + virtual.column() + "\" of a relation an outer join may NULL-extend");
+            Resolver body = new Resolver(arguments, scope, frame, environment, null);
+            body.touchObserver = this::markTouched;
+            SqlType type = virtual.type();
+            Expression bare = body.resolve(virtual.expression(), type.isComposite() ? null : type);
+            Expression expansion = bare;
+            if (!bare.type().equals(type) || !type.equals(type.withoutModifiers())) {
+                Expression coerced = Engine.assignment(body, virtual.expression(), type);
+                expansion = new Expression(type, meter -> { meter.operation(); return coerced.run(meter); }, false, binding.collation());
+            }
+            if (!nullable) return expansion;
+            int test = guard; Expression value = expansion; markTouched(test);
+            return new Expression(type, meter -> {
+                meter.operation(); meter.operation();
+                return frame.values.get(test).isNull() ? SqlValue.nullValue(type) : value.run(meter);
+            }, false, binding.collation());
+        }
+        /**
+         * {@code syntax} with every reference to a virtual generated column written out as its expansion, in this
+         * scope's names (generated-columns.md §5.1): what the syntax-driven planner consumers (conjunct order, access
+         * paths, estimates) see. Nested queries are left to their own scopes.
+         */
+        SqlParser.Expr expandSyntax(SqlParser.Expr syntax) {
+            if (syntax == null || !anyVirtual() || !readsVirtual(syntax)) return syntax;
+            return WindowSyntax.map(syntax, node -> node instanceof SqlParser.Name name ? virtualSyntax(name) : node);
+        }
+        /** Whether {@code syntax} (outside nested queries) names a virtual column of this scope; an unchanged tree keeps its identity. */
+        private boolean readsVirtual(SqlParser.Expr syntax) {
+            boolean[] found = {false};
+            WindowSyntax.map(syntax, node -> { if (node instanceof SqlParser.Name name && virtualSyntax(name) != name) found[0] = true; return node; });
+            return found[0];
+        }
+        private boolean anyVirtual() {
+            for (Resolver scope = this; scope != null; scope = scope.outer) for (Binding binding : scope.bindings) if (binding.virtual()) return true;
+            return false;
+        }
+        private SqlParser.Expr virtualSyntax(SqlParser.Name name) {
+            List<String> prefix = name.parts().subList(0, name.parts().size() - 1);
+            int found = -1; boolean qualifierSeen = false;
+            for (int i = 0; i < bindings.size(); i++) {
+                Binding binding = bindings.get(i);
+                boolean qualifier = !prefix.isEmpty() && (prefix.equals(binding.qualifier) || prefix.size() == 1 && !binding.qualifier.isEmpty() && prefix.getFirst().equals(binding.qualifier.getLast()));
+                qualifierSeen |= qualifier;
+                if (!binding.name.equals(name.parts().getLast()) || !(prefix.isEmpty() && !binding.qualifiedOnly || qualifier)) continue;
+                if (found >= 0) return name;
+                found = i;
+            }
+            if (found < 0) return outer != null && !qualifierSeen ? outer.virtualSyntax(name) : name;
+            Binding binding = bindings.get(found);
+            if (!binding.virtual()) return name;
+            Virtual virtual = binding.whole().virtual();
+            if (!StoredDefinitions.parsed(virtual.expression())) return name;
+            Object relation = binding.whole().relation();
+            java.util.Map<String, SqlParser.Name> visible = new java.util.HashMap<>(); SqlParser.Name guard = null;
+            for (Binding other : bindings) if (other.whole().relation() == relation) {
+                var parts = new ArrayList<>(other.qualifier()); parts.add(other.name()); SqlParser.Name reference = new SqlParser.Name(parts);
+                visible.put(other.whole().name(), reference);
+                if (guard == null && other.whole().notNull() && !other.virtual()) guard = reference;
+            }
+            SqlParser.Expr expansion = WindowSyntax.map(virtual.expression().expression(), node -> node instanceof SqlParser.Name n && visible.containsKey(n.parts().getLast()) ? visible.get(n.parts().getLast()) : node);
+            if (coerces(found)) expansion = new SqlParser.Assigned(expansion, virtual.type());
+            if (binding.whole().nullable() && !nullPropagating(virtual.expression().expression()) && guard != null)
+                expansion = new SqlParser.Conditional(null, List.of(new SqlParser.Unary("is null", guard)), List.of(new SqlParser.Literal(Lexer.Kind.WORD, "null")), expansion);
+            return expansion;
+        }
+        private List<Binding> virtualScope(int index) {
+            Virtual virtual = bindings.get(index).whole().virtual();
+            Object relation = bindings.get(index).whole().relation();
+            List<Binding> scope = new ArrayList<>(bindings.size());
+            for (Binding other : bindings) scope.add(relation != null && other.whole().relation() == relation
+                ? new Binding(List.of(virtual.table()), other.whole().name(), other.type(), false, false, other.collation())
+                : new Binding(List.of("\u0000"), "\u0000", other.type(), true, false, other.collation()));
+            return scope;
+        }
+        /** Whether the expansion of the virtual column at {@code index} carries the assignment coercion (§5.2). */
+        private boolean coerces(int index) {
+            Virtual virtual = bindings.get(index).whole().virtual();
+            if (!virtual.type().equals(virtual.type().withoutModifiers())) return true;
+            return !new Resolver(arguments, virtualScope(index), new Frame(), environment, null).resolve(virtual.expression(), virtual.type().isComposite() ? null : virtual.type()).type().equals(virtual.type());
+        }
+        /** generated-columns.md §5.3: NULL whenever every column it reads is NULL, by a conservative syntactic rule. */
+        static boolean nullPropagating(SqlParser.Expr expression) {
+            expression = DefaultExpression.unwrap(expression);
+            if (expression instanceof SqlParser.Name) return true;
+            if (expression instanceof SqlParser.Cast cast) return nullPropagating(cast.value());
+            if (expression instanceof SqlParser.Unary unary) return (unary.op().equals("-") || unary.op().equals("+")) && nullPropagating(unary.value());
+            if (expression instanceof SqlParser.Binary binary && List.of("+", "-", "*", "/", "%", "=", "<>", "!=", "<", "<=", ">", ">=").contains(binary.op()))
+                return nullPropagating(binary.left()) || nullPropagating(binary.right());
+            return false;
         }
         private static Expression negate(Expression operand) {
             return new Expression(SqlType.BOOLEAN, meter -> { meter.operation(); SqlValue value = operand.run(meter); return value.isNull() ? value : SqlValue.ofBoolean(!value.asBoolean()); });
@@ -615,7 +741,7 @@ final class ScalarPlan implements QueryPlan {
                 List<Integer> order = new ArrayList<>();
                 for (int i = 0; i < split.size(); i++) order.add(i);
                 order.sort(java.util.Comparator.<Integer>comparingInt(i -> FilterRules.correlated(split.get(i), environment) ? 1 : 0)
-                    .thenComparingLong(i -> FilterRules.nodes(split.get(i), environment)));
+                    .thenComparingLong(i -> FilterRules.nodes(expandSyntax(split.get(i)), environment)));
                 boolean changed = false;
                 for (int i = 0; i < order.size(); i++) changed |= order.get(i) != i;
                 List<Expression> chain = new ArrayList<>();
@@ -868,17 +994,18 @@ final class ScalarPlan implements QueryPlan {
             if (syntax.name().equals("coalesce")) {
                 if (syntax.args().isEmpty()) throw new SqlException("42601", "COALESCE requires arguments");
                 List<Expression> args = new ArrayList<>();
+                // Each typed argument resolves on its own and the types unify (an integer literal is i64, as in
+                // every core); an untyped literal then takes the common type.
                 SqlType type = null;
                 boolean literalText = true;
-                for (SqlParser.Expr arg : syntax.args()) {
-                    Expression resolved = resolve(arg, type); args.add(resolved);
+                for (SqlParser.Expr arg : syntax.args()) if (!unknown(arg)) {
+                    Expression resolved = resolve(arg, null);
                     // A string literal ahead of a bpchar input adapts to it (bpchar.md §5).
                     if (type != null && type.kind() == SqlType.Kind.TEXT && literalText && resolved.type.kind() == SqlType.Kind.BPCHAR && !(arg instanceof SqlParser.Literal)) type = SqlType.BPCHAR;
-                    if (!unknown(arg)) {
-                        if (!(arg instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) && resolved.type.kind() == SqlType.Kind.TEXT) literalText = false;
-                        type = type == null ? resolved.type : common(type, resolved.type);
-                    }
+                    if (!(arg instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) && resolved.type.kind() == SqlType.Kind.TEXT) literalText = false;
+                    type = type == null ? resolved.type : common(type, resolved.type);
                 }
+                for (SqlParser.Expr arg : syntax.args()) args.add(resolve(arg, unknown(arg) ? type : null));
                 SqlType resultType = type == null ? SqlType.TEXT : type;
                 return new Expression(resultType, meter -> {
                     meter.operation();

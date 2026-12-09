@@ -61,7 +61,7 @@ final class TableQueryPlan implements QueryPlan {
 
         this.table = table; this.workMem = workMem; this.scratch = scratch;
         String alias = source.alias() == null ? table.name() : source.alias();
-        sourceAlias = alias; arguments = args; predicateSyntax = query.where();
+        sourceAlias = alias; arguments = args;
         if (source.columns().size() > table.columns().size()) throw new SqlException("42P10", "too many table column aliases");
         List<ScalarPlan.Binding> bindings = new ArrayList<>();
         List<String> columnNames = new ArrayList<>();
@@ -70,9 +70,11 @@ final class TableQueryPlan implements QueryPlan {
             String name = c < source.columns().size() ? source.columns().get(c) : column.name(); columnNames.add(name);
             bindings.add(new ScalarPlan.Binding(List.of(alias), name, column.type(), false, false, CollationDerivation.collatable(column.type()) ? CollationDerivation.implicit(column.collation()) : CollationDerivation.NONE).catalog(column.name(), column.notNull()));
         }
+        bindings = new ArrayList<>(table.relation(bindings));
         sourceNames = List.copyOf(columnNames); bindingMetadata = List.copyOf(bindings);
         if (environment != null) environment.captureStars(query.items(), bindings);
         resolver = environment == null ? new ScalarPlan.Resolver(args, bindings, frame) : environment.resolver(bindings, frame);
+        predicateSyntax = resolver.expandSyntax(query.where());
         List<SqlParser.Expr> projectedSyntax = new ArrayList<>();
         for (SqlParser.Item item : ProjectionSyntax.expand(query.items(), resolver)) {
             if (item.expression() instanceof SqlParser.Star star) {
@@ -90,7 +92,7 @@ final class TableQueryPlan implements QueryPlan {
         for (SqlParser.Expr expression : projectedSyntax) projections.add(resolver.resolve(expression, null));
         if (query.distinct() && query.distinctOn().isEmpty()) for (int i = 0; i < projections.size(); i++) { ScalarPlan.requireComparable(projections.get(i).type()); CollationDerivation.requireSort(projections.get(i), projectedSyntax.get(i)); }
         if (AggregatePlan.contains(query.where())) throw new SqlException("42803", "aggregate in WHERE");
-        where = query.where() == null ? null : resolver.predicate(query.where());
+        where = predicateSyntax == null ? null : resolver.predicate(predicateSyntax);
         if (where != null && where.type() != SqlType.BOOLEAN) throw SqlException.typeMismatch("WHERE requires boolean");
         ScalarPlan.Resolver constants = (environment == null ? new ScalarPlan.Resolver(args) : environment.resolver()).excludeLocal(sourceNames, sourceAlias);
         limit = query.limit() == null ? null : constants.resolve(query.limit(), SqlType.I64);

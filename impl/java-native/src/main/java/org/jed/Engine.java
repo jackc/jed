@@ -12,13 +12,18 @@ import org.jed.storage.TreeCapacityException;
 /** Relational ownership over immutable table roots; all table access stays at the tree seam. */
 final class Engine {
     /** A stored generated column has no default; its generation expression lives in {@code generated} (generated-columns.md §6). */
-    record Column(String name, SqlType type, boolean notNull, SqlParser.Expr defaultValue, int identity, String collation, SqlParser.StoredExpression generated) {
+    record Column(String name, SqlType type, boolean notNull, SqlParser.Expr defaultValue, int identity, String collation, SqlParser.StoredExpression generated, boolean virtual) {
+        Column(String name, SqlType type, boolean notNull, SqlParser.Expr defaultValue, int identity, String collation, SqlParser.StoredExpression generated) { this(name, type, notNull, defaultValue, identity, collation, generated, false); }
         Column(String name, SqlType type, boolean notNull, SqlParser.Expr defaultValue, int identity, String collation) { this(name, type, notNull, defaultValue, identity, collation, null); }
+        /** A virtual generated column (generated-columns.md §5): never stored, every reference reads its expansion. */
+        boolean isVirtual() { return generated != null && virtual; }
         Column(String name, SqlType type, boolean notNull, SqlParser.Expr defaultValue, int identity) { this(name, type, notNull, defaultValue, identity, "C"); }
         boolean isGenerated() { return generated != null; }
-        Column withNotNull(boolean value) { return new Column(name, type, value, defaultValue, identity, collation, generated); }
-        Column withName(String value) { return new Column(value, type, notNull, defaultValue, identity, collation, generated); }
-        Column withGenerated(SqlParser.StoredExpression value) { return new Column(name, type, notNull, defaultValue, identity, collation, value); }
+        Column withNotNull(boolean value) { return new Column(name, type, value, defaultValue, identity, collation, generated, virtual); }
+        Column withName(String value) { return new Column(value, type, notNull, defaultValue, identity, collation, generated, virtual); }
+        Column withGenerated(SqlParser.StoredExpression value) { return new Column(name, type, notNull, defaultValue, identity, collation, value, virtual && value != null); }
+        Column withType(SqlType value) { return new Column(name, value, notNull, defaultValue, identity, collation, generated, virtual); }
+        Column stored() { return virtual ? new Column(name, type, notNull, defaultValue, identity, collation, generated, false) : this; }
         Column(String name, SqlType type, boolean notNull, SqlParser.Expr defaultValue) { this(name, type, notNull, defaultValue, 0); }
     }
     record Check(String name, SqlParser.StoredExpression expression, List<HostDependencies.Dependency> hostDependencies) {
@@ -61,8 +66,22 @@ final class Engine {
             for (int i = 0; i < columns.size(); i++) if (columns.get(i).name.equals(name)) return i;
             throw new SqlException("42703", "column does not exist: " + name);
         }
+        /** One FROM item's columns; a reference to a virtual generated column reads its expansion (generated-columns.md §5). */
         List<ScalarPlan.Binding> bindings(String alias) {
+            Object relation = new Object();
+            return columns.stream().map(c -> new ScalarPlan.Binding(List.of(alias == null ? name : alias), c.name, c.type, false, false, CollationDerivation.collatable(c.type) ? CollationDerivation.implicit(c.collation) : CollationDerivation.NONE).catalog(c.name, c.notNull)
+                .relation(relation, c.isVirtual() ? new ScalarPlan.Virtual(name, c.name, c.generated, c.type) : null)).toList();
+        }
+        /** The columns as stored slots: a generation expression resolves a generated column as itself (generated-columns.md §2.3). */
+        List<ScalarPlan.Binding> rawBindings(String alias) {
             return columns.stream().map(c -> new ScalarPlan.Binding(List.of(alias == null ? name : alias), c.name, c.type, false, false, CollationDerivation.collatable(c.type) ? CollationDerivation.implicit(c.collation) : CollationDerivation.NONE).catalog(c.name, c.notNull)).toList();
+        }
+        boolean hasVirtual() { return columns.stream().anyMatch(Column::isVirtual); }
+        /** Marks {@code bindings} (this table's columns, in order) as one relation instance, with its virtual columns' expansions. */
+        List<ScalarPlan.Binding> relation(List<ScalarPlan.Binding> bindings) {
+            Object relation = new Object(); List<ScalarPlan.Binding> result = new ArrayList<>(bindings.size());
+            for (int c = 0; c < bindings.size(); c++) { Column column = columns.get(c); result.add(bindings.get(c).relation(relation, column.isVirtual() ? new ScalarPlan.Virtual(name, column.name, column.generated, column.type) : null)); }
+            return result;
         }
         Table changed(PersistentTree tree, long rowId) {
             Map<Integer,ColumnStatistics> facts = statistics;
@@ -565,10 +584,10 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             SqlType type = serialType == null ? resolver.type(syntax.type()) : serialType;
             storable(type);
             if (syntax.collation() != null) { if (!CollationDerivation.collatable(type)) throw SqlException.typeMismatch("COLLATE requires text or text array"); snapshot = snapshot.useCollation(storageDatabase().environment().collation(syntax.collation())); }
-            boolean notNull = serialType != null; SqlParser.Expr defaultValue = null; SqlParser.StoredExpression generation = null;
+            boolean notNull = serialType != null; SqlParser.Expr defaultValue = null; SqlParser.StoredExpression generation = null; boolean virtual = false;
             for (SqlParser.Constraint constraint : syntax.constraints()) {
                 switch (constraint.kind()) {
-                    case "generated" -> generation = (SqlParser.StoredExpression) constraint.expression();
+                    case "generated" -> { generation = (SqlParser.StoredExpression) constraint.expression(); virtual = "virtual".equals(constraint.name()); }
                     case "not_null" -> notNull = true;
                     case "null" -> { }
                     case "default" -> { if (defaultValue != null) throw new SqlException("42601", "multiple defaults"); defaultValue = constraint.expression(); }
@@ -592,13 +611,15 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 defaultValue = Sequences.defaultExpression(sequenceName);
             }
             defaultValue = defaultValue(defaultValue, type, environment);
-            columns.add(new Column(syntax.name(), type, notNull, defaultValue, syntax.identity() == null ? 0 : syntax.identity().always() ? 2 : 1, syntax.collation() == null ? CollationDerivation.collatable(type) ? CollationCompatibility.defaultName(snapshot) : "C" : syntax.collation(), generation));
+            columns.add(new Column(syntax.name(), type, notNull, defaultValue, syntax.identity() == null ? 0 : syntax.identity().always() ? 2 : 1, syntax.collation() == null ? CollationDerivation.collatable(type) ? CollationCompatibility.defaultName(snapshot) : "C" : syntax.collation(), generation, virtual));
         }
+        for (Column column : columns) if (column.isVirtual()) GeneratedColumns.checkVirtualType(column.name(), column.type());
         if (!addingColumn) {
             Table shape = new Table(name, columns, new int[0], List.of(), PersistentTree.empty(storageDatabase().pageSize(), new TableLeafCodec(columns.stream().map(Column::type).toList(), new int[0]), storageDatabase().pageCodec()), 0);
             for (int c = 0; c < columns.size(); c++) if (columns.get(c).isGenerated()) GeneratedColumns.admit(shape, c, environment);
         }
         for (SqlParser.Constraint constraint : constraints) if (constraint.kind().equals("foreign_key")) GeneratedColumns.checkForeignKey(columns, constraint.columns(), constraint.onDelete(), constraint.onUpdate());
+        for (SqlParser.Constraint constraint : constraints) checkVirtualConstraint(columns, constraint);
         int[] primary = new int[0]; List<int[]> unique = new ArrayList<>();
         for (SqlParser.Constraint constraint : constraints) {
             if (constraint.kind().equals("check") || constraint.kind().equals("foreign_key") || constraint.kind().equals("exclude")) continue;
@@ -634,6 +655,20 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         return snapshot.put(table);
     }
 
+    /** generated-columns.md §2.2: keys, unique and exclusion constraints, and referencing foreign-key columns may not be virtual. */
+    static void checkVirtualConstraint(List<Column> columns, SqlParser.Constraint constraint) {
+        String what = switch (constraint.kind()) { case "primary_key" -> "primary keys"; case "unique", "exclude" -> "unique constraints"; case "foreign_key" -> "foreign key constraints"; default -> null; };
+        if (what == null) return;
+        java.util.Set<String> virtual = new java.util.HashSet<>(); for (Column column : columns) if (column.isVirtual()) virtual.add(column.name());
+        if (virtual.isEmpty()) return;
+        boolean hit = constraint.columns().stream().anyMatch(virtual::contains);
+        if (constraint.kind().equals("exclude")) {
+            for (SqlParser.ExcludeElement element : constraint.excludeElements()) hit |= GeneratedColumns.names(element.expression()).stream().anyMatch(virtual::contains);
+            if (constraint.expression() != null) hit |= GeneratedColumns.names(constraint.expression()).stream().anyMatch(virtual::contains);
+        }
+        if (hit) throw GeneratedColumns.virtualUse(what);
+    }
+
     private Table addUniqueIndex(Table table, String requestedName, int[] ordinals, Snapshot snapshot, List<SqlParser.Constraint> declarations) {
         String name = requestedName == null ? Sequences.autoName(snapshot.put(table), table.name(), String.join("_", Arrays.stream(ordinals).mapToObj(i -> table.columns().get(i).name()).toList()), "key") : requestedName;
         if (table.checks().stream().anyMatch(check -> check.name().equals(name)) || declarations.stream().anyMatch(c -> c.kind().equals("check") && name.equals(c.name()))) throw new SqlException("42710", "constraint already exists: " + name);
@@ -656,7 +691,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         List<List<HostDependencies.Dependency>> dependencies = new ArrayList<>();
         for (SqlParser.Constraint constraint : syntax) {
             DefaultExpression.validateCheck(constraint.expression());
-            ScalarPlan.Resolver resolver = environment.resolver(table.bindings(null), new ScalarPlan.Frame());
+            ScalarPlan.Resolver resolver = environment.resolver(table.rawBindings(null), new ScalarPlan.Frame());
             ScalarPlan.Expression expression = resolver.resolve(constraint.expression(), SqlType.BOOLEAN);
             if (expression.type() != SqlType.BOOLEAN) throw SqlException.typeMismatch("argument of CHECK must be boolean");
             String referenced = null; int count = 0;
@@ -698,6 +733,16 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 HostDependencies.require(check.hostDependencies(), environment.meter().environment());
                 if (!HostDependencies.collect(check.expression(), resolver, false).equals(check.hostDependencies())) throw new SqlException("XX002", "host dependency changed for check constraint " + check.name());
             }
+            virtualNotNull = new ScalarPlan.Expression[table.columns().size()];
+            for (int c = 0; c < virtualNotNull.length; c++) if (table.columns().get(c).isVirtual() && table.columns().get(c).notNull())
+                virtualNotNull[c] = resolver.columnAt(c);
+        }
+        /** generated-columns.md §3.1 step 3: a virtual NOT NULL column's expansion over the row, else null. */
+        final ScalarPlan.Expression[] virtualNotNull;
+        boolean isNull(List<SqlValue> values, int column, CostMeter meter) {
+            if (column >= virtualNotNull.length || virtualNotNull[column] == null) return values.get(column).isNull();
+            frame.values = values;
+            return virtualNotNull[column].run(meter).isNull();
         }
         void evaluate(List<SqlValue> values, CostMeter meter) {
             frame.values = values;
@@ -800,11 +845,27 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             List<Column> columns = new ArrayList<>(table.columns());
             switch (action.action()) {
                 case "set_expression" -> {
-                    table.column(action.name());
-                    throw unsupported("ALTER COLUMN SET EXPRESSION");
+                    int index = table.column(action.name()); Column old = columns.get(index);
+                    if (!old.isGenerated()) throw new SqlException("55000", "column \"" + old.name() + "\" of relation \"" + table.name() + "\" is not a generated column");
+                    if (old.isVirtual() && !table.checks().isEmpty()) throw new SqlException("0A000", "ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints");
+                    if (!old.isVirtual()) for (Table child : snapshot.tables().values()) for (ForeignKey key : child.foreignKeys()) if (key.parent().equals(table.name()) && key.referenced().contains(index))
+                        throw unsupported("SET EXPRESSION on a column a foreign key references");
+                    columns.set(index, old.withGenerated((SqlParser.StoredExpression) action.expression()));
+                    Table shape = new Table(table.name(), columns, table.primaryKey(), table.unique(), table.rows(), table.nextRowId(), table.checks(), table.indexes(), table.foreignKeys(), table.exclusions(), table.statistics());
+                    GeneratedColumns.admit(shape, index, environment);
+                    if (old.isVirtual()) { table = shape; validateRows |= old.notNull(); continue; }
+                    ScalarPlan.Frame generationFrame = new ScalarPlan.Frame();
+                    ScalarPlan.Expression generation = assignment(environment.resolver(shape.rawBindings(null), generationFrame), columns.get(index).generated(), old.type());
+                    conversions.add(row -> { List<SqlValue> values = new ArrayList<>(row); generationFrame.values = row; values.set(index, generation.run(environment.meter())); return values; });
+                    for (Check check : table.checks()) {
+                        ScalarPlan.Resolver reads = environment.resolver(shape.bindings(null), new ScalarPlan.Frame()); reads.resolve(check.expression(), SqlType.BOOLEAN);
+                        if (reads.touched()[index]) addedChecks.add(check.name());
+                    }
+                    table = new Table(table.name(), columns, table.primaryKey(), table.unique(), table.rows(), table.nextRowId(), table.checks(), table.indexes(), table.foreignKeys(), table.exclusions(), Map.of()); rewriteRows = true;
                 }
                 case "drop_expression" -> {
                     int index = table.column(action.name()); Column old = columns.get(index);
+                    if (old.isVirtual()) throw new SqlException("0A000", "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns");
                     if (!old.isGenerated()) {
                         if (action.ifExists()) continue;
                         throw new SqlException("55000", "column \"" + old.name() + "\" of relation \"" + table.name() + "\" is not a generated column");
@@ -872,9 +933,6 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                     if (column.isGenerated()) {
                         Table shape = new Table(table.name(), columns, table.primaryKey(), table.unique(), table.rows(), table.nextRowId());
                         GeneratedColumns.admit(shape, columns.size() - 1, environment);
-                        boolean[] references = GeneratedColumns.references(shape, column.generated(), environment);
-                        for (int c = 0; c < references.length; c++) if (references[c] && addedColumns.contains(columns.get(c).name()))
-                            throw unsupported("a generation expression over a column added by the same statement");
                     }
                     addedColumns.add(column.name());
                     int[] primary = table.primaryKey();
@@ -898,9 +956,12 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                     List<Check> combinedChecks = new ArrayList<>(rewritten.checks()); combinedChecks.addAll(added.checks()); for (Check check : added.checks()) addedChecks.add(check.name());
                     combinedChecks.sort((a, b) -> Arrays.compareUnsigned(SqlText.encode(a.name()), SqlText.encode(b.name())));
                     rewritten = new Table(rewritten.name(), rewritten.columns(), rewritten.primaryKey(), rewritten.unique(), rewritten.rows(), rewritten.nextRowId(), combinedChecks, rewritten.indexes(), rewritten.foreignKeys(), rewritten.exclusions(), rewritten.statistics());
-                    if (column.isGenerated()) {
+                    if (column.isVirtual()) {
+                        SqlValue slot = SqlValue.nullValue(column.type());
+                        conversions.add(row -> { List<SqlValue> values = new ArrayList<>(row); values.add(slot); return values; });
+                    } else if (column.isGenerated()) {
                         ScalarPlan.Frame generationFrame = new ScalarPlan.Frame();
-                        ScalarPlan.Expression generation = assignment(environment.resolver(before.bindings(null), generationFrame), column.generated(), column.type());
+                        ScalarPlan.Expression generation = assignment(environment.resolver(before.rawBindings(null), generationFrame), column.generated(), column.type());
                         conversions.add(row -> { List<SqlValue> values = LazyRow.copy(row); generationFrame.values = row; values.add(generation.run(environment.meter())); return values; });
                     } else {
                         ScalarPlan.Expression value = assignment(environment.resolver(), defaultOf(column), column.type());
@@ -965,23 +1026,28 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 }
                 case "type" -> {
                     int index = table.column(action.name()); Column old = columns.get(index);
-                    if (old.isGenerated()) {
-                        if (action.expression() != null) throw new SqlException("42611", "cannot specify USING when altering type of generated column");
-                        throw unsupported("altering the type of a generated column");
-                    }
+                    if (old.isGenerated() && action.expression() != null) throw new SqlException("42611", "cannot specify USING when altering type of generated column");
                     for (int c = 0; c < columns.size(); c++) if (columns.get(c).isGenerated() && StoredDefinitions.parsed(columns.get(c).generated())
                         && GeneratedColumns.references(table, columns.get(c).generated(), environment)[index])
                         throw new SqlException("0A000", "cannot alter type of a column used by a generated column");
 
                     SqlType type = environment.resolver().type(action.type()); storable(type);
                     if (old.identity() != 0 && !type.isInteger()) throw new SqlException("22023", "identity column must have integer type");
+                    if (old.isVirtual()) GeneratedColumns.checkVirtualType(old.name(), type);
+                    if (old.isGenerated()) {
+                        StoredDefinitions.require(old.generated(), "generation expression of column \"" + old.name() + "\" of table \"" + table.name() + "\"");
+                        List<Column> retyped = new ArrayList<>(columns); retyped.set(index, old.withType(type));
+                        Table shape = new Table(table.name(), retyped, new int[0], List.of(), table.rows(), table.nextRowId());
+                        try { assignment(environment.resolver(shape.rawBindings(null), new ScalarPlan.Frame()), old.generated(), type); }
+                        catch (SqlException failure) { if (failure.sqlState().equals("42804")) throw new SqlException("42804", "generation expression for column " + old.name() + " cannot be cast automatically to type " + type); throw failure; }
+                    }
                     ScalarPlan.Frame frame = new ScalarPlan.Frame(); ScalarPlan.Resolver resolver = environment.resolver(table.bindings(null), frame);
                     SqlParser.Expr input = action.expression() == null ? new SqlParser.Name(List.of(old.name())) : action.expression();
-                    ScalarPlan.Expression conversion = resolver.resolve(new SqlParser.Cast(input, action.type()), type);
+                    ScalarPlan.Expression conversion = old.isVirtual() ? ScalarPlan.constant(SqlValue.nullValue(type)) : resolver.resolve(new SqlParser.Cast(input, action.type()), type);
                     SqlParser.Expr defaultExpression = old.defaultValue();
                     if (defaultExpression instanceof SqlParser.StoredValue value) defaultExpression = new SqlParser.StoredValue(environment.resolver().resolve(new SqlParser.Cast(value, action.type()), type).run(environment.meter()));
                     else if (defaultExpression != null) defaultExpression = defaultValue(defaultExpression, type, environment);
-                    columns.set(index, new Column(old.name(), type, old.notNull(), defaultExpression, old.identity(), old.collation()));
+                    columns.set(index, old.isGenerated() ? old.withType(type) : new Column(old.name(), type, old.notNull(), defaultExpression, old.identity(), old.collation()));
                     if (old.identity() != 0) {
                         SqlParser.Call call = (SqlParser.Call)DefaultExpression.unwrap(old.defaultValue());
                         String sequenceName = Sequences.name(((SqlParser.Literal)call.args().getFirst()).text()); Sequence sequence = snapshot.sequences().get(sequenceName);
@@ -1031,6 +1097,8 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 }
                 case "add_constraint" -> {
                     SqlParser.Constraint constraint = action.constraint();
+                    if (constraint.kind().equals("foreign_key")) GeneratedColumns.checkForeignKey(columns, constraint.columns(), constraint.onDelete(), constraint.onUpdate());
+                    checkVirtualConstraint(columns, constraint);
                     if (constraint.kind().equals("check")) {
                         List<Check> previous = table.checks(); table = withChecks(table, List.of(constraint), snapshot, environment);
                         for (Check added : table.checks()) if (!previous.contains(added)) addedChecks.add(added.name()); validateRows = true;
@@ -1135,7 +1203,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 boolean[] notNull = new boolean[original.columns().size()];
                 for (int i = 0; i < notNull.length; i++) {
                     Column before = original.columns().get(i);
-                    notNull[i] = !before.notNull() && table.columns().stream().anyMatch(c -> c.name().equals(before.name()) && c.notNull());
+                    notNull[i] = !before.notNull() && !before.isVirtual() && table.columns().stream().anyMatch(c -> c.name().equals(before.name()) && c.notNull());
                 }
                 boolean needed = false; for (boolean check : notNull) needed |= check;
                 if (needed) try (TableScan scan = new TableScan(original, null, original.columns().stream().map(Column::name).toList(), null, args, environment.meter(), notNull, environment)) {
@@ -1179,6 +1247,12 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         if (!command.method().equals("btree") && !command.method().equals("gin") && !command.method().equals("gist")) {
             if (command.method().equals("gist")) throw unsupported("index method gist");
             throw new SqlException("42704", "access method does not exist: " + command.method());
+        }
+        if (table.hasVirtual()) {
+            java.util.Set<String> read = new java.util.HashSet<>();
+            for (SqlParser.IndexKey key : command.keys()) read.addAll(GeneratedColumns.names(key.expression()));
+            if (command.where() != null) read.addAll(GeneratedColumns.names(command.where()));
+            for (Column column : table.columns()) if (column.isVirtual() && read.contains(column.name())) throw GeneratedColumns.virtualUse("indexes");
         }
         Index definition = Indexes.definition(command, table, snapshot, environment, database);
         if (relationTaken(snapshot, definition.name())) { if (command.ifNotExists()) return snapshot; throw new SqlException("42P07", "relation already exists: " + definition.name()); }
@@ -1730,7 +1804,8 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         if (command.columns().isEmpty()) for (int i = 0; i < table.columns().size(); i++) columns.add(i);
         else for (String name : command.columns()) { int column = table.column(name); if (columns.contains(column)) throw new SqlException("42701", "duplicate ANALYZE column"); columns.add(column); }
         Map<Integer,ColumnStatistics> facts = new TreeMap<>(table.statistics());
-        for (int column : columns) facts.put(column, ColumnStatistics.collect(table, column, args, environment));
+        // A virtual generated column is never analyzed, named or not (statistics.md §8).
+        for (int column : columns) if (!table.columns().get(column).isVirtual()) facts.put(column, ColumnStatistics.collect(table, column, args, environment));
         return snapshot.put(table.withStatistics(facts));
     }
 
@@ -2049,7 +2124,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         return out.bytes();
     }
     static void validate(Table table, PersistentTree tree, List<SqlValue> values, byte[] excluded, CheckEvaluator checks, CostMeter meter) throws IOException {
-        for (int c = 0; c < values.size(); c++) if (table.columns.get(c).notNull && values.get(c).isNull()) throw new SqlException("23502", "NULL in column " + table.columns.get(c).name);
+        for (int c = 0; c < values.size(); c++) if (table.columns.get(c).notNull && checks.isNull(values, c, meter)) throw new SqlException("23502", "NULL in column " + table.columns.get(c).name);
         checks.evaluate(values, meter);
         for (int[] columns : table.unique) {
             if (table.indexes().stream().anyMatch(index -> index.constraint() && Arrays.equals(columns, index.keys().stream().mapToInt(IndexKey::column).toArray()))) continue;

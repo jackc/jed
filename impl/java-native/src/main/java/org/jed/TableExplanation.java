@@ -30,6 +30,9 @@ final class TableExplanation {
     /** {@code storageOnly}: the plan reads in storage order (a LIMIT-pulled scan beat every secondary index). */
     static PlanNode describe(SqlParser.Select query, Engine.Table table, List<String> names, String alias, List<SqlParser.Expr> projections, List<ScalarPlan.Binding> bindings, ScalarPlan.Resolver resolver, CostMeter meter, boolean sort, boolean distinct, boolean reverse, boolean verbose, boolean emit, boolean allowPartialFull, DistinctOn distinctOn, Engine.Index orderedIndex, boolean forceFull, boolean storageOnly) {
         try {
+            // A virtual column is its expansion to the planner (generated-columns.md §5.1).
+            SqlParser.Expr expandedWhere = resolver.expandSyntax(query.where());
+            if (expandedWhere != query.where()) query = new SqlParser.Select(query.items(), expandedWhere, query.order(), query.limit(), query.offset(), query.distinct(), query.from(), query.group(), query.having(), query.distinctOn(), query.windows());
             ExplainExpression printer = new ExplainExpression(bindings, resolver, meter);
             StatisticsEstimate statistics = new StatisticsEstimate(table, names, alias, resolver, meter);
             long n = table.rows().size(); var facts = table.rows().structuralFacts();

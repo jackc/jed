@@ -114,7 +114,8 @@ final class JoinPlan implements RelationPlan {
         List<String> using = new ArrayList<>(syntax.using());
         if (syntax.natural()) for (ScalarPlan.Binding binding : leftBindings) if (!binding.qualifiedOnly() && !using.contains(binding.name()) && rightBindings.stream().anyMatch(other -> !other.qualifiedOnly() && other.name().equals(binding.name()))) using.add(binding.name());
         List<Pair> merged = new ArrayList<>();
-        for (String name : using) merged.add(new Pair(named(leftBindings, name), named(rightBindings, name)));
+        for (String name : using) { Pair pair = new Pair(named(leftBindings, name), named(rightBindings, name)); merged.add(pair);
+            if (leftBindings.get(pair.left).virtual() || rightBindings.get(pair.right).virtual()) throw new SqlException("0A000", "a USING or NATURAL join on virtual generated column \"" + name + "\" is not supported yet"); }
         String kind = syntax.kind();
         List<ScalarPlan.Binding> output = new ArrayList<>();
         for (int i = 0; i < merged.size(); i++) {

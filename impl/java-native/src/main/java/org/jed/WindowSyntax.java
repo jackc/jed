@@ -38,6 +38,7 @@ final class WindowSyntax {
         if (expression instanceof SqlParser.Access x) return new SqlParser.Access(map(x.base(), visitor), x.subscripts().stream().map(sub -> new SqlParser.Subscript(map(sub.lower(), visitor), map(sub.upper(), visitor), sub.slice())).toList());
         if (expression instanceof SqlParser.Quantified x) return new SqlParser.Quantified(x.operator(), map(x.subject(), visitor), x.quantifier(), map(x.array(), visitor), x.query());
         if (expression instanceof SqlParser.NamedArgument x) return new SqlParser.NamedArgument(x.name(), map(x.value(), visitor));
+        if (expression instanceof SqlParser.Assigned x) return new SqlParser.Assigned(map(x.value(), visitor), x.type());
         return expression;
     }
     static List<SqlParser.Order> orders(List<SqlParser.Order> values, Function<SqlParser.Expr, SqlParser.Expr> visitor) {

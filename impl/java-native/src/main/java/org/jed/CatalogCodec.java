@@ -84,7 +84,8 @@ final class CatalogCodec {
                         if (!names.add(colName)) throw corrupt("duplicate catalog column");
                         int typeCode = in.u8(), flags = in.u8();
                         boolean generated = (flags & 128) != 0;
-                        if ((flags & 1) != 0 || (flags & 12) == 12 || (flags & 16) != 0 && (flags & 10) != 10
+                        boolean virtual = (flags & 1) != 0;
+                        if (virtual && !generated || (flags & 12) == 12 || (flags & 16) != 0 && (flags & 10) != 10
                             || (flags & 32) != 0 && (flags & 16) == 0
                             || generated && ((flags & 8) == 0 || (flags & 20) != 0)) throw corrupt("invalid column flags");
                         SqlType type = resolveDescriptor(type(in, typeCode, directory), types);
@@ -97,7 +98,7 @@ final class CatalogCodec {
                             : (flags & 4) == 0 ? null : new SqlParser.StoredValue(Encoding.read(in, type));
                         String collation = (flags & 64) == 0 ? "C" : name(in);
                         if ((flags & 64) != 0 && (collation.equals("C") || !collations.containsKey(collation))) throw corrupt("invalid column collation reference");
-                        columns.add(new Engine.Column(colName, type, (flags & 2) != 0, value, (flags & 16) == 0 ? 0 : (flags & 32) == 0 ? 1 : 2, collation, generation));
+                        columns.add(new Engine.Column(colName, type, (flags & 2) != 0, value, (flags & 16) == 0 ? 0 : (flags & 32) == 0 ? 1 : 2, collation, generation, virtual));
                     }
                     int[] primary = new int[in.u16()];
                     HashSet<Integer> ordinals = new HashSet<>();
@@ -462,7 +463,7 @@ final class CatalogCodec {
             SqlValue value = defaultValue == null || expression != null ? null : constant(defaultValue, column.type());
             if (column.type().kind() == SqlType.Kind.COMPOSITE && value != null) throw unsupported("composite default without retained expression text");
             out.sized(SqlText.encode(column.name())); out.u8(code(column.type()));
-            out.u8((column.notNull() ? 2 : 0) | (expression != null ? 8 : value == null ? 0 : 4) | (column.identity() == 0 ? 0 : column.identity() == 1 ? 16 : 48) | (column.collation().equals("C") ? 0 : 64) | (column.isGenerated() ? 128 : 0));
+            out.u8((column.notNull() ? 2 : 0) | (expression != null ? 8 : value == null ? 0 : 4) | (column.identity() == 0 ? 0 : column.identity() == 1 ? 16 : 48) | (column.collation().equals("C") ? 0 : 64) | (column.isGenerated() ? 128 : 0) | (column.isVirtual() ? 1 : 0));
             // v74: the flags byte sits between the reference's code and the rest of it.
             switch (column.type().kind()) {
                 case ARRAY, RANGE -> directory.reference(out, column.type().element());

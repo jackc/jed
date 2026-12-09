@@ -24,8 +24,9 @@ final class Returning implements AutoCloseable {
         newVisible = !target.equals(newAlias) && !(oldRenamed && oldAlias.equals(newAlias));
         nulls = table.types().stream().map(SqlValue::nullValue).toList();
         List<ScalarPlan.Binding> bindings = new ArrayList<>(table.bindings(alias));
-        if (oldVisible) for (Engine.Column column : table.columns()) bindings.add(new ScalarPlan.Binding(List.of(oldAlias), column.name(), column.type(), true, false, CollationDerivation.collatable(column.type()) ? CollationDerivation.implicit(column.collation()) : CollationDerivation.NONE));
-        if (newVisible) for (Engine.Column column : table.columns()) bindings.add(new ScalarPlan.Binding(List.of(newAlias), column.name(), column.type(), true, false, CollationDerivation.collatable(column.type()) ? CollationDerivation.implicit(column.collation()) : CollationDerivation.NONE));
+        // RETURNING old / new (generated-columns.md §5.3): NULL-extendable, so a virtual column's expansion is guarded.
+        if (oldVisible) for (ScalarPlan.Binding binding : table.bindings(oldAlias)) bindings.add(binding.hidden(true).wholeAllowed(false).extendNulls(true));
+        if (newVisible) for (ScalarPlan.Binding binding : table.bindings(newAlias)) bindings.add(binding.hidden(true).wholeAllowed(false).extendNulls(true));
         resolver = environment.deferred().resolver(bindings, frame);
         for (SqlParser.Item item : ProjectionSyntax.expand(items, resolver)) {
             if (item.expression() instanceof SqlParser.Star star) {

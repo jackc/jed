@@ -87,7 +87,9 @@ final class Upsert implements AutoCloseable {
         remaining = table.rows(); physical = table.rows(); rowId = table.nextRowId();
         chooseArbiters(command);
         List<ScalarPlan.Binding> bindings = new ArrayList<>(table.bindings(command.alias()));
-        for (Engine.Column column : table.columns()) bindings.add(new ScalarPlan.Binding(List.of("excluded"), column.name(), column.type(), true));
+        List<ScalarPlan.Binding> excluded = new ArrayList<>();
+        for (Engine.Column column : table.columns()) excluded.add(new ScalarPlan.Binding(List.of("excluded"), column.name(), column.type(), true).catalog(column.name(), column.notNull()));
+        bindings.addAll(table.relation(excluded));
         ScalarPlan.Resolver resolver = environment.resolver(bindings, frame);
         String label = command.alias() == null ? table.name() : command.alias();
         for (SqlParser.Assignment assignment : syntax.assignments()) {

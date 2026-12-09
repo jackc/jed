@@ -32,12 +32,15 @@ final class Privileges {
     private final class Preflight {
         final Engine.Snapshot snapshot;
         final QueryEnvironment environment;
-        final Set<String> views = new HashSet<>();
+        final Set<String> views = new HashSet<>(), virtualTables = new HashSet<>();
         Preflight(Engine.Snapshot snapshot, QueryEnvironment environment) { this.snapshot = snapshot; this.environment = environment; }
         void relation(SqlParser.Name name, Privilege operation, boolean tables) {
             String key = Engine.name(name);
             Engine.Snapshot domain = DomainRouting.readDomain(snapshot, name);
             if (tables && (CatalogRelation.recognized(name) || domain.tables().containsKey(key) || domain.views().containsKey(key))) require(key, operation);
+            // generated-columns.md §5.6: a read evaluates a virtual column, so its functions need the statement's EXECUTE.
+            Engine.Table table = domain.tables().get(key);
+            if (table != null && virtualTables.add(key)) for (Engine.Column column : table.columns()) if (column.isVirtual() && StoredDefinitions.parsed(column.generated())) walk(column.generated(), Set.of(), tables);
             Engine.View view = domain.views().get(key);
             if (tables && view != null && (view.flags() & 2) != 0 && operation != Privilege.SELECT && ViewWrites.shape(view.query(), false)) {
                 SqlParser.Select select = (SqlParser.Select)view.query(); SqlParser.Name base = ((SqlParser.Table)select.from().getFirst()).name();

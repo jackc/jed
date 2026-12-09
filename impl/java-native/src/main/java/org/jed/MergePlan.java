@@ -238,7 +238,7 @@ final class MergePlan {
             if (!clause.syntax.action().equals("delete")) {
                 for (int c = 0; c < clause.columns.size(); c++) values.set(clause.columns.get(c), clause.values.get(c).run(meter));
                 if (clause.generation != null) values = clause.generation.apply(values, meter);
-                for (int c = 0; c < values.size(); c++) if (table.columns().get(c).notNull() && values.get(c).isNull()) throw new SqlException("23502", "NULL in MERGE column");
+                for (int c = 0; c < values.size(); c++) if (table.columns().get(c).notNull() && checks.isNull(values, c, meter)) throw new SqlException("23502", "NULL in MERGE column");
                 checks.evaluate(values, meter);
                 newKey = table.primaryKey().length == 0 && entry != null ? entry.key() : Engine.key(table, values, rowId, database.environment());
                 if (table.primaryKey().length == 0 && entry == null) { if (rowId == Long.MAX_VALUE) throw SqlException.numericOverflow(); rowId++; }
@@ -288,7 +288,7 @@ final class MergePlan {
             newVisible = !labels.contains(command.newAlias()) && !(oldExplicit && command.oldAlias().equals(command.newAlias()));
             List<ScalarPlan.Binding> bindings = new ArrayList<>(sourceBindings); bindings.addAll(table.bindings(command.alias()));
             for (String alias : new String[] {oldVisible ? command.oldAlias() : null, newVisible ? command.newAlias() : null}) if (alias != null)
-                for (ScalarPlan.Binding binding : table.bindings(alias)) bindings.add(new ScalarPlan.Binding(binding.qualifier(), binding.name(), binding.type(), true, false, binding.collation()));
+                for (ScalarPlan.Binding binding : table.bindings(alias)) bindings.add(binding.hidden(true).wholeAllowed(false).extendNulls(true));
             QueryEnvironment scope = environment.fork(); scope.mergeAction = new ScalarPlan.Expression(SqlType.TEXT, ignored -> SqlValue.ofText(action));
             resolver = scope.resolver(bindings, frame);
             for (SqlParser.Item item : ProjectionSyntax.expand(command.returning(), resolver)) {

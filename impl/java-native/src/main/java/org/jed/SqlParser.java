@@ -13,7 +13,9 @@ import java.util.HashMap;
 final class SqlParser {
     sealed interface Statement permits Analyze, Merge, Reindex, CreateSequence, AlterSequence, DropSequence, Select, Values, CreateTable, DropTable, CreateView, DropView, CreateType, DropType, Insert, Update, Delete, Transaction, CreateIndex, DropIndex, AlterTable, Explain, SetOperation, QueryTail, With {}
     record Analyze(Name table, List<String> columns) implements Statement { Analyze { columns = List.copyOf(columns); } }
-    sealed interface Expr permits Extrema, JsonSql, Window, ColumnSlot, Literal, Name, Parameter, Unary, Binary, Cast, Call, Conditional, Star, Default, StoredValue, StoredExpression, UnparsedExpression, Subquery, Exists, In, Between, Quantified, ArrayConstructor, RowConstructor, Access, Field, Collate, NamedArgument {}
+    sealed interface Expr permits Extrema, JsonSql, Window, ColumnSlot, Literal, Name, Parameter, Unary, Binary, Cast, Call, Conditional, Star, Default, StoredValue, StoredExpression, UnparsedExpression, Subquery, Exists, In, Between, Quantified, ArrayConstructor, RowConstructor, Access, Field, Collate, NamedArgument, Assigned {}
+    /** A virtual generated column's coerced expansion (generated-columns.md §5.2): {@code value} assigned to {@code type}. Never parsed. */
+    record Assigned(Expr value, SqlType type) implements Expr {}
     record SetOperation(Statement left, Statement right, String kind, boolean all) implements Statement {}
     record QueryTail(Statement query, List<Order> order, Expr limit, Expr offset) implements Statement { QueryTail { order = List.copyOf(order); } }
     record With(boolean recursive, List<Cte> ctes, Statement body) implements Statement { With { ctes = List.copyOf(ctes); } }
@@ -850,9 +852,9 @@ final class SqlParser {
                     at++; boolean always = take("always"); if (!always) { expect("by"); expect("default"); }
                     expect("as"); expect("("); Expr expression = storedExpression(); expect(")");
                     if (!always) throw syntax("for a generated column, GENERATED ALWAYS must be specified");
-                    if (!take("stored")) throw new SqlException("0A000", "virtual generated columns are not supported");
+                    boolean stored = take("stored"); if (!stored) take("virtual");
                     if (constraints.stream().anyMatch(c -> c.kind().equals("generated"))) throw syntax("multiple generation clauses specified for column \"" + name + "\"");
-                    constraints.add(new Constraint("generated", null, List.of(name), expression, null, List.of(), null, null));
+                    constraints.add(new Constraint("generated", stored ? null : "virtual", List.of(name), expression, null, List.of(), null, null));
                     continue;
                 }
                 at++;
@@ -1132,8 +1134,8 @@ final class SqlParser {
                     expect("generated"); actions.add(new AlterAction("add_identity", name, null, null, null, null, null, false, identity(), List.of(), null)); continue;
                 }
                 if (is("set") && ahead(1, "expression")) {
-                    at += 2; expect("as"); expect("("); storedExpression(); expect(")");
-                    actions.add(new AlterAction("set_expression", name, null, null, null, null, null, false)); continue;
+                    at += 2; expect("as"); expect("("); Expr generation = storedExpression(); expect(")");
+                    actions.add(new AlterAction("set_expression", name, null, null, generation, null, null, false)); continue;
                 }
                 if (is("drop") && ahead(1, "expression")) {
                     at += 2; actions.add(new AlterAction("drop_expression", name, null, null, null, null, null, ifExists())); continue;

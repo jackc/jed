@@ -61,6 +61,7 @@ final class DefaultExpression {
             case SqlParser.RowConstructor x -> result.addAll(x.values());
             case SqlParser.Access x -> { result.add(x.base()); for (SqlParser.Subscript sub : x.subscripts()) { result.add(sub.lower()); result.add(sub.upper()); } }
             case SqlParser.Field x -> result.add(x.base());
+            case SqlParser.Assigned x -> result.add(x.value());
             default -> { }
         }
         return result;
