@@ -32,7 +32,8 @@ module JedNative
     live_count_mismatch free_list_corrupt free_page_out_of_range free_page_duplicate free_page_live
     free_page_manifest_dependency
     index_entry_missing index_entry_count_mismatch index_entry_error
-    not_null_violation typmod_violation check_violation check_error unique_violation foreign_key_violation
+    not_null_violation typmod_violation domain_violation domain_check_error check_violation check_error unique_violation
+    foreign_key_violation
   ].freeze
   INTEGRITY_SKIP_REASONS = %w[
     unparsable_definition missing_host_function missing_loaded_data table_unreadable index_unreadable
@@ -521,17 +522,50 @@ module JedNative
 
     def check_columns(t, rows)
       table = engine_table(t[:name])
+      domains = domain_column_plans(t, table)
       rows.each do |key, row|
         t[:columns].each_with_index do |c, ci|
           # A virtual generated column's slot is never read (generated-columns.md §9).
           next if c[:virtual]
           v = row[ci]
-          if v.nil?
-            add('not_null_violation', object: t[:name], key: key, detail: "column #{c[:name]} is NULL") if c[:not_null] || c[:pk] || t[:pk].include?(ci)
-          elsif !typmod_fixed?(table, c, ci, v)
+          if v.nil? && (c[:not_null] || c[:pk] || t[:pk].include?(ci))
+            add('not_null_violation', object: t[:name], key: key, detail: "column #{c[:name]} is NULL")
+          elsif !v.nil? && !typmod_fixed?(table, c, ci, v)
             add('typmod_violation', object: t[:name], key: key, detail: "column #{c[:name]} exceeds its typmod")
+          elsif domains[ci]
+            check_domain_value(t, table, c, domains[ci], key, v)
           end
         end
+      end
+    end
+
+    # The columns whose domain use's check plan builds here (integrity-check.md §constraints): a
+    # plan that does not build records one skip for `table.column`, in column order.
+    def domain_column_plans(t, table)
+      return {} unless table
+
+      plans = {}
+      table[:columns].each_with_index do |column, ci|
+        use = column[:domain] or next
+        begin
+          @catalog_engine.send(:domain_plan, use.delete_suffix('[]'))
+          plans[ci] = use
+        rescue Error => e
+          skip("#{t[:name]}.#{column[:name]}", resolve_skip(e))
+        end
+      end
+      plans
+    end
+
+    def check_domain_value(t, table, c, use, key, v)
+      column = table[:columns].find { |item| item[:name] == c[:name] }
+      value = v.nil? ? nil : @catalog_engine.send(:from_storage_value, column[:type], v)
+      @catalog_engine.send(:domain_check, value, use)
+    rescue Error => e
+      if %w[23502 23514].include?(e.sqlstate)
+        add('domain_violation', object: t[:name], key: key, detail: "column #{c[:name]}: #{e.message}")
+      else
+        add('domain_check_error', object: t[:name], key: key, detail: "column #{c[:name]}: #{e.sqlstate}: #{e.message}")
       end
     end
 
