@@ -95,6 +95,9 @@ module JedNative
               ordinals.concat(stored[:columns].each_index.to_a)
             elsif node[:kind] == :call && node[:name] == 'count' && node[:args]&.first&.dig(:kind) == :star
               visit.call(node[:filter], nested)
+            elsif (survivors = fold_surviving_nodes(node))
+              # Constant folding (planner.md §3.7) prunes arms the touched set never reads.
+              survivors.each { |child| visit.call(child, nested) }
             else
               node.each { |key, child| visit.call(child, nested || key == :query) }
             end

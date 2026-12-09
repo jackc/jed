@@ -166,7 +166,7 @@ module JedNative
     def build_aggregate_contexts(statement, relation, group_nodes)
       sets = expand_grouping_sets(group_nodes)
       keys = sets.flatten(1).uniq
-      compiled = keys.map { |key| compile(key, relation.columns) }
+      compiled = keys.map { |key| fold_constants(compile(key, relation.columns)) }
       signatures = compiled.map { |expression| aggregate_expression_key(expression) }
       # Grouping-set membership is fixed for this query. Resolve those slots
       # once instead of hashing an AST for every key of every input row.

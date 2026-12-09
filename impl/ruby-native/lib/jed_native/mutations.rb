@@ -24,7 +24,7 @@ module JedNative
         position = indices.index(ordinal)
         needed = stmt[:default_values] || position.nil? || column[:identity] && stmt[:overriding] == 'user' ||
                  (stmt[:rows] || []).any? { |row| row[position]&.dig(:kind) == :default }
-        column[:default] && needed ? compile(column[:default], []) : nil
+        column[:default] && needed ? fold_constants(compile(column[:default], [])) : nil
       end
       source = stmt[:query] && select(stmt[:query])
       inputs = source ? source.rows : stmt[:rows]
@@ -48,7 +48,7 @@ module JedNative
             if stmt[:default_values] || node[:kind] == :default || column[:identity] && stmt[:overriding] == 'user'
               nil
             else
-              compile(node, [])
+              fold_constants(compile(node, []))
             end
           end
         end
@@ -253,9 +253,9 @@ module JedNative
         if node[:kind] == :default
           raise Error.new('42601', 'DEFAULT requires one target column') unless targets.length == 1
           node = t[:columns][targets[0]][:default] || { kind: :literal, type: 'unknown', value: nil }
-          expr = compile(node, [])
+          expr = fold_constants(compile(node, []))
         else
-          expr = compile(node, scope)
+          expr = fold_constants(compile(node, scope))
         end
         [targets, expr]
       end
@@ -285,7 +285,7 @@ module JedNative
     def mutation_checks(t)
       scope = table_columns(t)
       t[:constraints].select { |c| c[:kind] == :check }.sort_by { |c| c[:name].to_s.b }.map do |check|
-        compile_boolean_value(check[:expr], scope)
+        fold_constants(compile_boolean_value(check[:expr], scope))
       end
     end
 
@@ -311,7 +311,7 @@ module JedNative
         scope.concat(table_columns(t, aliases[version]).map { |c| c.merge(qualified_only: true, row_version: version) }) if aliases[version] && aliases[version] != name
       end
       projections = expand_stars(stmt[:returning], scope)
-      expressions = projections.map { |projection| compile(projection[:expr], scope) }
+      expressions = projections.map { |projection| fold_constants(compile(projection[:expr], scope)) }
       raise Error.new('42803', 'aggregate in RETURNING') if expressions.any? { |expr| aggregate_expr?(expr) }
       columns = projections.zip(expressions).map { |p, e| { name: p[:alias] || expression_name(p[:expr]), type: e.type } }
       [scope, expressions, columns]

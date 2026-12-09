@@ -27,7 +27,7 @@ module JedNative
           end
           expressions[index]
         else
-          compile(node, scope)
+          fold_constants(compile(node, scope))
         end
       end
       keys.each { |expression| ensure_comparable_type(expression.type) }

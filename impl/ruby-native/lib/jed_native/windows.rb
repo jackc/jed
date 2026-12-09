@@ -128,8 +128,8 @@ module JedNative
           raise Error.new('42P20', 'window functions are not allowed in window definitions') unless window_nodes(key).empty?
         end
         expression = compile(node, columns)
-        partition_exprs = spec[:partition_by].map { |key| compile(key, columns) }
-        order_exprs = spec[:order_by].map { |key| compile(key[:expr], columns) }
+        partition_exprs = spec[:partition_by].map { |key| fold_constants(compile(key, columns)) }
+        order_exprs = spec[:order_by].map { |key| fold_constants(compile(key[:expr], columns)) }
         (partition_exprs + order_exprs).each { |key| validate_window_key(key) }
         frame = prepare_window_frame(spec, columns, order_exprs)
         cache_key = [spec[:partition_by], spec[:order_by]]

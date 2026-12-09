@@ -555,7 +555,7 @@ module JedNative
         elsif node[:kind] == :column && !node[:table] && (index = columns.index { |column| column[:name] == node[:name] })
           compile(Marshal.load(Marshal.dump(statement[:columns][index][:expr])), scope)
         else
-          compile(node, scope)
+          fold_constants(compile(node, scope))
         end
         ensure_comparable_type(expression.type)
         [expression, order]

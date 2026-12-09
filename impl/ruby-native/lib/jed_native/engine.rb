@@ -821,7 +821,7 @@ module JedNative
             elsif node[:kind] == :column && !node[:table] && (idx = columns.index { |c| c[:name] == node[:name] })
               [:output, idx, order]
             else
-              [:input, compile(node, rel.columns), order]
+              [:input, fold_constants(compile(node, rel.columns)), order]
             end
           end
           order_exprs.each { |kind, expression, _| ensure_comparable_type(kind == :output ? columns[expression][:type] : expression.type) }
@@ -936,7 +936,7 @@ module JedNative
           end
           [:output, index, {}]
         else
-          [:input, compile(node, input_columns), {}]
+          [:input, fold_constants(compile(node, input_columns)), {}]
         end
       end
       resolved.each { |kind, expression, _| ensure_comparable_type(kind == :output ? columns[expression][:type] : expression.type) }

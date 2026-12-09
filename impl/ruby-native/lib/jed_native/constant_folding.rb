@@ -9,7 +9,12 @@ module JedNative
   # a constant operand that cannot change the value.
   module ConstantFolding
     FOLD_COST_LIMIT = 10_000
-    FOLD_SCALARS = %w[i16 i32 i64 decimal f32 f64 boolean text bytea uuid].freeze
+    FOLD_SCALARS = %w[i16 i32 i64 decimal f32 f64 boolean text bytea uuid date timestamp interval].freeze
+    # Text → date / timestamp / interval parses the clock-relative specials (date.md §6).
+    FOLD_CLOCK_TARGETS = %w[date timestamp interval].freeze
+    FOLD_LIKE = ['like', 'ilike', 'not like', 'not ilike'].freeze
+    # The output-size bound on a folded function call's payload (planner.md §3.7).
+    FOLD_MAX_CALL_BYTES = 1024
     FOLD_ARITHMETIC = %w[+ - * / %].freeze
     FOLD_COMPARISONS = %w[= <> != < <= > >= is\ distinct\ from is\ not\ distinct\ from].freeze
     FOLD_UNARY = ['-', 'not', 'is null', 'is not null'].freeze
@@ -21,7 +26,67 @@ module JedNative
       fold_node(expression)
     end
 
+    # The AST children a folded node still evaluates, or nil when the node is
+    # not a CASE / COALESCE / AND / OR that folding prunes. The touched-set
+    # walk reads statement ASTs, so it mirrors the resolved tree's pruning.
+    def fold_surviving_nodes(node)
+      case node[:kind]
+      when :case
+        return nil if node[:operand]
+        survivors = []
+        node[:branches].each do |branch|
+          condition, result = branch.is_a?(Array) ? branch : [branch[:when], branch[:then]]
+          value = fold_ast_constant(condition)
+          next if value == false || value.nil?
+          if value == true
+            survivors << result
+            return survivors
+          end
+          survivors.push(condition, result)
+        end
+        survivors << node[:else]
+        survivors
+      when :call
+        return nil unless node[:name].to_s.downcase == 'coalesce'
+        survivors = []
+        (node[:args] || []).each do |argument|
+          value = fold_ast_constant(argument)
+          next if value.nil?
+          survivors << argument
+          return survivors unless value == :unknown
+        end
+        survivors
+      when :binary
+        op = node[:op].to_s.downcase
+        return nil unless op == 'and' || op == 'or'
+        left = fold_ast_constant(node[:left])
+        return nil unless left == true || left == false
+        left == (op == 'or') ? [] : [node[:right]]
+      end
+    end
+
     private
+
+    FOLD_AST_OPAQUE = %i[column subquery exists param star outer].freeze
+
+    # A column-free, query-free AST subtree's folded value, or :unknown.
+    def fold_ast_constant(node)
+      return :unknown unless node.is_a?(Hash) && fold_ast_closed?(node)
+      folded = fold_constants(compile(node, []))
+      fold_constant?(folded) ? folded.value : :unknown
+    rescue StandardError
+      :unknown
+    end
+
+    def fold_ast_closed?(node)
+      case node
+      when Hash
+        return false if FOLD_AST_OPAQUE.include?(node[:kind]) || node.key?(:query)
+        node.each_value.all? { |child| fold_ast_closed?(child) }
+      when Array then node.all? { |child| fold_ast_closed?(child) }
+      else true
+      end
+    end
 
     # Long legal trees fold on fresh VM stacks, as compile does (DeepStack).
     def fold_node(expression)
@@ -50,7 +115,8 @@ module JedNative
         folded = fold_evaluate(expression)
         return folded if folded
       end
-      fold_connective(expression)
+      expression = fold_connective(expression)
+      fold_prune_arms(expression)
     end
 
     def fold_children(expression)
@@ -97,14 +163,25 @@ module JedNative
       when :unary then FOLD_UNARY.include?(expression.value)
       when :binary
         FOLD_ARITHMETIC.include?(expression.value) || FOLD_COMPARISONS.include?(expression.value) ||
-          expression.value == 'and' || expression.value == 'or'
+          FOLD_LIKE.include?(expression.value) || expression.value == 'and' || expression.value == 'or'
       when :case, :array then true
-      when :call then FOLD_CALLS.include?(expression.value)
+      when :call then FOLD_CALLS.include?(expression.value) || fold_safe_function?(expression)
       else false
       end
     end
 
+    # A built-in call folds when the catalog classifies its name traps = false
+    # (functions.md §15): immutable, reading only its arguments, raising nothing.
+    def fold_safe_function?(expression)
+      FunctionCatalog::SAFE_FUNCTIONS.key?(expression.value) && !expression.extra&.dig(:over) &&
+        !(expression.extra.is_a?(Hash) && expression.extra[:filter_expr])
+    end
+
     def fold_operands_constant?(expression)
+      if expression.kind == :cast
+        source = expression.args.first
+        return false if %w[text unknown].include?(source&.type.to_s) && FOLD_CLOCK_TARGETS.include?(expression.type.to_s)
+      end
       if expression.kind == :case
         operand, branches, fallback = expression.args
         return false if operand && !fold_constant?(operand)
@@ -140,6 +217,8 @@ module JedNative
       @lifetime_max_cost = 0
       value = evaluate(expression, nil)
       return nil unless fold_value?(value, expression.type)
+      return nil if expression.kind == :call && fold_safe_function?(expression) &&
+                    LogicalMemory.payload(value, expression.type) > FOLD_MAX_CALL_BYTES
       Expression.new(kind: :literal, type: expression.type, value: value, extra: { folded: true })
     rescue StandardError
       nil
@@ -182,6 +261,78 @@ module JedNative
           pending.concat(current.args) if current.args.is_a?(Array)
         end
       end
+    end
+
+    # CASE / COALESCE arm pruning (planner.md §3.7). A CASE drops each arm whose
+    # condition is a constant FALSE or NULL, and the first constant TRUE arm
+    # becomes its ELSE; a COALESCE drops each constant NULL and ends at its
+    # first non-NULL constant. A node of type decimal is left as written.
+    def fold_prune_arms(expression)
+      return expression if expression.type.to_s == 'decimal'
+      if expression.kind == :case
+        operand, branches, fallback = expression.args
+        return expression if operand && !fold_constant?(operand)
+        kept = []
+        ended = nil
+        branches.each do |condition, result|
+          decided = fold_arm_condition(operand, condition)
+          case decided
+          when :unknown then kept << [condition, result]
+          when true
+            ended = result
+            break
+          end
+        end
+        fallback = ended if ended
+        return fold_with_type(expression, fallback) if kept.empty?
+        return expression if kept.length == branches.length && !ended
+        expression.args = [operand, kept, fallback]
+        expression
+      elsif expression.kind == :call && expression.value == 'coalesce' && !expression.extra&.dig(:over)
+        kept = []
+        expression.args.each do |argument|
+          next if fold_constant?(argument) && argument.value.nil?
+          kept << argument
+          break if fold_constant?(argument)
+        end
+        return expression if kept.length == expression.args.length
+        return fold_with_type(expression, Expression.new(kind: :literal, type: expression.type, value: nil, extra: { folded: true })) if kept.empty?
+        return fold_with_type(expression, kept.first) if kept.length == 1
+        expression.args = kept
+        expression
+      else
+        expression
+      end
+    end
+
+    # true / false (or NULL) / :unknown for one CASE arm's condition.
+    def fold_arm_condition(operand, condition)
+      return :unknown unless fold_constant?(condition)
+      if operand
+        return false if operand.value.nil? || condition.value.nil?
+        test = Expression.new(kind: :binary, type: 'boolean', value: '=', args: [operand, condition])
+        folded = fold_evaluate(test)
+        return :unknown unless folded
+        return folded.value == true
+      end
+      condition.value == true
+    end
+
+    # A pruned node's lone survivor stands in for it only where its value is
+    # the node's own: the same type, an integer width, or a literal cast now.
+    def fold_with_type(expression, survivor)
+      type = expression.type.to_s
+      return survivor if survivor.type.to_s == type
+      if survivor.kind == :literal && fold_constant?(survivor)
+        value = survivor.value.nil? ? nil : cast_value(survivor.value, type)
+        return Expression.new(kind: :literal, type: type, value: value, extra: { folded: true }) if fold_value?(value, type)
+        return expression
+      end
+      integers = %w[i16 i32 i64]
+      return survivor.dup.tap { |copy| copy.type = type } if integers.include?(type) && integers.include?(survivor.type.to_s)
+      expression
+    rescue StandardError
+      expression
     end
 
     def fold_boolean_constant?(expression)
