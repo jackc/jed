@@ -2688,7 +2688,7 @@ nameOrCall t = do
             vy <- is "varying"
             if bare && n0 == "character" && vy && tKind s1 == TString
               then advance >> pure "character varying"
-              else pure n0
+              else pure (if bare && n0 `elem` ["char", "character", "nchar"] then "bpchar" else n0)
   p <- is "("
   -- typed literal with a typmod: name ( int [, int] ) 'string'
   typedMod <- if p then typmodLiteralAhead else pure False
@@ -2904,10 +2904,15 @@ typeName = do
         p <- take' "precision"
         pure (if p then "double precision" else n0)
       else
-        if bare && n0 == "character"
+        if bare && n0 `elem` ["character", "char", "nchar", "national"]
           then do
+            -- the blank-padded character spellings (bpchar.md §1)
+            when (n0 == "national") $ do
+              c <- isAny ["char", "character"]
+              unless c $ syntax "syntax error at or near \"national\""
+              () <$ advance
             v <- take' "varying"
-            pure (if v then "character varying" else n0)
+            pure (if v then "character varying" else "$char")
           else pure n0
   (prec, scale) <- do
     p <- take' "("
@@ -2932,7 +2937,7 @@ typeName = do
         expect "zone"
         pure (if n1 == "time" then (if w then "timetz" else "time") else if w then "timestamptz" else "timestamp")
       else pure n1
-  let ty0 = TypeName n2 prec scale 0 0
+  let ty0 = if n2 == "$char" then TypeName "bpchar" (if prec == -1 then 1 else prec) scale 0 0 else TypeName n2 prec scale 0 0
   ty1 <- if n2 == "interval" then intervalQualifier ty0 else pure ty0
   let dims acc = do
         b <- take' "["

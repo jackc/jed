@@ -62,7 +62,7 @@ fixedBytesOf v
   | otherwise = either (const Nothing) Just (encodeBody v)
 
 shortText :: SqlType -> Bool
-shortText t = tKind t `elem` [KText, KBytea, KJson, KJsonpath]
+shortText t = tKind t `elem` [KText, KBpchar, KBytea, KJson, KJsonpath]
 
 cellExternal, cellCompressed :: Cell -> Bool
 cellExternal c = cTag c == 2 || cTag c == 4
@@ -158,7 +158,7 @@ cellValue c = case cValue c of
         then either (Left . corrupt) Right (lz4Decompress (cStored c) (cRawLen c))
         else Right (cStored c)
     case tKind (cType c) of
-      KText -> Right (Value (cType c) (DText (decode content)))
+      k | k == KText || k == KBpchar -> Right (Value (cType c) (DText (decode content)))
       KJson -> Right (Value (cType c) (DJson (decode content)))
       KBytea -> Right (Value (cType c) (DBytes content))
       KJsonpath -> Left (featureNotSupported "stored jsonpath decode requires the jsonpath compiler")

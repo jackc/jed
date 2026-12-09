@@ -671,7 +671,7 @@ columnCollation :: QCtx -> Name -> SqlType -> Maybe Name -> IO String
 columnCollation ctx n t mc = case mc of
   Nothing -> pure "C"
   Just c -> do
-    let collatableT = tKind t == KText || (tKind t == KArray && fmap tKind (tElement t) == Just KText)
+    let collatableT = collatable t
     unless collatableT $ throwIO (sqlError "42804" ("collations are not supported by type " ++ typeName t))
     _ <- either throwIO pure (envCollationM (qcMeter ctx) c)
     let _ = n
@@ -2481,7 +2481,7 @@ chooseArbiters ctx sc t st cf
             Just is -> pure (is !! k)
             Nothing -> maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" does not exist"))) pure (tableColumnIndex t n)
           let ty = colType (tblColumns t !! i)
-              collOk = maybe True (\c -> c == colCollation (tblColumns t !! i) && (tKind ty == KText || (tKind ty == KArray && fmap tKind (tElement ty) == Just KText))) coll
+              collOk = maybe True (\c -> c == colCollation (tblColumns t !! i) && collatable ty) coll
           -- the collation must exist (C or a loaded one), then the operator class must be one of
           -- jed's B-tree classes (42704); either decoration narrows the candidates (upsert.md §2)
           forM_ coll $ \c -> either throwIO (\_ -> pure ()) (envCollationM (qcMeter ctx) c)

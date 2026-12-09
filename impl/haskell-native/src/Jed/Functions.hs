@@ -301,7 +301,7 @@ evaluate name a result m
               Nothing -> [c]
               Just i -> [to !! i | i < length to]
         pure (vText (concatMap tr text))
-      _ | name `elem` ["length", "char_length", "character_length"] -> pure (i32 (if bytes then B.length (bytesOf first) else length text))
+      _ | name `elem` ["length", "char_length", "character_length"] -> pure (i32 (if bytes then B.length (bytesOf first) else length (cmpText first)))
       _ | name `elem` ["octet_length", "bit_length"] -> do
         let n = if bytes then B.length (bytesOf first) else utf8Length text
         pure (i32 (n * (if name == "bit_length" then 8 else 1)))

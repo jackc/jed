@@ -3,6 +3,8 @@
 module Jed.Casts
   ( castValue
   , castPure
+  , explicitBpchar
+  , assignBpchar
   , literalValue
   , castAllowed
   , parseInteger
@@ -74,7 +76,7 @@ namedType name =
     table =
       [ ("boolean", tBool), ("i16", tI16), ("i32", tI32), ("i64", tI64), ("f32", tF32), ("f64", tF64), ("text", tText)
       , ("decimal", tDecimal), ("bytea", tBytea), ("uuid", tUuid), ("date", tDate), ("timestamp", tTimestamp)
-      , ("timestamptz", tTimestamptz), ("time", tTime), ("interval", tInterval), ("json", tJson), ("jsonb", tJsonb), ("jsonpath", tJsonpath)
+      , ("timestamptz", tTimestamptz), ("time", tTime), ("bpchar", tBpchar), ("interval", tInterval), ("json", tJson), ("jsonb", tJsonb), ("jsonpath", tJsonpath)
       ]
 
 -- Value constructors with range checks -----------------------------------------------------------
@@ -199,6 +201,12 @@ castValue meter source target = do
 
 castNonNull :: Maybe Meter -> Value -> SqlType -> IO Value
 castNonNull meter source target = case tKind target of
+  KBpchar -> do
+    -- the explicit rule: pad a shorter value, cut a longer one (bpchar.md §3)
+    t <- case vDatum source of
+      DText t -> pure t
+      _ -> textOf <$> castNonNull meter source tText
+    pure (Value target (DText (explicitBpchar (tMaxLength target) t)))
   KTime -> do
     u <- case vDatum source of
       DText t -> Just <$> throwR (parseTime t)
@@ -252,6 +260,7 @@ castNonNull meter source target = case tKind target of
     _ -> bad
   KText -> do
     text <- case vDatum source of
+      DText _ | tKind from == KBpchar -> pure (cmpText source)
       DText t -> pure t
       _ | tKind from == KArray || isComposite from -> do
         mapM_ (\m -> chargeZones m source) meter
@@ -1154,3 +1163,17 @@ parseComposite meter source t = do
 
 _unused :: Int
 _unused = digitToInt '0' + length (show (0 :: Word8))
+
+-- | bpchar's explicit length rule (bpchar.md §3): pad to n code points, or cut to n.
+explicitBpchar :: Int -> String -> String
+explicitBpchar n t
+  | n < 0 = t
+  | otherwise = let k = length t in if k >= n then take n t else t ++ replicate (n - k) ' '
+
+-- | bpchar's assignment length rule: pad, or 22001 unless every cut code point is a space.
+assignBpchar :: Int -> String -> Either SqlError String
+assignBpchar n t
+  | n < 0 = Right t
+  | otherwise =
+      let (keep, rest) = splitAt n t
+       in if all (== ' ') rest then Right (explicitBpchar n keep) else Left (sqlError "22001" ("value too long for type character(" ++ show n ++ ")"))

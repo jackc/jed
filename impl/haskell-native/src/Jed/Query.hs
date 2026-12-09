@@ -1184,7 +1184,13 @@ resolveAssignmentFolded r syntax target = do
 resolveAssignment :: Resolver -> Expr -> SqlType -> IO Expression
 resolveAssignment r syntax target = do
   let unwrapped = unwrap syntax
-      context = if isComposite target && not (isRowOrLit unwrapped) then Nothing else Just target
+      -- an array whose elements are length-limited text reads its input unbounded, then applies
+      -- the assignment length rule per element (array.md §13)
+      lenArray = tKind target == KArray && maybe False (\et -> tKind et `elem` [KText, KBpchar] && tMaxLength et >= 0) (tElement target)
+      context
+        | isComposite target && not (isRowOrLit unwrapped) = Nothing
+        | lenArray = Just (tArray (withoutModifiers (fromMaybe tText (tElement target))))
+        | otherwise = Just target
   case unwrapped of
     Lit LString _ | isInteger target || tKind target == KDecimal || tKind target == KBool -> throwIO (typeMismatch ("column is of type " ++ typeName target ++ " but expression is of type text"))
     _ -> pure ()
@@ -1202,18 +1208,14 @@ resolveAssignment r syntax target = do
         || (isInteger st && tKind target == KDecimal)
         || (tKind st == KF32 && tKind target == KF64)
         || (tKind st == KJsonb && tKind target == KJson)
+        || (tKind st `elem` [KText, KBpchar] && tKind target `elem` [KText, KBpchar])
         || tKind st == tKind target
     )
     $ throwIO (typeMismatch ("column is of type " ++ typeName target ++ " but expression is of type " ++ typeName st))
   pure
     (mkExpr target $ \m -> do
-        v <- exRun src m
-        case vDatum v of
-          DText s | tKind target == KText && tMaxLength target >= 0 && length s > tMaxLength target -> do
-            let (keep, rest) = splitAt (tMaxLength target) s
-            unless (all (== ' ') rest) $ throwIO (sqlError "22001" ("value too long for type character varying(" ++ show (tMaxLength target) ++ ")"))
-            pure (Value target (DText keep))
-          _ -> castValue Nothing v target)
+        v0 <- exRun src m
+        assignValue target v0)
       {exConstant = exConstant src}
   where
     isRowOrLit e = case e of
@@ -1221,6 +1223,28 @@ resolveAssignment r syntax target = do
       Lit _ _ -> True
       Param _ -> True
       _ -> False
+
+-- | The assignment coercion of one value: a length-limited text type raises 22001 unless the
+-- excess is spaces (a bpchar pads), and an array's element typmod applies to each element
+-- (array.md §13).
+assignValue :: SqlType -> Value -> IO Value
+assignValue target v0 = do
+  -- bpchar → text strips its padding (bpchar.md §6)
+  let v = if tKind (vType v0) == KBpchar && tKind target == KText && not (isNull v0) then vText (cmpText v0) else v0
+  case vDatum v of
+    DText s | tKind target == KBpchar -> Value target . DText <$> throwR (assignBpchar (tMaxLength target) s)
+    DText s | tKind target == KText && tMaxLength target >= 0 && length s > tMaxLength target -> do
+      let (keep, rest) = splitAt (tMaxLength target) s
+      unless (all (== ' ') rest) $ throwIO (sqlError "22001" ("value too long for type character varying(" ++ show (tMaxLength target) ++ ")"))
+      pure (Value target (DText keep))
+    DArray a
+      | tKind target == KArray
+      , Just et <- tElement target
+      , tKind et `elem` [KText, KBpchar]
+      , tMaxLength et >= 0 -> do
+          es <- mapM (\e -> if isNull e then pure (nullOf et) else assignValue et e) (arrElems a)
+          pure (Value target (DArray a {arrElems = es}))
+    _ -> castValue Nothing v target
 
 -- Relations --------------------------------------------------------------------------------------
 
@@ -1911,7 +1935,7 @@ planSrf r fc alias cols defs = do
         _ -> pure ()
       let at = exType (head args)
       unless (tKind at == KArray) $ throwIO (undefinedFunction ("function unnest(" ++ typeName at ++ ") does not exist"))
-      pure ([("unnest", fromMaybe tUnknown (tElement at))], False, \m vals emit -> unnestRows m (head vals) (\v -> emit [v]))
+      pure ([("unnest", withoutModifiers (fromMaybe tUnknown (tElement at)))], False, \m vals emit -> unnestRows m (head vals) (\v -> emit [v]))
     _ | fname `elem` ["regexp_matches", "regexp_split_to_table"] -> do
           targs <- mapM (\a -> resolve r a (Just tText)) (fArgs fc)
           (t, g) <- regexSrf fname targs
@@ -2586,7 +2610,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
               (b : _) -> fromMaybe "C" (Jed.Expr.cName (bColl b))
               [] -> "C"
          in fromMaybe "C" (Jed.Expr.cName (exColl k)) == colColl || not (collatableType (exType k))
-      collatableType ty = tKind ty == KText || (tKind ty == KArray && fmap tKind (tElement ty) == Just KText)
+      collatableType ty = collatable ty
       phys = fmap (\(mk, t, preds) -> let sh = mk in choosePhys t preds sh orderCols) physInfo
       joinShape = Shape
         { shWhere = jp >>= pResidual
@@ -3080,7 +3104,7 @@ chargeSortKey m e v
           when (p > 0) $ chargeN m (p * costSortKey)
   where
     codepointsOf x = case vDatum x of
-      DText t -> fromIntegral (length t)
+      DText _ -> fromIntegral (length (cmpText x))
       DArray a -> sum [codepointsOf y | y <- arrElems a, not (isNull y)]
       _ -> 0
 
@@ -3098,12 +3122,12 @@ keyCollation m e = case Jed.Expr.cName (exColl e) of
   Just n | n /= "C", collatableKey (exType e) -> Just <$> throwR (envCollation (mEnv m) n)
   _ -> pure Nothing
   where
-    collatableKey t = tKind t == KText || (tKind t == KArray && fmap tKind (tElement t) == Just KText)
+    collatableKey t = collatable t
 
 -- | A collated key value as its UCA sort key (bytes), element-wise for an array.
 decorateKey :: JC.Collation -> Value -> IO Value
 decorateKey c v = case (vDatum v, JC.colSortKey c) of
-  (DText t, Just key) -> vBytes <$> throwR (key t)
+  (DText _, Just key) -> vBytes <$> throwR (key (cmpText v))
   (DArray a, Just _) -> do
     es <- mapM (\x -> if isNull x then pure (nullOf tBytea) else decorateKey c x) (arrElems a)
     pure (Value (tArray tBytea) (DArray a {arrElems = es}))
@@ -3783,7 +3807,8 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
                 throwIO (undefinedFunction "could not identify an equality operator for type json")
               pure (Just e, Nothing)
             [a, d] | fName f == "string_agg" -> do
-              e <- resolve r a Nothing >>= textIfUnknown r a
+              -- a bpchar value is a text argument: stripped (bpchar.md §7)
+              e <- (stripBpchar <$> resolve r a Nothing) >>= textIfUnknown r a
               de <- resolve r d (Just (exType e)) >>= textIfUnknown r d
               -- string_agg(text, text) or string_agg(bytea, bytea) (aggregates.md)
               let fam t = case tKind t of
@@ -5089,7 +5114,7 @@ catalogRelation name
               | (i, vc, ty) <- zip3 [1 ..] (viewColumns v) (plTypes p)
               ]
           pure . pure $
-            [ [ vText (tblName t), vText (colName c), i32 i, vText (typeName (colType c)), vBool (colNotNull c)
+            [ [ vText (tblName t), vText (colName c), i32 i, vText (declaredTypeName (colType c)), vBool (colNotNull c)
               , maybe (nullOf tI32) (\k -> i32 (k + 1)) (lookup (i - 1) (zip (tblPrimaryKey t) [0 ..]))
               , maybe (nullOf tText) vText (colDefault c >>= defaultText)
               , case colIdentity c of 2 -> vText "ALWAYS"; 1 -> vText "BY DEFAULT"; _ -> nullOf tText
@@ -5127,7 +5152,7 @@ catalogRelation name
           ]
         "jed_types" -> pure . pure $ [[vText n, vText "composite"] | n <- sortOn encode (M.keys (snTypes snap))]
         "jed_type_fields" -> pure . pure $
-          [ [vText n, vText (fieldName f), i32 i, vText (typeName (fieldType f)), vBool (fieldNotNull f)]
+          [ [vText n, vText (fieldName f), i32 i, vText (declaredTypeName (fieldType f)), vBool (fieldNotNull f)]
           | (n, ty) <- sortOn (encode . fst) (M.toList (snTypes snap))
           , (i, f) <- zip [1 ..] (tFields ty)
           ]

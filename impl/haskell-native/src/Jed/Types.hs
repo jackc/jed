@@ -34,6 +34,9 @@ module Jed.Types
   , tVarchar
   , tTimestampP
   , tTime
+  , tBpchar
+  , tBpcharN
+  , declaredTypeName
   , tTimeP
   , tIntervalQ
   , isInteger
@@ -78,6 +81,7 @@ data Kind
   | KTime
   | KEnum
   | KDomain
+  | KBpchar
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 data Field = TField {fieldName :: String, fieldType :: SqlType, fieldNotNull :: Bool}
@@ -177,6 +181,12 @@ tDecimalMod p s = tDecimal {tPrecision = p, tScale = s}
 tVarchar :: Int -> SqlType
 tVarchar n = tText {tMaxLength = n}
 
+tBpchar :: SqlType
+tBpchar = scalar KBpchar
+
+tBpcharN :: Int -> SqlType
+tBpcharN n = tBpchar {tMaxLength = n}
+
 tTime :: SqlType
 tTime = scalar KTime
 
@@ -254,6 +264,7 @@ kindName = \case
   KTime -> "time"
   KEnum -> "enum"
   KDomain -> "domain"
+  KBpchar -> "bpchar"
 
 -- | Display name with modifiers (error messages, catalog).
 typeName :: SqlType -> String
@@ -267,6 +278,7 @@ typeName t = case tKind t of
       ++ (if tScale t <= 0 then "" else " " ++ intervalQualifierNames !! (tScale t - 1))
       ++ prec
   KText -> if tMaxLength t < 0 then "text" else "varchar(" ++ show (tMaxLength t) ++ ")"
+  KBpchar -> if tMaxLength t < 0 then "bpchar" else "bpchar(" ++ show (tMaxLength t) ++ ")"
   KArray -> maybe "unknown" typeName (tElement t) ++ "[]"
   KRange -> case fmap tKind (tElement t) of
     Just KI32 -> "i32range"
@@ -282,11 +294,20 @@ typeName t = case tKind t of
   where
     prec = if tPrecision t < 0 then "" else "(" ++ show (tPrecision t) ++ ")"
 
+-- | A declared type's catalog spelling: a domain use renders by its name (domain.md §8).
+declaredTypeName :: SqlType -> String
+declaredTypeName t = case tDomain t of
+  Just d -> d
+  Nothing
+    | tKind t == KArray, Just e <- tElement t -> declaredTypeName e ++ "[]"
+    | otherwise -> typeName t
+
 -- | The `# types:` directive name: the resolved scalar type without display typmods.
 resultTypeName :: SqlType -> String
 resultTypeName t = case tKind t of
   KDecimal -> "decimal"
   KText -> "text"
+  KBpchar -> "bpchar"
   KTimestamp -> "timestamp"
   KTimestamptz -> "timestamptz"
   KTime -> "time"
@@ -297,6 +318,7 @@ resultTypeName t = case tKind t of
 withoutModifiers :: SqlType -> SqlType
 withoutModifiers t = case tKind t of
   KText -> tText
+  KBpchar -> tBpchar
   KDecimal -> tDecimal
   KTimestamp -> tTimestamp
   KTimestamptz -> tTimestamptz

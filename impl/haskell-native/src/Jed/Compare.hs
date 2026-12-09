@@ -53,7 +53,7 @@ compareValues a b = case (vDatum a, vDatum b) of
   (DDate x, DDate y) -> compare x y
   (DInterval x, DInterval y) -> compare x y
   (DTs x, DTs y) -> compare x y
-  (DText x, DText y) -> compare x y
+  (DText _, DText _) -> compare (cmpText a) (cmpText b)
   (DBytes x, DBytes y) -> compare x y
   (DEnum _ x, DEnum _ y) -> compare x y
   (DNull, DNull) -> EQ
@@ -97,7 +97,9 @@ arrayOrder (SqlArr d1 l1 e1) (SqlArr d2 l2 e2) =
 -- shorter text/bytea length; containers recurse elementwise.
 compareValuesM :: Meter -> Value -> Value -> IO Ordering
 compareValuesM m a b = case (vDatum a, vDatum b) of
-  (DText x, DText y) -> do
+  (DText _, DText _) -> do
+    let x = cmpText a
+        y = cmpText b
     chargeN m (max 0 (fromIntegral (min (length x) (length y)) - 1) * costVarlenCompare)
     pure (compare x y)
   (DBytes x, DBytes y) -> do

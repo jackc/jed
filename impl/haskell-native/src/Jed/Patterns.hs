@@ -30,7 +30,7 @@ import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Payload (payload)
 import Jed.Regex
-import Jed.Resolve (resolve)
+import Jed.Resolve (resolve, stripBpchar)
 import Jed.Types
 import Jed.Utf8 (utf8Length)
 import Jed.Value
@@ -195,7 +195,12 @@ patternBinary :: Resolver -> String -> Expr -> Expr -> IO (Maybe Expression)
 patternBinary r op a b
   | op `notElem` patternOps = pure Nothing
   | otherwise = do
-      x <- resolve r a (Just tText)
+      -- a bpchar subject matches its padded value (bpchar.md §7, PostgreSQL's bpcharlike)
+      x0 <- resolve r a Nothing
+      x <- case tKind (exType x0) of
+        KBpchar -> pure x0 {exType = tText, exRun = \m -> (\v -> v {vType = tText}) <$> exRun x0 m}
+        KText -> pure x0
+        _ -> resolve r a (Just tText)
       -- a SIMILAR pattern of constant text translates (and precompiles) at resolve (regex.md §8f.2)
       y <- case unwrap b of
         Call f | fName f == "similar_to_escape", op `elem` ["similar", "not similar"], all isTextLit (fArgs f) -> do
@@ -444,7 +449,7 @@ patternCall r f = case fName f of
           Just p -> k m p ci g (textOf (head vs)) vs
     -- (string, pattern [, ints … [, flags [, subexpr]]]) with PostgreSQL's argument checks
     intRegexFn intParams nSub k = do
-      args0 <- mapM (\a -> resolve r a Nothing) (fArgs f)
+      args0 <- mapM (\a -> stripBpchar <$> resolve r a Nothing) (fArgs f)
       args <- forM (zip3 [0 :: Int ..] (fArgs f) args0) $ \(i, syn, e) -> if tKind (exType e) == KUnknown then resolve r syn (Just (slotType i)) else pure e
       let nInts = length intParams
           total = length args

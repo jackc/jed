@@ -34,6 +34,7 @@ module Jed.Resolve
   , exprCorrelated
   , literalAdapts
   , isBareString
+  , stripBpchar
   ) where
 
 import Control.Exception (catch, throwIO, try)
@@ -154,7 +155,20 @@ resolve r syntax context0 = do
   modifyIORef' (rCollFrames r) (\fs -> case fs of
     (f : rest) -> ((syntax, coll) : f) : rest
     [] -> [])
-  pure e {exColl = coll, exConstant = exConstant e || constantSyntax syntax}
+  let e' = e {exColl = coll, exConstant = exConstant e || constantSyntax syntax}
+  -- a bpchar in a text slot takes the implicit bpchar → text cast, stripping its padding (bpchar.md §6)
+  if context0 == Just tText && tKind (exType e') == KBpchar then foldWith r (stripBpchar e') else pure e'
+
+-- | The implicit bpchar → text cast: trailing spaces stripped (bpchar.md §6), one operator_eval.
+stripBpchar :: Expression -> Expression
+stripBpchar e
+  | tKind (exType e) /= KBpchar = e
+  | otherwise =
+      (mkExpr tText $ \m -> do
+          operation m
+          v <- exRun e m
+          pure (if isNull v then nullOf tText else vText (cmpText v)))
+        {exNode = NAdmitted "cast" [e], exConstant = exConstant e, exColl = exColl e}
 
 deriveCollation :: Resolver -> Expr -> Expression -> IO Coll
 deriveCollation = deriveCollationWith []
@@ -262,7 +276,6 @@ resolveType' _ tn base = do
     if tKind base == KInterval
       then do
         let t = if tnInterval tn /= 0 || tnPrecision tn >= 0 then tIntervalQ (tnInterval tn) (tnPrecision tn) else base
-        when (tnDims tn /= 0 && tnInterval tn /= 0) $ throwIO (featureNotSupported "qualified interval arrays are not supported")
         pure t
       else
         if tnPrecision tn /= -1
@@ -276,6 +289,11 @@ resolveType' _ tn base = do
               let n = tnPrecision tn
               when (n < 1 || n > 10485760) $ throwIO (sqlError "22023" "length for type varchar must be at least 1")
               pure (tVarchar n)
+            KBpchar -> do
+              let n = tnPrecision tn
+              when (n < 1 || n > 10485760) $ throwIO (sqlError "22023" "length for type char must be at least 1")
+              when (tnScale tn > 0) $ throwIO (syntaxError "syntax error: char accepts only one length modifier")
+              pure (tBpcharN n)
             KTimestamp -> pure (tTimestampP False (tnPrecision tn))
             KTimestamptz -> pure (tTimestampP True (tnPrecision tn))
             KTime -> pure (tTimeP (tnPrecision tn))
@@ -322,7 +340,21 @@ resolveInner r syntax context = case syntax of
   Between s lo hi neg -> do
     e <- binary r "and" (Binary ">=" s lo) (Binary "<=" s hi) False
     if neg then negateBool r e else pure e
-  In s vs Nothing neg -> do
+  In s vs0 Nothing neg -> do
+    -- the list unifies with its subject first (bpchar.md §5): a bpchar subject reads text items as bpchar
+    subjBp <- case unwrap s of
+      Lit _ _ -> pure False
+      Param _ -> pure False
+      _ -> (\e -> tKind (exType e) == KBpchar) <$> resolve r s Nothing
+    vs <-
+      if not subjBp
+        then pure vs0
+        else forM vs0 $ \c -> case unwrap c of
+          Lit _ _ -> pure c
+          Param _ -> pure c
+          _ -> do
+            e <- resolve r c Nothing
+            pure (if tKind (exType e) == KText then Cast c (TypeName "bpchar" (-1) (-1) 0 0) else c)
     comps <- mapM (\c -> binary r "=" s c False) vs
     let e =
           mkExpr tBool $ \m -> do
@@ -372,6 +404,8 @@ literal r k text context = case k of
     Just t | tKind t == KDate && isClockDate text -> pure (dateLiteralExpr text)
     Just t | tKind t `elem` [KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval, KJson, KJsonb, KJsonpath, KArray, KRange, KComposite, KEnum] ->
       constExpr <$> literalValue (rMeter r) text t
+    -- a literal beside a bpchar adapts to the unbounded bpchar (bpchar.md §5)
+    Just t | tKind t == KBpchar -> pure (constExpr (Value tBpchar (DText text)))
     _ -> pure (constExpr (vText text))
   LWord -> pure . constExpr $ case text of
     "null" -> nullOf (fromMaybe tUnknown context)
@@ -620,6 +654,7 @@ expandVirtual r i b gi = do
                 operation m
                 v <- exRun src m
                 case vDatum v of
+                  DText str | tKind ty == KBpchar -> Value ty . DText <$> throwR (assignBpchar (tMaxLength ty) str)
                   DText str | tKind ty == KText && tMaxLength ty >= 0 && length str > tMaxLength ty -> do
                     let (keep, rest) = splitAt (tMaxLength ty) str
                     unless (all (== ' ') rest) $ throwIO (sqlError "22001" ("value too long for type character varying(" ++ show (tMaxLength ty) ++ ")"))
@@ -1085,6 +1120,8 @@ binaryWritten r op a b filterCtx = do
             y' <- if tKind (exType y1) == KF32 then widenFloat r y1 else pure y1
             pure (x', y')
           else pure (x1, y1)
+      -- `||` over a bpchar operand is text concatenation of the stripped value (bpchar.md §7)
+      (x, y) <- pure (if op == "||" then (stripBpchar x, stripBpchar y) else (x, y))
       jsonE <- if op `elem` ["-", "||"] && any (\t -> tKind t `elem` [KJson, KJsonb]) [exType x, exType y] then hkJsonOp (rHooks r) op x y else pure Nothing
       if isJust jsonE then pure (fromMaybe x jsonE) else if isCompare
         then comparison x y
@@ -1121,7 +1158,9 @@ binaryWritten r op a b filterCtx = do
               x <- adaptTo a (exType y) x
               y <- adaptTo b (exType x) y
               arr <- if tKind (exType x) == KArray || tKind (exType y) == KArray then hkConcat (rHooks r) x y (isNullLit a) (isNullLit b) else pure Nothing
-              maybe (concatOp x y) pure arr
+              -- an operator keeps no typmod: a || a over decimal(5,2)[] is decimal[] (array.md §13)
+              pure (fmap (\e -> if tKind (exType e) == KArray then e {exType = withoutModifiers (exType e), exRun = \m -> (\v -> if tKind (vType v) == KArray then v {vType = withoutModifiers (vType v)} else v) <$> exRun e m} else e) arr)
+                >>= maybe (concatOp x y) pure
             else do
               t <- hkTemporal (rHooks r) op x y
               case t of
@@ -1334,8 +1373,11 @@ common a b
         | errCode e == "42804" && not (isComposite (elemOf a) || isComposite (elemOf b)) ->
             Left (sqlError "42846" ("could not convert type " ++ typeName b ++ " to " ++ typeName a))
         | otherwise -> Left e
+  -- bpchar and text cast implicitly both ways: the first input's type wins (bpchar.md §5)
+  | tKind a `elem` [KText, KBpchar] && tKind b `elem` [KText, KBpchar] && tKind a /= tKind b = Right (withoutModifiers a)
   | tKind a == tKind b = Right $ case tKind a of
       KText -> tText
+      KBpchar -> tBpchar
       KDecimal -> tDecimal
       KTimestamp -> tTimestamp
       KTimestamptz -> tTimestamptz
@@ -1379,6 +1421,8 @@ compatible a b
           eb = fromMaybe tUnknown (tElement b)
        in if ea == eb || (isInteger ea && isInteger eb) || withoutModifiers ea == withoutModifiers eb then Right () else Left (typeMismatch "incompatible array element types")
   | tKind a == tKind b = Right ()
+  -- bpchar × text compares as text, the bpchar side stripped (bpchar.md §5)
+  | tKind a `elem` [KText, KBpchar] && tKind b `elem` [KText, KBpchar] = Right ()
   | (isInteger a && isInteger b) || ((isInteger a || tKind a == KDecimal) && (isInteger b || tKind b == KDecimal)) || (isFloat a && isFloat b) = Right ()
   | otherwise = Left (typeMismatch ("operator does not exist: " ++ typeName a ++ " = " ++ typeName b))
 
@@ -1457,9 +1501,12 @@ conditional r input arms otherwise' context = do
   (inp, inpT) <- capture (mapM (\i -> resolve r i Nothing) input)
   armTs <- newIORef []
   (conds, results0, rtype) <- go armTs arms context [] []
-  (other0, otherT) <- capture (resolve r otherwise' rtype)
+  -- CASE considers its ELSE result first (bpchar.md §5): a text arm type does not strip it
+  let elseCtx = if rtype == Just tText && not (isNullLit otherwise' || deferrable otherwise') then Nothing else rtype
+  (other0, otherT) <- capture (resolve r otherwise' elseCtx)
   armT <- readIORef armTs
-  rtype0 <- if isNullLit otherwise' || (deferrable otherwise' && isNothing rtype) then pure rtype else Just <$> maybe (pure (exType other0)) (\t -> throwR (common t (exType other0))) rtype
+  let textPair a b = tKind a `elem` [KText, KBpchar] && tKind b `elem` [KText, KBpchar] && tKind a /= tKind b
+  rtype0 <- if isNullLit otherwise' || (deferrable otherwise' && isNothing rtype) then pure rtype else Just <$> maybe (pure (exType other0)) (\t -> throwR (if textPair t (exType other0) then common (exType other0) t else common t (exType other0))) rtype
   let deferred = [res | (_, res) <- arms, deferrable res] ++ [otherwise' | deferrable otherwise']
   rtype' <- case rtype0 of
     Just h | not (null deferred) && not (literalAdapts h) -> Just <$> throwR (common h tText)
@@ -1601,7 +1648,7 @@ textParam r e = case e of
 -- | A common type a bare string literal is read as (types.md §5): string-native (category U, D, T),
 -- an enum, an array or a range; numbers, boolean and text keep it text.
 literalAdapts :: SqlType -> Bool
-literalAdapts t = tKind t `elem` [KEnum, KBytea, KUuid, KDate, KTime, KTimestamp, KTimestamptz, KInterval, KJson, KJsonb, KJsonpath, KArray, KRange]
+literalAdapts t = tKind t `elem` [KBpchar, KEnum, KBytea, KUuid, KDate, KTime, KTimestamp, KTimestamptz, KInterval, KJson, KJsonb, KJsonpath, KArray, KRange]
 
 -- | COALESCE argument pruning (planner.md §3.7): constant NULLs drop, the first non-NULL constant
 -- ends the list.
@@ -1684,7 +1731,9 @@ callExpr r f = do
 collatedCompare :: Meter -> Maybe Collation -> Value -> Value -> IO Ordering
 collatedCompare m Nothing a b = compareM m a b
 collatedCompare m (Just c) a b = case (vDatum a, vDatum b, colSortKey c) of
-  (DText x, DText y, Just key) -> do
+  (DText _, DText _, Just key) -> do
+    let x = cmpText a
+        y = cmpText b
     chargeN m (fromIntegral (length x + length y) * costCollate)
     kx <- throwR (key x)
     ky <- throwR (key y)

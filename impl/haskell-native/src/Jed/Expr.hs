@@ -66,7 +66,7 @@ collAsColumn c
   | otherwise = collImplicit (cName c)
 
 collatable :: SqlType -> Bool
-collatable t = tKind t == KText || (tKind t == KArray && fmap tKind (tElement t) == Just KText)
+collatable t = tKind t `elem` [KText, KBpchar] || (tKind t == KArray && fmap tKind (tElement t) `elem` [Just KText, Just KBpchar])
 
 collMerge :: Coll -> Coll -> Result Coll
 collMerge a b

@@ -27,6 +27,8 @@ module Jed.Value
   , boolOf
   , intOf
   , textOf
+  , stripPad
+  , cmpText
   , decOf
   , floatOf
   , arrOf
@@ -161,6 +163,14 @@ boolOf v = case vDatum v of DBool b -> b; _ -> False
 
 intOf :: Value -> Int64
 intOf v = case vDatum v of DInt n -> n; _ -> 0
+
+-- | A bpchar's comparison form: trailing U+0020 spaces removed (bpchar.md §2).
+stripPad :: String -> String
+stripPad = reverse . dropWhile (== ' ') . reverse
+
+-- | A text-family value's comparison text (a bpchar stripped).
+cmpText :: Value -> String
+cmpText v = if tKind (vType v) == KBpchar then stripPad (textOf v) else textOf v
 
 textOf :: Value -> String
 textOf v = case vDatum v of DText s -> s; _ -> ""

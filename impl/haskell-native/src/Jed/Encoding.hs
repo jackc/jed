@@ -93,7 +93,7 @@ terminated bs = B.foldr (\b acc -> if b == 0 then BB.word8 0 <> BB.word8 255 <> 
 -- (encoding.md §2.12); anything else is unchanged.
 collateKey :: String -> Value -> Result Value
 collateKey coll v = case (vDatum v, collatorFor coll) of
-  (DText s, Just key) -> (\k -> v {vDatum = DRawKey k}) <$> key s
+  (DText _, Just key) -> (\k -> v {vDatum = DRawKey k}) <$> key (cmpText v)
   (DArray a, Just _) -> (\es -> v {vDatum = DArray a {arrElems = es}}) <$> mapM (\e -> if isNull e then Right e else collateKey coll e) (arrElems a)
   _ -> Right v
 
@@ -131,7 +131,7 @@ keyB v = case vDatum v of
   DDate d -> Right (putSigned (toInteger d) 4)
   DTs u -> Right (putSigned (toInteger u) 8)
   DInterval i -> Right (putSigned (intervalSpan i) 16)
-  DText s -> Right (terminated (encode s))
+  DText _ -> Right (terminated (encode (cmpText v)))
   DRawKey b -> Right (BB.byteString b)
   DBytes b -> Right (terminated b)
   DFloat f
@@ -365,7 +365,7 @@ decodeBody t = case tKind t of
     b <- rU8
     when (b > 1) (failR (corrupt "invalid boolean"))
     pure (Value t (DBool (b /= 0)))
-  KText -> do
+  k | k == KText || k == KBpchar -> do
     bs <- rU16 >>= rRaw
     unless (valid bs) (failR (corrupt "invalid UTF-8 text"))
     pure (Value t (DText (decode bs)))
