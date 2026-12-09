@@ -155,7 +155,13 @@ public final class Simulation {
                     Handle handle = sessions.remove(args.getFirst()); if (handle == null) { event.put("skip", true); break; }
                     try {
                         random = handle.random;
-                        try { if (handle.write) { pending = SimulationRows.digest(handle.session, fs); domains.pending(handle.session); } } catch (SqlException failure) { if (failure.sqlState().equals("XX001")) throw failure; }
+                        // The in-flight digest is the oracle's read, not the trace's: under the service it runs in a
+                        // savepoint, so a page read that learns of a revocation (25P03) leaves the block for the commit
+                        // to fail, as in a core whose resident nodes needed no read (catalog-tree.md §14.1).
+                        boolean guarded = handle.write && trace.service();
+                        if (guarded) try { handle.session.execute("SAVEPOINT jed_sim_oracle"); } catch (SqlException aborted) { if (!aborted.sqlState().equals("25P02")) throw aborted; guarded = false; }
+                        try { if (handle.write) { pending = SimulationRows.digest(handle.session, fs); domains.pending(handle.session); } if (guarded) handle.session.execute("RELEASE SAVEPOINT jed_sim_oracle"); }
+                        catch (SqlException failure) { if (failure.sqlState().equals("XX001")) throw failure; if (guarded) handle.session.execute("ROLLBACK TO SAVEPOINT jed_sim_oracle"); }
                         long before = database.publishedVersionForTesting(); var beforeStorage = trace.service() ? null : inspection();
                         try { if (handle.write) handle.session.execute("COMMIT"); } catch (RuntimeException failure) { require(database.publishedVersionForTesting() == before, "failed commit published a generation"); require(domains.versions().equals(domainStarts), "failed commit published an attachment"); throw failure; }
                         acknowledged = true; version = database.publishedVersionForTesting(); long reported = version;
@@ -358,7 +364,8 @@ public final class Simulation {
         try (Database opened = Database.open(path, options); Session session = opened.session()) {
             String value = SimulationRows.digest(session, copy); long copied = opened.processTxid(), source = identical ? copied : copied - 1;
             require(source >= (ownerLost ? floor : version) && source <= attempted && history.getOrDefault(source, Set.of()).contains(value), "backup copied unrecorded contents");
-            if (ownerLost) { version = source; committed = value; ownerLost = false; growth.reset(storageDatabase()); }
+            // A process crash at the backup's directory barrier ends the process: its recovery resets growth.
+            if (ownerLost) { version = source; committed = value; ownerLost = false; if (!fs.dead) growth.reset(storageDatabase()); }
             successfulBackups.add(new Backup(backups, path.toString(), copied, value, key));
             var facts = SimulationStorageChecks.live(opened);
             event.put("version", copied).put("digest", value).put("live", facts.live()).put("pages", facts.pages()).put("free", facts.free()).put("image", SimulationRows.fold(Arrays.copyOf(image, Math.toIntExact(facts.pages() * trace.pageSize()))));
