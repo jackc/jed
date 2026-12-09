@@ -114,7 +114,12 @@ final class HostCasts {
 
     /** A registered cast's call node: constant folding reads its function's volatility. */
     record CastEval(HostRegistry.Cast cast, ScalarPlan.Expression operand, SqlType target, boolean explicit) implements ScalarPlan.Eval {
-        @Override public SqlValue run(CostMeter meter) { return apply(cast, operand.run(meter), target, explicit, meter); }
+        @Override public SqlValue run(CostMeter meter) {
+            SqlValue value = operand.run(meter);
+            // A cast node in the tree is a call: charged like a host function call, a NULL operand included.
+            if (value.isNull()) { meter.charge(cast.function().cost()); meter.guard(); return SqlValue.nullValue(target); }
+            return apply(cast, value, target, explicit, meter);
+        }
     }
     static ScalarPlan.Expression call(ScalarPlan.Expression operand, HostRegistry.Cast cast, SqlType target, boolean explicit) {
         return new ScalarPlan.Expression(target, new CastEval(cast, operand, target, explicit));

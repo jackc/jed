@@ -9,6 +9,22 @@ import java.util.Arrays;
 final class HostTypes {
     /** The environment of the statement being prepared on this thread: its host types shadow database types. */
     static final ThreadLocal<Environment> CURRENT = new ThreadLocal<>();
+    /**
+     * The built-in kind whose byte rules a type's layout class follows (format.md v68): a host type of
+     * class varbytes is a bytea, int16/32/64 an i16/i32/i64, bool a boolean, bytes(16) a uuid; any other
+     * bytes(n) stays HOST. A non-host type is its own kind.
+     */
+    static SqlType.Kind layoutKind(SqlType type) {
+        if (type.kind() != SqlType.Kind.HOST) return type.kind();
+        HostType.HostClass c = type.hostStorageClass();
+        if (c.isVarbytes()) return SqlType.Kind.BYTEA;
+        if (c.isBool()) return SqlType.Kind.BOOLEAN;
+        if (c.integer()) return c.width() == 2 ? SqlType.Kind.I16 : c.width() == 4 ? SqlType.Kind.I32 : SqlType.Kind.I64;
+        if (c.width() == 16) return SqlType.Kind.UUID;
+        return SqlType.Kind.HOST;
+    }
+    /** A host use of class bytes(n): fixed width n. */
+    static boolean bytesClass(SqlType type) { return type.kind() == SqlType.Kind.HOST && type.hostStorageClass().isBytes(); }
     static HostType current(String name) {
         Environment environment = CURRENT.get();
         return environment == null ? null : environment.hostType(name);

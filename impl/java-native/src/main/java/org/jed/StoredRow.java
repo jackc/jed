@@ -170,6 +170,7 @@ final class StoredRow implements PersistentTree.Record {
             else if (value.type().kind() == SqlType.Kind.JSON) content = SqlText.encode(value.asJson());
             else if (value.type().kind() == SqlType.Kind.JSONPATH) content = SqlText.encode(value.asJsonPath().toString());
             else if (value.type().kind() == SqlType.Kind.BYTEA) content = value.asBytes();
+            else if (shortText(value.type())) content = value.hostBody();
             else { Encoding.Sink sink = new Encoding.Sink(); Encoding.body(sink, value); content = sink.bytes(); }
             return new Cell(value.type(), value, 0, content, 0, content.length, content.length, null, 0);
         }
@@ -260,6 +261,7 @@ final class StoredRow implements PersistentTree.Record {
                 if (type.kind() == SqlType.Kind.JSON) return SqlValue.ofJson(SqlText.decode(bytes));
                 if (type.kind() == SqlType.Kind.JSONPATH) return SqlValue.ofJsonPath(JsonPath.compile(SqlText.decode(bytes)));
                 if (type.kind() == SqlType.Kind.BYTEA) return SqlValue.ofBytes(bytes);
+                if (shortText(type)) return SqlValue.ofHostBytes(type, bytes);
                 Encoding.Reader input = new Encoding.Reader(bytes); SqlValue result = Encoding.readBody(input, type); input.end(); return result;
             } catch (IOException failure) { throw Engine.storageError(failure); }
             catch (SqlException failure) {
@@ -276,5 +278,5 @@ final class StoredRow implements PersistentTree.Record {
             return pages;
         }
     }
-    private static boolean shortText(SqlType type) { return type.kind() == SqlType.Kind.TEXT || type.kind() == SqlType.Kind.BPCHAR || type.kind() == SqlType.Kind.BYTEA || type.kind() == SqlType.Kind.JSON || type.kind() == SqlType.Kind.JSONPATH; }
+    private static boolean shortText(SqlType type) { return HostTypes.layoutKind(type) == SqlType.Kind.BYTEA && type.kind() == SqlType.Kind.HOST || type.kind() == SqlType.Kind.TEXT || type.kind() == SqlType.Kind.BPCHAR || type.kind() == SqlType.Kind.BYTEA || type.kind() == SqlType.Kind.JSON || type.kind() == SqlType.Kind.JSONPATH; }
 }

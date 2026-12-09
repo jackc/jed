@@ -422,6 +422,7 @@ final class TableScan implements AutoCloseable {
         return Arrays.copyOf(key, key.length - IndexKeyReader.primaryKey(key, indexBound.index().keys()).length);
     }
     static boolean keyCompatible(SqlType source, SqlType target) {
+        if (source.kind() == SqlType.Kind.HOST || target.kind() == SqlType.Kind.HOST) return source.kind() == target.kind() && source.hostType().equals(target.hostType());
         return source.kind() == target.kind() || (source.isInteger() || source.kind() == SqlType.Kind.DECIMAL) && (target.isInteger() || target.kind() == SqlType.Kind.DECIMAL);
     }
     static SqlValue keyValue(SqlValue value, SqlType target) {

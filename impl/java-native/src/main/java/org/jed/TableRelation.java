@@ -251,7 +251,11 @@ final class TableRelation implements RelationPlan {
                     parts.add(((SqlParser.Name)bound.left()).parts().getLast() + " " + bound.op() + " " + (sibling ? "join" : printer.bound(bound.right(), table, ((SqlParser.Name)bound.left()).parts().getLast())));
                 }
                 detail += String.join(" and ", parts);
-            } else if (candidate.index() == null) detail += candidate.keys().stream().map(key -> key + " = join").collect(java.util.stream.Collectors.joining(" and "));
+            } else if (candidate.index() == null) {
+                detail += candidate.keys().stream().map(key -> key + " = join").collect(java.util.stream.Collectors.joining(" and "));
+                // estimator.md §8.1: a whole-key equality probe of a tree taller than one leaf is one point descent.
+                if (facts.height() >= 2 && candidate.keys().size() == table.primaryKey().length) cost = PlanEstimate.add(cost, PlanEstimate.mul(rows, Costs.INDEX_FETCH));
+            }
             else {
                 detail += "using " + candidate.index().name();
                 if (candidate.kind().equals("Index")) {

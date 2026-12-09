@@ -55,6 +55,16 @@ final class PlanEstimate {
             }
             if (length != null) count = add(count, length);
         }
+        if (syntax instanceof SqlParser.Binary binary && constants != null && HostCasts.registry(constants) != null && !HostCasts.registry(constants).casts.isEmpty()
+            && List.of("=", "<>", "!=", "<", ">", "<=", ">=", "is distinct from", "is not distinct from").contains(binary.op())
+            && !HostFunctions.unknownArgument(binary.left()) && !HostFunctions.unknownArgument(binary.right())
+            && !(binary.left() instanceof SqlParser.Parameter) && !(binary.right() instanceof SqlParser.Parameter)) {
+            // A reconciling implicit cast (host-types.md §5.2) is one more node per row.
+            try {
+                SqlType a = constants.resolve(binary.left(), null).type(), b = constants.resolve(binary.right(), null).type();
+                if ((a.kind() == SqlType.Kind.HOST || b.kind() == SqlType.Kind.HOST) && a != SqlType.UNKNOWN && b != SqlType.UNKNOWN && !HostCasts.base(a).equals(HostCasts.base(b))) count = add(count, 1);
+            } catch (SqlException ignored) { }
+        }
         for (SqlParser.Expr child : DefaultExpression.children(syntax)) count = add(count, operations(child, constants, meter));
         return count;
     }
