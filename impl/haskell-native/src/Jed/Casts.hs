@@ -2,6 +2,7 @@
 -- through the target type's own parse; a runtime cast runs the same parse per row.
 module Jed.Casts
   ( castValue
+  , castUnify
   , castPure
   , explicitBpchar
   , assignBpchar
@@ -203,7 +204,9 @@ hostCastValue meter source target
   | isNull source = pure (nullOf target)
   | from == target = pure source
   -- text takes the output function: concatenation and containers render by it (host-types.md §5.1)
-  | Just c <- meter >>= \m -> hostCastBetween (envHost (mEnv m)) from target, isHost target =
+  | Just m <- meter, Just c <- hostCastBetween (envHost (mEnv m)) from target, isHost target = do
+      -- the cast function's declared cost, per converted non-NULL value (host-types.md §5.3)
+      chargeN m (fromIntegral (hfCost (hcFunc c)))
       either (\(cd, msg) -> throwIO (sqlError cd msg)) pure (hfKernel (hcFunc c) [source])
   -- a registered implicit cast between host types, through its body conversion (no registry needed)
   | Just h <- hostInfo from, Just conv <- lookup (typeName target) (hiImplicitTo h), DBytes b <- vDatum source =
@@ -215,6 +218,13 @@ hostCastValue meter source target
   | otherwise = throwIO (typeMismatch ("cannot cast type " ++ typeName from ++ " to " ++ typeName target))
   where
     from = vType source
+
+-- | A conversion to a unified type (host-types.md §5.3): a host conversion is metered, as its cast
+-- function's declared cost per non-NULL element; every other one is the unmetered castValue.
+castUnify :: Meter -> Value -> SqlType -> IO Value
+castUnify m v t = castValue (if hostish (vType v) || hostish t then Just m else Nothing) v t
+  where
+    hostish x = isHost x || maybe False hostish (tElement x)
 
 castValuePlain :: Maybe Meter -> Value -> SqlType -> IO Value
 castValuePlain meter source target = do

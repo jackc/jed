@@ -3448,7 +3448,7 @@ accumulate' m spec st v extra firstFold = case agName spec of
           when (tKind (vType v) `elem` [KText, KBpchar]) $ chargeN m (fromIntegral (length (cmpText v) + length (cmpText acc)) * costCollate)
           compareValues <$> decorateKey c v <*> decorateKey c acc
         Nothing
-          | tKind (vType v) `elem` [KText, KBpchar, KBytea] -> compareM m v acc
+          | tKind (vType v) `elem` [KText, KBpchar, KBytea, KHost] -> compareM m v acc
           | otherwise -> pure (compareValues v acc)
       pure st {asValue = Just (if (n == "min" && o == LT) || (n == "max" && o == GT) then v else acc)}
   n | n `elem` ["bool_and", "every"] -> pure st {asValue = Just (vBool (boolOf v && maybe True boolOf (asValue st)))}
@@ -4433,7 +4433,7 @@ planValuesRel ctx rows = do
   -- delivers them until the consumer stops: a LIMIT above does not shorten it
   let run m sink = do
         built <- forM exprs $ \es -> do
-          vals <- forM (zip [0 ..] es) $ \(c, e) -> exRun e m >>= \v -> castValue Nothing v (types !! c)
+          vals <- forM (zip [0 ..] es) $ \(c, e) -> exRun e m >>= \v -> castUnify m v (types !! c)
           chargeN m costRowProduced
           pure vals
         let go [] = pure ()
@@ -4618,7 +4618,7 @@ planSetOp ctx stmt ords lim off = do
         pure (Plan (plNames lp) types colls run node False)
       _ -> planStatement ctx s
     -- an adopted bare literal converts with the statement's clock ('today', types.md §5)
-    convert m types row = zipWithM (\t v -> castValue (if tKind (vType v) == KText && tKind t /= KText then Just m else Nothing) v t) types row
+    convert m types row = zipWithM (\t v -> if tKind (vType v) == KText && tKind t /= KText then castValue (Just m) v t else castUnify m v t) types row
     -- a bare literal arm converts at plan time, in the adopted type (types.md §5)
     adoptLits i arm t = do
       forM_ (bareStrTexts i arm) $ \txt -> literalValue (Just (qcMeter ctx)) txt t

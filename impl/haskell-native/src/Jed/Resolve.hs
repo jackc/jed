@@ -1314,6 +1314,10 @@ binaryBuiltin r op a b filterCtx = do
       collation <- case rMeter r of
         Just m -> throwR (envCollationM m coll)
         Nothing -> pure Nothing
+      let -- IS [NOT] DISTINCT FROM charges no varlen_compare for a bytea body (cost.md §3)
+          distinctCompare m0 xv yv = case (vDatum xv, vDatum yv) of
+            (DBytes p, DBytes q) -> pure (p == q)
+            _ -> (== EQ) <$> compareM m0 xv yv
       let e = mkExpr tBool $ \m -> do
             operation m
             xv <- exRun x m
@@ -1323,7 +1327,7 @@ binaryBuiltin r op a b filterCtx = do
                 eq <-
                   if isNull xv && isNull yv
                     then pure True
-                    else if isNull xv || isNull yv then pure False else (== EQ) <$> compareM m xv yv
+                    else if isNull xv || isNull yv then pure False else distinctCompare m xv yv
                 pure (vBool ((op == "is not distinct from") == eq))
               else
                 if isNull xv || isNull yv
@@ -1966,7 +1970,7 @@ callBuiltin r f = do
                     let go [] = pure (nullOf rt)
                         go (a : rest) = do
                           v <- exRun a m
-                          if isNull v then go rest else castValue Nothing v rt
+                          if isNull v then go rest else castUnify m v rt
                     go args
              foldWith r e {exNode = NAdmitted "coalesce" args}
       | fName f `elem` ["row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value"] ->
