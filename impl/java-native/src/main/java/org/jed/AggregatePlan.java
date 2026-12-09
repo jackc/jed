@@ -561,6 +561,7 @@ final class AggregatePlan implements QueryPlan {
         collectingInput = false; scannedInput = null; groupKeyRows = null; distinctGroupInputs.clear();
     }
     private boolean havingCheck;
+    /** The same base scalar type, or both in the integer and decimal family without both being decimal. */
     private boolean discardSafe(SqlParser.Expr syntax) {
         // An expression matching a GROUP BY key reads the group value (aggregates.md §15); resolving it
         // again here would fold a second copy of an uncorrelated subquery in it (cost.md "Subqueries").
@@ -574,7 +575,7 @@ final class AggregatePlan implements QueryPlan {
             if (element == null) return false;
             SqlType subject = inputResolver.resolve(in.subject(), null).type();
             // A list that could be a key's point source is excluded (memory.md §5.4 "Folded membership lists").
-            if (QueryEnvironment.pointCapable(subject, element)) return false;
+            if (!(in.subject() instanceof SqlParser.RowConstructor) && QueryEnvironment.pointCapable(subject, element)) return false;
         }
         if (syntax instanceof SqlParser.Call call) {
             if (!aggregateName(call.name()) && !Set.of("coalesce", "nullif").contains(call.name())) {

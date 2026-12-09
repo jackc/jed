@@ -110,13 +110,17 @@ final class StatisticsEstimate {
             }
         }
         if (constants.queryEnvironment() != null && constants.queryEnvironment().hasPlanInit(expression)) {
-            SqlParser.Expr subject = expression instanceof SqlParser.In in && !in.negated() ? in.subject()
+            SqlParser.Expr subject = expression instanceof SqlParser.In in ? in.subject()
                 : expression instanceof SqlParser.Quantified q && q.operator().equals("=") && !q.quantifier().equals("all") ? q.subject() : null;
             if (subject != null) {
                 Fact fact = fact(subject);
-                boolean uniqueKey = subject instanceof SqlParser.Name name && unique.contains(name.parts().getLast());
+                boolean negated = expression instanceof SqlParser.In in && in.negated();
+                boolean uniqueKey = !negated && subject instanceof SqlParser.Name name && unique.contains(name.parts().getLast());
                 long equality = uniqueKey ? Math.min(n, 1) : fact != null && fact.statistics.distinctCount() != null ? scale(n, average(fact), population) : PlanEstimate.scale(n, EstimatorFacts.EQUALITY);
-                return Math.min(n, PlanEstimate.mul(equality, EstimatorFacts.DEFAULT_ARRAY_ELEMENTS));
+                long rows = Math.min(n, PlanEstimate.mul(equality, EstimatorFacts.DEFAULT_ARRAY_ELEMENTS));
+                // NOT IN over default_array_elements unknown values: the complement (estimator.md §7).
+                if (negated) return Math.max(0, (fact == null ? n : scale(n, fact.nonnull(), population)) - rows);
+                return rows;
             }
         }
         Fact booleanFact = fact(expression);
