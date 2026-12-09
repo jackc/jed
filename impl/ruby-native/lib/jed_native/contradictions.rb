@@ -123,9 +123,16 @@ module JedNative
     end
 
     def contradiction_compare(left, right, operator)
-      return nil if (left.is_a?(String) || right.is_a?(String)) && operator != '='
+      # Text orders under a collation the literal does not carry, so only
+      # equality is decided here; that holds inside arrays and records too.
+      return nil if (contradiction_text?(left) || contradiction_text?(right)) && operator != '='
       return nil unless left.class == right.class || left.is_a?(Numeric) && right.is_a?(Numeric)
       Types.compare(left, right)
+    end
+
+    def contradiction_text?(value)
+      return true if value.is_a?(String)
+      value.is_a?(Array) && value.any? { |item| contradiction_text?(item) }
     end
 
     def contradiction_accepts?(comparison, operator)

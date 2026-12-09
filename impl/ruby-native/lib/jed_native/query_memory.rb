@@ -247,10 +247,25 @@ module JedNative
       values.each_with_index.sum { |value, index| LogicalMemory.value_bytes(value, types && types[index]) }
     end
 
+    # A collated text[] key is one bytea: encoding.md §2.14's element-framed
+    # array key over each element's sort key (memory.md §6.8).
+    def collated_key_bytes(table, value)
+      return table.sort_key(value) unless value.is_a?(ArrayValue)
+      key = +''.b
+      value.each { |item| key << (item.nil? ? "\x02".b : "\x01".b + table.sort_key(item).b) }
+      key << "\x00".b
+      dimensions = value.empty? ? [] : value.dimensions
+      key << [dimensions.length].pack('C')
+      dimensions.each_with_index do |length, axis|
+        key << [length, (value.lower_bounds[axis] || 1) ^ -0x80000000].pack('NN')
+      end
+      key
+    end
+
     def query_memory_collation_bytes(values, owner = nil)
       keys = values.filter_map do |value|
         label = CollationRules.label(value)
-        Bytea.new(label.table.sort_key(value)) if !value.nil? && label&.table
+        Bytea.new(collated_key_bytes(label.table, value)) if !value.nil? && label&.table
       end
       if owner && !keys.empty?
         decorations = owner.instance_variable_get(:@native_collation_decorations) || []
@@ -337,11 +352,22 @@ module JedNative
       if context && context[:vector_group] && node.equal?(context[:statement][:where]) && expression
         # Exact-type membership retains point-list bookkeeping and uses the
         # eager input account, matching the shared discard-safety contract.
-        if expression_nodes(expression).any? { |part| part.kind == :query_membership && part.args.first.type == part.extra[:element_type] }
+        if expression_nodes(expression).any? { |part| part.kind == :query_membership && !part.extra[:row_value] && point_source_types?(part.args.first.type, part.extra[:element_type]) }
           context[:vector_group] = false
         end
       end
       expression
+    end
+
+    # memory.md §5.4 "Folded membership lists": the same base scalar type, or
+    # both in the integer and decimal family without both being decimal.
+    def point_source_types?(left, right)
+      left, right = Types.normalize(left.to_s), Types.normalize(right.to_s)
+      scalar = ->(type) { !%w[null unknown record].include?(type) && !type.end_with?('[]') && !Types::RANGES.key?(type) && !@types.key?(type) }
+      return false unless scalar.call(left) && scalar.call(right)
+      return true if left == right
+      exact = ->(type) { Types::INTEGER_BITS.key?(type) || type == 'decimal' }
+      exact.call(left) && exact.call(right) && !(left == 'decimal' && right == 'decimal')
     end
 
     def query_memory_vector_group?(statement)
@@ -355,18 +381,27 @@ module JedNative
       return true if groups.empty?
       return false unless groups.length == 1
       group = groups[0]
-      return stored[:columns].any? { |column| column[:name] == group[:name] && Types::INTEGER_BITS.key?(column[:type]) } if group[:kind] == :column
+      return stored[:columns].any? { |column| column[:name] == group[:name] && lane_group_key_type?(column[:type]) } if group[:kind] == :column
       # One integer grouping expression on the safe-to-discard allowlist
       # (memory.md §5.4, cost.md §6.1).
       return false if %i[grouping_sets rollup cube literal].include?(group[:kind])
       scope = table_columns(stored, sources.first[:alias] || stored[:name])
       expression = compile(group, scope)
-      return false unless Types::INTEGER_BITS.key?(expression.type) && discard_safe?(expression)
+      return false unless lane_group_key_type?(expression.type) && discard_safe?(expression)
       # An expression key makes the run an attempt, which also needs its
       # WHERE on the allowlist.
       [statement[:where]].compact.all? { |node| discard_safe?(compile(node, scope)) }
     rescue Error
       false
+    end
+
+    # Integer layout classes take the lane: the integers and the temporal
+    # types (layout-classes.md §3 "Integer GROUP BY lane").
+    LANE_TEMPORAL_KEYS = %w[date time timestamp timestamptz].freeze
+
+    def lane_group_key_type?(type)
+      type = Types.normalize(type.to_s)
+      Types::INTEGER_BITS.key?(type) || LANE_TEMPORAL_KEYS.include?(type)
     end
 
     DISCARD_SAFE_TYPES = %w[i16 i32 i64 boolean text decimal f32 f64 bytea uuid timestamp timestamptz date interval null unknown].freeze

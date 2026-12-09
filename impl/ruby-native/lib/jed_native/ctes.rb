@@ -303,27 +303,47 @@ module JedNative
       until working.empty?
         @ctes[cte[:name]] = Relation.new(columns: recursive_scope, rows: working)
         next_relation = select(recursive_query)
-        query_memory_release(working_owner) if @query_memory
+        previous_working = working_owner
         working = next_relation.rows.filter_map do |row|
           own = row.first(columns.length).each_with_index.map { |value, index| cast_value(value, columns[index][:type], source_type: literal_columns[index] ? 'text' : nil) }
           context = own + row.drop(columns.length)
           next if cycle_filter && evaluate(cycle_filter, context) != true
           own + step_expressions.map { |expression| evaluate(expression, context) }
         end
-        unless body[:all]
-          working.each { |row| charge_hash_keys(row) }
-          working = working.reject { |row| seen.key?(row) }.uniq
-          working.each { |row| seen[row] = true }
-        end
-        if @query_memory
-          working_owner = next_relation.instance_variable_get(:@native_memory_owner)
-          retained = working.sum { |row| query_memory_row_bytes(row, recursive_scope) }
-          query_memory_release(working_owner, working_owner.bytes - retained) if working_owner && working_owner.bytes > retained
-          working.each do |row|
-            query_memory_add(dedup_owner, MemorySchedule::ENTRY + query_memory_key_bytes(row)) if dedup_owner
-            query_memory_add_row(result_owner, row, recursive_scope)
+        working_owner = next_relation.instance_variable_get(:@native_memory_owner) if @query_memory
+        if body[:all]
+          if @query_memory
+            retained = working.sum { |row| query_memory_row_bytes(row, recursive_scope) }
+            query_memory_release(working_owner, working_owner.bytes - retained) if working_owner && working_owner.bytes > retained
+            working.each { |row| query_memory_add_row(result_owner, row, recursive_scope) }
           end
+        else
+          # UNION takes the term's rows one at a time: a duplicate is released
+          # at once, a kept row reserves its dedup entry and then its result
+          # copy (memory.md §5.3 "Recursive UNION dedup drops").
+          working.each { |row| charge_hash_keys(row) }
+          if @query_memory && working_owner
+            retained = working.sum { |row| query_memory_row_bytes(row, recursive_scope) }
+            query_memory_release(working_owner, working_owner.bytes - retained) if working_owner.bytes > retained
+          end
+          kept = []
+          working.each do |row|
+            if seen.key?(row)
+              query_memory_release(working_owner, query_memory_row_bytes(row, recursive_scope)) if @query_memory && working_owner
+              next
+            end
+            seen[row] = true
+            kept << row
+            if @query_memory
+              query_memory_add(dedup_owner, MemorySchedule::ENTRY + query_memory_key_bytes(row)) if dedup_owner
+              query_memory_add_row(result_owner, row, recursive_scope)
+            end
+          end
+          working = kept
         end
+        # The previous working table stays charged through this term's run
+        # and dedup (memory.md §5.3).
+        query_memory_release(previous_working) if @query_memory
         rows.concat(working)
       end
       @ctes[cte[:name]] = Relation.new(columns: columns + added, rows: rows)

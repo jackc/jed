@@ -520,7 +520,12 @@ module JedNative
         charge_hash_key(values.first) if distinct
         if owner
           if ordered
-            query_memory_add_row(owner, keys + values)
+            # A collated key is retained as its sort-key bytea (memory.md §6.3).
+            measured = keys.map do |key|
+              label = CollationRules.label(key)
+              !key.nil? && label&.table ? Bytea.new(collated_key_bytes(label.table, key)) : key
+            end
+            query_memory_add_row(owner, measured + values)
           end
           if seen && values.none?(&:nil?) && !seen.key?(values)
             query_memory_add(owner, MemorySchedule::ENTRY + query_memory_key_bytes(values))

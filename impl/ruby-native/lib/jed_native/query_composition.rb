@@ -238,6 +238,12 @@ module JedNative
       unless keys.empty?
         keyed = rows.each_with_index.map { |row, index| [row, keys.map { |key| evaluate(key, row) }, index] }
         keyed.each { |_, values| charge_sort_keys(values) }
+        if @query_memory
+          # Collated keys are decorated with their sort keys while sorting
+          # (memory.md §6.8).
+          decoration_owner = query_memory_owner
+          keyed.each { |_, values| query_memory_add(decoration_owner, query_memory_collation_bytes(values, decoration_owner)) }
+        end
         keyed.sort! do |left, right|
           comparison = 0
           orders.each_with_index do |order, index|
@@ -247,6 +253,7 @@ module JedNative
           comparison.zero? ? left[2] <=> right[2] : comparison
         end
         rows = keyed.map(&:first)
+        query_memory_release(decoration_owner) if decoration_owner
       end
       offset = stmt[:offset] ? evaluate(compile(stmt[:offset], []), []) : 0
       limit = stmt[:limit] ? evaluate(compile(stmt[:limit], []), []) : nil
