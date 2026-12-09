@@ -1,7 +1,7 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
 > **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b and 3a and §3.4 item 8 built (2026-12-09), the
-> rest not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> rest not built; D12 (definitions in SQL) is proposed, not decided, and steps 3c, 6 and 7 wait on it.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -476,8 +476,9 @@ so.
 
 ## 4. Decisions
 
-Each is a guarantee that exists today *because* origin is distinguished. All were decided on
-2026-12-09; each entry states the decision, its reason and the alternatives rejected.
+Each is a guarantee that exists today *because* origin is distinguished. D1–D11 were decided on
+2026-12-09; each entry states the decision, its reason and the alternatives rejected. D12, which
+grew out of §8 item 6, is a proposal and is not decided.
 
 - **D1. Precedence — decided 2026-12-09: component order.** Precedence is ordered by component,
   not by single registration: unknown-argument resolution needs a group of candidates to decide
@@ -684,6 +685,145 @@ Each is a guarantee that exists today *because* origin is distinguished. All wer
   entries oracle-checked against PostgreSQL. No runtime cost. Rejected: grammar-owned symbols (a
   permanent built-in-only capability that blocks real host types such as a vector's `<->`).
 
+### D12 — proposed 2026-12-09, not decided: kernels in the environment, definitions in SQL
+
+This proposal reopens extensibility.md §7's Model B (decided 2026-07-18: a host function is
+registered whole on the environment, and there is no `CREATE FUNCTION … LANGUAGE HOST`). Model B
+rested on three premises: host code can never live in SQL, so a `CREATE FUNCTION` could only name
+a binding, which is redundant with the registry entry; keeping registration out of SQL keeps it off
+the untrusted surface; and migration legibility was the only gain. What steps 1 through 3 built
+weakens the first and third.
+
+**Why reopen it.**
+1. **The binding is not redundant once a function names a database type.** Enum, composite
+   (every table's row type) and domain types are catalog objects created by SQL, while a Model B
+   function is fixed on an environment before any database opens. So a host function cannot name
+   `order_status` or `users` (§8 item 6). A migration that creates a type cannot add a function over
+   it, and the only remedies inside Model B bind the name late, at each call. The definition is
+   where a signature meets the database's types, and that belongs with the types.
+2. **It is PostgreSQL's design for its own built-ins, which is this document's goal.** Every
+   PostgreSQL built-in is a `pg_proc` row with `prolang = internal` whose `prosrc` names a compiled
+   routine: `abs(int8)` is `int8abs` and `+ (int8, int8)` is `int8pl`. `CREATE FUNCTION my_add(int8,
+   int8) RETURNS int8 LANGUAGE internal AS 'int8pl'` defines one more, and a host library's
+   functions are the same rows with `LANGUAGE c` (checked against PostgreSQL 18.7). D3's
+   engine-kernel catalog (step 2b) is the kernel half of exactly this design.
+3. **The host API is growing a second spelling of `CREATE FUNCTION`.** Steps 1a through 3b added
+   volatility, strictness, cost, commutator, negator, selectivity, named parameters, defaults and
+   `VARIADIC` as builder calls in three languages. PostgreSQL has one syntax for all of them, and
+   that syntax is the surface jed promises to track (CLAUDE.md §1).
+
+**The proposal.**
+1. **The environment registers kernels; a kernel is code with a contract.** A host kernel is a
+   callback registered under a component-qualified name (`myapp.status_label`). It carries D3's
+   **contract** (each slot's layout classes or listed types; 3a's polymorphic slots; and, for
+   database types, a declared **shape** — an enum with these labels, a composite with these fields
+   by name and type, a domain over this base type) and its **facts** (volatility, strictness,
+   `traps`, `preserves_equality`, cost or size cost, D4's context use). The registrant vouches
+   for them, as D2 says of a callback. jed's engine kernels (`kernels.toml`) are the same catalog
+   under the reserved component. Kernels are code, so they stay on the environment and are never
+   written to the file.
+2. **SQL defines functions, operators, aggregates and casts, with PostgreSQL's DDL.**
+   `CREATE FUNCTION status_label(order_status) RETURNS text LANGUAGE host AS 'myapp.status_label'
+   IMMUTABLE STRICT` binds a host kernel; `LANGUAGE internal AS 'int64_add'` binds an engine kernel.
+   `CREATE OPERATOR` (`FUNCTION`, `LEFTARG`, `RIGHTARG`, `COMMUTATOR`, `NEGATOR`, `RESTRICT`),
+   `CREATE AGGREGATE` (`SFUNC`, `STYPE`, `FINALFUNC`, `INITCOND`) and `CREATE CAST … WITH FUNCTION`
+   follow PostgreSQL. Named parameters, `DEFAULT` and `VARIADIC` are `CREATE FUNCTION`'s own
+   syntax. The definition is checked when it is created, which is the check PostgreSQL does not do
+   (it lets `enum_out` be bound to any enum):
+   - every named type exists (`42704`);
+   - the signature meets the kernel's contract, including a database type against the declared
+     shape (`22023`, as D3);
+   - no declared fact is stronger than the kernel's (`22023`). D2's engine-kernel rule then holds
+     for every kernel: the registrant of the code vouches, and SQL may only weaken.
+3. **A definition is a catalog object in the file, with PostgreSQL's dependencies.**
+   - A function depends on its argument and result types and on its kernel's name and component
+     version (D5's dependency, recorded on the definition rather than on each use).
+   - An index, `CHECK`, view, generated column, operator, cast or aggregate depends on the
+     functions it uses.
+   - `DROP TYPE`, or an `ALTER` that breaks a kernel's declared shape, is refused while a function
+     depends on the type (`2BP01`), with `CASCADE` as in PostgreSQL.
+   - A file opens without its kernels. Calling a function whose kernel the environment lacks fails
+     at the call, so the CLI or another host can open the file and use everything else. A
+     persisted use of such a function keeps host-types.md §9's reopen verdict.
+4. **Two tiers of definitions, PostgreSQL's `pg_catalog` and the user's schemas.**
+   - The environment still **preloads** definitions. `registerBuiltins` preloads jed's as
+     `LANGUAGE internal` definitions, and a host may preload an extension's (`inet`) so that it is
+     present in every database without a migration. Preloaded definitions are never written to the
+     file (D5).
+   - SQL-created definitions live in the database's schemas.
+   - Resolution searches the preloaded tier first, ordered by component as D1 says, then the file's
+     definitions, as PostgreSQL searches `pg_catalog` first. D1's guarantee extends unchanged: a
+     database's own definitions never change how a call resolves under the preloaded ones, except
+     by a strictly cheaper match.
+   - So today's `RegisterFunction` stays, as "preload a definition with its kernel". Steps 0 through
+     3a's registry is the preloaded tier.
+5. **Untrusted SQL (CLAUDE.md §13).**
+   - `CREATE FUNCTION` and its kin are DDL and need `allow_ddl` (session.md).
+   - `LANGUAGE host` additionally needs a new envelope capability, off by default, optionally
+     narrowed to an allow-list of kernel names, because it lets SQL decide where host code is
+     called.
+   - `LANGUAGE internal` binds only jed's own kernels, which keep jed's guarantees (pure, metered,
+     identical across cores), so it needs `allow_ddl` alone.
+   - Calling a function needs `EXECUTE`, as it does today.
+   - The contract check makes every binding type-safe, and a definition cannot make the planner
+     trust a fact the kernel's registrant did not declare.
+   - functions.md §13's tripwire narrows: `LANGUAGE sql`, `c` and `plpgsql`, `DO`, `LOAD` and
+     `CREATE EXTENSION` stay `42601`.
+6. **What becomes of the work already done.**
+   - Steps 0, 1, 2 and 3a stand.
+   - 1a and 1b's facts become definition clauses (`IMMUTABLE`, `STRICT`, `COST`, `COMMUTATOR`,
+     `NEGATOR`, `RESTRICT`) as well as kernel facts.
+   - 2a and 2b are the kernel side and do not change.
+   - 3a's polymorphic slots are PostgreSQL's pseudo-types in SQL. Its family slots and the
+     `promoted` / `same_as_input` result rules have no PostgreSQL syntax; they stay in the
+     preloaded tier's API and in kernel contracts, where one kernel over `integer` can be defined
+     once per exact SQL signature.
+   - 3b's resolution core (call forms, named and defaulted calls, `VARIADIC` spreading, literal
+     adaptation) serves SQL definitions unchanged. Its builder API serves the preloaded tier.
+   - §8 item 6 is answered: a SQL definition names the database type, and the kernel's declared
+     shape is checked at `CREATE` and on every `ALTER` of that type.
+7. **Delivery, if accepted.**
+   - **3c, typed kernels and prepare hooks**, first: a kernel bound to several SQL signatures needs
+     to know its bound types.
+   - **D12a**: the kernel registry; `CREATE`, `DROP` and `ALTER FUNCTION` in `LANGUAGE internal`
+     and `host`; definitions and their dependencies in the file (a format change); the envelope
+     capability.
+   - **D12b**: `CREATE OPERATOR`, `CREATE AGGREGATE` and `CREATE CAST`.
+   - Step 6 then registers the built-ins as preloaded `LANGUAGE internal` definitions, as planned.
+     Step 7's dependency items are largely subsumed by definitions carrying their own.
+   - `LANGUAGE sql` stays deferred (functions.md §13), but becomes a small step on top.
+
+**The cost.**
+- A new persisted catalog object and its format bump, and the DDL around it: `OR REPLACE`
+  against existing dependents, `RENAME`, `DROP … CASCADE`.
+- A second tier in resolution, and dependency checks on `DROP TYPE` and `ALTER TYPE`.
+- A new envelope capability, and corpus coverage. `LANGUAGE internal` is oracle-checkable only if
+  the kernels can be named as PostgreSQL names them (sub-question d).
+- A host that only wants Model B's shape keeps it unchanged through the preloaded tier.
+
+**Sub-questions to settle with D12.**
+- (a) Whether an extension's definitions are only preloaded, or may also be installed into a
+  database by a script (PostgreSQL's `CREATE EXTENSION`, with versions and `ALTER EXTENSION
+  UPDATE`). Recommended: preloaded only, first.
+- (b) The envelope capability's name and whether it carries a kernel allow-list.
+- (c) How jed's own facts are spelled in SQL. `traps = false` is close to PostgreSQL's `LEAKPROOF`:
+  a function that raises for some inputs is not leakproof, and PostgreSQL marks `int8pl` and
+  `int8abs` not leakproof. `preserves_equality` needs a jed clause.
+- (d) Whether engine kernels also answer to PostgreSQL's `prosrc` names (`int8pl` for
+  `int64_add`), so that `LANGUAGE internal` definitions can be oracle-checked.
+- (e) Whether a SQL `DEFAULT` may be any expression, as in PostgreSQL, or only an immutable one.
+
+**Alternatives.**
+- **Model B unchanged, with name-plus-shape slots** (§8 item 6): one tier and no new DDL. But a
+  migration still cannot add a function, and database types bind only at each call.
+- **Registering after the database opens**: the environment becomes per-file and mutable, and a
+  database created and migrated in one session must be reopened. Rejected in discussion.
+- **PostgreSQL's model in full, with no preloaded tier**: every database would carry the built-ins
+  and every extension in its file, contrary to D5, and an extension would need a script in every
+  database.
+
+**Recommended: accept**, with sub-question (a) answered "preloaded only".
+
 ## 5. What stays different by nature
 
 1. **The bootstrap core** (D6): the role types, listed in shared data and bound by role to fixed
@@ -745,6 +885,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    - **3b** (§3.1 items 4–5): named parameters, defaults, `VARIADIC`, and adapting a bare literal
      into a non-scalar slot.
    - **3c** (§3.2 items 3–4): typed kernels and prepare hooks.
+   D12 (proposed) would keep 3a and 3b's resolution, serve their builder API as the preloaded tier,
+   and add D12a and D12b after 3c (§4 D12 item 7).
 4. **Kinds** (§3.4 items 1–5 and 8), each its own sub-step. Item 8, generic operator lexing (D11),
    depends on no other step and landed first (**built**, all three cores): it changes which SQL
    lexes, with its corpus entries oracle-checked (`expr/operator_lexing.test`) and a host operator
@@ -788,4 +930,5 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    types in different databases), a host-registered composite or enum type (a new kind of
    registration), or polymorphic slots only (`anyelement`, `anyenum`, as built in step 3a). A
    domain argument is its base type to every resolver today, so a domain slot also needs domain
-   types to survive resolution. Not decided; step 3a builds none of them.
+   types to survive resolution. Not decided; step 3a builds none of them. D12 (proposed) answers
+   it: a SQL definition names the database type, and the kernel declares the shape it needs.

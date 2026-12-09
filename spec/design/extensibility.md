@@ -1275,6 +1275,11 @@ host-types.md §8) — a `varbytes` host type is a `bytea`.
 > binding — and A's `VERSION` is only as honest as the host regardless, so A buys **no extra reopen
 > soundness**. `CREATE FUNCTION`/`CREATE TYPE … AS HOST` can be layered on later if migration
 > legibility ever demands it; it is not needed for the soundness goal.
+>
+> **Under review (2026-12-09):** [builtin-registration.md](builtin-registration.md) D12 *proposes*
+> reopening this: kernels stay on the environment, and functions, operators, aggregates and casts are
+> defined in SQL (`CREATE FUNCTION … LANGUAGE host | internal`), with the environment's
+> registrations kept as a preloaded tier. Not decided; Model B stands until it is.
 
 The two moving parts, and how they stay separate:
 
