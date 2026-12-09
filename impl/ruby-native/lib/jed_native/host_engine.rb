@@ -93,6 +93,7 @@ module JedNative
       return type if !type.is_a?(String) || type.is_a?(HostStandIn)
       registry = HostRegistry.current
       return type if registry.types.empty?
+      return registry.stand_in(String.new(type), type.typmod) || type if type.is_a?(HostTypmodName)
       registry.stand_in(type) || type
     end
 
@@ -128,9 +129,19 @@ module JedNative
 
     def decode_value(type, buf, pos, fetch = nil) = super(host_codec_type(type), buf, pos, fetch)
 
+    INT_KEY_WIDTHS = { 'i16' => 2, 'i32' => 4 }.freeze
+
     def key_body(type, value, collation = nil)
       type = host_codec_type(type)
-      super(type, host_codec_value(type, value), collation)
+      value = host_codec_value(type, value)
+      # A probe outside an integer use's class (layout-classes.md §13.7 7i item 6): below the range
+      # encodes before every key of the class, above it after every key.
+      if type.is_a?(HostStandIn) && value.is_a?(Integer) && (width = INT_KEY_WIDTHS[type.to_s])
+        limit = 1 << (8 * width - 1)
+        return ''.b if value < -limit
+        return ("\xFF".b * (width + 1)) if value >= limit
+      end
+      super(type, value, collation)
     end
 
     def scalar_ref(type, m = {}) = super(host_codec_type(type), m)
@@ -146,6 +157,8 @@ module JedNative
     def compression_units(table, key, row, cap) = super(host_codec_table(table), key, row, cap)
     def leaf_columns(columns, pk) = super(columns.map { |column| host_codec_column(column) }, pk)
     def tree_fixed_key?(table) = super(host_codec_table(table))
+    def table_entries(table) = super(host_codec_table(table))
+    def index_entry_key(table, ix, storage_key, row) = super(host_codec_table(table), ix, storage_key, row)
     def fixed_width(col) = super(col.is_a?(Hash) ? host_codec_column(col) : host_codec_type(col))
     def string_col?(c) = super(host_codec_column(c))
     def offset_col?(c) = super(host_codec_column(c))
@@ -1088,7 +1101,27 @@ module JedNative
           raise Error.new('42809', "#{name} is not an enum") if host_type?(name.to_s)
         end
       end
-      super
+      result = super
+      if statement.is_a?(Hash) && HOST_TAGGED_KINDS.include?(statement[:kind]) && host_registry.types.each_value.any?(&:class_rule)
+        host_tag_typmod_columns
+      end
+      result
+    end
+
+    HOST_TAGGED_KINDS = %i[create_table create_table_as alter_table select_into].freeze
+
+    # A column of a host type with a class rule carries its typmod on its type name, so every key
+    # encoding of the column (statistics, keys, bounds) takes the class of its use.
+    def host_tag_typmod_columns
+      @tables.each_value do |table|
+        next unless table.is_a?(Hash) && table[:columns].is_a?(Array)
+        table[:columns].each do |column|
+          next if column.frozen? || column[:type].is_a?(HostTypmodName) || column[:type].to_s.end_with?('[]')
+          typmod = host_column_typmod(column)
+          next unless typmod && (host = host_type(column[:type])) && host.class_rule
+          column[:type] = HostTypmodName.new(column[:type], typmod)
+        end
+      end
     end
 
     # A host value in JSON is a string of its output (host-types.md §4).

@@ -247,6 +247,15 @@ module JedNative
     def order_dependent? = @order_dependent
   end
 
+  # A column's host type name carrying its typmod (a type with a class rule), equal to the plain name.
+  class HostTypmodName < String
+    attr_reader :typmod
+    def initialize(name, typmod)
+      super(name)
+      @typmod = typmod
+    end
+  end
+
   HostCast = Struct.new(:source, :target, :function, :context, keyword_init: true)
   HostOperator = Struct.new(:symbol, :function, :left, :right, keyword_init: true)
 
