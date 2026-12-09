@@ -6079,7 +6079,11 @@ discardSafe e
   where
     safeAdmitted = ["cast", "neg", "not", "arith", "arith/", "arith%", "isnull", "isnotnull", "distinct", "notdistinct", "case", "coalesce", "greatest", "nullif", "like", "notlike"]
     unsafeCalls = ["uuidv4", "gen_random_uuid", "uuidv7", "clock_timestamp", "nextval", "currval", "setval", "lastval", "similar", "not similar", "substring", "regexp_replace", "regexp_match", "regexp_matches", "regexp_split_to_array", "regexp_split_to_table", "regexp_count", "regexp_instr", "regexp_like", "regexp_substr"]
-    samePointType et st = tKind et == tKind st || (isInteger et && isInteger st)
+    -- the same type, or both in the integer and decimal family; a NULL-typed side never (memory.md §5.4)
+    samePointType et st =
+      let numeric t = isInteger t || tKind t == KDecimal
+          untyped t = tKind t == KUnknown
+       in not (untyped et || untyped st) && (tKind et == tKind st || (numeric et && numeric st))
     scalarType t = tKind t `elem` [KBool, KI16, KI32, KI64, KF32, KF64, KText, KDecimal, KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval, KUnknown]
 
 -- | The context a recursive CTE's reference is met in (recursive-cte.md §6, PostgreSQL's
