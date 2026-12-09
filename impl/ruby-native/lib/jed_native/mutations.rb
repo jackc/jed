@@ -364,22 +364,28 @@ module JedNative
         raise Error.new('42809', 'exclusion arbiter cannot update') if conflict[:action] == :update && arbiters.any? { |a| a[:kind] == :exclude }
       elsif conflict[:elements]
         decorations_match = true
-        names = conflict[:elements].map do |element|
-          name, matches = resolve_conflict_element(element, t[:columns])
+        names, expressions = [], []
+        conflict[:elements].each do |element|
+          name, matches, expression = resolve_conflict_element(element, t[:columns], scope)
           decorations_match &&= matches
-          name
-        end.uniq.sort
+          name ? names << name : expressions << expression
+        end
+        names = names.uniq.sort
         if conflict[:predicate]
           schema_expression_structure(conflict[:predicate], :conflict)
           premise = compile(conflict[:predicate], scope)
         end
         arbiters.select! do |arbiter|
-          decorations_match && arbiter[:kind] != :exclude && arbiter[:columns]&.compact&.sort == names &&
-            (!arbiter[:where] || partial_predicate_implied?(compile(arbiter[:where], scope), premise ? conjunctions(premise) : []))
+          next false unless decorations_match && arbiter[:kind] != :exclude && arbiter[:columns]&.compact&.uniq&.sort == names
+          keys = arbiter[:elements].each_with_index.filter_map do |element, position|
+            compile(element[:expr], scope) unless arbiter[:columns][position]
+          end
+          next false unless expressions.all? { |expression| keys.any? { |key| same_key_expression?(expression[:expr], key) && conflict_decorations_hold?(expression, key) } }
+          next false unless keys.all? { |key| expressions.any? { |expression| same_key_expression?(expression[:expr], key) } }
+          !arbiter[:where] || partial_predicate_implied?(compile(arbiter[:where], scope), premise ? conjunctions(premise) : [])
         end
-        raise Error.new('42P10', 'no matching unique conflict constraint') if arbiters.empty?
-        arbiters.sort_by! { |arbiter| [arbiter[:kind] == :primary_key ? 0 : arbiter[:where] ? 2 : 1, arbiter[:name].b] }
-        arbiters = arbiters.take(1)
+        raise Error.new('42P10', 'there is no unique or exclusion constraint matching the ON CONFLICT specification') if arbiters.empty?
+        arbiters.sort_by! { |arbiter| [arbiter[:kind] == :primary_key ? 0 : 1, arbiter[:name].b] }
       elsif conflict[:action] == :update
         raise Error.new('42601', 'DO UPDATE requires a conflict target')
       end
@@ -389,10 +395,33 @@ module JedNative
       end
     end
 
-    def resolve_conflict_element(element, columns)
-      raise Error.new('42P10', 'ordering is not allowed in ON CONFLICT') if element[:direction] || element[:nulls]
+    # An inference element (upsert.md §2): a column, or an expression spelled like an index key.
+    # A column returns [name, decorations_hold]; an expression returns [nil, true, {expr:, ...}],
+    # its decorations checked against the index key it matches.
+    def resolve_conflict_element(element, columns, scope = nil)
+      raise Error.new('42P10', 'ASC/DESC is not allowed in ON CONFLICT clause') if element[:direction]
+      raise Error.new('42P10', 'NULLS FIRST/LAST is not allowed in ON CONFLICT clause') if element[:nulls]
       node = element[:kind] == :collate ? element[:expr] : element
-      raise Error.new('42P10', 'conflict target must name columns') unless node[:kind] == :column
+      opclass = element[:opclass] || node[:opclass]
+      check_opclass = lambda do
+        next unless opclass
+        opclass = 'text_ops' if opclass == 'varchar_ops'
+        unless FunctionCatalog::BTREE_OPCLASSES.value?(opclass) || %w[array_ops range_ops record_ops].include?(opclass)
+          raise Error.new('42704', %(operator class "#{opclass}" does not exist for access method "btree"))
+        end
+      end
+      unless node[:kind] == :column
+        return [nil, true, nil] unless scope
+        schema_expression_structure(node, :conflict)
+        expression = compile(node.reject { |key, _| key == :opclass }, scope)
+        collation = nil
+        if element[:kind] == :collate
+          resolve_collation(element[:name])
+          collation = element[:name]
+        end
+        check_opclass.call
+        return [nil, true, { expr: expression, collation: collation, opclass: opclass, columns: columns, node: node }]
+      end
       column = columns.find { |candidate| candidate[:name] == node[:name] }
       raise Error.new('42703', "unknown column #{node[:name]}") unless column
       matches = true
@@ -400,16 +429,26 @@ module JedNative
         resolve_collation(element[:name])
         matches &&= collatable_type?(column[:type]) && (column[:collation] || 'C') == element[:name]
       end
-      if element[:opclass]
-        opclass = element[:opclass] == 'varchar_ops' ? 'text_ops' : element[:opclass]
-        unless FunctionCatalog::BTREE_OPCLASSES.value?(opclass) || %w[array_ops range_ops record_ops].include?(opclass)
-          raise Error.new('42704', "operator class #{opclass} does not exist for btree")
-        end
-        type = column[:type]
-        actual = type.end_with?('[]') ? 'array_ops' : Types::RANGES.key?(type) ? 'range_ops' : @types.key?(type) ? 'record_ops' : FunctionCatalog::BTREE_OPCLASSES[type]
-        matches &&= opclass == actual
-      end
+      check_opclass.call
+      matches &&= opclass == conflict_opclass(column[:type]) if opclass
       [node[:name], matches]
+    end
+
+    def conflict_opclass(type)
+      type.end_with?('[]') ? 'array_ops' : Types::RANGES.key?(type) ? 'range_ops' : @types.key?(type) ? 'record_ops' : FunctionCatalog::BTREE_OPCLASSES[type]
+    end
+
+    # An expression element's decorations hold against the index key it equals: the key's
+    # collation (its expression's, by the storage rule) and the class of its result type.
+    def conflict_decorations_hold?(element, key)
+      if element[:collation]
+        return false unless collatable_type?(key.type)
+        referenced = schema_column_names(element[:node])
+        column = element[:columns].find { |candidate| referenced.include?(candidate[:name]) && collatable_type?(candidate[:type]) }
+        return false unless column && (column[:collation] || 'C') == element[:collation]
+      end
+      return false if element[:opclass] && element[:opclass] != conflict_opclass(key.type)
+      true
     end
 
     def predicate_implies?(provided, required)

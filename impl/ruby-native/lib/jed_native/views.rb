@@ -405,7 +405,6 @@ module JedNative
         if statement[:on_conflict]
           conflict = statement[:on_conflict].dup
           raise Error.new('42704', 'views have no named constraints') if conflict[:constraint]
-          raise Error.new('0A000', 'partial conflict inference through a view is not supported') if conflict[:predicate]
           if conflict[:elements]
             conflict[:elements] = conflict[:elements].map do |node|
               resolve_conflict_element(node, view_schema(view))
