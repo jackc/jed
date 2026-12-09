@@ -51,7 +51,9 @@ final class JsonRecordPlan implements RelationPlan {
     private static SqlValue convert(JsonNode node,String source,SqlType type,CostMeter meter){
         if(node.kind()==JsonNode.Kind.NULL)return SqlValue.nullValue(type);
         String image=source==null?node.render():source.substring(node.start,node.end);
-        if(type==SqlType.JSON)return SqlValue.ofJson(image);if(type==SqlType.JSONB)return SqlValue.ofJsonb(source==null?node:JsonNode.parse(image,true));
+        // A json column re-quotes a string member, de-escaped (json-table.md §2); any other member keeps its sub-text.
+        if(type==SqlType.JSON)return SqlValue.ofJson(node.kind()==JsonNode.Kind.STRING?node.render():image);
+if(type==SqlType.JSONB)return SqlValue.ofJsonb(source==null?node:JsonNode.parse(image,true));
         String text=node.kind()==JsonNode.Kind.STRING?node.string():image;return SqlCasts.literal(text,type,meter);
     }
     private static SqlException wrongKind(){return new SqlException("22023","JSON record function requires an object or an array of objects");}
