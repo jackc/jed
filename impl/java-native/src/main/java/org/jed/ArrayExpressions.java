@@ -106,7 +106,7 @@ final class ArrayExpressions {
                 // Quantified membership meters each element and decimal work; its internal
                 // text/bytea comparison has no standalone comparison-operator node.
                 int c = !List.of("=", "!=", "<>").contains(syntax.operator()) && collation != Collation.C ? CollationDerivation.compare(x, item, meter, collation)
-                    : ScalarPlan.compare(x, item, x.type().kind() == SqlType.Kind.TEXT || x.type().kind() == SqlType.Kind.BYTEA ? null : meter);
+                    : ScalarPlan.compare(x, item, x.type().isString() || x.type().kind() == SqlType.Kind.BYTEA ? null : meter);
                 boolean match = switch (syntax.operator()) { case "=" -> c == 0; case "!=", "<>" -> c != 0; case "<" -> c < 0; case "<=" -> c <= 0; case ">" -> c > 0; case ">=" -> c >= 0; default -> throw new AssertionError(syntax.operator()); };
                 if (match != all) return SqlValue.ofBoolean(match);
             }
