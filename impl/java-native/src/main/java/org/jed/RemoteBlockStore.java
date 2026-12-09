@@ -22,6 +22,8 @@ final class RemoteBlockStore implements BlockStore {
     private final TreeMap<Long,byte[]> staged=new TreeMap<>();
     private byte[] incarnation=new byte[16];
     private PlaintextRecovery.Meta meta,writeMeta;
+    /** A read_pages under the write pin reported the owner's revocation (README.md §3.5). */
+    private boolean revoked;
     private boolean reuse;
     private long virtualSize;
     private boolean closed;
@@ -71,7 +73,7 @@ final class RemoteBlockStore implements BlockStore {
     WriteBegun beginWrite(long timeoutMillis,boolean relaxed)throws IOException{
         byte[] previous;long txid;synchronized(this){previous=incarnation.clone();txid=meta==null?0:meta.txid();}
         WriteBegun begun=expect(connection.request(new BeginWrite(previous,txid,timeoutMillis,relaxed?1:0)),WriteBegun.class);
-        synchronized(this){if(writeMeta!=null)throw new Violation("duplicate client writer");writeMeta=PlaintextRecovery.parseMeta(begun.meta());reuse=begun.reuseGrant();}
+        synchronized(this){if(writeMeta!=null)throw new Violation("duplicate client writer");writeMeta=PlaintextRecovery.parseMeta(begun.meta());reuse=begun.reuseGrant();revoked=false;}
         if(!relaxed&&(!begun.pending().isEmpty()||begun.reuse().length!=0))throw new Violation("synchronous writer received a pending batch");
         return begun;
     }
@@ -80,7 +82,7 @@ final class RemoteBlockStore implements BlockStore {
         incarnation=owner.clone();meta=parsed;virtualSize=Math.max(virtualSize,meta.pageCount()*pageSize);
     }
     synchronized void abort()throws IOException{
-        staged.clear();stagedEnd=null;stagedCommitted=null;
+        staged.clear();stagedEnd=null;stagedCommitted=null;revoked=false;
         if(writeMeta!=null){
             writeMeta=null;
             // Aborting stages no publication. EOF releases the owner's writer gate too,
@@ -94,7 +96,7 @@ final class RemoteBlockStore implements BlockStore {
         while(copied<length){long index=(offset+copied)/pageSize;int within=(int)((offset+copied)%pageSize),count=Math.min(length-copied,pageSize-within);byte[] page=staged.get(index);
             if(page==null){if(index<2)page=meta.encoded();else{
                 long newest=writeMeta==null?0:writeMeta.txid();for(long pinned:reads.keySet())if(Long.compareUnsigned(pinned,newest)>0)newest=pinned;
-                if(newest==0)throw new IOException("client page read without a snapshot pin");
+                if(newest==0){requireNotRevoked();throw new IOException("client page read without a snapshot pin");}
                 Pages reply=expect(readPagesUnder(newest,new long[]{index}),Pages.class);if(reply.pages().size()!=1)throw new Violation("wrong page reply count");page=reply.pages().getFirst();}}
             System.arraycopy(page,within,result,copied,count);copied+=count;
         }return result;
@@ -107,15 +109,21 @@ final class RemoteBlockStore implements BlockStore {
     private Message readPagesUnder(long txid,long[] indices)throws IOException{
         try{return connection.request(new ReadPages(txid,indices));}
         catch(PageConnection.RemoteFailure failure){
-            if(failure.sqlState().equals("25P03")&&writeMeta!=null&&writeMeta.txid()==txid){writeMeta=null;staged.clear();}
+            if(failure.sqlState().equals("25P03")&&writeMeta!=null&&writeMeta.txid()==txid){writeMeta=null;staged.clear();revoked=true;}
             throw failure;
         }
     }
+    /** catalog-tree.md §14.1: a commit of a write transaction a page read reported revoked fails 25P03, sending nothing. */
+    private void requireNotRevoked()throws IOException{
+        if(revoked)throw new PageConnection.RemoteFailure(new org.jed.host.PageProtocol.Error("25P03","the owner revoked the write transaction: idle in transaction","",0));
+    }
     public synchronized void writeAt(long offset,byte[] bytes)throws IOException{
+        requireNotRevoked();
         if(closed||writeMeta==null||offset<0||offset%pageSize!=0||bytes.length!=pageSize||offset+bytes.length>virtualSize)throw new IOException("invalid client staged write");
         staged.put(offset/pageSize,bytes.clone());
     }
     public synchronized void sync()throws IOException{
+        requireNotRevoked();
         if(staged.isEmpty())return;
         if(writeMeta==null)throw new IOException("staged commit without writer pin");
         byte[] encoded=staged.get(0L);if(encoded==null)encoded=staged.get(1L);if(encoded==null)throw new IOException("client sync without publication meta");
