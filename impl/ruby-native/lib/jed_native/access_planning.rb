@@ -278,11 +278,17 @@ module JedNative
 
     def auxiliary_plan_usable?(stored, bound)
       metadata = stored[:native_auxiliary_indexes][bound[:name]]
+      if bound[:kind] == 'gist'
+        # A bound with no constrained column left (every component an empty
+        # `@>`) is the full scan (gist.md §5.2).
+        return bound[:arms].any? do |_, operator, source|
+          value = plan_constant(source)
+          !(operator == '@>' && value.is_a?(RangeValue) && value.empty)
+        end
+      end
       bound[:arms].all? do |position, operator, source|
         value = plan_constant(source)
-        if bound[:kind] == 'gist'
-          !(operator == '@>' && value.is_a?(RangeValue) && value.empty)
-        elsif %w[@> = ?&].include?(operator) && value != :unknown && !value.nil?
+        if %w[@> = ?&].include?(operator) && value != :unknown && !value.nil?
           # Empty containment cannot safely narrow the table: empty containers
           # have no GIN posting from which to recover every qualifying row.
           if metadata[:types][position] == 'jsonb' && operator == '@>'
@@ -437,7 +443,17 @@ module JedNative
         elsif access[:kind] == :gin
           [count, parts.sum { |null, denominator| null ? 0 : (count + denominator - 1) / denominator }].min
         else
-          parts.reduce(count) { |n, (null, denominator)| null ? 0 : (n + denominator - 1) / denominator }
+          rows = parts.reduce(count) { |n, (null, denominator)| null ? 0 : (n + denominator - 1) / denominator }
+          # A partial GiST bound ANDs each predicate conjunct that does not read
+          # an indexed column, in predicate order (gist.md §5.1).
+          metadata = stored[:native_auxiliary_indexes][access[:name]]
+          if (partial = metadata[:predicate])
+            conjunctions(partial).each do |term|
+              columns = expression_nodes(term).select { |node| node.kind == :column }.map(&:value)
+              rows = estimate_predicate(rows, term) if (columns & metadata[:columns]).empty?
+            end
+          end
+          rows
         end
       else
         combined = access[:terms].uniq.reduce { |left, right| Expression.new(kind: :binary, type: 'boolean', value: 'and', args: [left, right]) }

@@ -16,11 +16,16 @@ module JedNative
       if kind == 'gist'
         metadata = stored[:native_auxiliary_indexes][name]
         values, strategies = Array.new(metadata[:columns].length), Array.new(metadata[:columns].length)
-        arms.each do |position, operator, source|
-          value = scan_constant_value(source)
-          return [] if value.nil? || operator == '&&' && value.is_a?(RangeValue) && value.empty
+        # Every component's operand is evaluated, in key order, before any
+        # degenerate case is decided (gist.md §5.2): a NULL or empty `&&`
+        # query gathers nothing; an empty `@>` leaves its column unconstrained.
+        evaluated = arms.map { |position, operator, source| [position, operator, scan_constant_value(source)] }
+        return [] if evaluated.any? { |_, operator, value| value.nil? || operator == '&&' && value.is_a?(RangeValue) && value.empty }
+        evaluated.each do |position, operator, value|
+          next if operator == '@>' && value.is_a?(RangeValue) && value.empty
           values[position], strategies[position] = value, operator
         end
+        return nil if values.compact.empty?
         candidates = gist_candidates(stored, name, values, strategies)
         return nil unless candidates
         charge(candidates[:pages] + candidates[:descents])
@@ -54,7 +59,7 @@ module JedNative
       bounds = []
       indexes.keys.sort_by { |name| [indexes[name][:kind] == 'gist' ? 0 : 1, name.b] }.each do |name|
         metadata = indexes[name]
-        next if metadata[:predicate] && !conjunctions(metadata[:predicate]).all? { |part| terms.any? { |term| same_key_expression?(part, term) } }
+        next unless partial_predicate_implied?(metadata[:predicate], terms)
         arms = metadata[:expressions].each_with_index.filter_map do |key, position|
           match = terms.filter_map { |term| auxiliary_term(term, key, metadata[:kind]) }.first
           [position, *match] if match
@@ -83,6 +88,9 @@ module JedNative
           end
         end
         next if arms.empty?
+        # A row with a NULL key column has no GiST leaf entry, so the bound
+        # needs every key column constrained (gist.md §5.2).
+        next if metadata[:kind] == 'gist' && arms.length != metadata[:expressions].length
         bound = { kind: metadata[:kind], name: name, arms: arms }
         bound[:combined] = true if combined
         bounds << bound
@@ -100,10 +108,7 @@ module JedNative
     def gin_multi_arm_bound(stored, terms)
       indexes = stored[:native_auxiliary_indexes] || {}
       serving = indexes.keys.select { |name| indexes[name][:kind] == 'gin' }.sort_by(&:b)
-      serving.reject! do |name|
-        predicate = indexes[name][:predicate]
-        predicate && !conjunctions(predicate).all? { |part| terms.any? { |term| same_key_expression?(part, term) } }
-      end
+      serving.select! { |name| partial_predicate_implied?(indexes[name][:predicate], terms) }
       return nil if serving.empty?
       terms.each do |term|
         next unless term.kind == :binary && term.value == 'or'
@@ -201,6 +206,8 @@ module JedNative
       left, right = term.args
       left, right = right, left if operator == '=' && same_key_expression?(key, right)
       return nil unless same_key_expression?(key, left) && scan_constant?(right)
+      # The element overload `range @> e` stays a full scan (gist.md §5).
+      return nil if kind == 'gist' && operator == '@>' && Types::RANGES.key?(key.type) && !Types::RANGES.key?(right.type) && !%w[unknown text null].include?(right.type)
       [operator, right]
     end
 

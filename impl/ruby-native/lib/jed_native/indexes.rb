@@ -33,7 +33,9 @@ module JedNative
     end
 
     GIN_ELEMENT_TYPES = %w[i16 i32 i64 boolean uuid date timestamp timestamptz f32 f64 interval text bytea decimal].freeze
-    GIST_SCALAR_TYPES = %w[i16 i32 i64 boolean uuid date timestamp timestamptz].freeze
+    # Every class with a constant key width has the scalar `=` opclass
+    # (gist.md §6): the floats and interval key as equality keys.
+    GIST_SCALAR_TYPES = %w[i16 i32 i64 boolean uuid date timestamp timestamptz f32 f64 interval].freeze
 
     def create_index(statement)
       method = statement[:method] || 'btree'
@@ -52,12 +54,10 @@ module JedNative
         end
       end
       raise Error.new('0A000', "#{method} does not support unique indexes") if statement[:unique]
-      if method == 'gin'
-        raise Error.new('54011', 'an index may contain at most 32 keys') if elements.length > 32
-      elsif elements.length != 1
-        raise Error.new('0A000', 'standalone GiST requires one column and a persistent table')
-      end
-      raise Error.new('0A000', "partial #{method} indexes are not supported") if statement[:where]
+      # Multi-column GIN (gin.md §4.4) and GiST (gist.md §5.2) take up to 32 keys.
+      raise Error.new('54011', 'an index may contain at most 32 keys') if elements.length > 32
+      # A partial GiST index serves reads its WHERE implies (gist.md §5.1).
+      raise Error.new('0A000', "partial #{method} indexes are not supported") if statement[:where] && method == 'gin'
       if statement[:database] && !%w[main temp].include?(statement[:database])
         raise Error.new('0A000', "#{method} indexes on attached databases are not supported")
       end
@@ -366,7 +366,7 @@ module JedNative
         raise Error.new('42704', "#{type} has no GIN operator class") unless type.end_with?('[]')
         raise Error.new('0A000', "#{type} has no supported GIN element class") unless GIN_ELEMENT_TYPES.include?(type[0...-2])
       elsif !Types::RANGES.key?(type) && !GIST_SCALAR_TYPES.include?(type)
-        deferred = %w[text bytea decimal interval].include?(type)
+        deferred = %w[text bytea decimal].include?(type)
         raise Error.new(deferred ? '0A000' : '42704', "#{type} has no supported GiST operator class")
       end
     end
