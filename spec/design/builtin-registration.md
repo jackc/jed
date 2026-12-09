@@ -1,6 +1,6 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: proposed (2026-12-09); D3 revised, D4–D6 decided 2026-12-09, the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
+> **Status: proposed (2026-12-09); D3 revised, D4–D7 decided 2026-12-09, the rest awaiting review.** An audit (§1) and a design (§2–§6) for review.
 > Nothing here is built. The contract docs describe what the cores do today; §7's steps would
 > change them, each in the same change as its code.
 >
@@ -61,7 +61,7 @@ text result derives no collation, because collation is looked up by catalog *nam
 (`estimator.go:1697`). The other way: an immutable host call folds even when it may raise
 (`fold.go:195`), while a built-in folds only when the catalog says `traps = false` (`fold.go:229`).
 Folding is cost-observable, so registering a built-in as a plain immutable host function would
-change existing costs.
+change existing costs (D7 takes that change on purpose).
 
 **5. Some host registrations are accepted and can never be called.** A host function with a
 built-in's exact signature is documented as dead (`environment.go:149`), but so, undocumented, is
@@ -211,8 +211,9 @@ so.
 2. **Plan-time constant.** A non-volatile call of constant arguments is a plan-time constant
    whatever its origin, so index bounds, GIN and GiST operands and estimator literals see through
    it (fixes `inet_col = $1::cidr`). S.
-3. **One fold rule.** A call folds when it is immutable and declares `traps = false`, for every
-   registrant (§4 D7). S.
+3. **One fold rule.** A call folds when it is immutable, for every registrant, under the fold's
+   existing bounds (§4 D7). `traps` no longer gates folding; it stays the conjunct-order and
+   pushdown fact of item 1. S, with corpus cost and `EXPLAIN` churn.
 4. **Safe to discard** (layout-classes §4), read by `discardSafe`, admitting the declaring
    function to the columnar lanes. The hand-written `volatileScalarFuncs` list becomes the
    volatility field. S–M.
@@ -365,9 +366,23 @@ marked; D4 is decided, the rest are not.
   a host may bind (literal typing and plans would differ per environment; PostgreSQL fixes the same
   handful), and keeping the whole `scalarType` enum as the bootstrap core (about a dozen non-role
   types would keep a built-in-only shape for good).
-- **D7. One fold rule.** *Recommended: immutable and `traps = false`.* It changes host folding
-  (an immutable host call that may raise stops folding, a cost-observable change for host
-  functions only) and leaves every built-in's cost unchanged.
+- **D7. One fold rule — decided 2026-12-09: immutable.** A call of constant arguments in the fold
+  domain folds when its registration is `immutable`, built-in or host, under the bounds
+  planner.md §3.7 already applies to host calls: a fresh fold meter of 10000 units, the 1024-byte
+  output bound, and an evaluation that raises left as written so its error surfaces only where
+  execution reaches it. This is today's host rule extended to built-ins. `traps = false` stops
+  gating folding (it gates only the 31 built-in function names folding today) and stays a planner
+  fact for conjunct order and pushdown (§3.3 item 1), so a host never has to declare it, possibly
+  falsely, to be folded. PostgreSQL's `eval_const_expressions` likewise folds every immutable
+  function of constant arguments (it raises at plan time; jed keeps its no-raise rule). The cost:
+  about 117 immutable built-in functions that may trap start folding (`abs`, `floor`, `round`,
+  `exp`, the trigonometric functions, `chr`, `encode`, the array accessors, …), so corpus costs and
+  `EXPLAIN` output move wherever one is called on constants; folding's costs are pins
+  (spec-tiers.md), so they move in all three cores in one step, and no result changes. A constant
+  call that raises spends up to the fold meter's ceiling of planning before it is given up. Rejected:
+  immutable and `traps = false` for every registrant (it couples folding to the reordering fact,
+  inviting a false `traps = false`, and takes folding away from host calls for no safety gain, since
+  a raise is never folded), and keeping two rules.
 - **D8. Comparison and pattern operators.** *Recommended: keep them closed.* Their meaning is the
   type's class or custom key (layout-classes §4), and the planner relies on it. Cross-type
   comparisons (compare.toml `[[comparable]]`) become registrable as declared comparable pairs
@@ -397,8 +412,9 @@ marked; D4 is decided, the rest are not.
 ## 6. Determinism, cost and safety
 
 - **Cost.** Registering a built-in through the public API changes no charge: an engine kernel charges
-  what it charges today, and the cost pins (spec-tiers.md) are untouched. A step that would move a
-  corpus cost is wrong by construction (D7, D9).
+  what it charges today. The one deliberate cost change is D7's fold rule, a pin change made in all
+  three cores in §7 step 1; any other step that would move a corpus cost is wrong by construction
+  (D9).
 - **Determinism.** Registration order is fixed by `registerBuiltins` and by the host's call order;
   resolution reads no map iteration order (CLAUDE.md §8). `registerBuiltins` is generated from
   shared data, so every core registers the same entries in the same order.
@@ -416,7 +432,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    function component, the FROM-only names, plan-time constants, collation by result type, the
    `EXPLAIN` label. No new API beyond the label.
 1. **Declared properties** (§3.3 items 1, 3–6; §3.5 item 1), with D2 and D7. The built-ins' values
-   come from the catalog fields they already have.
+   come from the catalog fields they already have. D7 changes planner.md §3.7's admitted kinds to
+   every immutable call and re-pins the corpus costs and `EXPLAIN` output that folding moves, the
+   one step here that changes corpus costs.
 2. **Kernel context, NULL handling and the engine-kernel catalog** (§3.2 items 1–2 and 5; §3.1
    item 3), with D3 and D4. The first named kernels are the ones a host type of an existing layout
    class can reuse (the integer arithmetic, the text functions).
