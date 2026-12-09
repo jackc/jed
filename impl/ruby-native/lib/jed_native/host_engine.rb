@@ -477,9 +477,21 @@ module JedNative
       source_name, source_array = host_cast_types(operand.type)
       source_host = host_type(source_name)
       if !target_host && !source_host
-        return fallback unless (cast = registered_cast(source_name, target_name)) && source_array == target_array
+        cast = registered_cast(source_name, target_name)
+        unless cast && source_array == target_array
+          # A pair of core scalars with no cast in jed's catalog stays 42804 (host-types.md §5.2).
+          if source_array == target_array && source_name != target_name && CATALOG_CAST_SCALARS.include?(source_name) &&
+             CATALOG_CAST_SCALARS.include?(target_name) && !builtin_cast?(source_name, target_name)
+            raise Error.new('42804', "cannot cast type #{operand.type} to #{Types.normalize(node[:type])}")
+          end
+          return fallback
+        end
         return fallback if builtin_cast?(source_name, target_name)
-        return host_cast_expression(cast, operand, target_array ? "#{target_name}[]" : target_name, target_array, node)
+        target = target_array ? "#{target_name}[]" : target_name
+        converted = host_cast_expression(cast, operand, target, target_array, node)
+        return converted unless node[:type_mod]
+        # A modified target: the cast function, then the target's typmod step (§5.2).
+        return Expression.new(kind: :cast, type: Types.normalize(node[:type]), args: [converted], extra: node)
       end
       if target_host && node[:type_mod]
         typmod = host_resolve_typmod(target_host, node[:type_mod])
@@ -518,6 +530,8 @@ module JedNative
 
     def builtin_cast?(source, target) = FunctionCatalog::CAST_MODES.key?([source, target])
 
+    CATALOG_CAST_SCALARS = %w[boolean i16 i32 i64 f32 f64 decimal].freeze
+
     def host_cast_expression(cast, operand, target, array, node)
       Expression.new(kind: :host_cast, type: target, value: cast.function, args: [operand],
                      extra: { array: array, node: node, cast: cast })
@@ -538,6 +552,9 @@ module JedNative
         value = evaluate(expression.args[0], row, group)
         return nil if value.nil?
         if expression.extra[:array]
+          # An element-wise array cast is a cast node (one operator_eval) calling the function per
+          # present element (host-types.md §5.2); an implicit unifying conversion charges only the calls.
+          charge if expression.extra[:node]
           return ArrayValue.new(value.map { |element| element.nil? ? nil : host_cast_call(function, element) },
                                 element_type: expression.type.delete_suffix('[]'), dimensions: value.dimensions, lower_bounds: value.lower_bounds)
         end
