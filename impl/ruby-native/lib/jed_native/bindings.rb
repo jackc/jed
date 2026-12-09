@@ -178,6 +178,11 @@ module JedNative
         end
         return CompositeValue.new(fields.each_with_index.map { |field, i| coerce(value[i], field[:type]) }, type_name: type, field_names: fields.map { |field| field[:name] })
       end
+      if @engine.enum_type(type)
+        # An enum parameter takes a text argument, parsed by enum_in (enum.md §2).
+        raise Error.new('42804', "parameter value is incompatible with #{type}") unless value.is_a?(String) && !value.is_a?(Bytea)
+        return @engine.cast_value(value, type)
+      end
       valid = case type
       when 'i16', 'i32', 'i64'
         # Host integers already have their resolved SQL type. The remaining

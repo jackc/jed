@@ -104,7 +104,7 @@ module JedNative
   # an executing session. Catalog containers are private, immutable row versions
   # and the file pager are shared. Readers retain their old roots until unpin.
   module SharedDatabase
-    CATALOGS = %i[@tables @views @types @sequences].freeze
+    CATALOGS = %i[@tables @views @types @sequences @enums @domains].freeze
     STORAGE = %i[@storage @persisted_snapshot @storage_limits @native_page_size @storage_collations @default_collation].freeze
 
     def initialize(**options)
@@ -229,7 +229,7 @@ module JedNative
             previous = destination.instance_variable_get(name) || {}
             temporary = previous.select { |_, value| value.is_a?(Hash) && value[:temporary] }
             shared = @engine.instance_variable_get(name)
-            copy = name == :@types ? shared.dup : shared.transform_values(&:dup)
+            copy = %i[@types @enums @domains].include?(name) ? (shared || {}).dup : shared.transform_values(&:dup)
             destination.instance_variable_set(name, copy.merge(temporary))
           end
           attachments = @engine.instance_variable_get(:@attachments).transform_values(&:dup)
@@ -283,7 +283,7 @@ module JedNative
         CATALOGS.each do |name|
           values = child.engine.instance_variable_get(name)
           values = values.reject { |_, value| value.is_a?(Hash) && value[:temporary] }
-          @engine.instance_variable_set(name, name == :@types ? values.dup : values.transform_values(&:dup))
+          @engine.instance_variable_set(name, %i[@types @enums @domains].include?(name) ? values.dup : values.transform_values(&:dup))
         end
         STORAGE.each { |name| @engine.instance_variable_set(name, child.engine.instance_variable_get(name)) }
         @engine.instance_variable_set(:@memory_domains, child.engine.instance_variable_get(:@memory_domains).reject { |name, _| name == 'temp' })

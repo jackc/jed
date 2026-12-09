@@ -619,9 +619,9 @@ module JedNative
       sequences, types = [], []
       add_type = lambda do |type|
         base = Types.base(type).delete_suffix('[]')
-        if @types.key?(base) && !types.include?(base)
+        if (@types.key?(base) || user_type_name?(base)) && !types.include?(base)
           types << base
-          @types[base].each { |field| add_type.call(field[:type]) }
+          (@types[base] || []).each { |field| add_type.call(field[:type]) }
         end
       end
       schema.each { |column| add_type.call(column[:type]) }

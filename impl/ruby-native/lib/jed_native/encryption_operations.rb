@@ -114,7 +114,7 @@ module JedNative
     def rekey_file(target)
       writer = @codec.reader(crypto: target)
       state = rebuilt_snapshot
-      writer.instance_variable_set(:@ctypes, state.fetch(:types, []).to_h { |type| [type[:name], type[:fields]] })
+      writer.set_types(state.fetch(:types, []))
       image = begin
         writer.build_pages(state[:types] || [], state[:sequences] || [], state[:tables], @page_size,
                            state[:collations] || [], views: state[:views] || [], txid: @meta[:txid] + 1)

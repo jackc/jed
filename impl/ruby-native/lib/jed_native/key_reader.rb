@@ -35,6 +35,11 @@ module JedNative
           offset = skip_key_body(field[:type], bytes, offset, nil, inverted) if tag.zero?
         end
         finish = offset
+      elsif enum_labels(type)
+        # enum-sortkey-terminated (encoding.md §2.17): key bytes 01..FF, then 0x00.
+        finish = offset
+        finish += 1 until byte.call(finish).zero?
+        finish += 1
       elsif type == 'decimal'
         tag = byte.call(offset)
         finish = offset + 1

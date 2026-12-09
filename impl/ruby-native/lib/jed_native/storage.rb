@@ -407,7 +407,7 @@ module JedNative
     def published_snapshot(snapshot, plan, image)
       reader = @codec.reader
       reader.instance_variable_set(:@remap, plan.remap)
-      reader.instance_variable_set(:@ctypes, snapshot.fetch(:types, []).to_h { |type| [type[:name], type[:fields]] })
+      reader.set_types(snapshot.fetch(:types, []))
       pool = LeafPool.new(reader, image, @page_size, image.cache_pages)
       previous = @snapshot.fetch(:tables, []).to_h { |table| [table[:name], table] }
       physical = snapshot.fetch(:tables, []).to_h { |table| [table[:name], table[:physical_tree]] }

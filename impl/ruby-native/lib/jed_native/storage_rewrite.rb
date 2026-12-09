@@ -21,7 +21,7 @@ module JedNative
         @sink.call(2, block)
         @sink.call(3, block)
       end
-      @codec.instance_variable_set(:@ctypes, snapshot.fetch(:types, []).to_h { |type| [type[:name], type[:fields]] })
+      @codec.set_types(snapshot.fetch(:types, []))
       tables = snapshot.fetch(:tables, []).sort_by { |table| table[:name].b }
       data_roots = []
       index_roots = []

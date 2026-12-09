@@ -46,7 +46,7 @@ module JedNative
       @capacity = codec.payload_capacity(page_size)
       @body, @assignments, @live = {}, [], 0
       catalog ||= previous && previous[:catalog_tree] ? { tree: previous[:catalog_tree], entries: previous[:catalog_entries] } : nil
-      @codec.instance_variable_set(:@ctypes, snapshot.fetch(:types, []).to_h { |type| [type[:name], type[:fields]] })
+      @codec.set_types(snapshot.fetch(:types, []))
       types = snapshot.fetch(:types, []).sort_by { |type| type[:name].b }
       sequences = snapshot.fetch(:sequences, []).sort_by { |sequence| sequence[:name].b }
       collations = snapshot.fetch(:collations, []).sort_by { |collation| collation[:name].b }

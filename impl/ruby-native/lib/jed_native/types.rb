@@ -544,6 +544,7 @@ module JedNative
       when Decimal then 'decimal'
       when Bytea then 'bytea'
       when UUID then 'uuid'
+      when EnumValue then value.type_name
       when String then 'text'
       when DateValue then 'date'
       when TimestampValue then value.zoned ? 'timestamptz' : 'timestamp'
@@ -958,6 +959,7 @@ module JedNative
         return {lower: storage_value(value.element_type, value.lower, composites), upper: storage_value(value.element_type, value.upper, composites), lower_inc: value.lower_inc, upper_inc: value.upper_inc}
       end
       if (fields = composites[type])
+        return value.to_s if fields.is_a?(EnumType)
         return fields.each_with_index.map { |field, index| storage_value(field[:type], value[index], composites) }
       end
       case base(type)
@@ -992,6 +994,7 @@ module JedNative
         return RangeValue.new(from_storage_value(RANGES[type], value[:lower], composites), from_storage_value(RANGES[type], value[:upper], composites), (value[:lower_inc] ? '[' : '(') + (value[:upper_inc] ? ']' : ')'), element_type: RANGES[type])
       end
       if (fields = composites[type])
+        return fields.value(value) || raise(Error.new('XX001', "a stored value names no label of enum #{type}")) if fields.is_a?(EnumType)
         return CompositeValue.new(fields.each_with_index.map { |field, index| from_storage_value(field[:type], value[index], composites) }, type_name: type, field_names: fields.map { |field| field[:name] })
       end
       case base(type)

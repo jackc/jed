@@ -394,6 +394,9 @@ module JedNative
         return encode_composite_key(cfields, v)
       end
 
+      # enum-sortkey-terminated (encoding.md §2.17): the label's sort key, then 0x00.
+      return enum_sort_key(type, v) + "\x00".b if enum_labels(type)
+
       return collated_sort_key(collation, v) if collation && type == "text"
 
       case type
@@ -556,6 +559,12 @@ module JedNative
       if (fields = composite_fields(type))
         # A composite value (spec/design/composite.md §4): present tag, then the recursive body.
         return "\x00".b + encode_composite_body(fields, v)
+      end
+
+      if enum_labels(type)
+        # An enum value (v57, enum.md §4): present tag, sort_key_len u8, the label's sort key.
+        key = enum_sort_key(type, v)
+        return "\x00".b + [key.bytesize].pack("C") + key
       end
 
       case type
@@ -748,7 +757,9 @@ module JedNative
     # An array column's ELEMENT-TYPE descriptor (spec/design/array.md §3): the element's type code,
     # then (for a composite element) its name. v1 elements are scalars. Mutates `out`.
     def push_array_element_type(out, elem_type, m = {})
-      if composite_fields(elem_type)
+      if enum_labels(elem_type)
+        out << [21].pack("C") << length16(elem_type) << elem_type.b # an enum element (v57)
+      elsif composite_fields(elem_type)
         out << [14].pack("C") << length16(elem_type) << elem_type.b
       else
         out << scalar_ref(elem_type, m)
@@ -760,7 +771,7 @@ module JedNative
     def read_array_element_type(buf, pos)
       cb, pos = take(buf, pos, 1)
       code = cb.getbyte(0)
-      if code == 14
+      if code == 14 || code == 21
         name, pos = take_str(buf, pos)
         [name, TypeDirectory::NO_TYPMOD, pos]
       elsif code == TYPE_REF_SCALAR
@@ -862,11 +873,16 @@ module JedNative
       out << u16(table[:columns].size)
       table[:columns].each do |c|
         out << length16(c[:name]) << c[:name].b
+        if c[:domain]
+          out << domain_column_bytes(c) # a domain column (v58, domain.md §7)
+          next
+        end
         # A composite column (v9): type_code 14, flags, then the type NAME in the typmod slot
         # (spec/design/composite.md §3). A composite DEFAULT is always an expression default (v44, flags
         # bit3): its expr-text follows the type name. Bit2 (a constant default) is never set.
-        if composite_fields(c[:type])
-          out << [14].pack("C")
+        # An enum column (v57) takes the composite column's layout with type_code 21 (enum.md §4).
+        if composite_fields(c[:type]) || enum_labels(c[:type])
+          out << [enum_labels(c[:type]) ? 21 : 14].pack("C")
           cflags = c[:not_null] ? 0b10 : 0
           gtext = generated_text(c)
           cflags |= 0b1000 if c[:default_expr] || gtext
@@ -1135,7 +1151,15 @@ module JedNative
 
     def catalog_entry_records(types, sequences, collations, tables, root_data, index_roots, views)
       recs = [[DATABASE_KEY, "".b]]
-      types.each { |ct| recs << [cat_key(CAT_TYPE, ct[:name]), strip_entry_name(composite_type_entry_bytes(ct))] }
+      types.each do |ct|
+        recs << if ct[:labels]
+                  [cat_key(CAT_ENUM, ct[:name]), enum_type_entry_body(ct)]
+                elsif ct[:domain]
+                  [cat_key(CAT_DOMAIN, ct[:name]), domain_entry_body(ct)]
+                else
+                  [cat_key(CAT_TYPE, ct[:name]), strip_entry_name(composite_type_entry_bytes(ct))]
+                end
+      end
       sequences.each { |sq| recs << [cat_key(CAT_SEQUENCE, sq[:name]), strip_entry_name(sequence_entry_bytes(sq))] }
       collations.each do |c|
         e = collation_entry_bytes(c) # flags, then the name
@@ -1282,6 +1306,15 @@ module JedNative
       out << u16(ct[:fields].size)
       ct[:fields].each do |f|
         out << length16(f[:name]) << f[:name].b
+        if f[:domain]
+          # A domain-typed field (v58): code 22 + name (15 first for an array of a domain), then the
+          # flags; the domain carries any typmod.
+          out << [15].pack("C") if f[:domain].end_with?("[]")
+          dn = f[:domain].delete_suffix("[]")
+          out << [22].pack("C") << length16(dn) << dn.b
+          out << [f[:not_null] ? 1 : 0].pack("C")
+          next
+        end
         if (elem = array_elem(f[:type]))
           # An array-typed field (spec/design/array.md §12): type_code 15 + the inline element-type
           # descriptor (§3), before the flags byte — mirroring where a nested-composite name sits.
@@ -1293,6 +1326,8 @@ module JedNative
           out << [17].pack("C") << scalar_ref(relem)
         elsif TypeDirectory.preloaded?(f[:type])
           out << scalar_ref(f[:type], f) # the field's reference carries its typmod (v74)
+        elsif enum_labels(f[:type])
+          out << [21].pack("C") << length16(f[:type]) << f[:type].b # an enum field (v57), by name
         else
           out << [14].pack("C") << length16(f[:type]) << f[:type].b # nested composite, by name
         end
@@ -2969,7 +3004,7 @@ module JedNative
       cap = payload_capacity(ps)
       @gist_page_size = ps
       # Composite types in scope for the recursive value codec, keyed by lowercased name (§4).
-      @ctypes = types.to_h { |t| [t[:name], t[:fields]] }
+      set_types(types)
       sorted = tables.sort_by { |t| t[:name] }
       sorted_types = types.sort_by { |t| t[:name] }
       sorted_seqs = sequences.sort_by { |s| s[:name] }
@@ -3302,9 +3337,15 @@ module JedNative
         precision = nil
         scale = nil
         elem_tm = nil
-        if code == 14
+        domain = nil
+        if code == 14 || code == 21 || code == 22 # a nested composite (v9), enum (v57), or domain (v58)
           tname, pos = take_str(buf, pos)
           type = tname
+          domain = tname if code == 22
+        elsif code == 15 && buf.getbyte(pos) == 22
+          type, pos = take_str(buf, pos + 1)
+          type = "#{type}[]"
+          domain = type
         elsif code == TYPE_REF_SCALAR
           # A preloaded field (v74): its reference carries its typmod.
           type, elem_tm, _slot, pos = read_type_ref(buf, pos)
@@ -3327,7 +3368,7 @@ module JedNative
         varchar_len = tm = nil
         precision, scale, varchar_len, tm = elem_tm.values_at(:precision, :scale, :varchar_len, :temporal) if elem_tm
         fields << { name: fname, type: type, not_null: not_null, precision: precision, scale: scale,
-                    varchar_len: varchar_len, temporal: tm }
+                    varchar_len: varchar_len, temporal: tm }.merge(domain ? { domain: domain } : {})
       end
       [{ name: name, fields: fields }, pos]
     end
@@ -3346,10 +3387,28 @@ module JedNative
       col_count.unpack1("n").times do
         cname, pos = take_str(buf, pos)
         tc, pos = take(buf, pos, 1)
+        if tc.getbyte(0) == 22
+          # A domain column (v58): flags, the domain's name, the expression text, the collation.
+          df, pos = take(buf, pos, 1)
+          f = df.getbyte(0)
+          raise "invalid domain column flags" if (f & ~0b1100_1010 & 0xff) != 0
+
+          check_container_generated_flags(f)
+          dname, pos = take_str(buf, pos)
+          text = nil
+          text, pos = take_str(buf, pos) if (f & 0b1000) != 0
+          dcoll = nil
+          dcoll, pos = take_str(buf, pos) if (f & 0b100_0000) != 0
+          columns << { name: cname, type: dname, pk: false, not_null: (f & 0b10) != 0,
+                       precision: nil, scale: nil, varchar_len: nil, default: :none,
+                       default_expr: text, identity: nil, collation: dcoll, temporal: nil,
+                       generated: (f & 0b1000_0000) != 0, domain: dname }
+          next
+        end
         # A composite column (v9, type_code 14): flags, then the type NAME in the typmod slot
         # (spec/design/composite.md §3), then (v44, flags bit3) the expression DEFAULT's text. Only
         # bit1 (not_null) and bit3 (default_is_expr) may be set.
-        if tc.getbyte(0) == 14
+        if tc.getbyte(0) == 14 || tc.getbyte(0) == 21
           cflags, pos = take(buf, pos, 1)
           cf = cflags.getbyte(0)
           raise "reserved flag bit0 set (retired primary_key bit — v5)" if (cf & 0b01) != 0
@@ -3380,13 +3439,19 @@ module JedNative
           check_container_generated_flags(af)
           raise "default_is_expr set on an array column" if (af & 0b1000) != 0 && (af & 0b1000_0000).zero?
 
-          elem_type, etm, pos = read_array_element_type(buf, pos)
+          elem_domain = buf.getbyte(pos) == 22
+          if elem_domain
+            elem_type, pos = take_str(buf, pos + 1)
+            etm = TypeDirectory::NO_TYPMOD
+          else
+            elem_type, etm, pos = read_array_element_type(buf, pos)
+          end
           agenerated = nil
           agenerated, pos = take_str(buf, pos) if (af & 0b1000_0000) != 0
           # bit6 has_collation (v36): a text[] column's collation name follows the element descriptor.
           collation = nil
           if (af & 0b100_0000) != 0
-            raise "has_collation set on a non-text array column (v36)" unless elem_type == "text"
+            raise "has_collation set on a non-text array column (v36)" unless elem_type == "text" || elem_domain
 
             cl, pos = take(buf, pos, 2)
             cb, pos = take(buf, pos, cl.unpack1("n"))
@@ -3395,7 +3460,7 @@ module JedNative
           columns << { name: cname, type: "#{elem_type}[]", pk: false, not_null: (af & 0b10) != 0,
                        precision: etm[:precision], scale: etm[:scale], varchar_len: etm[:varchar_len], default: :none,
                        default_expr: agenerated, identity: nil, collation: collation, temporal: etm[:temporal],
-                       generated: !agenerated.nil? }.merge((af & 0b1) != 0 ? { virtual: true } : {})
+                       generated: !agenerated.nil? }.merge((af & 0b1) != 0 ? { virtual: true } : {}).merge(elem_domain ? { domain: "#{elem_type}[]" } : {})
           next
         end
         # A range column (v15, type_code 17): flags, then the element-type descriptor — one scalar code
@@ -3742,6 +3807,14 @@ module JedNative
       if (fields = composite_fields(type))
         # A composite value body (inverse of encode_composite_body): bitmap, then each present field.
         return decode_composite_body(fields, buf, pos)
+      end
+
+      if (labels = enum_labels(type))
+        # An enum value body (v57): sort_key_len u8, the sort key — a key no label has is corrupt.
+        kl, pos = take(buf, pos, 1)
+        key, pos = take(buf, pos, kl.getbyte(0))
+        pair = labels.find { |_, k| k == key } or raise "a stored value names no label of enum #{type}"
+        return [pair[0], pos]
       end
 
       case type
@@ -4459,6 +4532,8 @@ module JedNative
       # Composite types in scope for the recursive value codec; populated as the (types-first) catalog
       # is read, so every composite a table row references is registered before its rows are decoded.
       @ctypes = {}
+      @etypes = {}
+      @dtypes = {}
       catalog_pool = LeafPool.new(self, image, ps, CATALOG_POOL_LEAVES, private_cache: true)
       catalog = load_catalog_tree(catalog_pool, meta[:root_page])
       decoded = decode_catalog(catalog[:entries])
@@ -4641,6 +4716,19 @@ module JedNative
           v, pos = decode_view_entry(buf, 0)
           whole.call("view", buf, pos)
           views << v
+        when CAT_ENUM
+          et, pos = decode_enum_type_entry(name, body, 0)
+          whole.call("enum type", body, pos)
+          raise "type #{et[:name]} is both a composite and an enum type" if @ctypes.key?(et[:name])
+
+          types << et
+          (@etypes ||= {})[et[:name]] = et[:labels]
+        when CAT_DOMAIN
+          dt, pos = decode_domain_entry(name, body, 0)
+          whole.call("domain", body, pos)
+          raise "type #{dt[:name]} is both a domain and another type" if @ctypes.key?(dt[:name]) || enum_labels(dt[:name])
+
+          types << dt
         when CAT_TYPEDIR
           nil # read first
         else
@@ -4650,6 +4738,7 @@ module JedNative
       raise "the catalog has no database entry" unless database
 
       check_type_directory!(slots)
+      erase_decoded_domains(types, tables)
       # Every table definition has exactly one state entry, and the reverse.
       unless tables.map { |t| t[:name].b }.sort == states.keys.sort
         raise "table definitions and table state entries do not pair"
@@ -4721,10 +4810,10 @@ module JedNative
       raise "duplicate table name" unless by_name.size == tables.size
       raise "duplicate composite type name" unless types.map { |type| type[:name] }.uniq.size == types.size
 
-      fields = types.flat_map { |type| type[:fields] } + tables.flat_map { |table| table[:columns] }
+      fields = types.flat_map { |type| type[:fields] || [] } + tables.flat_map { |table| table[:columns] }
       fields.each do |field|
         type = array_elem(field[:type]) || field[:type]
-        raise "missing composite type #{type}" unless TypeDirectory.preloaded?(type) || range_elem(type) || @ctypes.key?(type)
+        raise "missing composite type #{type}" unless TypeDirectory.preloaded?(type) || range_elem(type) || @ctypes.key?(type) || enum_labels(type)
       end
       tables.each do |table|
         width = table[:columns].length
@@ -4786,3 +4875,4 @@ module JedNative
 end
 
 require_relative "checksum_kernels"
+require_relative "user_type_codec"

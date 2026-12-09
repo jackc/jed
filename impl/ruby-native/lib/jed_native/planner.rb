@@ -100,7 +100,7 @@ module JedNative
     private
 
     def statistics_value(type, value)
-      Types.storage_value(type, value, @types)
+      Types.storage_value(type, value, storage_type_registry)
     end
 
     def storage_record_plan(table, key, row, codec, capacity, meter: false)

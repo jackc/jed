@@ -233,7 +233,7 @@ module JedNative
         add('catalog_page_corrupt', page: current, detail: error.message)
         return nil
       end
-      catalog[:types].each { |ct| ctypes[ct[:name]] = ct[:fields] }
+      @codec.set_types(catalog[:types])
       { types: catalog[:types], sequences: catalog[:sequences], collations: catalog[:collations], tables: catalog[:tables] }
     end
 

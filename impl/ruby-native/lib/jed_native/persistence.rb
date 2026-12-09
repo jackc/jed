@@ -157,7 +157,7 @@ module JedNative
 
     def adopt_storage_pages(storage, domain)
       catalog = storage.load[:tables].to_h { |entry| [entry[:name], entry] }
-      catalog_types = @types
+      catalog_types = storage_type_registry
       @tables.transform_values! do |table|
         next table if table[:temporary] || table[:database] != domain
         entry = catalog.fetch(table[:local_name] || table[:name])
@@ -398,11 +398,11 @@ module JedNative
     end
 
     def storage_value(type, value)
-      Types.storage_value(type, value, @types)
+      Types.storage_value(type, value, storage_type_registry)
     end
 
     def from_storage_value(type, value)
-      Types.from_storage_value(type, value, @types)
+      Types.from_storage_value(type, value, storage_type_registry)
     end
 
     def import_storage(state)
@@ -455,7 +455,7 @@ module JedNative
           constraints << { kind: :unique, name: index[:name], columns: index[:columns] }
         end
         rows = if stored[:rows].is_a?(PagedRows)
-          catalog_types = @types
+          catalog_types = storage_type_registry
           stored[:rows].converted { |type, value| Types.from_storage_value(type, value, catalog_types) }
         else
           stored[:rows].map { |row| row.each_with_index.map { |value, i| from_storage_value(columns[i][:type], value) } }
