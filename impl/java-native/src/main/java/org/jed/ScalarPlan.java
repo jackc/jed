@@ -1099,8 +1099,9 @@ final class ScalarPlan implements QueryPlan {
             return new Expression(type, meter -> {
                 List<Expression> conditions1 = finalConditions, results1 = finalResults; Expression otherwise1 = finalOtherwise;
                 meter.operation();
-                SqlValue subject = input == null ? null : input.run(meter);
                 for (int i = 0; i < conditions1.size(); i++) {
+                    // A simple CASE desugars each branch to operand = value: the operand runs once per tested branch (cost.md).
+                    SqlValue subject = input == null ? null : input.run(meter);
                     SqlValue condition = conditions1.get(i).run(meter);
                     if (input != null) { meter.operation(); if (input.type == SqlType.F32 && conditions1.get(i).type == SqlType.F64) meter.operation(); }
                     boolean matches = input == null ? !condition.isNull() && condition.asBoolean() : !condition.isNull() && !subject.isNull() && compare(subject, condition, meter) == 0;
