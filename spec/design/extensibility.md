@@ -332,6 +332,8 @@ must carry:
   without one is `42725`, and the argument adopts the selected slot's declared type. The built-in
   overloads are tried first, so a host overload never changes how a call that has a built-in
   candidate resolves.
+- **Call notation** (§4.2.7): parameter names, constant defaults for trailing parameters and a
+  `VARIADIC` last parameter, matched by PostgreSQL's rules.
 - **A name a dedicated resolver owns** (`lower`, `upper`, `mod`, `date_trunc`, `timezone`, the
   jsonpath and JSON-image functions — every built-in scalar name whose call a hand-written resolver
   types rather than the catalog's rows) takes host overloads like any name. The resolver runs first,
@@ -1113,11 +1115,100 @@ returning 40000 is `22003`).
 
 **Not yet:** a generic function cannot back an index or `CHECK` (`0A000`): a persisted dependency
 records the function's exact signature by type codes (format v31), which a generic slot has none of.
-A `DEFAULT` or view, resolved again by name, may call one. Named parameters, defaults, `VARIADIC`,
-adapting a bare literal into a container slot (`'{a,b}'` as `text[]`), typed kernels and prepare
-hooks are steps 3b and 3c. Exercised by the `layouts` extension's generic functions
+A `DEFAULT` or view, resolved again by name, may call one. Named parameters, defaults, `VARIADIC`
+and a bare literal adapting into a container slot are §4.2.7 (step 3b); typed kernels and prepare
+hooks are step 3c. Exercised by the `layouts` extension's generic functions
 (`types/host_signature_jed.test`; the built-ins they mirror, oracle-checked, in
 `types/host_signature_builtin.test`).
+
+### 4.2.7 Call notation — named parameters, defaults, `VARIADIC` ([builtin-registration.md](builtin-registration.md) §3.1 items 4–5; step 3b, built in the Go core 2026-12-09, Rust and TypeScript following)
+
+A host function may declare PostgreSQL's call notation, as jed's own `make_interval` (names and
+defaults, [functions.md §11](functions.md)), `jsonb_set` (a text default) and `num_nulls` / `concat`
+(`VARIADIC`, [array-functions.md §12](array-functions.md)) have it:
+
+- **Parameter names** (Go `WithParamNames("a", "b")`), one per parameter, an empty name leaving its
+  parameter positional-only. A call may pass arguments by name, `f(b => 2, a => 1)`, or mix the two,
+  positional ones first. A name is matched byte-exactly against the call's case-folded identifier.
+- **Defaults** (Go `WithDefaults(v1, v2)`): constants for the *last* parameters, so PostgreSQL's
+  "input parameters after one with a default value must also have defaults" holds by construction.
+  A default is a `Value` of its parameter's type (a NULL `Value` is that type's NULL); an omitted
+  trailing positional argument, or an omitted named one, takes it. PostgreSQL allows an expression;
+  a constant is the honest form for a host registration, which is code, not SQL: the host computes
+  any expression once, and nothing in a default is evaluated per call or depends on the session. A
+  family or polymorphic parameter takes no default, since only a call decides its type.
+- **`VARIADIC`** (Go `WithVariadic()`): the last parameter is an array slot (`T[]`, `anyarray`,
+  `anycompatiblearray`). A call either spreads one or more trailing arguments, each matched against
+  the element slot (`T`, `anyelement`, `anycompatible`), which the engine collects into one array of
+  their bound element type, or passes an array with the `VARIADIC` keyword before its last argument.
+  A variadic parameter may have a default (an array), which a call omitting it takes. `VARIADIC
+  "any"` (a spread passed unconverted, each argument of its own type) is not offered: a kernel could
+  not tell an `i16` from an `i64` or a spread from a `VARIADIC` array without the argument types
+  step 3c's typed kernels give it, so it waits for them.
+
+**Registration** (`RegisterFunction`) rejects what PostgreSQL's `CREATE FUNCTION` rejects, as
+**`42P13`**: a name count other than the parameter count, a name used twice (*parameter name "a"
+used more than once*), more defaults than parameters, a `VARIADIC` parameter that is no array
+(*VARIADIC parameter must be an array*) or a variadic function with no parameter. A default that is
+no value of its parameter's type is **`42804`** (an integer out of its width `22003`), and a default
+for a family or polymorphic parameter **`0A000`**. `VARIADIC` is no part of a signature's identity:
+`f(i64[])` and `f(VARIADIC i64[])` are one signature (`42723`), as in PostgreSQL. Names and defaults
+do not change identity either, so `f(i64)` and `f(i64, i64 DEFAULT 1)` may both be registered.
+
+**Matching** is PostgreSQL's `FuncnameGetCandidates`. Each function of the call's name becomes a
+**call form** for the call — its slots in the call's argument order — or is no candidate:
+
+- **Positional**, without the keyword: a function takes its parameter count; fewer, down to its
+  defaults (the form covers the given ones); or, when variadic, its parameter count or more, the
+  trailing arguments spreading into copies of the element slot.
+- **The `VARIADIC` keyword**: only a variadic function of exactly the call's argument count, its last
+  argument matched against the array slot itself. On a name with no variadic function, built-in or
+  host, the keyword is `42883` — jed's rule for its built-ins (array-functions.md §12), where
+  PostgreSQL ignores the keyword on a non-variadic function.
+- **Named notation**: a function with parameter names and no `VARIADIC` (PostgreSQL skips a
+  variadic function for a named call without the keyword, and jed's grammar does not combine the
+  keyword with a name); each named argument must name a parameter no positional argument filled, and
+  every parameter left unfilled must have a default. A positional argument after a named one, or one
+  name twice, is **`42601`** before any matching, as PostgreSQL's parser raises it. A call no form
+  takes is **`42883`**, with jed's named-notation message *function f has no parameter named "x"*
+  when no function of the name has the parameter. A built-in catalog row has no parameter names (the
+  built-ins that have them, `make_*` and `jsonb_set`, are dedicated resolvers), so a named call on a
+  name whose host functions have none is the same `42883` as before.
+
+Two forms with the same call-order slots are one **ambiguous** form — `f(i64)` and
+`f(i64, i64 DEFAULT 1)` called `f(1)`, or `f(a i64, b text)` and `f(b text, a i64)` called by name —
+and selecting it is **`42725`**; a form passing the arguments as declared masks a variadic spread of
+the same slots (`f(i64)` beside `f(VARIADIC i64[])`: `f(i32_col)` is `f(i64)`'s), PostgreSQL's
+preference. The forms are then scored exactly as §4.2's and §4.2.6's host functions are — step 2's
+exact match over a concrete form's slots, the coercion pass with the built-in rows and D1's
+built-in-first tie, the bare-string-literal retry — so a defaulted or variadic host function is
+weighed against the built-ins as any other host function is, and a dedicated resolver's name reaches
+the host forms once its resolver declines the call (`make_interval(label => 'x')` reaches a host
+`make_interval(label text)`). A spread or reordered form is generic for matching (never step 2's
+exact match), a named or defaulted form of a concrete function stays concrete.
+
+**The kernel** receives its parameters in declared order: each given argument converted to its
+slot's type as any argument is, an omitted parameter's default, and the spread arguments as one
+array, whose elements convert to the bound element type inside the constructor as arguments
+convert inside a call (an integer to `decimal`, an `f32` to `f64`, charging nothing). A NULL among
+the spread arguments is an element; the array is never NULL, so a strict function is called. The
+call node is the declared-order call: `EXPLAIN` prints the defaults as constants and the spread as
+its `ARRAY[…]` constructor. **Cost**: a default is a constant argument, and named notation charges
+nothing, so a call costs what the same call written positionally in full costs; a spread costs what
+the same call with `VARIADIC ARRAY[…]` costs — the constructor's `operator_eval` and its output
+charge (cost.md §8.1). A defaulted or named call of a concrete function backs an index or `CHECK`
+as the function does (its recorded dependency is the function's own signature); a variadic function
+is generic (§4.2.6) and does not.
+
+**Literals into container slots** (builtin-registration.md §3.1 item 5). A bare string literal no
+candidate takes as `text` is read, in the bare-string-literal retry, by an array or range slot's
+input, as PostgreSQL coerces an unknown literal to its slot's type and as jed's own `jsonb_set`
+reads its `text[]` path: `arr_total('{1,2,3}')` over `arr_total(i64[])`, `span_len('[1,5)')` over
+`span_len(int8range)`, `total(VARIADIC '{4,5}')`. Malformed input is the type's input error
+(`22P02`). A literal in a polymorphic container slot (`anyarray`, `anyrange`) stays undetermined
+(`42804`), as in PostgreSQL. A jsonpath literal compiled once at resolve is a prepare hook (step 3c).
+
+Exercised by the `layouts` extension's call-notation functions (`types/host_call_notation_jed.test`).
 
 ### 4.3 Host-defined core (scalar) types — reasonable; climb the §3 ladder, the host picks how high
 

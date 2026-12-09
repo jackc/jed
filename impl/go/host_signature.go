@@ -479,14 +479,15 @@ func bindGeneric(reg *hostRegistry, fn *hostFuncEntry, args []callArg, retry boo
 }
 
 // literalFits reports whether a bare string literal may be read as a value of a non-polymorphic slot
-// in the literal retry (functions.md §9.1): a host type's input, or a family literalAdapts admits; a
-// container slot does not adapt a literal yet (builtin-registration.md §3.1 item 5).
+// in the literal retry (functions.md §9.1): a host type's input, a family literalAdapts admits, or an
+// array or range slot's input — '{a,b}' into text[], '[1,5)' into int8range, as PostgreSQL coerces an
+// unknown literal to its slot's type (builtin-registration.md §3.1 item 5).
 func literalFits(sl hostSlot) bool {
 	switch {
 	case sl.kind == slotFamily:
 		return literalAdapts(sl.family)
 	case sl.ctype != nil:
-		return false
+		return true
 	case sl.sig.isHost():
 		return true
 	}

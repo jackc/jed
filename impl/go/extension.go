@@ -226,6 +226,11 @@ type HostFunction struct {
 	// declared records which facts a With method set (declVolatility, …), so a function naming an
 	// engine kernel takes the kernel's value for the rest.
 	declared uint8
+	// paramNames, defaults and variadic are the call notation (builtin-registration.md §3.1 item 4,
+	// extensibility.md §4.2.7): WithParamNames, WithDefaults, WithVariadic.
+	paramNames []string
+	defaults   []Value
+	variadic   bool
 }
 
 // NewHostFunction returns a host function named name that takes arguments of argTypes, returns
@@ -363,6 +368,42 @@ func (f *HostFunction) WithStrict(strict bool) *HostFunction {
 	return f
 }
 
+// WithParamNames names the function's parameters, one name per parameter in order, and returns f.
+// A call may then pass arguments by name in PostgreSQL's named notation, f(a => 1, b => 2), or mix
+// positional and named arguments, f(1, b => 2), positional ones first. A name is matched exactly
+// against the call's (case-folded) identifier, so a name callable unquoted is lower case. An empty
+// name leaves its parameter unnamed: it can be passed by position only. Registering a different
+// number of names than parameters, or one name twice, fails with SQLSTATE 42P13.
+func (f *HostFunction) WithParamNames(names ...string) *HostFunction {
+	f.paramNames = append([]string{}, names...)
+	return f
+}
+
+// WithDefaults gives the last len(values) parameters default values and returns f: a call may omit
+// those arguments, trailing positional ones or named ones, and the kernel receives the default in
+// their place. values[i] is the default of parameter len(params)-len(values)+i, so only trailing
+// parameters have defaults, as PostgreSQL requires. A default is a constant of its parameter's type
+// (a NULL Value is that type's NULL); one of another type fails at registration with SQLSTATE
+// 42804, more defaults than parameters with 42P13, and a default for a family or polymorphic
+// parameter, whose type only a call decides, with 0A000. When two functions of a name both match a
+// call through defaults, the call is ambiguous (42725), as in PostgreSQL.
+func (f *HostFunction) WithDefaults(values ...Value) *HostFunction {
+	f.defaults = append([]Value{}, values...)
+	return f
+}
+
+// WithVariadic marks the last parameter VARIADIC and returns f, as PostgreSQL's VARIADIC: the
+// parameter is an array (T[], anyarray or anycompatiblearray), and a call passes it either as one or
+// more trailing arguments of its element type, which the engine collects into an array of their
+// bound element type — f(1, 2, 3) — or, with the VARIADIC keyword before the last argument, as an
+// array directly — f(VARIADIC ARRAY[1, 2, 3]). A VARIADIC parameter that is not an array, or a
+// function with no parameter, fails at registration with SQLSTATE 42P13. A call in named notation
+// does not reach a variadic function.
+func (f *HostFunction) WithVariadic() *HostFunction {
+	f.variadic = true
+	return f
+}
+
 // WithComponentID sets the function's component identity and returns f. The identity is a stable
 // string naming the implementation independently of its SQL name, such as
 // "com.example/geo_hash". It is required to use the function in an index expression or a CHECK
@@ -409,6 +450,13 @@ type hostFuncEntry struct {
 	// fixed at registration (extensibility.md §4.2.1 "Lane kernels"); nil/zero otherwise.
 	laneArgs   []laneForm
 	laneResult laneForm
+	// paramNames (nil: none), defaults (the trailing parameters', validated against their types at
+	// registration) and variadic (the last parameter collects trailing arguments; varElem is its
+	// element slot) are the call notation of extensibility.md §4.2.7 (host_call_form.go).
+	paramNames []string
+	defaults   []Value
+	variadic   bool
+	varElem    hostSlot
 	// slots and rule are a generic function's signature (host_signature.go, extensibility.md §4.2.6):
 	// a family, polymorphic or container slot, or a result rule. nil for a function of concrete
 	// scalar types, whose argTypes and result then say everything; for a generic one argTypes and
@@ -1062,7 +1110,9 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 				f.slots[j] = remapSlot(f.slots[j], sig)
 			}
 			f.rule.fixed = remapSlot(f.rule.fixed, sig)
+			f.varElem = remapSlot(f.varElem, sig)
 		}
+		f.rebindDefaults()
 		r.functions[i] = f
 	}
 	for _, c := range b.casts {
@@ -1152,6 +1202,9 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 			return hostFuncEntry{}, err
 		}
 	}
+	if err := resolveCallNotation(f, &entry); err != nil {
+		return hostFuncEntry{}, err
+	}
 	return entry, nil
 }
 
@@ -1183,20 +1236,20 @@ func (r *hostRegistry) resolveHost(name string, argTypes []hostSigType) (int, bo
 	return 0, false
 }
 
-// overloads lists the ids of every registered function with this name and arity, in registration
-// order — the host candidates of the argument-coercion pass (spec/design/arg-coercion.md §4.2).
-// nil-safe.
-func (r *hostRegistry) overloads(name string, arity int) []int {
+// takesCall reports whether a registered function of this name may take a call of n arguments: its
+// parameter count, or fewer down to its defaults, or more into its variadic parameter
+// (extensibility.md §4.2.7) — a host candidate of the argument-coercion pass
+// (spec/design/arg-coercion.md §4.2). nil-safe.
+func (r *hostRegistry) takesCall(name string, n int) bool {
 	if r == nil {
-		return nil
+		return false
 	}
-	var ids []int
 	for i := range r.functions {
-		if r.functions[i].name == name && len(r.functions[i].argTypes) == arity {
-			ids = append(ids, i)
+		if r.functions[i].name == name && r.functions[i].takesArgCount(n) {
+			return true
 		}
 	}
-	return ids
+	return false
 }
 
 // functionResultCollatable reports whether a host function of this name and arity declares a
@@ -1207,7 +1260,7 @@ func (r *hostRegistry) functionResultCollatable(name string, arity int) bool {
 		return false
 	}
 	for i := range r.functions {
-		if f := &r.functions[i]; f.name == name && len(f.argTypes) == arity && f.resultMayCollate() {
+		if f := &r.functions[i]; f.name == name && f.takesArgCount(arity) && f.resultMayCollate() {
 			return true
 		}
 	}

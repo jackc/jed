@@ -169,8 +169,11 @@ Resolution of a generic-path call `f(a₁ … aₙ)` becomes:
 2. **Host function, exact signature** (unchanged; [extensibility.md](extensibility.md) §4.2).
 3. **Coercion pass** (replaced the old per-row `promote_scalar_pair`):
    1. **Candidates.** Every `kind = "function"` row with the call's name and arity, and every
-      host function with that name and arity (§4.2). Named arguments and defaults are placed
-      first, as today ([functions.md §11](functions.md)).
+      host function with that name that can take the call (§4.2). Named arguments and defaults are
+      placed first, as today ([functions.md §11](functions.md)); a host function with parameter
+      names, defaults or a `VARIADIC` parameter is a candidate in its *call form* — its slots in
+      the call's argument order, a spread variadic parameter repeated as its element slot
+      ([extensibility.md §4.2.7](extensibility.md)).
    2. **Per-position cost.** For argument `aᵢ` against its slot:
       - `0` if `aᵢ`'s type matches the slot: a member of a built-in slot's family, the exact type
         of a host slot, or anything in an `any` slot;
@@ -263,6 +266,14 @@ column was `42883`; the pass gives them the same implicit conversions built-ins 
   are converted to the call's bound types), an array's elements by an uncharged element-wise
   conversion, a host value through its registered implicit cast; the result type is the rule's over
   the converted types.
+- **Call notation** ([extensibility.md §4.2.7](extensibility.md)). A host function with defaults or
+  a `VARIADIC` parameter is scored in the form the call gives it, PostgreSQL's expanded candidate:
+  the given arguments against their parameters' slots (a default's parameter is not scored), each
+  spread argument against the variadic element slot. A spread or named reordering is a generic form
+  (scored in the pass only); a concrete function called with defaults keeps step 2's exact match
+  over the given arguments. Two forms with the same slots are ambiguous (`42725` when chosen), except
+  that a form taking the arguments as declared masks a variadic spread. A named call reaches only
+  the host functions, whose forms are the only candidates (a catalog row has no parameter names).
 - **Built-in wins a tie.** When a built-in and a host candidate share the minimum score, the
   built-in is selected. This extends the existing rule that a built-in wins an identical-signature
   collision. A host that wants a call that would otherwise tie registers the exact signature.

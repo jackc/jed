@@ -1711,6 +1711,7 @@ cost** — the defaults match):
 | planner facts | `HostFunction::new(…).traps(false).preserves_equality(true)` | `NewHostFunction(…).WithTraps(false).WithPreservesEquality(true)` | `{ …, traps: false, preservesEquality: true }` |
 | engine kernel | `HostFunction::engine_kernel("money_add", vec![money, money], money, "int64_add")`; `engine_kernels() -> Vec<EngineKernelInfo>` | `NewEngineKernelFunction("money_add", []string{"money","money"}, "money", "int64_add")`; `EngineKernels() []EngineKernelInfo` | `b.registerFunction({ name: "money_add", argTypes: ["money","money"], result: "money", engineKernel: "int64_add" })`; `engineKernels()` |
 | generic signature | `HostFunction::new("first", vec!["anyarray"], "anyelement", k)`; the same strings as Go | `NewHostFunction("first", []string{"anyarray"}, "anyelement", k)`; `NewHostFunction("twice", []string{"family:integer"}, "same_as_input", k)`; `NewHostFunction("sum", []string{"i64[]"}, "i64", k)` | `b.registerFunction({ name: "first", argTypes: ["anyarray"], result: "anyelement", kernel })`; the same strings as Go |
+| call notation | *(following)* | `NewHostFunction("greet", []string{"text", "text"}, "text", k).WithParamNames("name", "greeting").WithDefaults(TextValue("hello"))`; `NewHostFunction("total", []string{"i64[]"}, "i64", k).WithVariadic()` | *(following)* |
 | install | `Database::create_memory(MemoryOptions { environment: b.build(), ..Default::default() })` | `CreateMemory(MemoryOptions{Environment: b.Build()})` | `createMemoryDatabase({ environment: b.build() })` |
 
 Then a query calls the function by name: `SELECT f(a, b) FROM t`. The kernel receives its call
@@ -1745,6 +1746,17 @@ its result is checked against the type the rule decided. A result the slots cann
 `42P13` at registration. Such a function cannot back an index or `CHECK` (`0A000`), nor a cast or
 operator, nor use a lane or engine kernel (`22023`) (step 3a of
 [builtin-registration.md](builtin-registration.md)).
+
+A function may declare PostgreSQL's **call notation** ([extensibility.md](extensibility.md) §4.2.7):
+parameter names (`f(b => 2, a => 1)`, or mixed with positional arguments first), constant defaults
+for its trailing parameters (an omitted argument takes its default), and a `VARIADIC` last parameter
+over an array slot, which a call fills with a spread of trailing arguments (`total(1, 2, 3)`,
+collected into an array of their element type) or, with the keyword, an array (`total(VARIADIC
+ARRAY[1, 2])`). Registration checks them as `CREATE FUNCTION` does (`42P13`; a default of another
+type `42804`, of a family or polymorphic parameter `0A000`), and a call is matched as PostgreSQL
+matches one: two functions taking it alike are `42725`. The kernel receives its parameters in
+declared order. Go has it (step 3b of [builtin-registration.md](builtin-registration.md)); Rust and
+TypeScript follow.
 
 The planner facts are the two a built-in function's catalog row carries (functions.md §15), with
 the same defaults: a function may trap and does not preserve equality. Declaring `traps = false`

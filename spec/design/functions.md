@@ -753,7 +753,9 @@ has the same errors and rules. Every other hand-resolved function still rejects 
 
 **Deferred (sequenced follow-ons).** General DEFAULT values for *arbitrary* (non-integer)
 literals and user-defined functions are not built (jed has no UDFs; built-ins use overloads or
-`make_interval`-style 0-defaults). **`VARIADIC`** was blocked
+`make_interval`-style 0-defaults). A host function may declare parameter names, constant defaults of
+any type for its trailing parameters, and a `VARIADIC` parameter, matched by the same rules
+([extensibility.md §4.2.7](extensibility.md)). **`VARIADIC`** was blocked
 on the `array` type; that has since landed (array.md), so `VARIADIC` **landed** as **AF6** in the
 array function surface ([array-functions.md §12](array-functions.md)) — a `VARIADIC` keyword before a
 call's final argument plus variadic overload resolution, spent on the engine's first VARIADIC

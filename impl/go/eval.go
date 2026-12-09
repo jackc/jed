@@ -1518,6 +1518,13 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 					elems[i] = coerceCase(v, true)
 				}
 			}
+			if e.arrayElemSig != nil {
+				// A host call's spread variadic arguments convert to their element type as
+				// arguments do (extensibility.md §4.2.7), charging nothing.
+				for i, v := range elems {
+					elems[i], _ = coerceSigArg(*e.arrayElemSig, v)
+				}
+			}
 			out = ArrayValue(elems)
 		}
 		// A growth kernel (cost.md §8.1), free when every element is constant.

@@ -1290,6 +1290,22 @@ extension's component id:
 | `span_len(int8range)` → `i64` | upper minus lower; NULL when either is unbounded or the range empty |
 | `words(text)` → `text[]` | the text split on runs of white space (Go `strings.Fields`: ASCII space, tab, newline, CR, VT, FF and the Unicode spaces), as a one-dimensional array; `{}` for none |
 
+Last, nine **call-notation functions** ([extensibility.md §4.2.7](extensibility.md); corpus
+`types/host_call_notation_jed.test`), row kernels registered in this order, each immutable with the
+extension's component id (`componentOf(name, argument types)`):
+
+| Function | Notation | Kernel |
+|---|---|---|
+| `greet(text, text, text)` → `text` | names `name`, `greeting`, `punct`; defaults `'hello'`, `'!'` | `greeting ‖ ', ' ‖ name ‖ punct` |
+| `span_days(i32, i32)` → `i64` | names `weeks`, `days`; defaults `0`, `0` | `7 × weeks + days` |
+| `dflt(i64)` → `text` | — | `one` |
+| `dflt(i64, i64)` → `text` | default `10` | `two ` and the second argument |
+| `total(i64[])` → `i64` | `VARIADIC` | the sum of the non-NULL elements |
+| `joined(text, anyarray)` → `text` | names `sep`, `items`; `VARIADIC` | the non-NULL elements' output texts joined by `sep` |
+| `first_of(anycompatiblearray)` → `anycompatible` | `VARIADIC` | the first element; NULL for an empty array |
+| `one_or_many(i64)` → `text` | — | `one` |
+| `one_or_many(i64[])` → `text` | `VARIADIC` | `many ` and the element count |
+
 ## 12. Follow-ons
 
 [layout-classes.md](layout-classes.md) (decided 2026-12-06) absorbs several of these. Its step 2

@@ -89,7 +89,8 @@ application thread.
 ## A function's shape
 
 Each registered function carries a name, an **exact scalar argument signature** (or a
-[generic one](#generic-signatures)), a scalar result type, a kernel, and four declarations:
+[generic one](#generic-signatures), optionally with [named parameters, defaults or
+VARIADIC](#call-notation)), a scalar result type, a kernel, and four declarations:
 
 - **`cost`** — a non-negative static weight, charged once per call. This is the load-bearing one: it
   is **guarded against a session's `max_cost`**, so a heavy host function aborts `54P01` *before its
@@ -357,6 +358,37 @@ cast, or be a lane kernel or an engine kernel. The Rust and TypeScript cores do 
 generic signatures yet.
 
 <CodeTabs topic="host-generic-functions" />
+
+<span id="call-notation"></span>
+
+## Named parameters, defaults and VARIADIC
+
+A function can take PostgreSQL's call notation, as jed's own `make_interval`, `jsonb_set` and
+`concat` do:
+
+- **Parameter names** (`WithParamNames`): a call may pass arguments by name, `f(b => 2, a => 1)`, or
+  mix the two, positional ones first. An empty name leaves its parameter positional-only.
+- **Defaults** (`WithDefaults`): constant values for the last parameters. A call may omit those
+  arguments — trailing positional ones, or any named one — and the kernel receives the default.
+- **`VARIADIC`** (`WithVariadic`): the last parameter is an array (`T[]`, `anyarray` or
+  `anycompatiblearray`). A call passes one or more trailing arguments, which the kernel receives
+  collected into one array of their element type, or an array directly with the `VARIADIC` keyword:
+  `csv(1, 2, 3)` or `csv(VARIADIC ARRAY[1, 2, 3])`.
+
+The kernel always receives its parameters in declared order. Registration checks the declarations as
+`CREATE FUNCTION` does: a name list of the wrong length, a repeated name, or a `VARIADIC` parameter
+that is not an array is `42P13`; a default of another type is `42804`, and a default for a family or
+polymorphic parameter `0A000`. A call follows PostgreSQL's rules: a repeated name or a positional
+argument after a named one is `42601`; a name the function lacks, or a required argument left out,
+finds no function (`42883`); a named call never reaches a variadic function; and when two functions
+take a call alike — `f(i64)` beside `f(i64, i64 DEFAULT 1)` called `f(1)` — it is ambiguous
+(`42725`), except that a function taking the arguments as declared wins over a variadic one.
+
+A bare string literal is read by an array or range parameter's input, as PostgreSQL reads it:
+`f('{1,2,3}')` for an `i64[]` parameter, `g('[1,5)')` for an `int8range` one. The Rust and
+TypeScript cores do not have call notation yet.
+
+<CodeTabs topic="host-call-notation" />
 
 ## Resolution: built-ins win
 

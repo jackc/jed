@@ -1527,6 +1527,14 @@ type rExpr struct {
 	// reHostFunc: the call's input collation (HostContext.Collation), derived at resolve from its
 	// collatable arguments; nil when none is collatable or the call was not spelled as a call.
 	hostColl *hostInputColl
+	// reHostFunc reached through named notation, a default or a variadic spread (extensibility.md
+	// §4.2.7): the type of each argument as the call spells them, in the call's order, from which its
+	// input collation is derived; nil when the call's arguments are the parameters as declared.
+	hostCallSigs []hostSigType
+	// reArray collecting a host call's spread variadic arguments (extensibility.md §4.2.7): the
+	// element type each value converts to inside the constructor, as an argument converts inside a
+	// call (an integer to decimal, an f32 to f64); nil for any other constructor.
+	arrayElemSig *hostSigType
 	// reArrayCast with a host element on either side (host-types.md §5): hostElemMode is
 	// hostElemCall (each element through registered cast function hostElemFn), hostElemInput (text
 	// elements through castElem.Host's input) or hostElemOutput (host elements to text by output).

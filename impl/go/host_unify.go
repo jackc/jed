@@ -411,7 +411,7 @@ func unifyHostInputs(s *scope, exprs []exprNode, nodes []**rExpr, types []resolv
 // resolveFuncCallDispatch, which converts after the host functions decline (hostSlotConvert). fc is
 // returned unchanged when nothing converts; otherwise a copy with the converted arguments.
 func hostSlotArgs(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) *funcCallExpr {
-	if reg := hostRegistryOf(s); reg != nil && len(reg.overloads(fc.Name, len(fc.Args))) > 0 {
+	if reg := hostRegistryOf(s); reg != nil && reg.takesCall(fc.Name, len(fc.Args)) {
 		return fc
 	}
 	return hostSlotConvert(s, fc, ag, params)
@@ -441,7 +441,7 @@ func hostSlotConvert(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 		// A call of a built-in scalar function returns a built-in type: no probe (which would
 		// resolve nested calls once per level).
 		if a.Kind == exprFuncCall && a.FuncCall != nil && isScalarFuncName(a.FuncCall.Name) && !isAggregateName(a.FuncCall.Name) &&
-			len(reg.overloads(a.FuncCall.Name, len(a.FuncCall.Args))) == 0 {
+			!reg.takesCall(a.FuncCall.Name, len(a.FuncCall.Args)) {
 			continue
 		}
 		// A probe of the argument's type: the function's resolver resolves it again (and reports any

@@ -1,14 +1,15 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b and 3a and §3.4 item 8 built (2026-12-09), the
-> rest not built; D12 (kernels in the environment, definitions in SQL) was decided 2026-12-09 and
-> adds steps D12a and D12b after 3c.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b, 3a and 3b and §3.4 item 8 built (2026-12-09;
+> step 3b in the Go core, Rust and TypeScript following), the rest not built; D12 (kernels in the
+> environment, definitions in SQL) was decided 2026-12-09 and adds steps D12a and D12b after 3c.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
 > registration, size-scaled cost), step 2b (the engine-kernel catalog), step 3a (family,
-> polymorphic and container slots, result rules) and step 4's item 8 (generic operator lexing,
-> D11) are built; nothing else is. The contract docs describe what the
+> polymorphic and container slots, result rules), step 3b (named parameters, defaults, `VARIADIC`,
+> literals into container slots) and step 4's item 8 (generic operator lexing, D11) are built;
+> nothing else is. The contract docs describe what the
 > cores do today; §7's steps change them, each in the same change as its code.
 >
 > The goal, set by the maintainer: the only difference between a built-in and a host-provided
@@ -195,16 +196,53 @@ so.
    defaults (`make_interval`, `make_timestamp`, `jsonb_set`, `jsonb_insert`, the jsonpath
    functions), prepare hooks (the `regexp_*` family, jsonpath compilation) — step 3b and 3c — and
    the grammar forms and other kinds (`grouping`, `merge_action`, set-returning functions). None
-   migrates in step 3a; step 6 moves them.
+   migrates in step 3a; step 6 moves them. Step 3b's additions are item 4's.
 3. **NULL handling.** A non-strict flag (the catalog's `null = none`, `detects`, `kleene`,
    `null_safe`): the kernel then sees NULL arguments. S. *Built (step 2a):*
    `HostFunction.WithStrict(false)`; a row or batch kernel receives the NULL value, a lane kernel
    its class's zero and the lane's NULL mask; a registered cast and a host aggregate's step stay
    strict (extensibility.md §4.2, §4.2.4).
 4. **Named parameters, defaults and `VARIADIC`** (`make_interval`, `jsonb_set`, `concat`,
-   `format`). S–M; `VARIADIC "any"` needs item 2.
+   `format`). S–M; `VARIADIC "any"` needs item 2. *Built (step 3b, Go;
+   [extensibility.md §4.2.7](extensibility.md)):* `WithParamNames`, `WithDefaults` (constants for
+   the trailing parameters) and `WithVariadic` (the last parameter an array slot: `T[]`, `anyarray`,
+   `anycompatiblearray`), validated as PostgreSQL's `CREATE FUNCTION` validates them (`42P13`; a
+   default of another type `42804`, of a family or polymorphic parameter `0A000`). A call is matched
+   by PostgreSQL's `FuncnameGetCandidates`: each function becomes a call form — its slots in call
+   order, a spread variadic parameter as copies of its element slot, the omitted parameters left to
+   their defaults — scored with the built-in rows by the coercion pass under D1 exactly as plain host
+   functions are; two forms alike are ambiguous (`42725`), a declared-order form masking a variadic
+   spread. Named notation follows PostgreSQL's errors (`42601` for a repeated name or a positional
+   argument after a named one, `42883` for no candidate, with jed's *has no parameter named*
+   message), and reaches no variadic function. The kernel receives its parameters in declared order,
+   a spread as one array of the bound element type; a call costs what its fully positional
+   (`VARIADIC ARRAY[…]`) twin costs. **Choices:** a default is a constant `Value`, not an expression
+   (a host registration is code: an expression would be computed once anyway, and a constant cannot
+   read the session); `VARIADIC "any"` is not offered — a kernel could not tell an `i16` from an
+   `i64`, nor a spread from a `VARIADIC` array, without step 3c's typed kernels, so it moves to 3c;
+   the `VARIADIC` keyword reaches a variadic function only (`42883` otherwise, jed's existing rule for
+   its built-ins, where PostgreSQL ignores the keyword on a non-variadic function).
+
+   **What 3a and 3b now state** among the dedicated resolvers, beyond item 2's list: `make_interval`
+   (seven named parameters defaulting to 0), `make_timestamp`, `make_timestamptz` (two overloads),
+   `make_date` and `make_time` (named, no defaults) — with PostgreSQL's exact `i32` slots, since a
+   family slot takes no default (the built-in rows' integer family is wider than PostgreSQL's
+   `int4`); `jsonb_set`, `jsonb_set_lax` and `jsonb_insert` (named, a `boolean` or `text` constant
+   default, the `text[]` path adapting a bare literal by item 5); `json_object` and `jsonb_object`
+   (`text[]` slots adapting a literal); the jsonpath query functions as signatures (named, `vars
+   jsonb DEFAULT '{}'`, `silent boolean DEFAULT false`), their resolve-time path compilation being a
+   prepare hook (3c). Still beyond it: the `VARIADIC "any"` functions (`concat`, `concat_ws`,
+   `format`, `num_nulls`, `num_nonnulls`, `json[b]_build_array`, `json[b]_build_object`) and the
+   typed kernels of item 2's list — step 3c. None migrates in step 3b; step 6 moves them.
 5. **Adapting literals into non-scalar slots** (a bare `'{a,b}'` as `text[]`, a jsonpath literal
-   compiled at resolve). Follows from item 2 plus a resolve-time hook (§3.2 item 4). M.
+   compiled at resolve). Follows from item 2 plus a resolve-time hook (§3.2 item 4). M. *Built (step
+   3b, Go; [extensibility.md §4.2.7](extensibility.md)), the jsonpath compilation excepted:* a bare
+   string literal no candidate takes as `text` is read by an array or range slot's input in the
+   bare-string-literal retry, as PostgreSQL coerces an unknown literal (`'{1,2}'` into `i64[]`,
+   `'[1,5)'` into `int8range`, `VARIADIC '{4,5}'`); a polymorphic container slot leaves it
+   undetermined (`42804`), as in PostgreSQL. Compiling a jsonpath literal once at resolve is the
+   prepare hook of §3.2 item 4 (step 3c); as a value, a bare literal already adapts to a `jsonpath`
+   scalar slot.
 6. **Grammar forms stay grammar** (`EXTRACT`, `merge_action()`, `GROUPING`, the SQL/JSON
    constructors, `IS JSON`), but those that PostgreSQL resolves as ordinary overloadable calls
    become calls: `EXTRACT(f FROM x)` → `extract(text, T)`, as `AT TIME ZONE` already desugars to
@@ -928,8 +966,11 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      `types/host_signature_builtin.test`, capability `host.generic_signatures`); the composite,
      enum and domain fixed slots wait on §8 item 6. No built-in resolver migrates.
    - **3b** (§3.1 items 4–5): named parameters, defaults, `VARIADIC`, and adapting a bare literal
-     into a non-scalar slot.
-   - **3c** (§3.2 items 3–4): typed kernels and prepare hooks.
+     into a non-scalar slot. *Built 2026-12-09* in the Go core (corpus
+     `types/host_call_notation_jed.test`, capability `host.call_notation`); `VARIADIC "any"` moved to
+     3c with the typed kernels it needs. No built-in resolver migrates.
+   - **3c** (§3.2 items 3–4): typed kernels and prepare hooks, and `VARIADIC "any"` (§3.1 item 4),
+     which needs the typed kernels.
    Under D12 (decided) 3a and 3b's resolution serves SQL definitions and their builder API serves
    the preloaded tier; 2b's weaker-facts path is removed (D12 sub-question c); D12a and D12b follow
    3c (§4 D12 item 7).

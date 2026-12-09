@@ -3774,9 +3774,10 @@ func resolveFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 		return nil, resolvedType{}, newError(WrongObjectType,
 			fmt.Sprintf("FILTER specified, but %s is not an aggregate function", name))
 	}
-	// The VARIADIC keyword is valid only on a VARIADIC function (array-functions.md §12); on any
-	// other (non-variadic) name it is 42883 (no such overload). Caught before the per-kind dispatch.
-	if fc.Variadic && !isVariadicFuncName(name) {
+	// The VARIADIC keyword is valid only on a VARIADIC function (array-functions.md §12), built-in
+	// or host-registered (extensibility.md §4.2.7); on any other (non-variadic) name it is 42883 (no
+	// such overload). Caught before the per-kind dispatch.
+	if fc.Variadic && !isVariadicFuncName(name) && !hostRegistryOf(s).hasVariadic(name) {
 		return nil, resolvedType{}, noFuncOverload(name)
 	}
 	// A host-registered argument reaches a built-in function's slot through a registered implicit
@@ -3807,6 +3808,11 @@ func resolveFuncCallDispatch(s *scope, fc *funcCallExpr, isAgg bool, ag *aggCtx,
 	if isAgg || !hostRegistryOf(s).hasFunction(fc.Name) {
 		return resolveFuncCallBuiltinFirst(s, fc, isAgg, ag, params)
 	}
+	// The VARIADIC keyword on a name with no built-in variadic function reaches the host variadic
+	// functions alone (extensibility.md §4.2.7).
+	if fc.Variadic && !isVariadicFuncName(fc.Name) {
+		return resolveHostOnlyCall(s, fc, ag, params)
+	}
 	m := markProbe(ag, params)
 	r, t, err := resolveFuncCallByName(s, fc, false, ag, params)
 	if err == errGenericFuncCall {
@@ -3831,6 +3837,21 @@ func resolveFuncCallDispatch(s *scope, fc *funcCallExpr, isAgg bool, ag *aggCtx,
 	return nil, resolvedType{}, err
 }
 
+// resolveHostOnlyCall resolves a call only host functions can take — named notation on a name whose
+// built-in rows have no parameter names, or the VARIADIC keyword on a name with no built-in variadic
+// function — against the host functions of its name (extensibility.md §4.2.7). No match is 42883,
+// naming an argument no function of the name has as a parameter when there is one.
+func resolveHostOnlyCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	r, t, ok, err := resolveHostFunctionCall(s, fc, ag, params)
+	if err != nil || ok {
+		return r, t, err
+	}
+	if fc.Star {
+		return nil, resolvedType{}, newError(SyntaxError, "* is only valid as the argument of COUNT")
+	}
+	return nil, resolvedType{}, hostRegistryOf(s).namedCallNoMatch(fc)
+}
+
 // resolveFuncCallBuiltinFirst is resolveFuncCallDispatch without the host functions of a name a
 // dedicated resolver owns: the resolver's outcome stands.
 func resolveFuncCallBuiltinFirst(s *scope, fc *funcCallExpr, isAgg bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
@@ -3852,6 +3873,12 @@ var errGenericFuncCall = errors.New("no dedicated resolver")
 func resolveGenericFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	name := fc.Name
 	if isScalarFuncName(name) || s.catalog.session.env.hosts.hasFunction(name) {
+		// A built-in scalar row has no parameter names (those that do have dedicated resolvers), so
+		// a call in named notation reaches the host functions of the name alone (extensibility.md
+		// §4.2.7).
+		if namedCall(fc.ArgNames) && s.catalog.session.env.hosts.hasFunction(name) {
+			return resolveHostOnlyCall(s, fc, ag, params)
+		}
 		if err := rejectNamed(name, fc.ArgNames); err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -4581,17 +4608,17 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 		return adoptScalarOverload(s, fc, desc, rargs, tys, nil, ag, params)
 	}
 	// Host-registered scalar function (extensibility.md §4.2): exact scalar signature, no implicit
-	// promotion. index holds the frozen-registry id; cText carries the name for EXPLAIN.
-	hostIDs := hostRegistryOf(s).overloads(name, len(tys))
-	if id, ok := hostExactMatch(hostRegistryOf(s), hostIDs, tys); ok {
-		noteHostCall(params, hostRegistryOf(s), id)
-		r, t := hostCallNode(hostRegistryOf(s), id, name, rargs, false)
-		return r, t, nil
+	// promotion. index holds the frozen-registry id; cText carries the name for EXPLAIN. A function
+	// with defaults or a variadic parameter takes the call in the form its notation gives it
+	// (extensibility.md §4.2.7).
+	forms := hostRegistryOf(s).callForms(name, len(tys), nil, false)
+	if k, ok := hostExactSigMatch(formSigs(forms), formIndexes(forms), tys); ok {
+		return finishHostCall(s, fc, &forms[k], rargs, nil, false, params)
 	}
 	// No signature matches as written: the cheapest implicit argument coercions select among the
 	// built-in and host overloads (arg-coercion.md §4) — sqrt(2) takes sqrt(decimal), sin(1)
 	// sin(float), a host f(i64) an i32 argument.
-	if r, t, ok, err := resolveCoercedCall(s, fc, rargs, tys, ag, params); err != nil || ok {
+	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, true, false, rargs, tys, ag, params); err != nil || ok {
 		return r, t, err
 	}
 	// No overload takes the bare string literals as text, so retry with them unknown-typed, as
@@ -4605,7 +4632,7 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 		if desc != nil {
 			return adoptScalarOverload(s, fc, desc, rargs, tys, literals, ag, params)
 		}
-		if r, t, ok, err := resolveHostLiteralCall(s, fc, hostIDs, rargs, tys, literals, false, ag, params); err != nil || ok {
+		if r, t, ok, err := resolveHostLiteralCall(s, fc, forms, rargs, tys, literals, false, ag, params); err != nil || ok {
 			return r, t, err
 		}
 	}
@@ -4618,19 +4645,13 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 // can be read as. Among several, the host unknown-position rule (categories and preferred types,
 // host-types.md §6.2) picks one (42725 otherwise). The selected
 // function's unknown arguments then adopt their slots' types. ok=false when no host function matches.
-func resolveHostLiteralCall(s *scope, fc *funcCallExpr, cands []int, rargs []*rExpr, tys []resolvedType, literals []bool, op bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
-	reg := hostRegistryOf(s)
-	id, gen, ok, err := matchHostLiteral(s, fc, cands, func(id int) []hostSigType { return reg.function(id).argTypes }, reg.genericFunction, rargs, tys, literals, op, ag, params)
+func resolveHostLiteralCall(s *scope, fc *funcCallExpr, forms []hostCallForm, rargs []*rExpr, tys []resolvedType, literals []bool, op bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	k, gen, ok, err := matchHostLiteral(s, fc, formIndexes(forms), formSigs(forms), formGens(forms), rargs, tys, literals, op, ag, params)
 	if err != nil || !ok {
 		return nil, resolvedType{}, false, err
 	}
-	noteHostCall(params, reg, id)
-	if gen != nil {
-		r, t := genericHostCallNode(reg, id, fc.Name, rargs, gen.sigs, gen.result)
-		return r, t, true, nil
-	}
-	r, t := hostCallNode(reg, id, fc.Name, rargs, op)
-	return r, t, true, nil
+	r, t, err := finishHostCall(s, fc, &forms[k], rargs, gen, op, params)
+	return r, t, err == nil, err
 }
 
 // hostSigsOf reads the declared argument types of host candidate id — a host function's or a host
@@ -5024,26 +5045,16 @@ func scoreHost(reg *hostRegistry, id int, argTypes []hostSigType, srcs []argSour
 	return c, true
 }
 
-// resolveCoercedCall is the argument-coercion pass (arg-coercion.md §4), reached when no built-in
-// row and no host signature matches the call as written. Every built-in row and host function of
-// the call's name and arity is scored by the summed cost of its coercions; the minimum wins. Among
-// tied candidates a built-in beats a host function, the §9.1 unknown-position rule picks among the
-// tied built-ins (or, with none, the host rule of host-types.md §6.2 among the tied host
-// functions), and anything still tied is 42725.
-// ok=false when no candidate admits the call.
-func resolveCoercedCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
-	return resolveCoercedCallWith(s, fc, hostRegistryOf(s).overloads(fc.Name, len(fc.Args)), true, false, rargs, tys, ag, params)
-}
-
-// resolveCoercedHostCall is the argument-coercion pass over host candidates alone (a host
-// operator's, extensibility.md §4.2.2).
-func resolveCoercedHostCall(s *scope, fc *funcCallExpr, ids []int, rargs []*rExpr, tys []resolvedType, op bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
-	return resolveCoercedCallWith(s, fc, ids, false, op, rargs, tys, ag, params)
-}
-
-func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
-	reg := hostRegistryOf(s)
-	chosen, ctys, ok, err := matchCoerced(s, fc, hostIDs, func(id int) []hostSigType { return reg.function(id).argTypes }, reg.genericFunction, builtins, op, rargs, tys, ag, params)
+// resolveCoercedCallWith is the argument-coercion pass (arg-coercion.md §4), reached when no built-in
+// row and no host signature matches the call as written. Every built-in row of the call's name and
+// arity (when builtins) and every host form (extensibility.md §4.2.7) is scored by the summed cost of
+// its coercions; the minimum wins. Among tied candidates a built-in beats a host function, the §9.1
+// unknown-position rule picks among the tied built-ins (or, with none, the host rule of
+// host-types.md §6.2 among the tied host functions), and anything still tied is 42725. Over host
+// candidates alone it is a host operator's pass (op, extensibility.md §4.2.2) or that of a call only
+// host functions can take. ok=false when no candidate admits the call.
+func resolveCoercedCallWith(s *scope, fc *funcCallExpr, forms []hostCallForm, builtins, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	chosen, ctys, ok, err := matchCoerced(s, fc, formIndexes(forms), formSigs(forms), formGens(forms), builtins, op, rargs, tys, ag, params)
 	if err != nil || !ok {
 		return nil, resolvedType{}, false, err
 	}
@@ -5051,13 +5062,8 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins,
 		r, t, err := adoptScalarOverload(s, fc, chosen.builtin, rargs, ctys, nil, ag, params)
 		return r, t, true, err
 	}
-	noteHostCall(params, reg, chosen.host)
-	if chosen.call != nil {
-		r, t := genericHostCallNode(reg, chosen.host, fc.Name, rargs, chosen.call.sigs, chosen.call.result)
-		return r, t, true, nil
-	}
-	r, t := hostCallNode(reg, chosen.host, fc.Name, rargs, op)
-	return r, t, true, nil
+	r, t, err := finishHostCall(s, fc, &forms[chosen.host], rargs, chosen.call, op, params)
+	return r, t, err == nil, err
 }
 
 // matchCoerced is the coercion pass of resolveCoercedCallWith over the built-in rows (when builtins)

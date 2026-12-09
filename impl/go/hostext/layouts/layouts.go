@@ -15,8 +15,9 @@
 // flag_value (builtin-registration.md §3.3 item 1) — and seven functions over the kernel context,
 // non-strict registration and size-scaled cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3;
 // extensibility.md §4.2.4) — and twelve functions naming engine kernels instead of callbacks, four of
-// them bound to operators (builtin-registration.md §3.2 item 5, D3; extensibility.md §4.2.5). It has
-// no PostgreSQL counterpart.
+// them bound to operators (builtin-registration.md §3.2 item 5, D3; extensibility.md §4.2.5) — and
+// generic signatures (§3.1 items 1–2, extensibility.md §4.2.6) and call notation: named parameters,
+// defaults and VARIADIC (§3.1 item 4, extensibility.md §4.2.7). It has no PostgreSQL counterpart.
 package layouts
 
 import (
@@ -775,8 +776,8 @@ func componentOf(name string, args []string) string {
 // decimal and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`,
 // `ord64 ^ ord64`, `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six
 // lane-kernel functions, the six aggregates, the seven context functions, the twelve
-// engine-kernel functions with their four operators, and the thirteen generic-signature functions
-// (signatureFunctions) to b.
+// engine-kernel functions with their four operators, the thirteen generic-signature functions
+// (signatureFunctions) and the nine call-notation functions (notationFunctions) to b.
 func Register(b *jed.EnvironmentBuilder) error {
 	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled} {
 		if err := b.RegisterType(t); err != nil {
@@ -905,7 +906,87 @@ func Register(b *jed.EnvironmentBuilder) error {
 			return err
 		}
 	}
+	for _, f := range notationFunctions() {
+		if err := b.RegisterFunction(f); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// notationFunctions are the host functions with named parameters, defaults and a VARIADIC parameter
+// (builtin-registration.md §3.1 item 4, extensibility.md §4.2.7), registered last in this order:
+// greet(name text, greeting text DEFAULT 'hello', punct text DEFAULT '!') → text,
+// span_days(weeks i32 DEFAULT 0, days i32 DEFAULT 0) → i64 (make_interval's shape), dflt(i64) and
+// dflt(i64, i64 DEFAULT 10) → text (ambiguous through a default), total(VARIADIC i64[]) → i64,
+// joined(sep text, VARIADIC items anyarray) → text, first_of(VARIADIC anycompatiblearray) →
+// anycompatible, and one_or_many(i64) beside one_or_many(VARIADIC i64[]) → text. All immutable, with
+// their component identities.
+func notationFunctions() []*jed.HostFunction {
+	text := func(v jed.Value) string {
+		var s string
+		_ = v.Scan(&s)
+		return s
+	}
+	elements := func(v jed.Value) []jed.Value {
+		var a jed.ArrayVal
+		_ = v.Scan(&a)
+		return a.Elements
+	}
+	fn := func(name string, args []string, result string, k jed.HostKernel) *jed.HostFunction {
+		return jed.NewHostFunction(name, args, result, k).
+			WithVolatility(jed.VolatilityImmutable).
+			WithComponentID(componentOf(name, args))
+	}
+	return []*jed.HostFunction{
+		// greeting || ', ' || name || punct.
+		fn("greet", []string{"text", "text", "text"}, "text", func(_ *jed.HostContext, a []jed.Value) (jed.Value, error) {
+			return jed.TextValue(text(a[1]) + ", " + text(a[0]) + text(a[2])), nil
+		}).WithParamNames("name", "greeting", "punct").WithDefaults(jed.TextValue("hello"), jed.TextValue("!")),
+		// 7 × weeks + days.
+		fn("span_days", []string{"i32", "i32"}, "i64", func(_ *jed.HostContext, a []jed.Value) (jed.Value, error) {
+			return jed.IntValue(7*intArg(a[0]) + intArg(a[1])), nil
+		}).WithParamNames("weeks", "days").WithDefaults(jed.IntValue(0), jed.IntValue(0)),
+		fn("dflt", []string{"i64"}, "text", func(_ *jed.HostContext, a []jed.Value) (jed.Value, error) {
+			return jed.TextValue("one"), nil
+		}),
+		fn("dflt", []string{"i64", "i64"}, "text", func(_ *jed.HostContext, a []jed.Value) (jed.Value, error) {
+			return jed.TextValue("two " + strconv.FormatInt(intArg(a[1]), 10)), nil
+		}).WithDefaults(jed.IntValue(10)),
+		// The sum of the non-NULL elements.
+		fn("total", []string{"i64[]"}, "i64", func(_ *jed.HostContext, a []jed.Value) (jed.Value, error) {
+			var sum int64
+			for _, e := range elements(a[0]) {
+				if !e.IsNull() {
+					sum += intArg(e)
+				}
+			}
+			return jed.IntValue(sum), nil
+		}).WithVariadic(),
+		// The non-NULL elements' text, joined by sep.
+		fn("joined", []string{"text", "anyarray"}, "text", func(_ *jed.HostContext, a []jed.Value) (jed.Value, error) {
+			var parts []string
+			for _, e := range elements(a[1]) {
+				if !e.IsNull() {
+					parts = append(parts, e.String())
+				}
+			}
+			return jed.TextValue(strings.Join(parts, text(a[0]))), nil
+		}).WithParamNames("sep", "items").WithVariadic(),
+		// The first element, of the arguments' common type.
+		fn("first_of", []string{"anycompatiblearray"}, "anycompatible", func(_ *jed.HostContext, a []jed.Value) (jed.Value, error) {
+			if es := elements(a[0]); len(es) > 0 {
+				return es[0], nil
+			}
+			return jed.NullValue(), nil
+		}).WithVariadic(),
+		fn("one_or_many", []string{"i64"}, "text", func(_ *jed.HostContext, a []jed.Value) (jed.Value, error) {
+			return jed.TextValue("one"), nil
+		}),
+		fn("one_or_many", []string{"i64[]"}, "text", func(_ *jed.HostContext, a []jed.Value) (jed.Value, error) {
+			return jed.TextValue("many " + strconv.Itoa(len(elements(a[0])))), nil
+		}).WithVariadic(),
+	}
 }
 
 // signatureFunctions are the generic host functions (builtin-registration.md §3.1 items 1–2,

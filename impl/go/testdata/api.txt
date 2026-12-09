@@ -522,11 +522,14 @@ method (*HostContext) TimeZoneOffset(int64) (int32, error)
 method (*HostContext) TransactionTime() (int64, error)
 method (*HostFunction) WithComponentID(string) *HostFunction
 method (*HostFunction) WithCost(int64) *HostFunction
+method (*HostFunction) WithDefaults(...Value) *HostFunction
+method (*HostFunction) WithParamNames(...string) *HostFunction
 method (*HostFunction) WithPreservesEquality(bool) *HostFunction
 method (*HostFunction) WithSemanticVersion(uint32) *HostFunction
 method (*HostFunction) WithSizeCost(int64) *HostFunction
 method (*HostFunction) WithStrict(bool) *HostFunction
 method (*HostFunction) WithTraps(bool) *HostFunction
+method (*HostFunction) WithVariadic() *HostFunction
 method (*HostFunction) WithVolatility(Volatility) *HostFunction
 method (*HostOperator) WithCommutator(string) *HostOperator
 method (*HostOperator) WithNegator(string) *HostOperator

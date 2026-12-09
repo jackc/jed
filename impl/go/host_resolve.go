@@ -100,13 +100,20 @@ func (e *rExpr) hostStrict(hf *hostFuncEntry) bool { return hf.strict || e.hostC
 // conflict is the derivation's own error; two implicit collations are recorded indeterminate, an
 // error only when the kernel reads it (PostgreSQL's rule for a function's input collation).
 func noteHostInputCollation(s *scope, r *rExpr, args []*exprNode) error {
-	if r == nil || r.kind != reHostFunc || len(args) != len(r.hostArgs) {
+	if r == nil || r.kind != reHostFunc {
+		return nil
+	}
+	sigs := r.hostArgs
+	if r.hostCallSigs != nil {
+		sigs = r.hostCallSigs
+	}
+	if len(args) != len(sigs) {
 		return nil
 	}
 	collatable := false
 	d := deriv{}
 	for i := range args {
-		if !r.hostArgs[i].collatable() {
+		if !sigs[i].collatable() {
 			continue
 		}
 		collatable = true
@@ -209,6 +216,7 @@ func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx
 	if len(ids) == 0 {
 		return nil, resolvedType{}, false, nil
 	}
+	forms := plainForms(reg, ids)
 	fc := &funcCallExpr{Name: sym, Args: []*exprNode{&lhs, &rhs}}
 	rargs := make([]*rExpr, 2)
 	tys := make([]resolvedType, 2)
@@ -251,11 +259,11 @@ func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx
 			return r, rt, true, nil
 		}
 	}
-	if r, t, ok, err := resolveCoercedHostCall(s, fc, ids, rargs, tys, true, ag, params); err != nil || ok {
+	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, false, true, rargs, tys, ag, params); err != nil || ok {
 		return r, t, ok, err
 	}
 	if literals != nil {
-		return resolveHostLiteralCall(s, fc, ids, rargs, tys, literals, true, ag, params)
+		return resolveHostLiteralCall(s, fc, forms, rargs, tys, literals, true, ag, params)
 	}
 	return nil, resolvedType{}, false, nil
 }
@@ -509,21 +517,21 @@ func resolveHandRoutedCall(s *scope, orig, fc *funcCallExpr, ag *aggCtx, params 
 
 // resolveHostFunctionCall matches a call against the host functions of its name alone, as
 // resolveScalarFunc matches its host half (extensibility.md §4.2): an exact signature, the
-// argument-coercion pass, then the bare-string-literal retry. It serves a name a dedicated resolver
-// owns once that resolver declines the call (resolveFuncCallDispatch). ok=false when none matches,
-// and for a call no host function can take (named arguments, `*`, VARIADIC).
+// argument-coercion pass, then the bare-string-literal retry, over the forms the call's notation
+// gives them (named arguments, defaults, VARIADIC; extensibility.md §4.2.7). It serves a name a
+// dedicated resolver owns once that resolver declines the call (resolveFuncCallDispatch), and a call
+// only a host function can take (named notation or the VARIADIC keyword where no built-in row takes
+// it). ok=false when none matches, and for `*`.
 func resolveHostFunctionCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
-	if fc.Star || fc.Variadic {
+	if fc.Star {
 		return nil, resolvedType{}, false, nil
 	}
-	for _, n := range fc.ArgNames {
-		if n != nil {
-			return nil, resolvedType{}, false, nil
-		}
+	if err := checkNamedCall(fc); err != nil {
+		return nil, resolvedType{}, false, err
 	}
 	reg := hostRegistryOf(s)
-	ids := reg.overloads(fc.Name, len(fc.Args))
-	if len(ids) == 0 {
+	forms := reg.callForms(fc.Name, len(fc.Args), fc.ArgNames, fc.Variadic)
+	if len(forms) == 0 {
 		return nil, resolvedType{}, false, nil
 	}
 	rargs := make([]*rExpr, len(fc.Args))
@@ -535,16 +543,15 @@ func resolveHostFunctionCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *par
 		}
 		rargs[i], tys[i] = r, t
 	}
-	if id, ok := hostExactMatch(reg, ids, tys); ok {
-		noteHostCall(params, reg, id)
-		r, t := hostCallNode(reg, id, fc.Name, rargs, false)
-		return r, t, true, nil
+	if k, ok := hostExactSigMatch(formSigs(forms), formIndexes(forms), tys); ok {
+		r, t, err := finishHostCall(s, fc, &forms[k], rargs, nil, false, params)
+		return r, t, err == nil, err
 	}
-	if r, t, ok, err := resolveCoercedHostCall(s, fc, ids, rargs, tys, false, ag, params); err != nil || ok {
+	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, false, false, rargs, tys, ag, params); err != nil || ok {
 		return r, t, ok, err
 	}
 	if literals := bareStringLiterals(fc.Args); literals != nil {
-		return resolveHostLiteralCall(s, fc, ids, rargs, tys, literals, false, ag, params)
+		return resolveHostLiteralCall(s, fc, forms, rargs, tys, literals, false, ag, params)
 	}
 	return nil, resolvedType{}, false, nil
 }
