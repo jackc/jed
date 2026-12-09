@@ -160,8 +160,11 @@ module JedNative
     end
 
     def statistics_gin_bound(stored, bound)
-      metadata = stored[:native_auxiliary_indexes][bound[:name]]
-      arms = bound[:arms].map do |position, operator, source|
+      names = bound[:arm_names] || Array.new(bound[:arms].length, bound[:name])
+      columns = []
+      arms = bound[:arms].each_with_index.map do |(position, operator, source), index|
+        metadata = stored[:native_auxiliary_indexes][names[index]]
+        columns << metadata[:columns][position] unless columns.include?(metadata[:columns][position])
         distribution = statistics_distribution(stored, metadata[:columns][position])
         return nil unless distribution && distribution[:fact][:terms]
         value = plan_constant(source)
@@ -171,19 +174,40 @@ module JedNative
         # estimate (statistics.md §6.1).
         return nil if array_ops && (operator == '<@' || operator == '=' && value.respond_to?(:to_a) && value.to_a.empty?)
         replacement = Expression.new(kind: :literal, type: source.type, value: value)
-        prepared = gin_query_terms(stored, bound[:name], [position, operator, replacement])
+        prepared = gin_query_terms(stored, names[index], [position, operator, replacement])
         return nil unless prepared
         terms, mode = prepared
         tree = mode == :tree ? terms : { mode: mode, terms: terms, children: [] }
-        estimate_gin_tree(tree, distribution, metadata[:columns].length > 1, array_ops)
+        estimate_gin_tree(tree, distribution, metadata[:columns].length > 1, array_ops).merge(column_rows: distribution[:rows], nonnull: distribution[:nonnull])
       end
-      total = metadata[:columns].sum do |ordinal|
-        fact = stored[:storage_statistics].find { |entry| entry[:column] == ordinal }
-        return nil unless fact && fact[:terms] && fact[:analyzed_rows].positive?
-        estimate_scale(stored[:rows].length, fact[:terms][:occurrences], fact[:analyzed_rows])
+      indexes = names.uniq.map do |name|
+        metadata = stored[:native_auxiliary_indexes][name]
+        total = metadata[:columns].sum do |ordinal|
+          fact = stored[:storage_statistics].find { |entry| entry[:column] == ordinal }
+          return nil unless fact && fact[:terms] && fact[:analyzed_rows].positive?
+          estimate_scale(stored[:rows].length, fact[:terms][:occurrences], fact[:analyzed_rows])
+        end
+        [name, arms.each_index.select { |index| names[index] == name }.sum { |index| arms[index][:entries] }, total]
       end
-      { rows: [stored[:rows].length, arms.sum { |arm| arm[:rows] }].min,
-        entries: arms.sum { |arm| arm[:entries] }, total_entries: total }
+      if bound[:combined]
+        # Combined columns fold in key order like an AND node (statistics.md §6.1).
+        rows, entries = arms.first.values_at(:rows, :entries)
+        arms.drop(1).each do |arm|
+          entries += arm[:entries]
+          rows = estimate_scale(rows, arm[:rows], arm[:column_rows])
+        end
+        return { rows: rows, entries: entries, total_entries: indexes.first[2], indexes: indexes }
+      end
+      rows = arms.sum { |arm| arm[:rows] }
+      if bound[:arm_names]
+        # The union holds at most the arm columns' non-NULL rows (gin.md §6.3).
+        cap = columns.sum { |column| statistics_distribution(stored, column)[:nonnull] }
+        cap = [cap, stored[:rows].length].min if columns.length > 1
+        rows = [rows, cap].min
+      else
+        rows = [stored[:rows].length, rows].min
+      end
+      { rows: rows, entries: arms.sum { |arm| arm[:entries] }, total_entries: indexes.first[2], indexes: indexes }
     end
 
     def estimate_gin_tree(tree, distribution, tagged, categorized = false)

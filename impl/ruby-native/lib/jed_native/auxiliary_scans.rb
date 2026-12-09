@@ -26,9 +26,15 @@ module JedNative
         charge(candidates[:pages] + candidates[:descents])
         ordinals = candidates[:ordinals]
       else
-        prepared = arms.map { |arm| gin_query_terms(stored, name, arm) }
-        return nil if prepared.any?(&:nil?)
-        ordinals = prepared.flat_map { |terms, mode| gather_gin_terms(stored, name, terms, mode) }.uniq { |row| auxiliary_row_identity(row) }
+        names = bound[:arm_names] || Array.new(arms.length, name)
+        if bound[:combined]
+          ordinals = combined_gin_gather(stored, name, arms)
+          return nil unless ordinals
+        else
+          prepared = arms.each_with_index.map { |arm, index| gin_query_terms(stored, names[index], arm) }
+          return nil if prepared.any?(&:nil?)
+          ordinals = prepared.each_with_index.flat_map { |(terms, mode), index| gather_gin_terms(stored, names[index], terms, mode) }.uniq { |row| auxiliary_row_identity(row) }
+        end
         keys = auxiliary_row_keys(stored)
         ordinals.sort_by! { |ordinal| keys[ordinal] }
       end
@@ -53,8 +59,11 @@ module JedNative
           match = terms.filter_map { |term| auxiliary_term(term, key, metadata[:kind]) }.first
           [position, *match] if match
         end
+        combined = false
         if metadata[:kind] == 'gin'
-          arms = arms.first(1)
+          # Accelerable conjuncts on two or more key columns are one combined
+          # gather of the AND of their term trees (gin.md §4.4).
+          combined = arms.length > 1
           if arms.empty?
             terms.each do |term|
               next unless term.kind == :binary && term.value == 'or'
@@ -73,14 +82,91 @@ module JedNative
             end
           end
         end
-        bounds << { kind: metadata[:kind], name: name, arms: arms } unless arms.empty?
+        next if arms.empty?
+        bound = { kind: metadata[:kind], name: name, arms: arms }
+        bound[:combined] = true if combined
+        bounds << bound
+      end
+      if bounds.none? { |bound| bound[:kind] == 'gin' } && (multi = gin_multi_arm_bound(stored, terms))
+        bounds << multi
       end
       bounds
+    end
+
+    # The multi-arm GIN bound (gin.md §6.3, query.gin_bitmap_or) of a relation
+    # with no other GIN candidate: the first OR conjunct whose every disjunct
+    # resolves to a GIN (index, key column) — indexes in name byte order, key
+    # columns in key order. Each arm gathers through its own index.
+    def gin_multi_arm_bound(stored, terms)
+      indexes = stored[:native_auxiliary_indexes] || {}
+      serving = indexes.keys.select { |name| indexes[name][:kind] == 'gin' }.sort_by(&:b)
+      serving.reject! do |name|
+        predicate = indexes[name][:predicate]
+        predicate && !conjunctions(predicate).all? { |part| terms.any? { |term| same_key_expression?(part, term) } }
+      end
+      return nil if serving.empty?
+      terms.each do |term|
+        next unless term.kind == :binary && term.value == 'or'
+        arms, names = [], []
+        resolved = disjunction_terms(term).all? do |branch|
+          parts = conjunctions(branch)
+          serving.any? do |name|
+            indexes[name][:expressions].each_with_index.any? do |key, position|
+              match = parts.filter_map { |part| auxiliary_term(part, key, 'gin') }.first
+              next false unless match
+              arms << [position, *match]
+              names << name
+              true
+            end
+          end
+        end
+        next unless resolved && !arms.empty?
+        return { kind: 'gin', name: names.first, arms: arms, arm_names: names, label: names.uniq.join(', ') }
+      end
+      nil
     end
 
     private
 
     def auxiliary_row_identity(row) = row.is_a?(PagedRow) ? row.storage_key : row
+
+    # A combined multi-column gather (gin.md §4.4): each column's terms in key
+    # order; a provably-empty column empties the bound, a full-scan-fallback
+    # column is left to the residual (nil when every column falls back).
+    def combined_gin_gather(stored, name, arms)
+      trees = []
+      arms.each do |arm|
+        prepared = gin_query_terms(stored, name, arm)
+        next if prepared.nil?
+        terms, mode = prepared
+        if mode == :tree
+          trees << terms
+        else
+          return [] if terms.empty?
+          trees << { mode: mode, terms: terms.uniq.sort, children: [] }
+        end
+      end
+      return nil if trees.empty?
+      tree = gin_tree_node(:all, trees)
+      gather_gin_terms(stored, name, tree, :tree)
+    end
+
+    # A normalized term-tree node (gin.md §2.2): same-mode nodes and lone
+    # leaves splice in, leaves distinct in byte order, one child is that child.
+    def gin_tree_node(mode, parts)
+      terms, children = [], []
+      parts.each do |part|
+        if part[:mode] == mode || part[:children].empty? && part[:terms].length == 1
+          terms.concat(part[:terms])
+          children.concat(part[:children])
+        else
+          children << part
+        end
+      end
+      terms = terms.uniq.sort
+      return children.first if terms.empty? && children.length == 1
+      { mode: mode, terms: terms, children: children }
+    end
 
     def auxiliary_row_keys(stored)
       return Hash.new { |_, row| row.storage_key } if stored[:rows].is_a?(PagedRows)

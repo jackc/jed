@@ -349,8 +349,11 @@ module JedNative
       return access unless access[:kind] == :gin
       estimate = statistics_gin_bound(stored, access)
       return access unless estimate
-      index = stored[:native_auxiliary_indexes][access[:name]]
-      pages = estimate[:entries].zero? ? 0 : [[estimate_scale(index[:node_count], estimate[:entries], estimate[:total_entries]), index[:height]].max, index[:node_count]].min
+      # Each index's pages scale its own arms' entries (gin.md §6.3).
+      pages = estimate[:entries].zero? ? 0 : estimate[:indexes].sum do |name, entries, total|
+        index = stored[:native_auxiliary_indexes][name]
+        [[estimate_scale(index[:node_count], entries, total), index[:height]].max, index[:node_count]].min
+      end
       rows = estimate[:rows]
       if access[:order] != :blocking && statement&.dig(:limit, :kind) == :literal
         limit = statement[:limit][:value]

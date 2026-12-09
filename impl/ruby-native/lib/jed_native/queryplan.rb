@@ -364,7 +364,7 @@ module JedNative
         key += "; intervals=#{access[:intervals]}"
         key += "; arrays=#{access[:arrays]}" if access[:arrays].positive?
         key
-      when :gin then "GIN bound: using #{access[:name]}"
+      when :gin then "GIN bound: using #{access[:label] || access[:name]}"
       when :gist then "GiST bound: using #{access[:name]}"
       else raise Error.new('0A000', 'access path has no EXPLAIN estimator')
       end

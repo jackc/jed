@@ -309,6 +309,12 @@ module JedNative
         structure[:node_count]
       elsif rows.zero?
         0
+      elsif access[:arm_names]
+        # A multi-arm bound prices each distinct index it reads (gin.md §6.3).
+        access[:arm_names].uniq.sum do |name|
+          metadata = stored[:native_auxiliary_indexes][name]
+          [[candidate_selectivity(metadata[:node_count], access, stored), metadata[:height]].max, metadata[:node_count]].min
+        end
       else
         [[candidate_selectivity(index[:node_count], access, stored), index[:height]].max, index[:node_count]].min
       end
@@ -425,7 +431,10 @@ module JedNative
           denominator = access[:kind] == :gist && !Types::RANGES.key?(metadata[:types][position]) ? 200 : 100
           [null, denominator]
         end
-        if access[:kind] == :gin
+        if access[:kind] == :gin && access[:combined]
+          # A combined bound folds its columns' classes with AND (gin.md §4.4).
+          parts.reduce(count) { |n, (null, denominator)| null ? 0 : (n + denominator - 1) / denominator }
+        elsif access[:kind] == :gin
           [count, parts.sum { |null, denominator| null ? 0 : (count + denominator - 1) / denominator }].min
         else
           parts.reduce(count) { |n, (null, denominator)| null ? 0 : (n + denominator - 1) / denominator }
