@@ -842,8 +842,10 @@ func arrayGetSlice(a *ArrayVal, los, his []*int64) Value {
 // so they cannot drift:
 //
 //   - a NULL-typed side takes the other side's type;
-//   - integer widths promote to the widest, integer with decimal → decimal;
-//   - float widths promote to the widest (f32 with f64 → f64; float never meets int/decimal);
+//   - two different built-in scalars unify by PostgreSQL's select_common_type over the registered
+//     categories, preferred flags and implicit casts (commonBuiltinScalar, builtin-registration.md
+//     D9): integer widths promote to the widest, integer with decimal → decimal, f32 with f64 → f64,
+//     bpchar with text → the first; float never meets int/decimal (no implicit cast);
 //   - two arrays unify element-wise when the elements differ only in integer width (a value no-op —
 //     every integer is one i64); any other element difference fails;
 //   - two anonymous records (ROW(…) results) of the same arity unify field-wise by the same
@@ -860,15 +862,6 @@ func commonType(a, b resolvedType) (resolvedType, bool) {
 		return b, true
 	case b.kind == rtNull:
 		return a, true
-	case a.kind == rtInt && b.kind == rtInt:
-		return resolvedType{kind: rtInt, intTy: promote(a, b)}, true
-	case (a.kind == rtInt || a.kind == rtDecimal) && (b.kind == rtInt || b.kind == rtDecimal):
-		return resolvedType{kind: rtDecimal}, true
-	case isFloatKind(a.kind) && isFloatKind(b.kind):
-		if a.kind == rtFloat64 || b.kind == rtFloat64 {
-			return resolvedType{kind: rtFloat64}, true
-		}
-		return resolvedType{kind: rtFloat32}, true
 	case a.kind == rtArray && b.kind == rtArray:
 		elem, ok := commonArrayElement(*a.elem, *b.elem)
 		if !ok {
@@ -877,15 +870,79 @@ func commonType(a, b resolvedType) (resolvedType, bool) {
 		return resolvedType{kind: rtArray, elem: &elem}, true
 	case isAnonymousRecord(a) && isAnonymousRecord(b):
 		return commonRecord(a, b)
-	case (a.kind == rtBpchar && b.kind == rtText) || (a.kind == rtText && b.kind == rtBpchar):
-		// bpchar and text cast implicitly both ways, so the first one wins (PostgreSQL's
-		// select_common_type — bpchar.md §5).
-		return a, true
 	case resolvedTypeEqual(a, b):
 		return a, true
-	default:
+	}
+	sa, okA := builtinScalarOf(a)
+	sb, okB := builtinScalarOf(b)
+	if !okA || !okB {
 		return resolvedType{}, false
 	}
+	st, ok := commonBuiltinScalar(sa, sb)
+	if !ok {
+		return resolvedType{}, false
+	}
+	return resolvedTypeOf(st), true
+}
+
+// builtinScalarOf is t's built-in scalar type: a role type's kind, or a preloaded type's scalar.
+func builtinScalarOf(t resolvedType) (scalarType, bool) {
+	switch t.kind {
+	case rtJson:
+		return scalarJson, true
+	case rtJsonb:
+		return scalarJsonb, true
+	case rtJsonPath:
+		return scalarJsonPath, true
+	}
+	return resolvedToScalar(t)
+}
+
+// commonBuiltinScalar is PostgreSQL's select_common_type over two built-in scalar types
+// (builtin-registration.md D9), read from the registered data — scalars.toml's categories and
+// preferred flags and casts.toml's implicit casts — not from a per-pair rule: types of different
+// categories do not unify; the second becomes the candidate when the first is not preferred and an
+// implicit cast reaches it one way only; the other must then reach the candidate. So integer widths
+// promote to the widest, an integer with a decimal is decimal, f32 with f64 is f64, bpchar with text
+// is the first (implicit both ways, bpchar.md §5), and int with float (no cast) does not unify.
+func commonBuiltinScalar(a, b scalarType) (scalarType, bool) {
+	if a == b {
+		return a, true
+	}
+	catA, prefA := scalarCategory(a)
+	if catB, _ := scalarCategory(b); catA != catB {
+		return 0, false
+	}
+	cand, other := a, b
+	if !prefA && builtinImplicitCast(a, b) && !builtinImplicitCast(b, a) {
+		cand, other = b, a
+	}
+	if !builtinImplicitCast(other, cand) {
+		return 0, false
+	}
+	return cand, true
+}
+
+// builtinImplicit holds casts.toml's implicit casts by (source, target) scalar code.
+var builtinImplicit = func() map[[2]scalarType]bool {
+	m := map[[2]scalarType]bool{}
+	for _, row := range castRows {
+		if row.Context != CastImplicit {
+			continue
+		}
+		from, ok1 := scalarTypeFromName(row.From)
+		to, ok2 := scalarTypeFromName(row.To)
+		if !ok1 || !ok2 {
+			panic("casts.toml names an unknown type: " + row.From + " -> " + row.To)
+		}
+		m[[2]scalarType{from, to}] = true
+	}
+	return m
+}()
+
+// builtinImplicitCast reports a casts.toml implicit cast from a to b.
+func builtinImplicitCast(a, b scalarType) bool {
+	return builtinImplicit[[2]scalarType{a, b}]
 }
 
 // commonArrayElement is the common element type of two arrays (commonType's array arm): integer
