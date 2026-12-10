@@ -26,9 +26,10 @@
 > the plain aggregate kernels offered, no format change) are built (2026-12-10), and so is its SQL
 > spelling `CREATE AGGREGATE f(t) (KERNEL = 'k')` (§8 item 12 (a), format v82; 2026-12-10); item 3's function registrations
 > (generated `RegisterFunction` calls naming the row kernels, shared reserved entries, a family slot
-> meeting a kernel contract, the matcher path beside the catalog path and the every-row cross-check;
-> no format change) are built in Go (2026-12-10; Rust and TypeScript following), the switch stopped
-> for a decision on one error, the operator and aggregate registrations not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> meeting a kernel contract, the every-row cross-check, and the switch of scalar function calls to
+> the host matcher with the catalog function path deleted; no format change) are built in Go
+> (2026-12-10; Rust and TypeScript following), the operator and aggregate registrations not
+> built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1356,9 +1357,11 @@ preloaded tier (item 4).
    core, and jed vouches for them being pure, metered and byte-identical across cores
    (layout-classes §12 item 3); a callback is the registrant's code and the registrant's
    responsibility. Either registrant may name either kind.
-4. **Catalog rows register by an internal call** (step 6a, until 6c; the function rows also
-   register through `RegisterFunction` since 6c item 3, Go, while their calls still resolve by
-   the catalog path). `registerBuiltins` registers
+4. **Catalog rows register by an internal call** (step 6a, until 6c). *Retired for the function
+   rows an engine kernel implements (6c item 3, Go; Rust and TypeScript following):* they register
+   through `RegisterFunction` and their calls resolve through the host matcher; their catalog rows
+   stay data that the resolver hooks, collation derivation and a host argument's slot conversion
+   read. The operator, aggregate and window rows still register by the internal call. `registerBuiltins` registers
    each catalog.toml row into the reserved component's tier through an internal registration, not
    `RegisterFunction`, `RegisterOperator` or `RegisterAggregate`. A row names no kernel: its
    evaluation arm is the engine code its name and slots select, which no public registration can
@@ -1819,20 +1822,28 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         `NULL`, a `$N`, bare string literals and numeric constants, every one- and two-argument
         combination — through both paths and compares the node, type, parameter types, statement
         flags and error: they agree everywhere except one case, and the corpus passes with either
-        path. **Stopped for a decision, the switch not made:** a host type with implicit casts to
-        two integer types (`i32` and `i64`) as the argument of `abs` or `to_char` is `42883` by the
-        catalog path, whose one integer-family row admits neither cast (arg-coercion.md §4, "casts
-        reaching two types of the family admit neither"), and `42725` by the split registrations,
-        each reached by one cast at the same cost — PostgreSQL's outcome for its three `abs`
-        functions. Moving it is an error change this step excludes; keeping `42883` needs a family
-        slot naming a kernel per member, which no registration states. The catalog path stays
-        live (`catalogFunctionPath`) until it is decided. **Not built:** the switch and deletion
-        of the catalog path; the operator rows' `RegisterOperator` calls (a reserved operator
+        path. One error moved, decided (2026-12-10) for PostgreSQL's outcome: a host type with
+        implicit casts to two integer types (`i32` and `i64`) as the argument of `abs` or
+        `to_char` was `42883` by the catalog path, whose one integer-family row admitted neither
+        cast, and is `42725` by the per-type registrations, each reached by one cast at the same
+        cost, as PostgreSQL's `abs(int4)` and `abs(int8)` are. arg-coercion.md §4's "admit neither"
+        is a family slot's rule; a row registered per type (and `sum` and `avg` when the aggregate
+        rows register) resolves as PostgreSQL's per-type overloads do. Pinned by the `layouts`
+        extension's `twin16` (`types/host_cast_grading_jed.test`). *Switch built in Go
+        (2026-12-10; Rust and TypeScript following).* A scalar function call resolves through
+        `matchScalarCall` alone; `selectScalarOverload`, `lookupScalarOverload`,
+        `selectUnknownOverload`, the built-in candidates of the coercion pass (`scoreBuiltin`, the
+        built-in-first tie, `pickByUnknownPositions`) and `adoptScalarOverload` are deleted, as
+        is the cross-check, which had nothing left to compare. No corpus result, cost, `EXPLAIN` or
+        estimate moved. Planning the function-dense statement costs about 4% more (Go,
+        `PlanBuiltinCalls` 258 → 267 µs median, 1292 → 1300 allocations), all of it the
+        matcher's passes (2.7% of the profile); building an environment and creating a database
+        are unchanged. **Not built:** the operator rows' `RegisterOperator` calls (a reserved operator
         binds a function by registry id, so the reserved tier's functions need ids the operator
         registry can name; the grammar's precedence and D8's closed comparisons kept); the
         aggregate rows' `RegisterAggregate` calls (`sum` and `avg` name per-type kernels and split
-        as `abs` does); the window rows (no registration names a window kernel); and offering the
-        scalar and operator row kernels, which waits for their rows' public path.
+        as `abs` does); and offering the scalar and operator row kernels. The window rows stay on
+        their kernel path: no registration names a window kernel.
      4. **Class A hooks retire**, name by name, each name's rows registering as signatures with
         steps 3a–3c's features and keeping every error, unknown-argument outcome and implicit-cast
         node its resolver gives: first the family and `promoted` names (`resolve_div`,

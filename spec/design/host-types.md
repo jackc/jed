@@ -1160,6 +1160,7 @@ among them is `42725`; `inet` registers likewise under `jed.example/inet`.
 |---|---|---|
 | `ord16`, `ord32`, `ord64` | `int16`, `int32`, `int64` | `#` then an optional `-` and one or more ASCII digits, read as an `i64` (`#-42`); output the same, without leading zeros |
 | `wide16`, `wide32`, `wide64` | `int16`, `int32`, `int64` | as the `ord` types |
+| `twin16` | `int16` | as the `ord` types |
 | `isodate` | `int32` | `date`'s, through the `date_io` type codec (§2) |
 | `rawbytes` | `varbytes` | `bytea`'s, through the `bytea_io` type codec (§2) |
 | `hex3`, `hex8`, `hex16` | `bytes(3)`, `bytes(8)`, `bytes(16)` | exactly `2n` hex digits, either case; output in lowercase |
@@ -1202,7 +1203,9 @@ cast reconciles a `flag` with a `boolean` and `flag` stays refused where a boole
 The `wide` chain's kernel casts (§5.2, corpus `types/host_cast_grading_jed.test`): `wide16 → wide32`
 implicit via `int16_to_int32` at cost 1, `wide32 → wide64` via `int32_to_int64` at 1, `wide16 →
 wide64` via `int16_to_int64` at 2, and `wide64 → wide16` assignment via `int64_to_int16`, registered
-after the `flag` casts.
+after the `flag` casts; then `twin16 → i32` implicit via `int16_to_int32` and `twin16 → i64` implicit
+via `int16_to_int64`, both at the default cost, so a call with one overload per integer type (`abs`)
+ties (`42725`) while a family slot admits neither cast (`42883`; arg-coercion.md §4).
 **Operators:** `+ (ord64, i64)` via `ord_add`, then the generic operator `<-> (ord64, ord64)` and
 `^ (ord64, ord64)` (a ranked symbol with no built-in meaning), both via `ord_distance` — a symbol jed has no built-in for ([grammar.md §4](grammar.md);
 corpus `types/host_generic_operator_jed.test`).

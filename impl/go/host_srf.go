@@ -364,7 +364,7 @@ func resolveHostSetCall(s *scope, fc *funcCallExpr, params *paramTypes) (*rExpr,
 		r, t, err := finishHostCall(s, fc, &forms[k], rargs, nil, false, params)
 		return r, t, err == nil, err
 	}
-	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, false, false, rargs, tys, ag, params); err != nil || ok {
+	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, false, rargs, tys, ag, params); err != nil || ok {
 		return r, t, ok, err
 	}
 	if literals := bareStringLiterals(fc.Args); literals != nil {

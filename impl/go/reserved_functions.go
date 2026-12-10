@@ -144,12 +144,6 @@ func bindReservedCall(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*rEx
 	return node, resolvedTypeOf(result), nil
 }
 
-// catalogFunctionPath selects the catalog path for a scalar call (selectScalarOverload and the
-// coercion pass over the catalog rows) in place of the host matcher over the reserved registrations
-// (matchScalarCall). The catalog path stays live until the switch (builtin-registration.md §7 step 6c
-// item 3); the every-row cross-check (TestReservedFunctionCrossCheck) runs both.
-var catalogFunctionPath = true
-
 // matchScalarCall resolves a scalar function call of resolved arguments rargs, of types tys, through
 // the host signature matcher over the reserved registrations of its name and the host functions'
 // forms (builtin-registration.md §7 step 6c item 3; extensibility.md §4.2): a reserved registration
@@ -172,7 +166,7 @@ func matchScalarCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolvedT
 	if len(reserved) > 0 {
 		forms = append(slices.Clip(reserved), forms...)
 	}
-	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, false, false, rargs, tys, ag, params); err != nil || ok {
+	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, false, rargs, tys, ag, params); err != nil || ok {
 		return r, t, err
 	}
 	if literals := bareStringLiterals(fc.Args); literals != nil {

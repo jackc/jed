@@ -102,45 +102,6 @@ func variadicFuncID(name string) variadicFunc {
 	}
 }
 
-// lookupScalarOverload returns the matched scalar-function overload row for name over the resolved
-// argument types: the Kind=="function" catalog row whose ArgFamilies agree by arity + per-slot
-// family. nil ⇒ no overload (42883). make_interval resolves on its own named/defaulted path (§11).
-func (t *reservedTier) lookupScalarOverload(name string, tys []resolvedType) *operatorDesc {
-	for _, o := range t.functionRows(name) {
-		if len(o.ArgFamilies) != len(tys) {
-			continue
-		}
-		match := true
-		for j, slot := range o.ArgFamilies {
-			if !familyMatches(slot, tys[j]) {
-				match = false
-				break
-			}
-		}
-		if match {
-			return o
-		}
-	}
-	return nil
-}
-
-// selectScalarOverload selects the scalar-function overload for name over the resolved argument
-// types, where an argument of the untyped NULL type (a bare NULL, or a $N with no context) is
-// unknown-typed and adopts a slot's family (functions.md §9.1). nil, nil when no built-in row
-// matches (the caller tries the host registry, then 42883); 42725 when the overloads cannot decide.
-func (t *reservedTier) selectScalarOverload(name string, tys []resolvedType) (*operatorDesc, error) {
-	anyUnknown := false
-	for _, ty := range tys {
-		if ty.kind == rtNull {
-			anyUnknown = true
-		}
-	}
-	if !anyUnknown {
-		return t.lookupScalarOverload(name, tys), nil
-	}
-	return t.selectUnknownOverload(name, tys, nil)
-}
-
 // literalAdapts reports whether a bare string literal can be read as a value of a slot's family:
 // the families whose input the literal resolver converts (resolveNode's literalText case), plus
 // text itself and the unconstrained any. The numeric and boolean families are not among them.
@@ -150,69 +111,6 @@ func literalAdapts(slot string) bool {
 		return true
 	}
 	return false
-}
-
-// selectUnknownOverload is the unknown-argument rule of functions.md §9.1. An argument of the
-// untyped NULL type is unknown and matches any slot; so is a position marked in literals (a bare
-// string literal), which matches only the slots literalAdapts admits.
-func (t *reservedTier) selectUnknownOverload(name string, tys []resolvedType, literals []bool) (*operatorDesc, error) {
-	unknown := func(i int) bool { return tys[i].kind == rtNull || (literals != nil && literals[i]) }
-	var candidates []*operatorDesc
-	for _, o := range t.functionRows(name) {
-		if len(o.ArgFamilies) != len(tys) {
-			continue
-		}
-		match := true
-		for j, slot := range o.ArgFamilies {
-			switch {
-			case literals != nil && literals[j]:
-				match = literalAdapts(slot)
-			case tys[j].kind == rtNull:
-			default:
-				match = familyMatches(slot, tys[j])
-			}
-			if !match {
-				break
-			}
-		}
-		if match {
-			candidates = append(candidates, o)
-		}
-	}
-	switch len(candidates) {
-	case 0:
-		return nil, nil
-	case 1:
-		return candidates[0], nil
-	}
-	isUnknown := make([]bool, len(tys))
-	for i := range tys {
-		isUnknown[i] = unknown(i)
-	}
-	return pickByUnknownPositions(name, candidates, isUnknown)
-}
-
-// pickByUnknownPositions is step 3 of the unknown-argument rule (functions.md §9.1), over two or
-// more candidate rows: D9's one rule (builtin-registration.md), PostgreSQL's func_select_candidate
-// unknown-position narrowing over each row's slot categories (familyCategory), the rule host
-// candidates take too (pickCategoryCandidate). Exactly one must remain; anything else is 42725. The
-// argument-coercion pass applies it to its tied built-in candidates too (arg-coercion.md §4).
-func pickByUnknownPositions(name string, candidates []*operatorDesc, unknown []bool) (*operatorDesc, error) {
-	pairs := make([][]catPair, len(candidates))
-	for i, o := range candidates {
-		row := make([]catPair, len(o.ArgFamilies))
-		for j, fam := range o.ArgFamilies {
-			if unknown[j] {
-				row[j].cat, row[j].pref = familyCategory(fam)
-			}
-		}
-		pairs[i] = row
-	}
-	k := pickCategoryCandidate(pairs, unknown)
-	if k < 0 {
-		return nil, ambiguousFuncOverload(name)
-	}
-	return candidates[k], nil
 }
 
 // pickHostUnknownCandidate is PostgreSQL's func_select_candidate unknown-position rule over host
@@ -3870,56 +3768,10 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 		rargs = append(rargs, r)
 		tys = append(tys, t)
 	}
-	if !catalogFunctionPath {
-		return matchScalarCall(s, fc, rargs, tys, ag, params)
-	}
-	// Pick the overload by argument families, its result type by the catalog `result` code, and
-	// its kernel id by name + family (extensibility.md §5) — replacing the old hand-written
-	// (name, arg-types) switch. abs's "promoted" gives the operand's own type (its boundary
-	// range-checks for integers, its width for floats); round's numeric overloads return decimal,
-	// its float overloads f64; the remaining float functions return f64; the uuid
-	// extractors/generators return their catalog scalar id.
-	// A built-in overload wins over any host overload of the same signature (extensibility.md §4.2),
-	// so the built-in catalog is consulted first; a host function is reached only when no built-in
-	// matches (a host-only name, or a host overload over a signature the built-in name does not
-	// accept).
-	desc, err := reservedOf(s).selectScalarOverload(name, tys)
-	if err != nil {
-		return nil, resolvedType{}, err
-	}
-	if desc != nil {
-		return adoptScalarOverload(s, fc, desc, rargs, tys, nil, ag, params)
-	}
-	// Host-registered scalar function (extensibility.md §4.2): exact scalar signature, no implicit
-	// promotion. index holds the frozen-registry id; cText carries the name for EXPLAIN. A function
-	// with defaults or a variadic parameter takes the call in the form its notation gives it
-	// (extensibility.md §4.2.7).
-	forms := hostRegistryOf(s).callForms(name, len(tys), nil, false)
-	if k, ok := hostExactSigMatch(formSigs(forms), formIndexes(forms), tys); ok {
-		return finishHostCall(s, fc, &forms[k], rargs, nil, false, params)
-	}
-	// No signature matches as written: the cheapest implicit argument coercions select among the
-	// built-in and host overloads (arg-coercion.md §4) — sqrt(2) takes sqrt(decimal), sin(1)
-	// sin(float), a host f(i64) an i32 argument.
-	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, true, false, rargs, tys, ag, params); err != nil || ok {
-		return r, t, err
-	}
-	// No overload takes the bare string literals as text, so retry with them unknown-typed, as
-	// PostgreSQL types them (functions.md §9.1): sha256('abc') reads 'abc' as bytea input. The
-	// built-in overloads are tried first, then the host-registered functions.
-	if literals := bareStringLiterals(fc.Args); literals != nil {
-		desc, err := reservedOf(s).selectUnknownOverload(name, tys, literals)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		if desc != nil {
-			return adoptScalarOverload(s, fc, desc, rargs, tys, literals, ag, params)
-		}
-		if r, t, ok, err := resolveHostLiteralCall(s, fc, forms, rargs, tys, literals, false, ag, params); err != nil || ok {
-			return r, t, err
-		}
-	}
-	return nil, resolvedType{}, noFuncOverload(name)
+	// The reserved registrations of the name (every catalog row an engine kernel implements,
+	// registered through RegisterFunction) and the host functions' forms, through the host signature
+	// matcher (builtin-registration.md §7 step 6c item 3).
+	return matchScalarCall(s, fc, rargs, tys, ag, params)
 }
 
 // resolveHostLiteralCall is the host half of the bare-string-literal retry (functions.md §9.1): the
@@ -4276,7 +4128,6 @@ func decimalArgument(t resolvedType) bool {
 // function (by registry id), its total score, and the type each coerced position converts to
 // (hasTarget false where the argument matches as written).
 type coercedCandidate struct {
-	builtin   *operatorDesc
 	host      int
 	score     int
 	targets   []scalarType
@@ -4288,41 +4139,6 @@ type coercedCandidate struct {
 	// per-call types once adopted.
 	gen  *genericBinding
 	call *genericCall
-}
-
-// scoreBuiltin scores a built-in row against the call (arg-coercion.md §4): a family slot costs 0
-// for any member type, any, or an unknown-typed argument, else the cheapest row into one of its
-// member types. A host-registered argument fits a slot through the one registered implicit cast
-// into a member type, at the cast's coercion cost (host-types.md §5.2). ok=false when some position is not
-// admitted.
-func scoreBuiltin(reg *hostRegistry, desc *operatorDesc, srcs []argSource, tys []resolvedType) (coercedCandidate, bool) {
-	c := coercedCandidate{builtin: desc, targets: make([]scalarType, len(srcs)), hasTarget: make([]bool, len(srcs))}
-	for i, slot := range desc.ArgFamilies {
-		if srcs[i].kind == argUnknown || familyMatches(slot, tys[i]) {
-			continue
-		}
-		if h := srcs[i].host; h != nil && !h.preloaded() {
-			hc := hostSlotCast(reg, h, slot)
-			if hc == nil {
-				return coercedCandidate{}, false
-			}
-			if c.casts == nil {
-				c.casts = make([]*hostCastEntry, len(srcs))
-			}
-			c.score += hc.cost
-			c.casts[i] = hc
-			continue
-		}
-		cost, to, ok := cheapestCoercion(srcs[i], func(to scalarType) bool {
-			return argFamily(resolvedTypeOf(to)) == slot
-		})
-		if !ok {
-			return coercedCandidate{}, false
-		}
-		c.score += cost
-		c.targets[i], c.hasTarget[i] = to, true
-	}
-	return c, true
 }
 
 // hostSlotCast is the registered implicit cast bringing host type h into a built-in function slot
@@ -4401,14 +4217,10 @@ func scoreHost(reg *hostRegistry, id int, argTypes []hostSigType, srcs []argSour
 // host-types.md §6.2 among the tied host functions), and anything still tied is 42725. Over host
 // candidates alone it is a host operator's pass (op, extensibility.md §4.2.2) or that of a call only
 // host functions can take. ok=false when no candidate admits the call.
-func resolveCoercedCallWith(s *scope, fc *funcCallExpr, forms []hostCallForm, builtins, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
-	chosen, ctys, ok, err := matchCoerced(s, fc, formIndexes(forms), formSigs(forms), formGens(forms), formEntries(forms), builtins, op, rargs, tys, ag, params, formTiers(forms))
+func resolveCoercedCallWith(s *scope, fc *funcCallExpr, forms []hostCallForm, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	chosen, ctys, ok, err := matchCoerced(s, fc, formIndexes(forms), formSigs(forms), formGens(forms), formEntries(forms), op, rargs, tys, ag, params, formTiers(forms))
 	if err != nil || !ok {
 		return nil, resolvedType{}, false, err
-	}
-	if chosen.builtin != nil {
-		r, t, err := adoptScalarOverload(s, fc, chosen.builtin, rargs, ctys, nil, ag, params)
-		return r, t, true, err
 	}
 	if e := forms[chosen.host].entry; e != nil {
 		r, t, err := bindReservedCall(s, fc, e, rargs, ctys, nil, ag, params)
@@ -4423,7 +4235,7 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, forms []hostCallForm, bu
 // reads, bound by bindGeneric): the chosen candidate and the argument types after its coercions, rargs
 // rewritten for them (a re-resolved literal, a cast node, an unknown argument adopting its host slot).
 // ok=false when no candidate admits the call.
-func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, genOf hostGenericOf, resOf hostReservedOf, builtins, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes, tierOf func(int) int) (coercedCandidate, []resolvedType, bool, error) {
+func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, genOf hostGenericOf, resOf hostReservedOf, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes, tierOf func(int) int) (coercedCandidate, []resolvedType, bool, error) {
 	name := fc.Name
 	srcs := make([]argSource, len(fc.Args))
 	for i, a := range fc.Args {
@@ -4431,16 +4243,6 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 	}
 	var cands []coercedCandidate
 	reg := hostRegistryOf(s)
-	if builtins {
-		for _, o := range reg.reservedTier().functionRows(name) {
-			if len(o.ArgFamilies) != len(fc.Args) {
-				continue
-			}
-			if c, ok := scoreBuiltin(reg, o, srcs, tys); ok {
-				cands = append(cands, c)
-			}
-		}
-	}
 	var cargs []callArg
 	for _, id := range hostIDs {
 		if fn := genericOf(genOf, id); fn != nil {
@@ -4465,23 +4267,13 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 			minScore = c.score
 		}
 	}
-	anyBuiltin := false
 	kept := cands[:0]
 	for _, c := range cands {
 		if c.score == minScore {
 			kept = append(kept, c)
-			anyBuiltin = anyBuiltin || c.builtin != nil
 		}
 	}
-	if anyBuiltin {
-		builtins := kept[:0]
-		for _, c := range kept {
-			if c.builtin != nil {
-				builtins = append(builtins, c)
-			}
-		}
-		kept = builtins
-	} else if tierOf != nil {
+	if tierOf != nil {
 		// A tie between components goes to the earliest: a later component, a database's
 		// definitions included, changes resolution only by a strictly cheaper match (D1 item 2,
 		// D12 item 4).
@@ -4495,21 +4287,6 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 	switch {
 	case len(kept) == 1:
 		chosen = kept[0]
-	case kept[0].builtin != nil:
-		descs := make([]*operatorDesc, len(kept))
-		for i, c := range kept {
-			descs[i] = c.builtin
-		}
-		pick, err := pickByUnknownPositions(name, descs, unknown)
-		if err != nil {
-			return coercedCandidate{}, nil, false, err
-		}
-		for _, c := range kept {
-			if c.builtin == pick {
-				chosen = c
-				break
-			}
-		}
 	default:
 		if hostTieHasGeneric(kept) {
 			kept = mostExactCoerced(kept, sigOf, srcs, unknown)
@@ -4581,8 +4358,8 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 			ctys[i] = resolvedTypeOf(to)
 		}
 	}
-	if chosen.builtin != nil || reserved {
-		// A built-in's unknown arguments are adopted as it binds (bindReservedCall).
+	if reserved {
+		// A reserved registration's unknown arguments are adopted as it binds (bindReservedCall).
 		return chosen, ctys, true, nil
 	}
 	// An unknown-typed argument adopts its slot's declared type (functions.md §9.1).
@@ -4648,48 +4425,6 @@ func bareStringLiterals(args []*exprNode) []bool {
 		}
 	}
 	return out
-}
-
-// adoptScalarOverload builds the call node for a selected built-in overload. An unknown-typed
-// argument first adopts its slot's family (functions.md §9.1): a bare $N, or a bare string literal
-// marked in literals, is re-resolved with that family's type (recording a $N's type, input-
-// converting a literal); a bare NULL stays a NULL node of that type.
-func adoptScalarOverload(s *scope, fc *funcCallExpr, desc *operatorDesc, rargs []*rExpr, tys []resolvedType, literals []bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	name := fc.Name
-	for i := range tys {
-		literal := literals != nil && literals[i]
-		if tys[i].kind != rtNull && !literal {
-			continue
-		}
-		st, ok := familyParamType(desc.ArgFamilies[i])
-		if !ok {
-			continue
-		}
-		if fc.Args[i].Kind == exprParam || literal {
-			r, t, err := resolve(s, *fc.Args[i], &st, ag, params)
-			if err != nil {
-				return nil, resolvedType{}, err
-			}
-			rargs[i], tys[i] = r, t
-		} else {
-			tys[i] = resolvedTypeOf(st)
-		}
-	}
-	// The row's arm is its engine kernel at these argument types (kernels.toml builtin,
-	// builtin-registration.md §7 step 6c item 1), bound as a registration naming it would be.
-	rk := desc.kernelAt(tys)
-	if rk == nil {
-		panic("BUG: catalog function " + name + " has no engine kernel at its argument types")
-	}
-	epoch := name == "date_part" && len(rargs) > 0 && rargs[0].kind == reConstText && strings.EqualFold(rargs[0].cText, "epoch")
-	params.nonimmutable = params.nonimmutable || (desc.Volatility != "immutable" && !epoch)
-	params.attemptUnsafe = params.attemptUnsafe || desc.Volatility == "volatile"
-	result := scalarResultType(desc.Result, tys)
-	node, err := rk.bind(kernelCall{k: rk.kernel, args: rargs, tys: tys, result: result, s: s, params: params})
-	if err != nil {
-		return nil, resolvedType{}, err
-	}
-	return node, resolvedTypeOf(result), nil
 }
 
 // fixedSlotMatches reports whether a VARIADIC function's FIXED parameter (concat_ws's separator,

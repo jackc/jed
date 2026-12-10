@@ -315,7 +315,7 @@ func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx
 			return r, rt, true, completeHostCall(s, params, r, fc.Args)
 		}
 	}
-	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, false, true, rargs, tys, ag, params); err != nil || ok {
+	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, true, rargs, tys, ag, params); err != nil || ok {
 		return r, t, ok, err
 	}
 	if literals != nil {
@@ -350,7 +350,7 @@ func resolveHostPrefixOperator(s *scope, sym string, operand exprNode, ag *aggCt
 		r, t := hostCallNode(reg, id, sym, rargs, true)
 		return r, t, true, completeHostCall(s, params, r, fc.Args)
 	}
-	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, false, true, rargs, tys, ag, params); err != nil || ok {
+	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, true, rargs, tys, ag, params); err != nil || ok {
 		return r, t, ok, err
 	}
 	if literals := bareStringLiterals(fc.Args); literals != nil {
@@ -641,7 +641,7 @@ func resolveHostFunctionCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *par
 		r, t, err := finishHostCall(s, fc, &forms[k], rargs, nil, false, params)
 		return r, t, err == nil, err
 	}
-	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, false, false, rargs, tys, ag, params); err != nil || ok {
+	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, false, rargs, tys, ag, params); err != nil || ok {
 		return r, t, ok, err
 	}
 	if literals := bareStringLiterals(fc.Args); literals != nil {

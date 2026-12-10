@@ -4,7 +4,9 @@
 # int16_to_int64; no function backs them), declared at coercion costs 1, 1 and 2 as jed's own integer
 # widenings are, and wide64 → wide16 an assignment cast through int64_to_int16. A call grades its
 # candidates by those costs, so widest(wide16) takes the one-step overload (with a flat cost for every
-# host cast it tied, 42725); a call whose candidates still cost the same is 42725. The registration
+# host cast it tied, 42725); a call whose candidates still cost the same is 42725. twin16's two
+# implicit casts, to i32 and i64, tie between per-type built-ins (abs, to_char) and admit no family
+# slot. The registration
 # errors (cost on a non-implicit cast, ownership 42501, a kernel the pair does not meet) are per-core
 # host-API tests. jed-only (the extension has no PostgreSQL counterpart); cross-core-checked.
 # requires: host.cast_grading, host.types, host.engine_kernels, ddl.create_table, dml.insert, query.select, query.select_no_from, query.where_eq, query.order_by, query.explain, cast.explicit, types.array, types.text
@@ -91,3 +93,35 @@ EXPLAIN (VERBOSE, COSTS FALSE) SELECT a::wide64, widest(a) FROM w
 0
 Scan w
 Full scan; touched=1; output=[int16_to_int64(#1), widest(int16_to_int32(#1))]
+
+# ---- two implicit casts into one family ---------------------------------------------------------------
+
+# twin16 casts implicitly to i32 and i64 at one cost. abs and to_char are registered once per integer
+# type, as PostgreSQL's abs(int2), abs(int4) and abs(int8) are, so twin16 reaches two overloads at the
+# same cost, 42725. A family slot (repeat's count, factorial's argument) admits neither of two casts
+# into its family, 42883 (arg-coercion.md §4).
+statement ok
+CREATE TABLE tw (id i32 PRIMARY KEY, a twin16)
+
+statement ok
+INSERT INTO tw VALUES (1, '#-7')
+
+statement error 42725
+SELECT abs(a) FROM tw
+
+statement error 42725
+SELECT to_char(a, '999') FROM tw
+
+statement error 42883
+SELECT repeat('x', a) FROM tw
+
+statement error 42883
+SELECT factorial(a) FROM tw
+
+# Naming the cast decides it.
+# types: i32, i64
+query II nosort
+SELECT abs(a::i32), abs(CAST(a AS i64)) FROM tw
+----
+7
+7

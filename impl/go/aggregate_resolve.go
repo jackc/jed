@@ -337,7 +337,7 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 		}
 	}
 	if !ok {
-		chosen, _, matched, err := matchCoerced(s, fc, ids, sigOf, genOf, nil, false, false, rargs, tys, sub, params, aggregateTiers(reg, ids))
+		chosen, _, matched, err := matchCoerced(s, fc, ids, sigOf, genOf, nil, false, rargs, tys, sub, params, aggregateTiers(reg, ids))
 		if err != nil {
 			return nil, nil, resolvedType{}, nil, err
 		}

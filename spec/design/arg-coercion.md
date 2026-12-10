@@ -295,8 +295,13 @@ column was `42883`; the pass gives them the same implicit conversions built-ins 
   a registered implicit cast into one type of the slot's family, at the cast's coercion cost (10 by
   default, above every band of §3, so any built-in conversion is cheaper unless the host declares
   less), and converts through the cast before the kernel runs
-  ([host-types.md §5.2](host-types.md)). Casts reaching two types of the family admit neither. The
-  scored set and the built-in-first tie rule then apply as for any candidate. A database's
+  ([host-types.md §5.2](host-types.md)). Casts reaching two types of a family slot's family admit
+  neither. That rule is a family slot's: a built-in registered once per type (`abs` and `to_char`
+  over the integers, whose kernels are per type; `sum` and `avg` as their aggregates register) has
+  exact slots, and resolves as PostgreSQL's per-type overloads do, so an argument whose casts reach
+  two of them at one cost is `42725`
+  ([builtin-registration.md](builtin-registration.md) §7 step 6c item 3). The scored set and the
+  built-in-first tie rule then apply as for any candidate. A database's
   implicit cast (`CREATE CAST … AS IMPLICIT`, [builtin-registration.md](builtin-registration.md)
   D12b) is such a registered cast, and an assignment cast applies on store as a registered one does.
   One from a database type (an enum, composite, table row type, or an array) is a catalog cast,

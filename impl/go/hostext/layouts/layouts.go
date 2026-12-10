@@ -46,6 +46,8 @@ var (
 	wide16 = jed.NewHostIntType("wide16", ComponentID, jed.HostInt16, ordInput, ordOutput)
 	wide32 = jed.NewHostIntType("wide32", ComponentID, jed.HostInt32, ordInput, ordOutput)
 	wide64 = jed.NewHostIntType("wide64", ComponentID, jed.HostInt64, ordInput, ordOutput)
+	// twin16 casts implicitly to two built-in integer types, i32 and i64, at one cost (Register).
+	twin16 = jed.NewHostIntType("twin16", ComponentID, jed.HostInt16, ordInput, ordOutput)
 	hex3   = jed.NewHostBytesType("hex3", ComponentID, 3, hexInput(3), hexOutput)
 	hex8   = jed.NewHostBytesType("hex8", ComponentID, 8, hexInput(8), hexOutput)
 	hex16  = jed.NewHostBytesType("hex16", ComponentID, 16, hexInput(16), hexOutput)
@@ -809,7 +811,7 @@ func componentOf(name string, args []string) string {
 func Register(b *jed.EnvironmentBuilder) error { return b.Component(ComponentID, register) }
 
 func register(b *jed.EnvironmentBuilder) error {
-	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, wide16, wide32, wide64, isodate, rawbytes} {
+	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, wide16, wide32, wide64, isodate, rawbytes, twin16} {
 		if err := b.RegisterType(t); err != nil {
 			return err
 		}
@@ -879,6 +881,10 @@ func register(b *jed.EnvironmentBuilder) error {
 		jed.NewEngineKernelCast("wide32", "wide64", "int32_to_int64", jed.CastImplicit).WithCost(1),
 		jed.NewEngineKernelCast("wide16", "wide64", "int16_to_int64", jed.CastImplicit).WithCost(2),
 		jed.NewEngineKernelCast("wide64", "wide16", "int64_to_int16", jed.CastAssignment),
+		// twin16 reaches i32 and i64 at the default cost each: a call with one overload per integer
+		// type (abs) ties, as PostgreSQL's abs(int4) and abs(int8) would (host-types.md §11.1).
+		jed.NewEngineKernelCast("twin16", "i32", "int16_to_int32", jed.CastImplicit),
+		jed.NewEngineKernelCast("twin16", "i64", "int16_to_int64", jed.CastImplicit),
 	} {
 		if err := b.RegisterCast(c); err != nil {
 			return err
