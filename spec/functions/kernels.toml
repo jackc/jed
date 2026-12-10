@@ -68,10 +68,23 @@ schema_version = 1
 #                 (has exactly those families), its facts equal the kernel's (volatility, traps,
 #                 preserves_equality, strict ⇔ null = "propagates", errors, cost), and each
 #                 argument type tuple and the row's result type meet the kernel's contract; and
-#                 that every catalog operator row, and every scalar function row no resolver
-#                 hook types, has each of its type tuples implemented by exactly one kernel
-#                 (check 28). Each core binds a row by its kernel, and registerBuiltins names it
+#                 that every catalog operator row, every scalar function row no resolver hook
+#                 types and every window row has each of its type tuples implemented by exactly
+#                 one kernel (check 28). A window kernel's entry names a [[window]] row and one of
+#                 its call forms by families: the row's arg_families with its args shape's other
+#                 arguments (an integer offset, position or default), so { name = "lag", families =
+#                 ["any", "integer"] } is lag(value, offset); a row's "any" value family and
+#                 same_as_input result are the anyelement slot. Its facts are checked against the
+#                 window row (errors, frame_sensitive; immutable, cost window_result). Each core
+#                 binds a row by its kernel, and registerBuiltins names it
 #                 (builtin-registration.md §7 step 6c).
+# window          OPTIONAL (default false): true makes the kernel a window kernel, PostgreSQL's
+#                 CREATE FUNCTION … WINDOW (prokind = 'w'): called once per partition row by the
+#                 window stage, as a host window kernel is (extensibility.md §4.2.10), never as a
+#                 scalar. Only an unoffered (host = false) kernel is one today (§7 step 6c item
+#                 1 (c)).
+# frame_sensitive OPTIONAL, only on a window kernel (required there): whether its value depends on
+#                 the current row's frame (a host window kernel's WithFrameSensitive).
 # host            OPTIONAL (default true): false withholds the kernel from a registration — it is
 #                 not listed (EngineKernels), and a host function, a cast or a CREATE FUNCTION
 #                 naming it is 0A000 — while its rows still bind it. A row kernel is offered once
@@ -5037,6 +5050,257 @@ errors = []
 cost = "operator_eval"
 host = false
 builtin = [{ name = "adjacent", families = ["anyrange", "anyrange"] }]
+
+# --- the window function rows (builtin-registration.md §7 step 6c item 1 (c)) ----------------
+# The engine arm of every catalog.toml [[window]] row, one kernel per call form, as PostgreSQL's
+# pg_proc has one internal function per form (lag(anyelement) is window_lag, lag(anyelement,
+# integer) window_lag_with_offset). A window kernel (window = true) is called once per partition
+# row by the window stage, as a host window kernel is (extensibility.md §4.2.10); frame_sensitive
+# is its row's, its errors are its row's, and it charges window_result per row. Volatility and
+# strictness are PostgreSQL's (prokind = 'w': immutable; strict when it takes arguments), and
+# strictness has no effect on a window call. Each core binds a row's call form by its kernel,
+# replacing the hand-written choice of the window plan by name; the window stage is unchanged.
+# None is offered to a host yet (host = false).
+
+# window_row_number: row_number() OVER (…): the 1-based position of the current row in its partition.
+[[kernel]]
+name = "window_row_number"
+window = true
+args = []
+result = { types = ["i64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+frame_sensitive = false
+errors = []
+cost = "window_result"
+host = false
+builtin = [{ name = "row_number", families = [] }]
+
+# window_rank: rank() OVER (…): 1 + the rows of the earlier peer groups (ties share a rank, with gaps).
+[[kernel]]
+name = "window_rank"
+window = true
+args = []
+result = { types = ["i64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+frame_sensitive = false
+errors = []
+cost = "window_result"
+host = false
+builtin = [{ name = "rank", families = [] }]
+
+# window_dense_rank: dense_rank() OVER (…): 1 + the earlier peer groups (ties share a rank, without gaps).
+[[kernel]]
+name = "window_dense_rank"
+window = true
+args = []
+result = { types = ["i64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+frame_sensitive = false
+errors = []
+cost = "window_result"
+host = false
+builtin = [{ name = "dense_rank", families = [] }]
+
+# window_percent_rank: percent_rank() OVER (…): (rank - 1) / (partition rows - 1), 0 for a one-row partition.
+[[kernel]]
+name = "window_percent_rank"
+window = true
+args = []
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+frame_sensitive = false
+errors = []
+cost = "window_result"
+host = false
+builtin = [{ name = "percent_rank", families = [] }]
+
+# window_cume_dist: cume_dist() OVER (…): (rows through the current peer group) / partition rows.
+[[kernel]]
+name = "window_cume_dist"
+window = true
+args = []
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+frame_sensitive = false
+errors = []
+cost = "window_result"
+host = false
+builtin = [{ name = "cume_dist", families = [] }]
+
+# window_ntile: ntile(integer) OVER (…): the bucket, 1..n, of n ranked buckets (larger first); 22014 for n <= 0.
+[[kernel]]
+name = "window_ntile"
+window = true
+args = [{ classes = ["int16", "int32", "int64"] }]
+result = { types = ["i64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+frame_sensitive = false
+errors = ["22014"]
+cost = "window_result"
+host = false
+builtin = [{ name = "ntile", families = ["integer"] }]
+
+# window_lag: lag(value) OVER (…): the value one row earlier in the partition, NULL before its first row.
+[[kernel]]
+name = "window_lag"
+window = true
+args = [{ polymorphic = "anyelement" }]
+result = { polymorphic = "anyelement" }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+frame_sensitive = false
+errors = []
+cost = "window_result"
+host = false
+builtin = [{ name = "lag", families = ["any"] }]
+
+# window_lag_with_offset: lag(value, offset) OVER (…): the value offset rows earlier, NULL outside the partition.
+[[kernel]]
+name = "window_lag_with_offset"
+window = true
+args = [{ polymorphic = "anyelement" }, { classes = ["int16", "int32", "int64"] }]
+result = { polymorphic = "anyelement" }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+frame_sensitive = false
+errors = []
+cost = "window_result"
+host = false
+builtin = [{ name = "lag", families = ["any", "integer"] }]
+
+# window_lag_with_offset_and_default: lag(value, offset, default) OVER (…): the value offset rows earlier, default outside the partition.
+[[kernel]]
+name = "window_lag_with_offset_and_default"
+window = true
+args = [{ polymorphic = "anyelement" }, { classes = ["int16", "int32", "int64"] }, { polymorphic = "anyelement" }]
+result = { polymorphic = "anyelement" }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+frame_sensitive = false
+errors = []
+cost = "window_result"
+host = false
+builtin = [{ name = "lag", families = ["any", "integer", "any"] }]
+
+# window_lead: lead(value) OVER (…): the value one row later in the partition, NULL after its last row.
+[[kernel]]
+name = "window_lead"
+window = true
+args = [{ polymorphic = "anyelement" }]
+result = { polymorphic = "anyelement" }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+frame_sensitive = false
+errors = []
+cost = "window_result"
+host = false
+builtin = [{ name = "lead", families = ["any"] }]
+
+# window_lead_with_offset: lead(value, offset) OVER (…): the value offset rows later, NULL outside the partition.
+[[kernel]]
+name = "window_lead_with_offset"
+window = true
+args = [{ polymorphic = "anyelement" }, { classes = ["int16", "int32", "int64"] }]
+result = { polymorphic = "anyelement" }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+frame_sensitive = false
+errors = []
+cost = "window_result"
+host = false
+builtin = [{ name = "lead", families = ["any", "integer"] }]
+
+# window_lead_with_offset_and_default: lead(value, offset, default) OVER (…): the value offset rows later, default outside the partition.
+[[kernel]]
+name = "window_lead_with_offset_and_default"
+window = true
+args = [{ polymorphic = "anyelement" }, { classes = ["int16", "int32", "int64"] }, { polymorphic = "anyelement" }]
+result = { polymorphic = "anyelement" }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+frame_sensitive = false
+errors = []
+cost = "window_result"
+host = false
+builtin = [{ name = "lead", families = ["any", "integer", "any"] }]
+
+# window_first_value: first_value(value) OVER (…): the value at the frame's first row.
+[[kernel]]
+name = "window_first_value"
+window = true
+args = [{ polymorphic = "anyelement" }]
+result = { polymorphic = "anyelement" }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+frame_sensitive = true
+errors = []
+cost = "window_result"
+host = false
+builtin = [{ name = "first_value", families = ["any"] }]
+
+# window_last_value: last_value(value) OVER (…): the value at the frame's last row.
+[[kernel]]
+name = "window_last_value"
+window = true
+args = [{ polymorphic = "anyelement" }]
+result = { polymorphic = "anyelement" }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+frame_sensitive = true
+errors = []
+cost = "window_result"
+host = false
+builtin = [{ name = "last_value", families = ["any"] }]
+
+# window_nth_value: nth_value(value, n) OVER (…): the value at the frame's n-th row, NULL past its end; 22016 for n <= 0.
+[[kernel]]
+name = "window_nth_value"
+window = true
+args = [{ polymorphic = "anyelement" }, { classes = ["int16", "int32", "int64"] }]
+result = { polymorphic = "anyelement" }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+frame_sensitive = true
+errors = ["22016"]
+cost = "window_result"
+host = false
+builtin = [{ name = "nth_value", families = ["any", "integer"] }]
 
 # --- type codecs -----------------------------------------------------------------------------
 # A CODEC is the engine kernel that supplies a scalar type's text input and output — PostgreSQL's

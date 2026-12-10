@@ -1077,18 +1077,6 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 		// back alongside specs below.
 		sub = &aggCtx{collecting: true, groupKeys: ag.groupKeys, groupKeyExprs: ag.groupKeyExprs, specs: ag.specs, groupingSpecs: ag.groupingSpecs}
 	}
-	// The frame-insensitive no-argument ranking functions (S0/S1): row_number/rank/dense_rank → i64.
-	noArgI64, isNoArg := map[string]windowPlan{
-		"row_number": planRowNumber,
-		"rank":       planRank,
-		"dense_rank": planDenseRank,
-	}[name]
-	// The frame-insensitive no-argument ratio functions (S1): percent_rank/cume_dist → f64
-	// (PG's float8 — the ratio is the IEEE correctly-rounded f64 division, window.md §4).
-	noArgRatio, isNoArgRatio := map[string]windowPlan{
-		"percent_rank": planPercentRank,
-		"cume_dist":    planCumeDist,
-	}[name]
 	// `f(*)` calls a window function of no arguments (PostgreSQL); on a name that is neither a window
 	// function nor an aggregate it is the scalar call's error (starNotAggregate).
 	if fc.Star && !host && !isAggregateCall(name, hostRegistryOf(s)) {
@@ -1113,93 +1101,13 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 		}
 		plan, result, hostCall = planHostWindow, t, r
 		wargs, r.sargs = r.sargs, nil
-	case isNoArg:
-		if fc.Star || len(fc.Args) != 0 {
-			return nil, resolvedType{}, newError(UndefinedFunction, name+" takes no arguments").
-				hinted(hintFunctionNoMatch)
-		}
-		plan = noArgI64
-		result = resolvedType{kind: rtInt, intTy: scalarInt64}
-	case isNoArgRatio:
-		if fc.Star || len(fc.Args) != 0 {
-			return nil, resolvedType{}, newError(UndefinedFunction, name+" takes no arguments").
-				hinted(hintFunctionNoMatch)
-		}
-		plan = noArgRatio
-		result = resolvedType{kind: rtFloat64}
-	case name == "ntile":
-		// ntile(n) — one integer bucket-count argument (window.md §4), resolved in a fresh
-		// Forbidden sub-context (no aggregate/window nesting in a window argument).
-		if fc.Star || len(fc.Args) != 1 {
-			return nil, resolvedType{}, newError(UndefinedFunction, "ntile takes exactly one argument").
-				hinted(hintFunctionNoMatch)
-		}
-		anode, aty, err := resolve(s, *fc.Args[0], nil, sub, params)
-		if err != nil {
+	case len(reservedOf(s).windowRows(name)) > 0:
+		// A catalog window function (window.md §4): its arguments typed by the row's shape, then the
+		// kernel of the call form bound (builtin-registration.md §7 step 6c item 1 (c)).
+		var err error
+		if plan, result, wargs, err = resolveWindowRowCall(s, fc, reservedOf(s).windowRows(name)[0], sub, params); err != nil {
 			return nil, resolvedType{}, err
 		}
-		if aty.kind != rtInt && aty.kind != rtNull {
-			return nil, resolvedType{}, newError(DatatypeMismatch, "argument of ntile must be integer").
-				hinted(hintFunctionNoMatch)
-		}
-		wargs = append(wargs, anode)
-		plan = planNtile
-		result = resolvedType{kind: rtInt, intTy: scalarInt64}
-	case name == "lag" || name == "lead":
-		// lag/lead(value [, offset [, default]]) — window.md §4. The value expression's type is the
-		// result; offset is an integer (default 1); default (returned when the offset leaves the
-		// partition) must match the value type. Args resolved in a fresh Forbidden sub-context.
-		if fc.Star || len(fc.Args) == 0 || len(fc.Args) > 3 {
-			return nil, resolvedType{}, newError(UndefinedFunction, name+" takes 1 to 3 arguments").
-				hinted(hintFunctionNoMatch)
-		}
-		vnode, vty, err := resolve(s, *fc.Args[0], nil, sub, params)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		// The scalar hint for resolving the default literal: the value's scalar for an int/float
-		// value type, else none (mirrors Rust's Int(s) | Float(s) => Some(*s)).
-		var hint *scalarType
-		switch vty.kind {
-		case rtInt:
-			h := vty.intTy
-			hint = &h
-		case rtFloat32:
-			h := scalarFloat32
-			hint = &h
-		case rtFloat64:
-			h := scalarFloat64
-			hint = &h
-		}
-		wargs = append(wargs, vnode)
-		if len(fc.Args) >= 2 {
-			onode, oty, err := resolve(s, *fc.Args[1], nil, sub, params)
-			if err != nil {
-				return nil, resolvedType{}, err
-			}
-			if oty.kind != rtInt && oty.kind != rtNull {
-				return nil, resolvedType{}, newError(DatatypeMismatch, "offset of "+name+" must be integer").
-					hinted(hintFunctionNoMatch)
-			}
-			wargs = append(wargs, onode)
-		}
-		if len(fc.Args) == 3 {
-			dnode, dty, err := resolve(s, *fc.Args[2], hint, sub, params)
-			if err != nil {
-				return nil, resolvedType{}, err
-			}
-			if dty.kind != rtNull && !resolvedTypeEqual(dty, vty) {
-				return nil, resolvedType{}, newError(DatatypeMismatch, "default of "+name+" must match the value type").
-					hinted(hintFunctionNoMatch)
-			}
-			wargs = append(wargs, dnode)
-		}
-		if name == "lag" {
-			plan = planLag
-		} else {
-			plan = planLead
-		}
-		result = vty
 	case isAggregateCall(name, hostRegistryOf(s)):
 		// An aggregate used as a window function (S3): reuse the aggregate overload resolution to
 		// get the plan + result type; applyWindowStage folds it over the default frame (running
@@ -1314,40 +1222,6 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 			return nil, resolvedType{}, err
 		}
 		plan = planAgg
-	case name == "first_value" || name == "last_value" || name == "nth_value":
-		// Frame-sensitive value pickers (S4, window.md §4). first/last_value take one value
-		// expression (→ result type); nth_value takes the value + an integer position. Args
-		// resolved in a fresh Forbidden sub-context (no aggregate/window nesting).
-		want := 1
-		if name == "nth_value" {
-			want = 2
-		}
-		if len(fc.Args) != want {
-			return nil, resolvedType{}, newError(UndefinedFunction,
-				fmt.Sprintf("%s takes %d argument(s)", name, want)).hinted(hintFunctionNoMatch)
-		}
-		vnode, vty, err := resolve(s, *fc.Args[0], nil, sub, params)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		wargs = append(wargs, vnode)
-		if name == "first_value" {
-			plan = planFirstValue
-		} else if name == "last_value" {
-			plan = planLastValue
-		} else {
-			nnode, nty, err := resolve(s, *fc.Args[1], nil, sub, params)
-			if err != nil {
-				return nil, resolvedType{}, err
-			}
-			if nty.kind != rtInt && nty.kind != rtNull {
-				return nil, resolvedType{}, newError(DatatypeMismatch, "position of nth_value must be integer").
-					hinted(hintFunctionNoMatch)
-			}
-			wargs = append(wargs, nnode)
-			plan = planNthValue
-		}
-		result = vty
 	default:
 		// A known non-window function is PostgreSQL's 42809 (no hint); an unknown name is its
 		// function-lookup failure (error-fields.md §11.7).
@@ -1403,6 +1277,114 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 	slot := ag.windowBase + len(ag.windowSpecs)
 	ag.windowSpecs = append(ag.windowSpecs, windowSpec{plan: plan, partition: partition, order: order, args: wargs, aggPlan: wagg, frame: frame, filter: rfilter, aggCollation: aggColl, aggJSONTypes: aggJSONTypes, aggHost: aggHost, host: hostCall})
 	return &rExpr{kind: reColumn, index: slot}, result, nil
+}
+
+// resolveWindowRowCall resolves a call of a catalog window function (window.md §4): its arguments,
+// in sub (a fresh Forbidden or the grouped context, no window nesting), are typed by the row's args
+// shape — none; one (ntile's integer bucket count, or first_value's and last_value's value); a
+// value and an integer position (nth_value); a value, an integer offset and a default of the
+// value's type (lag, lead) — and the call form's kernel gives the window plan and the result
+// type (builtin-registration.md §7 step 6c item 1 (c)): a value function's is its value's type.
+func resolveWindowRowCall(s *scope, fc *funcCallExpr, row *windowDesc, sub *aggCtx, params *paramTypes) (windowPlan, resolvedType, []*rExpr, error) {
+	name := fc.Name
+	fail := func(err error) (windowPlan, resolvedType, []*rExpr, error) { return 0, resolvedType{}, nil, err }
+	var (
+		wargs []*rExpr
+		value resolvedType
+	)
+	switch {
+	case row.Args == "none":
+		if fc.Star || len(fc.Args) != 0 {
+			return fail(newError(UndefinedFunction, name+" takes no arguments").hinted(hintFunctionNoMatch))
+		}
+	case row.Args == "one" && row.ArgFamilies[0] == "integer":
+		// ntile(n): one integer bucket count.
+		if fc.Star || len(fc.Args) != 1 {
+			return fail(newError(UndefinedFunction, name+" takes exactly one argument").hinted(hintFunctionNoMatch))
+		}
+		anode, aty, err := resolve(s, *fc.Args[0], nil, sub, params)
+		if err != nil {
+			return fail(err)
+		}
+		if aty.kind != rtInt && aty.kind != rtNull {
+			return fail(newError(DatatypeMismatch, "argument of "+name+" must be integer").hinted(hintFunctionNoMatch))
+		}
+		wargs = append(wargs, anode)
+	case row.Args == "one" || row.Args == "value_n":
+		// first_value(v), last_value(v), nth_value(v, n): frame-sensitive value pickers.
+		if fc.Star {
+			return fail(newError(SyntaxError, "* is only valid as the argument of COUNT"))
+		}
+		want := 1
+		if row.Args == "value_n" {
+			want = 2
+		}
+		if len(fc.Args) != want {
+			return fail(newError(UndefinedFunction, fmt.Sprintf("%s takes %d argument(s)", name, want)).hinted(hintFunctionNoMatch))
+		}
+		vnode, vty, err := resolve(s, *fc.Args[0], nil, sub, params)
+		if err != nil {
+			return fail(err)
+		}
+		wargs, value = append(wargs, vnode), vty
+		if want == 2 {
+			nnode, nty, err := resolve(s, *fc.Args[1], nil, sub, params)
+			if err != nil {
+				return fail(err)
+			}
+			if nty.kind != rtInt && nty.kind != rtNull {
+				return fail(newError(DatatypeMismatch, "position of "+name+" must be integer").hinted(hintFunctionNoMatch))
+			}
+			wargs = append(wargs, nnode)
+		}
+	default: // value_offset_default
+		// lag/lead(value [, offset [, default]]): the offset is an integer (default 1); the default,
+		// returned when the offset leaves the partition, must match the value type.
+		if fc.Star || len(fc.Args) == 0 || len(fc.Args) > 3 {
+			return fail(newError(UndefinedFunction, name+" takes 1 to 3 arguments").hinted(hintFunctionNoMatch))
+		}
+		vnode, vty, err := resolve(s, *fc.Args[0], nil, sub, params)
+		if err != nil {
+			return fail(err)
+		}
+		// The scalar hint for resolving the default literal: the value's scalar for an int/float
+		// value type, else none (mirrors Rust's Int(s) | Float(s) => Some(*s)).
+		var hint *scalarType
+		switch vty.kind {
+		case rtInt:
+			h := vty.intTy
+			hint = &h
+		case rtFloat32:
+			h := scalarFloat32
+			hint = &h
+		case rtFloat64:
+			h := scalarFloat64
+			hint = &h
+		}
+		wargs, value = append(wargs, vnode), vty
+		if len(fc.Args) >= 2 {
+			onode, oty, err := resolve(s, *fc.Args[1], nil, sub, params)
+			if err != nil {
+				return fail(err)
+			}
+			if oty.kind != rtInt && oty.kind != rtNull {
+				return fail(newError(DatatypeMismatch, "offset of "+name+" must be integer").hinted(hintFunctionNoMatch))
+			}
+			wargs = append(wargs, onode)
+		}
+		if len(fc.Args) == 3 {
+			dnode, dty, err := resolve(s, *fc.Args[2], hint, sub, params)
+			if err != nil {
+				return fail(err)
+			}
+			if dty.kind != rtNull && !resolvedTypeEqual(dty, vty) {
+				return fail(newError(DatatypeMismatch, "default of "+name+" must match the value type").hinted(hintFunctionNoMatch))
+			}
+			wargs = append(wargs, dnode)
+		}
+	}
+	plan, result := row.kernelAt(len(wargs)).bind(value)
+	return plan, result, wargs, nil
 }
 
 // movingSafe reports an expression that calls no volatile function (a built-in's catalog

@@ -110,9 +110,13 @@
 #      name that is not an aggregate, a window function, a grammar form (grouping, merge_action) or
 #      reserved with no resolver (generate_subscripts, string_to_table) has a scalar or FROM hook,
 #      and every [[set_returning]] row a FROM hook.
-#  28. The row kernels (builtin-registration.md §7 step 6c item 1): every catalog.toml scalar function
-#      row no scalar resolver hook types (the range constructors included in the hooked names) has
-#      each tuple of its families' member types implemented by exactly one kernel's `builtin` entry.
+#  28. The row kernels (builtin-registration.md §7 step 6c item 1): every catalog.toml operator row
+#      and scalar function row no scalar resolver hook types (the range constructors included in the
+#      hooked names) has each tuple of its families' member types implemented by exactly one
+#      kernel's `builtin` entry, and every [[window]] row each of its call forms by exactly one window
+#      kernel's (window = true; its facts the row's errors and frame_sensitive, immutable, cost
+#      window_result). The [[set_returning]] rows are all hooked (27); the aggregate rows name no
+#      kernel yet (builtin-registration.md §8 item 12).
 #
 # Exit 0 = catalog is internally coherent and cross-references resolve; nonzero =
 # the offending problem.
@@ -546,7 +550,7 @@ def main
   coercions = check_arg_coercion(compare, scalars, casts)
 
   # (22) the engine-kernel catalog and its cross-check against the built-in rows
-  kernels = check_kernels(operators, scalars, error_codes)
+  kernels = check_kernels(operators, windows, scalars, error_codes)
 
   # (26) the type codecs
   codecs = check_codecs(scalars, kernels)
@@ -554,8 +558,8 @@ def main
   # (27) the resolver hooks
   hooks = check_resolver_hooks(catalog, operators, set_returning, kernels, codecs)
 
-  # (28) every scalar function row no hook types has its kernels
-  row_kernels = check_row_kernels(operators, scalars["type"] || [], kernels, hooks, ranges["range"] || [])
+  # (28) every operator row, scalar function row no hook types and window row has its kernels
+  row_kernels = check_row_kernels(operators, windows, scalars["type"] || [], kernels, hooks, ranges["range"] || [])
 
   # (23)–(25) the role types and D9's one algorithm against the tables it derives from
   check_roles(compare, scalars)
@@ -980,7 +984,7 @@ end
 
 # (22) the engine-kernel catalog (kernels.toml).
 KERNEL_FIELDS = %w[name args result volatility strict traps preserves_equality errors cost builtin].freeze
-KERNEL_OPTIONAL = %w[result_byte_cost keeps_inputs builtin_cast host].freeze
+KERNEL_OPTIONAL = %w[result_byte_cost keeps_inputs builtin_cast host window frame_sensitive].freeze
 
 # The value range an integer layout class holds: a two's-complement integer of its body width.
 def class_range(cls)
@@ -1025,7 +1029,7 @@ def check_kernel_slot(id, what, slot, scalar_ids, class_by_id)
   end
 end
 
-def check_kernels(operators, scalars, error_codes)
+def check_kernels(operators, windows, scalars, error_codes)
   doc = TomlRB.load_file(File.join(FUNC_DIR, "kernels.toml"))
   fail!("kernels.toml: schema_version must be 1") unless doc["schema_version"] == 1
   kernels = doc["kernel"] || []
@@ -1068,6 +1072,17 @@ def check_kernels(operators, scalars, error_codes)
       fail!("kernel #{id}: result_byte_cost #{k['result_byte_cost'].inspect} is not a schedule.toml unit")
     end
     fail!("kernel #{id}: builtin must be an array") unless k["builtin"].is_a?(Array)
+    if k.key?("window")
+      fail!("kernel #{id}: window must be a boolean") unless [true, false].include?(k["window"])
+    end
+    if k.fetch("window", false)
+      fail!("kernel #{id}: a window kernel needs a boolean frame_sensitive") unless [true, false].include?(k["frame_sensitive"])
+      fail!("kernel #{id}: a window kernel is not offered to a registration yet (host = false)") unless k["host"] == false
+      fail!("kernel #{id}: a window kernel takes no builtin_cast") if k.key?("builtin_cast")
+      k["builtin"].each { |b| check_window_builtin(k, b, windows, scalar_by_id, class_by_id) }
+      next
+    end
+    fail!("kernel #{id}: only a window kernel declares frame_sensitive") if k.key?("frame_sensitive")
     k["builtin"].each { |b| check_kernel_builtin(k, b, operators, scalar_by_id, class_by_id) }
     Array(k["builtin_cast"]).each { |c| check_kernel_cast(k, c, casts, scalar_by_id, class_by_id) }
   end
@@ -1174,12 +1189,72 @@ def check_kernel_builtin(k, b, operators, scalar_by_id, class_by_id)
   fail!("kernel #{id}: builtin #{sig}: the catalog row's cost #{row['cost'].inspect} differs from the kernel's #{k['cost']}")
 end
 
-# (28) the row kernels (builtin-registration.md §7 step 6c item 1 (a), (b)): every catalog operator
+# The call forms of a [[window]] row, each its argument families in order: the row's arg_families
+# (the value's family, or ntile's count's) with the args shape's other arguments — lag/lead's integer
+# offset and a default of the value's family, nth_value's integer position.
+def window_forms(row)
+  fams = row.fetch("arg_families", [])
+  case row["args"]
+  when "none" then [[]]
+  when "one" then [fams]
+  when "value_n" then [[fams[0], "integer"]]
+  when "value_offset_default" then [[fams[0]], [fams[0], "integer"], [fams[0], "integer", fams[0]]]
+  else fail!("window #{row['name']}: unknown args shape #{row['args'].inspect}")
+  end
+end
+
+# The kernel slot spelling of a window row's family or result: its "any" value and same_as_input
+# result are PostgreSQL's anyelement (the result is the value's type).
+def window_slot_type(t) = %w[any same_as_input].include?(t) ? "anyelement" : t
+
+# One `builtin` entry of window kernel k against the [[window]] row and call form it names: the form
+# is one of the row's, its argument types (each family's members, a polymorphic family as itself)
+# and the row's result meet the kernel's contract, and the row's facts are the kernel's.
+def check_window_builtin(k, b, windows, scalar_by_id, class_by_id)
+  id = k["name"]
+  fail!("kernel #{id}: builtin #{b.inspect} needs exactly name and families") unless b.is_a?(Hash) && b.keys.sort == %w[families name]
+  sig = "#{b['name']}(#{b['families'].join(', ')})"
+  row = windows.find { |w| w["name"] == b["name"] }
+  fail!("kernel #{id}: builtin #{sig}: no [[window]] row of that name") unless row
+  fail!("kernel #{id}: builtin #{sig}: not a call form of the window row") unless window_forms(row).include?(b["families"])
+  fail!("kernel #{id}: builtin #{sig}: arity #{b['families'].length} != the kernel's #{k['args'].length}") unless b["families"].length == k["args"].length
+  members = family_members(scalar_by_id)
+  b["families"].each_with_index do |f, i|
+    tys = f == "any" ? [window_slot_type(f)] : members.fetch(f) { fail!("kernel #{id}: builtin #{sig}: #{f.inspect} is no scalars.toml family") }
+    tys.each do |t|
+      fail!("kernel #{id}: builtin #{sig}: argument #{i + 1} (#{t}) does not meet the kernel's contract") unless slot_admits?(k["args"][i], t, scalar_by_id, class_by_id)
+    end
+  end
+  result = window_slot_type(row["result"])
+  fail!("kernel #{id}: builtin #{sig}: result #{result} does not meet the kernel's contract") unless slot_admits?(k["result"], result, scalar_by_id, class_by_id)
+  facts = { "errors" => row["errors"].sort, "frame_sensitive" => row["frame_sensitive"], "volatility" => "immutable", "cost" => "window_result" }
+  facts.each do |f, v|
+    fail!("kernel #{id}: builtin #{sig}: #{f} #{k[f].inspect} differs from the window row's #{v.inspect}") unless k[f] == v
+  end
+end
+
+# (28) the row kernels (builtin-registration.md §7 step 6c item 1 (a)–(c)): every catalog operator
 # row, and every scalar function row no resolver hook types, has each of its argument type tuples
 # (builtin_tuples: the promoted ones for a promoting row, the families themselves for a polymorphic
-# one) implemented by exactly one kernel's `builtin` entry. Returns the number of rows covered.
-def check_row_kernels(operators, scalars, kernels, hooks, ranges)
+# one) implemented by exactly one kernel's `builtin` entry, and every [[window]] row each of its call
+# forms (window_forms) by exactly one window kernel's. The [[set_returning]] rows are all typed by
+# FROM resolver hooks (check 27). The aggregate rows name no kernel yet (§8 item 12). Returns the
+# number of rows covered.
+def check_row_kernels(operators, windows, scalars, kernels, hooks, ranges)
   scalar_by_id = scalars.to_h { |t| [t["id"], t] }
+  window_covered = Hash.new { |h, key| h[key] = [] }
+  kernels.select { |k| k.fetch("window", false) }.each do |k|
+    k["builtin"].each { |b| window_covered[[b["name"], b["families"]]] << k["name"] }
+  end
+  windows.each do |w|
+    window_forms(w).each do |form|
+      ks = window_covered[[w["name"], form]]
+      sig = "#{w['name']}(#{form.join(', ')})"
+      fail!("catalog.toml: window #{sig} has no kernel (kernels.toml builtin)") if ks.empty?
+      fail!("catalog.toml: window #{sig} has more than one kernel: #{ks.join(', ')}") if ks.length > 1
+    end
+  end
+  kernels = kernels.reject { |k| k.fetch("window", false) }
   hooked = hooks.select { |h| h["call"] == "scalar" }.flat_map { |h| h["functions"] }.to_set
   if hooks.any? { |h| h.fetch("range_constructors", false) }
     ranges.each { |r| hooked << r["id"]; Array(r["aliases"]).each { |a| hooked << a } }
@@ -1206,7 +1281,7 @@ def check_row_kernels(operators, scalars, kernels, hooks, ranges)
       fail!("catalog.toml: #{what} #{sig} has more than one kernel at (#{args.join(', ')}): #{ks.join(', ')}") if ks.length > 1
     end
   end
-  rows.length
+  rows.length + windows.length
 end
 
 main

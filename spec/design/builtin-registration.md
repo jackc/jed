@@ -18,7 +18,9 @@
 > provisional resolver hook, no format change) is built (2026-12-10), the hooks retiring in 6c (§8
 > item 11); step 6c is planned (§7), and its item 1 (a) (the scalar function rows name engine
 > kernels, no format change) is built (2026-12-10), and item 1 (b) (the operator rows name engine
-> kernels, no format change) is built (2026-12-10).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> kernels, no format change) is built (2026-12-10); item 1 (c) for the window rows (no format
+> change; the set-returning rows are all hooked) is built in Go (2026-12-10; Rust and TypeScript
+> following), and the aggregate rows' kernel is decided (§8 item 12) and being built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1635,7 +1637,31 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         no row, build their nodes directly. The negated forms with no row of their own (`NOT LIKE`,
         `!~`) negate the bound node. No corpus entry moved; the operator-dense plan benchmark
         (about fifty operators) is about 3–4% slower, roughly 120 ns an operator for the kernel lookup
-        and the binder call, with no added allocation; execution is unchanged. (c) is not built.
+        and the binder call, with no added allocation; execution is unchanged.
+        *(c) built in Go for the window rows (2026-12-10; Rust and TypeScript following); the
+        aggregate rows stopped for a decision (§8 item 12).* 15 **window kernels** (kernels.toml
+        `window = true`, PostgreSQL's `prokind = 'w'`, a host window kernel's shape,
+        extensibility.md §4.2.10) name the arms of the 11 `[[window]]` rows, one per call form as
+        PostgreSQL's `pg_proc` has one internal function per form (`lag(value)` is `window_lag`,
+        `lag(value, offset)` `window_lag_with_offset`, `lag(value, offset, default)`
+        `window_lag_with_offset_and_default`, PostgreSQL's `prosrc` names). A kernel's builtin entry
+        names its row and the form's families (the row's `arg_families` with its `args` shape's
+        integer offset or position and default); the row's `any` value and `same_as_input` result
+        are the `anyelement` slot; its facts are the row's errors and `frame_sensitive`, immutable
+        and strict as PostgreSQL declares them (strictness has no effect on a window call), and its
+        cost `window_result`. Check 28 now also holds that every call form of every window row has
+        exactly one window kernel. Each core binds a window call by the kernel of its form, which
+        gives the window plan and the result type (a fixed one, or the value's); the hand-written
+        choice of the plan by name is gone, the arguments are still typed by the row's shape with
+        the same errors, and the window stage is unchanged (D3). The `[[set_returning]]` rows are
+        all typed by `FROM` resolver hooks (6b), so they name kernels when their hooks retire
+        (item 4). The aggregate rows name no kernel: an aggregate kernel's contract — whether it is
+        one kernel over a state the engine keeps, or PostgreSQL's transition and final functions
+        over a declared state type, which for most built-ins would be PostgreSQL's `internal` — is
+        not settled by this document or by the host aggregates' precedent, so `aggregatePlan`
+        stays until §8 item 12 is decided. No corpus entry moved; planning twenty window calls and
+        executing six over 2000 rows changed within noise (planning slightly faster, identical
+        allocations).
      2. **The registry at catalog scale.** The host registry's functions, operators and aggregates
         are indexed by name and symbol (today a lookup scans every registration), and the reserved
         tier's registrations become registry entries built once per process and shared by every
@@ -1788,3 +1814,53 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     Recommended: (b), since (a)'s binders and its parity work are what 6c does with kernels, and the
     class B hooks need §3.3 item 9 or the set-function capabilities first in either case. The
     maintainer decides; 6b stops here.
+12. **What an aggregate row's kernel is** (found building step 6c item 1 (c); decided (a)). Item 1 names
+    each catalog row's engine arm in kernels.toml, and item 3 registers the rows through
+    `RegisterAggregate` naming those kernels, but neither this document nor the host aggregates'
+    precedent says what an aggregate's kernel *is*. A host aggregate (extensibility.md §4.2.3,
+    D12b's `CREATE AGGREGATE`) is PostgreSQL's shape: a SQL state type (`STYPE`), a transition
+    function and an optional final function, each a scalar kernel or callback, and an initial
+    state. jed's built-in aggregates are the engine's accumulators (`aggregatePlan` chooses one),
+    whose states are mostly no SQL type: `avg` keeps a sum and a count, `sum(i64)` widens into a
+    decimal, the statistical aggregates keep moments, `string_agg`, `array_agg` and the JSON
+    aggregates a charged buffer of their inputs. PostgreSQL gives those the pseudo-type `internal`
+    (`avg(int8)` is `int8_avg_accum` over `internal` with final `numeric_poly_avg`; `count(*)` is
+    `int8inc` over `int8`, `min(int4)` `int4smaller` over `int4`), which jed's contract slots and
+    `STYPE` do not have. The window and set-returning kinds raised no such question: a host window or
+    set kernel is already one kernel for the whole function over state it keeps itself
+    (`NewWindowKernel`, `NewSetKernel`), which is what the window rows' kernels are (item 1 (c)).
+    Options, each keeping execution the engine's own accumulators (D3) and changing no observable:
+    - (a) **One aggregate kernel per row, its state the engine's.** kernels.toml gains aggregate
+      kernels (`aggregate = true`: argument and result slots, the row's facts, `aggregate_accumulate`
+      per row; `integer_sum`, `any_count`, `float_var_pop`, `any_array_agg`, …), as the window rows
+      have window kernels; binding gives the accumulator plan as a window kernel gives the window
+      plan. The state is not part of the contract, as a window kernel's partition state is not.
+      Item 3 then needs a registration that names one — `NewEngineKernelAggregate(name, args,
+      result, kernel)`, and for SQL a jed spelling, since PostgreSQL's `CREATE AGGREGATE` always
+      names `SFUNC` and `STYPE` (for example `CREATE AGGREGATE f(t) (KERNEL = 'integer_sum')`) —
+      and a host could reuse a built-in aggregate only whole (`sum` over its `int64`-class `money`).
+    - (b) **PostgreSQL's shape: transition and final kernels over a declared state.** Each row names
+      a state type, a transition kernel, an optional final kernel and an initial state, as
+      `CREATE AGGREGATE` does. Where the state is a SQL type (`count`, `bool_and`, `bool_or`,
+      `every`, the `bit_*` aggregates, `min`, `max`) this is the host contract as it stands, and a
+      host could name `count`'s step in its own aggregate. The rest need a new contract slot,
+      PostgreSQL's `internal` (`{ polymorphic = "internal" }`, met by no registration's type, as
+      PostgreSQL lets only C functions take it), and the binder recognises a (transition, final)
+      pair as one accumulator. About twice the kernels, and a pseudo-type jed does not yet have.
+    - (c) **(a) now, (b)'s split later where the state is a SQL type**, so the plain aggregates can
+      be offered as steps when item 3 routes them through the public path.
+
+    The hand-resolved aggregates that move with the aggregate rows (§7 step 6b, *Not hooked*: the
+    ordered-set and hypothetical-set aggregates and `json[b]_object_agg[_unique]`) follow whichever
+    is chosen; their host precedent (`NewHostOrderedSetAggregate`) is (b)'s shape too.
+    Recommended: (a), since it is the shape the window and set kernels already have, binds each row
+    as the engine binds it today, and keeps the contract to what a registration can observe; (b) is
+    PostgreSQL's catalog shape and buys step reuse at the cost of an `internal` pseudo-type.
+
+    *Decided 2026-12-10: (a).* An aggregate row names one aggregate kernel (`aggregate = true`)
+    whose state the engine keeps outside the contract, as a window or set kernel's is; binding gives
+    the accumulator plan. jed gains no `internal` pseudo-type. Item 3 adds
+    `NewEngineKernelAggregate(name, args, result, kernel)` and the jed spelling
+    `CREATE AGGREGATE f(t) (KERNEL = 'k')`, a host reusing a built-in aggregate whole. (c)'s
+    step/final split for the aggregates whose state is a SQL type stays open as a later addition
+    that breaks nothing. The hand-resolved aggregates follow the same shape.

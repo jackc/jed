@@ -701,6 +701,9 @@ def go_file(ops, aggs, srfs, wins)
     \tRequiresOrder  bool
     \tNull           string
     \tErrors         []string
+    \t// kernels are the window kernels that implement the row's call forms (kernels.toml builtin),
+    \t// attached when the reserved tier is built (reserved_tier.go).
+    \tkernels []windowKernel
     }
 
     // The catalog rows, in catalog order: registerCatalogRows's input, statically allocated so the

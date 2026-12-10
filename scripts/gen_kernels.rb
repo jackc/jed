@@ -88,6 +88,8 @@ def kernels
       byte_cost: k["result_byte_cost"] ? unit.(k["result_byte_cost"]) : 0,
       keeps_inputs: k.fetch("keeps_inputs", false),
       host: k.fetch("host", true),
+      window: k.fetch("window", false),
+      frame_sensitive: k.fetch("frame_sensitive", false),
       # The catalog rows the kernel implements: { name, args } (exact types) or { name, families }
       # (a whole row by its argument families); exactly one of args / families is non-nil.
       builtin: k.fetch("builtin").map { |b| { name: b.fetch("name"), args: b["args"], families: b["families"] } },
@@ -194,6 +196,7 @@ def go_file
       "\t\tresultByteCost:    #{k[:byte_cost]},",
       "\t\tkeepsInputs:       #{k[:keeps_inputs]},",
       "\t\thost:              #{k[:host]},",
+      *(k[:window] ? ["\t\twindow:            true,", "\t\tframeSensitive:    #{k[:frame_sensitive]},"] : []),
       "\t\tbuiltin:           []engineKernelBuiltin{#{k[:builtin].map { |b| go_builtin(b) }.join(', ')}},",
       "\t},",
     ].join("\n")
@@ -237,6 +240,10 @@ def go_file
     	// host: a registration may name the kernel (kernels.toml host); an unoffered kernel binds only
     	// the catalog rows it implements.
     	host bool
+    	// window: a window kernel (kernels.toml window), called once per partition row by the window
+    	// stage; frameSensitive whether its value depends on the current row's frame.
+    	window         bool
+    	frameSensitive bool
     	// builtin is the catalog rows the kernel implements, in kernels.toml order.
     	builtin []engineKernelBuiltin
     }
@@ -380,6 +387,8 @@ def rust_file
       "        result_byte_cost: #{k[:byte_cost]},",
       "        keeps_inputs: #{k[:keeps_inputs]},",
       "        host: #{k[:host]},",
+      "        window: #{k[:window]},",
+      "        frame_sensitive: #{k[:frame_sensitive]},",
       rust_builtin(k[:builtin]),
       "    },",
     ]
@@ -426,6 +435,12 @@ def rust_file
         /// A registration may name the kernel (kernels.toml `host`); an unoffered kernel binds only
         /// the catalog rows it implements.
         pub host: bool,
+        /// A window kernel (kernels.toml `window`), called once per partition row by the window
+        /// stage, and whether its value depends on the current row's frame.
+        #[allow(dead_code)] // read once the core binds the window rows by kernel (6c item 1 (c))
+        pub window: bool,
+        #[allow(dead_code)] // read once the core binds the window rows by kernel (6c item 1 (c))
+        pub frame_sensitive: bool,
         /// The catalog rows the kernel implements, in kernels.toml order.
         pub builtin: &'static [EngineKernelBuiltin],
     }
@@ -556,6 +571,7 @@ def ts_file
       "    resultByteCost: #{k[:byte_cost]},",
       "    keepsInputs: #{k[:keeps_inputs]},",
       "    host: #{k[:host]},",
+      *(k[:window] ? ["    window: true,", "    frameSensitive: #{k[:frame_sensitive]},"] : []),
       ts_builtin(k[:builtin]),
       "  },",
     ]
@@ -599,6 +615,10 @@ def ts_file
       // A registration may name the kernel (kernels.toml host); an unoffered kernel binds only the
       // catalog rows it implements.
       readonly host: boolean;
+      // A window kernel (kernels.toml window), called once per partition row by the window stage,
+      // and whether its value depends on the current row's frame; absent on any other kernel.
+      readonly window?: boolean;
+      readonly frameSensitive?: boolean;
       // The catalog rows the kernel implements, in kernels.toml order.
       readonly builtin: readonly EngineKernelBuiltin[];
     }

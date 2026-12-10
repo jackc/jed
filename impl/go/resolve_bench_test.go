@@ -138,3 +138,35 @@ func BenchmarkPlanResolverHookSRF(b *testing.B) {
 		jsonb_each('{"a":1}') AS e, jsonb_array_elements('[1]') AS a, regexp_matches('abc', 'b') AS m,
 		jsonb_path_query('{"a":1}', '$.a') AS q, jsonb_to_record('{"a":1}') AS r(a int)`)
 }
+
+// planWindowCallsSQL calls every catalog window function in each of its call forms, plus window
+// aggregates, so planning it is dominated by window-call resolution (builtin-registration.md §7 step
+// 6c item 1 (c): each binds its row's kernel).
+const planWindowCallsSQL = `SELECT row_number() OVER w, rank() OVER w, dense_rank() OVER w,
+	percent_rank() OVER w, cume_dist() OVER w, ntile(4) OVER w, lag(x) OVER w, lag(s, 2) OVER w,
+	lag(d, 1, 0.5) OVER w, lead(x) OVER w, lead(f, 1) OVER w, lead(id, 2, -1) OVER w,
+	first_value(s) OVER w, last_value(x) OVER w, nth_value(d, 2) OVER w, sum(x) OVER w,
+	count(*) OVER w, avg(d) OVER w, min(s) OVER w, max(ts) OVER w
+FROM t WHERE id = 1 WINDOW w AS (ORDER BY x)`
+
+func BenchmarkPlanWindowCalls(b *testing.B) { benchBuiltinQuery(b, 1, planWindowCallsSQL) }
+
+func BenchmarkExecWindowCalls(b *testing.B) {
+	benchBuiltinQuery(b, 2000, "SELECT row_number() OVER w, rank() OVER w, lag(x) OVER w, ntile(10) OVER w, "+
+		"first_value(s) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), sum(x) OVER w FROM t "+
+		"WINDOW w AS (ORDER BY id)")
+}
+
+// planAggregateCallsSQL calls a spread of catalog aggregates, so planning it is dominated by
+// aggregate-call resolution.
+const planAggregateCallsSQL = `SELECT count(*), count(x), sum(x), sum(d), sum(f), avg(x), avg(d), avg(f),
+	min(s), max(ts), bool_and(x > 0), every(x > 0), bit_or(x), string_agg(s, ','), array_agg(x),
+	var_pop(x), stddev(f), corr(f, x), regr_count(f, x), jsonb_agg(s)
+FROM t WHERE id = 1`
+
+func BenchmarkPlanAggregateCalls(b *testing.B) { benchBuiltinQuery(b, 1, planAggregateCallsSQL) }
+
+func BenchmarkExecAggregateCalls(b *testing.B) {
+	benchBuiltinQuery(b, 2000, "SELECT id % 10, count(*), sum(x), avg(d), min(s), max(f), string_agg(s, ',') "+
+		"FROM t GROUP BY id % 10")
+}

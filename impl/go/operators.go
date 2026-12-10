@@ -105,6 +105,9 @@ type windowDesc struct {
 	RequiresOrder  bool
 	Null           string
 	Errors         []string
+	// kernels are the window kernels that implement the row's call forms (kernels.toml builtin),
+	// attached when the reserved tier is built (reserved_tier.go).
+	kernels []windowKernel
 }
 
 // The catalog rows, in catalog order: registerCatalogRows's input, statically allocated so the

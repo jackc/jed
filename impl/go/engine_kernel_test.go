@@ -32,14 +32,23 @@ func kernelTypesBuilder(t *testing.T) *EnvironmentBuilder {
 	return b
 }
 
-// The hand-written binders bind exactly the kernels the shared catalog lists.
+// The hand-written binders bind exactly the kernels the shared catalog lists: a window kernel by its
+// window plan, every other kernel by a node binder.
 func TestEngineKernelBindersMatchCatalog(t *testing.T) {
 	t.Parallel()
 	var catalog, bound []string
 	for _, k := range engineKernelRows {
 		catalog = append(catalog, k.name)
+		_, node := engineKernelBinders[k.name]
+		_, window := windowKernelPlans[k.name]
+		if node == window || window != k.window {
+			t.Errorf("kernel %s: node binder %v, window plan %v, window kernel %v", k.name, node, window, k.window)
+		}
 	}
 	for name := range engineKernelBinders {
+		bound = append(bound, name)
+	}
+	for name := range windowKernelPlans {
 		bound = append(bound, name)
 	}
 	slices.Sort(catalog)
@@ -457,6 +466,47 @@ func TestRegisterCastErrors(t *testing.T) {
 // polymorphic row one whole-row kernel, a concrete row a kernel at each type tuple it runs at (the
 // index is built with the tier, which panics on a gap); and the lookup a resolver uses picks the
 // row a bare NULL operand's sibling and the call's result select.
+// Every catalog window row binds a kernel at each of its call forms (builtin-registration.md §7 step
+// 6c item 1 (c)), which gives the plan the window stage runs and the result type.
+func TestWindowRowKernels(t *testing.T) {
+	t.Parallel()
+	tier := builtinTier()
+	arities := map[string][]int{"none": {0}, "one": {1}, "value_n": {2}, "value_offset_default": {1, 2, 3}}
+	for _, w := range tier.windows {
+		want := arities[w.Args]
+		if len(want) == 0 || len(w.kernels) != len(want) {
+			t.Errorf("window %s (%s): %d kernels", w.Name, w.Args, len(w.kernels))
+			continue
+		}
+		for _, n := range want {
+			if wk := w.kernelAt(n); !wk.kernel.window || wk.kernel.frameSensitive != w.FrameSensitive {
+				t.Errorf("window %s/%d: kernel %s is not a window kernel of the row's frame sensitivity", w.Name, n, wk.kernel.name)
+			}
+		}
+	}
+	text := resolvedType{kind: rtText}
+	cases := []struct {
+		name  string
+		arity int
+		plan  windowPlan
+		res   resolvedType
+	}{
+		{"row_number", 0, planRowNumber, resolvedTypeOf(scalarInt64)},
+		{"cume_dist", 0, planCumeDist, resolvedType{kind: rtFloat64}},
+		{"ntile", 1, planNtile, resolvedTypeOf(scalarInt64)},
+		{"lag", 3, planLag, text},
+		{"lead", 2, planLead, text},
+		{"nth_value", 2, planNthValue, text},
+		{"last_value", 1, planLastValue, text},
+	}
+	for _, c := range cases {
+		plan, res := tier.windowRows(c.name)[0].kernelAt(c.arity).bind(text)
+		if plan != c.plan || !resolvedTypeEqual(res, c.res) {
+			t.Errorf("%s/%d: plan %d result %s, want %d %s", c.name, c.arity, plan, rtName(res), c.plan, rtName(c.res))
+		}
+	}
+}
+
 func TestOperatorRowKernels(t *testing.T) {
 	t.Parallel()
 	tier := builtinTier()

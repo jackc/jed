@@ -466,6 +466,50 @@ func operatorRowBinders(arith func(binaryOp) kernelBinder, neg kernelBinder) map
 	return m
 }
 
+// windowKernelPlans binds each window kernel (kernels.toml window = true, the arms of the catalog's
+// [[window]] rows, builtin-registration.md §7 step 6c item 1 (c)) to the window plan the window
+// stage computes it by. A test checks that these and engineKernelBinders together bind exactly the
+// catalog's kernels.
+var windowKernelPlans = map[string]windowPlan{
+	"window_row_number":                   planRowNumber,
+	"window_rank":                         planRank,
+	"window_dense_rank":                   planDenseRank,
+	"window_percent_rank":                 planPercentRank,
+	"window_cume_dist":                    planCumeDist,
+	"window_ntile":                        planNtile,
+	"window_lag":                          planLag,
+	"window_lag_with_offset":              planLag,
+	"window_lag_with_offset_and_default":  planLag,
+	"window_lead":                         planLead,
+	"window_lead_with_offset":             planLead,
+	"window_lead_with_offset_and_default": planLead,
+	"window_first_value":                  planFirstValue,
+	"window_last_value":                   planLastValue,
+	"window_nth_value":                    planNthValue,
+}
+
+// windowKernel is the window kernel implementing one call form of a [[window]] row, by its arity
+// (kernels.toml builtin; builtin-registration.md §7 step 6c item 1 (c)): the plan the window stage
+// runs it by and, unless the kernel's result is polymorphic (its value argument's type), the result
+// type it fixes.
+type windowKernel struct {
+	kernel *engineKernelRow
+	arity  int
+	plan   windowPlan
+	result resolvedType
+	poly   bool
+}
+
+// bind is the window plan and result type of a call of the kernel whose value argument has type
+// value (ignored unless the result is polymorphic), as a registration naming the kernel would bind
+// it: the window stage's own plan, with no callback.
+func (wk *windowKernel) bind(value resolvedType) (windowPlan, resolvedType) {
+	if wk.poly {
+		return wk.plan, value
+	}
+	return wk.plan, wk.result
+}
+
 // kernelBinding is what a host registration naming an engine kernel adds to the built-in node it
 // binds to (rExpr.kreg).
 type kernelBinding struct {

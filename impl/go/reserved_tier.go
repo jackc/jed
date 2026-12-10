@@ -12,10 +12,11 @@ import (
 // (operators.go), which registerBuiltins runs. Resolution reads a statement's registry
 // (hostRegistry.reserved), never a package table; the tier answers the reserved component's part of
 // each question, the host components' and the database's definitions answering theirs after it
-// (D1). Every operator row, and every scalar function row no resolver hook types, names its engine
-// kernels (kernels.toml builtin, §7 step 6c item 1 (a), (b)), attached to the row here and bound by
-// name (engine_kernel.go); the other rows' arms are still chosen by their resolvers. Either way a registered row binds the node it bound
-// before, and it is still registered by an internal call (§5 item 4).
+// (D1). Every operator row, every scalar function row no resolver hook types and every window row
+// names its engine kernels (kernels.toml builtin, §7 step 6c item 1 (a)–(c)), attached to the row
+// here and bound by name (engine_kernel.go); the other rows' arms (the aggregates', §8 item 12, and
+// the hooked rows') are still chosen by their resolvers. Either way a registered row binds the node
+// or plan it bound before, and it is still registered by an internal call (§5 item 4).
 //
 // Like a built-in type's entry (§3.6 item 2), the tier is built once per process and the same tier
 // is registered into every builder, so building an environment does not grow with the catalog. It
@@ -172,6 +173,10 @@ type rowKernel struct {
 func (t *reservedTier) attachRowKernels() {
 	for i := range engineKernelRows {
 		k := &engineKernelRows[i]
+		if k.window {
+			t.attachWindowKernel(k)
+			continue
+		}
 		bind := engineKernelBinders[k.name]
 		for _, b := range k.builtin {
 			for _, o := range t.byName[b.name] {
@@ -201,6 +206,41 @@ func (t *reservedTier) attachRowKernels() {
 		}
 	}
 	t.indexOperatorKernels()
+}
+
+// attachWindowKernel attaches window kernel k to the [[window]] row call forms its builtin entries
+// name (windowDesc.kernels), by each form's arity; verify.rb check 28 holds that every form has
+// exactly one.
+func (t *reservedTier) attachWindowKernel(k *engineKernelRow) {
+	plan, ok := windowKernelPlans[k.name]
+	if !ok {
+		panic("BUG: window kernel " + k.name + " has no window plan")
+	}
+	wk := windowKernel{kernel: k, arity: len(k.args), plan: plan, poly: k.result.polymorphic != ""}
+	if !wk.poly {
+		st, ok := scalarTypeFromName(k.result.builtins[0])
+		if !ok {
+			panic("BUG: window kernel " + k.name + " returns unknown type " + k.result.builtins[0])
+		}
+		wk.result = resolvedTypeOf(st)
+	}
+	for _, b := range k.builtin {
+		for _, w := range t.windows {
+			if w.Name == b.name {
+				w.kernels = append(w.kernels, wk)
+			}
+		}
+	}
+}
+
+// kernelAt is the window kernel of row w's call form of arity args.
+func (w *windowDesc) kernelAt(args int) *windowKernel {
+	for i := range w.kernels {
+		if w.kernels[i].arity == args {
+			return &w.kernels[i]
+		}
+	}
+	panic("BUG: catalog window function " + w.Name + " has no kernel of its call form")
 }
 
 // indexOperatorKernels indexes every operator row with concrete argument families by the scalar
