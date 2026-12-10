@@ -510,6 +510,39 @@ functions are in the Go core so far; Rust and TypeScript follow.
 
 <CodeTabs topic="host-set-functions" />
 
+<span id="window-functions"></span>
+
+## Window functions
+
+A host function can be a **window function**, called with `OVER` as `row_number` or `lag` is.
+`NewHostWindowFunction(name, args, result, k)` registers one: jed calls the kernel once for each
+row of each window partition, in the window's order, and the kernel reads the partition through a
+`HostWindow` — PostgreSQL's window API:
+
+- `PartitionRowCount()` and `CurrentPosition()` (0 for the first row);
+- `ArgCurrent(arg)`, and `ArgInPartition(arg, offset, seek)`: an argument's value `offset` rows
+  from the current row (`WindowSeekCurrent`), the partition's first row (`WindowSeekHead`) or its
+  last (`WindowSeekTail`) — `NULL` and `ok == false` past either end;
+- `PeerGroup()` and `RowsArePeers(a, b)`: rows equal on the window's `ORDER BY` (every row, without
+  one);
+- `PartitionState()` / `SetPartitionState(v)`: a value kept across the partition's rows.
+
+A function declared `WithFrameSensitive(true)` may also read the current row's frame —
+`ArgInFrame(arg, offset, WindowSeekHead | WindowSeekTail)`, which skips the rows `EXCLUDE` drops,
+and `FrameBounds()`; any other function ignores the frame clause, as `row_number` does, and
+reading its frame is `0A000`. A bad argument index or position is `22023`.
+
+Without `OVER` a window function is `42809`, and the window clause's own rules apply as for jed's
+window functions. Its strictness has no effect (as in PostgreSQL): `NULL` arguments reach the
+kernel. Each row charges the declared **cost** on top of jed's per-row window charge, and each
+argument value the kernel reads one frame step; the values it reads are kept for the rest of the
+partition and count toward the query's memory limit. A prepare hook or size-scaled cost on a
+window function is `0A000`. `NewWindowKernel` registers a window [named kernel](#named-kernels),
+which SQL binds with `CREATE FUNCTION … WINDOW`. Window functions are in the Go core so far; Rust
+and TypeScript follow.
+
+<CodeTabs topic="host-window-functions" />
+
 ## Resolution: built-ins win
 
 A host name — or a host **overload** of a built-in name over a *new* argument signature — resolves
@@ -555,7 +588,8 @@ Registration itself rejects these mistakes up front: a **negative cost** or an *
 type name** is `42704` (Go and TypeScript name argument types by string), and a **second function
 with an identical `(name, arg-types)` signature**, or a name that is an aggregate's or a window
 function's (`count`, `rank`), is `42723`; so is a scalar function under a set-returning function's
-name (`generate_series`) or the reverse.
+name (`generate_series`) or the reverse. A host window function may take a built-in window
+function's name (`row_number(i64)`), as a set function may take a set-returning one's.
 
 ## Backing an index
 

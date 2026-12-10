@@ -244,6 +244,11 @@ type HostFunction struct {
 	setColumns   []HostColumn
 	rows         int64
 	rowsDeclared bool
+	// windowKernel is a window function's kernel (NewHostWindowFunction; host_window.go), nil
+	// otherwise; frameSensitive is WithFrameSensitive (frameDeclared when set).
+	windowKernel   HostWindowKernel
+	frameSensitive bool
+	frameDeclared  bool
 }
 
 // NewHostFunction returns a host function named name that takes arguments of argTypes, returns
@@ -535,7 +540,13 @@ type hostFuncEntry struct {
 	// set is a set-returning function's row producer and declared output (host_srf.go), nil for a
 	// scalar function: a set function is called only as a FROM-clause row source, never as a value.
 	set *hostSetInfo
+	// window is a window function's kernel and frame sensitivity (host_window.go), nil for any other
+	// function: a window function is called only with OVER, never as a value.
+	window *hostWindowInfo
 }
+
+// scalar reports a scalar function: neither set-returning nor a window function (D10's kinds).
+func (f *hostFuncEntry) scalar() bool { return f.set == nil && f.window == nil }
 
 // batchable reports whether the executor may prefetch this function's results in a batch ahead of the
 // row-at-a-time replay (§4.2.1): a batch or lane kernel (a single-row kernel is looped per row anyway,
@@ -1312,6 +1323,10 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 	if err := b.resolveHostSet(f, &entry); err != nil {
 		return hostFuncEntry{}, err
 	}
+	// A window function's kernel (host_window.go).
+	if err := resolveHostWindow(f, &entry); err != nil {
+		return hostFuncEntry{}, err
+	}
 	return entry, nil
 }
 
@@ -1322,7 +1337,7 @@ func (r *hostRegistry) hasFunction(name string) bool {
 		return false
 	}
 	for i := range r.functions {
-		if r.functions[i].name == name && r.functions[i].set == nil {
+		if r.functions[i].name == name && r.functions[i].scalar() {
 			return true
 		}
 	}
@@ -1343,6 +1358,20 @@ func (r *hostRegistry) hasSetFunction(name string) bool {
 	return false
 }
 
+// hasWindowFunction reports whether a registered host window function has this name (called only
+// with OVER, host_window.go). nil-safe.
+func (r *hostRegistry) hasWindowFunction(name string) bool {
+	if r == nil {
+		return false
+	}
+	for i := range r.functions {
+		if r.functions[i].name == name && r.functions[i].window != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveHost resolves (name, arg types) to a host-function id (a stable index) by exact scalar
 // signature. Reports false ⇒ no host overload (the caller falls through to 42883). nil-safe.
 func (r *hostRegistry) resolveHost(name string, argTypes []hostSigType) (int, bool) {
@@ -1350,7 +1379,7 @@ func (r *hostRegistry) resolveHost(name string, argTypes []hostSigType) (int, bo
 		return 0, false
 	}
 	for i := range r.functions {
-		if r.functions[i].name == name && r.functions[i].set == nil && sameSig(r.functions[i].argTypes, argTypes) {
+		if r.functions[i].name == name && r.functions[i].scalar() && sameSig(r.functions[i].argTypes, argTypes) {
 			return i, true
 		}
 	}
@@ -1366,7 +1395,7 @@ func (r *hostRegistry) takesCall(name string, n int) bool {
 		return false
 	}
 	for i := range r.functions {
-		if r.functions[i].name == name && r.functions[i].set == nil && r.functions[i].takesArgCount(n) {
+		if r.functions[i].name == name && r.functions[i].scalar() && r.functions[i].takesArgCount(n) {
 			return true
 		}
 	}
@@ -1381,7 +1410,7 @@ func (r *hostRegistry) functionResultCollatable(name string, arity int) bool {
 		return false
 	}
 	for i := range r.functions {
-		if f := &r.functions[i]; f.name == name && f.set == nil && f.takesArgCount(arity) && f.resultMayCollate() {
+		if f := &r.functions[i]; f.name == name && f.scalar() && f.takesArgCount(arity) && f.resultMayCollate() {
 			return true
 		}
 	}

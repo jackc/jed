@@ -37,6 +37,10 @@ func (db *engine) resolveSRF(name string, args []*exprNode, argNames []*string, 
 	if reg.hasSetFunction(name) && !isSetReturningName(name) {
 		return hostSet()
 	}
+	// A host window function is called only with OVER (PostgreSQL's 42809 in FROM too).
+	if reg.hasWindowFunction(name) && !isSetReturningName(name) {
+		return nil, nil, windowRequiresOver(name)
+	}
 	probe := &scope{rels: nil, parent: parent, catalog: db, allowSubquery: true, ctes: ctes, hints: scopeHints{lateralActive: true}}
 	var tbl *catTable
 	var sp *srfPlan

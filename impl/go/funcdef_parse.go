@@ -38,6 +38,8 @@ type createFunction struct {
 	// each a name and a type).
 	Set     bool
 	Columns []funcParamDecl
+	// Window is the WINDOW option: a window function, bound to a window kernel (host_window.go).
+	Window bool
 	// Kernel is the AS string ("" when absent); HasLanguage whether LANGUAGE internal was given.
 	Kernel      string
 	HasKernel   bool
@@ -369,10 +371,17 @@ func (p *parser) parseCreateFunction() (*createFunction, error) {
 				r = -r
 			}
 			cf.Rows = &r
+		case "window":
+			// WINDOW: a window function (PostgreSQL's prokind 'w').
+			p.advance()
+			if cf.Window {
+				return nil, redundant()
+			}
+			cf.Window = true
 		case "return", "begin":
 			// A SQL-standard body is LANGUAGE sql's (functions.md §13).
 			return nil, newError(SyntaxError, "a SQL function body is not supported: only LANGUAGE internal is")
-		case "security", "external", "set", "parallel", "support", "window", "transform":
+		case "security", "external", "set", "parallel", "support", "transform":
 			return nil, unsupported(strings.ToUpper(kw))
 		default:
 			return nil, newError(SyntaxError, fmt.Sprintf("syntax error at or near %q", kw))

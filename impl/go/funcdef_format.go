@@ -1,6 +1,6 @@
 package jed
 
-// The function entry (spec/fileformat/format.md *Function entry*, format v76, v79): a function
+// The function entry (spec/fileformat/format.md *Function entry*, format v76, v79, v80): a function
 // definition (funcdef.go) is a catalog tree entry of group 11, keyed by name(identity) — its name and
 // its argument types' stored spellings, comma-separated — whose body holds the definition.
 
@@ -19,11 +19,13 @@ const (
 	funcReturnsValue = 0 // RETURNS type
 	funcReturnsSetOf = 1 // RETURNS SETOF type (the result field may be "record")
 	funcReturnsTable = 2 // RETURNS TABLE (…): the result field is empty, the columns follow
+	// funcReturnsWindow is RETURNS type WINDOW (v80): a window function, bound to a window kernel.
+	funcReturnsWindow = 3
 )
 
 // funcEntryBody is a function entry's body: the name, the parameter count, each parameter (a flags
 // byte, its name when named, its type, its DEFAULT text when it has one), the result type, the
-// returns byte (v79) and, for RETURNS TABLE, the column count and each column's name and type, the
+// returns byte (v79; v80 adds WINDOW) and, for RETURNS TABLE, the column count and each column's name and type, the
 // kernel's name and the kernel's version.
 func funcEntryBody(d *funcDef) []byte {
 	out := appendString(nil, d.Name)
@@ -59,6 +61,8 @@ func funcEntryBody(d *funcDef) []byte {
 		}
 	case d.Set:
 		out = append(out, funcReturnsSetOf)
+	case d.Window:
+		out = append(out, funcReturnsWindow)
 	default:
 		out = append(out, funcReturnsValue)
 	}
@@ -132,6 +136,11 @@ func decodeFuncEntry(key string, body []byte) (*funcDef, error) {
 			return bad("a function entry has no result type")
 		}
 		d.Set = true
+	case funcReturnsWindow:
+		if d.Result == "" {
+			return bad("a function entry has no result type")
+		}
+		d.Window = true
 	case funcReturnsTable:
 		if d.Result != "" {
 			return bad("a RETURNS TABLE function entry names a result type")

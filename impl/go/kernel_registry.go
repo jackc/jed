@@ -113,6 +113,11 @@ type Kernel struct {
 	setKernel    HostSetKernel
 	rows         int64
 	rowsDeclared bool
+	// windowKernel is a window kernel's code (NewWindowKernel), frameSensitive its declared frame
+	// sensitivity (WithFrameSensitive; frameDeclared when set).
+	windowKernel   HostWindowKernel
+	frameSensitive bool
+	frameDeclared  bool
 }
 
 // NewKernel returns a kernel named name — component-qualified, "myapp.status_label" — whose contract
@@ -229,6 +234,9 @@ type kernelEntry struct {
 	setKernel HostSetKernel
 	rows      int64
 	setRecord bool
+	// windowKernel and frameSensitive are a window kernel's (NewWindowKernel; host_window.go).
+	windowKernel   HostWindowKernel
+	frameSensitive bool
 }
 
 // kernelComponent splits a kernel name into its component and local name: "myapp.status_label" is
@@ -261,8 +269,11 @@ func (b *EnvironmentBuilder) RegisterKernel(k *Kernel) error {
 	if k.cost < 0 || k.perByte < 0 {
 		return fail("cost must be non-negative")
 	}
-	if k.kernel == nil && k.batchKernel == nil && k.laneKernel == nil && k.setKernel == nil {
+	if k.kernel == nil && k.batchKernel == nil && k.laneKernel == nil && k.setKernel == nil && k.windowKernel == nil {
 		return fail("no kernel")
+	}
+	if err := checkWindowKernel(k); err != nil {
+		return err
 	}
 	if k.setKernel == nil && k.rowsDeclared {
 		return fail("ROWS is not applicable when kernel does not return a set")
@@ -279,7 +290,7 @@ func (b *EnvironmentBuilder) RegisterKernel(k *Kernel) error {
 		name: k.name, component: k.name[:i], version: k.version, volatility: k.volatility, strict: k.strict,
 		traps: k.traps, preservesEquality: k.preservesEquality, keepsInputs: k.keepsInputs, cost: k.cost, perByte: k.perByte,
 		kernel: k.kernel, batchKernel: k.batchKernel, laneKernel: k.laneKernel, prepare: k.prepare,
-		setKernel: k.setKernel, rows: k.rows,
+		setKernel: k.setKernel, rows: k.rows, windowKernel: k.windowKernel, frameSensitive: k.frameSensitive,
 	}
 	e.args = make([]kernelContractSlot, len(k.args))
 	var slots []hostSlot

@@ -28,7 +28,10 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 79 # v79: set-returning function definitions — a function entry (group 11) gains a u8 returns
+VERSION = 80 # v80: window function definitions — a function entry's returns byte takes 3, RETURNS type
+# WINDOW (CREATE FUNCTION … WINDOW; the result field names the type); no other byte changes (format.md
+# *Function entry*; ../design/builtin-registration.md §3.4 item 5).
+# v79: set-returning function definitions — a function entry (group 11) gains a u8 returns
 # byte after its result field: 0 RETURNS type, 1 RETURNS SETOF type (the result field may be record),
 # 2 RETURNS TABLE (the result field empty, then u16 column_count ‖ per column u16 name ‖ u16 type);
 # no other byte changes (format.md *Function entry*; ../design/builtin-registration.md §3.4 item 1).
@@ -669,8 +672,8 @@ def domain_map(types) = (types || []).select { |t| t[:domain] }.to_h { |t| [t[:n
 # `add:` inserts later labels as ALTER TYPE … ADD VALUE does: [label, :before|:after|nil, neighbor].
 # A function definition (v76) and one of its parameters: name nil for an unnamed parameter, default
 # the DEFAULT's persisted text.
-# `returns:` (v79) is nil for RETURNS type, :setof for RETURNS SETOF result, or RETURNS TABLE's columns
-# as [name, type] pairs (result then "").
+# `returns:` (v79) is nil for RETURNS type, :setof for RETURNS SETOF result, :window (v80) for RETURNS
+# result WINDOW, or RETURNS TABLE's columns as [name, type] pairs (result then "").
 def fdef(name, params, result, kernel, version: 0, returns: nil) =
   { name: name, params: params, result: result, kernel: kernel, version: version, returns: returns }
 def fparam(name, type, variadic: false, default: nil) =
@@ -1457,6 +1460,20 @@ SET_FUNCTION_TABLE = {
   functions: [fdef("labelled", [fparam(nil, "i64")], "", "jed.test/k.pairs", returns: [%w[n i64], %w[label text]]),
               fdef("nums", [fparam("a", "i64"), fparam("b", "i64")], "i64", "jed.test/k.series", returns: :setof),
               fdef("recs", [fparam(nil, "i64")], "record", "jed.test/k.recs", returns: :setof)],
+  tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("n", "i64")], rows: [[1, 2]] }]
+}.freeze
+
+# Window function definitions (v80, format.md *Function entry*, ../design/builtin-registration.md §3.4
+# item 5): RETURNS type WINDOW. The cores build this, in an environment registering the window kernels
+# jed.test/k.rn() → i64 and jed.test/k.lag(anyelement, i64) → anyelement, via
+#   CREATE FUNCTION rn() RETURNS i64 WINDOW LANGUAGE internal AS 'jed.test/k.rn'
+#   CREATE FUNCTION prev(v anyelement, n i64 DEFAULT 1) RETURNS anyelement WINDOW LANGUAGE internal AS 'jed.test/k.lag'
+#   CREATE TABLE t (id i32 PRIMARY KEY, n i64)
+#   INSERT (1, 2)
+WINDOW_FUNCTION_TABLE = {
+  functions: [fdef("prev", [fparam("v", "anyelement"), fparam("n", "i64", default: "1")], "anyelement", "jed.test/k.lag",
+                   returns: :window),
+              fdef("rn", [], "i64", "jed.test/k.rn", returns: :window)],
   tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("n", "i64")], rows: [[1, 2]] }]
 }.freeze
 
@@ -3766,6 +3783,8 @@ FIXTURES = ([
     functions: OPERATOR_TABLE[:functions] },
   { file: "set_function_table.jed", page_size: 256, tables: SET_FUNCTION_TABLE[:tables],
     functions: SET_FUNCTION_TABLE[:functions] },
+  { file: "window_function_table.jed", page_size: 256, tables: WINDOW_FUNCTION_TABLE[:tables],
+    functions: WINDOW_FUNCTION_TABLE[:functions] },
   { file: "array_typmod_table.jed", page_size: 256, types: ARRAY_TYPMOD_TABLE[:types],
     tables: ARRAY_TYPMOD_TABLE[:tables] },
   { file: "bpchar_table.jed", page_size: 256, types: BPCHAR_TABLE[:types], tables: BPCHAR_TABLE[:tables] },
@@ -4653,6 +4672,7 @@ def function_entry_body(f)
   case f[:returns]
   when nil then out << [0].pack("C")
   when :setof then out << [1].pack("C")
+  when :window then out << [3].pack("C")
   else
     out << [2].pack("C") << u16(f[:returns].size)
     f[:returns].each { |n, t| out << str.(n) << str.(t) }
@@ -4693,6 +4713,10 @@ def decode_function_entry(key_name, buf)
     raise "a function entry has no result type" if f[:result].empty?
 
     f[:returns] = :setof
+  when 3
+    raise "a function entry has no result type" if f[:result].empty?
+
+    f[:returns] = :window
   when 2
     raise "a RETURNS TABLE function entry names a result type" unless f[:result].empty?
 

@@ -5,15 +5,17 @@
 > and adds steps D12a and D12b after 3c; D12a (the kernel registry, `CREATE` / `DROP` / `ALTER
 > FUNCTION … LANGUAGE internal`, format v76) and D12b (`CREATE` / `DROP OPERATOR`, `AGGREGATE` and
 > `CAST`, format v77) are built (2026-12-09); step 4's §3.4 items 2 and 3 (prefix operators;
-> aggregate extras, format v78) are built (2026-12-09); item 1 (host set-returning functions and
-> `RETURNS SETOF` / `RETURNS TABLE` definitions, format v79) is built in the Go core (2026-12-09),
-> Rust and TypeScript following.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> aggregate extras, format v78) are built (2026-12-09); items 1 and 5 (host set-returning
+> functions and `RETURNS SETOF` / `RETURNS TABLE` definitions, format v79; host window functions
+> and `WINDOW` definitions, format v80) are built in the Go core (2026-12-09), Rust and TypeScript
+> following.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
 > registration, size-scaled cost), step 2b (the engine-kernel catalog), step 3a (family,
 > polymorphic and container slots, result rules), step 3b (named parameters, defaults, `VARIADIC`,
-> literals into container slots), step 3c (typed kernels, prepare hooks, `VARIADIC "any"`) and step 4's items 8 (generic operator lexing, D11) and 1 (set-returning functions, Go) are built;
+> literals into container slots), step 3c (typed kernels, prepare hooks, `VARIADIC "any"`) and step 4's items 8 (generic operator lexing, D11), 1 (set-returning functions, Go) and 5 (window
+> functions, Go) are built;
 > nothing else is. The contract docs describe what the
 > cores do today; §7's steps change them, each in the same change as its code.
 >
@@ -547,7 +549,19 @@ so.
      the host-only fields behind one pointer would recover it.
 4. **Ordered-set and hypothetical-set aggregates** (`WITHIN GROUP`, direct arguments). L.
 5. **Window functions**: a partition, peer-group and frame accessor, the `frame_sensitive` and
-   `requires_order` flags. L.
+   `requires_order` flags. L. *Built (step 4, Go, format v80; [extensibility.md
+   §4.2.10](extensibility.md)):* `NewHostWindowFunction` and named `NewWindowKernel`s, whose kernel
+   is called once per partition row with a `HostWindow` accessor modelled on PostgreSQL's
+   `WindowObject` (partition row count, current position, argument values at partition- or
+   frame-relative offsets from the current row, head or tail, peer groups, frame bounds, partition
+   state), and `CREATE FUNCTION … WINDOW LANGUAGE internal` (lifting D12a's `0A000`). Only
+   `frame_sensitive` is built: PostgreSQL calls `rank()` without an `ORDER BY` (every row a peer),
+   so a `requires_order` flag would refuse nothing PostgreSQL refuses. Strictness has no effect on a
+   window call, as in PostgreSQL. Each row charges `window_result` plus the declared cost, each
+   argument read one `window_frame_step`; the values read are an operand cache charged to query
+   memory, as lag's is. Built-in window functions are unchanged (not re-registered through this
+   API). Corpus `types/host_window_jed.test`, `types/create_function_window_jed.test`,
+   `resource/query_memory_host_window_jed.test`.
 6. **Comparison and pattern operators** (`=`, `<`, `LIKE`, `~`, `IS DISTINCT FROM`): not a kind a
    host registers (§4 D8). A type's custom equality, order or key defines them; cross-type
    comparison comes from implicit casts.
@@ -1047,8 +1061,9 @@ weakens the first and third.
      - **Missing kernels.** A definition whose kernel is absent, or registered at another version,
        loads; its calls are `XX002` at execution (never at `CREATE` time, nor at open).
      - **Not built here.** Temporary (`pg_temp`) definitions; `SET SCHEMA` (`0A000`); a
-       definition's `SECURITY`, `SET`, `PARALLEL`, `SUPPORT` and `WINDOW` options and `OUT`
-       parameters (`0A000`). `ROWS` and `SETOF` / `TABLE` results came with step 4's item 1 (§3.4).
+       definition's `SECURITY`, `SET`, `PARALLEL` and `SUPPORT` options and `OUT` parameters
+       (`0A000`). `ROWS` and `SETOF` / `TABLE` results came with step 4's item 1, `WINDOW` with
+       item 5 (§3.4).
    - **D12b**: `CREATE OPERATOR`, `CREATE AGGREGATE` and `CREATE CAST`. *Built 2026-12-09*: corpus `ddl/create_operator_jed.test`,
      `ddl/create_operator_facts_jed.test`, `ddl/create_operator_tx_jed.test`,
      `ddl/create_aggregate_jed.test`, `ddl/create_aggregate_host_jed.test` and
@@ -1278,6 +1293,10 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    following): host set functions, named set kernels and `RETURNS SETOF` / `RETURNS TABLE`
    definitions with `ROWS` (format v79), as §3.4 item 1 describes; corpus
    `types/host_set_returning_jed.test` and `types/create_function_set_jed.test`.
+   Item 5, window functions, is **built in the Go core** (2026-12-09; Rust and TypeScript
+   following): host window functions, named window kernels and `CREATE FUNCTION … WINDOW`
+   definitions (format v80), as §3.4 item 5 describes; corpus `types/host_window_jed.test`,
+   `types/create_function_window_jed.test` and `resource/query_memory_host_window_jed.test`.
 5. **Casts and types** (§3.5, with item 5's cast ownership; §3.6 items 1–3 and 5): the role list
    in `scalars.toml` (D6); preloaded types and casts through `RegisterType` and `RegisterCast` naming engine kernels, role
    types first; one registry seeded by `registerBuiltins`; the non-role `scalarType` members

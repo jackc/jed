@@ -40,6 +40,9 @@ type funcDef struct {
 	// a RETURNS TABLE definition's columns, each a name and a type's stored spelling.
 	Set     bool
 	Columns []funcParam
+	// Window marks a window function (CREATE FUNCTION … WINDOW, host_window.go), bound to a window
+	// kernel.
+	Window bool
 	// Kernel is the kernel's name: "int64_add" for one of jed's, "myapp.status_label" for a host's.
 	Kernel string
 	// Version is the kernel's version when the definition was created (D5): a host kernel registered
@@ -123,8 +126,23 @@ func (d *funcDef) returnType() string {
 // createStatement is a CREATE FUNCTION statement that recreates the definition (jed_functions'
 // definition column, introspection.md §5.6).
 func (d *funcDef) createStatement() string {
+	window := ""
+	if d.Window {
+		window = " WINDOW"
+	}
 	return "CREATE FUNCTION " + d.Name + "(" + d.arguments() + ") RETURNS " + d.returns() +
-		" LANGUAGE internal AS '" + strings.ReplaceAll(d.Kernel, "'", "''") + "'"
+		" LANGUAGE internal" + window + " AS '" + strings.ReplaceAll(d.Kernel, "'", "''") + "'"
+}
+
+// kind is the definition's kind (D10): set-returning, a window function, or scalar.
+func (d *funcDef) kind() funcKind {
+	switch {
+	case d.Set:
+		return funcKindSetReturning
+	case d.Window:
+		return funcKindWindow
+	}
+	return funcKindScalar
 }
 
 // funcDefKey is the catalog key of a definition of name over types.
@@ -359,8 +377,9 @@ func (k funcKernel) facts() (vol Volatility, strict, traps, preserves bool, cost
 	return h.volatility, h.strict, h.traps, h.preservesEquality, h.cost
 }
 
-// checkContract checks a definition's bound types against the kernel's contract (22023).
-func (k funcKernel) checkContract(name string, args []funcBoundType, result funcBoundType) error {
+// checkContract checks a definition's bound types against the kernel's contract (22023); window
+// is the definition's WINDOW.
+func (k funcKernel) checkContract(name string, args []funcBoundType, result funcBoundType, window bool) error {
 	kname := ""
 	if k.engine != nil {
 		kname = k.engine.name
@@ -377,6 +396,13 @@ func (k funcKernel) checkContract(name string, args []funcBoundType, result func
 			return fail("returns a set: the definition is RETURNS SETOF or RETURNS TABLE")
 		}
 		return fail("does not return a set")
+	}
+	// A window definition binds a window kernel, and only it (host_window.go).
+	if kwin := k.host != nil && k.host.windowKernel != nil; window != kwin {
+		if kwin {
+			return fail("is a window kernel: the definition is WINDOW")
+		}
+		return fail("is not a window kernel")
 	}
 	if k.engine != nil {
 		if len(args) != len(k.engine.args) {
@@ -544,6 +570,9 @@ func funcEntryOf(reg *hostRegistry, d *funcDef, args []funcBoundType, result fun
 			entry.set.row = result.row()
 		}
 	}
+	if d.Window {
+		entry.window = &hostWindowInfo{}
+	}
 	entry.argTypes = make([]hostSigType, len(slots))
 	for i, sl := range slots {
 		if sl.concreteScalar() {
@@ -573,6 +602,12 @@ func funcEntryOf(reg *hostRegistry, d *funcDef, args []funcBoundType, result fun
 				return nil, newError(CollationVersionMismatch, msg)
 			}
 		}
+		if entry.window != nil {
+			entry.kernel = nil
+			entry.window.kernel = func(*HostContext, *HostWindow) (Value, error) {
+				return Value{}, newError(CollationVersionMismatch, msg)
+			}
+		}
 	case k.engine != nil:
 		if generic {
 			return hostFuncEntry{}, newError(InvalidParameterValue, "function "+d.Name+": an engine kernel takes concrete scalar argument and result types")
@@ -588,6 +623,9 @@ func funcEntryOf(reg *hostRegistry, d *funcDef, args []funcBoundType, result fun
 		entry.kernel, entry.batchKernel, entry.laneKernel = h.kernel, h.batchKernel, h.laneKernel
 		if entry.set != nil {
 			entry.set.kernel, entry.set.rows = h.setKernel, h.rows
+		}
+		if entry.window != nil {
+			entry.window.kernel, entry.window.frameSensitive = h.windowKernel, h.frameSensitive
 		}
 		comp := h.component
 		entry.componentID, entry.semanticVersion = &comp, h.version
@@ -650,7 +688,7 @@ func (s *snapshot) bindFuncDef(reg *hostRegistry, d *funcDef) (hostFuncEntry, bo
 		reason = "kernel " + d.Kernel + " is not registered"
 	case k.version() != d.Version:
 		reason = fmt.Sprintf("the database was written with kernel %s version %d, but version %d is registered", d.Kernel, d.Version, k.version())
-	case k.checkContract(d.Name, args, result) != nil:
+	case k.checkContract(d.Name, args, result, d.Window) != nil:
 		reason = "the registered kernel " + d.Kernel + " no longer accepts its signature"
 	}
 	entry, err := funcEntryOf(reg, d, args, result, k, reason)

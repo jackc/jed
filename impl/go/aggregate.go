@@ -99,6 +99,10 @@ type windowSpec struct {
 	aggJSONTypes []resolvedType
 	// aggHost is a host window aggregate's entry (aggPlan == planHostAgg — see aggSpec.host).
 	aggHost *hostAggEntry
+	// host is a host window function's call node (plan == planHostWindow, host_window.go): its
+	// function, argument types, input collation and call types. Its arguments are args, in
+	// parameter order (the node's own sargs are cleared).
+	host *rExpr
 }
 
 // resolvedFrame is a resolved window frame (spec/design/window.md §6). ROWS physical offsets,
@@ -169,6 +173,9 @@ const (
 	// rows (S4). args[0] is the value, args[1] the position; frame-sensitive. Mirrors Rust's
 	// WindowPlan::NthValue.
 	planNthValue
+	// planHostWindow — a host window function (builtin-registration.md §3.4 item 5, host_window.go):
+	// its kernel computes each row's value through a window accessor; windowSpec.host is the call.
+	planHostWindow
 )
 
 // aggPlan is the runtime plan for one aggregate, fixed at resolve from the function + operand

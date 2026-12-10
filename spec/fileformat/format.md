@@ -17,12 +17,20 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 79)
+## Version scope (`format_version` 80)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **80** — **window function definitions**
+([../design/builtin-registration.md](../design/builtin-registration.md) §3.4 item 5; step 4).
+`CREATE FUNCTION … RETURNS type WINDOW` definitions are stored: a *Function entry*'s `returns` byte
+takes a fourth value, `3` `RETURNS type WINDOW` (the `result` field the type, non-empty). No other
+byte changes: a file with no window definition is byte-identical to v79 apart from the version byte
+and the meta CRC. The new `window_function_table` golden pins the form. A window kernel's frame
+sensitivity is its own, not stored. Readers accept only the exact current version.
 
 `format_version` **79** — **set-returning function definitions**
 ([../design/builtin-registration.md](../design/builtin-registration.md) §3.4 item 1; step 4).
@@ -1953,7 +1961,7 @@ type: no host type can stand in for it. A range element (`i32`, `i64`, `decimal`
 once per entry, per file: a type means the same in every file of a handle, and each attached file
 resolves its own directory (§13.8 item 8).
 
-### Function entry (group `11`, v76; returns byte v79)
+### Function entry (group `11`, v76; returns byte v79, `WINDOW` v80)
 
 One entry per function definition (`CREATE FUNCTION … LANGUAGE internal`,
 [../design/builtin-registration.md](../design/builtin-registration.md) D12). The key's name is the
@@ -1970,7 +1978,7 @@ sort together. The body:
 | &nbsp;&nbsp;`type` | `u16` length ‖ UTF-8: the parameter's type spelling |
 | &nbsp;&nbsp;`default` | `u16` length ‖ UTF-8: the `DEFAULT` expression's text, rendered as a `CHECK` expression's is (*Check-expression text*) — **only when bit 2 is set** |
 | `result` | `u16` length ‖ UTF-8: the result type's spelling — for `RETURNS SETOF`, the type the set is of (`record` for `SETOF record`); **empty** for `RETURNS TABLE` |
-| `returns` | `u8` (v79): `0` `RETURNS type`, `1` `RETURNS SETOF type`, `2` `RETURNS TABLE`; another value `XX001`. `0` and `1` need a non-empty `result`, `2` an empty one (`XX001`) |
+| `returns` | `u8` (v79): `0` `RETURNS type`, `1` `RETURNS SETOF type`, `2` `RETURNS TABLE`, `3` `RETURNS type WINDOW` (v80, a window function); another value `XX001`. `0`, `1` and `3` need a non-empty `result`, `2` an empty one (`XX001`) |
 | &nbsp;&nbsp;`column_count` | `u16`, at least 1 (`XX001`) — **only when `returns` is 2** |
 | &nbsp;&nbsp;per column: `name`, `type` | `u16` length ‖ UTF-8 each: the column's name (non-empty, `XX001`) and type spelling — **only when `returns` is 2** |
 | `kernel` | `u16` length ‖ UTF-8: the bound kernel's name (`int64_add`, `myapp.status_label`) |
@@ -1983,8 +1991,8 @@ recomputes the key from the body and rejects a mismatch (`XX001`), as it does a 
 type of the file or the environment, trailing bytes, or a body that ends early. A definition's kernel
 is **not** checked at load: an entry whose kernel the opening environment lacks, or registers at a
 different version, loads, and only a call of the function fails (`XX002`). The function's facts
-(volatility, strictness, leakproofness, cost, a set-returning kernel's row estimate) are the kernel's
-and are not stored.
+(volatility, strictness, leakproofness, cost, a set-returning kernel's row estimate, a window
+kernel's frame sensitivity) are the kernel's and are not stored.
 
 **Worked example.** `CREATE FUNCTION my_add(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'` is
 the key `0B 6D 79 5F 61 64 64 28 69 36 34 2C 69 36 34 29 00 01` (group 11, `my_add(i64,i64)`) and the
@@ -2014,6 +2022,17 @@ body
 00 01 6E 00 03 69 36 34        column "n" i64
 00 05 6C 61 62 65 6C 00 04 74 65 78 74   column "label" text
 00 10 6A 65 64 2E … 72 73      kernel "jed.test/k.pairs"
+00 00 00 00                    kernel_version 0
+```
+
+`CREATE FUNCTION rn() RETURNS i64 WINDOW LANGUAGE internal AS 'jed.test/k.rn'` (v80) has the body
+
+```
+00 02 72 6E                    name "rn"
+00 00                          param_count 0
+00 03 69 36 34                 result "i64"
+03                             returns 3 (WINDOW)
+00 0D 6A 65 64 2E … 72 6E      kernel "jed.test/k.rn"
 00 00 00 00                    kernel_version 0
 ```
 

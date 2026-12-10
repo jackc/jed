@@ -21,6 +21,7 @@ CREATE [OR REPLACE] FUNCTION name ( [ [VARIADIC] [argname] type [DEFAULT expr] [
   RETURNS { type | SETOF type | TABLE ( name type [, …] ) }
   LANGUAGE internal
   AS 'kernel'
+  [WINDOW]
   [IMMUTABLE | STABLE | VOLATILE]
   [STRICT | RETURNS NULL ON NULL INPUT | CALLED ON NULL INPUT]
   [[NOT] LEAKPROOF]
@@ -97,6 +98,28 @@ PostgreSQL expands into the type's fields, is `0A000`: list the columns with `RE
 REPLACE` keeps the set and its columns (`42P13`). A function name has one kind: a set-returning and
 a scalar function never share one (`42723`). `jed_functions` lists the result as `SETOF i64` or
 `TABLE(n i64, label text)`.
+
+<span id="window"></span>
+
+### Window functions
+
+`WINDOW` defines a window function, called with `OVER`, over a window kernel the application
+registered ([Host functions](../../api/host-functions/#window-functions)):
+
+```sql
+CREATE FUNCTION prev(v anyelement, n i64 DEFAULT 1) RETURNS anyelement
+  WINDOW LANGUAGE internal AS 'myapp.lag';
+
+SELECT id, prev(v) OVER (PARTITION BY sensor ORDER BY id) FROM readings;
+```
+
+A window kernel binds only a `WINDOW` definition, and `WINDOW` only a window kernel (`22023`).
+Without `OVER` the function is `42809`. A window function does not return a set
+(`RETURNS SETOF … WINDOW` is `42P13`; PostgreSQL accepts the definition and fails its calls), `ROWS`
+is `22023`, and `OR REPLACE` cannot add or drop `WINDOW` (`42809`). A window function may overload a
+built-in window function's name but no scalar, aggregate or set-returning function's (`42723`), and
+it backs no operator, aggregate or cast. `jed_functions` writes the definition with `LANGUAGE
+internal WINDOW`.
 
 <span id="drop-alter-function"></span>
 

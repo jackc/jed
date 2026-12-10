@@ -2131,7 +2131,7 @@ func (b *EnvironmentBuilder) RegisterCast(source, target, function string, conte
 	fn := -1
 	for i := range b.functions {
 		f := &b.functions[i]
-		if f.name == function && f.set == nil && !f.generic() && sameSig(f.argTypes, []hostSigType{src}) && f.result.equal(dst) {
+		if f.name == function && f.scalar() && !f.generic() && sameSig(f.argTypes, []hostSigType{src}) && f.result.equal(dst) {
 			fn = i
 			break
 		}
@@ -2281,7 +2281,7 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 	fn := -1
 	for i := range b.functions {
 		f := &b.functions[i]
-		if f.name == o.function && f.set == nil && !f.generic() && sameSig(f.argTypes, []hostSigType{l, r}) {
+		if f.name == o.function && f.scalar() && !f.generic() && sameSig(f.argTypes, []hostSigType{l, r}) {
 			fn = i
 			break
 		}
@@ -2398,7 +2398,7 @@ func (b *EnvironmentBuilder) registerPrefixOperator(o *HostOperator) error {
 	fn := -1
 	for i := range b.functions {
 		f := &b.functions[i]
-		if f.name == o.function && f.set == nil && !f.generic() && sameSig(f.argTypes, []hostSigType{r}) {
+		if f.name == o.function && f.scalar() && !f.generic() && sameSig(f.argTypes, []hostSigType{r}) {
 			fn = i
 			break
 		}

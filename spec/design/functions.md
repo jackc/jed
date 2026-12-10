@@ -613,6 +613,11 @@ lazily through `WHERE`, `OFFSET` and `LIMIT` — the streaming short-circuit, wi
 Like the built-ins, a host set function is not called in the select list (`42883`) or under `WITH
 ORDINALITY` (`42601`).
 
+**Host window functions** ([extensibility.md §4.2.10](extensibility.md); builtin-registration.md
+§3.4 item 5) are not set-returning and not scalar: a window function a host registers, or a
+`CREATE FUNCTION … WINDOW` definition over a named window kernel, is called only with `OVER`, as a
+built-in window function is ([window.md](window.md)); in `FROM` or without `OVER` it is `42809`.
+
 **Output column names (PostgreSQL's `chooseScalarFunctionAlias`).** A one-column SRF's column is
 named by catalog data, the same in every core: `column` is the name with no table alias, and
 `column_source` says where it comes from. `"out_param"` means the function declares a named OUT

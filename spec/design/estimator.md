@@ -566,9 +566,11 @@ The following rules cover additional units:
 - `cte_scan_row` is materialized rows per reference;
 - `generated_row` is the SRF cardinality (a declared cardinality for a host set-returning function
   waits for host set-returning functions, [builtin-registration.md §3.3 item 5](builtin-registration.md));
-- `window_result` is output rows per window function. The current model has no
+- `window_result` is output rows per window function; a host window function
+  ([extensibility.md](extensibility.md) §4.2.10) adds its declared cost per output row as
+  `operator_eval`, as a host call's cost is counted. The current model has no
   partition-size/distribution statistic for `window_frame_step`, so that size-dependent extra is
-  zero;
+  zero (a host window function's argument reads included);
 - `constraint_check` and `value_compress` are zero in current SELECT selection.
 
 Join candidates count their different repetition shapes explicitly:

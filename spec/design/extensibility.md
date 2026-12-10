@@ -1449,6 +1449,93 @@ Exercised by the `layouts` extension's set functions and kernels (`types/host_se
 `types/create_function_set_jed.test`): `series`, `pairs`, `squares`, `rows_of`, `nullable_series`,
 `repeat_elem`, `split_on` (a prepare hook) and `bad_rows`.
 
+### 4.2.10 Window functions ([builtin-registration.md](builtin-registration.md) §3.4 item 5; step 4, built 2026-12-09 in the Go core, Rust and TypeScript following)
+
+A host function may be a **window function**, PostgreSQL's `CREATE FUNCTION … WINDOW`. Its kernel
+(Go `HostWindowKernel func(ctx *HostContext, w *HostWindow) (Value, error)`,
+`NewHostWindowFunction(name, args, result, k)`) is called **once per row of each window partition**,
+partition by partition, each partition's rows in the window's order (its `ORDER BY`, then the
+primary key, window.md §3), and returns that row's value. It reads the partition through a **window
+accessor**, `HostWindow` — PostgreSQL's `WindowObject` (windowapi.h), with positions 0-based within
+the partition:
+
+| Accessor | PostgreSQL | Reads |
+|---|---|---|
+| `PartitionRowCount()`, `CurrentPosition()` | `WinGetPartitionRowCount`, `WinGetCurrentPosition` | the partition's size and the current row's position |
+| `ArgCurrent(arg)` | `WinGetFuncArgCurrent` | argument `arg` at the current row |
+| `ArgInPartition(arg, offset, seek)` | `WinGetFuncArgInPartition` | argument `arg` at `offset` rows from `seek` — `WindowSeekCurrent`, `WindowSeekHead` (the first row) or `WindowSeekTail` (the last); a row outside the partition gives `NULL` and `ok = false` (PostgreSQL's `isout`) |
+| `ArgInFrame(arg, offset, seek)` | `WinGetFuncArgInFrame` | argument `arg` at `offset` rows from the frame's head (`offset ≥ 0`) or tail (`offset ≤ 0`), counting only the rows the frame's `EXCLUDE` keeps; outside, `NULL` and `ok = false` |
+| `FrameBounds()` | — (the frame's `frameheadpos` / `frametailpos`) | the frame as positions `[start, end)`, before `EXCLUDE` |
+| `PeerGroup()`, `RowsArePeers(a, b)` | `WinRowsArePeers` | the current row's peer group as `[start, end)`; whether two rows are peers — equal on the window `ORDER BY`, every row of a partition without one |
+| `PartitionState()`, `SetPartitionState(v)` | `WinGetPartitionLocalMemory` | a value kept for the kernel's later calls in the partition, `nil` at each partition's first row |
+
+There is no `WinSetMarkPosition`: the window stage holds every partition's rows already
+(window.md §5.2), so a mark would free nothing.
+
+**Frame sensitivity.** `WithFrameSensitive(true)` declares that the value depends on the current
+row's frame (PostgreSQL's `last_value` against `row_number`). Only a frame-sensitive function reads
+its frame: `ArgInFrame` or `FrameBounds` on any other is `0A000`, and its frame clause is ignored, as
+PostgreSQL ignores `row_number`'s. A frame's bounds are computed only when a frame-sensitive kernel
+first reads them at a row. Declaring frame sensitivity on a function that is not a window function
+is `22023` at registration. **No `requires_order` flag**: PostgreSQL calls every window function,
+`rank()` included, without an `ORDER BY` (all rows are then peers), so there is nothing for such a
+flag to refuse; a kernel that needs an order reads `PeerGroup` and decides.
+
+**Refused reads.** An argument index out of range, `ArgInFrame` seeking the current row (PostgreSQL
+does not support it either), an unknown seek and a position outside the partition for
+`RowsArePeers` are `22023`. A refused read fails the call even if the kernel ignores the error, as a
+`HostContext` misuse does (§4.2.4). Extreme offsets never overflow: anything past either end is out.
+
+**Where it runs.** Only with `OVER` (a window clause or a named window, extended by a frame), in the
+select list of a window query, as a built-in window function runs (window.md): without `OVER` — in
+an expression or in `FROM` — it is `42809` (*window function f requires an OVER clause*), and the
+window clause's own errors are the built-ins' (`42P20` where a window function may not stand, `42803`
+inside an aggregate, `0A000` with `FILTER`, `DISTINCT` or an argument `ORDER BY`). A window
+function is never a scalar call, and backs no operator, aggregate or cast (`42883`; a cast naming
+one is PostgreSQL's `42P17`). Named notation, defaults, `VARIADIC` and polymorphic signatures work
+as for a scalar call (§4.2.6, §4.2.7); `f(*)` calls a window function of no arguments.
+
+**One kind per name** (D10): a window function and a scalar, aggregate or set-returning function
+never share a name (`42723`). A window function may overload a built-in window function's name
+(`row_number(i64)` beside `row_number()`) and is called when the built-in takes no match.
+
+**Semantics.**
+
+- **Strictness** has no effect: the kernel reads `NULL` arguments as values, as PostgreSQL calls a
+  window function whatever its `proisstrict` (lag is strict, yet `lag(NULL)` runs).
+- **Result.** Checked as a scalar result is (§4.2.6): another type `22000`, an integer outside its
+  width `22003`.
+- **Cost.** Each row charges `window_result` plus the declared cost (`WithCost`, default 1),
+  guarded before the kernel runs; each argument value the kernel reads charges one
+  `window_frame_step`, and a value's first read at a row evaluates the argument expression there
+  (its `operator_eval` charges). A kernel's own `Charge` counts too. Cancellation is checked after
+  each call. The estimate adds the declared cost per row as `operator_eval`, as a host call's cost is
+  counted (estimator.md §2). A window function is never top-N eligible (window.md §5.2a).
+- **Memory.** Each argument value read is kept for the rest of its partition — read once, however
+  often the kernel reads it — and charged to the query's memory as lag's and first_value's operand
+  caches are (memory.md §6.8), released when the partition is computed. The accessor never holds
+  more of a partition than the window stage already buffers (CLAUDE.md §9).
+- **Registration.** A prepare hook or a size-scaled cost on a window function is `0A000` (the
+  per-row call has no constant argument plan and no single argument to scale by, as for a host
+  aggregate, §4.2.3); `WithRows` is `22023`, as on any function that returns no set.
+
+**Named kernels and SQL definitions** (D12). `NewWindowKernel(name, args, result, k)` registers a
+named window kernel (`WithFrameSensitive` as above, its only window fact; no SQL clause restates
+it). `CREATE FUNCTION f(…) RETURNS t WINDOW LANGUAGE internal AS 'kernel'` binds one (grammar.md
+§62): a window kernel binds only a `WINDOW` definition and `WINDOW` only a window kernel (`22023`).
+`WINDOW` twice is `42601`, `RETURNS SETOF … WINDOW` `42P13` (*window functions cannot return sets*
+— PostgreSQL raises it at the call, jed at `CREATE`), `ROWS` `22023`, and `OR REPLACE` changing the
+kind `42809` (*cannot change routine kind*). `jed_functions` writes `LANGUAGE internal WINDOW`, in
+`pg_get_functiondef`'s order. Persisted as the function entry's returns byte 3 (format v80,
+format.md *Function entry*).
+
+Exercised by the `layouts` extension's window functions — `win_row_number`, `win_rank` (cost 3),
+`win_dense_rank` (partition state), `win_lag(value, offset DEFAULT 1)`, `win_pos`, `win_tail`, and
+the frame-sensitive `frame_sum` (cost 2), `frame_last` and `frame_bounds`, `frame_peek` (reads its
+frame undeclared) and `bad_window` — and window kernels `row_number`, `frame_sum` and `lag`
+(`types/host_window_jed.test`, `types/create_function_window_jed.test`,
+`resource/query_memory_host_window_jed.test`).
+
 ### 4.3 Host-defined core (scalar) types — reasonable; climb the §3 ladder, the host picks how high
 
 The hard case: the host supplies text/bin/compare/key directly; jed derives nothing. Host scalar

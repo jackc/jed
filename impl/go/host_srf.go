@@ -206,8 +206,11 @@ func remapSetInfo(info *hostSetInfo, sig func(hostSigType) hostSigType) *hostSet
 
 // funcKind is the one-kind-per-name kind of the entry (builtin-registration.md D10).
 func (f *hostFuncEntry) funcKind() funcKind {
-	if f.set != nil {
+	switch {
+	case f.set != nil:
 		return funcKindSetReturning
+	case f.window != nil:
+		return funcKindWindow
 	}
 	return funcKindScalar
 }
@@ -343,7 +346,7 @@ func (db *engine) resolveHostSRF(name string, args []*exprNode, argNames []*stri
 // resolveHostSetCall is resolveHostFunctionCall over the set-returning functions of the call's name.
 func resolveHostSetCall(s *scope, fc *funcCallExpr, params *paramTypes) (*rExpr, resolvedType, bool, error) {
 	reg := hostRegistryOf(s)
-	forms := reg.callFormsOf(fc.Name, len(fc.Args), fc.ArgNames, false, true)
+	forms := reg.callFormsOf(fc.Name, len(fc.Args), fc.ArgNames, false, funcKindSetReturning)
 	if len(forms) == 0 {
 		return nil, resolvedType{}, false, nil
 	}

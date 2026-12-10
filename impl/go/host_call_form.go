@@ -207,12 +207,12 @@ func namedCall(names []*string) bool {
 // slots are the same are one ambiguous form, except that a function taking the arguments as declared
 // masks a variadic one's spread (PostgreSQL prefers the non-variadic). nil-safe.
 func (r *hostRegistry) callForms(name string, nargs int, names []*string, variadicKw bool) []hostCallForm {
-	return r.callFormsOf(name, nargs, names, variadicKw, false)
+	return r.callFormsOf(name, nargs, names, variadicKw, funcKindScalar)
 }
 
-// callFormsOf is callForms over the scalar functions of the name, or with set over its
-// set-returning ones (host_srf.go). nil-safe.
-func (r *hostRegistry) callFormsOf(name string, nargs int, names []*string, variadicKw, set bool) []hostCallForm {
+// callFormsOf is callForms over the functions of the name of one kind (D10): the scalar ones, the
+// set-returning ones (host_srf.go) or the window functions (host_window.go). nil-safe.
+func (r *hostRegistry) callFormsOf(name string, nargs int, names []*string, variadicKw bool, kind funcKind) []hostCallForm {
 	if r == nil {
 		return nil
 	}
@@ -220,7 +220,7 @@ func (r *hostRegistry) callFormsOf(name string, nargs int, names []*string, vari
 	var out []hostCallForm
 	for id := range r.functions {
 		fn := &r.functions[id]
-		if fn.name != name || (fn.set != nil) != set {
+		if fn.name != name || fn.funcKind() != kind {
 			continue
 		}
 		form, ok := fn.callForm(id, nargs, names, named, variadicKw)
@@ -456,7 +456,7 @@ func (r *hostRegistry) hasVariadic(name string) bool {
 		return false
 	}
 	for i := range r.functions {
-		if r.functions[i].name == name && r.functions[i].set == nil && r.functions[i].variadic {
+		if r.functions[i].name == name && r.functions[i].scalar() && r.functions[i].variadic {
 			return true
 		}
 	}

@@ -409,6 +409,11 @@ func defTypesDisplay(ts []defType) string {
 // types first, then the database's definition whose parameters are spelled ts (a domain, a database
 // type or an array matches only a definition naming it). ok=false for none.
 func (s *snapshot) defFunction(r *hostRegistry, name string, ts []defType) (int, bool) {
+	return s.defFunctionWhere(r, name, ts, (*hostFuncEntry).scalar)
+}
+
+// defFunctionWhere is defFunction over the functions keep admits: the scalar ones, or another kind.
+func (s *snapshot) defFunctionWhere(r *hostRegistry, name string, ts []defType, keep func(*hostFuncEntry) bool) (int, bool) {
 	if r == nil {
 		return -1, false
 	}
@@ -422,7 +427,7 @@ func (s *snapshot) defFunction(r *hostRegistry, name string, ts []defType) (int,
 	poly := anyPoly(ts)
 	for i := range r.functions {
 		f := &r.functions[i]
-		if f.name != name || f.set != nil {
+		if f.name != name || !keep(f) {
 			continue
 		}
 		if f.def == nil {

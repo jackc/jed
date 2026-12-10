@@ -26,8 +26,15 @@ func (db *engine) executeCreateFunction(cf *createFunction) (outcome, error) {
 	// One kind per name (D10): a built-in or preloaded aggregate, window, or set-returning name for a
 	// scalar definition (a scalar name for a set-returning one).
 	want := funcKindScalar
-	if cf.Set {
+	switch {
+	case cf.Window && cf.Set:
+		// PostgreSQL accepts the definition and fails its every call (42P13); no kernel could
+		// return a set of rows per window row, so jed refuses it here.
+		return outcome{}, newError(InvalidFunctionDefinition, "window functions cannot return sets")
+	case cf.Set:
 		want = funcKindSetReturning
+	case cf.Window:
+		want = funcKindWindow
 	}
 	if k := builtinFuncKind(cf.Name); k != funcKindNone && k != want {
 		return outcome{}, newError(DuplicateFunction, "function "+cf.Name+": a built-in "+k.describe()+" has this name")
@@ -39,7 +46,7 @@ func (db *engine) executeCreateFunction(cf *createFunction) (outcome, error) {
 		return outcome{}, newError(DuplicateFunction, "function "+cf.Name+": an aggregate has this name")
 	}
 	snap := db.readSnap()
-	d := &funcDef{Name: cf.Name}
+	d := &funcDef{Name: cf.Name, Window: cf.Window}
 	for _, p := range cf.Params {
 		t, err := snap.funcTypeSpelling(p.TypeName, p.Array)
 		if err != nil {
@@ -99,7 +106,7 @@ func (db *engine) executeCreateFunction(cf *createFunction) (outcome, error) {
 		return outcome{}, newError(UndefinedFunction, fmt.Sprintf("there is no kernel named %q", cf.Kernel))
 	}
 	d.Kernel, d.Version = cf.Kernel, k.version()
-	if err := k.checkContract(d.Name, args, result); err != nil {
+	if err := k.checkContract(d.Name, args, result, d.Window); err != nil {
 		return outcome{}, err
 	}
 	if err := checkRestatedFacts(cf, k); err != nil {
@@ -234,11 +241,7 @@ func (db *engine) checkDefinitionKind(d *funcDef, want funcKind) error {
 		if o.key() == d.key() {
 			continue
 		}
-		if o.Set != d.Set {
-			k := funcKindScalar
-			if o.Set {
-				k = funcKindSetReturning
-			}
+		if k := o.kind(); k != want {
 			return newError(DuplicateFunction, "function "+d.Name+": a "+k.describe()+" has this name")
 		}
 	}
@@ -324,6 +327,14 @@ func resolveFuncDefault(s *scope, fn *hostFuncEntry, p int, def *defaultDef, par
 // checkReplaceable applies OR REPLACE's rules (PostgreSQL's ProcedureCreate): the result type, the
 // input parameters' names and their defaults stay (42P13).
 func checkReplaceable(old, d *funcDef) error {
+	if old.Window != d.Window {
+		detail := "is a function."
+		if old.Window {
+			detail = "is a window function."
+		}
+		return newError(WrongObjectType, "cannot change routine kind").
+			withDetail(fmt.Sprintf("%q %s", old.Name, detail))
+	}
 	if old.Set != d.Set || old.returnType() != d.returnType() {
 		return newError(InvalidFunctionDefinition, "cannot change return type of existing function").
 			withHint("Use DROP FUNCTION " + old.display() + " first.")
@@ -723,7 +734,7 @@ func (db *engine) checkTableShapeUse(name string) error {
 		}
 		args, result, err := snap.boundSignature(d)
 		if err == nil {
-			err = k.checkContract(d.Kernel, args, result)
+			err = k.checkContract(d.Kernel, args, result, d.Window)
 		}
 		if err != nil {
 			return newError(DependentObjectsStillExist, "cannot alter table "+name+" because function "+d.display()+" depends on its row type").
@@ -767,10 +778,7 @@ func (db *engine) executeAlterFunction(af *alterFunction) (outcome, error) {
 	if err := checkReservedName("function", af.NewName); err != nil {
 		return outcome{}, err
 	}
-	want := funcKindScalar
-	if d.Set {
-		want = funcKindSetReturning
-	}
+	want := d.kind()
 	if k := builtinFuncKind(af.NewName); k != funcKindNone && k != want {
 		return outcome{}, newError(DuplicateFunction, "function "+af.NewName+": a built-in "+k.describe()+" has this name")
 	}

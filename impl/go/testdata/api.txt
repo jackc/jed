@@ -235,6 +235,9 @@ const ValUUID ValueKind
 const VolatilityImmutable Volatility
 const VolatilityStable Volatility
 const VolatilityVolatile Volatility
+const WindowSeekCurrent WindowSeek
+const WindowSeekHead WindowSeek
+const WindowSeekTail WindowSeek
 const WindowingError SQLState
 const WithCheckOptionViolation SQLState
 const WrongObjectType SQLState
@@ -448,11 +451,13 @@ func NewHostPrefixOperator(string, string, string) *HostOperator
 func NewHostSetFunction(string, []string, string, HostSetKernel) *HostFunction
 func NewHostTableFunction(string, []string, []HostColumn, HostSetKernel) *HostFunction
 func NewHostType(string, string, HostTypeInput, HostTypeOutput) *HostType
+func NewHostWindowFunction(string, []string, string, HostWindowKernel) *HostFunction
 func NewKernel(string, []KernelSlot, KernelSlot, HostKernel) *Kernel
 func NewLaneKernel(string, []KernelSlot, KernelSlot, HostLaneKernel) *Kernel
 func NewManualClock(int64) *ManualClock
 func NewSeededRandom(uint64) *SeededRandom
 func NewSetKernel(string, []KernelSlot, KernelSlot, HostSetKernel) *Kernel
+func NewWindowKernel(string, []KernelSlot, KernelSlot, HostWindowKernel) *Kernel
 func NullValue() Value
 func OSRandomSource() RandomSource
 func Open(string, OpenOptions) (*Database, error)
@@ -562,6 +567,7 @@ method (*HostContext) Variadic() bool
 method (*HostFunction) WithComponentID(string) *HostFunction
 method (*HostFunction) WithCost(int64) *HostFunction
 method (*HostFunction) WithDefaults(...Value) *HostFunction
+method (*HostFunction) WithFrameSensitive(bool) *HostFunction
 method (*HostFunction) WithKeepsInputs(bool) *HostFunction
 method (*HostFunction) WithParamNames(...string) *HostFunction
 method (*HostFunction) WithPrepare(HostPrepare) *HostFunction
@@ -587,7 +593,18 @@ method (*HostType) WithIntTypmod(HostTypmodIn, HostTypmodOut, HostIntTypmodApply
 method (*HostType) WithKey(HostTypeKey) *HostType
 method (*HostType) WithTypmod(HostTypmodIn, HostTypmodOut, HostTypmodApply) *HostType
 method (*HostType) WithVersion(uint32) *HostType
+method (*HostWindow) ArgCurrent(int) (Value, error)
+method (*HostWindow) ArgInFrame(int, int64, WindowSeek) (Value, bool, error)
+method (*HostWindow) ArgInPartition(int, int64, WindowSeek) (Value, bool, error)
+method (*HostWindow) CurrentPosition() int64
+method (*HostWindow) FrameBounds() (int64, int64, error)
+method (*HostWindow) PartitionRowCount() int64
+method (*HostWindow) PartitionState() any
+method (*HostWindow) PeerGroup() (int64, int64)
+method (*HostWindow) RowsArePeers(int64, int64) (bool, error)
+method (*HostWindow) SetPartitionState(any)
 method (*Kernel) WithCost(int64) *Kernel
+method (*Kernel) WithFrameSensitive(bool) *Kernel
 method (*Kernel) WithKeepsInputs(bool) *Kernel
 method (*Kernel) WithPrepare(HostPrepare) *Kernel
 method (*Kernel) WithPreservesEquality(bool) *Kernel
@@ -789,6 +806,8 @@ type HostTypeOutput func([]byte) string
 type HostTypmodApply func([]byte, int32, bool) ([]byte, error)
 type HostTypmodIn func([]int64) (int32, error)
 type HostTypmodOut func(int32) string
+type HostWindow struct
+type HostWindowKernel func(*HostContext, *HostWindow) (Value, error)
 type IntegrityCheckOptions struct
 type IntegrityFinding struct
 type IntegrityKind string
@@ -842,4 +861,5 @@ type Value struct
 type ValueKind int
 type Valuer interface
 type Volatility int
+type WindowSeek uint8
 var ErrNoRows

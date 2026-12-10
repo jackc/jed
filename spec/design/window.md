@@ -244,6 +244,13 @@ catalog array (S0+) and reused `[[aggregate]]` rows (S3):
 | `last_value(e)` | any | input type | **yes** | no | NULL if frame empty | S4 |
 | `nth_value(e, n)` | any, int | input type | **yes** | no | NULL if frame has `< n` rows (`n < 1` → `22023`) | S4 |
 
+A **host window function** (a host's registration or a `CREATE FUNCTION … WINDOW` definition,
+[extensibility.md](extensibility.md) §4.2.10) declares its arguments, result and frame sensitivity;
+its kernel computes each row's value through a window accessor (positions, argument values at other
+rows, peer groups, the frame), runs as one more plan of the window operator (§5.2), and is never
+top-N eligible (§5.2a). None needs an order: as for the built-ins, a partition without `ORDER BY` is
+one peer group.
+
 † `ntile(0)`/`ntile(-1)` raise **`22023`** (`invalid_parameter_value`) — PG's
 `invalid_argument_for_ntile`; jed reuses the existing `22023` (no message match, [conformance.md](conformance.md) §2).
 

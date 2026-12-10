@@ -1705,6 +1705,14 @@ so under `LIMIT` the rows past the window are never generated or charged: `SELEC
 10^15) LIMIT 3` over the `layouts` extension's `series` (cost 2) costs 3 × (1 + 2) + 3
 `row_produced` = **12** (`types/host_set_returning_jed.test`).
 
+**A host window function** ([extensibility.md](extensibility.md) §4.2.10) charges, per row of its
+partitions, `window_result` **plus its declared cost**, guarded before its kernel runs, and **one
+`window_frame_step` per argument value the kernel reads** through its window accessor — the first
+read of an argument at a row also evaluates the argument there (its `operator_eval`s). Over six rows
+the `layouts` extension's `win_row_number()` (cost 1) costs `row_number()`'s 19 + 6 = **25**, and
+`win_lag(n)` (cost 1; it reads its offset at every row and its value at the five rows with one
+before them) 19 + 6 + 11 = **36** (`types/host_window_jed.test`).
+
 **The catalog relations ride the same unit** ([introspection.md](introspection.md) §5, slices I1 –
 I3): `jed_tables` / `jed_columns` / `jed_indexes` / `jed_constraints` / `jed_sequences` /
 `jed_types` / `jed_type_fields` are computed relations — rows

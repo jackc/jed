@@ -831,6 +831,9 @@ var supportedCapabilities = []string{
 	// Host set-returning functions and CREATE FUNCTION … RETURNS SETOF / TABLE
 	// (builtin-registration.md §3.4 item 1, extensibility.md §4.2.9).
 	"host.set_returning",
+	// Host window functions and CREATE FUNCTION … WINDOW (builtin-registration.md §3.4 item 5,
+	// extensibility.md §4.2.10).
+	"host.window_functions",
 	// CREATE / DROP / ALTER FUNCTION … LANGUAGE internal over named kernels (builtin-registration.md
 	// D12, step D12a).
 	"ddl.create_function",

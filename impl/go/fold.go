@@ -210,7 +210,7 @@ func foldAdmitted(db *engine, e *rExpr) bool {
 		// immutable (planner.md §3.7, layout-classes.md §4).
 		reg := foldHostRegistry(db)
 		// A set-returning function's call is a row source, never a value (host_srf.go).
-		return reg != nil && e.hostEntry(reg).volatility == VolatilityImmutable && e.hostEntry(reg).set == nil
+		return reg != nil && e.hostEntry(reg).volatility == VolatilityImmutable && e.hostEntry(reg).scalar()
 	case reCompositeCast:
 		return hostIOCast(e)
 	case reHostTypmod:

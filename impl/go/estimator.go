@@ -3197,6 +3197,11 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 		for _, spec := range sp.windowSpecs {
 			nodes = satEstimateAdd(nodes, sumExprNodes(spec.args))
 			nodes = satEstimateAdd(nodes, estimatorOperatorNodes(spec.filter))
+			if spec.host != nil {
+				// A host window function charges its declared cost per row, counted as operator_eval
+				// as a host call's cost is (host_window.go).
+				nodes = satEstimateAdd(nodes, spec.host.hostCost)
+			}
 		}
 		local[estimatorUnitOperatorEval] = satEstimateMul(nodes, rows)
 		local[estimatorUnitWindowResult] = satEstimateMul(rows, int64(len(sp.windowSpecs)))

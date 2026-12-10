@@ -305,7 +305,7 @@ func TestSetFunctionEntryCorruptionIsRejected(t *testing.T) {
 		what  string
 		patch map[int]byte
 	}{
-		{"an unknown returns byte", map[int]byte{20: 3}},
+		{"an unknown returns byte", map[int]byte{20: 4}},
 		{"a value entry with no result type", map[int]byte{20: 0}},
 		{"a TABLE entry with no column", map[int]byte{22: 0}},
 		{"a TABLE column with an empty name", map[int]byte{24: 0}},

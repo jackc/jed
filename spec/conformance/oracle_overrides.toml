@@ -2694,3 +2694,41 @@ reason = "jed: ROWS takes an integer, as COST does (grammar.md §62): 42601. Pos
 file = "types/create_function_set_jed.test"
 sql = "CREATE FUNCTION bad(i64) RETURNS SETOF pr LANGUAGE internal AS 'jed.example/layouts.pairs'"
 reason = "jed: RETURNS SETOF a composite or table row type is 0A000 (declare the columns with RETURNS TABLE; builtin-registration.md §3.4 item 1). PostgreSQL expands the type's fields into the function's columns."
+
+# --- Host window functions and CREATE FUNCTION … WINDOW (builtin-registration.md §3.4 item 5,
+# extensibility.md §4.2.10). jed-only files; the divergences from PostgreSQL's handling of the same
+# statements over C-language WINDOW functions, ledgered as the set-returning ones above are.
+[[override]]
+file = "types/create_function_window_jed.test"
+sql = "CREATE FUNCTION bad() RETURNS SETOF i64 WINDOW LANGUAGE internal AS 'jed.example/layouts.row_number'"
+reason = "jed: RETURNS SETOF with WINDOW is 42P13 at CREATE (no kernel could return a set of rows per window row, so the definition could never be called). PostgreSQL accepts the definition and raises the same 42P13 (window functions cannot return sets) at every call."
+
+[[override]]
+file = "types/create_function_window_jed.test"
+sql = "CREATE FUNCTION bad(i64, i64) RETURNS i64 WINDOW LANGUAGE internal AS 'int64_add'"
+reason = "jed: a definition's kind is its kernel's (D12 item 2): WINDOW binds only a window kernel, and a window kernel only a WINDOW definition (22023). PostgreSQL accepts WINDOW over any internal function and fails, or misbehaves, when it is called."
+
+[[override]]
+file = "types/create_function_window_jed.test"
+sql = "CREATE FUNCTION bad() RETURNS i64 LANGUAGE internal AS 'jed.example/layouts.row_number'"
+reason = "jed: a window kernel binds only a WINDOW definition (D12 item 2): 22023. PostgreSQL accepts a plain function over a window function's C symbol."
+
+[[override]]
+file = "types/create_function_window_jed.test"
+sql = "CREATE FUNCTION abs() RETURNS i64 WINDOW LANGUAGE internal AS 'jed.example/layouts.row_number'"
+reason = "jed: one kind per name (builtin-registration.md D10): a window definition may not take a scalar function's name (42723). PostgreSQL allows a window function abs() beside the scalar abs(bigint)."
+
+[[override]]
+file = "types/create_function_window_jed.test"
+sql = "CREATE FUNCTION my_rn(i64) RETURNS i64 LANGUAGE internal AS 'int64_abs'"
+reason = "jed: one kind per name (builtin-registration.md D10): a scalar definition may not take a window function's name (42723). PostgreSQL allows a function my_rn(bigint) beside the window function my_rn()."
+
+[[override]]
+file = "types/create_function_window_jed.test"
+sql = "ALTER FUNCTION my_rn RENAME TO abs"
+reason = "jed: one kind per name (builtin-registration.md D10): renaming a window function to a scalar function's name is 42723. PostgreSQL allows it (the signatures differ)."
+
+[[override]]
+file = "types/create_function_window_jed.test"
+sql = "CREATE OPERATOR ### (LEFTARG = i64, RIGHTARG = i64, FUNCTION = my_lag)"
+reason = "jed: an operator, aggregate or cast calls a scalar function, so a window function's name does not resolve there (42883), as a set-returning function's does not. PostgreSQL accepts a window function as an operator's function and fails when the operator is used."

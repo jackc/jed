@@ -1039,6 +1039,12 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 					}
 					opCache.releaseAll()
 				}
+			case planHostWindow:
+				// A host window function (host_window.go): its kernel, once per row, reads the
+				// partition through its window accessor.
+				if err := runHostWindow(&spec, rows, ordered, collKeys, results, env, meter); err != nil {
+					return err
+				}
 			case planFirstValue, planLastValue, planNthValue:
 				// Frame-sensitive value pickers (S4, window.md §4): first/last/nth row of the frame.
 				np := len(ordered)

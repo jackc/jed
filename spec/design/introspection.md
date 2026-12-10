@@ -595,7 +595,7 @@ jed_functions(
   arguments   text NOT NULL,  -- the parameter list as CREATE FUNCTION writes it: [VARIADIC] [name] type [DEFAULT expr], …
   result      text NOT NULL,  -- the result as RETURNS writes it: a type's spelling, SETOF type, or TABLE(name type, …)
   kernel      text NOT NULL,  -- the bound kernel's name (int64_add, myapp.status_label)
-  definition  text NOT NULL   -- a CREATE FUNCTION … LANGUAGE internal statement that recreates it
+  definition  text NOT NULL   -- a CREATE FUNCTION … LANGUAGE internal [WINDOW] statement that recreates it
 )
 ```
 
@@ -607,8 +607,9 @@ are not rows: they are the environment's, not the database's. A type is its stor
 `DEFAULT` its stored text (rendered as a `CHECK` expression's is), so `definition` is accepted by
 `CREATE FUNCTION` and recreates the definition; it restates no fact, since a definition's facts are its
 kernel's (a set-returning definition's `ROWS` too). A dump writes the `definition` of each row after
-the types it names. Corpus: `suites/ddl/create_function_jed.test`,
-`suites/types/create_function_set_jed.test`.
+the types it names. A window definition's statement writes `LANGUAGE internal WINDOW`, in
+PostgreSQL's `pg_get_functiondef` order. Corpus: `suites/ddl/create_function_jed.test`,
+`suites/types/create_function_set_jed.test`, `suites/types/create_function_window_jed.test`.
 
 ## 5.7 `jed_operators` (operator definitions) — implemented
 

@@ -5894,16 +5894,22 @@ func (e *rExpr) evalHostFunc(row storedRow, env *evalEnv, m *costMeter) (Value, 
 	if err := m.Poll(); err != nil {
 		return Value{}, err
 	}
-	// Defend jed's own strict type system against a misbehaving host kernel (CLAUDE.md §13 — the
-	// host owns its consequences, but a wrong-typed value must never reach jed's codecs /
-	// comparators): the returned value must be NULL or match the declared result type, and a host
-	// value is bound to the declared type's entry.
+	return e.checkHostOut(hf, out)
+}
+
+// checkHostOut checks host call node e's kernel result out, of function hf. It defends jed's own
+// strict type system against a misbehaving host kernel (CLAUDE.md §13 — the host owns its
+// consequences, but a wrong-typed value must never reach jed's codecs / comparators): the returned
+// value must be NULL or match the declared result type, and a host value is bound to the declared
+// type's entry.
+func (e *rExpr) checkHostOut(hf *hostFuncEntry, out Value) (Value, error) {
 	if e.hostRes != nil {
 		// A generic function's result is checked against the type its call's binding decided
 		// (extensibility.md §4.2.6), its integer widths included.
 		return checkGenericResult(hf, out, *e.hostRes)
 	}
-	if out, err = hf.checkResult(out); err != nil {
+	out, err := hf.checkResult(out)
+	if err != nil {
 		return Value{}, err
 	}
 	// An integer must also fit the declared width: ValInt is one int64 carrier for i16/i32/i64,

@@ -4202,7 +4202,7 @@ the storage, and the privileges are specified in [materialized-views.md](materia
 ```
 CREATE [OR REPLACE] FUNCTION name ( [ [VARIADIC] [argname] type [DEFAULT expr] [, …] ] )
   RETURNS { type | SETOF type | TABLE ( name type [, …] ) } LANGUAGE internal AS 'kernel'
-  [IMMUTABLE | STABLE | VOLATILE] [STRICT | RETURNS NULL ON NULL INPUT | CALLED ON NULL INPUT]
+  [WINDOW] [IMMUTABLE | STABLE | VOLATILE] [STRICT | RETURNS NULL ON NULL INPUT | CALLED ON NULL INPUT]
   [[NOT] LEAKPROOF] [COST n] [ROWS n]
 DROP FUNCTION [IF EXISTS] name [( [type, …] )] [, …] [CASCADE | RESTRICT]
 ALTER FUNCTION name [( [type, …] )] RENAME TO new_name
@@ -4220,8 +4220,11 @@ and `DO` are `42601`; a missing `LANGUAGE` or `AS`, and `AS` with two items (`'l
 `TABLE` is recognized only before `(`, a column is a name and a type (`42601` otherwise), and a name
 given twice is `42P13`. `ROWS n` is its row estimate, an integer as `COST`'s is (`42601` for another
 literal, where PostgreSQL accepts a fraction); below 1, or on a definition that returns no set, it is
-`22023`, PostgreSQL's checks. `OUT` / `INOUT` parameters and the clauses `SECURITY`, `SET`,
-`PARALLEL`, `SUPPORT`, `WINDOW` and `TRANSFORM` are recognized and refused with `0A000`. In `DROP
+`22023`, PostgreSQL's checks. `WINDOW` declares a window function, called with `OVER`
+(builtin-registration.md §3.4 item 5, extensibility.md §4.2.10): it binds only a window kernel
+(`22023`), twice is `42601`, with `SETOF` / `TABLE` `42P13`, and `OR REPLACE` may not add or drop it
+(`42809`). `OUT` / `INOUT` parameters and the clauses `SECURITY`, `SET`, `PARALLEL`, `SUPPORT` and
+`TRANSFORM` are recognized and refused with `0A000`. In `DROP
 FUNCTION` and `ALTER FUNCTION` the argument list is optional (the name must then
 have one definition, `42725`); a type in it may carry a parameter name and `VARIADIC`, which are
 ignored, as in PostgreSQL. `ALTER FUNCTION … SET SCHEMA` and every other action are `0A000`. None of

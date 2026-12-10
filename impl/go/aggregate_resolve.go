@@ -896,7 +896,34 @@ func resolveGrouping(s *scope, fc *funcCallExpr, ag *aggCtx) (*rExpr, resolvedTy
 // (spec/design/window.md §5.1). Valid only in a window query's projection (ag.windowing); anywhere
 // else (WHERE / JOIN ON / HAVING / an aggregate query) it is 42P20. The call collects into a
 // windowSpec and resolves to the synthetic slot windowBase+window_index. S0: only row_number().
+//
+// A host window function (host_window.go) is resolved by its name's window functions. One that
+// overloads a built-in window function's name is reached when the built-in declines the call (42883
+// or 42804), the built-in deciding first as jed's registrations precede a host's (D1); its error
+// stands when no host window function takes the call either.
 func resolveWindowCall(s *scope, fc *funcCallExpr, filter *exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	if !hostRegistryOf(s).hasWindowFunction(fc.Name) {
+		return resolveWindowCallWith(s, fc, filter, ag, params, false)
+	}
+	if !isWindowOnlyName(fc.Name) {
+		return resolveWindowCallWith(s, fc, filter, ag, params, true)
+	}
+	mark := ag.mark()
+	r, t, err := resolveWindowCallWith(s, fc, filter, ag, params, false)
+	if err == nil || !(isUndefinedFunction(err) || errState(err) == DatatypeMismatch) {
+		return r, t, err
+	}
+	ag.rewind(mark)
+	hr, ht, herr := resolveWindowCallWith(s, fc, filter, ag, params, true)
+	if herr != nil && isUndefinedFunction(herr) {
+		return nil, resolvedType{}, err
+	}
+	return hr, ht, herr
+}
+
+// resolveWindowCallWith is resolveWindowCall over jed's window functions and aggregates, or with
+// host over the host window functions of the name.
+func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *aggCtx, params *paramTypes, host bool) (*rExpr, resolvedType, error) {
 	name := fc.Name
 	// The plan + result type from the function name. S0: only row_number(); an aggregate name with
 	// OVER (a window aggregate, S3) resolves to planAgg carrying the aggregate plan in wagg; any
@@ -911,6 +938,8 @@ func resolveWindowCall(s *scope, fc *funcCallExpr, filter *exprNode, ag *aggCtx,
 		aggJSONTypes []resolvedType
 		// aggHost is a host window aggregate's entry (aggSpec.host).
 		aggHost *hostAggEntry
+		// hostCall is a host window function's call node (windowSpec.host).
+		hostCall *rExpr
 	)
 	// The sub-context window ARGUMENTS resolve in (spec/design/window.md §5.1). In a grouped query
 	// (ag.collecting) they resolve against the grouped row — a nested aggregate collects into the
@@ -939,6 +968,18 @@ func resolveWindowCall(s *scope, fc *funcCallExpr, filter *exprNode, ag *aggCtx,
 	}[name]
 	var wargs []*rExpr
 	switch {
+	case host:
+		// A host window function (host_window.go): its arguments, in parameter order, are the
+		// spec's; the call node keeps the function, the arguments' types and the input collation.
+		r, t, ok, err := resolveHostWindowCall(s, fc, sub, params)
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		if !ok {
+			return nil, resolvedType{}, hostWindowNoMatch(s, fc)
+		}
+		plan, result, hostCall = planHostWindow, t, r
+		wargs, r.sargs = r.sargs, nil
 	case isNoArg:
 		if fc.Star || len(fc.Args) != 0 {
 			return nil, resolvedType{}, newError(UndefinedFunction, name+" takes no arguments").
@@ -1230,7 +1271,7 @@ func resolveWindowCall(s *scope, fc *funcCallExpr, filter *exprNode, ag *aggCtx,
 		aggHost = aggHost.moving
 	}
 	slot := ag.windowBase + len(ag.windowSpecs)
-	ag.windowSpecs = append(ag.windowSpecs, windowSpec{plan: plan, partition: partition, order: order, args: wargs, aggPlan: wagg, frame: frame, filter: rfilter, aggCollation: aggColl, aggJSONTypes: aggJSONTypes, aggHost: aggHost})
+	ag.windowSpecs = append(ag.windowSpecs, windowSpec{plan: plan, partition: partition, order: order, args: wargs, aggPlan: wagg, frame: frame, filter: rfilter, aggCollation: aggColl, aggJSONTypes: aggJSONTypes, aggHost: aggHost, host: hostCall})
 	return &rExpr{kind: reColumn, index: slot}, result, nil
 }
 

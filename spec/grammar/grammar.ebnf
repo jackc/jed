@@ -485,12 +485,12 @@ drop_domain    ::= "DROP" "DOMAIN" ("IF" "EXISTS")? identifier ("," identifier)*
 /* CREATE [OR REPLACE] FUNCTION … LANGUAGE internal / DROP FUNCTION / ALTER FUNCTION
  * (../design/builtin-registration.md D12, ../design/grammar.md §62). A definition binds a signature
  * to a kernel by name (AS 'int64_add', AS 'myapp.status_label'). The options after RETURNS come in any
- * order, each at most once (a second LANGUAGE, AS, volatility, strictness, LEAKPROOF, COST or ROWS is
- * 42601). A LANGUAGE other than internal, a RETURN / BEGIN ATOMIC body, or AS 'lib', 'sym' with two
+ * order, each at most once (a second LANGUAGE, AS, volatility, strictness, LEAKPROOF, COST, ROWS or
+ * WINDOW is 42601). A LANGUAGE other than internal, a RETURN / BEGIN ATOMIC body, or AS 'lib', 'sym' with two
  * items is 42601 / 42P13; no LANGUAGE or no AS is 42P13. RETURNS SETOF type and RETURNS TABLE (…)
  * declare a set-returning definition (../design/builtin-registration.md §3.4 item 1); ROWS takes an
- * integer (42601 otherwise). OUT / INOUT parameters, SECURITY, SET, PARALLEL, SUPPORT, WINDOW and
- * TRANSFORM are 0A000. ALTER FUNCTION's
+ * integer (42601 otherwise). WINDOW declares a window function (../design/builtin-registration.md
+ * §3.4 item 5). OUT / INOUT parameters, SECURITY, SET, PARALLEL, SUPPORT and TRANSFORM are 0A000. ALTER FUNCTION's
  * SET SCHEMA and every action but RENAME TO are 0A000. FUNCTION, LANGUAGE, LEAKPROOF, VARIADIC and
  * the volatility words are not reserved. */
 create_function ::= "CREATE" ("OR" "REPLACE")? "FUNCTION" identifier
@@ -506,6 +506,7 @@ function_option ::= "LANGUAGE" identifier
                   | "NOT"? "LEAKPROOF"
                   | "COST" numeric_literal
                   | "ROWS" signed_integer
+                  | "WINDOW"
 func_ref        ::= identifier ("(" (func_param_type ("," func_param_type)*)? ")")?
 func_param_type ::= "VARIADIC"? identifier? type_name ("[" "]")?
 drop_function   ::= "DROP" "FUNCTION" ("IF" "EXISTS")? func_ref ("," func_ref)* ("CASCADE" | "RESTRICT")?

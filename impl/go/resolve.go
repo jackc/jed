@@ -3164,9 +3164,8 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		}
 		// A window-only function (row_number/…) used WITHOUT OVER is 42809 (PG's wrong_object_type,
 		// not the windowing_error 42P20 it uses for a window in WHERE — window.md §7, oracle-verified).
-		if isWindowOnlyName(e.FuncCall.Name) {
-			return nil, resolvedType{}, newError(WrongObjectType,
-				fmt.Sprintf("window function %s requires an OVER clause", e.FuncCall.Name))
+		if isWindowOnlyName(e.FuncCall.Name) || hostRegistryOf(s).hasWindowFunction(e.FuncCall.Name) {
+			return nil, resolvedType{}, windowRequiresOver(e.FuncCall.Name)
 		}
 		r, t, err := resolveFuncCall(s, e.FuncCall, ag, params)
 		if err == nil {

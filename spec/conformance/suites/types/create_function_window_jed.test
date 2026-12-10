@@ -1,0 +1,221 @@
+# CREATE FUNCTION … RETURNS type WINDOW LANGUAGE internal over a host's window kernels
+# (spec/design/builtin-registration.md §3.4 item 5, D12; grammar.md §62): the `layouts` test
+# extension's window kernels (host-types.md §11.1) — row_number() → i64, frame_sum(i64) → i64
+# (frame-sensitive, COST 2) and lag(anyelement, i64) → anyelement — bound by a definition and called
+# with OVER as a host window function is. A definition's kind is its kernel's: a window kernel binds
+# only a WINDOW definition and WINDOW only a window kernel (22023). WINDOW twice, ROWS on a window
+# definition, SETOF with WINDOW, OR REPLACE changing the kind and a call without OVER follow
+# PostgreSQL 18 (checked by hand against the jed_oracle cluster, 2026-12-09, with C-language WINDOW
+# functions over PostgreSQL's own window kernels): 42601, 22023, 42P13 (PostgreSQL raises it at the
+# call; jed, which could never bind such a kernel, at CREATE — a ledgered divergence), 42809 and
+# 42809. Disk mode reopens before every record, so every call below reads its definition back from
+# the file. jed-only (the kernels are the extension's).
+# requires: host.window_functions, ddl.create_function, ddl.create_table, ddl.view, dml.insert, query.select, query.select_no_from, query.order_by, query.explain, query.window, query.window_frame, query.window_named, types.i32, types.i64, types.text, resource.cost_metering
+# load-extension: layouts
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, g text, n i64)
+
+statement ok
+INSERT INTO t VALUES (1, 'a', 10), (2, 'a', 20), (3, 'a', 20), (4, 'b', 5), (5, 'b', NULL), (6, 'b', 7)
+
+statement ok
+CREATE FUNCTION my_rn() RETURNS i64 WINDOW LANGUAGE internal AS 'jed.example/layouts.row_number'
+
+# WINDOW may stand anywhere among the options; a restated fact is checked against the kernel's.
+statement ok
+CREATE FUNCTION my_sum(i64) RETURNS i64 LANGUAGE internal WINDOW IMMUTABLE COST 2 AS 'jed.example/layouts.frame_sum'
+
+statement ok
+CREATE FUNCTION my_lag(v anyelement, k i64 DEFAULT 1) RETURNS anyelement WINDOW LANGUAGE internal AS 'jed.example/layouts.lag'
+
+query IIIIT nosort
+SELECT id, my_rn() OVER w, my_sum(n) OVER (w ROWS 1 PRECEDING), my_lag(n) OVER w, my_lag(g, 2) OVER w FROM t WINDOW w AS (ORDER BY id) ORDER BY id
+----
+1
+1
+10
+NULL
+NULL
+2
+2
+30
+10
+NULL
+3
+3
+40
+20
+a
+4
+4
+25
+20
+a
+5
+5
+5
+5
+a
+6
+6
+7
+NULL
+b
+
+query I nosort
+SELECT my_lag(k => 2, v => id) OVER (PARTITION BY g ORDER BY id) FROM t ORDER BY id
+----
+NULL
+NULL
+1
+NULL
+NULL
+4
+
+# jed_functions lists a window definition with WINDOW after its language (PostgreSQL's
+# pg_get_functiondef order).
+query TTT nosort
+SELECT name, result, definition FROM jed_functions ORDER BY name
+----
+my_lag
+anyelement
+CREATE FUNCTION my_lag(v anyelement, k i64 DEFAULT 1) RETURNS anyelement LANGUAGE internal WINDOW AS 'jed.example/layouts.lag'
+my_rn
+i64
+CREATE FUNCTION my_rn() RETURNS i64 LANGUAGE internal WINDOW AS 'jed.example/layouts.row_number'
+my_sum
+i64
+CREATE FUNCTION my_sum(i64) RETURNS i64 LANGUAGE internal WINDOW AS 'jed.example/layouts.frame_sum'
+
+# The kernel's declared cost is the definition's: each row charges window_result plus 2, and each
+# value read one window_frame_step (row_number's 19, plus 12, plus the 11 values the frames hold).
+# cost: 42
+query I nosort
+SELECT my_sum(n) OVER (ORDER BY id ROWS 1 PRECEDING) FROM t
+----
+10
+30
+40
+25
+5
+7
+
+query ITTII nosort
+EXPLAIN SELECT my_sum(n) OVER (ORDER BY id) FROM t
+----
+0
+Window
+funcs=1
+6
+31
+1
+Scan t
+Full scan; touched=2
+6
+7
+
+# ---- the definition's kind is its kernel's -----------------------------------------------------------
+
+# Without OVER a window definition is 42809, as any window function is.
+statement error 42809
+SELECT my_rn()
+
+# A window kernel binds only a WINDOW definition, and WINDOW only a window kernel (22023).
+statement error 22023
+CREATE FUNCTION bad() RETURNS i64 LANGUAGE internal AS 'jed.example/layouts.row_number'
+
+statement error 22023
+CREATE FUNCTION bad(i64, i64) RETURNS i64 WINDOW LANGUAGE internal AS 'int64_add'
+
+statement error 22023
+CREATE FUNCTION bad(i64, i64) RETURNS i64 WINDOW LANGUAGE internal AS 'jed.example/layouts.series'
+
+# A window function does not return a set (42P13).
+statement error 42P13
+CREATE FUNCTION bad() RETURNS SETOF i64 WINDOW LANGUAGE internal AS 'jed.example/layouts.row_number'
+
+# WINDOW twice is 42601; ROWS on a window definition 22023; a restated fact other than the kernel's
+# 22023.
+statement error 42601
+CREATE FUNCTION bad() RETURNS i64 WINDOW WINDOW LANGUAGE internal AS 'jed.example/layouts.row_number'
+
+statement error 22023
+CREATE FUNCTION bad() RETURNS i64 WINDOW ROWS 3 LANGUAGE internal AS 'jed.example/layouts.row_number'
+
+statement error 22023
+CREATE FUNCTION bad() RETURNS i64 WINDOW STABLE LANGUAGE internal AS 'jed.example/layouts.row_number'
+
+# OR REPLACE keeps the kind (42809, PostgreSQL's "cannot change routine kind").
+statement error 42809
+CREATE OR REPLACE FUNCTION my_rn() RETURNS i64 LANGUAGE internal AS 'jed.example/layouts.row_number'
+
+statement ok
+CREATE OR REPLACE FUNCTION my_rn() RETURNS i64 WINDOW LANGUAGE internal AS 'jed.example/layouts.row_number'
+
+# One kind per name (D10): no scalar function beside a window function of the name, and no window
+# definition under a built-in scalar's name (42723).
+statement error 42723
+CREATE FUNCTION my_rn(i64) RETURNS i64 LANGUAGE internal AS 'int64_abs'
+
+statement error 42723
+CREATE FUNCTION abs() RETURNS i64 WINDOW LANGUAGE internal AS 'jed.example/layouts.row_number'
+
+statement error 42723
+ALTER FUNCTION my_rn RENAME TO abs
+
+# A window definition may overload a built-in window function's name: it is called when the
+# built-in takes no match.
+statement ok
+CREATE FUNCTION row_number(i64) RETURNS i64 WINDOW LANGUAGE internal AS 'jed.example/layouts.frame_sum'
+
+query II nosort
+SELECT row_number(n) OVER (ORDER BY id), row_number() OVER (ORDER BY id) FROM t ORDER BY id
+----
+10
+1
+30
+2
+50
+3
+55
+4
+55
+5
+62
+6
+
+# A window function backs no operator, aggregate or cast: those call a scalar function (42883, and
+# PostgreSQL's 42P17 for a cast's).
+statement error 42883
+CREATE OPERATOR ### (LEFTARG = i64, RIGHTARG = i64, FUNCTION = my_lag)
+
+statement error 42883
+CREATE AGGREGATE agg(i64) (SFUNC = my_lag, STYPE = i64)
+
+statement error 42P17
+CREATE CAST (i64 AS i32) WITH FUNCTION my_sum(i64)
+
+# A view that calls a window definition keeps it (2BP01).
+statement ok
+CREATE VIEW v AS SELECT id, my_rn() OVER (ORDER BY id) AS r FROM t
+
+query II nosort
+SELECT * FROM v WHERE id < 3 ORDER BY id
+----
+1
+1
+2
+2
+
+statement error 2BP01
+DROP FUNCTION my_rn
+
+statement ok
+DROP VIEW v
+
+statement ok
+DROP FUNCTION my_rn
+
+statement error 42883
+SELECT my_rn() OVER () FROM t

@@ -780,7 +780,9 @@ func componentOf(name string, args []string) string {
 // lane-kernel functions, the six aggregates, the seven context functions, the twelve
 // engine-kernel functions with their four operators, the thirteen generic-signature functions
 // (signatureFunctions), the nine call-notation functions (notationFunctions) and the five typed
-// functions (typedFunctions) to b.
+// functions (typedFunctions) to b, then the kernels, prefix operators, aggregate extras, set
+// functions and set kernels, and last the eleven window functions (windowFunctions) and three window
+// kernels (windowKernels).
 func Register(b *jed.EnvironmentBuilder) error {
 	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled} {
 		if err := b.RegisterType(t); err != nil {
@@ -936,6 +938,16 @@ func Register(b *jed.EnvironmentBuilder) error {
 		}
 	}
 	for _, k := range setKernels() {
+		if err := b.RegisterKernel(k); err != nil {
+			return err
+		}
+	}
+	for _, f := range windowFunctions() {
+		if err := b.RegisterFunction(f); err != nil {
+			return err
+		}
+	}
+	for _, k := range windowKernels() {
 		if err := b.RegisterKernel(k); err != nil {
 			return err
 		}

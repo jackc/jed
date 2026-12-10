@@ -583,13 +583,17 @@ func (db *engine) executeCreateCast(cc *createCast) error {
 		}
 		id, ok := snap.defFunction(reg, cc.Function, []defType{t})
 		if !ok {
+			// A window function of the signature is not a normal function (PostgreSQL's 42P17).
+			if _, w := snap.defFunctionWhere(reg, cc.Function, []defType{t}, func(f *hostFuncEntry) bool { return f.window != nil }); w {
+				return newError(InvalidObjectDefinition, "cast function must be a normal function")
+			}
 			return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", cc.Function, t.sp))
 		}
 		fn = id
 	} else {
 		var ids []int
 		for i := range reg.functions {
-			if reg.functions[i].name == cc.Function && reg.functions[i].set == nil {
+			if reg.functions[i].name == cc.Function && reg.functions[i].scalar() {
 				ids = append(ids, i)
 			}
 		}
