@@ -1063,8 +1063,10 @@ does.
 **The catalog** is shared data, [`spec/functions/kernels.toml`](../functions/kernels.toml),
 codegen'd into every core (`scripts/gen_kernels.rb` → `kernels_gen.{go,rs,ts}`) and cross-checked
 against the built-in catalog by `spec/functions/verify.rb` (check 22: each kernel's contract admits
-the built-in signature it names in `builtin`, and its facts are that row's). Each kernel has a
-public name, a contract and facts:
+the built-in signature it names in `builtin`, and its facts are that row's). Its `[[codec]]`
+table is the type codecs, one per built-in scalar type, which a host type may name for its input
+and output where the row offers it (Go `NewHostCodecType`; [host-types.md §2](host-types.md),
+check 26). Each kernel has a public name, a contract and facts:
 
 | Field | Meaning |
 |---|---|

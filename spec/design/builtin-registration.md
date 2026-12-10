@@ -9,7 +9,10 @@
 > SETOF` / `RETURNS TABLE` definitions, format v79; host window functions and `WINDOW`
 > definitions, format v80) and item 4 (ordered-set and hypothetical-set aggregates and
 > ordered-set `CREATE AGGREGATE`, format v81) are built (2026-12-09); step 5a (§3.5 items 2–5 and D9's one
-> resolution algorithm, no format change) is built (2026-12-09).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> resolution algorithm, no format change) is built (2026-12-09); step 5b (§3.6 items 1–3:
+> built-in types through `RegisterType`, named type codecs, no format change) is built in the Go
+> core (2026-12-09), Rust and TypeScript following; retiring the non-role `scalarType` members
+> (§3.6 item 5) moves after step 6 (§7).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1393,6 +1396,12 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    rule over the catalog); built-in common types come from `select_common_type` over the cast data
    (Go `commonBuiltinScalar`); §3.5 items 2–5 as built above. The derivation needed no special
    case; the corpus moved only where cast ownership and the new host-cast cases change it.
+   **5b built in Go** (2026-12-09; Rust and TypeScript following; no format change): §3.6 items
+   1–3 as built above — `registerBuiltins` registers every built-in scalar type through
+   `RegisterType`, the role types first, each naming its type codec from kernels.toml's
+   `[[codec]]` table; each built-in's entry is one process-wide object with its constant id; the
+   empty component is reserved to that routine; a host type may name an offered codec. No corpus
+   result moved. **Not begun: §3.6 item 5**, which meets an ordering question (§8 item 9).
 6. **Functions and operators through the registry**: catalog.toml codegen emits `registerBuiltins`
    calls instead of resolver tables; resolution reads only the registry, tiered by component
    (D1); dedicated resolvers become resolver hooks (§3.1 item 7), then retire one by one as step
@@ -1444,3 +1453,18 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    types are not the database's own (enum, composite, domain, row type). Recommended: keep it, since
    the guarantee D1 protects — jed's own types resolve the same in every environment — holds
    either way.
+9. **Whether §3.6 item 5 waits for step 6** (found building step 5b). Retiring a non-role
+   `scalarType` member means taking away every job it does, and only its class-dispatched jobs
+   (storage, keys, comparison) are step 5's. Each member is also (a) the **type token of the
+   built-in catalog**: catalog.toml's `arg_families` and results, casts.toml and compare.toml name
+   it, and a resolved built-in call carries its result and literal hints as a `scalarType`
+   (`familyParamType`, the resolver's `*scalarType` context, `rExpr.result`), so `md5(bytea)`,
+   `gen_random_uuid()` and `date + i32` reach their kernels through the member; (b) for the inline
+   types (`date` … `jsonpath`), the **value kind** (`ValDate`, `ValJSONB`, …) every kernel arm
+   switches on; and (c) for `uuid` and `bytea`, the `bytes(n)` and `varbytes` **class carriers**
+   of a host column's use (`colType.Scalar`, `hostClassCarrier`), whose widths come from the
+   member's layout row. (c) alone is step 5's job and does not shrink the enum; (a) is what step 6
+   replaces when the catalog rows register through the registry and resolve by entry; (b) follows
+   from (a). Options: run item 5 after step 6 (recommended: each member then retires in one move,
+   once nothing names it as a token), or widen the resolver's hint and result type to a type entry
+   now, ahead of step 6, and retire `uuid` and `bytea` first.

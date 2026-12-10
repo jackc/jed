@@ -635,6 +635,9 @@ Step 3 decides what "preloaded" means; step 7 reuses it for every further type.
    `uuid`, class `bytes(16)`. Its input and output are the existing `uuid_in`/`uuid_out` rules;
    its input returns its own jed errors (`22P02`, the existing text). A preloaded type is not host
    code: it is held to the corpus like any jed type and is pure and metered (§12 item 3).
+   *Since builtin-registration.md step 5b (Go, 2026-12-09; Rust and TypeScript following)* the
+   path is literally `RegisterType`: each preloaded type names its type codec, its input, output
+   and typmod packing (`spec/functions/kernels.toml` `[[codec]]`, host-types.md §2).
 2. **It is still a built-in name.** Registering a host type or a host cast over `uuid` answers as
    for any built-in type (`42501`; a cast between two built-in types, builtin-registration.md D1), and `CREATE TYPE`,
    `DROP TYPE` and `ALTER TYPE` of it answer as for a built-in type, not as for a
