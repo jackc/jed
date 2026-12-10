@@ -91,6 +91,7 @@ mod ranges_gen;
 #[cfg(test)]
 mod recovery;
 mod regex;
+mod reserved_tier;
 mod seam;
 mod shared;
 mod spill;

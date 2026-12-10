@@ -29,7 +29,6 @@ import {
   type FuncCallArgs,
   type RExpr,
   type ResolvedType,
-  isVariadicFuncName,
   resolveCoercedHostCall,
   resolveHostLiteralCall,
   resolveFuncCall,
@@ -75,12 +74,8 @@ import {
   isHostRegistered,
   probeHostArg,
 } from "./host_unify.ts";
-import {
-  HAND_RESOLVED_FUNCTIONS,
-  OPERATORS,
-  SET_RETURNING,
-  type OperatorDesc,
-} from "./operators.ts";
+import type { OperatorDesc } from "./operators.ts";
+import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
 import { isAdaptableOperand, resolveParamNode } from "./kernels.ts";
 import {
   adoptUnknownArg,
@@ -126,6 +121,17 @@ import { bpcharValue, textValue, type Value } from "./value.ts";
 // host function or type).
 export function hostRegistryOf(scope: Scope): HostFunctions | null {
   return scope.catalog.hostRegistry();
+}
+
+// reservedTierOf is registry reg's reserved tier (builtin-registration.md §7 step 6a). A place with
+// no registry reads the process-wide built-in registry's (§2), which every environment shares.
+export function reservedTierOf(reg: HostFunctions | null): ReservedTier {
+  return reg === null ? builtinTier() : reg.reservedTier();
+}
+
+// reservedOf is the reserved tier of the statement's registry.
+export function reservedOf(scope: Scope): ReservedTier {
+  return reservedTierOf(hostRegistryOf(scope));
 }
 
 // hostTypeNamed is the type entry SQL finds by name on the host-type path: a preloaded type, else a
@@ -737,7 +743,7 @@ function resolveBuiltinBinaryStep(
     scope,
     key,
     [lhs, rhs],
-    rowFamilies((o) => o.kind !== "function" && o.arity === 2 && o.symbol === sym),
+    rowFamilies(reservedOf(scope).symbolRows(sym), (o) => o.kind !== "function" && o.arity === 2),
     (ops) =>
       ops === null
         ? resolveBuiltinBinary(scope, op, lhs, rhs, ag, params)
@@ -856,14 +862,13 @@ function retryWithHostOperands<T>(
 // into, or known=false for every built-in type.
 export type SlotFamilies = (pos: number) => { fams: string[]; known: boolean };
 
-// rowFamilies is the slot family read from the catalog rows rows selects (operatorFamilies).
-export function rowFamilies(rows: (o: OperatorDesc) => boolean): SlotFamilies {
-  return (pos) => operatorFamilies(rows, pos);
-}
-
-// isHandResolvedName reports a name catalog.toml lists in hand_resolved_functions.
-export function isHandResolvedName(name: string): boolean {
-  return HAND_RESOLVED_FUNCTIONS.includes(name);
+// rowFamilies is the slot family read from the catalog rows of rows that keep selects
+// (operatorFamilies).
+export function rowFamilies(
+  rows: readonly OperatorDesc[],
+  keep: (o: OperatorDesc) => boolean,
+): SlotFamilies {
+  return (pos) => operatorFamilies(rows, keep, pos);
 }
 
 // resolveHandRoutedCall resolves a call of a resolver-routed built-in function (e, after
@@ -918,7 +923,9 @@ export function resolveFuncCallWithHosts(
 ): { node: RExpr; type: ResolvedType } {
   // The VARIADIC keyword on a name with no built-in variadic function reaches the host variadic
   // functions alone (extensibility.md §4.2.7).
-  if (e.variadic && !isVariadicFuncName(e.name)) return resolveHostOnlyCall(scope, e, ag, params);
+  if (e.variadic && !reservedOf(scope).isVariadicFunc(e.name)) {
+    return resolveHostOnlyCall(scope, e, ag, params);
+  }
   const m = markProbe(ag, params);
   let firstErr: unknown;
   try {
@@ -932,7 +939,7 @@ export function resolveFuncCallWithHosts(
   const h = resolveHostFunctionCall(scope, e, ag, params);
   if (h !== null) return h;
   rewindProbe(ag, params, m);
-  if (!isHandResolvedName(e.name)) {
+  if (!reservedOf(scope).isHandResolved(e.name)) {
     const conv = hostSlotConvert(scope, e.name, e.args, e.star, ag, params);
     if (conv !== e.args) {
       try {
@@ -1033,12 +1040,12 @@ function anyBuiltinFamily(): { fams: string[]; known: boolean } {
 // setReturningFamilies is the slot family of a set-returning function's argument: the families of
 // its [[set_returning]] rows at the position (a polymorphic slot taking none), or every built-in
 // type when no row covers it.
-export function setReturningFamilies(name: string): SlotFamilies {
+export function setReturningFamilies(t: ReservedTier, name: string): SlotFamilies {
   return (pos) => {
     const fams: string[] = [];
     let known = false;
-    for (const r of SET_RETURNING) {
-      if (r.name !== name || pos >= r.argFamilies.length) continue;
+    for (const r of t.setReturningRows(name)) {
+      if (pos >= r.argFamilies.length) continue;
       known = true;
       const f = r.argFamilies[pos]!;
       if (!polymorphicFamily(f) && !fams.includes(f)) fams.push(f);
@@ -1048,17 +1055,18 @@ export function setReturningFamilies(name: string): SlotFamilies {
 }
 
 // operatorFamilies is the family of an operator's operand at position pos (host-types.md §5.2): the
-// families of the slots at pos of the catalog rows rows selects, a polymorphic slot (anyelement,
-// anyarray, anyrange, …) taking no conversion. known=false when the catalog has no row for the
-// operator (the JSON operators): every built-in type is then its family.
+// families of the slots at pos of the catalog rows of rows that keep selects, a polymorphic slot
+// (anyelement, anyarray, anyrange, …) taking no conversion. known=false when the catalog has no row
+// for the operator (the JSON operators): every built-in type is then its family.
 export function operatorFamilies(
-  rows: (o: OperatorDesc) => boolean,
+  rows: readonly OperatorDesc[],
+  keep: (o: OperatorDesc) => boolean,
   pos: number,
 ): { fams: string[]; known: boolean } {
   const fams: string[] = [];
   let known = false;
-  for (const o of OPERATORS) {
-    if (!rows(o) || pos >= o.argFamilies.length) continue;
+  for (const o of rows) {
+    if (!keep(o) || pos >= o.argFamilies.length) continue;
     known = true;
     const f = o.argFamilies[pos]!;
     if (!polymorphicFamily(f) && !fams.includes(f)) fams.push(f);

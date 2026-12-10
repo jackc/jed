@@ -204,9 +204,10 @@ fn check_replaceable(old: &FuncDef, d: &FuncDef) -> Result<()> {
     Ok(())
 }
 
-/// The 42723 of a name a built-in function of another kind than `want` holds (D10).
-fn check_builtin_kind(name: &str, want: FuncKind) -> Result<()> {
-    if let Some(k) = builtin_func_kind(name)
+/// The 42723 of a name a built-in function of another kind than `want` holds (D10): the kind the
+/// registry's reserved tier `tier` fixed for it.
+fn check_builtin_kind(tier: &ReservedTier, name: &str, want: FuncKind) -> Result<()> {
+    if let Some(k) = tier.kind(name)
         && k != want
     {
         return Err(EngineError::new(
@@ -337,7 +338,7 @@ impl Engine {
             (true, false) => FuncKind::Window,
             (false, false) => FuncKind::Scalar,
         };
-        check_builtin_kind(&cf.name, want)?;
+        check_builtin_kind(base.reserved_tier(), &cf.name, want)?;
         if base.is_aggregate(&cf.name) {
             return Err(EngineError::new(
                 SqlState::DuplicateFunction,
@@ -960,7 +961,11 @@ impl Engine {
         let d = self.resolve_func_ref(&af.func)?;
         check_reserved_name("function", &af.new_name)?;
         let want = d.kind();
-        check_builtin_kind(&af.new_name, want)?;
+        check_builtin_kind(
+            self.session.env.functions().reserved_tier(),
+            &af.new_name,
+            want,
+        )?;
         if self.read_snap().aggregate_named(&af.new_name)
             || self.session.env.functions().is_aggregate(&af.new_name)
         {

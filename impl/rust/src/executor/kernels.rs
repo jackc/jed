@@ -965,9 +965,11 @@ pub(crate) fn decimal_cmp_work(a: &Value, b: &Value) -> u64 {
 /// Per-operator cost-base overrides, keyed by operator name — the `OPERATORS` rows whose catalog
 /// `cost` is non-default (functions.md §8). Empty while every built-in uses the uniform
 /// `operator_eval`; authoring a `cost` in catalog.toml populates it (a pure data change, no code).
-/// The `cost == 0` sentinel means "use operator_eval". Built once from the generated table.
+/// The `cost == 0` sentinel means "use operator_eval". Built once from the process-wide built-in
+/// registry (builtin-registration.md §2).
 pub(crate) static OP_COST_OVERRIDES: LazyLock<HashMap<&'static str, i64>> = LazyLock::new(|| {
-    OPERATORS
+    builtin_tier()
+        .operators
         .iter()
         .filter(|o| o.cost != 0)
         .map(|o| (o.name, o.cost))

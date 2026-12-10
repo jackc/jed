@@ -345,7 +345,7 @@ impl Engine {
                     return Err(not_record());
                 }
                 let col_ty = type_from_resolved(&t)?;
-                let mut table = srf_table(name, alias, col_ty);
+                let mut table = self.srf_table(name, alias, col_ty);
                 // The column carries the call's input collation as an implicit one, as a built-in
                 // set-returning function's does (collation.md §1).
                 if t.collatable() {

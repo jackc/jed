@@ -24,7 +24,7 @@ import {
   resolvedTypeOfCol,
 } from "./executor.ts";
 import { resolveContainerAssignTy } from "./kernels.ts";
-import { HAND_RESOLVED_SET_RETURNING, SET_RETURNING } from "./operators.ts";
+import { reservedTierOf } from "./host_resolve.ts";
 import { resolve, typmodEqual, typmodOfColumn, TYPMOD_NONE } from "./resolve.ts";
 import { unparsableGeneratedError } from "./unparsed.ts";
 
@@ -65,7 +65,7 @@ export function rejectGeneratedStructure(e: Expr, hosts: HostFunctions | null): 
           "aggregate functions are not allowed in column generation expressions",
         );
       }
-      if (isSetReturningName(e.name)) {
+      if (reservedTierOf(hosts).isSetReturningName(e.name)) {
         throw engineError(
           "feature_not_supported",
           "set-returning functions are not allowed in column generation expressions",
@@ -149,13 +149,6 @@ function exprChildren(e: Expr): Expr[] {
     default: // column, qualifiedColumn, literal, typed literal, qualifiedStar, param, subqueries
       return [];
   }
-}
-
-// isSetReturningName reports the set-returning built-ins a scalar call position can name
-// (functions.md §10): catalog.toml's [[set_returning]] names and hand_resolved_set_returning. In a
-// generation expression each is 0A000, PostgreSQL's rejection.
-export function isSetReturningName(name: string): boolean {
-  return SET_RETURNING.some((d) => d.name === name) || HAND_RESOLVED_SET_RETURNING.includes(name);
 }
 
 // generatedRecomputeSet reports which generated columns an UPDATE recomputes (§3.2): exactly the

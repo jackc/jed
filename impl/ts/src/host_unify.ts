@@ -30,7 +30,6 @@ import {
   familyMatches,
   familyParamType,
   isAggregateName,
-  isScalarFuncName,
   type RExpr,
   type ResolvedType,
   resolvedToScalar,
@@ -62,7 +61,7 @@ import {
   unifyArrayElementTypes,
 } from "./kernels.ts";
 import { scalarLayout } from "./layout.ts";
-import { OPERATORS } from "./operators.ts";
+import type { ReservedTier } from "./reserved_tier.ts";
 import { bpcharToText, markProbe, resolve, rewindProbe } from "./resolve.ts";
 import { type ParamTypes, rtName, type Scope } from "./scope.ts";
 import { typeError } from "./store.ts";
@@ -190,11 +189,12 @@ export function pickCategoryCandidate(
 }
 
 // builtinOperatorSlots is the slot categories of the built-in binary operators spelled symbol, the
-// candidates PostgreSQL weighs beside a host operator's when every operand is unknown-typed.
-export function builtinOperatorSlots(symbol: string): CatPair[][] {
+// candidates PostgreSQL weighs beside a host operator's when every operand is unknown-typed, read
+// from reserved tier t.
+export function builtinOperatorSlots(t: ReservedTier, symbol: string): CatPair[][] {
   const out: CatPair[][] = [];
-  for (const o of OPERATORS) {
-    if (o.symbol !== symbol || o.argFamilies.length !== 2) continue;
+  for (const o of t.symbolRows(symbol)) {
+    if (o.argFamilies.length !== 2) continue;
     out.push(o.argFamilies.map(familyCategory));
   }
   return out;
@@ -722,13 +722,10 @@ export function hostSlotConvert(
   if (reg === null || !castsHostToBuiltin(reg) || args.length === 0 || star) {
     return args;
   }
-  const rows = OPERATORS.filter(
-    (o) =>
-      o.kind === "function" &&
-      o.name === name &&
-      !o.variadic &&
-      o.argFamilies.length === args.length,
-  );
+  const builtins = reg.reservedTier();
+  const rows = builtins
+    .functionRows(name)
+    .filter((o) => !o.variadic && o.argFamilies.length === args.length);
   if (rows.length === 0) return args;
   let out: Expr[] | null = null;
   for (let i = 0; i < args.length; i++) {
@@ -738,8 +735,8 @@ export function hostSlotConvert(
     // nested calls once per level).
     if (
       a.kind === "funcCall" &&
-      isScalarFuncName(a.name) &&
-      !isAggregateName(a.name) &&
+      builtins.isScalarFunc(a.name) &&
+      !isAggregateName(builtins, a.name) &&
       !reg.takesCall(a.name, a.args.length)
     ) {
       continue;

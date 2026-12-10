@@ -12,9 +12,9 @@
 > resolution algorithm, no format change) is built (2026-12-09); step 5b (§3.6 items 1–3:
 > built-in types through `RegisterType`, named type codecs, no format change) is built
 > (2026-12-09); retiring the non-role `scalarType` members (§3.6 item 5) moves after step 6 (§7);
-> step 6a (the catalog rows as the registry's reserved tier, no format change) is built in the Go
-> core (2026-12-09), Rust and TypeScript following, with D1's host-component order left to §8
-> item 10.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> step 6a (the catalog rows as the registry's reserved tier, no format change) is built
+> (2026-12-09), with D1's host-component order decided as an extension-level identity (§8 item
+> 10) and being built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1438,7 +1438,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      before, so nothing pays for the move. **Bootstrap exception (§5 item 4):** a catalog row is
      registered by an internal call, not a public `Register*`, because its kernel is the engine arm
      its name and slots select, not a named kernel. 6c retires the exception.
-     *Built 2026-12-09 in the Go core*, Rust and TypeScript following. The generated file holds
+     *Built 2026-12-09.* The generated file holds
      the rows as static data and `registerCatalogRows`, which registers them into the tier
      (`reserved_tier.go`); `builtinTier` builds the tier once per process. No reader outside the
      registration touches the generated arrays, and a unit test enforces that. No corpus result,
@@ -1538,8 +1538,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
       per-implementation.
     - (c) Rank by the identity's prefix before `/`.
 
-    Recommended: (b). It keeps the two meanings apart, and an unscoped registration falls into
-    the default component. A Go build of the ranking, keyed by the existing identity, is parked on
+    *Decided 2026-12-09: (b)*, an extension-level identity, so an extension's own overloads stay
+    ambiguous (`42725`) as in PostgreSQL, and the function's identity keeps its one job (index
+    dependencies). An unscoped registration falls into the host's default component. A Go build of the ranking, keyed by the existing identity, is parked on
     branch `worktree-agent-a38348a7836a5a709-d1-component-tiers`. It covers the coercion tie, the
     unknown-argument pass, call-form masking and aggregates, with unit tests, and it changes only
     which key the ranking uses.

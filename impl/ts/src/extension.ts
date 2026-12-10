@@ -94,6 +94,7 @@ import { resolveCallNotation } from "./host_call_form.ts";
 import type { DefaultDef } from "./ast.ts";
 import type { FuncDef } from "./funcdef.ts";
 import type { KernelEntry } from "./kernel_registry.ts";
+import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
 import type { HostPrepare } from "./host_prepare.ts";
 import { describeType, type HostCallInfo } from "./host_typeinfo.ts";
 import { callEngineKernel, sigResolved } from "./host_resolve.ts";
@@ -849,7 +850,8 @@ export function newHostFunction(
   existing: readonly HostFuncEntry[],
   types: readonly HostTypeEntry[],
   spec: HostFunctionSpec,
-  aggregates: readonly KindedFunction[] = [],
+  aggregates: readonly KindedFunction[],
+  reserved: ReservedTier,
 ): HostFuncEntry {
   const name = spec.name; // exact — host-API names are verbatim (grammar.md §3)
   const cost = spec.cost ?? 1n;
@@ -918,7 +920,7 @@ export function newHostFunction(
   // One kind per name (builtin-registration.md D10): no host function under a built-in or host
   // name of another kind — an aggregate's, a window function's, a set-returning function's or a
   // scalar function's.
-  checkNameKind("host function", name, kind, aggregates, existing);
+  checkNameKind("host function", name, kind, aggregates, existing, reserved);
   for (const g of existing)
     if (g.name === name && sameSignature(g, { slots: sig.slots, argTypes }))
       throw engineError(
@@ -1030,6 +1032,11 @@ export class HostFunctions {
   // (withDefinitions): ids below it are the environment's preloaded functions, ids from it the
   // file's definitions (funcdef.ts). functions.length on the environment's own registry.
   readonly fileBase: number;
+  // reserved is the reserved component's function and operator tier (reserved_tier.ts): the catalog
+  // rows registerBuiltins registers, the first tier resolution consults (D1). Shared by every
+  // environment, never copied; null on a registry built without a builder (reservedTier falls back to
+  // the process-wide tier).
+  private readonly reserved: ReservedTier | null;
 
   constructor(
     functions: readonly HostFuncEntry[],
@@ -1038,7 +1045,9 @@ export class HostFunctions {
     operators: readonly HostOperatorEntry[] = [],
     aggregates: readonly HostAggEntry[] = [],
     kernels: readonly KernelEntry[] = [],
+    reserved: ReservedTier | null = null,
   ) {
+    this.reserved = reserved;
     this.functions = functions;
     this.kernels = kernels;
     this.kernelsByName = new Map(kernels.map((k) => [k.name, k]));
@@ -1049,6 +1058,12 @@ export class HostFunctions {
     this.castIndex = new CastIndex(casts);
     this.operators = operators;
     this.aggregates = aggregates;
+  }
+
+  // reservedTier is the registry's reserved tier (builtin-registration.md §7 step 6a); a registry
+  // with none reads the process-wide built-in registry's (§2), which every environment shares.
+  reservedTier(): ReservedTier {
+    return this.reserved ?? builtinTier();
   }
 
   // functionResultCollatable reports whether a host function of this name and arity declares a

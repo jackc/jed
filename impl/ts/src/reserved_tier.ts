@@ -1,0 +1,256 @@
+// The reserved component's tier of function and operator registrations (builtin-registration.md §7
+// step 6a): every catalog.toml row — operator, scalar function, aggregate, set-returning and window
+// function — and every name resolved by hand, registered by the generated registerCatalogRows
+// (operators.ts), which registerBuiltins runs. Resolution reads a statement's registry
+// (HostFunctions.reservedTier), never a module table; the tier answers the reserved component's part
+// of each question, the host components' and the database's definitions answering theirs after it
+// (D1). A row's kernel is still the engine arm its name and slots select (the dedicated resolvers),
+// so a registered row binds the node it bound before (§5 item 4).
+//
+// Like a built-in type's entry (§3.6 item 2), the tier is built once per process and the same tier is
+// registered into every builder, so building an environment does not grow with the catalog. It is
+// immutable once built.
+//
+// This module imports nothing at runtime but the generated rows: module initializers (the operator
+// facts, the trap classes, the cost overrides) build the tier, so it must be buildable before any
+// other module of an import cycle has run.
+
+import {
+  type AggregateDesc,
+  type OperatorDesc,
+  registerCatalogRows,
+  type SetReturningDesc,
+  type WindowDesc,
+} from "./operators.ts";
+
+// ReservedName is what the reserved tier registers under one name. scalar: a kind = "function" row;
+// variadic: one of them VARIADIC; arrayFunc / rangeFunc: one of them has an anyarray / anyelement or
+// an anyrange slot (the polymorphic array and range functions); handResolved / handSet: resolved by
+// hand, returning a set.
+export type ReservedName = {
+  scalar: boolean;
+  variadic: boolean;
+  arrayFunc: boolean;
+  rangeFunc: boolean;
+  handResolved: boolean;
+  handSet: boolean;
+};
+
+const NO_ROWS: readonly never[] = [];
+
+// groupRows indexes the rows key admits by their key, each group in row order.
+function groupRows<T>(rows: readonly T[], key: (r: T) => string | null): Map<string, T[]> {
+  const out = new Map<string, T[]>();
+  for (const r of rows) {
+    const k = key(r);
+    if (k === null) continue;
+    const g = out.get(k);
+    if (g === undefined) out.set(k, [r]);
+    else g.push(r);
+  }
+  return out;
+}
+
+// polySlot reports whether a catalog slot makes its function a polymorphic array function: an array
+// pseudo-family (executor.ts isArraySlot) or an element one (isElementSlot).
+function polySlot(f: string): boolean {
+  return (
+    f === "anyarray" || f === "anycompatiblearray" || f === "anyelement" || f === "anycompatible"
+  );
+}
+
+// ReservedTier holds the reserved component's registrations in registration (catalog) order and the
+// indexes resolution reads them through. A registration is held by reference to its generated row.
+export class ReservedTier {
+  readonly operators: OperatorDesc[] = [];
+  readonly aggregates: AggregateDesc[] = [];
+  readonly setReturning: SetReturningDesc[] = [];
+  readonly windows: WindowDesc[] = [];
+  // handResolved lists the names resolved by hand (catalog.toml hand_resolved_functions), in
+  // registration order; names holds their flags.
+  readonly handResolved: string[] = [];
+  // names holds each registered name's per-name facts.
+  readonly names = new Map<string, ReservedName>();
+
+  // functions indexes the kind = "function" rows by name, bySymbol every row with a symbol by it,
+  // byName every row by name, byKind every row by kind; each list in registration order.
+  private functions = new Map<string, OperatorDesc[]>();
+  private bySymbol = new Map<string, OperatorDesc[]>();
+  private byName = new Map<string, OperatorDesc[]>();
+  private byKind = new Map<string, OperatorDesc[]>();
+  // aggregatesNamed and windowsNamed index the aggregate and window rows by their call name, the
+  // lower-cased surface; setReturningNamed the set-returning rows by name.
+  private aggregatesNamed = new Map<string, AggregateDesc[]>();
+  private windowsNamed = new Map<string, WindowDesc[]>();
+  private setReturningNamed = new Map<string, SetReturningDesc[]>();
+
+  registerOperator(d: OperatorDesc): void {
+    this.operators.push(d);
+  }
+
+  registerAggregate(d: AggregateDesc): void {
+    this.aggregates.push(d);
+  }
+
+  registerSetReturning(d: SetReturningDesc): void {
+    this.setReturning.push(d);
+  }
+
+  registerWindow(d: WindowDesc): void {
+    this.windows.push(d);
+  }
+
+  // registerHandResolved registers a name resolved by hand; set when it returns a set.
+  registerHandResolved(name: string, set: boolean): void {
+    this.handResolved.push(name);
+    const n = this.name(name);
+    n.handResolved = true;
+    n.handSet = set;
+  }
+
+  private name(name: string): ReservedName {
+    let n = this.names.get(name);
+    if (n === undefined) {
+      n = {
+        scalar: false,
+        variadic: false,
+        arrayFunc: false,
+        rangeFunc: false,
+        handResolved: false,
+        handSet: false,
+      };
+      this.names.set(name, n);
+    }
+    return n;
+  }
+
+  // index builds the tier's lookups once its rows are registered.
+  index(): void {
+    this.functions = groupRows(this.operators, (o) => (o.kind === "function" ? o.name : null));
+    this.bySymbol = groupRows(this.operators, (o) =>
+      o.symbol !== undefined && o.symbol !== "" ? o.symbol : null,
+    );
+    this.byName = groupRows(this.operators, (o) => o.name);
+    this.byKind = groupRows(this.operators, (o) => o.kind);
+    for (const o of this.operators) {
+      if (o.kind !== "function") continue;
+      const n = this.name(o.name);
+      n.scalar = true;
+      n.variadic ||= o.variadic;
+      for (const f of o.argFamilies) {
+        n.arrayFunc ||= polySlot(f);
+        n.rangeFunc ||= f === "anyrange";
+      }
+    }
+    this.aggregatesNamed = groupRows(this.aggregates, (a) => a.surface.toLowerCase());
+    this.windowsNamed = groupRows(this.windows, (w) => w.surface.toLowerCase());
+    this.setReturningNamed = groupRows(this.setReturning, (r) => r.name);
+  }
+
+  // --- the name questions ------------------------------------------------------------------------
+
+  // isScalarFunc reports whether name (exact) is a registered scalar function (a kind = "function"
+  // row).
+  isScalarFunc(name: string): boolean {
+    return this.names.get(name)?.scalar === true;
+  }
+
+  // isVariadicFunc reports whether name (exact) is a VARIADIC scalar function (array-functions.md
+  // §12): a kind = "function" row with variadic set (num_nulls, concat, format, …).
+  isVariadicFunc(name: string): boolean {
+    return this.names.get(name)?.variadic === true;
+  }
+
+  // isArrayFunc reports whether name (exact) is a polymorphic array function: a kind = "function" row
+  // whose slots mention anyarray or anyelement.
+  isArrayFunc(name: string): boolean {
+    return this.names.get(name)?.arrayFunc === true;
+  }
+
+  // isRangeFunc reports whether name (exact) is a polymorphic range function: a kind = "function" row
+  // whose slots mention anyrange (range-functions.md §1).
+  isRangeFunc(name: string): boolean {
+    return this.names.get(name)?.rangeFunc === true;
+  }
+
+  // isHandResolved reports a name catalog.toml lists in hand_resolved_functions.
+  isHandResolved(name: string): boolean {
+    return this.names.get(name)?.handResolved === true;
+  }
+
+  // isWindowOnlyName reports whether name is a built-in window-only function (row_number, …), which
+  // requires an OVER clause (42809 without one, window.md §7). The catalog aggregates double as window
+  // functions but are not window rows, so they are valid without OVER.
+  isWindowOnlyName(name: string): boolean {
+    return this.windowsNamed.has(name);
+  }
+
+  // isSetReturningName reports whether name is a built-in set-returning function: a [[set_returning]]
+  // row's name or a hand-resolved one returning a set (catalog.toml hand_resolved_set_returning).
+  isSetReturningName(name: string): boolean {
+    return this.setReturningNamed.has(name) || this.names.get(name)?.handSet === true;
+  }
+
+  // hasAggregateRows reports whether name (a lower-cased surface) is a catalog aggregate's call name.
+  // isAggregateName (executor.ts) adds the hand-resolved and ordered-set aggregates.
+  hasAggregateRows(name: string): boolean {
+    return this.aggregatesNamed.has(name);
+  }
+
+  // --- the rows ----------------------------------------------------------------------------------
+
+  // functionRows is the kind = "function" rows of name, in registration order.
+  functionRows(name: string): readonly OperatorDesc[] {
+    return this.functions.get(name) ?? NO_ROWS;
+  }
+
+  // functionRow is the first kind = "function" row of name (of arity arity, unless it is negative).
+  functionRow(name: string, arity: number): OperatorDesc | undefined {
+    for (const o of this.functionRows(name)) {
+      if (arity < 0 || o.arity === arity) return o;
+    }
+    return undefined;
+  }
+
+  // symbolRows is the rows spelled symbol, in registration order.
+  symbolRows(symbol: string): readonly OperatorDesc[] {
+    return this.bySymbol.get(symbol) ?? NO_ROWS;
+  }
+
+  // kindRows is the rows of kind kind, in registration order.
+  kindRows(kind: string): readonly OperatorDesc[] {
+    return this.byKind.get(kind) ?? NO_ROWS;
+  }
+
+  // namedRows is every row of name (all kinds), in registration order.
+  namedRows(name: string): readonly OperatorDesc[] {
+    return this.byName.get(name) ?? NO_ROWS;
+  }
+
+  // aggregateRows is the aggregate rows called name (a lower-cased surface).
+  aggregateRows(name: string): readonly AggregateDesc[] {
+    return this.aggregatesNamed.get(name) ?? NO_ROWS;
+  }
+
+  // windowRows is the window rows called name (a lower-cased surface).
+  windowRows(name: string): readonly WindowDesc[] {
+    return this.windowsNamed.get(name) ?? NO_ROWS;
+  }
+
+  // setReturningRows is the [[set_returning]] rows of name.
+  setReturningRows(name: string): readonly SetReturningDesc[] {
+    return this.setReturningNamed.get(name) ?? NO_ROWS;
+  }
+}
+
+// builtinTier is the process-wide reserved tier, built once by the generated registrations.
+let builtin: ReservedTier | null = null;
+export function builtinTier(): ReservedTier {
+  if (builtin === null) {
+    const t = new ReservedTier();
+    registerCatalogRows(t);
+    t.index();
+    builtin = t;
+  }
+  return builtin;
+}

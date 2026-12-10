@@ -1730,6 +1730,10 @@ pub(crate) struct ExtensionRegistry {
     /// Every kernel registered by name (`register_kernel`, builtin-registration.md D12), in
     /// registration order.
     pub(crate) kernels: Vec<std::sync::Arc<crate::kernel_registry::KernelEntry>>,
+    /// The reserved component's function and operator tier (reserved_tier.rs): the catalog rows
+    /// `with_builtins` registers, the first tier resolution consults (D1). The process-wide tier,
+    /// shared by every environment and every clone, never copied.
+    reserved: Option<&'static crate::reserved_tier::ReservedTier>,
     /// The id of the first function definition of a database's view of the registry
     /// (executor/funcdef.rs): ids below it are the environment's preloaded functions, ids from it
     /// the file's definitions. `functions.len()` on the environment's own registry.
@@ -1739,11 +1743,32 @@ pub(crate) struct ExtensionRegistry {
 impl ExtensionRegistry {
     /// A builder's fresh registry: jed's own types registered first, through the host-type
     /// registration path (builtin-registration.md §3.6), so a host type cannot reuse a built-in's
-    /// name.
+    /// name; then the catalog's functions, operators and aggregates as the reserved component's
+    /// tier (§7 step 6a), built once per process, so the built-in names' kinds are fixed before a
+    /// host registers one (D10).
     pub(crate) fn with_builtins() -> ExtensionRegistry {
         let mut r = ExtensionRegistry::default();
         r.hosts.register_builtins();
+        r.register_reserved_tier(crate::reserved_tier::builtin_tier());
         r
+    }
+
+    /// Register the reserved component's function and operator tier (only `with_builtins`, once).
+    fn register_reserved_tier(&mut self, t: &'static crate::reserved_tier::ReservedTier) {
+        assert!(
+            self.reserved.is_none(),
+            "BUG: the reserved tier is registered once, by with_builtins"
+        );
+        self.reserved = Some(t);
+    }
+
+    /// The registry's reserved tier. A registry with none (a scratch one) reads the process-wide
+    /// built-in registry's (builtin-registration.md §2), which every environment shares.
+    pub(crate) fn reserved_tier(&self) -> &'static crate::reserved_tier::ReservedTier {
+        match self.reserved {
+            Some(t) => t,
+            None => crate::reserved_tier::builtin_tier(),
+        }
     }
 
     /// Register a host scalar function. Errors on a **negative cost** or size cost, or an empty

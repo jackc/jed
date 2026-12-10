@@ -12,6 +12,11 @@ pub(crate) fn host_registry<'a>(scope: &Scope<'a>) -> &'a ExtensionRegistry {
     scope.catalog.host_registry()
 }
 
+/// The reserved tier of the statement's registry (builtin-registration.md §7 step 6a).
+pub(crate) fn reserved_of(scope: &Scope) -> &'static ReservedTier {
+    host_registry(scope).reserved_tier()
+}
+
 /// A resolved type as a host signature type, the type a registry entry (a host function's parameter
 /// or result, a cast's source or target) names: every preloaded type, the json types included
 /// (host-types.md §2.2), and every host type. `None` for a container, NULL or any type no host
@@ -624,7 +629,9 @@ fn resolve_builtin_binary_converting(
         scope,
         OperandStepForm::Binary(op),
         &[lhs, rhs],
-        &row_families(&|o| o.kind != "function" && o.arity == 2 && o.symbol == Some(sym)),
+        &row_families(reserved_of(scope).symbol_rows(sym), &|o| {
+            o.kind != "function" && o.arity == 2
+        }),
         &|ops, agg, params| match ops {
             None => resolve_builtin_binary(scope, op, lhs, rhs, agg, params),
             Some(o) => resolve_builtin_binary(scope, op, &o[0], &o[1], agg, params),
@@ -661,11 +668,13 @@ pub(crate) type OperandResolver<'a> =
 /// `known` false for every built-in type.
 pub(crate) type SlotFamilies<'a> = dyn Fn(usize) -> (Vec<&'static str>, bool) + 'a;
 
-/// The slot family read from the catalog rows `rows` selects ([`operator_families`]).
+/// The slot family read from the catalog rows of `rows` that `keep` selects
+/// ([`operator_families`]).
 pub(crate) fn row_families<'a>(
-    rows: &'a dyn Fn(&OperatorDesc) -> bool,
+    rows: &'a [&'static OperatorDesc],
+    keep: &'a dyn Fn(&OperatorDesc) -> bool,
 ) -> impl Fn(usize) -> (Vec<&'static str>, bool) + 'a {
-    move |pos| operator_families(rows, pos)
+    move |pos| operator_families(rows, keep, pos)
 }
 
 /// Resolve a built-in operator by `resolve_with` over its operands as written, then, when that
@@ -799,13 +808,6 @@ fn retry_with_host_operands(
     }
 }
 
-/// Whether `name` is one catalog.toml lists in `hand_resolved_functions`.
-pub(crate) fn is_hand_resolved_name(name: &str) -> bool {
-    crate::operators::HAND_RESOLVED_FUNCTIONS
-        .binary_search(&name)
-        .is_ok()
-}
-
 /// Resolve a call of a resolver-routed built-in function (`args` after `host_slot_args`) by
 /// `dispatch`: over the arguments as written (`None`; its dedicated resolver, then the host
 /// functions of the name — [`resolve_host_overloaded_call`](super::resolve_host_overloaded_call)),
@@ -927,14 +929,16 @@ pub(crate) fn any_builtin_family(_: usize) -> (Vec<&'static str>, bool) {
 /// The slot family of a set-returning function's argument: the families of its `[[set_returning]]`
 /// rows at the position (a polymorphic slot taking none), or every built-in type when no row covers
 /// it.
-pub(crate) fn set_returning_families(
-    name: &str,
-) -> impl Fn(usize) -> (Vec<&'static str>, bool) + '_ {
+pub(crate) fn set_returning_families<'a>(
+    tier: &'a ReservedTier,
+    name: &'a str,
+) -> impl Fn(usize) -> (Vec<&'static str>, bool) + 'a {
+    let rows = tier.set_returning_rows(name);
     move |pos| {
         let mut fams = Vec::new();
         let mut known = false;
-        for r in SET_RETURNING {
-            if r.name != name || pos >= r.arg_families.len() {
+        for r in rows {
+            if pos >= r.arg_families.len() {
                 continue;
             }
             known = true;
@@ -948,17 +952,18 @@ pub(crate) fn set_returning_families(
 }
 
 /// The family of an operator's operand at position `pos` (host-types.md §5.2): the families of the
-/// slots at `pos` of the catalog rows `rows` selects, a polymorphic slot (anyelement, anyarray,
-/// anyrange, …) taking no conversion. `known` is false when the catalog has no row for the operator
-/// (the JSON operators): every built-in type is then its family.
+/// slots at `pos` of the catalog rows of `rows` that `keep` selects, a polymorphic slot
+/// (anyelement, anyarray, anyrange, …) taking no conversion. `known` is false when the catalog has
+/// no row for the operator (the JSON operators): every built-in type is then its family.
 pub(crate) fn operator_families(
-    rows: &dyn Fn(&OperatorDesc) -> bool,
+    rows: &[&'static OperatorDesc],
+    keep: &dyn Fn(&OperatorDesc) -> bool,
     pos: usize,
 ) -> (Vec<&'static str>, bool) {
     let mut fams = Vec::new();
     let mut known = false;
-    for o in OPERATORS {
-        if !rows(o) || pos >= o.arg_families.len() {
+    for o in rows {
+        if !keep(o) || pos >= o.arg_families.len() {
             continue;
         }
         known = true;
@@ -1820,44 +1825,91 @@ mod registration_tests {
     /// has a kind.
     #[test]
     fn builtin_func_kinds_disjoint() {
+        let tier = builtin_tier();
         let mut names: BTreeSet<String> = BTreeSet::new();
-        names.extend(AGGREGATES.iter().map(|a| a.surface.to_ascii_lowercase()));
-        names.extend(WINDOWS.iter().map(|w| w.surface.to_ascii_lowercase()));
-        names.extend(SET_RETURNING.iter().map(|d| d.name.to_string()));
         names.extend(
-            OPERATORS
+            tier.aggregates
+                .iter()
+                .map(|a| a.surface.to_ascii_lowercase()),
+        );
+        names.extend(tier.windows.iter().map(|w| w.surface.to_ascii_lowercase()));
+        names.extend(tier.set_returning.iter().map(|d| d.name.to_string()));
+        names.extend(
+            tier.operators
                 .iter()
                 .filter(|o| o.kind == "function")
                 .map(|o| o.name.to_string()),
         );
-        names.extend(
-            crate::operators::HAND_RESOLVED_FUNCTIONS
-                .iter()
-                .map(|n| n.to_string()),
-        );
+        names.extend(tier.hand_resolved.iter().map(|n| n.to_string()));
         for n in &names {
             let kinds = [
-                is_window_only_name(n),
-                is_aggregate_name(n),
-                is_set_returning_name(n),
-                is_scalar_func_name(n),
+                tier.is_window_only_name(n),
+                tier.is_aggregate_name(n),
+                tier.is_set_returning_name(n),
+                tier.is_scalar_func(n),
             ]
             .iter()
             .filter(|k| **k)
             .count();
             assert!(kinds <= 1, "built-in name {n} has {kinds} kinds");
-            assert!(
-                builtin_func_kind(n).is_some(),
-                "built-in name {n} has no kind"
-            );
+            assert!(tier.kind(n).is_some(), "built-in name {n} has no kind");
         }
-        for n in crate::operators::HAND_RESOLVED_SET_RETURNING {
+        for n in tier.hand_resolved_set_names() {
             assert_eq!(
-                builtin_func_kind(n),
+                tier.kind(n),
                 Some(FuncKind::SetReturning),
                 "{n}: want set-returning"
             );
         }
+    }
+
+    /// The generated catalog rows are `register_catalog_rows`'s input alone; every other reader asks
+    /// a registry's reserved tier (builtin-registration.md §7 step 6a).
+    #[test]
+    fn catalog_rows_read_only_through_registry() {
+        let rows = [
+            "CATALOG_OPERATOR_ROWS",
+            "CATALOG_AGGREGATE_ROWS",
+            "CATALOG_SET_RETURNING_ROWS",
+            "CATALOG_WINDOW_ROWS",
+        ];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src.clone()];
+        let mut files = 0;
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") || path == src.join("operators.rs") {
+                    continue;
+                }
+                files += 1;
+                let text = std::fs::read_to_string(&path).expect("read source");
+                // This test names the arrays itself, spelled apart.
+                let text = if path.ends_with("executor/host_resolve.rs") {
+                    text.replace("\"CATALOG_", "")
+                } else {
+                    text
+                };
+                for name in rows {
+                    assert!(
+                        !text.contains(name),
+                        "{} reads {name}; resolution reads the registry's reserved tier",
+                        path.display()
+                    );
+                }
+            }
+        }
+        assert!(files > 100, "scanned only {files} source files");
+        // Every environment registers the one process-wide tier.
+        let env = crate::Environment::default();
+        assert!(
+            std::ptr::eq(env.functions().reserved_tier(), builtin_tier()),
+            "an environment's reserved tier is not the process-wide one"
+        );
     }
 
     /// A host call of constant arguments is a plan-time constant unless declared volatile — the

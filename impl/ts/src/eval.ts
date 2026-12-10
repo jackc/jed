@@ -314,7 +314,7 @@ import { uuidExtractTimestampMicros, uuidExtractVersion } from "./uuid.ts";
 import { textVariadic } from "./text_build.ts";
 import type { BinaryOp } from "./ast.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod } from "./types.ts";
-import { OPERATORS } from "./operators.ts";
+import { builtinTier } from "./reserved_tier.ts";
 import {
   arrayToJson,
   compositeToJson,
@@ -4760,12 +4760,15 @@ export function varlenCompareWork(a: Value, b: Value): number {
   return n < 1 ? 1 : n;
 }
 
-// opCostOverrides maps an operator NAME to its per-operator cost base, for the OPERATORS rows whose
-// catalog cost is non-default (functions.md §8). Empty while every built-in uses the uniform
+// opCostOverrides maps an operator NAME to its per-operator cost base, for the catalog operator rows
+// whose cost is non-default (functions.md §8). Empty while every built-in uses the uniform
 // operatorEval; authoring a cost in catalog.toml populates it (a pure data change, no code). The
-// cost === 0 sentinel means "use operatorEval". Built once at module load from the generated table.
+// cost === 0 sentinel means "use operatorEval". Built once at module load from the process-wide
+// built-in registry (builtin-registration.md §2).
 export const opCostOverrides: Map<string, bigint> = new Map(
-  OPERATORS.filter((o) => o.cost !== 0).map((o) => [o.name, BigInt(o.cost)]),
+  builtinTier()
+    .operators.filter((o) => o.cost !== 0)
+    .map((o) => [o.name, BigInt(o.cost)]),
 );
 
 // operatorCost is the cost an operator's evaluation charges: its catalog cost base if authored, else

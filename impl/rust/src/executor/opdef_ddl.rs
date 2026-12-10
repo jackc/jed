@@ -595,7 +595,7 @@ impl Engine {
         } else {
             FuncKind::Aggregate
         };
-        if let Some(k) = builtin_func_kind(&ca.name)
+        if let Some(k) = self.session.env.functions().reserved_tier().kind(&ca.name)
             && k != kind
         {
             return Err(EngineError::new(
@@ -998,7 +998,7 @@ impl Engine {
                             ),
                         )
                     };
-                    if is_aggregate_name(&r.name) {
+                    if base.reserved_tier().is_aggregate_name(&r.name) {
                         return Err(system());
                     }
                     if let Some(dts) = snap.def_types_of(&types) {

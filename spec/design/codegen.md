@@ -45,22 +45,21 @@ operator's `name`, `symbol`, `kind`, `arity`, `arg_families`, `arg_resolution`, 
 
 | Generated (data) | Hand-written (logic) — consumes the data |
 |---|---|
-| `impl/rust/src/operators.rs` `OPERATORS` | `value.rs` `eq3/lt3/gt3`, `executor.rs` dispatch + `or3` |
+| `impl/rust/src/operators.rs` `register_catalog_rows` | `reserved_tier.rs` (the registry's reserved tier), `value.rs` `eq3/lt3/gt3`, `executor.rs` dispatch + `or3` |
 | `impl/go/operators.go` `registerCatalogRows` | `reserved_tier.go` (the registry's reserved tier), `value.go`, `executor.go` |
-| `impl/ts/src/operators.ts` `OPERATORS` | `value.ts`, `executor.ts` |
+| `impl/ts/src/operators.ts` `registerCatalogRows` | `reserved_tier.ts` (the registry's reserved tier), `value.ts`, `executor.ts` |
 | | the `CompareOp` enum, lexer, parser symbol mapping |
 
 The generated table describes the operators; the hand-written evaluator decides *how* to
 evaluate them. A generated descriptor never contains executable comparison logic.
 
-In the Go core the catalog is a set of **registrations**, not a table the resolver reads
+In every core the catalog is a set of **registrations**, not a table the resolver reads
 ([builtin-registration.md](builtin-registration.md) §7 step 6a). The generated file holds the
-rows as static data plus `registerCatalogRows`, which registers each row into the reserved
+rows as static data plus `registerCatalogRows` (Rust `register_catalog_rows`), which registers each row into the reserved
 component's tier of the registry. `registerBuiltins` runs it once per process, and every
 environment registers that one tier. The resolver, the name questions (a name's kind, aggregate
 and window detection) and the operator facts read the tier through a registry, indexed by name and
-symbol. No other code reads the generated arrays, and a unit test enforces it. The Rust and
-TypeScript cores still read their generated tables directly until their ports of step 6a land.
+symbol. No other code reads the generated arrays, and a unit test in each core enforces it.
 
 The same files also carry the planner's trap classification ([functions.md](functions.md) §15):
 each descriptor's `traps` / `preserves_equality` fields, and a `NON_TRAPPING_CASTS` table

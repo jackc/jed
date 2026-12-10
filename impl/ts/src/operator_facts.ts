@@ -1,5 +1,8 @@
 // The built-in operators' commutators and negators (builtin-registration.md §3.3 item 6), read from
-// the catalog (spec/functions/catalog.toml's commutator / negator fields, codegen'd into OPERATORS).
+// the catalog (spec/functions/catalog.toml's commutator / negator fields, registered into the
+// reserved tier). They describe the built-in operators' own evaluation arms, the reserved tier's in
+// every environment, so they are read once from the process-wide built-in registry
+// (builtin-registration.md §2).
 // The comparisons are closed (builtin-registration.md D8), but their facts are data like any other
 // operator's: every place the planner turns `const op col` into `col op' const`, or `NOT (x op c)`
 // into `x op'' c`, reads these tables rather than a hand-written switch. verify.rb holds every
@@ -7,7 +10,7 @@
 // impl/go/operator_facts.go.
 
 import type { BinaryOp } from "./ast.ts";
-import { OPERATORS } from "./operators.ts";
+import { builtinTier } from "./reserved_tier.ts";
 import { binaryOpSymbol } from "./resolve.ts";
 
 // The binary operators with an infix symbol a catalog fact can name (every BinaryOp but and, or
@@ -59,7 +62,7 @@ function builtinOperatorFacts(): OperatorFacts {
   for (const op of SYMBOL_OPS) bySymbol.set(binaryOpSymbol(op), op);
   const commutators = new Map<BinaryOp, BinaryOp>();
   const negators = new Map<BinaryOp, BinaryOp>();
-  for (const d of OPERATORS) {
+  for (const d of builtinTier().operators) {
     if (d.arity !== 2 || d.symbol === undefined || d.symbol === "") continue;
     const op = bySymbol.get(d.symbol);
     if (op === undefined) continue;
@@ -92,11 +95,9 @@ export function negateCompare(op: BinaryOp): BinaryOp {
 
 // operatorSelectivityClass is a catalog operator's estimator selectivity class (estimator.md §4):
 // the selectivity field of its rows under name (verify.rb holds a name to one class); "opaque" when
-// the catalog has no such row.
+// the catalog has no such row. Read from the process-wide built-in registry, as the commutators are.
 export function operatorSelectivityClass(name: string): string {
-  for (const d of OPERATORS) {
-    if (d.name === name) return d.selectivity;
-  }
+  for (const d of builtinTier().namedRows(name)) return d.selectivity;
   return "opaque";
 }
 

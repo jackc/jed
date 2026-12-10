@@ -38,11 +38,10 @@ pub(crate) use crate::error::{EngineError, Result, SqlState};
 pub(crate) use crate::host_type::{HostEntry, HostUse, SigType};
 pub(crate) use crate::interval::{self, Interval, parse_interval};
 pub(crate) use crate::json::{self, JsonNode};
-pub(crate) use crate::operators::{
-    AGGREGATES, ARG_COERCIONS, AggregateDesc, OPERATORS, OperatorDesc, SET_RETURNING, WINDOWS,
-};
+pub(crate) use crate::operators::{ARG_COERCIONS, AggregateDesc, OperatorDesc};
 pub(crate) use crate::pmap::KeyBound;
 pub(crate) use crate::privileges::{Privilege, PrivilegeSet};
+pub(crate) use crate::reserved_tier::{ReservedTier, builtin_tier};
 pub(crate) use crate::spill::SortKey;
 pub(crate) use crate::stack::outline;
 pub(crate) use crate::storage::{Row, TableStore};

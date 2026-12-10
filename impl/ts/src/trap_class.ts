@@ -14,7 +14,8 @@ import {
   estimatorValue,
   resolvedTypeEqual,
 } from "./executor.ts";
-import { NON_TRAPPING_CASTS, OPERATORS } from "./operators.ts";
+import { NON_TRAPPING_CASTS } from "./operators.ts";
+import { builtinTier } from "./reserved_tier.ts";
 import { compileRegex, compileSimilar } from "./regex.ts";
 import type { ScalarType } from "./types.ts";
 import { isInteger } from "./types.ts";
@@ -84,10 +85,11 @@ export function hostTrapClass(f: HostFuncEntry): TrapClass {
   return trapClassOf(f.preservesEquality);
 }
 
-// FUNCTION_TRAPS maps each catalog function name to its (name-level) trap classification.
+// FUNCTION_TRAPS maps each catalog function name to its (name-level) trap classification, read once
+// from the process-wide built-in registry (builtin-registration.md §2).
 const FUNCTION_TRAPS: ReadonlyMap<string, TrapClass> = (() => {
   const m = new Map<string, TrapClass>();
-  for (const op of OPERATORS) {
+  for (const op of builtinTier().operators) {
     if (op.kind !== "function") continue;
     let c: TrapClass = op.traps ? "may" : trapClassOf(op.preservesEquality);
     // verify.rb forbids disagreeing overloads; stay conservative regardless.

@@ -533,8 +533,8 @@ pub(crate) fn natural_common_cols(left_names: &[&str], right: &ScopeRel) -> Vec<
 // === Function registry (spec/design/extensibility.md §5) ============================
 // Resolution for the named scalar functions and the aggregates is DATA-DRIVEN: instead of
 // re-encoding the name set in hand-written `match`es (the old known-name gate + result-type
-// match + name→variant match), it consults the generated catalog descriptor tables
-// (`OPERATORS` rows with kind="function", and `AGGREGATES`) through the lookups below, keyed
+// match + name→variant match), it consults the registry's reserved tier of catalog rows
+// (reserved_tier.rs: the kind="function" rows, and the aggregates) through the lookups below, keyed
 // by (name, arg_families). The per-row KERNEL is still reached by id (`ScalarFunc` / `AggPlan`)
 // and hand-written per core — §5 forbids codegenning the kernels. The only function-specific
 // hand-written datum is `scalar_func_id` (name → kernel id); `registry_covers_catalog` (test)
@@ -588,50 +588,35 @@ pub(crate) fn family_matches(slot: &str, t: &ResolvedType) -> bool {
     slot == "any" || arg_family(t) == Some(slot)
 }
 
-/// Whether `name` (exact, grammar.md §3) is a registered scalar function (catalog kind="function").
-/// This is the data-driven replacement for the old hand-written known-name gate.
-pub(crate) fn is_scalar_func_name(name: &str) -> bool {
-    OPERATORS
-        .iter()
-        .any(|o| o.kind == "function" && o.name == name)
-}
-
-/// Whether `name` (exact, grammar.md §3) is a VARIADIC scalar function (array-functions.md §12) — a
-/// `kind="function"` row with `variadic = true` (`num_nulls`/`num_nonnulls`). Data-driven, so
-/// adding a variadic row to the catalog wires it here without touching this gate.
-pub(crate) fn is_variadic_func_name(name: &str) -> bool {
-    OPERATORS
-        .iter()
-        .any(|o| o.kind == "function" && o.variadic && o.name == name)
-}
-
-/// The matched scalar-function overload row for `name` over the resolved argument types: the
-/// `kind="function"` catalog row whose `arg_families` agree by arity + per-slot family. `None`
-/// ⇒ no overload (42883). `make_interval` resolves on its own named/defaulted path (§11).
-pub(crate) fn lookup_scalar_overload(
-    name: &str,
-    arg_tys: &[ResolvedType],
-) -> Option<&'static OperatorDesc> {
-    OPERATORS.iter().find(|o| {
-        o.kind == "function"
-            && o.name == name
-            && o.arg_families.len() == arg_tys.len()
-            && std::iter::zip(o.arg_families, arg_tys).all(|(slot, t)| family_matches(slot, t))
-    })
-}
-
-/// Select the scalar-function overload for `name` over the resolved argument types, where an
-/// argument of the untyped NULL type (a bare NULL, or a `$N` with no context) is unknown-typed and
-/// adopts a slot's family (functions.md §9.1). `Ok(None)` when no built-in row matches (the caller
-/// tries the host registry, then 42883); 42725 when the overloads cannot decide.
-pub(crate) fn select_scalar_overload(
-    name: &str,
-    arg_tys: &[ResolvedType],
-) -> Result<Option<&'static OperatorDesc>> {
-    if !arg_tys.iter().any(|t| matches!(t, ResolvedType::Null)) {
-        return Ok(lookup_scalar_overload(name, arg_tys));
+impl ReservedTier {
+    /// The matched scalar-function overload row for `name` over the resolved argument types: the
+    /// `kind="function"` catalog row whose `arg_families` agree by arity + per-slot family. `None`
+    /// ⇒ no overload (42883). `make_interval` resolves on its own named/defaulted path (§11).
+    pub(crate) fn lookup_scalar_overload(
+        &self,
+        name: &str,
+        arg_tys: &[ResolvedType],
+    ) -> Option<&'static OperatorDesc> {
+        self.function_rows(name).iter().copied().find(|o| {
+            o.arg_families.len() == arg_tys.len()
+                && std::iter::zip(o.arg_families, arg_tys).all(|(slot, t)| family_matches(slot, t))
+        })
     }
-    select_unknown_overload(name, arg_tys, None)
+
+    /// Select the scalar-function overload for `name` over the resolved argument types, where an
+    /// argument of the untyped NULL type (a bare NULL, or a `$N` with no context) is unknown-typed
+    /// and adopts a slot's family (functions.md §9.1). `Ok(None)` when no built-in row matches (the
+    /// caller tries the host registry, then 42883); 42725 when the overloads cannot decide.
+    pub(crate) fn select_scalar_overload(
+        &self,
+        name: &str,
+        arg_tys: &[ResolvedType],
+    ) -> Result<Option<&'static OperatorDesc>> {
+        if !arg_tys.iter().any(|t| matches!(t, ResolvedType::Null)) {
+            return Ok(self.lookup_scalar_overload(name, arg_tys));
+        }
+        self.select_unknown_overload(name, arg_tys, None)
+    }
 }
 
 /// Whether a bare string literal can be read as a value of a slot's family: the families whose input
@@ -654,36 +639,39 @@ pub(crate) fn literal_adapts(slot: &str) -> bool {
     )
 }
 
-/// The unknown-argument rule of functions.md §9.1. An argument of the untyped NULL type is unknown
-/// and matches any slot; so is a position marked in `literals` (a bare string literal), which
-/// matches only the slots `literal_adapts` admits.
-pub(crate) fn select_unknown_overload(
-    name: &str,
-    arg_tys: &[ResolvedType],
-    literals: Option<&[bool]>,
-) -> Result<Option<&'static OperatorDesc>> {
-    let literal = |i: usize| literals.is_some_and(|l| l[i]);
-    let unknown = |i: usize| matches!(arg_tys[i], ResolvedType::Null) || literal(i);
-    let candidates: Vec<&'static OperatorDesc> = OPERATORS
-        .iter()
-        .filter(|o| {
-            o.kind == "function"
-                && o.name == name
-                && o.arg_families.len() == arg_tys.len()
-                && o.arg_families.iter().enumerate().all(|(i, slot)| {
-                    if literal(i) {
-                        literal_adapts(slot)
-                    } else {
-                        unknown(i) || family_matches(slot, &arg_tys[i])
-                    }
-                })
-        })
-        .collect();
-    if candidates.len() <= 1 {
-        return Ok(candidates.first().copied());
+impl ReservedTier {
+    /// The unknown-argument rule of functions.md §9.1. An argument of the untyped NULL type is
+    /// unknown and matches any slot; so is a position marked in `literals` (a bare string literal),
+    /// which matches only the slots `literal_adapts` admits.
+    pub(crate) fn select_unknown_overload(
+        &self,
+        name: &str,
+        arg_tys: &[ResolvedType],
+        literals: Option<&[bool]>,
+    ) -> Result<Option<&'static OperatorDesc>> {
+        let literal = |i: usize| literals.is_some_and(|l| l[i]);
+        let unknown = |i: usize| matches!(arg_tys[i], ResolvedType::Null) || literal(i);
+        let candidates: Vec<&'static OperatorDesc> = self
+            .function_rows(name)
+            .iter()
+            .copied()
+            .filter(|o| {
+                o.arg_families.len() == arg_tys.len()
+                    && o.arg_families.iter().enumerate().all(|(i, slot)| {
+                        if literal(i) {
+                            literal_adapts(slot)
+                        } else {
+                            unknown(i) || family_matches(slot, &arg_tys[i])
+                        }
+                    })
+            })
+            .collect();
+        if candidates.len() <= 1 {
+            return Ok(candidates.first().copied());
+        }
+        let unknown: Vec<bool> = (0..arg_tys.len()).map(unknown).collect();
+        pick_by_unknown_positions(name, candidates, &unknown).map(Some)
     }
-    let unknown: Vec<bool> = (0..arg_tys.len()).map(unknown).collect();
-    pick_by_unknown_positions(name, candidates, &unknown).map(Some)
 }
 
 /// Step 3 of the unknown-argument rule (functions.md §9.1), over two or more candidate rows: D9's
@@ -948,23 +936,10 @@ pub(crate) fn resolved_to_scalar(t: &ResolvedType) -> Option<ScalarType> {
 
 // === Polymorphic array-function resolution (spec/design/array-functions.md §2) ======
 // The `anyarray`/`anyelement` pseudo-families are NOT real families (arg_family returns None for
-// an array), so the generic `lookup_scalar_overload` cannot match an array function. These helpers
+// an array), so the generic `ReservedTier::lookup_scalar_overload` cannot match an array function. These helpers
 // add the unification: one type variable ELEM, bound from an `anyarray` slot's element type and an
 // `anyelement` slot's type, by structural equality (`ResolvedType: Eq`), and read back into the
 // reserved result codes `anyarray` (= ELEM[]) and `anyelement` (= ELEM).
-
-/// Whether `name` (exact, grammar.md §3) is a polymorphic array function — a `kind="function"`
-/// catalog row whose `arg_families` mention `anyarray`/`anyelement`. Data-driven, so adding an
-/// array-function row to the catalog wires it here without touching this gate.
-pub(crate) fn is_array_func_name(name: &str) -> bool {
-    OPERATORS.iter().any(|o| {
-        o.kind == "function"
-            && o.name == name
-            && o.arg_families
-                .iter()
-                .any(|f| is_array_slot(f) || is_element_slot(f))
-    })
-}
 
 /// Whether a catalog slot is an array pseudo-family — strict `anyarray` or PostgreSQL's widening
 /// `anycompatiblearray` (array-functions.md §2.1).
@@ -1222,9 +1197,8 @@ pub(crate) fn resolve_array_func(
 ) -> Result<(RExpr, ResolvedType)> {
     // Each array-function name is single-overload; find its row by (name, arity). A wrong argument
     // count matches no overload (42883), exactly as a missing scalar overload does.
-    let desc = OPERATORS
-        .iter()
-        .find(|o| o.kind == "function" && o.name == name && o.arity as usize == args.len())
+    let desc = reserved_of(scope)
+        .function_row(name, Some(args.len()))
         .ok_or_else(|| no_func_overload(name))?;
     let firsts = array_func_firsts(scope, args, agg, params)?;
     array_func_pass2(scope, name, desc, args, firsts, agg, params)
@@ -1410,17 +1384,8 @@ fn poly_unknown_elem(
     Ok(Some(elem))
 }
 
-/// Whether `name` (exact, grammar.md §3) is a polymorphic range function — a `kind="function"` catalog
-/// row whose `arg_families` mention `anyrange` (range-functions.md §1). Data-driven, so a new
-/// range-function row wires here without touching this gate.
-pub(crate) fn is_range_func_name(name: &str) -> bool {
-    OPERATORS
-        .iter()
-        .any(|o| o.kind == "function" && o.name == name && o.arg_families.contains(&"anyrange"))
-}
-
 /// The kernel id for range accessor `name` (each is single-arity, so the name selects the kernel).
-/// Total over the catalog's range-function names (`is_range_func_name` gates the call).
+/// Total over the catalog's range-function names (`ReservedTier::is_range_func` gates the call).
 pub(crate) fn range_func_id(name: &str) -> RangeFunc {
     match name {
         "lower" => RangeFunc::Lower,
@@ -1445,9 +1410,8 @@ pub(crate) fn resolve_range_func(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
-    let desc = OPERATORS
-        .iter()
-        .find(|o| o.kind == "function" && o.name == name && o.arity as usize == args.len())
+    let desc = reserved_of(scope)
+        .function_row(name, Some(args.len()))
         .ok_or_else(|| no_func_overload(name))?;
     let slots = desc.arg_families;
 
@@ -1710,39 +1674,26 @@ pub(crate) fn resolve_range_ctor(
     ))
 }
 
-/// Whether a function NAME (already folded / exact, grammar.md §3) names the catalog `surface`
-/// spelling. Catalog surfaces are a fixed vocabulary authored in uppercase (`COUNT`), so the name
-/// matches the surface's lowercase spelling byte-exactly — `count` resolves, a quoted `"COUNT"`
-/// does not (PostgreSQL's rule).
-pub(crate) fn surface_matches(surface: &str, name: &str) -> bool {
-    surface.len() == name.len()
-        && surface
-            .bytes()
-            .zip(name.bytes())
-            .all(|(s, n)| s.to_ascii_lowercase() == n)
-}
+impl ReservedTier {
+    /// Whether aggregate `surface` (lowercase function name) has a `COUNT(*)`-style star overload —
+    /// only COUNT does. The data-driven replacement for the special-cased `_ if star` arm.
+    pub(crate) fn aggregate_has_star(&self, surface: &str) -> bool {
+        self.aggregate_rows(surface).iter().any(|a| a.arg == "star")
+    }
 
-/// Whether aggregate `surface` (lowercase function name) has a `COUNT(*)`-style star overload — only
-/// COUNT does. The data-driven replacement for the special-cased `_ if star` arm.
-pub(crate) fn aggregate_has_star(surface: &str) -> bool {
-    AGGREGATES
-        .iter()
-        .any(|a| surface_matches(a.surface, surface) && a.arg == "star")
-}
-
-/// The matched aggregate overload row for `surface` over a single operand of resolved type `t`:
-/// the `arg="expr"` catalog row whose lone `arg_families` slot matches. `None` ⇒ no overload
-/// (42883, e.g. `SUM(text)`). MIN/MAX/COUNT take "any" (NULL included); SUM/AVG a numeric family.
-pub(crate) fn lookup_aggregate_overload(
-    surface: &str,
-    t: &ResolvedType,
-) -> Option<&'static AggregateDesc> {
-    AGGREGATES.iter().find(|a| {
-        surface_matches(a.surface, surface)
-            && a.arg == "expr"
-            && a.arg_families.len() == 1
-            && family_matches(a.arg_families[0], t)
-    })
+    /// The matched aggregate overload row for `surface` over a single operand of resolved type
+    /// `t`: the `arg="expr"` catalog row whose lone `arg_families` slot matches. `None` ⇒ no
+    /// overload (42883, e.g. `SUM(text)`). MIN/MAX/COUNT take "any" (NULL included); SUM/AVG a
+    /// numeric family.
+    pub(crate) fn lookup_aggregate_overload(
+        &self,
+        surface: &str,
+        t: &ResolvedType,
+    ) -> Option<&'static AggregateDesc> {
+        self.aggregate_rows(surface).iter().copied().find(|a| {
+            a.arg == "expr" && a.arg_families.len() == 1 && family_matches(a.arg_families[0], t)
+        })
+    }
 }
 
 /// Resolve the arguments of a multi-argument aggregate call in `sub` (aggregates are forbidden in
@@ -1779,7 +1730,7 @@ pub(crate) fn resolve_agg_args(
     }
     let literals = bare_string_literals(args);
     let as_resolved_tys = tys.clone();
-    let mut desc = select_aggregate_overload(name, &tys, None)?;
+    let mut desc = select_aggregate_overload(reserved_of(scope), name, &tys, None)?;
     // No overload takes a bpchar argument as written: read each through the implicit bpchar → text
     // cast (string_agg(bpchar, text) — bpchar.md §7) and try again. The arguments themselves are
     // rewritten only once an overload is chosen, so a host aggregate sees them as first resolved.
@@ -1791,10 +1742,10 @@ pub(crate) fn resolve_agg_args(
             }
         }
         bpchar_read = true;
-        desc = select_aggregate_overload(name, &tys, None)?;
+        desc = select_aggregate_overload(reserved_of(scope), name, &tys, None)?;
     }
     if desc.is_none() && literals.is_some() {
-        desc = select_aggregate_overload(name, &tys, literals.as_deref())?;
+        desc = select_aggregate_overload(reserved_of(scope), name, &tys, literals.as_deref())?;
     }
     let Some(desc) = desc else {
         if host_registry(scope).is_aggregate(name) {
@@ -1887,9 +1838,9 @@ pub(crate) fn converted_agg_args(
         }
     }
     let literals = bare_string_literals(args);
-    let mut desc = select_aggregate_overload(name, &ctys, None);
+    let mut desc = select_aggregate_overload(reserved_of(scope), name, &ctys, None);
     if matches!(desc, Ok(None)) && literals.is_some() {
-        desc = select_aggregate_overload(name, &ctys, literals.as_deref());
+        desc = select_aggregate_overload(reserved_of(scope), name, &ctys, literals.as_deref());
     }
     let Ok(Some(desc)) = desc else {
         return Ok(None);
@@ -1935,11 +1886,8 @@ fn aggregate_arg_casts<'r>(
             continue;
         }
         let mut fams: Vec<&str> = Vec::new();
-        for a in AGGREGATES {
-            if surface_matches(a.surface, name)
-                && a.arg == "expr"
-                && a.arg_families.len() == tys.len()
-            {
+        for a in registry.reserved_tier().aggregate_rows(name) {
+            if a.arg == "expr" && a.arg_families.len() == tys.len() {
                 let f = a.arg_families[i];
                 if !polymorphic_family(f) && !fams.contains(&f) {
                     fams.push(f);
@@ -1977,7 +1925,7 @@ pub(crate) fn converted_agg_overload(
     let c = casts[0].expect("the one argument converts");
     let registry = host_registry(scope);
     let ct = c.target_type(registry);
-    match lookup_aggregate_overload(name, &ct) {
+    match reserved_of(scope).lookup_aggregate_overload(name, &ct) {
         Some(desc) => (Some(desc), host_cast_node(registry, c, r), ct),
         None => (None, r, t),
     }
@@ -1994,16 +1942,18 @@ pub(crate) fn is_undefined_function(err: &EngineError) -> bool {
 /// each unknown position text wins, else the family every candidate shares; any other disagreement
 /// is 42725.
 pub(crate) fn select_aggregate_overload(
+    tier: &ReservedTier,
     name: &str,
     tys: &[ResolvedType],
     literals: Option<&[bool]>,
 ) -> Result<Option<&'static AggregateDesc>> {
     let unknown = |i: usize| matches!(tys[i], ResolvedType::Null) || literals.is_some_and(|l| l[i]);
-    let candidates: Vec<&'static AggregateDesc> = AGGREGATES
+    let candidates: Vec<&'static AggregateDesc> = tier
+        .aggregate_rows(name)
         .iter()
+        .copied()
         .filter(|a| {
-            surface_matches(a.surface, name)
-                && a.arg == "expr"
+            a.arg == "expr"
                 && a.arg_families.len() == tys.len()
                 && a.arg_families.iter().enumerate().all(|(j, slot)| {
                     if literals.is_some_and(|l| l[j]) {
@@ -2309,7 +2259,7 @@ pub(crate) fn resolve_aggregate(
     }
     let mut host = None;
     let (plan, operand, result, json_tys) = if star
-        && !aggregate_has_star(name)
+        && !reserved_of(scope).aggregate_has_star(name)
         && !host_registry(scope).aggregate_overloads(name, 0).is_empty()
     {
         // A host aggregate of no arguments, called as name(*) (count(*)'s form).
@@ -2319,7 +2269,7 @@ pub(crate) fn resolve_aggregate(
         (AggPlan::Host, operand, result, Vec::new())
     } else if star {
         // Only COUNT has a star overload (aggregates.md §3); `SUM(*)` etc. is a syntax error.
-        if !aggregate_has_star(name) {
+        if !reserved_of(scope).aggregate_has_star(name) {
             return Err(EngineError::new(
                 SqlState::SyntaxError,
                 "* is only valid as the argument of COUNT",
@@ -2331,7 +2281,7 @@ pub(crate) fn resolve_aggregate(
             ResolvedType::Int(ScalarType::Int64),
             Vec::new(),
         )
-    } else if !is_aggregate_name(name) {
+    } else if !reserved_of(scope).is_aggregate_name(name) {
         // A host aggregate's name alone (extensibility.md §4.2.3). As for a built-in, an argument
         // may not contain a window function (window.md §7).
         if args.iter().any(expr_has_window) {
@@ -2414,7 +2364,7 @@ pub(crate) fn resolve_aggregate(
             ));
         }
         let (mut r, mut t) = resolve(scope, arg, None, &mut sub, params)?;
-        let mut desc = lookup_aggregate_overload(name, &t);
+        let mut desc = reserved_of(scope).lookup_aggregate_overload(name, &t);
         let mut host_err = None;
         if desc.is_none() && host_registry(scope).is_aggregate(name) {
             // No built-in overload: a host aggregate of the built-in name (sum over a host type).
@@ -3755,22 +3705,11 @@ pub(crate) fn no_agg_overload(func: &str) -> EngineError {
     .hinted(error_hint::FUNCTION_NO_MATCH)
 }
 
-/// Whether `name` (exact, grammar.md §3) is a registered aggregate surface (COUNT/SUM/MIN/MAX/AVG).
-/// Data-driven over the catalog (`AGGREGATES`); consulted by the grouping + CHECK-structure walks.
-/// The ordered-set aggregates (`is_ordered_set_aggregate_name`) are aggregates for these purposes
-/// too — they fold a set of rows — but are not catalog rows (their result/arg mold is special,
-/// like `GROUPING()`), so they are OR'd in here rather than carried in `AGGREGATES`.
-pub(crate) fn is_aggregate_name(name: &str) -> bool {
-    AGGREGATES.iter().any(|a| surface_matches(a.surface, name))
-        || object_agg_classify(name).is_some()
-        || is_ordered_set_aggregate_name(name)
-}
-
 /// Whether a call of `name` is an aggregate call in an environment with host registry `hosts`: a
 /// built-in aggregate's name or a host aggregate's (extensibility.md §4.2.3). Every syntactic
 /// aggregate check goes through it; free when no host aggregate is registered.
 pub(crate) fn is_aggregate_call(name: &str, hosts: &crate::extension::ExtensionRegistry) -> bool {
-    is_aggregate_name(name) || hosts.is_aggregate(name)
+    hosts.reserved_tier().is_aggregate_name(name) || hosts.is_aggregate(name)
 }
 
 /// The kind of a function name (builtin-registration.md D10): every registration under a name is
@@ -3802,41 +3741,6 @@ impl FuncKind {
     }
 }
 
-/// The kind of a built-in function name, from the shared data: catalog.toml's `[[window]]`,
-/// `[[aggregate]]` (and the hand-resolved `json[b]_object_agg` family and ordered-set aggregates),
-/// `[[set_returning]]` and `hand_resolved_set_returning` names, and, for the scalar kind, its
-/// function rows, the range constructors and `hand_resolved_functions` (extensibility.md §4.2.3).
-/// `None` when no built-in function has the name.
-pub(crate) fn builtin_func_kind(name: &str) -> Option<FuncKind> {
-    if is_window_only_name(name) {
-        Some(FuncKind::Window)
-    } else if is_ordered_set_aggregate_name(name) {
-        Some(FuncKind::OrderedSet)
-    } else if is_aggregate_name(name) {
-        Some(FuncKind::Aggregate)
-    } else if is_set_returning_name(name) {
-        Some(FuncKind::SetReturning)
-    } else if is_scalar_func_name(name)
-        || is_variadic_func_name(name)
-        || is_range_ctor_name(name)
-        || crate::executor::is_hand_resolved_name(name)
-    {
-        Some(FuncKind::Scalar)
-    } else {
-        None
-    }
-}
-
-/// The set-returning built-ins a scalar call position can name (functions.md §10): catalog.toml's
-/// `[[set_returning]]` names and `hand_resolved_set_returning`. In a generation expression each is
-/// `0A000`, PostgreSQL's rejection.
-pub(crate) fn is_set_returning_name(name: &str) -> bool {
-    SET_RETURNING.iter().any(|d| d.name == name)
-        || crate::operators::HAND_RESOLVED_SET_RETURNING
-            .binary_search(&name)
-            .is_ok()
-}
-
 /// Classify a `json[b]_object_agg[_unique]` name → (is-json, is-unique). `None` otherwise. These
 /// 2-argument aggregates are hand-resolved (the single-operand aggregate catalog can't express a
 /// key/value pair), like `jsonb_set` among the scalar functions. (json-sql-functions.md §4)
@@ -3858,14 +3762,6 @@ pub(crate) fn is_ordered_set_aggregate_name(name: &str) -> bool {
         name.to_string().as_str(),
         "mode" | "percentile_cont" | "percentile_disc"
     )
-}
-
-/// Whether `name` is a registered WINDOW-only function surface (row_number/rank/…). Data-driven
-/// over the catalog (`WINDOWS`). Such a function REQUIRES an `OVER` clause — used without one it is
-/// 42P20 (spec/design/window.md §7). The catalog aggregates double as window functions but are not
-/// in `WINDOWS`, so they are still valid without `OVER`.
-pub(crate) fn is_window_only_name(name: &str) -> bool {
-    WINDOWS.iter().any(|w| surface_matches(w.surface, name))
 }
 
 /// Resolve a window-function call `f(args) OVER (window_definition)` (spec/design/window.md §5.1).
@@ -3896,7 +3792,7 @@ pub(crate) fn resolve_window_call(
     if !host_registry(scope).has_window_function(name) {
         return resolve_window_call_with(scope, name, args, star, wd, filter, agg, params, None);
     }
-    if !is_window_only_name(name) {
+    if !reserved_of(scope).is_window_only_name(name) {
         return resolve_window_call_with(scope, name, args, star, wd, filter, agg, params, host);
     }
     let mark = agg.mark();
@@ -4137,7 +4033,7 @@ fn resolve_window_spec(
         // get the plan + result type; apply_window_stage folds it over the default frame (running
         // with a window ORDER BY, whole-partition without — spec/design/window.md §6).
         let (aggplan, result) = if star
-            && !aggregate_has_star(&lname)
+            && !reserved_of(scope).aggregate_has_star(&lname)
             && !host_registry(scope)
                 .aggregate_overloads(&lname, 0)
                 .is_empty()
@@ -4148,14 +4044,14 @@ fn resolve_window_spec(
             agg_host = Some(call);
             (AggPlan::Host, result)
         } else if star {
-            if !aggregate_has_star(&lname) {
+            if !reserved_of(scope).aggregate_has_star(&lname) {
                 return Err(EngineError::new(
                     SqlState::SyntaxError,
                     "* is only valid as the argument of COUNT",
                 ));
             }
             (AggPlan::CountStar, ResolvedType::Int(ScalarType::Int64))
-        } else if !is_aggregate_name(&lname) {
+        } else if !reserved_of(scope).is_aggregate_name(&lname) {
             // A host aggregate's name alone (extensibility.md §4.2.3): recomputed from the frame's
             // start whenever it moves, as min/max are, unless it has a moving implementation.
             let (operand, result, call) =
@@ -4202,7 +4098,7 @@ fn resolve_window_spec(
             }
         } else {
             let (mut r, mut t) = resolve(scope, expect_arg(args)?, None, sub, params)?;
-            let mut desc = lookup_aggregate_overload(&lname, &t);
+            let mut desc = reserved_of(scope).lookup_aggregate_overload(&lname, &t);
             let mut host_err = None;
             let mut host_found = None;
             if desc.is_none() && host_registry(scope).is_aggregate(&lname) {
@@ -4299,8 +4195,8 @@ fn resolve_window_spec(
             SqlState::UndefinedFunction,
             format!("{lname} is not a window function"),
         );
-        let known =
-            is_scalar_func_name(&lname) || scope.catalog.host_registry().has_function(&lname);
+        let known = reserved_of(scope).is_scalar_func(&lname)
+            || scope.catalog.host_registry().has_function(&lname);
         return Err(if known {
             err.no_hint()
         } else {

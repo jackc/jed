@@ -1947,9 +1947,10 @@ pub(crate) fn resolve_concat(
     let tys = [lt, rt];
     // Only the polymorphic (anyarray-result) rows: `match_poly` ignores a concrete slot, so the
     // bytea row (routed above) must not take part.
-    let overload = OPERATORS
+    let overload = reserved_of(scope)
+        .kind_rows("concat")
         .iter()
-        .filter(|o| o.kind == "concat" && o.result == "anycompatiblearray")
+        .filter(|o| o.result == "anycompatiblearray")
         .find_map(|o| match_poly(o.arg_families, &tys).map(|elem| (o, elem)));
     let (desc, elem) = overload.ok_or_else(no_overload)?;
     let result = poly_result_type(desc.result, &elem)?;

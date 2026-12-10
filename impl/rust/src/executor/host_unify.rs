@@ -598,14 +598,12 @@ pub(crate) fn host_slot_convert(
     if !casts_host_to_builtin(registry) || args.is_empty() || star {
         return None;
     }
-    let rows: Vec<&'static OperatorDesc> = OPERATORS
+    let builtins = registry.reserved_tier();
+    let rows: Vec<&'static OperatorDesc> = builtins
+        .function_rows(name)
         .iter()
-        .filter(|o| {
-            o.kind == "function"
-                && o.name == name
-                && !o.variadic
-                && o.arg_families.len() == args.len()
-        })
+        .copied()
+        .filter(|o| !o.variadic && o.arg_families.len() == args.len())
         .collect();
     if rows.is_empty() {
         return None;
@@ -622,8 +620,8 @@ pub(crate) fn host_slot_convert(
             args: fargs,
             ..
         } = a
-            && is_scalar_func_name(fname)
-            && !is_aggregate_name(fname)
+            && builtins.is_scalar_func(fname)
+            && !builtins.is_aggregate_name(fname)
             && !registry.takes_call(fname, fargs.len())
         {
             continue;

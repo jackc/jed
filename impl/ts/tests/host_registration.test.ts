@@ -4,32 +4,21 @@
 // in the corpus (types/host_consistency_jed.test). Mirrors impl/go/host_registration_test.go.
 
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
   EngineError,
+  Environment,
   EnvironmentBuilder,
   type HostAggregateSpec,
   type HostFunctionSpec,
   type Volatility,
 } from "../src/lib.ts";
-import {
-  isAggregateName,
-  isScalarFuncName,
-  isWindowOnlyName,
-  rexprIsConstant,
-  type RExpr,
-} from "../src/executor.ts";
-import { isSetReturningName } from "../src/generated.ts";
+import { isAggregateName, rexprIsConstant, type RExpr } from "../src/executor.ts";
 import { builtinFuncKind } from "../src/host_aggregate.ts";
 import { hostCallNode } from "../src/host_resolve.ts";
-import {
-  AGGREGATES,
-  HAND_RESOLVED_FUNCTIONS,
-  HAND_RESOLVED_SET_RETURNING,
-  OPERATORS,
-  SET_RETURNING,
-  WINDOWS,
-} from "../src/operators.ts";
+import { builtinTier } from "../src/reserved_tier.ts";
 import type { Value } from "../src/value.ts";
 
 function codeOf(fn: () => unknown): string {
@@ -121,25 +110,54 @@ test("host function name kind", () => {
 // jed's own catalog gives no name two kinds (D10), and every name a built-in data list holds has a
 // kind.
 test("built-in function kinds are disjoint", () => {
+  const t = builtinTier();
   const names = new Set<string>();
-  for (const a of AGGREGATES) names.add(a.surface.toLowerCase());
-  for (const w of WINDOWS) names.add(w.surface.toLowerCase());
-  for (const d of SET_RETURNING) names.add(d.name);
-  for (const o of OPERATORS) if (o.kind === "function") names.add(o.name);
-  for (const n of HAND_RESOLVED_FUNCTIONS) names.add(n);
+  for (const a of t.aggregates) names.add(a.surface.toLowerCase());
+  for (const w of t.windows) names.add(w.surface.toLowerCase());
+  for (const d of t.setReturning) names.add(d.name);
+  for (const o of t.operators) if (o.kind === "function") names.add(o.name);
+  for (const n of t.handResolved) names.add(n);
   for (const n of names) {
     const kinds = [
-      isWindowOnlyName(n),
-      isAggregateName(n),
-      isSetReturningName(n),
-      isScalarFuncName(n),
+      t.isWindowOnlyName(n),
+      isAggregateName(t, n),
+      t.isSetReturningName(n),
+      t.isScalarFunc(n),
     ].filter((is) => is).length;
     assert.ok(kinds <= 1, `built-in name ${n} has ${kinds} kinds`);
-    assert.notEqual(builtinFuncKind(n), "none", `built-in name ${n} has no kind`);
+    assert.notEqual(builtinFuncKind(t, n), "none", `built-in name ${n} has no kind`);
   }
-  for (const n of HAND_RESOLVED_SET_RETURNING) {
-    assert.equal(builtinFuncKind(n), "setReturning", n);
+  for (const n of t.handResolved) {
+    if (t.names.get(n)?.handSet !== true) continue;
+    assert.equal(builtinFuncKind(t, n), "setReturning", n);
   }
+});
+
+// The generated catalog rows are registerCatalogRows's input alone; every other reader asks a
+// registry's reserved tier (builtin-registration.md §7 step 6a).
+test("catalog rows read only through the registry", () => {
+  const dir = join(import.meta.dirname, "..", "src");
+  const rows = [
+    "CATALOG_OPERATOR_ROWS",
+    "CATALOG_AGGREGATE_ROWS",
+    "CATALOG_SET_RETURNING_ROWS",
+    "CATALOG_WINDOW_ROWS",
+  ];
+  for (const f of readdirSync(dir, { recursive: true, encoding: "utf8" })) {
+    if (!f.endsWith(".ts") || f === "operators.ts") continue;
+    const src = readFileSync(join(dir, f), "utf8");
+    for (const name of rows) {
+      assert.ok(
+        !src.includes(name),
+        `${f} reads ${name}; resolution reads the registry's reserved tier`,
+      );
+    }
+  }
+  // Every environment registers the one process-wide tier.
+  assert.equal(new Environment().definitionBase().reservedTier(), builtinTier());
+  const built = new EnvironmentBuilder().registerFunction(fn("f")).build();
+  assert.equal(built.hostFunctions()!.reservedTier(), builtinTier());
+  assert.equal(built.toBuilder().build().hostFunctions()!.reservedTier(), builtinTier());
 });
 
 // The empty component identity is reserved for jed's own registrations, so a host function or

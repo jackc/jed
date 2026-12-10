@@ -60,6 +60,7 @@ import {
 import { isOperatorSymbol, operatorToken } from "./lexer.ts";
 import { prefixSymbol } from "./parser.ts";
 import { OVERLOADABLE_OPERATORS } from "./operators.ts";
+import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
 import { crc32Ieee } from "./format.ts";
 import {
   type ClockSource,
@@ -206,12 +207,16 @@ export class Environment {
   // builtins are jed's own types as the builder registered them (registerBuiltins): process-wide
   // entries, never copied, kept apart from the host types so the built-in-only fast path stays.
   private readonly builtins: readonly HostTypeEntry[];
+  // reserved is the reserved component's function and operator tier the builder registered
+  // (registerBuiltins): the process-wide tier, shared by reference.
+  private readonly reserved: ReservedTier;
 
   // The `contents` parameter is internal (EnvironmentBuilder.build); a host calls `new Environment()`
   // for the empty default.
   constructor(contents?: Contents) {
     const c = contents ?? emptyContents();
     this.builtins = c.hosts.builtins ?? defaultBuiltins();
+    this.reserved = c.hosts.reserved ?? builtinTier();
     this.collationSet = c.collations;
     this.propertyTable = c.property;
     this.zoneSet = c.zones;
@@ -233,6 +238,7 @@ export class Environment {
             c.hosts.operators,
             c.aggregates,
             c.kernels,
+            this.reserved,
           )
         : null;
     this.random = c.random;
@@ -261,6 +267,7 @@ export class Environment {
         types: [...this.builtins, ...(hs?.types ?? [])],
         casts: [...(hs?.casts ?? [])],
         operators: [...(hs?.operators ?? [])],
+        reserved: this.reserved,
       },
       hs?.kernels ?? [],
     );
@@ -275,6 +282,7 @@ export class Environment {
         types: [...(thawed.hosts.builtins ?? []), ...thawed.hosts.types],
         casts: thawed.hosts.casts,
         operators: thawed.hosts.operators,
+        reserved: thawed.hosts.reserved,
       },
       random: this.random,
       clock: this.clock,
@@ -361,7 +369,7 @@ export class Environment {
   // host-function set, or, when none is registered, an empty one made once.
   definitionBase(): HostFunctions {
     if (this.hostFunctionSet !== null) return this.hostFunctionSet;
-    this.emptyHosts ??= new HostFunctions([]);
+    this.emptyHosts ??= new HostFunctions([], [], [], [], [], [], this.reserved);
     return this.emptyHosts;
   }
 }
@@ -379,6 +387,11 @@ export class EnvironmentBuilder {
   // built-in's name.
   constructor(contents?: Contents) {
     this.contents = contents ?? seededContents();
+  }
+
+  // reservedTier is the builder's reserved tier (registerBuiltins), the process-wide one.
+  private reservedTier(): ReservedTier {
+    return this.contents.hosts.reserved ?? builtinTier();
   }
 
   static {
@@ -427,6 +440,7 @@ export class EnvironmentBuilder {
       this.contents.hosts.types,
       spec,
       this.contents.aggregates,
+      this.reservedTier(),
     );
     this.contents.functions = [...this.contents.functions, entry];
     return this;
@@ -447,6 +461,7 @@ export class EnvironmentBuilder {
       this.contents.functions,
       this.contents.hosts.types,
       spec,
+      this.reservedTier(),
     );
     this.contents.aggregates = [...this.contents.aggregates, entry];
     return this;

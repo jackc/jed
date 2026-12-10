@@ -4,7 +4,7 @@
 
 use jed::costs::COSTS;
 use jed::error::SqlState;
-use jed::operators::{AGGREGATES, OPERATORS, SET_RETURNING};
+use jed::reserved_tier::builtin_tier;
 use jed::sqlstate::ERRORS;
 use jed::types::ScalarType;
 use std::path::Path;
@@ -265,7 +265,8 @@ fn operators_match_spec() {
     // table into the crate, so a malformed generation fails the build.
     let v: toml::Value = toml::from_str(&spec("functions/catalog.toml")).unwrap();
     let ops = v["operator"].as_array().expect("[[operator]] array");
-    assert_eq!(ops.len(), OPERATORS.len(), "operator count");
+    let operators = &builtin_tier().operators;
+    assert_eq!(ops.len(), operators.len(), "operator count");
 
     for row in ops {
         let name = row["name"].as_str().unwrap();
@@ -278,7 +279,7 @@ fn operators_match_spec() {
         // Operators are overloaded across operand families (one row per (name,
         // arg_families) — e.g. `eq` for integer and for text), so match on the full
         // signature, not the name alone.
-        let desc = OPERATORS
+        let desc = operators
             .iter()
             .find(|d| d.name == name && d.arg_families == fams.as_slice())
             .unwrap_or_else(|| panic!("generated table missing operator {name} {fams:?}"));
@@ -356,7 +357,8 @@ fn aggregates_match_spec() {
     // are overloaded across operand families (one row per (name, arg_families)), like operators.
     let v: toml::Value = toml::from_str(&spec("functions/catalog.toml")).unwrap();
     let aggs = v["aggregate"].as_array().expect("[[aggregate]] array");
-    assert_eq!(aggs.len(), AGGREGATES.len(), "aggregate count");
+    let aggregates = &builtin_tier().aggregates;
+    assert_eq!(aggs.len(), aggregates.len(), "aggregate count");
 
     for row in aggs {
         let name = row["name"].as_str().unwrap();
@@ -365,7 +367,7 @@ fn aggregates_match_spec() {
             .and_then(|f| f.as_array())
             .map(|a| a.iter().map(|x| x.as_str().unwrap()).collect())
             .unwrap_or_default();
-        let desc = AGGREGATES
+        let desc = aggregates
             .iter()
             .find(|d| d.name == name && d.arg_families == fams.as_slice())
             .unwrap_or_else(|| panic!("generated table missing aggregate {name} {fams:?}"));
@@ -403,7 +405,8 @@ fn set_returning_match_spec() {
     let srfs = v["set_returning"]
         .as_array()
         .expect("[[set_returning]] array");
-    assert_eq!(srfs.len(), SET_RETURNING.len(), "set_returning count");
+    let set_returning = &builtin_tier().set_returning;
+    assert_eq!(srfs.len(), set_returning.len(), "set_returning count");
 
     for row in srfs {
         let name = row["name"].as_str().unwrap();
@@ -415,7 +418,7 @@ fn set_returning_match_spec() {
             .map(|x| x.as_str().unwrap())
             .collect();
         // Overloaded across arity and argument family (the integer and numeric generate_series).
-        let desc = SET_RETURNING
+        let desc = set_returning
             .iter()
             .find(|d| d.name == name && d.arity == arity && d.arg_families == row_fams.as_slice())
             .unwrap_or_else(|| {

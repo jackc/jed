@@ -1698,7 +1698,8 @@ mod registry_tests {
     // silently at some query's resolve.
     #[test]
     pub(crate) fn registry_covers_catalog() {
-        for o in OPERATORS.iter().filter(|o| o.kind == "function") {
+        let tier = builtin_tier();
+        for o in tier.operators.iter().filter(|o| o.kind == "function") {
             if matches!(o.name, "enum_first" | "enum_last" | "enum_range") {
                 // An enum support function (enum.md §6): no scalar kernel id — the kernel is the
                 // `RExpr::EnumFunc` eval, reached from `resolve_enum_func`.
@@ -1731,7 +1732,7 @@ mod registry_tests {
                 assert_eq!(o.result, "text[]", "string_to_array result code");
                 continue;
             }
-            if is_array_func_name(o.name) {
+            if tier.is_array_func(o.name) {
                 // A polymorphic array function (array-functions.md §2): its kernel id comes from
                 // `array_func_id` and its result is a reserved poly code or a scalar id.
                 let _ = array_func_id(o.name);
@@ -1751,7 +1752,7 @@ mod registry_tests {
                 );
                 continue;
             }
-            if is_range_func_name(o.name) {
+            if tier.is_range_func(o.name) {
                 // range_merge is the SET range function (range-functions.md §4): result `anyrange`,
                 // and NO scalar accessor kernel (the resolver emits a RangeSetOp node, evaluated by
                 // `eval_range_set_op`), so it skips `range_func_id` and the accessor result check.
@@ -1781,7 +1782,7 @@ mod registry_tests {
                 );
                 continue;
             }
-            if is_variadic_func_name(o.name) {
+            if tier.is_variadic_func(o.name) {
                 // A VARIADIC function (array-functions.md §12): the count functions (num_nulls/
                 // num_nonnulls) reach their kernel via `variadic_func_id`; the json builders
                 // (json[b]_build_array/_object) reach theirs via `json_build_classify`. Either way
@@ -1833,7 +1834,7 @@ mod registry_tests {
                 o.result
             );
         }
-        for a in AGGREGATES.iter() {
+        for a in tier.aggregates.iter() {
             assert!(
                 matches!(
                     a.result,
@@ -1857,7 +1858,11 @@ mod registry_tests {
             // `lookup_aggregate_overload` over a representative operand of its declared family.
             let lname = a.surface.to_ascii_lowercase();
             if a.arg == "star" {
-                assert!(aggregate_has_star(&lname), "{} star overload", a.surface);
+                assert!(
+                    tier.aggregate_has_star(&lname),
+                    "{} star overload",
+                    a.surface
+                );
             } else {
                 let probe_of = |fam: &str| match fam {
                     "integer" => ResolvedType::Int(ScalarType::Int32),
@@ -1874,9 +1879,11 @@ mod registry_tests {
                     // A multi-argument aggregate (aggregates.md §23) resolves through the selector.
                     let tys: Vec<ResolvedType> =
                         a.arg_families.iter().map(|f| probe_of(f)).collect();
-                    select_aggregate_overload(&lname, &tys, None).ok().flatten()
+                    select_aggregate_overload(tier, &lname, &tys, None)
+                        .ok()
+                        .flatten()
                 } else {
-                    lookup_aggregate_overload(&lname, &probe)
+                    tier.lookup_aggregate_overload(&lname, &probe)
                 }
                 .expect("expr overload resolves for its declared family");
                 // And its plan/result selection is total (panics via unreachable! otherwise).
@@ -1887,12 +1894,12 @@ mod registry_tests {
 
     /// The evaluator's per-operator cost base (functions.md §8): `operator_cost` returns each
     /// operator's catalog `cost` if authored, else the uniform `operator_eval`. Cross-checking
-    /// against the generated `OPERATORS` table proves the lookup is data-driven — authoring a
+    /// against the reserved tier's operator rows proves the lookup is data-driven — authoring a
     /// `cost` in catalog.toml is automatically honored, with no evaluator change. (The corpus
     /// cannot observe this while every weight is the uniform default — CLAUDE.md §10.)
     #[test]
     pub(crate) fn operator_cost_reflects_catalog() {
-        for o in OPERATORS {
+        for o in &builtin_tier().operators {
             let want = if o.cost == 0 {
                 COSTS.operator_eval
             } else {
@@ -1931,7 +1938,7 @@ mod registry_tests {
         ];
         for name in names {
             assert!(
-                OPERATORS.iter().any(|o| o.name == name),
+                !builtin_tier().named_rows(name).is_empty(),
                 "wired operator name {name:?} is not in the catalog"
             );
         }

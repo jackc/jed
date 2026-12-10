@@ -9039,7 +9039,8 @@ mod discard_safe_tests {
             ("setval", "setval('seq', 5)"),
             ("lastval", "lastval()"),
         ];
-        let volatile: BTreeSet<&str> = crate::operators::OPERATORS
+        let volatile: BTreeSet<&str> = crate::reserved_tier::builtin_tier()
+            .operators
             .iter()
             .filter(|d| d.volatility == "volatile")
             .map(|d| d.name)

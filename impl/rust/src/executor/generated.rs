@@ -51,7 +51,7 @@ pub(crate) fn reject_generated_structure(
                 "aggregate functions are not allowed in column generation expressions",
             ));
         }
-        if is_set_returning_name(name) {
+        if hosts.reserved_tier().is_set_returning_name(name) {
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
                 "set-returning functions are not allowed in column generation expressions",

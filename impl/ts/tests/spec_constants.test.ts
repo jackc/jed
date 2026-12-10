@@ -19,7 +19,7 @@ import {
   widthBytes,
 } from "../src/types.ts";
 import { MAX_INT_DIGITS, MAX_PRECISION, MAX_SCALE } from "../src/decimal.ts";
-import { AGGREGATES, OPERATORS, SET_RETURNING } from "../src/operators.ts";
+import { builtinTier } from "../src/reserved_tier.ts";
 import { rangeByName } from "../src/range.ts";
 import { COSTS } from "../src/costs.ts";
 import { classBodyWidth, classKeyWidth, isClass, scalarLayout } from "../src/layout.ts";
@@ -132,13 +132,13 @@ test("operators match spec/functions/catalog.toml", () => {
   // The generated operator descriptor table (codegen middle path, CLAUDE.md §5) must
   // match the canonical catalog field-for-field.
   const rows = readTomlTables(specPath("functions/catalog.toml"), "operator");
-  assert.equal(rows.length, OPERATORS.length, "operator count");
+  assert.equal(rows.length, builtinTier().operators.length, "operator count");
   // Operators are overloaded across operand families (one row per (name, arg_families) —
   // e.g. `eq` for integer and for text), so match on the full signature, not the name.
   for (const row of rows) {
     const name = row.str("name");
     const fams = row.strs("arg_families");
-    const desc = OPERATORS.find(
+    const desc = builtinTier().operators.find(
       (d) => d.name === name && [...d.argFamilies].join(",") === fams.join(","),
     );
     assert.notEqual(desc, undefined, `generated table missing operator ${name} ${fams.join(",")}`);
@@ -171,11 +171,11 @@ test("aggregates match spec/functions/catalog.toml", () => {
   // rows field-for-field (codegen middle path, CLAUDE.md §5). Aggregates are overloaded across
   // operand families (one row per (name, arg_families)), like operators.
   const rows = readTomlTables(specPath("functions/catalog.toml"), "aggregate");
-  assert.equal(rows.length, AGGREGATES.length, "aggregate count");
+  assert.equal(rows.length, builtinTier().aggregates.length, "aggregate count");
   for (const row of rows) {
     const name = row.str("name");
     const fams = row.strs("arg_families");
-    const desc = AGGREGATES.find(
+    const desc = builtinTier().aggregates.find(
       (d) => d.name === name && [...d.argFamilies].join(",") === fams.join(","),
     );
     assert.notEqual(desc, undefined, `generated table missing aggregate ${name} ${fams.join(",")}`);
@@ -194,13 +194,13 @@ test("set-returning functions match spec/functions/catalog.toml", () => {
   // [[set_returning]] rows field-for-field (codegen middle path, CLAUDE.md §5). SRFs are
   // overloaded across ARITY and argument family (one row per (name, arity, arg_families)) — functions.md §10.
   const rows = readTomlTables(specPath("functions/catalog.toml"), "set_returning");
-  assert.equal(rows.length, SET_RETURNING.length, "set_returning count");
+  assert.equal(rows.length, builtinTier().setReturning.length, "set_returning count");
   for (const row of rows) {
     const name = row.str("name");
     const arity = Number(row.big("arity"));
     const fams = row.strs("arg_families").join(",");
     // Overloaded across arity and argument family (the integer and numeric generate_series).
-    const desc = SET_RETURNING.find(
+    const desc = builtinTier().setReturning.find(
       (d) => d.name === name && d.arity === arity && d.argFamilies.join(",") === fams,
     );
     assert.notEqual(
@@ -311,7 +311,7 @@ test("function registry covers the catalog (extensibility.md §5)", () => {
   // A scalar function's result code is "promoted" or a literal scalar-type id; a polymorphic array
   // function's (array-functions.md §2) is the reserved "anyarray"/"anyelement", a concrete array
   // `<scalar>[]` (array_positions → "i32[]", §8), or a scalar id.
-  for (const o of OPERATORS) {
+  for (const o of builtinTier().operators) {
     if (o.kind !== "function") continue;
     // A range CONSTRUCTOR (range-functions.md §2): no scalar kernel id — the kernel is evalRangeCtor,
     // reached from the resolver. Its result is a concrete range id (e.g. "i32range").
@@ -367,7 +367,7 @@ test("function registry covers the catalog (extensibility.md §5)", () => {
     // The float statistical aggregates (aggregates.md §23).
     "f64",
   ]);
-  for (const a of AGGREGATES) {
+  for (const a of builtinTier().aggregates) {
     assert.ok(
       AGG_RESULT_CODES.has(a.result),
       `aggregate ${a.name} has unhandled result code ${a.result}`,

@@ -50,6 +50,7 @@ import type { Decimal } from "./decimal.ts";
 import type { Interval } from "./interval.ts";
 import type { Typmod } from "./resolve.ts";
 import type { JsonNode } from "./json.ts";
+import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
 
 // HostTypeInput parses a host type's text form into its canonical body; it throws to fail. A thrown
 // EngineError is raised as is; anything else is SQLSTATE 22P02 (invalid input syntax for type NAME).
@@ -941,15 +942,28 @@ export const JSONPATH_HOST: HostTypeEntry = builtinEntry("jsonpath");
 // registerBuiltins registers jed's own scalar types through the host-type registration path, as a
 // host registers its own (builtin-registration.md §2, §3.6, D6): the role types first, then every
 // other built-in type, each group in scalars.toml order, under the reserved empty component, which
-// only this routine may register under (§3.6 item 3). The EnvironmentBuilder constructor calls it
-// before the host's first call, so a host type reusing a built-in's name is 42710 like any duplicate
-// (D6).
+// only this routine may register under (§3.6 item 3), and then the catalog's functions, operators
+// and aggregates as the reserved component's tier (§7 step 6a). The EnvironmentBuilder constructor
+// calls it before the host's first call, so a host type reusing a built-in's name is 42710 like any
+// duplicate (D6), and the built-in names' kinds are fixed before a host registers one (D10).
 export function registerBuiltins(reg: HostRegistration): void {
   for (const role of [true, false]) {
     for (const b of BUILTIN_TYPES) {
       if (b.row.role === role) addHostType(reg, b.spec, b);
     }
   }
+  // Then jed's functions, operators and aggregates: the catalog rows, as the reserved component's
+  // tier (builtin-registration.md §7 step 6a), built once per process.
+  registerReservedTier(reg, builtinTier());
+}
+
+// registerReservedTier registers the reserved component's function and operator tier (only by
+// registerBuiltins, and once).
+function registerReservedTier(reg: HostRegistration, t: ReservedTier): void {
+  if (reg.reserved !== undefined) {
+    throw new Error("BUG: the reserved tier is registered once, by registerBuiltins");
+  }
+  reg.reserved = t;
 }
 
 // preloadedOfScalar is the preloaded type the catalog family of scalar s names (UUID_HOST for
@@ -1659,6 +1673,9 @@ export type HostRegistration = {
   builtins?: readonly HostTypeEntry[];
   casts: HostCastEntry[];
   operators: HostOperatorEntry[];
+  // reserved is the reserved component's function and operator tier (reserved_tier.ts), which
+  // registerBuiltins registers: the process-wide tier, shared by reference, never copied.
+  reserved?: ReservedTier;
 };
 
 // builtinOperatorAcceptsHook runs the built-in resolution of a binary symbol over two typed NULLs of
@@ -2460,6 +2477,7 @@ export function copyRegistration(
   return {
     types,
     builtins,
+    reserved: reg.reserved,
     casts: reg.casts.map((c) => ({
       ...c,
       source: remapSig(c.source, remap),

@@ -68,11 +68,11 @@ impl Engine {
                 ptypes,
             )
         };
-        if reg.has_set_function(name) && !is_set_returning_name(name) {
+        if reg.has_set_function(name) && !reg.reserved_tier().is_set_returning_name(name) {
             return host_set(ptypes);
         }
         // A host window function is called only with OVER (PostgreSQL's 42809 in FROM too).
-        if reg.has_window_function(name) && !is_set_returning_name(name) {
+        if reg.has_window_function(name) && !reg.reserved_tier().is_set_returning_name(name) {
             return Err(window_requires_over(name));
         }
         let arg_scope = arg_scope();
@@ -85,7 +85,7 @@ impl Engine {
             &arg_scope,
             OperandStepForm::Call(name.to_string()),
             &operands,
-            &set_returning_families(name),
+            &set_returning_families(reg.reserved_tier(), name),
             &|ops, _, params| {
                 let r = self.resolve_srf_as_written(
                     name,
@@ -238,7 +238,7 @@ impl Engine {
                 if lname.ends_with("_tz") {
                     ptypes.nonimmutable = true;
                 }
-                let table = srf_table(&lname, alias, Type::Scalar(ScalarType::Jsonb));
+                let table = self.srf_table(&lname, alias, Type::Scalar(ScalarType::Jsonb));
                 return Ok((table, rargs, SrfKind::JsonbPathQuery));
             }
             // json[b]_populate_record(set) (R2, json-table.md §2): like json[b]_to_record(set) but the
@@ -322,7 +322,7 @@ impl Engine {
         } else {
             (SrfKind::RegexpSplitToTable, Type::Scalar(ScalarType::Text))
         };
-        let mut table = srf_table(name, alias, col_ty);
+        let mut table = self.srf_table(name, alias, col_ty);
         let d = combine_derivs(arg_scope, args)?;
         set_synthetic_collation(&mut table.columns[0], &d);
         Ok((table, vec![call], kind))
@@ -367,7 +367,7 @@ impl Engine {
         if !ok {
             return Err(no_func_overload(name));
         }
-        let table = srf_table(name, alias, col_ty);
+        let table = self.srf_table(name, alias, col_ty);
         Ok((table, vec![rarg], kind))
     }
 
@@ -974,7 +974,7 @@ impl Engine {
         } else {
             result.unwrap_or(ScalarType::Int64)
         };
-        let table = srf_table("generate_series", alias, Type::Scalar(result));
+        let table = self.srf_table("generate_series", alias, Type::Scalar(result));
         Ok((table, rargs, SrfKind::GenerateSeries))
     }
 
@@ -1036,7 +1036,7 @@ impl Engine {
             ResolvedType::Null => return Err(indeterminate_poly()),
             _ => return Err(no_func_overload("unnest")),
         };
-        let mut table = srf_table("unnest", alias, elem_ty);
+        let mut table = self.srf_table("unnest", alias, elem_ty);
         // The column carries the array's collation as an implicit one, like a derived-table column
         // (spec/design/collation.md §1 "A text[] carries its elements' collation").
         if t.collatable() {

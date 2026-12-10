@@ -236,7 +236,6 @@ import {
   exprNamesType,
   UDT_DETAIL,
   insertTargetedError,
-  isSetReturningName,
   rejectGeneratedStructure,
 } from "./generated.ts";
 import type { ManifestEntry } from "./commit_manifest.ts";
@@ -545,8 +544,9 @@ import {
   hostRegistryOf,
   noteHostCall,
   GENERIC_FUNC_CALL,
-  isHandResolvedName,
   polymorphicFamily,
+  reservedOf,
+  reservedTierOf,
   resolveFuncCallWithHosts,
   resolveHandRoutedCall,
   resolveHostFunctionCall,
@@ -876,15 +876,12 @@ import {
   intervalSpan,
 } from "./interval.ts";
 import {
-  AGGREGATES,
   ARG_COERCIONS,
   type AggregateDesc,
-  OPERATORS,
   type OperatorDesc,
   OVERLOADABLE_OPERATORS,
-  SET_RETURNING,
-  WINDOWS,
 } from "./operators.ts";
+import type { ReservedTier } from "./reserved_tier.ts";
 import {
   type Value,
   copyParamValue,
@@ -14249,7 +14246,7 @@ export class Engine {
     } else if (cf.window) {
       want = "window";
     }
-    const kind = builtinFuncKind(cf.name);
+    const kind = builtinFuncKind(reservedTierOf(base), cf.name);
     if (kind !== "none" && kind !== want) {
       throw engineError(
         "duplicate_function",
@@ -14802,7 +14799,10 @@ export class Engine {
     const d = this.resolveFuncRef(af.func);
     checkReservedName("function", af.newName);
     const want = funcDefKind(d);
-    const kind = builtinFuncKind(af.newName);
+    const kind = builtinFuncKind(
+      reservedTierOf(this.session.environment.hostFunctions()),
+      af.newName,
+    );
     if (kind !== "none" && kind !== want) {
       throw engineError(
         "duplicate_function",
@@ -15166,14 +15166,14 @@ export class Engine {
     // aggregate of the other kind (an ordered-set one beside a plain one, or the reverse —
     // PostgreSQL lets both overload a name).
     const want: FuncKind = ca.orderedSet ? "orderedSet" : "aggregate";
-    const kind = builtinFuncKind(ca.name);
+    const reg = this.hostRegistry();
+    const kind = builtinFuncKind(reservedTierOf(reg), ca.name);
     if (kind !== "none" && kind !== want) {
       throw engineError(
         "duplicate_function",
         `aggregate ${ca.name}: a built-in ${describeFuncKind(kind)} has this name`,
       );
     }
-    const reg = this.hostRegistry();
     if (reg !== null && reg.entries().some((f) => f.name === ca.name)) {
       throw engineError("duplicate_function", `aggregate ${ca.name}: a function has this name`);
     }
@@ -15516,7 +15516,7 @@ export class Engine {
             "dependent_objects_still_exist",
             `cannot drop function ${r.name}(${types.join(", ")}) because it is required by the database system`,
           );
-        if (isAggregateName(r.name)) throw required();
+        if (isAggregateName(reservedTierOf(base), r.name)) throw required();
         for (const a of base?.aggregates ?? []) {
           if (dts !== null && a.name === r.name && resolvedTypesEqual(a.argResolved(), defRTs(dts))) {
             throw required();
@@ -28583,9 +28583,10 @@ export class Engine {
       return this.resolveHostSRF(name, args, argNames, alias, columnDefs, argScope, ptypes);
     };
     const hasSet = reg?.hasSetFunction(name) ?? false;
-    if (hasSet && !isSetReturningName(name)) return hostSet();
+    const builtins = reservedTierOf(reg);
+    if (hasSet && !builtins.isSetReturningName(name)) return hostSet();
     // A host window function is called only with OVER (PostgreSQL's 42809 in FROM too).
-    if ((reg?.hasWindowFunction(name) ?? false) && !isSetReturningName(name)) {
+    if ((reg?.hasWindowFunction(name) ?? false) && !builtins.isSetReturningName(name)) {
       throw windowRequiresOver(name);
     }
     // A host argument converts by a retry once the resolution as written declines it, into the
@@ -28599,7 +28600,7 @@ export class Engine {
         probe,
         null,
         args,
-        setReturningFamilies(name),
+        setReturningFamilies(builtins, name),
         (ops) =>
           this.resolveSRFAsWritten(
             name,
@@ -28678,7 +28679,12 @@ export class Engine {
     switch (set.form) {
       case "of": {
         if (columnDefs !== null) throw notRecord();
-        table = srfTable(name, alias, typeFromResolved(r.type));
+        table = srfTable(
+          reservedTierOf(this.hostRegistry()),
+          name,
+          alias,
+          typeFromResolved(r.type),
+        );
         // The column carries the call's input collation as an implicit one, as a built-in
         // set-returning function's does (collation.md §1).
         if (rtCollatable(r.type)) {
@@ -28695,7 +28701,7 @@ export class Engine {
         if (sc.length === 1) {
           // PostgreSQL's one-column TABLE: an OUT parameter's name, kept under an alias, and a
           // scalar function's relation (its label is a whole-row reference to the column).
-          table = srfTable(name, null, sc[0]![1]);
+          table = srfTable(reservedTierOf(this.hostRegistry()), name, null, sc[0]![1]);
           table.columns[0]!.name = sc[0]![0];
         } else {
           table = srfTableCols(name, alias, sc);
@@ -28843,7 +28849,7 @@ export class Engine {
       const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
       const rargs = resolveJsonpathArgs(argScope, lname, args, argNames, forbidden, ptypes);
       if (lname.endsWith("_tz")) ptypes.nonimmutable = true;
-      const table = srfTable(lname, alias, scalarT("jsonb"));
+      const table = srfTable(reservedTierOf(this.hostRegistry()), lname, alias, scalarT("jsonb"));
       return { table, srf: { kind: "jsonb_path_query", args: rargs } };
     }
     // json/jsonb single-column SRFs (B2, json-sql-functions.md §3). The json `array_elements`
@@ -28940,7 +28946,7 @@ export class Engine {
     const ok =
       type.kind === "null" || (jsonb && type.kind === "jsonb") || (!jsonb && type.kind === "json");
     if (!ok) throw noFuncOverload(name);
-    const table = srfTable(name, alias, colTy);
+    const table = srfTable(reservedTierOf(this.hostRegistry()), name, alias, colTy);
     return { table, srf: { kind, args: [node] } };
   }
 
@@ -29369,7 +29375,12 @@ export class Engine {
       rargs.push(node);
     }
     const colTy: ScalarType = numeric ? "decimal" : (result ?? "i64");
-    const table = srfTable("generate_series", alias, scalarT(colTy));
+    const table = srfTable(
+      reservedTierOf(this.hostRegistry()),
+      "generate_series",
+      alias,
+      scalarT(colTy),
+    );
     return { table, srf: { kind: "generate_series", args: rargs } };
   }
 
@@ -29423,7 +29434,7 @@ export class Engine {
         );
       }
       const elemTy = typeFromResolved(type.elem);
-      const table = srfTable("unnest", alias, elemTy);
+      const table = srfTable(reservedTierOf(this.hostRegistry()), "unnest", alias, elemTy);
       // The column carries the array's collation as an implicit one, like a derived-table column
       // (spec/design/collation.md §1 "A text[] carries its elements' collation").
       if (rtCollatable(type)) {
@@ -29540,7 +29551,7 @@ export class Engine {
     const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
     const { node } = resolveRegexFunc(argScope, { name, args, star: false }, forbidden, ptypes);
     const colTy = name === "regexp_matches" ? arrayT(scalarT("text")) : scalarT("text");
-    const table = srfTable(name, alias, colTy);
+    const table = srfTable(reservedTierOf(this.hostRegistry()), name, alias, colTy);
     setSyntheticCollation(table.columns[0]!, combineDerivs(argScope, args));
     return { table, srf: { kind: name, args: [node] } };
   }
@@ -49459,12 +49470,17 @@ export type JtCol =
 // NAME is srfColumnName's, and its TYPE is colTy (the promoted integer for generate_series, the
 // bound element type for unnest). The relation is marked as a scalar function's, so its label also
 // works as a whole-row reference to its column (Scope.resolveBare).
-export function srfTable(funcName: string, alias: string | null, colTy: Type): Table {
+export function srfTable(
+  t: ReservedTier,
+  funcName: string,
+  alias: string | null,
+  colTy: Type,
+): Table {
   return {
     name: funcName,
     columns: [
       {
-        name: srfColumnName(funcName, alias),
+        name: srfColumnName(t, funcName, alias),
         type: colTy,
         decimal: null,
         varcharLen: null,
@@ -49491,8 +49507,8 @@ export function srfTable(funcName: string, alias: string | null, colTy: Type): T
 // function with a named OUT parameter (jsonb_array_elements → value) is named by it even under a
 // table alias; any other is named by the table alias when one is given, else by the function name.
 // A column-alias list renames the result afterwards (applySrfColumnAliases).
-function srfColumnName(funcName: string, alias: string | null): string {
-  const d = SET_RETURNING.find((desc) => desc.name === funcName);
+function srfColumnName(t: ReservedTier, funcName: string, alias: string | null): string {
+  const d = t.setReturningRows(funcName)[0];
   if (d !== undefined && d.columnSource === "out_param") return d.column;
   return alias ?? funcName;
 }
@@ -52729,18 +52745,18 @@ export function windowsHaveAggregate(
 // registry hosts: a built-in aggregate's name or a host aggregate's (extensibility.md §4.2.3).
 // Every syntactic aggregate check goes through it.
 export function isAggregateCall(name: string, hosts: HostFunctions | null): boolean {
-  return isAggregateName(name) || (hosts !== null && hosts.isAggregate(name));
+  return (
+    isAggregateName(reservedTierOf(hosts), name) || (hosts !== null && hosts.isAggregate(name))
+  );
 }
 
-// isAggregateName reports whether name (exact) is a catalog aggregate, one of the
-// hand-resolved json[b]_object_agg[_unique] aggregates (no catalog row, B4), or an ordered-set
-// aggregate (mode/percentile_*, §13 — also not catalog rows, their result/arg mold is special).
-export function isAggregateName(name: string): boolean {
-  const lname = name;
+// isAggregateName reports whether name (exact) is a built-in aggregate of reserved tier t: a
+// catalog aggregate's surface, a hand-resolved object aggregate (json[b]_object_agg[_unique], no
+// catalog row, B4) or an ordered-set aggregate (mode/percentile_*, §13 — also not catalog rows,
+// their result/arg mold is special), which fold a set of rows too.
+export function isAggregateName(t: ReservedTier, name: string): boolean {
   return (
-    AGGREGATES.some((a) => a.surface.toLowerCase() === lname) ||
-    objectAggClassify(name) !== null ||
-    isOrderedSetAggregateName(name)
+    t.hasAggregateRows(name) || objectAggClassify(name) !== null || isOrderedSetAggregateName(name)
   );
 }
 
@@ -53801,7 +53817,7 @@ export function resolveAggregate(
   let host: HostAggEntry | undefined;
   if (
     e.star &&
-    !aggregateHasStar(name) &&
+    !aggregateHasStar(reservedOf(scope), name) &&
     (hostRegistryOf(scope)?.aggregateOverloads(name, 0).length ?? 0) > 0
   ) {
     // A host aggregate of no arguments, called as name(*) (count(*)'s form).
@@ -53820,12 +53836,12 @@ export function resolveAggregate(
     host = h.entry;
   } else if (e.star) {
     // Only COUNT has a star overload (aggregates.md §3); SUM(*) etc. is a syntax error.
-    if (!aggregateHasStar(name))
+    if (!aggregateHasStar(reservedOf(scope), name))
       throw engineError("syntax_error", "* is only valid as the argument of COUNT");
     plan = "countStar";
     operand = null;
     result = { kind: "int", ty: "i64" };
-  } else if (!isAggregateName(name)) {
+  } else if (!isAggregateName(reservedOf(scope), name)) {
     // A host aggregate's name alone (extensibility.md §4.2.3). As for a built-in, an argument may
     // not contain a window function (window.md §7).
     for (const a of e.args) {
@@ -53890,7 +53906,7 @@ export function resolveAggregate(
     }
     let r = resolve(scope, e.args[0], null, sub, params);
     operand = r.node;
-    let desc = lookupAggregateOverload(name, r.type);
+    let desc = lookupAggregateOverload(reservedOf(scope), name, r.type);
     let h: ReturnType<typeof resolveHostAggregateCall> | null = null;
     let hostErr: unknown = null;
     if (!desc && hostRegistryOf(scope)?.isAggregate(name) === true) {
@@ -54788,15 +54804,6 @@ export function ambiguousFuncOverload(fn: string): EngineError {
   ).hinted(FUNCTION_AMBIGUOUS);
 }
 
-// isWindowOnlyName reports whether name is a registered WINDOW-only function surface
-// (row_number/rank/…). Data-driven over the catalog (WINDOWS). Such a function REQUIRES an OVER
-// clause — used without one it is 42809 (spec/design/window.md §7). The catalog aggregates double
-// as window functions but are not in WINDOWS, so they are still valid without OVER.
-export function isWindowOnlyName(name: string): boolean {
-  const lname = name;
-  return WINDOWS.some((w) => w.surface.toLowerCase() === lname);
-}
-
 // resolveWindowCall resolves a window-function call `f(args) OVER (window_definition)`
 // (spec/design/window.md §5.1). Valid only in a window query's projection (ag.window set);
 // anywhere else (WHERE / JOIN ON / HAVING / an aggregate query) it is 42P20. The call collects
@@ -54815,7 +54822,9 @@ export function resolveWindowCall(
   if (!(hostRegistryOf(scope)?.hasWindowFunction(e.name) ?? false)) {
     return resolveWindowCallWith(scope, e, ag, params, false);
   }
-  if (!isWindowOnlyName(e.name)) return resolveWindowCallWith(scope, e, ag, params, true);
+  if (!reservedOf(scope).isWindowOnlyName(e.name)) {
+    return resolveWindowCallWith(scope, e, ag, params, true);
+  }
   const mark = aggMark(ag);
   try {
     return resolveWindowCallWith(scope, e, ag, params, false);
@@ -54998,7 +55007,7 @@ function resolveWindowCallWith(
     let aggHost: HostAggEntry | undefined;
     if (
       e.star &&
-      !aggregateHasStar(lname) &&
+      !aggregateHasStar(reservedOf(scope), lname) &&
       (hostRegistryOf(scope)?.aggregateOverloads(lname, 0).length ?? 0) > 0
     ) {
       // A host aggregate of no arguments (name(*)).
@@ -55015,11 +55024,11 @@ function resolveWindowCallWith(
       aggHost = h.entry;
     } else if (e.star) {
       // Only COUNT has a star overload (aggregates.md §3); SUM(*) etc. is a syntax error.
-      if (!aggregateHasStar(lname))
+      if (!aggregateHasStar(reservedOf(scope), lname))
         throw engineError("syntax_error", "* is only valid as the argument of COUNT");
       aggPlan = "countStar";
       result = { kind: "int", ty: "i64" };
-    } else if (!isAggregateName(lname)) {
+    } else if (!isAggregateName(reservedOf(scope), lname)) {
       // A host aggregate's name alone (extensibility.md §4.2.3): recomputed from the frame's start
       // whenever it moves, as min/max are, unless it has a moving implementation.
       const h = resolveHostAggregateCall(
@@ -55079,7 +55088,7 @@ function resolveWindowCallWith(
         ).hinted(FUNCTION_NO_MATCH);
       }
       let r = resolve(scope, e.args[0]!, null, sub, params);
-      let desc = lookupAggregateOverload(lname, r.type);
+      let desc = lookupAggregateOverload(reservedOf(scope), lname, r.type);
       let h: ReturnType<typeof resolveHostAggregateCall> | null = null;
       let hostErr: unknown = null;
       if (!desc && hostRegistryOf(scope)?.isAggregate(lname) === true) {
@@ -55216,7 +55225,7 @@ function resolveWindowCallWith(
     // function-lookup failure (error-fields.md §11.7).
     const err = engineError("undefined_function", `${lname} is not a window function`);
     const hostFns = hostRegistryOf(scope);
-    const known = isScalarFuncName(lname) || (hostFns?.hasFunction(lname) ?? false);
+    const known = reservedOf(scope).isScalarFunc(lname) || (hostFns?.hasFunction(lname) ?? false);
     throw known ? err.noHint() : err.hinted(FUNCTION_NO_MATCH);
   }
   // Resolve the window definition (PARTITION BY / ORDER BY expressions → slots, explicit frame).
@@ -55552,12 +55561,12 @@ export function resolveRangeBound(b: FrameBound, kt: Type): ResolvedBound {
 // === Function registry (spec/design/extensibility.md §5) ============================
 // Resolution for the named scalar functions and the aggregates is DATA-DRIVEN: instead of
 // re-encoding the name set in hand-written switches (the old known-name gate + result-type match
-// + name→variant match), it consults the generated catalog descriptor tables (OPERATORS rows
-// with kind === "function", and AGGREGATES) through the lookups below, keyed by (name,
-// arg_families). The per-row KERNEL is still reached by id (the `func` name / the `plan`) and
-// hand-written per core — §5 forbids codegenning the kernels. The only function-specific
-// hand-written data are the result-code / plan interpreters; the spec_constants test proves them
-// total over the catalog. Host-registered functions would extend these lookups.
+// + name→variant match), it consults the registry's reserved tier of catalog rows
+// (reserved_tier.ts: the kind === "function" operator rows, and the aggregates) through the lookups
+// below, keyed by (name, arg_families). The per-row KERNEL is still reached by id (the `func` name
+// / the `plan`) and hand-written per core — §5 forbids codegenning the kernels. The only
+// function-specific hand-written data are the result-code / plan interpreters; the spec_constants
+// test proves them total over the catalog. Host-registered functions would extend these lookups.
 
 // argFamily is the family a resolved type satisfies, for matching a catalog argFamilies slot.
 // null for the NULL family: an untyped NULL matches no *concrete* family (so abs(NULL)/sum(NULL)
@@ -55624,38 +55633,35 @@ export function familyMatches(slot: string, t: ResolvedType): boolean {
   return slot === "any" || argFamily(t) === slot;
 }
 
-// isScalarFuncName reports whether name (exact) is a registered scalar function (catalog
-// kind === "function") — the data-driven replacement for the old hand-written known-name gate.
-export function isScalarFuncName(name: string): boolean {
-  return OPERATORS.some((o) => o.kind === "function" && o.name === name);
-}
-
-// isVariadicFuncName reports whether name (exact) is a VARIADIC scalar function
-// (array-functions.md §12) — a kind === "function" row with `variadic` set (num_nulls/num_nonnulls).
-export function isVariadicFuncName(name: string): boolean {
-  return OPERATORS.some((o) => o.kind === "function" && o.variadic && o.name === name);
-}
-
 // lookupScalarOverload returns the matched scalar-function overload row for name over the resolved
 // argument types: the kind === "function" catalog row whose argFamilies agree by arity + per-slot
-// family. undefined ⇒ no overload (42883). make_interval resolves on its own path (§11).
-export function lookupScalarOverload(name: string, tys: ResolvedType[]): OperatorDesc | undefined {
-  return OPERATORS.find(
-    (o) =>
-      o.kind === "function" &&
-      o.name === name &&
-      o.argFamilies.length === tys.length &&
-      o.argFamilies.every((slot, i) => familyMatches(slot, tys[i]!)),
-  );
+// family, read from reserved tier t. undefined ⇒ no overload (42883). make_interval resolves on
+// its own path (§11).
+export function lookupScalarOverload(
+  t: ReservedTier,
+  name: string,
+  tys: ResolvedType[],
+): OperatorDesc | undefined {
+  return t
+    .functionRows(name)
+    .find(
+      (o) =>
+        o.argFamilies.length === tys.length &&
+        o.argFamilies.every((slot, i) => familyMatches(slot, tys[i]!)),
+    );
 }
 
 // selectScalarOverload selects the scalar-function overload for name over the resolved argument
 // types, where an argument of the untyped NULL type (a bare NULL, or a $N with no context) is
 // unknown-typed and adopts a slot's family (functions.md §9.1). undefined when no built-in row
 // matches (the caller tries the host registry, then 42883); 42725 when the overloads cannot decide.
-export function selectScalarOverload(name: string, tys: ResolvedType[]): OperatorDesc | undefined {
-  if (!tys.some((t) => t.kind === "null")) return lookupScalarOverload(name, tys);
-  return selectUnknownOverload(name, tys, null);
+export function selectScalarOverload(
+  t: ReservedTier,
+  name: string,
+  tys: ResolvedType[],
+): OperatorDesc | undefined {
+  if (!tys.some((ty) => ty.kind === "null")) return lookupScalarOverload(t, name, tys);
+  return selectUnknownOverload(t, name, tys, null);
 }
 
 // LITERAL_FAMILIES are the slot families a bare string literal can be read as: those whose input
@@ -55684,16 +55690,15 @@ export function literalAdapts(family: string): boolean {
 // untyped NULL type is unknown and matches any slot; so is a position marked in literals (a bare
 // string literal), which matches only the LITERAL_FAMILIES slots.
 export function selectUnknownOverload(
+  t: ReservedTier,
   name: string,
   tys: ResolvedType[],
   literals: boolean[] | null,
 ): OperatorDesc | undefined {
   const literal = (i: number): boolean => literals !== null && literals[i]!;
   const unknown = (i: number): boolean => tys[i]!.kind === "null" || literal(i);
-  const candidates = OPERATORS.filter(
+  const candidates = t.functionRows(name).filter(
     (o) =>
-      o.kind === "function" &&
-      o.name === name &&
       o.argFamilies.length === tys.length &&
       o.argFamilies.every((slot, i) =>
         literal(i) ? LITERAL_FAMILIES.has(slot) : unknown(i) || familyMatches(slot, tys[i]!),
@@ -55785,24 +55790,23 @@ export function scalarResultType(code: string, tys: ResolvedType[]): ScalarType 
 // aggregateHasStar reports whether aggregate surface (the exact call name, matched against the
 // lowercased catalog surface) has a COUNT(*)-style star overload — only COUNT does. The
 // data-driven replacement for the special-cased star arm.
-export function aggregateHasStar(surface: string): boolean {
-  return AGGREGATES.some((a) => a.surface.toLowerCase() === surface && a.arg === "star");
+export function aggregateHasStar(t: ReservedTier, surface: string): boolean {
+  return t.aggregateRows(surface).some((a) => a.arg === "star");
 }
 
 // lookupAggregateOverload returns the matched aggregate overload row for surface (the exact call
 // name, matched against the lowercased catalog surface) over a single operand of resolved type t:
 // the arg === "expr" catalog row whose lone argFamilies slot matches. undefined ⇒ no overload (42883, e.g. SUM(text)). MIN/MAX/COUNT take "any".
 export function lookupAggregateOverload(
+  rt: ReservedTier,
   surface: string,
   t: ResolvedType,
 ): AggregateDesc | undefined {
-  return AGGREGATES.find(
-    (a) =>
-      a.surface.toLowerCase() === surface &&
-      a.arg === "expr" &&
-      a.argFamilies.length === 1 &&
-      familyMatches(a.argFamilies[0]!, t),
-  );
+  return rt
+    .aggregateRows(surface)
+    .find(
+      (a) => a.arg === "expr" && a.argFamilies.length === 1 && familyMatches(a.argFamilies[0]!, t),
+    );
 }
 
 // aggregatePlan is the runtime plan + result type (+ the float width that rides on the Acc) for an
@@ -55838,7 +55842,7 @@ function resolveAggArgs(
   }
   const literals = bareStringLiterals(args);
   const asResolved = { nodes: nodes.slice(), tys: tys.slice() };
-  let desc = selectAggregateOverload(name, tys, null);
+  let desc = selectAggregateOverload(reservedOf(scope), name, tys, null);
   // No overload takes a bpchar argument as written: read each through the implicit bpchar → text
   // cast (string_agg(bpchar, text) — bpchar.md §7) and try again.
   if (desc === undefined && tys.some((t) => t.kind === "bpchar")) {
@@ -55848,9 +55852,11 @@ function resolveAggArgs(
         tys[i] = { kind: "text" };
       }
     }
-    desc = selectAggregateOverload(name, tys, null);
+    desc = selectAggregateOverload(reservedOf(scope), name, tys, null);
   }
-  if (desc === undefined && literals !== null) desc = selectAggregateOverload(name, tys, literals);
+  if (desc === undefined && literals !== null) {
+    desc = selectAggregateOverload(reservedOf(scope), name, tys, literals);
+  }
   if (desc === undefined) {
     // The host aggregates of the name come first, then convertedAggArgs (the caller's).
     if (hostRegistryOf(scope)?.isAggregate(name) === true) return { ...asResolved, desc: null };
@@ -55907,9 +55913,9 @@ function convertedAggArgs(
   const literals = bareStringLiterals(args);
   let desc: AggregateDesc | undefined;
   try {
-    desc = selectAggregateOverload(name, c.tys, null);
+    desc = selectAggregateOverload(reservedOf(scope), name, c.tys, null);
     if (desc === undefined && literals !== null) {
-      desc = selectAggregateOverload(name, c.tys, literals);
+      desc = selectAggregateOverload(reservedOf(scope), name, c.tys, literals);
     }
   } catch (err) {
     if (!(err instanceof EngineError)) throw err;
@@ -55939,12 +55945,8 @@ function convertAggregateArgs(
     const t = tys[i]!;
     if (!isHostRegistered(t)) continue;
     const fams: string[] = [];
-    for (const a of AGGREGATES) {
-      if (
-        a.surface.toLowerCase() === name &&
-        a.arg === "expr" &&
-        a.argFamilies.length === tys.length
-      ) {
+    for (const a of reg.reservedTier().aggregateRows(name)) {
+      if (a.arg === "expr" && a.argFamilies.length === tys.length) {
         const f = a.argFamilies[i]!;
         if (!polymorphicFamily(f) && !fams.includes(f)) fams.push(f);
       }
@@ -55974,7 +55976,7 @@ function convertedAggOverload(
 ): { desc: AggregateDesc; r: { node: RExpr; type: ResolvedType } } | null {
   const c = convertAggregateArgs(scope, name, [r.node], [r.type], params);
   if (c === null) return null;
-  const desc = lookupAggregateOverload(name, c.tys[0]!);
+  const desc = lookupAggregateOverload(reservedOf(scope), name, c.tys[0]!);
   if (desc === undefined) return null;
   return { desc, r: { node: c.nodes[0]!, type: c.tys[0]! } };
 }
@@ -55990,15 +55992,15 @@ export function isUndefinedFunction(err: unknown): boolean {
 // at each unknown position text wins, else the family every candidate shares; any other disagreement
 // is 42725.
 export function selectAggregateOverload(
+  t: ReservedTier,
   name: string,
   tys: ResolvedType[],
   literals: boolean[] | null,
 ): AggregateDesc | undefined {
   const literal = (i: number): boolean => literals !== null && literals[i]!;
   const unknown = (i: number): boolean => tys[i]!.kind === "null" || literal(i);
-  let kept = AGGREGATES.filter(
+  let kept = t.aggregateRows(name).filter(
     (a) =>
-      a.surface.toLowerCase() === name &&
       a.arg === "expr" &&
       a.argFamilies.length === tys.length &&
       a.argFamilies.every((slot, i) =>
@@ -56164,7 +56166,7 @@ export function resolveFuncCall(
     // such overload). Caught before the per-kind dispatch.
     if (
       e.variadic &&
-      !isVariadicFuncName(lname) &&
+      !reservedOf(scope).isVariadicFunc(lname) &&
       !(hostRegistryOf(scope)?.hasVariadic(lname) ?? false)
     ) {
       throw noFuncOverload(lname);
@@ -56177,7 +56179,9 @@ export function resolveFuncCall(
       if (args !== e.args) e = { ...e, args };
       // A resolver-routed function converts a host argument by a retry once its resolution as
       // written declines (host-types.md §5.2 "A resolver-routed function's argument").
-      if (isHandResolvedName(lname)) return resolveHandRoutedCall(scope, orig, e, ag, params);
+      if (reservedOf(scope).isHandResolved(lname)) {
+        return resolveHandRoutedCall(scope, orig, e, ag, params);
+      }
     }
   }
   // A scalar call whose name has host functions tries the dedicated resolver, then the host
@@ -56208,7 +56212,7 @@ export function resolveFuncCall(
       "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command",
     );
   }
-  if (isVariadicFuncName(lname)) {
+  if (reservedOf(scope).isVariadicFunc(lname)) {
     rejectNamed(lname, e.argNames);
     return resolveVariadicFunc(scope, e, ag, params);
   }
@@ -56346,19 +56350,19 @@ export function resolveFuncCall(
   // The polymorphic array functions (array-functions.md §2) are also kind === "function", so they
   // must be intercepted BEFORE the generic scalar path — their anyarray/anyelement slots need §2
   // unification, which lookupScalarOverload's exact-family match cannot do.
-  if (isArrayFuncName(lname)) {
+  if (reservedOf(scope).isArrayFunc(lname)) {
     rejectNamed(lname, e.argNames);
     return resolveArrayFunc(scope, e, ag, params);
   }
   // The polymorphic range accessors (range-functions.md §1) are kind === "function" too, with an
   // anyrange slot the generic scalar path cannot unify — intercept BEFORE the scalar gate.
-  if (isRangeFuncName(lname)) {
+  if (reservedOf(scope).isRangeFunc(lname)) {
     rejectNamed(lname, e.argNames);
     return resolveRangeFunc(scope, e, ag, params);
   }
   // A range CONSTRUCTOR (range-functions.md §2): a call whose name is a range type name/alias. Like
   // the array/range functions it is kind === "function", so it must be intercepted BEFORE the generic
-  // scalar path (isScalarFuncName matches every function row, the constructor rows included) — its
+  // scalar path (isScalarFunc matches every function row, the constructor rows included) — its
   // concrete-range result + element coercion are not the family-matched scalar mold.
   if (isRangeCtorName(lname)) {
     rejectNamed(lname, e.argNames);
@@ -56459,7 +56463,7 @@ export function resolveFuncCall(
   // A built-in scalar function OR a host-registered one (extensibility.md §4.2 — a host-only name
   // routes here too; resolveScalarFunc tries the built-in catalog first, then the host registry).
   const hostFns = hostRegistryOf(scope);
-  if (isScalarFuncName(lname) || (hostFns?.hasFunction(lname) ?? false)) {
+  if (reservedOf(scope).isScalarFunc(lname) || (hostFns?.hasFunction(lname) ?? false)) {
     // A built-in scalar row has no parameter names (those that do have dedicated resolvers), so a
     // call in named notation reaches the host functions of the name alone (extensibility.md
     // §4.2.7).
@@ -56696,17 +56700,21 @@ export function rejectNamed(name: string, argNames: (string | null)[]): void {
 }
 
 // scalarFuncDesc returns the lone scalar-function catalog row of this name (e.g. make_interval),
-// reading named/default/family metadata for named-notation resolution (functions.md §11) from the
-// generated catalog table (CLAUDE.md §5) rather than re-hardcoding it.
-export function scalarFuncDesc(name: string): OperatorDesc | undefined {
-  return OPERATORS.find((o) => o.kind === "function" && o.name === name);
+// reading named/default/family metadata for named-notation resolution (functions.md §11) from
+// reserved tier t (CLAUDE.md §5) rather than re-hardcoding it.
+export function scalarFuncDesc(t: ReservedTier, name: string): OperatorDesc | undefined {
+  return t.functionRow(name, -1);
 }
 
 // scalarFuncDescArity is scalarFuncDesc restricted to a given arity — for a named function
 // overloaded on arity (make_timestamptz: a 6-arg session-zone form + a 7-arg explicit-zone form),
 // so named-notation resolution reads the right slot list (functions.md §11).
-export function scalarFuncDescArity(name: string, arity: number): OperatorDesc | undefined {
-  return OPERATORS.find((o) => o.kind === "function" && o.name === name && o.arity === arity);
+export function scalarFuncDescArity(
+  t: ReservedTier,
+  name: string,
+  arity: number,
+): OperatorDesc | undefined {
+  return t.functionRow(name, arity);
 }
 
 // familyHint is the type context offered to an untyped literal in a function-argument slot of the
@@ -56808,7 +56816,7 @@ export function resolveMakeInterval(
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
   if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-  const desc = scalarFuncDesc("make_interval");
+  const desc = scalarFuncDesc(reservedOf(scope), "make_interval");
   if (desc === undefined) throw new Error("make_interval is in the catalog");
   const positional = normalizeNamedArgs(desc, e.args, e.argNames);
   const rargs: RExpr[] = [];
@@ -56865,7 +56873,7 @@ export function resolveMakeTimestamp(
     }
     if (positional > 6 || namesTimezone) arity = 7;
   }
-  const desc = scalarFuncDescArity(name, arity);
+  const desc = scalarFuncDescArity(reservedOf(scope), name, arity);
   if (desc === undefined) throw noFuncOverload(name);
   const positional = normalizeNamedArgs(desc, e.args, e.argNames);
   const rargs: RExpr[] = [];
@@ -56941,7 +56949,7 @@ export function resolveScalarFunc(
   // Pick the overload by argument families and its result type by the catalog `result` code
   // (extensibility.md §5) — by the SPELLED name, so `power(numeric,numeric)` and `power(float,float)`
   // both resolve (the decimal `power` row has no `pow` alias, matching Rust/Go).
-  let desc = selectScalarOverload(name, tys);
+  let desc = selectScalarOverload(reservedOf(scope), name, tys);
   let literals: boolean[] | null = null;
   if (!desc) {
     // Host-registered scalar function (extensibility.md §4.2): exact scalar signature, no implicit
@@ -56966,7 +56974,7 @@ export function resolveScalarFunc(
       // built-in overloads are tried first, then the host-registered functions.
       literals = bareStringLiterals(e.args);
       if (literals) {
-        desc = selectUnknownOverload(name, tys, literals);
+        desc = selectUnknownOverload(reservedOf(scope), name, tys, literals);
         if (!desc) {
           const host = resolveHostLiteralCall(
             scope,
@@ -57373,16 +57381,14 @@ function matchCoerced(
   | null {
   const srcs = args.map((a, i) => argSource(a, tys[i]!));
   let cands: CoercedCandidate[] = [];
+  const registry = hostRegistryOf(scope);
   if (builtins) {
-    for (const o of OPERATORS) {
-      if (o.kind !== "function" || o.name !== name || o.argFamilies.length !== args.length) {
-        continue;
-      }
-      const c = scoreBuiltin(hostRegistryOf(scope), o, srcs, tys);
+    for (const o of reservedTierOf(registry).functionRows(name)) {
+      if (o.argFamilies.length !== args.length) continue;
+      const c = scoreBuiltin(registry, o, srcs, tys);
       if (c !== null) cands.push(c);
     }
   }
-  const registry = hostRegistryOf(scope);
   let cargs: CallArg[] | null = null;
   if (registry !== null) {
     for (const id of hostIds) {
@@ -57429,7 +57435,7 @@ function matchCoerced(
         c.gen !== undefined ? slotPairs(genOf!(c.host!)!.slots!) : sigPairs(sigOf(c.host!)),
       ),
       unknown,
-      op && !unknown.includes(false) ? builtinOperatorSlots(name) : [],
+      op && !unknown.includes(false) ? builtinOperatorSlots(reservedOf(scope), name) : [],
     );
     if (k < 0) throw ambiguousFuncOverload(name);
     chosen = cands[k]!;
@@ -57645,7 +57651,7 @@ function matchHostLiteral(
   const k = pickHostUnknownCandidate(
     pairs,
     unknown,
-    op && !unknown.includes(false) ? builtinOperatorSlots(name) : [],
+    op && !unknown.includes(false) ? builtinOperatorSlots(reservedOf(scope), name) : [],
   );
   if (k < 0) throw ambiguousFuncOverload(name);
   const id = ids[k]!;
@@ -57709,7 +57715,7 @@ export function resolveVariadicFunc(
 ): { node: RExpr; type: ResolvedType } {
   if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
   const name = e.name;
-  const desc = scalarFuncDesc(name)!;
+  const desc = scalarFuncDesc(reservedOf(scope), name)!;
   const k = desc.arity; // declared parameter count (the last is variadic)
   const varFamily = desc.argFamilies[k - 1]!; // the variadic element family (last slot)
   // The json/jsonb builders share the spread/array-form validation below but emit their own eval node
@@ -57824,17 +57830,6 @@ export function jsonBuildClassify(
 // unification: one type variable ELEM, bound from an anyarray slot's element type and an anyelement
 // slot's type by structural equality, read back into the reserved result codes anyarray (= ELEM[])
 // and anyelement (= ELEM).
-
-// isArrayFuncName reports whether name (exact) is a polymorphic array function — a
-// kind === "function" catalog row whose argFamilies mention anyarray/anyelement. Data-driven.
-export function isArrayFuncName(name: string): boolean {
-  return OPERATORS.some(
-    (o) =>
-      o.kind === "function" &&
-      o.name === name &&
-      o.argFamilies.some((f) => isArraySlot(f) || isElementSlot(f)),
-  );
-}
 
 // isArraySlot reports whether a catalog slot is an array pseudo-family — strict anyarray or
 // PostgreSQL's widening anycompatiblearray (array-functions.md §2.1).
@@ -58180,7 +58175,7 @@ function resolveArrayTextFunc(
   // The overload's catalog volatility: array_to_string is stable (a timestamptz element renders in
   // the session zone, as in PostgreSQL), so it neither folds nor enters an index; string_to_array
   // is immutable.
-  const desc = scalarFuncDescArity(name, e.args.length)!;
+  const desc = scalarFuncDescArity(reservedOf(scope), name, e.args.length)!;
   params.nonimmutable ||= desc.volatility !== "immutable";
   const immutableCall = desc.volatility === "immutable";
   return { node: { kind: "arrayFunc", func: name, args: rargs, immutableCall }, type };
@@ -58203,9 +58198,7 @@ export function resolveArrayFunc(
   const name = e.name as ArrayFuncName;
   // Each array-function name is single-overload; find its row by (name, arity). A wrong argument count
   // matches no overload (42883), exactly as a missing scalar overload does.
-  const desc = OPERATORS.find(
-    (o) => o.kind === "function" && o.name === name && o.arity === e.args.length,
-  );
+  const desc = reservedOf(scope).functionRow(name, e.args.length);
   if (!desc) throw noFuncOverload(name);
   const slots = desc.argFamilies;
 
@@ -58336,17 +58329,9 @@ function polyUnknownElem(
   return elem;
 }
 
-// isRangeFuncName reports whether name (exact) is a polymorphic range function — a
-// kind === "function" catalog row whose argFamilies mention anyrange (range-functions.md §1).
-// Data-driven, so a new range-function row wires here without touching this gate.
-export function isRangeFuncName(name: string): boolean {
-  return OPERATORS.some(
-    (o) => o.kind === "function" && o.name === name && o.argFamilies.some((f) => f === "anyrange"),
-  );
-}
-
 // rangeFuncId is the kernel id for range accessor name (each is single-arity, so the name selects
-// the kernel). Total over the catalog's range-function names (isRangeFuncName gates the call).
+// the kernel). Total over the catalog's range-function names (ReservedTier.isRangeFunc gates the
+// call).
 export function rangeFuncId(name: string): RangeFuncName {
   switch (name) {
     case "lower":
@@ -58482,9 +58467,7 @@ export function resolveRangeFunc(
 ): { node: RExpr; type: ResolvedType } {
   if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
   const name = e.name;
-  const desc = OPERATORS.find(
-    (o) => o.kind === "function" && o.name === name && o.arity === e.args.length,
-  );
+  const desc = reservedOf(scope).functionRow(name, e.args.length);
   if (!desc) throw noFuncOverload(name);
   const slots = desc.argFamilies;
 

@@ -59,7 +59,10 @@ pub(crate) fn resolve_func_call(
     // argument must be an array" arises only on a variadic function; a non-variadic function with
     // VARIADIC is 42883 — no such overload). Caught here before the per-kind dispatch.
     // A host function marked VARIADIC (extensibility.md §4.2.7) takes the keyword too.
-    if variadic && !is_variadic_func_name(&lname) && !host_registry(scope).has_variadic(&lname) {
+    if variadic
+        && !reserved_of(scope).is_variadic_func(&lname)
+        && !host_registry(scope).has_variadic(&lname)
+    {
         return Err(no_func_overload(&lname));
     }
     // A host-registered argument reaches a built-in function's slot through a registered implicit
@@ -74,7 +77,10 @@ pub(crate) fn resolve_func_call(
     // written declines (host-types.md §5.2 "A resolver-routed function's argument").
     // The as-written attempt tries the host functions of the name once its resolver declines; the
     // converted retry is the resolver's alone.
-    if !is_agg && is_hand_resolved_name(&lname) && casts_host_to_builtin(host_registry(scope)) {
+    if !is_agg
+        && reserved_of(scope).is_hand_resolved(&lname)
+        && casts_host_to_builtin(host_registry(scope))
+    {
         return resolve_hand_routed_call(
             scope,
             &lname,
@@ -144,7 +150,7 @@ pub(crate) fn resolve_host_overloaded_call(
 ) -> Result<(RExpr, ResolvedType)> {
     // The VARIADIC keyword on a name with no built-in variadic function reaches the host variadic
     // functions alone (extensibility.md §4.2.7).
-    if variadic && !is_variadic_func_name(name) {
+    if variadic && !reserved_of(scope).is_variadic_func(name) {
         return resolve_host_only_call(scope, name, args, arg_names, star, variadic, agg, params);
     }
     let m = mark_probe(agg, params);
@@ -188,7 +194,7 @@ pub(crate) fn resolve_host_overloaded_call(
         return Ok(r);
     }
     rewind_probe(agg, params, &m);
-    if !is_hand_resolved_name(name)
+    if !reserved_of(scope).is_hand_resolved(name)
         && let Some(conv) = host_slot_convert(scope, name, args, star, agg, params)
     {
         if let Ok(r) = resolve_func_call_dispatch(
@@ -361,7 +367,7 @@ fn resolve_func_call_dispatch(
             "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command",
         ));
     }
-    if is_variadic_func_name(&lname) {
+    if reserved_of(scope).is_variadic_func(&lname) {
         reject_named(&lname, arg_names)?;
         return resolve_variadic_func(scope, &lname, args, star, variadic, agg, params);
     }
@@ -542,7 +548,7 @@ fn resolve_func_call_dispatch(
     // The polymorphic array functions (array-functions.md §2) are also kind="function", so they
     // must be intercepted BEFORE the generic scalar path — their `anyarray`/`anyelement` slots need
     // §2 unification, which `lookup_scalar_overload`'s exact-family match cannot do.
-    if is_array_func_name(&lname) {
+    if reserved_of(scope).is_array_func(&lname) {
         reject_named(&lname, arg_names)?;
         if star {
             return Err(EngineError::new(
@@ -552,7 +558,7 @@ fn resolve_func_call_dispatch(
         }
         return resolve_array_func(scope, &lname, args, agg, params);
     }
-    if is_range_func_name(&lname) {
+    if reserved_of(scope).is_range_func(&lname) {
         reject_named(&lname, arg_names)?;
         if star {
             return Err(EngineError::new(
@@ -676,7 +682,9 @@ fn resolve_func_call_dispatch(
     // routes here too; `resolve_scalar_func` tries the built-in catalog first, then the host
     // registry). A built-in scalar row has no parameter names, so a call in named notation reaches
     // the host functions of the name alone (extensibility.md §4.2.7).
-    if is_scalar_func_name(&lname) || scope.catalog.host_registry().has_function(&lname) {
+    if reserved_of(scope).is_scalar_func(&lname)
+        || scope.catalog.host_registry().has_function(&lname)
+    {
         if named_call(arg_names) && scope.catalog.host_registry().has_function(&lname) {
             return resolve_host_only_call(
                 scope, &lname, args, arg_names, star, variadic, agg, params,
@@ -880,8 +888,9 @@ pub(crate) fn resolve_array_text_func(
     // The overload's catalog volatility: array_to_string is stable (a timestamptz element renders
     // in the session zone, as in PostgreSQL), so it neither folds nor enters an index;
     // string_to_array is immutable.
-    let immutable =
-        scalar_func_desc_arity(name, args.len()).is_some_and(|d| d.volatility == "immutable");
+    let immutable = reserved_of(scope)
+        .scalar_func_desc_arity(name, args.len())
+        .is_some_and(|d| d.volatility == "immutable");
     params.nonimmutable |= !immutable;
     Ok((
         RExpr::ArrayFunc {
@@ -977,22 +986,24 @@ pub(crate) fn reject_named(name: &str, arg_names: Option<&[Option<String>]>) -> 
     Ok(())
 }
 
-/// The lone scalar-function catalog row of this `name` (e.g. make_interval). Reads the
-/// named/default/family metadata for named-notation resolution (functions.md §11) from the
-/// generated catalog table (CLAUDE.md §5) rather than re-hardcoding it.
-pub(crate) fn scalar_func_desc(name: &str) -> Option<&'static OperatorDesc> {
-    OPERATORS
-        .iter()
-        .find(|o| o.kind == "function" && o.name == name)
-}
+impl ReservedTier {
+    /// The lone scalar-function catalog row of this `name` (e.g. make_interval). Reads the
+    /// named/default/family metadata for named-notation resolution (functions.md §11) from the
+    /// registry's reserved tier (CLAUDE.md §5) rather than re-hardcoding it.
+    pub(crate) fn scalar_func_desc(&self, name: &str) -> Option<&'static OperatorDesc> {
+        self.function_row(name, None)
+    }
 
-/// The scalar-function catalog row of this `name` with the given `arity` — for a named function
-/// overloaded on arity (make_timestamptz: a 6-arg session-zone form + a 7-arg explicit-zone form),
-/// so named-notation resolution reads the right slot list (functions.md §11).
-pub(crate) fn scalar_func_desc_arity(name: &str, arity: usize) -> Option<&'static OperatorDesc> {
-    OPERATORS
-        .iter()
-        .find(|o| o.kind == "function" && o.name == name && o.arity as usize == arity)
+    /// The scalar-function catalog row of this `name` with the given `arity` — for a named function
+    /// overloaded on arity (make_timestamptz: a 6-arg session-zone form + a 7-arg explicit-zone
+    /// form), so named-notation resolution reads the right slot list (functions.md §11).
+    pub(crate) fn scalar_func_desc_arity(
+        &self,
+        name: &str,
+        arity: usize,
+    ) -> Option<&'static OperatorDesc> {
+        self.function_row(name, Some(arity))
+    }
 }
 
 /// The type context offered to an untyped literal in a function-argument slot of `family`, so it
@@ -1116,7 +1127,9 @@ pub(crate) fn resolve_make_interval(
             "* is only valid as the argument of COUNT",
         ));
     }
-    let desc = scalar_func_desc("make_interval").expect("make_interval is in the catalog");
+    let desc = reserved_of(scope)
+        .scalar_func_desc("make_interval")
+        .expect("make_interval is in the catalog");
     let positional = normalize_named_args(desc, args, arg_names)?;
     let mut rargs = Vec::with_capacity(positional.len());
     for (i, e) in positional.iter().enumerate() {
@@ -1192,7 +1205,9 @@ pub(crate) fn resolve_make_timestamp(
     } else {
         6
     };
-    let desc = scalar_func_desc_arity(name, arity).ok_or_else(|| no_func_overload(name))?;
+    let desc = reserved_of(scope)
+        .scalar_func_desc_arity(name, arity)
+        .ok_or_else(|| no_func_overload(name))?;
     let positional = normalize_named_args(desc, args, arg_names)?;
     let mut rargs = Vec::with_capacity(positional.len());
     for (i, e) in positional.iter().enumerate() {
@@ -1327,7 +1342,7 @@ fn resolve_scalar_func_over(
     // so the built-in catalog is consulted first; a host function is reached only when no built-in
     // matches (a host-only name, or a host overload over a signature the built-in name does not
     // accept).
-    if let Some(desc) = select_scalar_overload(name, &tys)? {
+    if let Some(desc) = reserved_of(scope).select_scalar_overload(name, &tys)? {
         return adopt_scalar_overload(scope, name, args, desc, rargs, tys, None, agg, params);
     }
     // Host-registered scalar function (extensibility.md §4.2): exact signature, no implicit
@@ -1352,7 +1367,9 @@ fn resolve_scalar_func_over(
     // PostgreSQL types them (functions.md §9.1): sha256('abc') reads 'abc' as bytea input. The
     // built-in overloads are tried first, then the host-registered functions.
     if let Some(literals) = bare_string_literals(args) {
-        if let Some(desc) = select_unknown_overload(name, &tys, Some(&literals))? {
+        if let Some(desc) =
+            reserved_of(scope).select_unknown_overload(name, &tys, Some(&literals))?
+        {
             return adopt_scalar_overload(
                 scope,
                 name,
@@ -1515,7 +1532,7 @@ pub(crate) fn match_host_literal<'r>(
     // A host operator with every operand unknown-typed weighs the symbol's built-in operators too,
     // as PostgreSQL's candidate set holds them.
     let extra = if op && !unknown.contains(&false) {
-        builtin_operator_slots(name)
+        builtin_operator_slots(reserved_of(scope), name)
     } else {
         Vec::new()
     };
@@ -1629,10 +1646,10 @@ pub(crate) fn pick_category_candidate(
 
 /// The slot (category, preferred) pairs of the built-in binary operators spelled `symbol`, the
 /// candidates PostgreSQL weighs beside a host operator's when every operand is unknown-typed.
-pub(crate) fn builtin_operator_slots(symbol: &str) -> Vec<Vec<(u8, bool)>> {
-    OPERATORS
+pub(crate) fn builtin_operator_slots(tier: &ReservedTier, symbol: &str) -> Vec<Vec<(u8, bool)>> {
+    tier.symbol_rows(symbol)
         .iter()
-        .filter(|o| o.symbol == Some(symbol) && o.arg_families.len() == 2)
+        .filter(|o| o.arg_families.len() == 2)
         .map(|o| o.arg_families.iter().map(|f| family_category(f)).collect())
         .collect()
 }
@@ -1935,18 +1952,18 @@ pub(crate) fn match_coerced<'r>(
     let srcs: Vec<ArgSource> = std::iter::zip(args, tys)
         .map(|(e, t)| arg_source(e, t))
         .collect();
+    let registry = scope.catalog.host_registry();
     let mut cands: Vec<CoercedCandidate> = if builtins {
-        OPERATORS
+        registry
+            .reserved_tier()
+            .function_rows(name)
             .iter()
-            .filter(|o| {
-                o.kind == "function" && o.name == name && o.arg_families.len() == args.len()
-            })
-            .filter_map(|o| score_builtin(scope.catalog.host_registry(), o, &srcs, tys))
+            .filter(|o| o.arg_families.len() == args.len())
+            .filter_map(|o| score_builtin(registry, o, &srcs, tys))
             .collect()
     } else {
         Vec::new()
     };
-    let registry = scope.catalog.host_registry();
     let mut cargs: Option<Vec<GenCallArg>> = None;
     for &id in host_ids {
         if let Some(g) = gen_of(id) {
@@ -2013,7 +2030,7 @@ pub(crate) fn match_coerced<'r>(
             })
             .collect();
         let extra = if op && !unknown.contains(&false) {
-            builtin_operator_slots(name)
+            builtin_operator_slots(reserved_of(scope), name)
         } else {
             Vec::new()
         };
@@ -2252,7 +2269,9 @@ pub(crate) fn resolve_variadic_func(
             "* is only valid as the argument of COUNT",
         ));
     }
-    let desc = scalar_func_desc(name).expect("a variadic function is in the catalog");
+    let desc = reserved_of(scope)
+        .scalar_func_desc(name)
+        .expect("a variadic function is in the catalog");
     let k = desc.arity as usize; // declared parameter count (the last is variadic)
     let var_family = desc.arg_families[k - 1]; // the variadic element family (last slot)
 
@@ -7026,7 +7045,8 @@ fn neg_host_node(
     }
     let registry = host_registry(scope);
     let (fams, known) = operator_families(
-        &|o| o.kind == "arithmetic" && o.arity == 1 && o.symbol == Some("-"),
+        registry.reserved_tier().symbol_rows("-"),
+        &|o| o.kind == "arithmetic" && o.arity == 1,
         0,
     );
     if let Some(c) = host_families_cast(registry, &ty, &fams, known) {
@@ -7538,7 +7558,9 @@ fn resolve_node(
             // A window-only function (row_number/…) or a host window function used WITHOUT OVER is
             // 42809 (PG's wrong_object_type, not the windowing_error 42P20 it uses for a window in
             // WHERE — window.md §7, oracle-verified).
-            if is_window_only_name(name) || host_registry(scope).has_window_function(name) {
+            if reserved_of(scope).is_window_only_name(name)
+                || host_registry(scope).has_window_function(name)
+            {
                 return Err(window_requires_over(name));
             }
             let names = arg_names.as_deref().map(Vec::as_slice);
@@ -8976,7 +8998,9 @@ fn resolve_node(
                     insensitive: *insensitive,
                 },
                 &[lhs, rhs],
-                &row_families(&|o| o.kind == "comparison" && o.name == name),
+                &row_families(reserved_of(scope).named_rows(name), &|o| {
+                    o.kind == "comparison"
+                }),
                 &|ops, agg, params| match ops {
                     None => resolve_like(scope, lhs, rhs, *negated, *insensitive, agg, params),
                     Some(o) => {
@@ -9011,7 +9035,9 @@ fn resolve_node(
                     similar: *similar,
                 },
                 &[lhs, rhs],
-                &row_families(&|o| o.kind == "comparison" && o.symbol == Some(sym)),
+                &row_families(reserved_of(scope).symbol_rows(sym), &|o| {
+                    o.kind == "comparison"
+                }),
                 &|ops, agg, params| match ops {
                     None => rx(lhs, rhs, agg, params),
                     Some(o) => rx(&o[0], &o[1], agg, params),
@@ -9441,7 +9467,7 @@ pub(crate) fn derive_collation(scope: &Scope, e: &Expr) -> Result<Deriv> {
             agg_order: None,
             ..
         } if !scope.storage_collation
-            && (function_result_collatable(name)
+            && (function_result_collatable(reserved_of(scope), name)
                 || host_registry(scope).function_result_collatable(name, args.len())) =>
         {
             combine_derivs(scope, args)?
@@ -9499,7 +9525,7 @@ pub(crate) fn derive_collation(scope: &Scope, e: &Expr) -> Result<Deriv> {
             star: false,
             within_group: None,
             ..
-        } if agg_result_collatable(name)
+        } if agg_result_collatable(reserved_of(scope), name)
             || host_registry(scope).aggregate_result_collatable(name, args.len()) =>
         {
             combine_derivs(scope, args)?
@@ -9756,13 +9782,14 @@ pub(crate) fn order_key_deriv(scope: &Scope, key: &OrderKey) -> Result<Deriv> {
 /// arguments' collation (spec/design/collation.md §1 "Aggregates and window functions"): read from
 /// the shared catalog — an aggregate or window-only function whose `result` is `same_as_input`. A
 /// non-text argument derives nothing, so `sum`/`avg` over numbers are unaffected.
-fn agg_result_collatable(name: &str) -> bool {
-    crate::operators::AGGREGATES
+fn agg_result_collatable(tier: &ReservedTier, name: &str) -> bool {
+    tier.aggregate_rows(name)
         .iter()
-        .any(|a| a.result == "same_as_input" && surface_matches(a.surface, name))
-        || crate::operators::WINDOWS
+        .any(|a| a.result == "same_as_input")
+        || tier
+            .window_rows(name)
             .iter()
-            .any(|w| w.result == "same_as_input" && surface_matches(w.surface, name))
+            .any(|w| w.result == "same_as_input")
 }
 
 /// Record a scalar subquery's output-column derivation on the scope it was resolved against
@@ -9837,14 +9864,12 @@ pub(crate) fn reject_indeterminate_target(d: &Deriv) -> Result<()> {
 /// argument derives no
 /// collation, so an overload taking only non-text arguments (the range `lower`/`upper`,
 /// `array_append` over `i32[]`) contributes nothing.
-fn function_result_collatable(name: &str) -> bool {
-    crate::operators::OPERATORS.iter().any(|o| {
-        o.kind == "function"
-            && matches!(
-                o.result,
-                "text" | "text[]" | "anyarray" | "anycompatiblearray"
-            )
-            && o.name == name
+fn function_result_collatable(tier: &ReservedTier, name: &str) -> bool {
+    tier.function_rows(name).iter().any(|o| {
+        matches!(
+            o.result,
+            "text" | "text[]" | "anyarray" | "anycompatiblearray"
+        )
     })
 }
 

@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Select } from "../src/ast.ts";
 import { discardSafe, Engine, rexprIsConstant, type SelectPlan } from "../src/executor.ts";
-import { OPERATORS } from "../src/operators.ts";
+import { builtinTier } from "../src/reserved_tier.ts";
 import { parseSQL } from "../src/parser.ts";
 import { ParamTypes } from "../src/scope.ts";
 import { DEFAULT_WORK_MEM } from "../src/spill.ts";
@@ -342,7 +342,11 @@ test("safe to discard reads the catalog volatility", () => {
     lastval: "lastval()",
   };
   const volatile = [
-    ...new Set(OPERATORS.filter((d) => d.volatility === "volatile").map((d) => d.name)),
+    ...new Set(
+      builtinTier()
+        .operators.filter((d) => d.volatility === "volatile")
+        .map((d) => d.name),
+    ),
   ].sort();
   for (const name of volatile) {
     const call = calls[name];

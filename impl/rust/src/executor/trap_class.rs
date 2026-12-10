@@ -92,12 +92,13 @@ pub(crate) fn host_trap_class(f: &crate::extension::HostFunction) -> TrapClass {
     TrapClass::of(f.preserves_equality)
 }
 
-/// Each catalog function name's (name-level) trap classification.
+/// Each catalog function name's (name-level) trap classification, read once from the process-wide
+/// built-in registry (builtin-registration.md §2).
 fn function_traps() -> &'static HashMap<&'static str, TrapClass> {
     static TABLE: OnceLock<HashMap<&'static str, TrapClass>> = OnceLock::new();
     TABLE.get_or_init(|| {
         let mut m: HashMap<&'static str, TrapClass> = HashMap::new();
-        for op in crate::operators::OPERATORS {
+        for op in &builtin_tier().operators {
             if op.kind != "function" {
                 continue;
             }

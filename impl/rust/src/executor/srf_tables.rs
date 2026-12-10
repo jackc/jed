@@ -320,39 +320,46 @@ pub(crate) fn sorted_unique(v: &[usize]) -> Vec<usize> {
     s
 }
 
-/// A set-returning function's SYNTHETIC one-column relation (spec/design/functions.md §10). The
-/// table's name is the function name (the un-aliased label fallback); the lone column's name is
-/// [`srf_column_name`]'s and its type is `col_ty`. The relation is marked as a scalar function's, so
-/// its label also works as a whole-row reference to its column ([`Scope::resolve_bare`]).
-pub(crate) fn srf_table(func_name: &str, alias: Option<&str>, col_ty: Type) -> Box<Table> {
-    Box::new(Table {
-        name: func_name.to_string(),
-        columns: vec![Column {
-            name: srf_column_name(func_name, alias),
-            ty: col_ty,
-            decimal: None,
-            varchar_len: None,
-            temporal: None,
-            primary_key: false,
-            not_null: false,
-            default: None,
-            default_expr: None,
-            identity: None,
-            collation: None,
-            no_collation: false,
-            collation_conflict: false,
-            domain: None,
-            generated: None,
-            generated_virtual: false,
-        }],
-        pk: Vec::new(),
-        checks: Vec::new(),
-        indexes: Vec::new(),
-        foreign_keys: Vec::new(),
-        exclusions: Vec::new(),
-        on_commit: crate::catalog::OnCommit::PreserveRows,
-        scalar_func: true,
-    })
+impl Engine {
+    /// A set-returning function's SYNTHETIC one-column relation (spec/design/functions.md §10). The
+    /// table's name is the function name (the un-aliased label fallback); the lone column's name is
+    /// [`srf_column_name`]'s and its type is `col_ty`. The relation is marked as a scalar function's, so
+    /// its label also works as a whole-row reference to its column ([`Scope::resolve_bare`]).
+    pub(crate) fn srf_table(
+        &self,
+        func_name: &str,
+        alias: Option<&str>,
+        col_ty: Type,
+    ) -> Box<Table> {
+        Box::new(Table {
+            name: func_name.to_string(),
+            columns: vec![Column {
+                name: srf_column_name(self.host_registry().reserved_tier(), func_name, alias),
+                ty: col_ty,
+                decimal: None,
+                varchar_len: None,
+                temporal: None,
+                primary_key: false,
+                not_null: false,
+                default: None,
+                default_expr: None,
+                identity: None,
+                collation: None,
+                no_collation: false,
+                collation_conflict: false,
+                domain: None,
+                generated: None,
+                generated_virtual: false,
+            }],
+            pk: Vec::new(),
+            checks: Vec::new(),
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            exclusions: Vec::new(),
+            on_commit: crate::catalog::OnCommit::PreserveRows,
+            scalar_func: true,
+        })
+    }
 }
 
 /// A single-column SRF's output column name — PostgreSQL's `chooseScalarFunctionAlias`, driven by
@@ -360,8 +367,8 @@ pub(crate) fn srf_table(func_name: &str, alias: Option<&str>, col_ty: Type) -> B
 /// (`jsonb_array_elements` → `value`) is named by it even under a table alias; any other is named
 /// by the table alias when one is given, else by the function name. A column-alias list renames
 /// the result afterwards.
-pub(crate) fn srf_column_name(func_name: &str, alias: Option<&str>) -> String {
-    if let Some(d) = SET_RETURNING.iter().find(|d| d.name == func_name)
+pub(crate) fn srf_column_name(tier: &ReservedTier, func_name: &str, alias: Option<&str>) -> String {
+    if let Some(d) = tier.set_returning_rows(func_name).first()
         && d.column_source == "out_param"
     {
         return d.column.to_string();

@@ -956,7 +956,7 @@ impl crate::extension::ExtensionRegistry {
     /// The kind of `name` in this registry: a built-in name's (`true`), else the kind of the host
     /// registration that took it first (a host function's or a host aggregate's).
     pub(crate) fn name_kind(&self, name: &str) -> Option<(FuncKind, bool)> {
-        if let Some(k) = crate::executor::builtin_func_kind(name) {
+        if let Some(k) = self.reserved_tier().kind(name) {
             return Some((k, true));
         }
         if let Some(a) = self.aggregates.iter().find(|a| a.name == name) {

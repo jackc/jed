@@ -8,7 +8,6 @@
 //! exact.
 
 use super::*;
-use crate::operators::OPERATORS;
 
 /// One binary symbol's facts: its commutator and negator symbols, `""` for none.
 struct SymbolFacts {
@@ -18,10 +17,12 @@ struct SymbolFacts {
 }
 
 /// Every binary built-in symbol that names a commutator or a negator, in catalog order (first row
-/// of each symbol).
+/// of each symbol). They describe the built-in operators' own evaluation arms, the reserved tier's
+/// in every environment, so they are read once from the process-wide built-in registry
+/// (builtin-registration.md §2).
 static SYMBOL_FACTS: LazyLock<Vec<SymbolFacts>> = LazyLock::new(|| {
     let mut out: Vec<SymbolFacts> = Vec::new();
-    for d in OPERATORS {
+    for d in &builtin_tier().operators {
         let Some(symbol) = d.symbol else { continue };
         if d.arity != 2 || (d.commutator.is_empty() && d.negator.is_empty()) {
             continue;
@@ -127,11 +128,11 @@ pub(crate) fn range_op_symbol(op: RangeOp) -> Option<&'static str> {
 
 /// A catalog operator's estimator selectivity class (estimator.md §4): the `selectivity` field of
 /// its rows under `name` (verify.rb holds a name to one class); `"opaque"` when the catalog has no
-/// such row.
+/// such row. Read from the process-wide built-in registry, as the commutators are.
 pub(crate) fn operator_selectivity_class(name: &str) -> &'static str {
-    OPERATORS
-        .iter()
-        .find(|d| d.name == name)
+    builtin_tier()
+        .named_rows(name)
+        .first()
         .map_or("opaque", |d| d.selectivity)
 }
 

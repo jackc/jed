@@ -20,7 +20,6 @@ import {
   isAggregateCall,
   isHypotheticalSetName,
   isOrderedSetAggregateName,
-  isWindowOnlyName,
   matchGroupExpr,
   matchGroupOuter,
   coerceCompatibleArg,
@@ -128,6 +127,7 @@ import {
   sigResolved,
   hostLiteralConst,
   hostRegistryOf,
+  reservedOf,
   reconcileHostArrayComparison,
   reconcileHostComparison,
   reconcileHostMembership,
@@ -236,7 +236,7 @@ import type { RegexProgram } from "./regex.ts";
 import { type PropertyTable, sortKey as collationSortKey } from "./collation.ts";
 import { compileRegex, compileSimilar, foldRegexPattern, similarToEscape } from "./regex.ts";
 import type { Collation } from "./collation.ts";
-import { AGGREGATES, OPERATORS, WINDOWS } from "./operators.ts";
+import type { ReservedTier } from "./reserved_tier.ts";
 import type { ArrayShape, Value } from "./value.ts";
 import { arrayShapeCmp, bpcharTrim, stringPair } from "./value.ts";
 import { COSTS } from "./costs.ts";
@@ -1935,7 +1935,10 @@ function resolveFuncCallExpr(
   }
   // A window-only function (row_number/…) used WITHOUT OVER is 42809 (PG's wrong_object_type,
   // not the windowing_error 42P20 it uses for a window in WHERE — window.md §7, oracle-verified).
-  if (isWindowOnlyName(e.name) || (hostRegistryOf(scope)?.hasWindowFunction(e.name) ?? false)) {
+  if (
+    reservedOf(scope).isWindowOnlyName(e.name) ||
+    (hostRegistryOf(scope)?.hasWindowFunction(e.name) ?? false)
+  ) {
     throw windowRequiresOver(e.name);
   }
   const r = resolveFuncCall(scope, e, ag, params);
@@ -3234,7 +3237,8 @@ function hostNegNode(
   const reg = hostRegistryOf(scope);
   if (reg === null) return null;
   const { fams, known } = operatorFamilies(
-    (o) => o.kind === "arithmetic" && o.arity === 1 && o.symbol === "-",
+    reg.reservedTier().symbolRows("-"),
+    (o) => o.kind === "arithmetic" && o.arity === 1,
     0,
   );
   const c = hostFamiliesCast(reg, r.type, fams, known);
@@ -3495,7 +3499,7 @@ function resolveLikeStep(
     scope,
     e,
     [e.lhs, e.rhs],
-    rowFamilies((o) => o.kind === "comparison" && o.name === name),
+    rowFamilies(reservedOf(scope).namedRows(name), (o) => o.kind === "comparison"),
     (ops) =>
       resolveLikeExpr(scope, ops === null ? e : { ...e, lhs: ops[0]!, rhs: ops[1]! }, ag, params),
     ag,
@@ -3516,7 +3520,7 @@ function resolveRegexStep(
     scope,
     e,
     [e.lhs, e.rhs],
-    rowFamilies((o) => o.kind === "comparison" && o.symbol === sym),
+    rowFamilies(reservedOf(scope).symbolRows(sym), (o) => o.kind === "comparison"),
     (ops) =>
       resolveRegexExpr(scope, ops === null ? e : { ...e, lhs: ops[0]!, rhs: ops[1]! }, ag, params),
     ag,
@@ -3957,7 +3961,7 @@ export function deriveCollation(scope: Scope, e: Expr): Deriv {
     (e.overName ?? null) === null &&
     (e.withinGroup ?? null) === null &&
     !scope.storageCollation &&
-    (functionResultCollatable(e.name) ||
+    (functionResultCollatable(reservedOf(scope), e.name) ||
       (hostRegistryOf(scope)?.functionResultCollatable(e.name, e.args.length) ?? false))
   ) {
     return combineDerivs(scope, e.args);
@@ -4001,7 +4005,7 @@ export function deriveCollation(scope: Scope, e: Expr): Deriv {
     if (
       !e.star &&
       (e.withinGroup ?? null) === null &&
-      (aggResultCollatable(e.name) ||
+      (aggResultCollatable(reservedOf(scope), e.name) ||
         (hostRegistryOf(scope)?.aggregateResultCollatable(e.name, e.args.length) ?? false))
     ) {
       return combineDerivs(scope, e.args);
@@ -4214,22 +4218,15 @@ export function orderKeyDeriv(scope: Scope, key: OrderKey): Deriv {
   return columnDeriv(scope, () => scope.resolveBare(key.column), key.loc);
 }
 
-// aggResultCollatableNames is the (ASCII-lowercased) set of aggregate / window-only function names
-// aggResultCollatable admits, built once from the shared catalog.
-let aggResultCollatableNames: Set<string> | null = null;
-
 // aggResultCollatable reports whether an aggregate / window function's result is its input's type,
 // so it carries its value arguments' collation (spec/design/collation.md §1 "Aggregates and window
-// functions"): read from the shared catalog — an aggregate or window-only function whose result is
+// functions"): read from reserved tier t — an aggregate or window-only function whose result is
 // same_as_input. A non-text argument derives nothing, so sum/avg over numbers are unaffected.
-function aggResultCollatable(name: string): boolean {
-  if (aggResultCollatableNames === null) {
-    aggResultCollatableNames = new Set([
-      ...AGGREGATES.filter((a) => a.result === "same_as_input").map((a) => asciiLower(a.surface)),
-      ...WINDOWS.filter((w) => w.result === "same_as_input").map((w) => asciiLower(w.surface)),
-    ]);
-  }
-  return aggResultCollatableNames.has(name); // byte-exact against the lowercased surface (surfaceMatches)
+function aggResultCollatable(t: ReservedTier, name: string): boolean {
+  return (
+    t.aggregateRows(name).some((a) => a.result === "same_as_input") ||
+    t.windowRows(name).some((w) => w.result === "same_as_input")
+  );
 }
 
 // noteSubqueryDeriv records a scalar subquery's output-column derivation on the scope it was
@@ -4295,34 +4292,21 @@ export function rejectIndeterminateTarget(d: Deriv): void {
   }
 }
 
-// asciiLower lowercases only the ASCII letters A-Z (Rust's eq_ignore_ascii_case folding).
-function asciiLower(s: string): string {
-  return s.replace(/[A-Z]/g, (c) => c.toLowerCase());
-}
-
-// collatableFunctionNames is the (ASCII-lowercased) set of function names functionResultCollatable
-// admits, built once from the shared catalog.
-let collatableFunctionNames: Set<string> | null = null;
-
 // functionResultCollatable reports whether a scalar function's result carries its arguments'
-// collation (spec/design/collation.md §1 "Function results"): read from the shared function catalog —
-// any kind = "function" overload whose result is text, text[], or anyarray. A non-collatable
-// argument derives no collation, so an overload taking only non-text arguments (the range
-// lower/upper, array_append over i32[]) contributes nothing.
-function functionResultCollatable(name: string): boolean {
-  if (collatableFunctionNames === null) {
-    collatableFunctionNames = new Set(
-      OPERATORS.filter(
-        (o) =>
-          o.kind === "function" &&
-          (o.result === "text" ||
-            o.result === "text[]" ||
-            o.result === "anyarray" ||
-            o.result === "anycompatiblearray"),
-      ).map((o) => o.name),
+// collation (spec/design/collation.md §1 "Function results"): read from reserved tier t — any
+// kind = "function" overload whose result is text, text[], or anyarray. A non-collatable argument
+// derives no collation, so an overload taking only non-text arguments (the range lower/upper,
+// array_append over i32[]) contributes nothing.
+function functionResultCollatable(t: ReservedTier, name: string): boolean {
+  return t
+    .functionRows(name)
+    .some(
+      (o) =>
+        o.result === "text" ||
+        o.result === "text[]" ||
+        o.result === "anyarray" ||
+        o.result === "anycompatiblearray",
     );
-  }
-  return collatableFunctionNames.has(name);
 }
 
 // commonCollation is the common collation of one set-operation / VALUES output column
@@ -4898,10 +4882,10 @@ export function resolveConcat(
   const tys: ResolvedType[] = [rl.type, rr.type];
   let chosen: { argFamilies: readonly string[]; result: string } | undefined;
   let elem: ResolvedType | null = null;
-  for (const o of OPERATORS) {
+  for (const o of reservedOf(scope).kindRows("concat")) {
     // Only the polymorphic (anyarray-result) rows: matchPoly ignores a concrete slot, so the bytea
     // row (routed above) must not take part.
-    if (o.kind !== "concat" || o.result !== "anycompatiblearray") continue;
+    if (o.result !== "anycompatiblearray") continue;
     const m = matchPoly(o.argFamilies, tys);
     if (m.matched) {
       chosen = o;

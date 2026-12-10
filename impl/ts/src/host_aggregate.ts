@@ -38,16 +38,8 @@ import {
   sigType,
   uuidHostValue,
 } from "./host_type.ts";
-import {
-  isAggregateName,
-  isOrderedSetAggregateName,
-  isRangeCtorName,
-  isScalarFuncName,
-  isVariadicFuncName,
-  isWindowOnlyName,
-} from "./executor.ts";
-import { isSetReturningName } from "./generated.ts";
-import { isHandResolvedName } from "./host_resolve.ts";
+import { isAggregateName, isOrderedSetAggregateName, isRangeCtorName } from "./executor.ts";
+import type { ReservedTier } from "./reserved_tier.ts";
 import { canonicalName, inRange } from "./types.ts";
 import { type Engine, type ResolvedType, resolvedToScalar } from "./executor.ts";
 import type { AggDef } from "./opdef.ts";
@@ -880,9 +872,10 @@ export function newHostAggregate(
   functions: readonly KindedFunction[],
   types: readonly HostTypeEntry[],
   spec: HostAggregateSpec,
+  reserved: ReservedTier,
 ): HostAggEntry {
   const entry = resolveHostAggregate(types, spec);
-  checkNameKind("host aggregate", spec.name, entry.funcKind(), existing, functions);
+  checkNameKind("host aggregate", spec.name, entry.funcKind(), existing, functions, reserved);
   for (const a of existing) {
     if (a.name === entry.name && sameAggSig(a, entry)) {
       throw engineError(
@@ -1207,23 +1200,17 @@ export function describeFuncKind(k: FuncKind): string {
   }
 }
 
-// builtinFuncKind is the kind of a built-in function name, from the shared data: catalog.toml's
-// [[window]], [[aggregate]] (and the hand-resolved json[b]_object_agg family and ordered-set
-// aggregates), [[set_returning]] and hand_resolved_set_returning names, and, for the scalar kind, its
-// function rows, the range constructors and hand_resolved_functions (extensibility.md §4.2.3).
-// "none" when no built-in function has the name.
-export function builtinFuncKind(name: string): FuncKind {
-  if (isWindowOnlyName(name)) return "window";
+// builtinFuncKind is the kind reserved tier t fixed for name (builtin-registration.md D10), from its
+// registrations: catalog.toml's [[window]], [[aggregate]] (and the hand-resolved json[b]_object_agg
+// family and ordered-set aggregates), [[set_returning]] and hand_resolved_set_returning names, and,
+// for the scalar kind, its function rows, the range constructors and hand_resolved_functions
+// (extensibility.md §4.2.3). "none" when no built-in function has the name.
+export function builtinFuncKind(t: ReservedTier, name: string): FuncKind {
+  if (t.isWindowOnlyName(name)) return "window";
   if (isOrderedSetAggregateName(name)) return "orderedSet";
-  if (isAggregateName(name)) return "aggregate";
-  if (isSetReturningName(name)) return "setReturning";
-  if (
-    isScalarFuncName(name) ||
-    isVariadicFuncName(name) ||
-    isRangeCtorName(name) ||
-    isHandResolvedName(name)
-  )
-    return "scalar";
+  if (isAggregateName(t, name)) return "aggregate";
+  if (t.isSetReturningName(name)) return "setReturning";
+  if (t.isScalarFunc(name) || isRangeCtorName(name) || t.isHandResolved(name)) return "scalar";
   return "none";
 }
 
@@ -1233,8 +1220,9 @@ function nameKind(
   name: string,
   hostAggregates: readonly KindedFunction[],
   hostFunctions: readonly KindedFunction[],
+  reserved: ReservedTier,
 ): { kind: FuncKind; builtin: boolean } {
-  const k = builtinFuncKind(name);
+  const k = builtinFuncKind(reserved, name);
   if (k !== "none") return { kind: k, builtin: true };
   const a = hostAggregates.find((g) => g.name === name);
   if (a !== undefined) return { kind: a.funcKind(), builtin: false };
@@ -1249,15 +1237,16 @@ export type KindedFunction = { readonly name: string; funcKind(): FuncKind };
 
 // checkNameKind is the one-kind-per-name rule at registration (builtin-registration.md D10): what (a
 // "host function" or a "host aggregate") registers a name of kind want, 42723 when a built-in or an
-// earlier host registration fixed the name as another kind.
+// earlier host registration fixed the name as another kind. reserved is the builder's reserved tier.
 export function checkNameKind(
   what: string,
   name: string,
   want: FuncKind,
   hostAggregates: readonly KindedFunction[],
   hostFunctions: readonly KindedFunction[],
+  reserved: ReservedTier,
 ): void {
-  const { kind, builtin } = nameKind(name, hostAggregates, hostFunctions);
+  const { kind, builtin } = nameKind(name, hostAggregates, hostFunctions, reserved);
   if (kind === "none" || kind === want) return;
   const origin = builtin ? "a built-in " : "a host ";
   throw engineError(
