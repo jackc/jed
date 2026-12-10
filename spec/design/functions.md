@@ -348,12 +348,21 @@ from the function's signatures (`translate($1, 'a', 'b')` types `$1` text; `tran
 1. **Candidates.** The catalog rows with the call's name and arity whose family matches every
    *typed* argument. An unknown argument matches any slot. No candidate is `42883`, as before.
 2. **One candidate** is selected.
-3. **Several candidates.** At each unknown position, pick a family: `text` if any candidate
-   accepts `text` there (PostgreSQL's preference for the string category), else the family every
-   candidate agrees on. If the candidates disagree and none accepts `text`, the call is **`42725`**
-   (`ambiguous_function`). Then keep the candidates that accept the picked family at every unknown
-   position; exactly one is selected, and anything else is `42725`. The rule depends only on the
-   set of candidates, never on catalog order.
+3. **Several candidates.** PostgreSQL's `func_select_candidate` narrowing over each slot family's
+   category and preferred flag ([scalars.toml](../types/scalars.toml); a family's category is its
+   member types' shared one, preferred when a member is): at each unknown position the category is
+   `S` if any candidate's slot there is `S`, else the one category every candidate's slot shares,
+   else the call is **`42725`** (`ambiguous_function`); the candidates of another category there are
+   dropped, then, if any remaining candidate's slot there is preferred, those whose slot is not.
+   Exactly one candidate must remain; anything else is `42725`. The rule depends only on the set of
+   candidates, never on catalog order. It is the one rule host candidates take too
+   ([host-types.md §6.2](host-types.md); builtin-registration.md D9, built in the Go core
+   2026-12-09, Rust and TypeScript following). Over the catalog it selects exactly what the
+   earlier family rule (`text` if any candidate accepts it, else the family every candidate agrees
+   on) did: `text` is `S` and preferred, and no family besides `text`'s is preferred — `f64` and
+   `timestamptz` carry no preferred flag (D9's divergence from PostgreSQL) — so a disagreement
+   without `text` stays `42725`. verify.rb check 25 simulates both rules over every name, arity
+   and unknown-position set and proves them equal.
 4. **Adoption.** An unknown parameter takes the concrete type of its selected slot's family:
    `integer` → `i64` (the engine's default integer, as for `$1 = 5`), `float` → `f64`, and each
    other family its own scalar (`decimal`, `text`, `boolean`, `bytea`, `uuid`, `date`, `timestamp`,
@@ -369,13 +378,12 @@ PostgreSQL. The same rule chooses between `substring(text, integer)` and the reg
 `SUBSTRING(s FROM '2')` (a bare string literal resolves as `text`) all take the regex form, as
 PostgreSQL does; only an integer argument selects the position form.
 
-When every remaining candidate is a **host** function, step 3 is PostgreSQL's category rule
-instead, with the preferred-type tie-break ([host-types.md §6.2](host-types.md)): host types
-declare a category, and a host overload set is the host's own, so the objection below does not
-apply to it.
+When every remaining candidate is a **host** function, step 3 is the same rule over the host
+slots' declared categories ([host-types.md §6.2](host-types.md)).
 
-**Two PostgreSQL heuristics are deliberately left out** of the built-in rows. PostgreSQL then prefers a category's
-*preferred* type (`float8` among the numeric types) and, failing that, assumes an unknown argument
+**Two PostgreSQL heuristics are deliberately left out** of the built-in rows. PostgreSQL prefers a
+category's *preferred* type (`float8` among the numeric types) — jed keeps the step but marks no
+numeric type preferred — and, failing that, assumes an unknown argument
 has the type shared by the known ones. Neither carries over to jed's catalog, which is
 family-based and holds jed-only overloads (`round(float, integer)`). Applied here
 they would pick overloads PostgreSQL does not have: `round($1, 2)` would type `$1` as `f64` or

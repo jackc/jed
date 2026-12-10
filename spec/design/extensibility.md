@@ -1108,8 +1108,17 @@ apply as to any host function). At `RegisterFunction`:
   index use it is entitled to), and it would make a fact belong to two places;
 - a declared cost (`WithCost`, `WithSizeCost`) is `22023`: the kernel charges its own cost, the
   built-in's, which the function cannot change;
-- a registered cast cannot name such a function yet (`0A000`; casts through engine kernels are
-  builtin-registration.md §3.5 item 3).
+- a registered cast may name such a function (its per-value loops run the kernel's node), and a
+  cast may name a kernel directly with no function at all (`NewEngineKernelCast`, the integer
+  conversion kernels; builtin-registration.md §3.5 item 3, host-types.md §5.2).
+
+**Casts** ([host-types.md §5.2](host-types.md)). `RegisterCast` takes a `HostCast`: `NewHostCast(source,
+target, function, context)` or `NewEngineKernelCast(source, target, kernel, context)`, and, for an
+`implicit` one, `WithCost(n)`, the **coercion cost** an argument converted through it adds in
+matching (default 10; builtin-registration.md D9). Registration enforces **cast ownership** (D1): the
+registering component must own the source or the target type, a host type it registered, so a cast
+between two built-in types is `42501` in every context, as PostgreSQL's `CREATE CAST` requires owning
+one of the types.
 
 **Binding.** A call — spelled as the function or through a host operator bound to it (§4.2.2) — is
 resolved as any host call, then bound to **the built-in's own node**: `int64_add` is the node
@@ -1166,8 +1175,8 @@ a candidate beside the built-in rows and the concrete host functions, never matc
 step.
 
 - An exact or family slot is scored as §4.2's concrete slot and a built-in row's family slot are: a
-  member type at 0, a widening by its `[[arg_coercion]]` cost, a registered implicit host cast at
-  10. An array slot takes its own type at 0 and an array whose elements widen implicitly at the
+  member type at 0, a widening by its argument-coercion cost, a registered implicit host cast at
+  its coercion cost (10 by default). An array slot takes its own type at 0 and an array whose elements widen implicitly at the
   element widening's cost; a range slot only its own type.
 - The **anyelement family** (`anyelement`, `anyarray`, `anyrange`, `anyenum`) binds one type
   exactly, PostgreSQL's `check_generic_type_consistency`: an `anyarray` argument binds its element

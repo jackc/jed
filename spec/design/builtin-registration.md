@@ -8,7 +8,9 @@
 > aggregate extras, format v78), items 1 and 5 (host set-returning functions and `RETURNS
 > SETOF` / `RETURNS TABLE` definitions, format v79; host window functions and `WINDOW`
 > definitions, format v80) and item 4 (ordered-set and hypothetical-set aggregates and
-> ordered-set `CREATE AGGREGATE`, format v81) are built (2026-12-09).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> ordered-set `CREATE AGGREGATE`, format v81) are built (2026-12-09); step 5a (§3.5 items 2–5 and D9's one
+> resolution algorithm, no format change) is built in the Go core (2026-12-09), Rust and
+> TypeScript following.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -609,15 +611,36 @@ so.
    widening chain ties (`42725`). An implicit cast declares its coercion cost (default 10), and
    compare.toml's value `[[arg_coercion]]` rows become the costs of casts.toml's implicit casts.
    The literal-adaptation rows (an integer literal to `i32`) stay engine rules of the role types
-   (D6). M.
+   (D6). M. *Built 2026-12-09 (step 5a, Go; Rust and TypeScript following)*: casts.toml's implicit
+   rows carry `coercion_cost` (the value rows, `text → bpchar` at 3 joining them), compare.toml
+   keeps the literal rows, and `spec/functions/arg_coercions.rb` concatenates the two for codegen.
+   `RegisterCast` takes a `HostCast` whose `WithCost` declares an implicit cast's cost (default 10,
+   `22023` on a non-implicit cast or below 1); the layouts `wide16 → wide32 → wide64` chain at
+   1 / 1 / 2 no longer ties (corpus `types/host_cast_grading_jed.test`).
 3. **Kernel-less casts.** A preloaded cast has no SQL-callable function (`i32 → i64`);
    `RegisterCast` requires one. A named engine kernel serves as the cast's kernel directly (§2). S.
+   *Built 2026-12-09 (step 5a, Go)*: kernels.toml gains the six integer conversion kernels
+   (`int16_to_int32` … `int64_to_int16`), each tied to its casts.toml row by `builtin_cast`
+   (verify.rb checks the row, the slots, `traps` and `preserves_equality`).
+   `NewEngineKernelCast(source, target, kernel, context)` registers a cast with no function (an
+   unnamed registry entry no SQL call reaches, on which a persisted expression records no
+   dependency), and a function naming an engine kernel may back a cast too (the `0A000` is gone):
+   both run as the kernel's built-in node, per value as well.
 4. **I/O casts.** A host type's text casts are rules a registration replaces; a preloaded type's
    are casts.toml entries (`42710`). One rule for both, so a type moving between preloaded and
-   registered does not change which casts may be replaced. S.
+   registered does not change which casts may be replaced. S. *Built 2026-12-09 (step 5a, Go)*: a
+   type's I/O casts are rules its owner's registration replaces, and `42710` means only that the
+   pair already has a registered cast; with item 5 no host can reach a preloaded type's casts.toml
+   I/O entries, which `registerBuiltins` will own (step 5b).
 5. **Cast ownership** (D1): `RegisterCast` checks that the registering component owns the source or
    target type, replacing the `0A000` for an implicit cast between two built-in types. A host
-   cast between two built-in types, explicit ones included, becomes an error. S.
+   cast between two built-in types, explicit ones included, becomes an error. S. *Built 2026-12-09
+   (step 5a, Go)*: `42501` *must be owner of type S or type T* (PostgreSQL's `CREATE CAST` code),
+   checked right after the types resolve; until component tiers exist, "owns" means a host type the
+   same builder registered. `CREATE CAST` between two of jed's types (scalars, or arrays and ranges
+   of them) is `42501` too; a database cast over a host type stays allowed (open question, §8). A
+   file's cast between two built-in types is kept and never applied. The layouts extension's
+   `boolean → decimal` and `i16 → boolean` casts and `types/host_builtin_cast_jed.test` are gone.
 
 ### 3.6 Types
 
@@ -1331,6 +1354,17 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    compare.toml's `[[promotion]]`, `[[comparable]]` and value `[[arg_coercion]]` rows derived and the
    pairwise verify.rb cross-check proving the corpus unchanged (D8, D9). functions.md §9.1,
    arg-coercion.md and host-types.md §2.4 and §6.2 change with it.
+   **5a built in Go** (2026-12-09; Rust and TypeScript following; no format change): the role
+   list and `role` field in scalars.toml (D6; `f32` included), `f64` and `timestamptz` not
+   preferred; coercion costs on casts.toml's implicit casts; compare.toml's `[[promotion]]` and
+   `[[comparable]]` rows cross-checked as derived (verify.rb check 24: per ordered type pair, the
+   comparison type is the cheapest implicit cast's target and `select_common_type` over the casts
+   and categories is defined exactly where the rows say comparable; the `jsonb` rows the engine
+   already honoured were added); the unknown-argument rule is `func_select_candidate` over slot
+   categories for built-in and host candidates alike (check 25 proves it equal to the old family
+   rule over the catalog); built-in common types come from `select_common_type` over the cast data
+   (Go `commonBuiltinScalar`); §3.5 items 2–5 as built above. The derivation needed no special
+   case; the corpus moved only where cast ownership and the new host-cast cases change it.
 6. **Functions and operators through the registry**: catalog.toml codegen emits `registerBuiltins`
    calls instead of resolver tables; resolution reads only the registry, tiered by component
    (D1); dedicated resolvers become resolver hooks (§3.1 item 7), then retire one by one as step
@@ -1374,3 +1408,11 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    sorted input and marks it on the context; a streaming accessor over the sorted group in the
    final; or the direct arguments made visible to the step. The direction would be a context
    read in each. Raised by the step 4 item 4 build (2026-12-09); not blocking.
+8. Whether `CREATE CAST` must own one of its types strictly (step 5a). Cast ownership (D1) makes a
+   cast between two of jed's types `42501`; a database cast between a **host** type and a built-in
+   one (`CREATE CAST (ord32 AS i64)`) stays allowed, though the database owns neither type, as
+   PostgreSQL's rule would refuse it. Options: keep it (a database extends what its environment
+   offers; the host's own casts are already fixed per pair by `42710`), or refuse every cast whose
+   types are not the database's own (enum, composite, domain, row type). Recommended: keep it, since
+   the guarantee D1 protects — jed's own types resolve the same in every environment — holds
+   either way.

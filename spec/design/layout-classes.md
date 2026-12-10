@@ -636,7 +636,7 @@ Step 3 decides what "preloaded" means; step 7 reuses it for every further type.
    its input returns its own jed errors (`22P02`, the existing text). A preloaded type is not host
    code: it is held to the corpus like any jed type and is pure and metered (§12 item 3).
 2. **It is still a built-in name.** Registering a host type or a host cast over `uuid` answers as
-   for any built-in type (`42710`; a cast between two built-in types, §13.9 item 4), and `CREATE TYPE`,
+   for any built-in type (`42501`; a cast between two built-in types, builtin-registration.md D1), and `CREATE TYPE`,
    `DROP TYPE` and `ALTER TYPE` of it answer as for a built-in type, not as for a
    host-registered one (host-types.md §2).
 3. **Persistence.** A preloaded type keeps its stable type code (`uuid` = 8) wherever a type is
@@ -1331,7 +1331,10 @@ leaves open:
    result is the target with the arms in either order). The rows this added are the six json rows
    [json.md §6.1](json.md) already listed and the engine already ran: `text` and `bpchar` → `json`
    and → `jsonb` explicit, `json → jsonb` explicit, and `jsonb → json` assignment. No row was wrong.
-4. **A registered cast between two built-in types** (host-types.md §5.2). Registering one is
+4. **A registered cast between two built-in types** (host-types.md §5.2). *Superseded 2026-12-09 by
+   cast ownership ([builtin-registration.md](builtin-registration.md) D1, step 5a, built in the Go
+   core; Rust and TypeScript following): a host registers no cast between two built-in types, in
+   any context (`42501`), and items 4–5 describe the rule it replaced.* Registering one was
    accepted when the pair has no entry and the context is `explicit` or `assignment`. It is
    `42710` *cast from type S to type T already exists* when the pair has an entry, preloaded or
    registered, in any context; and `0A000` *an implicit cast between two built-in types is not
@@ -1436,7 +1439,9 @@ format v72); §13 says when each of the others lands.
       of a pair with a host type (host-types.md §5.1), which is not a registry entry.
 
     PostgreSQL lets a superuser do all three. The last two are where jed's guarantee that a
-    statement means the same thing in every environment would break (§2).
+    statement means the same thing in every environment would break (§2). *Tightened 2026-12-09*
+    by cast ownership (builtin-registration.md D1): the first is refused too (`42501`), so the
+    built-in pairs are exactly casts.toml's.
 13. **A type's identity is its name — decided.** Built-in scalar types do not keep global type
     codes once they are preloaded types. Each file holds a **type directory**: one entry per
     scalar type it uses, preloaded or registered, carrying the name, component id (a reserved one

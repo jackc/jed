@@ -376,13 +376,14 @@ The category is one printable ASCII character (`0x20`–`0x7E`), `U` (user-defin
 other value is `22023`. PostgreSQL reserves the upper-case letters for its own categories, and a
 host may claim one to join it (`inet` and `cidr` are `I`, §11). A type is not preferred by default.
 Several types of one category may be preferred, as in PostgreSQL. Each built-in type carries
-PostgreSQL's pair ([../types/scalars.toml](../types/scalars.toml): `text` is `S` and preferred,
-`i16`–`i64` and `decimal` are `N`, `f64` is `N` and preferred, `uuid`, `bytea` and the JSON types
-are `U`, …); a preloaded type takes its built-in's pair.
+PostgreSQL's category ([../types/scalars.toml](../types/scalars.toml): `text` is `S` and preferred,
+`i16`–`i64`, `decimal`, `f32` and `f64` are `N`, `uuid`, `bytea` and the JSON types are `U`, …)
+and its preferred flag, except that `f64` and `timestamptz` are not preferred (D9's divergence,
+which keeps jed's resolution unchanged); a preloaded type takes its built-in's pair.
 
-The pair is not recorded in the file (§8). It steers two things only, both where a host type takes
-part: choosing among host candidates for an unknown argument (§6.2) and unifying types (§5.3).
-Built-in overload resolution never reads it ([functions.md §9.1](functions.md)).
+The pair is not recorded in the file (§8). It steers choosing among candidates for an unknown
+argument (§6.2, [functions.md §9.1](functions.md)) and unifying types (§5.3), for built-in and host
+types alike: D9's one algorithm ([builtin-registration.md](builtin-registration.md)).
 
 ### 2.5 Type modifiers
 
@@ -570,21 +571,34 @@ to H*, and a cast from `H` to one is `0A000` *casting from H is not supported ye
 ### 5.2 Registered casts
 
 A host registers a cast from one type to another, backed by a registered host function of
-exactly that one-argument signature:
+exactly that one-argument signature, or computed directly by a named engine kernel
+([builtin-registration.md](builtin-registration.md) §3.5 item 3):
 
 ```
-register_cast(source, target, function_name, context)   -- context: explicit | assignment | implicit
+register_cast(source, target, function_name, context [, cost])   -- context: explicit | assignment | implicit
+register_kernel_cast(source, target, kernel_name, context [, cost])
 ```
 
-`source` and `target` may be any two scalar types, host or built-in (a preloaded type is a
-built-in type, §2.2). Between two **built-in** types a cast is accepted only for a pair that has
-no cast — no row of [casts.toml](../types/casts.toml) and none registered — and only in the
-`explicit` or `assignment` context ([layout-classes.md §13.9](layout-classes.md)): it is purely
-additive, so a statement that ran before keeps its meaning and only a statement that failed gains
-one. Such a cast is an entry of the same cast registry as jed's own casts and behaves as every
-registered cast below does (`boolean → decimal` explicit and `i16 → boolean` assignment in the
-§11.1 extension). An `implicit` one is refused, since it could change which overload or common type
-an existing statement resolves to. A registered cast **replaces** the I/O
+An `implicit` cast carries a **coercion cost** (default 10, any positive integer; only an implicit
+cast declares one, `22023` otherwise): what an argument converted through it adds to a candidate's
+cost in matching (§6.2, [arg-coercion.md §3](arg-coercion.md)), as jed's own implicit casts carry
+theirs in casts.toml (builtin-registration.md D9). A widening chain declares rising costs —
+`wide16 → wide32` 1, `wide32 → wide64` 1, `wide16 → wide64` 2 in the §11.1 extension, as jed's
+`i16 → i32 → i64` — so a call reaching two overloads through it takes the nearer one instead of
+tying.
+
+A **kernel cast** names one of kernels.toml's one-argument kernels whose contract admits the pair
+(an integer conversion kernel, `int16_to_int64` …, between integer-class types); no SQL-callable
+function backs it, a persisted expression records no dependency on it (the kernel is public API),
+and it runs as the kernel's built-in node, rendered by the kernel's name. A function naming an
+engine kernel ([extensibility.md §4.2.5](extensibility.md)) may back an ordinary cast too.
+
+`source` and `target` are scalar types, one of which the registering component owns: a host type
+it registered (**cast ownership**, [builtin-registration.md](builtin-registration.md) D1,
+PostgreSQL's `CREATE CAST` rule). A cast between two **built-in** types — a preloaded type is one,
+§2.2 — is `42501` in every context, so no environment can change how a statement over jed's own
+types resolves; the pairs of [casts.toml](../types/casts.toml) stay fixed. A registered cast is an
+entry of the same cast registry as jed's own casts. A registered cast **replaces** the I/O
 cast of the same pair (so a host can make `inet::text` render differently from the output, as
 PostgreSQL's `text(inet)` cast does). The cast takes the function's volatility, cost and identity;
 a persisted expression containing it records the function as a dependency
@@ -637,8 +651,8 @@ A comparison between `S` and `T` applies the implicit cast `S → T` when one is
 `T → S` is not, and the reverse when only `T → S` is; with neither or both, it is §3's `42804`.
 
 **A built-in function's slot.** An argument of a host type `S` fits a slot of a built-in function
-when an implicit cast `S → B` is registered for a type `B` of the slot's family, at a cost of 10
-(as §6.2's conversion into a host slot), and converts through that cast before the kernel runs
+when an implicit cast `S → B` is registered for a type `B` of the slot's family, at the cast's
+coercion cost (as §6.2's conversion into a host slot), and converts through that cast before the kernel runs
 ([arg-coercion.md §4.2](arg-coercion.md)). When the registered implicit casts from `S` reach more
 than one type of the family, the slot does not admit `S`. A **built-in aggregate's** argument takes
 the same conversion (`string_agg(label_col, ',')`, `string_agg(t, label_col)`) when no overload of
@@ -701,10 +715,13 @@ built-in `lower(text)`.
 | Case | SQLSTATE |
 |---|---|
 | An unknown type name | `42704` |
+| Neither type is a host type the registering component registered (two built-in types) | `42501` *must be owner of type S or type T* |
 | `source` equals `target` | `42P17` |
-| No registered function of that name taking exactly (`source`) and returning `target` | `42883` |
-| The pair already has a cast: a second registration, or two built-in types with a casts.toml row, in any context | `42710` *cast from type S to type T already exists* |
-| An `implicit` cast between two built-in types | `0A000` *an implicit cast between two built-in types is not supported* |
+| A coercion cost on a cast that is not `implicit`, or one below 1 | `22023` |
+| No registered function of that name taking exactly (`source`) and returning `target`; no engine kernel of that name | `42883` |
+| The kernel's contract does not admit the pair (arity, argument or result slot) | `22023` |
+| The function has a prepare hook | `0A000` |
+| The pair already has a registered cast (the one I/O-cast rule: a type's I/O casts, preloaded or registered, are replaced, never duplicated) | `42710` *cast from type S to type T already exists* |
 
 ### 5.3 Unifying a host type with other types
 
@@ -812,8 +829,9 @@ matches, `a <<= b` is `42883` *operator does not exist*. Unspaced SQL lexes as P
 
 Host function and host operator matching ([arg-coercion.md §4](arg-coercion.md)) gains one
 coercion: an argument of type `S` admits a host slot of type `T` when an **implicit** cast `S → T`
-is registered, at a cost of **10** per such argument (above every built-in band, so a built-in
-conversion is always preferred). The argument is converted by the cast function before the kernel
+is registered, at the cast's **coercion cost** per such argument (§5.2; 10 by default, above every
+built-in band, so a built-in conversion is preferred unless the host declares less). The cheapest
+candidate wins, so a widening chain graded 1 / 1 / 2 resolves as jed's integers do. The argument is converted by the cast function before the kernel
 runs, on the row and batch paths alike. A tie is `42725`.
 
 An **unknown** operand — a bare string literal, `NULL` or an untyped `$N` — of a host operator first
@@ -1116,6 +1134,7 @@ PostgreSQL counterpart; its corpus files are jed-only and cross-core-checked.
 | Type | Class | Text form |
 |---|---|---|
 | `ord16`, `ord32`, `ord64` | `int16`, `int32`, `int64` | `#` then an optional `-` and one or more ASCII digits, read as an `i64` (`#-42`); output the same, without leading zeros |
+| `wide16`, `wide32`, `wide64` | `int16`, `int32`, `int64` | as the `ord` types |
 | `hex3`, `hex8`, `hex16` | `bytes(3)`, `bytes(8)`, `bytes(16)` | exactly `2n` hex digits, either case; output in lowercase |
 | `flag` | `bool` | exactly `yes` (true) or `no` (false); output the same |
 
@@ -1136,8 +1155,8 @@ input does not check an `ord16` or `ord32` value's range: that is the engine's c
 | `flag_value(flag)` → `bool` | the value |
 | `flag_from_int(i64)` → `flag` | the integer built as an integer-class value of `flag` (Go `HostIntValue("flag", n)`), so the engine's `22000` applies |
 | `ord_from_bool(bool)` → `ord64` | the boolean built as a `bool`-class value of `ord64` (Go `HostBoolValue("ord64", b)`), so the engine's `22000` applies |
-| `bool_to_decimal(bool)` → `decimal` | `1` for true, `0` for false |
-| `i16_to_bool(i16)` → `bool` | true for a nonzero value, false for zero |
+| `widest(wide32)`, `widest(wide64)` → `text` | the overload's slot type's name (`wide32`, `wide64`) |
+| `rung(wide32, wide64)`, `rung(wide64, wide32)` → `text` | the overload's slot types, comma-separated |
 | `json_size(json)` → `i64` | the length in bytes of the value's text, as stored (whitespace and key order kept) |
 | `jsonb_count(jsonb)` → `i64` | the number of an object's members or an array's elements; `0` for a scalar |
 | `path_size(jsonpath)` → `i64` | the length in bytes of the path's canonical text |
@@ -1153,10 +1172,10 @@ other function keeps the defaults, so `step_value`, as total as `ord_value`, nev
 **Casts:** `i64 → ord64` assignment (via `ord64`), `ord64 → i64` explicit (via `ord_value`);
 `bool → flag` assignment (via `flag`), `flag → bool` explicit (via `flag_value`), so no implicit
 cast reconciles a `flag` with a `boolean` and `flag` stays refused where a boolean is needed.
-Two casts between built-in types that have none in jed or PostgreSQL (§5.2,
-[layout-classes.md §13.9](layout-classes.md); corpus `types/host_builtin_cast_jed.test`):
-`boolean → decimal` explicit (via `bool_to_decimal`) and `i16 → boolean` assignment (via
-`i16_to_bool`), registered after the `flag` casts.
+The `wide` chain's kernel casts (§5.2, corpus `types/host_cast_grading_jed.test`): `wide16 → wide32`
+implicit via `int16_to_int32` at cost 1, `wide32 → wide64` via `int32_to_int64` at 1, `wide16 →
+wide64` via `int16_to_int64` at 2, and `wide64 → wide16` assignment via `int64_to_int16`, registered
+after the `flag` casts.
 **Operators:** `+ (ord64, i64)` via `ord_add`, then the generic operator `<-> (ord64, ord64)` and
 `^ (ord64, ord64)` (a ranked symbol with no built-in meaning), both via `ord_distance` — a symbol jed has no built-in for ([grammar.md §4](grammar.md);
 corpus `types/host_generic_operator_jed.test`).

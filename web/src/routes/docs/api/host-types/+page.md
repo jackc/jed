@@ -21,11 +21,13 @@ is evaluated once when its arguments are constants.
 On the same environment builder, a host also registers:
 
 - **Casts** between its types and other types, as implicit, assignment or explicit casts, each
-  computed by a registered host function. Every host type also casts to and from `text` through
-  its output and input. A host may also add an explicit or assignment cast between two built-in
-  types that have none, such as `boolean` to `numeric`: it only makes statements that failed work.
-  Registering one for a pair that already has a cast is `42710`, and an implicit one between two
-  built-in types is `0A000`.
+  computed by a registered host function or directly by one of jed's integer conversion kernels
+  (`int16_to_int64`, …). Every host type also casts to and from `text` through its output and
+  input. One of the two types must be the host's own: a cast between two built-in types is
+  `42501`, so jed's own types convert the same way in every application. An implicit cast declares
+  a **coercion cost** (default 10): when a call could reach two overloads through implicit casts,
+  the cheaper conversion wins, so a widening chain declared at 1 per step resolves to the nearer
+  type instead of being ambiguous. Registering a pair that already has a cast is `42710`.
 - **Operators**: binary operators over the host's types, each bound to a registered host function.
   The symbol is one of jed's existing operators (`&&`, `<<`, `+`, `||`, …) or any new one that reads
   as a single operator token (`<<=`, `>>=`, `<->`, `#`, up to 63 characters; see
@@ -203,6 +205,10 @@ The category matters in two places, both as in PostgreSQL:
 |---|---|---|---|
 | category | `t.WithCategory('S')` | `.with_category('S')` | `{ …, category: "S" }` |
 | preferred | `t.Preferred()` | `.preferred()` | `{ …, preferred: true }` |
+
+In Go a cast is a `*HostCast`: `jed.NewHostCast("slug", "text", "slug_text", jed.CastImplicit)`,
+`.WithCost(n)` for its coercion cost, or `jed.NewEngineKernelCast(source, target, kernel, context)`
+for a cast computed by a kernel (Rust and TypeScript following).
 
 A registered **implicit** cast from a host type to a built-in type also lets a value of the host
 type fill a built-in function's or aggregate's argument of that type, and an operand of a built-in

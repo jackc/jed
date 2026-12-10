@@ -1799,14 +1799,17 @@ registration errors are in [extensibility.md §4.2.3](extensibility.md).
 ### Host types, casts, operators and GiST opclasses
 
 The same builder registers host **types** (`RegisterType` / `register_type` / `registerType`), casts
-(`RegisterCast` / `register_cast` / `registerCast`), operators over existing binary symbols
+(`RegisterCast` / `register_cast` / `registerCast`; in Go it takes a `*HostCast` built by `NewHostCast`, or by
+`NewEngineKernelCast` for a cast computed directly by an engine kernel, and an implicit one declares
+its coercion cost with `WithCost` (default `DefaultCoercionCost`, 10) — Rust and TypeScript
+following), operators over existing binary symbols
 (`RegisterOperator`; in Go it takes a `*HostOperator` built by `NewHostOperator`, or by
 `NewHostPrefixOperator` for a prefix operator — Rust `HostOperator::prefix`, TypeScript `prefix: true` — and declaring its
 commutator, negator and `Selectivity` class) and a GiST operator class per type (`RegisterGistOpclass`), and the value API
-gains a host kind (`ValHost` / `Value::Host` / `{ kind: "host" }`). A cast may name two built-in
-types when the pair has no cast and its context is explicit or assignment (`42710` for a pair that
-has one, `0A000` for an implicit one — [host-types.md §5.2](host-types.md),
-[layout-classes.md §13.9](layout-classes.md)). The contract, per-core names and errors are in
+gains a host kind (`ValHost` / `Value::Host` / `{ kind: "host" }`). A cast is registered by the component
+owning its source or target type: a cast between two built-in types is `42501` in every context
+(cast ownership, [builtin-registration.md](builtin-registration.md) D1; in Go, Rust and TypeScript
+following — [host-types.md §5.2](host-types.md)). The contract, per-core names and errors are in
 [host-types.md](host-types.md); each core ships PostgreSQL's `inet`/`cidr` as an example extension
 built only on that surface (Go `hostext/inet`, Rust `jed::hostext::inet`, TS `hostext/inet`).
 A type may claim a layout class other than `varbytes` ([host-types.md §2.1](host-types.md)): Go

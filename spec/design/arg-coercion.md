@@ -6,6 +6,12 @@
 > arguments resolve to `decimal` (§6.3), the table lives in compare.toml (§3), and host functions
 > take part (§4.2). Corpus: `expr/arg_coercion.test` (capability `func.arg_coercion`); host
 > behavior: each core's host-function tests.
+>
+> **Step 5a of [builtin-registration.md](builtin-registration.md) (D9), built in the Go core
+> (2026-12-09; Rust and TypeScript following):** the value rows are no longer compare.toml rows but
+> the `coercion_cost` of casts.toml's implicit casts, and a host's implicit cast carries its own
+> (default 10, `HostCast.WithCost`); compare.toml keeps only the literal rows. The table the cores
+> read (`ARG_COERCIONS`) is the two concatenated, value rows first (§3).
 
 ## 1. Problem
 
@@ -58,9 +64,13 @@ conversion has a cost, the candidate with the lowest total wins, and a tie is an
 
 ## 3. Data: the argument-coercion table
 
-The `[[arg_coercion]]` section of [compare.toml](../types/compare.toml), next to the promotion and
-comparability rules it extends. Costs are per **type**, because host-function slots name exact types
-(§4.2). Its rows, in file order (comments abridged):
+Two sources, concatenated by `spec/functions/arg_coercions.rb` (builtin-registration.md D9): the
+**value rows** are casts.toml's `mode = "implicit"` casts, each row's `coercion_cost` its cost (a
+cast *is* the conversion an argument takes), and the **literal rows** are the `[[arg_coercion]]`
+section of [compare.toml](../types/compare.toml), engine rules of the role types (D6). Costs are per
+**type**, because host-function slots name exact types (§4.2). The rows, as they were one table
+(comments abridged; `text → bpchar` at 3 joined the value rows with step 5a, casts.toml's implicit
+cast both ways):
 
 ```toml
 # widening within a tower (value)
@@ -146,15 +156,15 @@ type of that family matches it at cost 0 (as today: `abs(i16)` matches `abs(inte
 slot's cost for an argument outside the family is the cheapest row into any member type, and the
 argument adopts that member: an integer constant in a `float` slot costs 4 and becomes `f64`.
 
-**Checks** ([../functions/verify.rb](../functions/verify.rb) check 18). Every value row (a scalar
-`from`) is backed by a `mode = "implicit"` `[[cast]]` row in casts.toml, and only a literal row
-enters the float family from outside it. Costs are positive integers, each pair appears once, and
+**Checks** ([../functions/verify.rb](../functions/verify.rb) check 18). Every implicit cast carries a
+positive `coercion_cost` and no other cast does; a literal row's source is a literal kind and its
+target a role type; only a literal row enters the float family from outside it. Costs are positive integers, each pair appears once, and
 the band ordering holds. `scripts/gen_catalog.rb` emits the table into each core's operators module
 beside `OPERATORS` (`ARG_COERCIONS` / `argCoercions`).
 
-**Why compare.toml.** compare.toml owns promotion, which this table extends to function arguments.
-Six of its rows are literal adaptations, which are not casts and so have no natural casts.toml
-form. The verify.rb check above still ties the value rows to casts.toml's `mode` lattice.
+**Why two files.** A value row is an implicit cast's cost, so it lives on the cast (D9: one
+algorithm reads registered casts, jed's and a host's alike). Six rows are literal adaptations, which
+are not casts and so stay compare.toml rules of the role types.
 
 **Why `decimal` is cheaper than `float`.** This one ordering is the design's main value judgment.
 It makes an integer argument prefer a `decimal` overload over a binary `float` overload, where
@@ -282,8 +292,9 @@ column was `42883`; the pass gives them the same implicit conversions built-ins 
   rows ([functions.md §9.1](functions.md)). Step 1 still runs first: when a built-in row is a
   candidate for a call with unknown arguments, the built-in rows decide it.
 - **A host argument in a built-in slot.** An argument of a host type fits a built-in slot through
-  a registered implicit cast into one type of the slot's family, at cost 10 (above every band of
-  §3, so any built-in conversion is cheaper), and converts through the cast before the kernel runs
+  a registered implicit cast into one type of the slot's family, at the cast's coercion cost (10 by
+  default, above every band of §3, so any built-in conversion is cheaper unless the host declares
+  less), and converts through the cast before the kernel runs
   ([host-types.md §5.2](host-types.md)). Casts reaching two types of the family admit neither. The
   scored set and the built-in-first tie rule then apply as for any candidate. A database's
   implicit cast (`CREATE CAST … AS IMPLICIT`, [builtin-registration.md](builtin-registration.md)

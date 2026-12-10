@@ -17,8 +17,9 @@ CREATE CAST ( source_type AS target_type )
 ```
 
 ```sql
-CREATE CAST (json AS i64) WITH FUNCTION json_size(json);
-SELECT CAST('[1, 2, 3]'::json AS i64);
+-- money and money_amount(money) are registered by the application
+CREATE CAST (money AS numeric) WITH FUNCTION money_amount(money);
+SELECT CAST(price AS numeric) FROM items;
 ```
 
 The function takes exactly the source type and returns the target type (`42P17`); a bare name with
@@ -29,12 +30,13 @@ several definitions is ambiguous (`42725`). The **context** says where the cast 
 - `AS IMPLICIT` also when a function or operator argument needs converting, as an application's
   implicit cast does.
 
-A cast between two types that already have one (built in, preloaded by the application, or the
-database's) is `42710`, and an implicit cast between two built-in types is `0A000`. The types may
-be built-in or application (host) types, the database's own enums, composite types, domains and
-table row types, or arrays of these. As in PostgreSQL, a cast to or from a domain is created but
-never applied: a domain value converts as its base type does. The function must be one with a
-callback (an application's) rather than one of jed's engine kernels (`0A000`). `WITHOUT FUNCTION` and `WITH INOUT` are `0A000`.
+A cast between two of jed's own types (built-in scalars, or arrays and ranges of them) is `42501`
+*must be owner of type …*, as PostgreSQL refuses a cast over types you do not own, so jed's types
+convert the same way in every database. A cast between two types that already have one (preloaded
+by the application, or the database's) is `42710`. The types may be built-in or application
+(host) types, the database's own enums, composite types, domains and table row types, or arrays of
+these, as long as one of them is not jed's. As in PostgreSQL, a cast to or from a domain is created but
+never applied: a domain value converts as its base type does. `WITHOUT FUNCTION` and `WITH INOUT` are `0A000`.
 
 ## DROP CAST
 
