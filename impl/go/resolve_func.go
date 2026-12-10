@@ -1296,10 +1296,13 @@ func regexFuncNode(s *scope, rfn regexFunc, flagsIdx int, rargs []*rExpr, params
 		if insensitive {
 			pat = foldRegexPattern(pat, s.catalog.session.env.propertyTable())
 		}
-		var err error
-		prog, err = compileRegex(pat)
-		if err != nil {
-			return nil, resolvedType{}, err
+		// A constant pattern that does not compile is left to the per-row compile, so the call raises
+		// where execution first reaches it: PostgreSQL compiles a regexp_* function's pattern at its
+		// first call, and jed folds no raise (builtin-registration.md D7, §7 step 6b). A call no row
+		// reaches, a NULL argument and EXPLAIN raise nothing; the first row evaluated raises the error
+		// the resolve-time compile would have.
+		if p, err := compileRegex(pat); err == nil {
+			prog = p
 		}
 	}
 	var result resolvedType

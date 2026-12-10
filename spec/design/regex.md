@@ -452,6 +452,19 @@ resolved node (`RExpr::Regex.program = Some(prog)`); a non-constant pattern stor
 compiles per row at eval. (Precedent: jed already mutates a resolved node at plan time —
 `fold_uncorrelated_in_rexpr`.)
 
+**A constant pattern that does not compile** raises where it is first compiled at run time, for the
+`regexp_*` functions and `substring`'s regex form: the node is built as for a non-constant pattern,
+so the first row that reaches the call raises the error (`2201B`, or `54001` for an oversized
+program) and a call no row reaches, a `NULL` argument, a `CHECK` no row evaluates and `EXPLAIN`
+raise nothing. This is PostgreSQL's timing — it compiles a function's pattern at the first call —
+except that PostgreSQL folds an all-constant call and raises while planning, which jed never does
+([builtin-registration.md](builtin-registration.md) D7, §7 step 6b; corpus
+`expr/regexp_constant_pattern_timing.test`). It is a prepare hook's rule (§3.2 item 4 there), so the
+functions keep it when they register as signatures. The `~`, `~*`, `!~`, `!~*` and `SIMILAR TO`
+operators and `SIMILAR` `substring` still raise at resolve; PostgreSQL raises for an operator while
+planning when it is a restriction (its selectivity estimator compiles the constant pattern), at the
+first call elsewhere. (Not built in Rust and TypeScript yet: they raise at resolve.)
+
 **Charging compile cost deterministically** (the cross-core contract):
 
 - **Constant (precompiled):** charge `regex_compile × |program|` **once per statement execution**,

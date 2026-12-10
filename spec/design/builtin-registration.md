@@ -268,7 +268,9 @@ so.
    are step 6's to settle as each moves: a hook raises a bad constant where execution first reaches
    the call (the built-in regular expressions raise at resolve, regex.md §5), and a bare string
    literal in an `"any"` slot is `text` (PostgreSQL's `unknown`), as jed's own `concat` already
-   reads it. None migrates in step 3c; step 6 moves them.
+   reads it. None migrates in step 3c; step 6 moves them. *Settled in step 6b (§7):* the `regexp_*`
+   functions raise a bad constant pattern at first evaluation now; the regex operators keep
+   resolve-time raising; the `"any"` names already read a literal as `text`.
 5. **Adapting literals into non-scalar slots** (a bare `'{a,b}'` as `text[]`, a jsonpath literal
    compiled at resolve). Follows from item 2 plus a resolve-time hook (§3.2 item 4). M. *Built (step
    3b; [extensibility.md §4.2.7](extensibility.md)), the jsonpath compilation excepted:* a bare
@@ -1559,6 +1561,30 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      dedicated resolvers exist for exactly them. Retiring a class A hook therefore needs the catalog
      rows resolved by the signature matcher, which the design places in 6c (rows registered through
      `RegisterFunction` naming kernels) and 6b's text assumes earlier.
+
+     **The two step 3c differences, settled per name.**
+     1. *A bad constant regular expression* raises where execution first reaches the call for
+        `resolve_regexp`'s and `resolve_regexp_set`'s names and `substring`'s regex form — §3.2 item
+        4's rule, built in this step (Go) on the hooks, so their later move to a prepare hook changes
+        nothing. PostgreSQL compiles a `regexp_*` pattern at the function's first call: over an
+        empty table `SELECT regexp_replace(x, '(', 'y') FROM t` returns no rows and `EXPLAIN` of it
+        succeeds, a `NULL` argument gives `NULL`, and a `CHECK` over such a call is accepted until a
+        row reaches it. An all-constant call PostgreSQL folds and raises while planning, which D7
+        leaves to execution. A constant pattern that does not compile is left to the per-row compile,
+        whose first row raises the same error (regex.md §5; corpus
+        `expr/regexp_constant_pattern_timing.test`, oracle-checked; no existing record moved).
+        Unchanged: the `~`, `~*`, `!~`, `!~*` and `SIMILAR TO` operators and `SIMILAR` `substring`
+        still raise at resolve. They are operators, not 6b's names, and PostgreSQL raises for them
+        while planning in a restriction clause (its selectivity estimator compiles the constant
+        pattern: `EXPLAIN … WHERE x ~ '('` raises over an empty table) and at the first call
+        elsewhere. A jsonpath function's bad constant path stays a resolve-time error: it is a
+        literal's input as `jsonpath`, which PostgreSQL raises in parse analysis
+        (`jsonb_path_exists(x, '$$bad')` over an empty table raises).
+     2. *A bare string literal in an `"any"` slot* is `text` for every built-in `"any"` name
+        (`concat`, `concat_ws`, `format`, `num_nulls`, `num_nonnulls`, `json[b]_build_*`), as they
+        already read it. PostgreSQL passes it as `unknown`, which each renders and counts as text
+        (`json_build_object('a', 'b')` is `{"a" : "b"}`, `num_nulls('a')` is 0); only `pg_typeof`,
+        which jed lacks, observes the type. No result moves.
    - **6c, rows name kernels; types by entry.** kernels.toml grows to name each catalog row's arm,
      and `registerBuiltins` registers the rows through `RegisterFunction`, `RegisterOperator` and
      `RegisterAggregate` naming those kernels, which retires 6a's bootstrap exception. A row's
