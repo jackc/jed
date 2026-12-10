@@ -73,6 +73,15 @@ type reservedTier struct {
 	// fnForms is the registrations' call forms by name and then argument count
 	// (reservedTier.functionForms), built with them.
 	fnForms map[string][][]hostCallForm
+	// ops are the reserved component's operators — every catalog operator row with a symbol at each
+	// type tuple, registered through RegisterOperator (registerReservedOperators,
+	// builtin-registration.md §7 step 6c item 3) — and opFns the functions they name, which no call
+	// by name reaches (an operator's function is named by its kernel). opsBySymbol indexes ops.
+	// Built once per process, on first use (operatorRegistrations; opOnce).
+	opOnce      sync.Once
+	ops         []hostOperatorEntry
+	opFns       []hostFuncEntry
+	opsBySymbol map[string][]int
 }
 
 // opKernelKey is an operator row's name and the scalar types it runs at (b is scalarNone for a

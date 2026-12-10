@@ -1,0 +1,388 @@
+package jed
+
+import "fmt"
+
+// The reserved component's operators registered through the public path (builtin-registration.md §7
+// step 6c item 3): every catalog.toml operator row with a symbol is registered once per type tuple it
+// runs at (reservedOperatorRows, generated from catalog.toml and kernels.toml) as a host registers an
+// operator — a function naming the row's engine kernel (NewEngineKernelFunction) and the operator
+// naming that function (RegisterOperator) — under the reserved component, while the reserved tier's
+// builder seeds. The comparison and pattern rows register closed (D8): their symbols take no host
+// operator. Built once per process on first use and shared by every environment.
+
+// reservedOperatorRow is one generated operator registration: symbol over (left, right) — left ""
+// for a prefix operator — computed by the function of kernel's name at those types, returning result
+// (a type or a polymorphic pseudo-type).
+type reservedOperatorRow struct {
+	symbol, kernel, left, right, result string
+}
+
+// registerReservedOperators registers jed's operators (reservedOperatorRows) through the public
+// registrations a host makes: each row's function (the kernel's name at the row's types, once per
+// distinct signature) and then its operator.
+func registerReservedOperators(b *EnvironmentBuilder) {
+	for i := range reservedOperatorRows {
+		o := &reservedOperatorRows[i]
+		args := []string{o.left, o.right}
+		if o.left == "" {
+			args = args[1:]
+		}
+		if b.namedFunction(o.kernel, args) < 0 {
+			if err := b.RegisterFunction(NewEngineKernelFunction(o.kernel, args, o.result, o.kernel)); err != nil {
+				panic("BUG: registering a reserved operator's function: " + err.Error())
+			}
+		}
+		op := NewHostOperator(o.symbol, o.kernel, o.left, o.right)
+		if o.left == "" {
+			op = NewHostPrefixOperator(o.symbol, o.kernel, o.right)
+		}
+		if err := b.RegisterOperator(op); err != nil {
+			panic("BUG: registering a reserved operator: " + err.Error())
+		}
+	}
+}
+
+// operandSig is an operator registration's operand type named name: a registered type, or — only
+// while jed's own registrations seed — a polymorphic pseudo-type, as noSig (its function's slot
+// carries it).
+func (b *EnvironmentBuilder) operandSig(name string) (hostSigType, error) {
+	if b.seeding && isPolymorphicTypeName(name) {
+		return noSig, nil
+	}
+	return b.sigType(name)
+}
+
+// operatorFunction is the index of the scalar function an operator registration names: name taking
+// exactly sigs (a concrete signature), or — while seeding — the function of name whose declared
+// argument types are names (a polymorphic one); -1 when none.
+func (b *EnvironmentBuilder) operatorFunction(name string, names []string, sigs []hostSigType) int {
+	for i := range b.functions {
+		f := &b.functions[i]
+		if f.name != name || !f.scalar() {
+			continue
+		}
+		if !f.generic() && sameSig(f.argTypes, sigs) {
+			return i
+		}
+	}
+	if b.seeding {
+		return b.namedFunction(name, names)
+	}
+	return -1
+}
+
+// namedFunction is the index of the builder's scalar function of name whose declared argument types
+// are spelled names, -1 when none.
+func (b *EnvironmentBuilder) namedFunction(name string, names []string) int {
+	for i := range b.functions {
+		f := &b.functions[i]
+		if f.name != name || !f.scalar() || len(f.argTypes) != len(names) {
+			continue
+		}
+		slots := f.signatureSlots()
+		match := true
+		for j, sl := range slots {
+			match = match && sl.name() == names[j]
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
+// markReservedOperator marks an operator registered while jed's own registrations seed as reserved
+// (its function id the reserved tier's) and records its polymorphic operands.
+func (b *EnvironmentBuilder) markReservedOperator(e *hostOperatorEntry, left, right string) {
+	if !b.seeding {
+		return
+	}
+	e.reserved = true
+	for i, n := range []string{left, right} {
+		if isPolymorphicTypeName(n) {
+			e.slots[i] = n
+		}
+	}
+}
+
+// registerOperators registers the reserved component's operators (registerReservedOperators) through
+// a builder that seeds with this tier as its reserved one, and keeps their functions and entries in
+// the tier, indexed by symbol: the process-wide registrations every environment shares.
+func (t *reservedTier) registerOperators() {
+	b := &EnvironmentBuilder{reserved: t, seeding: true}
+	registerReservedOperators(b)
+	t.opFns = b.functions
+	t.ops = b.operators
+	t.opsBySymbol = indexByKey(len(t.ops), func(i int) string { return t.ops[i].symbol })
+}
+
+// operatorRegistrations is the reserved operators and their functions, registered on first use.
+func (t *reservedTier) operatorRegistrations() ([]hostOperatorEntry, []hostFuncEntry) {
+	t.opOnce.Do(t.registerOperators)
+	return t.ops, t.opFns
+}
+
+// operatorsSpelled is the ids (indexes into operatorRegistrations' entries) of the reserved
+// operators of symbol, binary and prefix, in registration order.
+func (t *reservedTier) operatorsSpelled(symbol string) []int {
+	t.opOnce.Do(t.registerOperators)
+	return t.opsBySymbol[symbol]
+}
+
+// operatorFunctionOf is reserved operator o's function.
+func (t *reservedTier) operatorFunctionOf(o *hostOperatorEntry) *hostFuncEntry {
+	if !o.reserved {
+		panic("BUG: operatorFunctionOf on a host operator")
+	}
+	_, fns := t.operatorRegistrations()
+	return &fns[o.fn]
+}
+
+// operatorMatcherPath routes the arithmetic and comparison operators through the operator matcher
+// over the reserved operator registrations (the cross-check flips it; default the hand-written
+// dispatch).
+var operatorMatcherPath = false
+
+// resolveArithmeticOperator chooses and binds an arithmetic operator (`+ - * / %`, a range set
+// operation) over resolved operands through the operator matcher: no operator is 42883, several
+// equally good 42725.
+func resolveArithmeticOperator(s *scope, op binaryOp, rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType, params *paramTypes) (*rExpr, resolvedType, error) {
+	sym := binaryOpSymbol(op)
+	ch, m := reservedOf(s).matchBinaryOperator(sym, lt, rt)
+	switch m {
+	case operatorNone:
+		if (op == opAdd || op == opSub || op == opMul) && (lt.kind == rtRange || rt.kind == rtRange) {
+			return nil, resolvedType{}, noSetOpOverload()
+		}
+		return nil, resolvedType{}, noOperator(sym, lt, rt)
+	case operatorAmbiguous:
+		return nil, resolvedType{}, newError(AmbiguousFunction, fmt.Sprintf("operator is not unique: %s %s %s", rtName(lt), sym, rtName(rt)))
+	}
+	node, ty := bindReservedOperator(ch, rl, rr)
+	// timestamptz ± interval shifts in the session zone (interval.md §5), so it depends on the
+	// session zone — nonimmutable (42P17 in an index expression) — unless the interval is a constant
+	// pure time-of-day span (index-dependencies.md).
+	if ty.kind == rtTimestamptz && !zonelessIntervalShift(rl, rr) {
+		params.nonimmutable = true
+	}
+	return node, ty, nil
+}
+
+// comparisonOperatorNode is the node of a comparison (`= <> < > <= >=`) over a comparable operand
+// pair (classifyComparable): the reserved operator the matcher chooses, bound; a pair of one type no
+// operator takes as written, or no operator at all, compares by its type's own order (D8: a
+// comparison never converts a type to another to compare it with itself).
+func comparisonOperatorNode(s *scope, op binaryOp, rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType, _ *paramTypes) *rExpr {
+	ch, m := reservedOf(s).matchBinaryOperator(binaryOpSymbol(op), lt, rt)
+	a, b := operandOrSibling(lt, rt), operandOrSibling(rt, lt)
+	oneType := resolvedTypeEqual(a, b)
+	if m != operatorMatched || (oneType && !resolvedTypeEqual(ch.at[0], a)) {
+		return &rExpr{kind: reCompare, op: op, lhs: rl, rhs: rr}
+	}
+	node, _ := bindReservedOperator(ch, rl, rr)
+	return node
+}
+
+// bindReservedOperator binds the chosen reserved operator's kernel over its operands (the function
+// the operator names, at the types it runs at), as a registration naming the kernel is bound, and
+// gives its result type: the function's, or a polymorphic result's binding (a range set operation's
+// range type).
+func bindReservedOperator(ch operatorChoice, rl, rr *rExpr) (*rExpr, resolvedType) {
+	k := ch.fn.ekernel
+	result, ty := scalarNone, ch.at[0]
+	elem := scalarNone
+	for _, a := range ch.at {
+		if a.kind == rtRange {
+			elem, _ = resolvedRangeElementScalar(a.elem)
+			ty = a
+			break
+		}
+	}
+	switch {
+	case !ch.fn.generic():
+		result, ty = ch.fn.result.scalar, resolvedTypeOf(ch.fn.result.scalar)
+	case ch.fn.rule.kind == resultFixed:
+		ty = ch.fn.rule.fixed.sig.resolved()
+	}
+	node, err := engineKernelBinders[k.name](kernelCall{k: k, ops: [2]*rExpr{rl, rr}, result: result, elem: elem})
+	if err != nil {
+		panic("BUG: operator kernel " + k.name + " failed to bind: " + err.Error())
+	}
+	return node, ty
+}
+
+// polymorphicOperator is the reserved operator of symbol whose operands are the pseudo-types f0 and
+// f1 (a containment or positional operator over arrays or ranges, the operand pair's binding already
+// checked by its resolver), bound at the operand types a and b.
+func (t *reservedTier) polymorphicOperator(symbol, f0, f1 string, a, b resolvedType) operatorChoice {
+	ops, fns := t.operatorRegistrations()
+	for _, id := range t.operatorsSpelled(symbol) {
+		if o := &ops[id]; !o.prefix && o.slots == [2]string{f0, f1} {
+			return operatorChoice{op: o, fn: &fns[o.fn], at: [2]resolvedType{a, b}}
+		}
+	}
+	panic("BUG: no reserved operator " + symbol + "(" + f0 + ", " + f1 + ")")
+}
+
+// concatOperator is the first polymorphic reserved `||` operator, in registration order, whose
+// pseudo-types bind the operand types tys (matchPoly), with the element type it binds; ok=false when
+// none does (the array concatenations; array-functions.md §8.1).
+func (t *reservedTier) concatOperator(tys []resolvedType) (operatorChoice, *resolvedType, bool) {
+	ops, fns := t.operatorRegistrations()
+	for _, id := range t.operatorsSpelled("||") {
+		o := &ops[id]
+		if o.prefix || o.slots == ([2]string{}) {
+			continue
+		}
+		if elem, ok := matchPoly(o.slots[:], tys); ok {
+			return operatorChoice{op: o, fn: &fns[o.fn], at: [2]resolvedType{tys[0], tys[1]}}, elem, true
+		}
+	}
+	return operatorChoice{}, nil, false
+}
+
+// prefixOperatorFor is the reserved prefix operator of symbol taking an operand of type t exactly;
+// ok=false when none does.
+func (t *reservedTier) prefixOperatorFor(symbol string, ty resolvedType) (operatorChoice, bool) {
+	ops, fns := t.operatorRegistrations()
+	own, ok := sigOfResolved(ty)
+	if !ok {
+		return operatorChoice{}, false
+	}
+	for _, id := range t.operatorsSpelled(symbol) {
+		if o := &ops[id]; o.prefix && own.equal(o.right) {
+			return operatorChoice{op: o, fn: &fns[o.fn], at: [2]resolvedType{ty}}, true
+		}
+	}
+	return operatorChoice{}, false
+}
+
+// operatorChoice is the operator matcher's choice for a binary call: the reserved operator, its
+// function (naming the kernel) and the operand types the operator runs at — its operand types, a
+// polymorphic operand's bound type.
+type operatorChoice struct {
+	op *hostOperatorEntry
+	fn *hostFuncEntry
+	at [2]resolvedType
+}
+
+// operatorMatch is how the operator matcher answered: one operator, none, or several equally good.
+type operatorMatch uint8
+
+const (
+	operatorMatched operatorMatch = iota
+	operatorNone
+	operatorAmbiguous
+)
+
+// matchBinaryOperator chooses the reserved binary operator of symbol for operands of types lt and rt
+// (rtNull for an unknown-typed operand: a bare NULL), as PostgreSQL's oper_select_candidate chooses
+// among the operators of a name (builtin-registration.md §7 step 6c item 3): an operator taking
+// exactly the operand types; with one unknown operand, one taking the other operand's type for both
+// (PostgreSQL's binary_oper_exact); then the implicit-coercion pass over the operators whose operands
+// the arguments reach through their implicit casts (arg-coercion.md §3), the cheapest winning and,
+// among equally cheap ones, the one with the most operands taken as written. A polymorphic operator
+// binds its pseudo-types (two ranges of one element type for anyrange × anyrange).
+func (t *reservedTier) matchBinaryOperator(symbol string, lt, rt resolvedType) (operatorChoice, operatorMatch) {
+	ops, fns := t.operatorRegistrations()
+	ids := t.operatorsSpelled(symbol)
+	choice := func(id int, a, b resolvedType) operatorChoice {
+		o := &ops[id]
+		return operatorChoice{op: o, fn: &fns[o.fn], at: [2]resolvedType{a, b}}
+	}
+	exact := func(a, b resolvedType) (int, resolvedType, resolvedType, bool) {
+		for _, id := range ids {
+			o := &ops[id]
+			if o.prefix {
+				continue
+			}
+			if x, y, ok := operandsExactly(o, a, b); ok {
+				return id, x, y, true
+			}
+		}
+		return 0, resolvedType{}, resolvedType{}, false
+	}
+	lNull, rNull := lt.kind == rtNull, rt.kind == rtNull
+	switch {
+	case !lNull && !rNull:
+		if id, a, b, ok := exact(lt, rt); ok {
+			return choice(id, a, b), operatorMatched
+		}
+	case lNull && !rNull:
+		if id, a, b, ok := exact(rt, rt); ok {
+			return choice(id, a, b), operatorMatched
+		}
+	case rNull && !lNull:
+		if id, a, b, ok := exact(lt, lt); ok {
+			return choice(id, a, b), operatorMatched
+		}
+	}
+	// The coercion pass.
+	best, bestExact, found, tied := 0, 0, -1, false
+	for _, id := range ids {
+		o := &ops[id]
+		if o.prefix || o.slots != ([2]string{}) {
+			continue
+		}
+		cost, exactCount, ok := operandCoercion(lt, o.left)
+		if !ok {
+			continue
+		}
+		c2, e2, ok := operandCoercion(rt, o.right)
+		if !ok {
+			continue
+		}
+		cost += c2
+		exactCount += e2
+		switch {
+		case found < 0 || cost < best || (cost == best && exactCount > bestExact):
+			best, bestExact, found, tied = cost, exactCount, id, false
+		case cost == best && exactCount == bestExact:
+			tied = true
+		}
+	}
+	switch {
+	case found < 0:
+		return operatorChoice{}, operatorNone
+	case tied:
+		return operatorChoice{}, operatorAmbiguous
+	}
+	o := &ops[found]
+	return choice(found, o.left.resolved(), o.right.resolved()), operatorMatched
+}
+
+// operandsExactly reports whether operator o takes operands of types a and b as they are, and the
+// types it runs them at: its concrete operand types, or a polymorphic operator's bound ones.
+func operandsExactly(o *hostOperatorEntry, a, b resolvedType) (resolvedType, resolvedType, bool) {
+	if o.slots == ([2]string{}) {
+		as, aok := sigOfResolved(a)
+		bs, bok := sigOfResolved(b)
+		return a, b, aok && bok && as.equal(o.left) && bs.equal(o.right)
+	}
+	if o.slots == [2]string{"anyrange", "anyrange"} && a.kind == rtRange && resolvedTypeEqual(a, b) {
+		return a, b, true
+	}
+	return resolvedType{}, resolvedType{}, false
+}
+
+// operandCoercion is the cost of bringing an operand of type t to an operator's operand type to
+// through an implicit cast (arg-coercion.md §3) and whether it is taken as written (1) or not (0);
+// an unknown operand (rtNull) reaches any type at no cost. ok=false when no implicit cast reaches it.
+func operandCoercion(t resolvedType, to hostSigType) (cost, exact int, ok bool) {
+	if t.kind == rtNull {
+		return 0, 0, true
+	}
+	own, ok := sigOfResolved(t)
+	if !ok {
+		return 0, 0, false
+	}
+	if own.equal(to) {
+		return 0, 1, true
+	}
+	if own.isHost() || to.isHost() {
+		return 0, 0, false
+	}
+	st, sok := resolvedToScalar(t)
+	cost, _, ok = cheapestCoercion(argSource{kind: argTyped, scalar: st, scalarOK: sok, rt: t}, func(s scalarType) bool { return s == to.scalar })
+	return cost, 0, ok
+}

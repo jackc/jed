@@ -2571,6 +2571,17 @@ func collateNode(s *scope, collation string, inner *rExpr, ty resolvedType) (*rE
 // The node is the neg row's kernel at the operand's type (builtin-registration.md §7 step 6c item
 // 1 (b)), from the process-wide reserved tier every registry shares.
 func negNode(rop *rExpr, ty resolvedType) (*rExpr, resolvedType, error) {
+	if operatorMatcherPath {
+		ch, ok := builtinTier().prefixOperatorFor("-", ty)
+		if !ok {
+			if ty.kind == rtNull {
+				return nil, resolvedType{}, ambiguousOperator("-", false)
+			}
+			return nil, resolvedType{}, noPrefixOperator("-", ty)
+		}
+		node, rty := bindReservedOperator(ch, rop, nil)
+		return node, rty, nil
+	}
 	var st scalarType
 	switch ty.kind {
 	case rtInt:
@@ -5747,6 +5758,9 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 		// operands must be ranges of a common element type, else 42883 (matching PG's "operator does not
 		// exist"); the numeric/temporal arithmetic below never sees a range. `/` and `%` have no range
 		// meaning and fall straight through.
+		if operatorMatcherPath {
+			return resolveArithmeticOperator(s, b.Op, rl, lt, rr, rt, params)
+		}
 		if (b.Op == opAdd || b.Op == opSub || b.Op == opMul) && (lt.kind == rtRange || rt.kind == rtRange) {
 			return resolveRangeSetOp(s, b.Op, rl, lt, rr, rt)
 		}
@@ -5887,11 +5901,15 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 		// A comparison row's kernel (builtin-registration.md §7 step 6c item 1 (b)); a type no catalog
 		// comparison row names compares by its own order (D8).
 		var node *rExpr
-		ca, cb := comparisonOperands(lt, rt)
-		if rk := reservedOf(s).binaryOpKernel(b.Op, ca, cb, scalarNone); rk != nil {
-			node = mustBindOperator(rk, rl, rr, scalarNone, scalarNone)
+		if operatorMatcherPath {
+			node = comparisonOperatorNode(s, b.Op, rl, lt, rr, rt, params)
 		} else {
-			node = &rExpr{kind: reCompare, op: b.Op, lhs: rl, rhs: rr}
+			ca, cb := comparisonOperands(lt, rt)
+			if rk := reservedOf(s).binaryOpKernel(b.Op, ca, cb, scalarNone); rk != nil {
+				node = mustBindOperator(rk, rl, rr, scalarNone, scalarNone)
+			} else {
+				node = &rExpr{kind: reCompare, op: b.Op, lhs: rl, rhs: rr}
+			}
 		}
 		node.collation = coll
 		return node, resolvedType{kind: rtBool}, nil

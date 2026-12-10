@@ -1457,6 +1457,22 @@ func resolveConcat(s *scope, lhs, rhs exprNode, ag *aggCtx, params *paramTypes) 
 	// polymorphic (anyarray-result) rows: matchPoly ignores a concrete slot, so the bytea row (routed
 	// above) must not take part.
 	tys := []resolvedType{lt, rt}
+	if operatorMatcherPath {
+		ch, elem, ok := reservedOf(s).concatOperator(tys)
+		if !ok {
+			return nil, resolvedType{}, noOverload()
+		}
+		result, err := polyResultType(polymorphicSlotName(ch.fn.rule.poly), elem)
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		if elem != nil {
+			rl = coerceCompatibleArg(rl, lt, ch.op.slots[0], *elem)
+			rr = coerceCompatibleArg(rr, rt, ch.op.slots[1], *elem)
+		}
+		node, _ := bindReservedOperator(ch, rl, rr)
+		return node, result, nil
+	}
 	var desc *operatorDesc
 	var elem *resolvedType
 	for _, o := range reservedOf(s).kindRows("concat") {
@@ -1615,6 +1631,10 @@ func resolveSetOp(s *scope, op binaryOp, lhs, rhs exprNode, ag *aggCtx, params *
 			return nil, resolvedType{}, err
 		}
 	}
+	if operatorMatcherPath {
+		node, _ := bindReservedOperator(reservedOf(s).polymorphicOperator(binaryOpSymbol(op), "anyarray", "anyarray", lt, rt), rl, rr)
+		return node, resolvedType{kind: rtBool}, nil
+	}
 	return mustBindOperator(reservedOf(s).polyKernel(op.containmentName(), "anyarray", "anyarray"), rl, rr, scalarNone, scalarNone),
 		resolvedType{kind: rtBool}, nil
 }
@@ -1645,6 +1665,19 @@ func (op binaryOp) containmentName() string {
 // range, or one of `@>` / `<@`'s element overloads): the row's kernel, over a range of elem
 // (builtin-registration.md §7 step 6c item 1 (b)).
 func rangeOpNode(s *scope, op binaryOp, f0, f1 string, rl, rr *rExpr, elem scalarType) *rExpr {
+	if operatorMatcherPath {
+		er := resolvedTypeOf(elem)
+		rng := resolvedType{kind: rtRange, elem: &er}
+		a, b := rng, rng
+		if f0 == "anyelement" {
+			a = er
+		}
+		if f1 == "anyelement" {
+			b = er
+		}
+		node, _ := bindReservedOperator(reservedOf(s).polymorphicOperator(binaryOpSymbol(op), f0, f1, a, b), rl, rr)
+		return node
+	}
 	return mustBindOperator(reservedOf(s).polyKernel(op.containmentName(), f0, f1), rl, rr, scalarNone, elem)
 }
 
@@ -2302,6 +2335,11 @@ func resolveByteaConcat(s *scope, lhs, rhs exprNode, fl, fr firstPass, ag *aggCt
 			fmt.Sprintf("operator does not exist: %s || %s", rtName(at), rtName(bt)))
 	}
 	// The bytea || bytea row's kernel (builtin-registration.md §7 step 6c item 1 (b)).
+	if operatorMatcherPath {
+		ch, _ := reservedOf(s).matchBinaryOperator("||", byteaRT, byteaRT)
+		node, _ := bindReservedOperator(ch, a, b)
+		return node, byteaRT, nil
+	}
 	return mustBindOperator(reservedOf(s).operatorKernel("concat", 2, byteaRT, byteaRT, scalarNone), a, b, scalarBytea, scalarNone), byteaRT, nil
 }
 
@@ -2338,6 +2376,11 @@ func resolveTextConcat(s *scope, lhs, rhs exprNode, fl, fr firstPass, ag *aggCtx
 	// same node over the converted operand.
 	if textLike(fl.ty) && textLike(fr.ty) {
 		text := resolvedType{kind: rtText}
+		if operatorMatcherPath {
+			ch, _ := reservedOf(s).matchBinaryOperator("||", text, text)
+			node, _ := bindReservedOperator(ch, a, b)
+			return node, text, nil
+		}
 		return mustBindOperator(reservedOf(s).operatorKernel("concat", 2, text, text, scalarNone), a, b, scalarText, scalarNone), text, nil
 	}
 	return &rExpr{kind: reScalarFunc, sfunc: sfTextConcat, sargs: []*rExpr{a, b}, result: scalarText, immutableCall: true},

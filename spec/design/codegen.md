@@ -163,7 +163,9 @@ eval *logic* they dispatch to stays hand-written (§2).
   `catalog.toml`'s results ([builtin-registration.md §7](builtin-registration.md) step 6c item 3):
   Go's `registerReservedFunctions`, the `RegisterFunction` calls themselves, and Rust's and
   TypeScript's `RESERVED_FUNCTION_ROWS`, the rows each core's reserved tier registers through its
-  public registration's validation. The same files carry the
+  public registration's validation — and its operator registrations (Go's `reservedOperatorRows`,
+  so far Go only): one per type tuple of every operator row with a symbol, naming its kernel, which
+  the reserved tier registers through `RegisterFunction` and `RegisterOperator`. The same files carry the
   **type codecs** (`[[codec]]`, `ENGINE_CODEC_ROWS` / `engineCodecRows`;
   [builtin-registration.md §3.6](builtin-registration.md) item 1): each codec's name, its type, that
   type's class and `bytes(n)` width (derived from `scalars.toml`), its typmod packing, session input

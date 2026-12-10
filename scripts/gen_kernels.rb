@@ -233,6 +233,58 @@ def go_reserved_functions
   end.join("\n")
 end
 
+# The reserved component's operator registrations (builtin-registration.md §7 step 6c item 3): one
+# per type tuple of every catalog.toml operator row with a symbol, in catalog order, as the public
+# registration spells it — [symbol, kernel, left, right, result], left "" for a prefix operator. A
+# row's kernel named by exact argument types registers at those types; one named by the row's
+# families registers at every tuple of its families' member types, as PostgreSQL has one operator per
+# type pair (§8 item 14), and a polymorphic row once at its pseudo-types. A promoted result is the
+# tuple's higher-ranked member. The operator names its kernel's function (a reserved registration of
+# the kernel's name at the tuple's types).
+def reserved_operators
+  @reserved_operators ||= begin
+    members = Hash.new { |h, f| h[f] = [] }
+    scalars.each { |t| members[t["family"]] << t["id"] }
+    rank = scalars.each_with_index.to_h { |t, i| [t["id"], i] }
+    family_of = scalars.to_h { |t| [t["id"], t["family"]] }
+    rows = TomlRB.load_file(CATALOG).fetch("operator").select { |o| o["kind"] != "function" && o["symbol"] }
+    rows.flat_map do |row|
+      fams = row["arg_families"]
+      kernels.reject { |k| k[:window] || k[:aggregate] }.flat_map do |k|
+        k[:builtin].flat_map do |b|
+          next [] unless b[:name] == row["name"]
+
+          tuples =
+            if b[:args]
+              next [] unless b[:args].length == fams.length && b[:args].each_with_index.all? { |t, i| family_of[t] == fams[i] }
+
+              [b[:args]]
+            elsif b[:families] == fams
+              if fams.any? { |f| f.start_with?("any") }
+                [fams]
+              else
+                fams.map { |f| members.fetch(f) }.reduce { |acc, m| acc.product(m).map(&:flatten) }.map { |t| Array(t) }
+              end
+            else
+              []
+            end
+          tuples.map do |tuple|
+            result = row["result"] == "promoted" ? tuple.max_by { |t| rank.fetch(t) } : row["result"]
+            left, right = tuple.length == 1 ? ["", tuple[0]] : tuple
+            [row["symbol"], k[:name], left, right, result]
+          end
+        end
+      end
+    end
+  end
+end
+
+def go_reserved_operators
+  reserved_operators.map do |symbol, kernel, left, right, result|
+    "\t{symbol: \"#{symbol}\", kernel: \"#{kernel}\", left: \"#{left}\", right: \"#{right}\", result: \"#{result}\"},"
+  end.join("\n")
+end
+
 def go_file
   rows = kernels.map do |k|
     [
@@ -376,6 +428,14 @@ def go_file
     			panic("BUG: registering a reserved function: " + err.Error())
     		}
     	}
+    }
+
+    // reservedOperatorRows is jed's operators — every catalog.toml operator row with a symbol, one
+    // row per type tuple it runs at, in catalog order — each naming its row's kernel; left is "" for
+    // a prefix operator (builtin-registration.md §7 step 6c item 3). registerReservedOperators
+    // registers them through the public registrations a host makes.
+    var reservedOperatorRows = [...]reservedOperatorRow{
+    #{go_reserved_operators}
     }
   GO
 end

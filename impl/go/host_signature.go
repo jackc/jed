@@ -404,7 +404,7 @@ func (b *EnvironmentBuilder) resolveGenericSignature(f *HostFunction, entry *hos
 		return newError(InvalidParameterValue, "host function "+f.name+": a lane kernel"+
 			" takes concrete scalar argument and result types, not a family, polymorphic or container signature")
 	}
-	if f.namesKernel && !engineKernelSignature(slots, rule) {
+	if f.namesKernel && !engineKernelSignature(slots, rule, b.seeding) {
 		// An engine kernel's contract slots name layout classes and built-in types, so a family slot
 		// meets one when every member does (builtin-registration.md §7 step 6c item 3); a polymorphic
 		// or container slot meets none a registration may name.
@@ -416,12 +416,18 @@ func (b *EnvironmentBuilder) resolveGenericSignature(f *HostFunction, entry *hos
 }
 
 // engineKernelSignature reports a generic signature an engine kernel may take: concrete scalar and
-// family slots, and a concrete scalar, promoted or same_as_input result.
-func engineKernelSignature(slots []hostSlot, rule hostResultRule) bool {
+// family slots, and a concrete scalar, promoted or same_as_input result. While jed's own
+// registrations seed (reserved: the polymorphic operator rows' functions, array_cat, range_union,
+// …), a polymorphic slot and result are also taken, each meeting only the contract slot of the same
+// pseudo-type (resolveEngineKernel); a host's function naming a kernel may not take one yet.
+func engineKernelSignature(slots []hostSlot, rule hostResultRule, reserved bool) bool {
 	for _, sl := range slots {
-		if !sl.concreteScalar() && sl.kind != slotFamily {
+		if !sl.concreteScalar() && sl.kind != slotFamily && !(reserved && sl.polymorphic()) {
 			return false
 		}
+	}
+	if reserved && rule.kind == resultPoly {
+		return true
 	}
 	return rule.kind == resultPromoted || rule.kind == resultSameAs || (rule.kind == resultFixed && rule.fixed.concreteScalar())
 }

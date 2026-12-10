@@ -28,8 +28,9 @@
 > (generated `RegisterFunction` calls naming the row kernels, shared reserved entries, a family slot
 > meeting a kernel contract, the every-row cross-check, and the switch of scalar function calls to
 > the host matcher with the catalog function path deleted, the scalar function kernels offered;
-> no format change) are built (2026-12-10), the operator and aggregate registrations not
-> built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> no format change) are built (2026-12-10); its operator registrations, the operator matcher and
+> the every-row operator cross-check are built in Go (2026-12-10), the switch stopped on §8 item 18;
+> the aggregate registrations are not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1855,6 +1856,50 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         compiled at resolve) stay unoffered, since they need resolve-time state no registration
         supplies (verify.rb holds it). Exercised by the `layouts` extension's
         `magnitude(family:float)`, naming `float_abs` with a promoted result.
+        *Operator registrations and the operator cross-check built, Go (2026-12-10); the switch
+        stopped (§8 item 18).* Every operator row with a symbol registers once per type tuple it
+        runs at (`reservedOperatorRows` in `kernels_gen`, 267 registrations, generated from the
+        kernels' `builtin` entries: an exact-type entry at its types, a family entry at every tuple
+        of its families' members, a polymorphic row once at its pseudo-types; a `promoted` result is
+        the tuple's higher-ranked member). Each is a function of its kernel's name at the tuple's
+        types (`NewEngineKernelFunction`) and an operator naming it (`RegisterOperator`,
+        `NewHostPrefixOperator` for unary minus), registered once per process on first use into the
+        reserved tier through the public registrations' validation and shared by every environment.
+        An operator names its function by a two-level id: a reserved operator's `fn` indexes the
+        reserved tier's operator functions, a host operator's the host registry's
+        (`hostOperatorEntry.reserved`). The operator functions are not callable by name (PostgreSQL's
+        `int4pl` is; jed's kernel names are not SQL surface). While the reserved tier seeds, an
+        engine-kernel function may take a polymorphic slot, meeting only the contract slot of the
+        same pseudo-type (`array_cat`, `range_union`, …; a host's may not yet), an operator may name
+        a polymorphic function, and the comparison and pattern operators (`= <> < > <= >= ~ ~*`, 128
+        registrations) register **closed** (D8): no host may add an operator to their symbols, as
+        before. The keyword forms without a symbol (`AND`, `OR`, `NOT`, `IS [NOT] NULL`,
+        `IS [NOT] DISTINCT FROM`, `LIKE`, `ILIKE`) are not operators and keep their kernel path. The
+        **operator matcher** (`matchBinaryOperator`) chooses among a symbol's registered operators
+        as PostgreSQL's `oper_select_candidate` does: exact operand types; one unknown operand
+        assuming the other's type (`binary_oper_exact`); the implicit-coercion pass over
+        arg-coercion.md §3's costs, cheapest first, then most operands taken as written, a tie
+        `42725`. Behind a test toggle it replaces the hand-written arithmetic family dispatch
+        (time, date, interval scaling, temporal, float, decimal, integer, range set operations),
+        the comparison kernel choice (a pair of one type no operator takes as written still
+        compares by its type's order, D8), the `text || text` and `bytea || bytea` kernel lookups,
+        the array `||` overload loop (the polymorphic `||` operators in registration order) and the
+        array and range containment and positional kernel lookups, and unary minus; operand typing
+        (types.md §6's literal rules, the parameter and element hints, the `jsonb` and
+        `anynonarray || text` axes, `timestamp + 'literal'`) stays the resolver's. The every-row
+        cross-check (`TestReservedOperatorCrossCheck`) resolves 44,595 operator calls in the
+        default environment and 50,736 with host types reaching the built-in types through implicit
+        casts — every registered symbol over every pair of 38–41 operand kinds (a column of each
+        type, each range and two array widths, a bare `NULL`, a `$N`, bare string literals, numeric
+        constants, typed NULLs, `ARRAY[…]`) and unary minus over each — through both paths and
+        compares node, type, parameter types, statement flags and error. They agree everywhere
+        except 24 calls, each an unknown-typed operand (a bare `NULL`, an untyped `$N`) beside a
+        symbol with several operators, pinned in the test and stopped for a decision (§8 item 18).
+        The corpus passes on the matcher path except `expr/interval_scale.test`'s
+        `INTERVAL '1 day' * NULL`. **Not built:** the switch (deleting the hand-written dispatch and
+        `binaryOpKernel` / `polyKernel` / `operatorKernel`), joining host operators into the
+        matcher's candidates (they are still tried after the reserved ones, D1), and offering the
+        operator kernels.
      4. **Class A hooks retire**, name by name, each name's rows registering as signatures with
         steps 3a–3c's features and keeping every error, unknown-argument outcome and implicit-cast
         node its resolver gives: first the family and `promoted` names (`resolve_div`,
@@ -2187,3 +2232,26 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     (5) `to_hex` renders a negative `i32` at 64 bits (string-functions.md); (6) a range's element
     slot admits any integer width (`i64range @> 2` is TRUE), where PostgreSQL's `anyelement` needs
     the exact subtype and an `int4` constant is `42883`.
+18. **An unknown operand beside a symbol with several operators** (found building step 6c item 3's
+    operator cross-check). The hand-written operator dispatch types a bare `NULL` operand as its
+    sibling's type (or, beside interval scaling and `time +`, as the one row it picks), and an
+    arithmetic operator whose operands are all unknown with a `$N` among them as `i64`; the operator
+    matcher is PostgreSQL's `oper_select_candidate` over the registered operators. They differ on
+    24 calls, no other: `timestamp[tz] + NULL` (hand `42883`, matcher the `+ interval` operator, as
+    PostgreSQL), `date - NULL` (hand `42883`, matcher `date - date`, as PostgreSQL), `date + NULL`
+    and `time + NULL` (hand `42883` and success, matcher `42725` as PostgreSQL: the candidates span
+    categories), `interval * NULL` and `interval / NULL` (hand success, matcher `42725`: jed has an
+    `interval * i16`, `* i32`, `* i64` and `* decimal` and no preferred numeric type, where
+    PostgreSQL has only `interval * float8` and answers NULL — the one corpus entry that moves,
+    `expr/interval_scale.test`), and `NULL op $1`, `$1 op NULL`, `- $1` (hand the `i64` default,
+    matcher `42725`, as PostgreSQL). Options:
+    - (a) **Take the matcher's outcome** for all of them, and for `interval * NULL` change the corpus
+      entry to `42725`, ledgered against PostgreSQL's NULL (jed registers no `interval * float8`).
+    - (b) **Take the matcher's outcome except interval scaling**, which resolves an unknown factor as
+      `i64` (or `decimal`) by a recorded jed rule, keeping the corpus entry.
+    - (c) **Keep the hand-written outcomes** as engine rules ahead of the matcher (a bare `NULL`
+      operand assumes its sibling's type first; the all-unknown `i64` default), which the matcher
+      then never sees.
+
+    Recommended: (b) — every other difference moves toward PostgreSQL, and an `interval * NULL`
+    that stops working is a regression a user would notice.

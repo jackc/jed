@@ -889,15 +889,29 @@ func resolveEngineKernel(f *HostFunction, entry *hostFuncEntry, seeding bool) er
 	}
 	slots := entry.signatureSlots()
 	for i, sl := range slots {
+		if sl.polymorphic() {
+			// A polymorphic slot (jed's own registrations only, engineKernelSignature) meets the
+			// contract slot of the same pseudo-type.
+			if k.args[i].polymorphic != polymorphicSlotName(sl.kind) {
+				return fail("does not accept %s as argument %d (it takes %s)", polymorphicSlotName(sl.kind), i+1, k.args[i].describe())
+			}
+			continue
+		}
 		for _, t := range slotSigTypes(sl) {
 			if !k.args[i].admits(t) {
 				return fail("does not accept %s as argument %d (it takes %s)", t.CanonicalName(), i+1, k.args[i].describe())
 			}
 		}
 	}
-	for _, t := range resultSigTypes(entry, slots) {
-		if !k.result.admits(t) {
-			return fail("does not return %s (it returns %s)", t.CanonicalName(), k.result.describe())
+	if entry.generic() && entry.rule.kind == resultPoly {
+		if k.result.polymorphic != polymorphicSlotName(entry.rule.poly) {
+			return fail("does not return %s (it returns %s)", polymorphicSlotName(entry.rule.poly), k.result.describe())
+		}
+	} else {
+		for _, t := range resultSigTypes(entry, slots) {
+			if !k.result.admits(t) {
+				return fail("does not return %s (it returns %s)", t.CanonicalName(), k.result.describe())
+			}
 		}
 	}
 	if f.declared&(declCost|declSizeCost) != 0 {

@@ -1810,6 +1810,16 @@ type hostOperatorEntry struct {
 	// component is the extension-level component the operator was registered in, its D1 tier
 	// (component_order.go).
 	component string
+	// reserved marks one of jed's own operators (registerReservedOperators): fn is then an id of the
+	// reserved tier's operator functions (reservedTier.opFns), not of the host registry's — the
+	// first level of an operator's two-level function id (builtin-registration.md §7 step 6c item 3).
+	reserved bool
+	// closed marks a reserved comparison or pattern operator (D8): registered, but a symbol no host
+	// may add an operator to.
+	closed bool
+	// slots names a reserved polymorphic operator's operand pseudo-types (left, right; "" for a
+	// concrete operand), whose left and right are then noSig.
+	slots [2]string
 }
 
 // isHostTypeName reports whether name is a valid host type name: a lowercase identifier of at most
@@ -2282,30 +2292,25 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 	if o.prefix {
 		return b.registerPrefixOperator(o)
 	}
-	if !overloadableSymbol(symbol) {
+	// jed's own comparison and pattern operators register while seeding, closed (D8).
+	closed := !overloadableSymbol(symbol)
+	if closed && !b.seeding {
 		return newError(FeatureNotSupported, fmt.Sprintf("operator %s cannot be overloaded", symbol))
 	}
 	op := symbolBinaryOperator(symbol)
-	l, err := b.sigType(o.left)
+	l, err := b.operandSig(o.left)
 	if err != nil {
 		return err
 	}
-	r, err := b.sigType(o.right)
+	r, err := b.operandSig(o.right)
 	if err != nil {
 		return err
 	}
-	fn := -1
-	for i := range b.functions {
-		f := &b.functions[i]
-		if f.name == o.function && f.scalar() && !f.generic() && sameSig(f.argTypes, []hostSigType{l, r}) {
-			fn = i
-			break
-		}
-	}
+	fn := b.operatorFunction(o.function, []string{o.left, o.right}, []hostSigType{l, r})
 	if fn < 0 {
 		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s, %s) does not exist", o.function, l.CanonicalName(), r.CanonicalName()))
 	}
-	if b.hostOperatorIndex(symbol, l, r, false) >= 0 || builtinOperatorAccepts(op, l, r) {
+	if !b.seeding && (b.hostOperatorIndex(symbol, l, r, false) >= 0 || builtinOperatorAccepts(op, l, r)) {
 		return newError(DuplicateFunction, fmt.Sprintf("operator %s(%s, %s) already exists", symbol, l.CanonicalName(), r.CanonicalName()))
 	}
 	if o.selectivity < SelectivityOpaque || o.selectivity > SelectivityMatching {
@@ -2323,7 +2328,8 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 			return newError(InvalidFunctionDefinition, "only boolean operators can have restriction selectivity")
 		}
 	}
-	entry := hostOperatorEntry{symbol: symbol, left: l, right: r, fn: fn, selectivity: o.selectivity}
+	entry := hostOperatorEntry{symbol: symbol, left: l, right: r, fn: fn, selectivity: o.selectivity, closed: closed}
+	b.markReservedOperator(&entry, o.left, o.right)
 	// The commutator and negator are validated before anything is recorded, so a failed registration
 	// changes nothing (PostgreSQL's link fill-in, pg_operator.c OperatorUpd, without shell operators).
 	com, neg := -1, -1
@@ -2408,22 +2414,15 @@ func (b *EnvironmentBuilder) registerPrefixOperator(o *HostOperator) error {
 	if !prefixSymbol(symbol) {
 		return newError(FeatureNotSupported, fmt.Sprintf("a prefix operator %s is not supported: the grammar parses no prefix form of %s", symbol, symbol))
 	}
-	r, err := b.sigType(o.right)
+	r, err := b.operandSig(o.right)
 	if err != nil {
 		return err
 	}
-	fn := -1
-	for i := range b.functions {
-		f := &b.functions[i]
-		if f.name == o.function && f.scalar() && !f.generic() && sameSig(f.argTypes, []hostSigType{r}) {
-			fn = i
-			break
-		}
-	}
+	fn := b.operatorFunction(o.function, []string{o.right}, []hostSigType{r})
 	if fn < 0 {
 		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", o.function, r.CanonicalName()))
 	}
-	if b.hostOperatorIndex(symbol, hostSigType{}, r, true) >= 0 || builtinPrefixAccepts(symbol, r.resolved()) {
+	if !b.seeding && (b.hostOperatorIndex(symbol, hostSigType{}, r, true) >= 0 || builtinPrefixAccepts(symbol, r.resolved())) {
 		return newError(DuplicateFunction, fmt.Sprintf("operator %s(NONE, %s) already exists", symbol, r.CanonicalName()))
 	}
 	if o.selectivity < SelectivityOpaque || o.selectivity > SelectivityMatching {
@@ -2445,6 +2444,7 @@ func (b *EnvironmentBuilder) registerPrefixOperator(o *HostOperator) error {
 		}
 	}
 	entry := hostOperatorEntry{symbol: symbol, right: r, fn: fn, selectivity: o.selectivity, prefix: true}
+	b.markReservedOperator(&entry, "", o.right)
 	neg := -1
 	if o.negator != "" {
 		if o.negator == symbol {
