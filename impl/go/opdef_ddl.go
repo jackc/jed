@@ -300,8 +300,10 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 		return newError(SyntaxError, "syntax error at or near \")\"")
 	}
 	snap := db.readSnap()
-	d := &aggDef{Name: ca.Name, SFunc: ca.SFunc, FinalFunc: ca.FinalFunc, InitCond: ca.InitCond,
-		MSFunc: ca.MSFunc, MInvFunc: ca.MInvFunc, MFinalFunc: ca.MFinalFunc, MInitCond: ca.MInitCond, CombineFunc: ca.CombineFunc}
+	d := &aggDef{
+		Name: ca.Name, SFunc: ca.SFunc, FinalFunc: ca.FinalFunc, InitCond: ca.InitCond,
+		MSFunc: ca.MSFunc, MInvFunc: ca.MInvFunc, MFinalFunc: ca.MFinalFunc, MInitCond: ca.MInitCond, CombineFunc: ca.CombineFunc,
+	}
 	args := make([]defType, len(ca.Args))
 	for i, a := range ca.Args {
 		t, err := snap.declaredDefType("an aggregate", a)

@@ -23,7 +23,7 @@ var genericOperatorMessageCases = []struct{ sql, want string }{
 	{"SELECT @ 1", "ERROR 42883: operator does not exist: @ i64"},
 	{"SELECT <-> '#1'::ord64", "ERROR 42883: operator does not exist: <-> ord64"},
 	{"SELECT || 'x'", "ERROR 42883: operator does not exist: || text"},
-	{"SELECT ~ 'x'", "ERROR 42883: operator does not exist: ~ text"},
+	{"SELECT ~ 'x'::text", "ERROR 42883: operator does not exist: ~ text"},
 	{"SELECT 1 */ 2", "ERROR 42883: operator does not exist: i64 */ i64"},
 	{"SELECT ^ 1", "ERROR 42601: expected an expression"},
 	{"SELECT 1 " + strings.Repeat("@", 64) + " 2", `ERROR 42601: operator too long at or near "` + strings.Repeat("@", 64) + `"`},
