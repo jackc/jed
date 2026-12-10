@@ -116,8 +116,7 @@ def codecs
 end
 
 # The resolver hooks (kernels.toml [[resolver_hook]], builtin-registration.md §3.1 item 7, §7 step
-# 6b): each hook's name, its call position and the function names registered with it. Go only until
-# the Rust and TypeScript cores take step 6b.
+# 6b): each hook's name, its call position and the function names registered with it.
 HOOK_CALLS = %w[scalar from].freeze
 
 def resolver_hooks
@@ -287,6 +286,25 @@ def rust_codec_rows
   end.join("\n")
 end
 
+# rust_hook_rows is the resolver hook rows as rustfmt prints them: a function list on one line when
+# it fits rustfmt's array width (60 columns), else one name per line.
+def rust_hook_rows
+  resolver_hooks.map do |h|
+    list = "[#{str_list(h[:functions])}]"
+    functions = if list.length <= 60
+                  ["        functions: &#{list},"]
+                else
+                  ["        functions: &[", *h[:functions].map { |f| "            \"#{f}\"," }, "        ],"]
+                end
+    ["    ResolverHookRow {",
+     "        name: \"#{h[:name]}\",",
+     "        from: #{h[:from]},",
+     *functions,
+     "        range_constructors: #{h[:range_constructors]},",
+     "    },"].join("\n")
+  end.join("\n")
+end
+
 def rust_file
   rows = kernels.map do |k|
     lines = ["    EngineKernelRow {", "        name: \"#{k[:name]}\","]
@@ -377,6 +395,22 @@ def rust_file
     pub const ENGINE_CODEC_ROWS: &[EngineCodecRow] = &[
     #{rust_codec_rows}
     ];
+
+    /// One provisional resolver hook (kernels.toml `[[resolver_hook]]`): its name, whether it types a
+    /// set-returning call in FROM (else a call in an expression), the function names registered with
+    /// it, and whether it also serves the range constructors (every range type's name and alias).
+    #[derive(Clone, Copy, Debug)]
+    pub struct ResolverHookRow {
+        pub name: &'static str,
+        pub from: bool,
+        pub functions: &'static [&'static str],
+        pub range_constructors: bool,
+    }
+
+    /// Every resolver hook, in kernels.toml order.
+    pub const RESOLVER_HOOK_ROWS: &[ResolverHookRow] = &[
+    #{rust_hook_rows}
+    ];
   RS
 end
 
@@ -395,6 +429,20 @@ def ts_codec_rows
      "    sessionInput: #{c[:session_input]},",
      "    host: #{c[:host]},",
      "  },"].join("\n")
+  end.join("\n")
+end
+
+def ts_hook_rows
+  resolver_hooks.map do |h|
+    # One line for the function names when it fits, else one name per line, as biome prints them.
+    one = "    functions: [#{str_list(h[:functions])}],"
+    functions = if one.length <= 100
+                  [one]
+                else
+                  ["    functions: ["] + h[:functions].map { |f| "      \"#{f}\"," } + ["    ],"]
+                end
+    (["  {", "    name: \"#{h[:name]}\",", "    from: #{h[:from]},"] + functions +
+      ["    rangeConstructors: #{h[:range_constructors]},", "  },"]).join("\n")
   end.join("\n")
 end
 
@@ -481,6 +529,21 @@ def ts_file
     // Every type codec, in kernels.toml order.
     export const ENGINE_CODEC_ROWS: readonly EngineCodecRow[] = [
     #{ts_codec_rows}
+    ];
+
+    // One provisional resolver hook (kernels.toml [[resolver_hook]]): its name, whether it types a
+    // set-returning call in FROM (else a call in an expression), the function names registered with
+    // it, and whether it also serves the range constructors (every range type's name and alias).
+    export interface ResolverHookRow {
+      readonly name: string;
+      readonly from: boolean;
+      readonly functions: readonly string[];
+      readonly rangeConstructors: boolean;
+    }
+
+    // Every resolver hook, in kernels.toml order.
+    export const RESOLVER_HOOK_ROWS: readonly ResolverHookRow[] = [
+    #{ts_hook_rows}
     ];
   TS
 end

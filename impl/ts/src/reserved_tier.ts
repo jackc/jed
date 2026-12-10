@@ -11,9 +11,10 @@
 // registered into every builder, so building an environment does not grow with the catalog. It is
 // immutable once built.
 //
-// This module imports nothing at runtime but the generated rows: module initializers (the operator
-// facts, the trap classes, the cost overrides) build the tier, so it must be buildable before any
-// other module of an import cycle has run.
+// This module imports nothing at runtime but the generated rows (and resolver_hooks.ts, which imports
+// nothing but generated rows): module initializers (the operator facts, the trap classes, the cost
+// overrides) build the tier, so it must be buildable before any other module of an import cycle has
+// run.
 
 import {
   type AggregateDesc,
@@ -22,6 +23,7 @@ import {
   type SetReturningDesc,
   type WindowDesc,
 } from "./operators.ts";
+import { HOOK_NONE, type ResolverHookId, registerResolverHooks } from "./resolver_hooks.ts";
 
 // ReservedName is what the reserved tier registers under one name. scalar: a kind = "function" row;
 // variadic: one of them VARIADIC; arrayFunc / rangeFunc: one of them has an anyarray / anyelement or
@@ -71,6 +73,10 @@ export class ReservedTier {
   readonly handResolved: string[] = [];
   // names holds each registered name's per-name facts.
   readonly names = new Map<string, ReservedName>();
+  // scalarHooks and setHooks hold the resolver hook each name is registered with, for a call in an
+  // expression and in FROM (builtin-registration.md §7 step 6b, registerResolverHooks).
+  readonly scalarHooks = new Map<string, ResolverHookId>();
+  readonly setHooks = new Map<string, ResolverHookId>();
 
   // functions indexes the kind = "function" rows by name, bySymbol every row with a symbol by it,
   // byName every row by name, byKind every row by kind; each list in registration order.
@@ -148,6 +154,16 @@ export class ReservedTier {
   }
 
   // --- the name questions ------------------------------------------------------------------------
+
+  // scalarHook is the resolver hook registered for name in an expression, or HOOK_NONE.
+  scalarHook(name: string): ResolverHookId {
+    return this.scalarHooks.get(name) ?? HOOK_NONE;
+  }
+
+  // setHook is the resolver hook registered for name in FROM, or HOOK_NONE.
+  setHook(name: string): ResolverHookId {
+    return this.setHooks.get(name) ?? HOOK_NONE;
+  }
 
   // isScalarFunc reports whether name (exact) is a registered scalar function (a kind = "function"
   // row).
@@ -249,6 +265,7 @@ export function builtinTier(): ReservedTier {
   if (builtin === null) {
     const t = new ReservedTier();
     registerCatalogRows(t);
+    registerResolverHooks(t.scalarHooks, t.setHooks);
     t.index();
     builtin = t;
   }

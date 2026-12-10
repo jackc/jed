@@ -124,174 +124,21 @@ impl Engine {
         arg_scope: &Scope<'a>,
         ptypes: &mut ParamTypes,
     ) -> Result<(Box<Table>, Vec<RExpr>, SrfKind)> {
-        // Named notation (`name => value`) is accepted only by `jsonb_path_query[_tz]`, whose
-        // parameters PostgreSQL names; it is the only table function here with optional arguments.
-        let path_query = matches!(name, "jsonb_path_query" | "jsonb_path_query_tz");
-        if !path_query {
-            reject_named(name, arg_names)?;
-        }
-        // Record-returning functions (R1, json-table.md §2): json[b]_to_record → one record row,
-        // json[b]_to_recordset → setof record. They take their column shape from the C0 col-def list
-        // `AS t(col type, …)`. Dispatched first, before the col-def-list guard below.
-        let lc = name.to_string();
-        if matches!(
-            lc.as_str(),
-            "json_to_record" | "jsonb_to_record" | "json_to_recordset" | "jsonb_to_recordset"
-        ) {
-            let jsonb = lc.starts_with("jsonb");
-            let set = lc.ends_with("set");
-            return self.resolve_json_record(
-                &lc,
-                jsonb,
-                set,
+        // A name a resolver hook is registered with (builtin-registration.md §7 step 6b) is typed by
+        // the hook; the registry answers which hook owns the call.
+        if let Some(hook) = self.host_registry().reserved_tier().set_hook(name) {
+            return self.run_set_hook(
+                hook,
+                name,
                 args,
+                arg_names,
                 alias,
                 column_defs,
                 arg_scope,
                 ptypes,
             );
         }
-        // `unnest` takes a column-definition list exactly when its array's element is an anonymous
-        // record (composite.md §13), so it resolves its argument before applying the guard below.
-        if name == "unnest" {
-            return self.resolve_unnest(args, alias, column_defs, arg_scope, ptypes);
-        }
-        // A column-definition list is valid ONLY on a record-returning function (PG).
-        if column_defs.is_some() {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                format!(
-                    "a column definition list is only allowed for a record-returning function, not {name}"
-                ),
-            ));
-        }
-        if name == "generate_series" {
-            return self.resolve_generate_series(args, alias, arg_scope, ptypes);
-        }
-        if name == "regexp_matches" || name == "regexp_split_to_table" {
-            return self.resolve_regex_srf(name, args, alias, arg_scope, ptypes);
-        }
-        // json/jsonb two-column SRFs (B3, json-sql-functions.md §3): json[b]_each → (key text, value
-        // json[b]), json[b]_each_text → (key text, value text). The json variants return each
-        // member's verbatim sub-text (json.md §4). Built on the C0 multi-column synthetic table.
-        let lname = name.to_string();
-        match lname.as_str() {
-            "jsonb_each" => {
-                return self.resolve_json_each(
-                    &lname,
-                    SrfKind::JsonbEach,
-                    Type::Scalar(ScalarType::Jsonb),
-                    true,
-                    args,
-                    alias,
-                    arg_scope,
-                    ptypes,
-                );
-            }
-            "jsonb_each_text" => {
-                return self.resolve_json_each(
-                    &lname,
-                    SrfKind::JsonbEachText,
-                    Type::Scalar(ScalarType::Text),
-                    true,
-                    args,
-                    alias,
-                    arg_scope,
-                    ptypes,
-                );
-            }
-            "json_each" => {
-                return self.resolve_json_each(
-                    &lname,
-                    SrfKind::JsonEach,
-                    Type::Scalar(ScalarType::Json),
-                    false,
-                    args,
-                    alias,
-                    arg_scope,
-                    ptypes,
-                );
-            }
-            "json_each_text" => {
-                return self.resolve_json_each(
-                    &lname,
-                    SrfKind::JsonEachText,
-                    Type::Scalar(ScalarType::Text),
-                    false,
-                    args,
-                    alias,
-                    arg_scope,
-                    ptypes,
-                );
-            }
-            // `jsonb_path_query_tz` is PostgreSQL's STABLE twin (jsonpath.md §5.1); it reads no
-            // time zone, since jed has no datetime items (§3.1).
-            "jsonb_path_query" | "jsonb_path_query_tz" => {
-                let rargs = resolve_jsonpath_args(
-                    arg_scope,
-                    &lname,
-                    args,
-                    arg_names,
-                    &mut AggCtx::Forbidden,
-                    ptypes,
-                )?;
-                if lname.ends_with("_tz") {
-                    ptypes.nonimmutable = true;
-                }
-                let table = self.srf_table(&lname, alias, Type::Scalar(ScalarType::Jsonb));
-                return Ok((table, rargs, SrfKind::JsonbPathQuery));
-            }
-            // json[b]_populate_record(set) (R2, json-table.md §2): like json[b]_to_record(set) but the
-            // column shape comes from the COMPOSITE TYPE of the (typically NULL) first argument.
-            "json_populate_record"
-            | "jsonb_populate_record"
-            | "json_populate_recordset"
-            | "jsonb_populate_recordset" => {
-                let jsonb = lname.starts_with("jsonb");
-                let set = lname.ends_with("set");
-                return self
-                    .resolve_json_populate(&lname, jsonb, set, args, alias, arg_scope, ptypes);
-            }
-            _ => {}
-        }
-        // json/jsonb single-column SRFs (B2, json-sql-functions.md §3). The json `array_elements`
-        // variants return each element's verbatim sub-text (json.md §4).
-        if let Some((kind, col_ty, jsonb)) = match lname.as_str() {
-            "jsonb_array_elements" => Some((
-                SrfKind::JsonbArrayElements,
-                Type::Scalar(ScalarType::Jsonb),
-                true,
-            )),
-            "jsonb_array_elements_text" => Some((
-                SrfKind::JsonbArrayElementsText,
-                Type::Scalar(ScalarType::Text),
-                true,
-            )),
-            "jsonb_object_keys" => Some((
-                SrfKind::JsonbObjectKeys,
-                Type::Scalar(ScalarType::Text),
-                true,
-            )),
-            "json_object_keys" => Some((
-                SrfKind::JsonObjectKeys,
-                Type::Scalar(ScalarType::Text),
-                false,
-            )),
-            "json_array_elements" => Some((
-                SrfKind::JsonArrayElements,
-                Type::Scalar(ScalarType::Json),
-                false,
-            )),
-            "json_array_elements_text" => Some((
-                SrfKind::JsonArrayElementsText,
-                Type::Scalar(ScalarType::Text),
-                false,
-            )),
-            _ => None,
-        } {
-            return self
-                .resolve_json_srf(&lname, kind, col_ty, jsonb, args, alias, arg_scope, ptypes);
-        }
+        no_named_no_column_definitions(name, arg_names, column_defs)?;
         Err(EngineError::new(
             SqlState::UndefinedFunction,
             format!("function does not exist: {name}"),

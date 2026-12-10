@@ -884,6 +884,37 @@ import {
 } from "./operators.ts";
 import type { ReservedTier } from "./reserved_tier.ts";
 import {
+  HOOK_ARRAY,
+  HOOK_ARRAY_TEXT,
+  HOOK_DATE_TRUNC,
+  HOOK_DIV,
+  HOOK_ENUM_SUPPORT,
+  HOOK_GCD_LCM,
+  HOOK_GENERATE_SERIES,
+  HOOK_JSON_EACH,
+  HOOK_JSON_ELEMENTS,
+  HOOK_JSON_IMAGE,
+  HOOK_JSON_OBJECT,
+  HOOK_JSON_POPULATE,
+  HOOK_JSON_TO_RECORD,
+  HOOK_JSONB_SET,
+  HOOK_JSONPATH,
+  HOOK_JSONPATH_SET,
+  HOOK_LOWER_UPPER,
+  HOOK_MAKE_DATETIME,
+  HOOK_MAKE_INTERVAL,
+  HOOK_MOD,
+  HOOK_NONE,
+  HOOK_RANGE,
+  HOOK_RANGE_CONSTRUCTOR,
+  HOOK_REGEXP,
+  HOOK_REGEXP_SET,
+  HOOK_TIMEZONE,
+  HOOK_UNNEST,
+  HOOK_VARIADIC_ANY,
+  HOOK_WIDTH_BUCKET,
+} from "./resolver_hooks.ts";
+import {
   type Value,
   copyParamValue,
   arrayValue,
@@ -28748,181 +28779,209 @@ export class Engine {
     // Arguments are resolved with PostgreSQL's p_lateral_active set, so a hint never suggests LATERAL
     // from here (error-fields.md §11.8).
     argScope.hints = { unseen: [], onClause: false, lateralActive: true };
-    const lname = name;
-    // Named notation (`name => value`) is accepted only by `jsonb_path_query[_tz]`, whose parameters
-    // PostgreSQL names; it is the only table function here with optional arguments.
-    if (lname !== "jsonb_path_query" && lname !== "jsonb_path_query_tz") {
-      rejectNamed(lname, argNames);
+    // A name a resolver hook is registered with (builtin-registration.md §7 step 6b) is typed by
+    // the hook; the registry answers which hook owns the call. Each hook keeps its resolver's
+    // prologue: named notation 42883, then a column-definition list 42601. (A switch on the hook's
+    // id here rather than a dispatch method, as resolveFuncCall's, so a hook adds no stack frame.)
+    const hook = reservedTierOf(this.hostRegistry()).setHook(name);
+    if (hook !== HOOK_NONE) {
+      switch (hook) {
+        // The record-returning json[b]_to_record → one record row and json[b]_to_recordset → SETOF
+        // record (json-table.md §2), whose column shape is the column-definition list
+        // `AS t(col type, …)`.
+        case HOOK_JSON_TO_RECORD:
+          rejectNamed(name, argNames);
+          return this.resolveJsonRecord(
+            name,
+            name.startsWith("jsonb"),
+            name.endsWith("set"),
+            args,
+            alias,
+            columnDefs,
+            argScope,
+            ptypes,
+          );
+        // json[b]_populate_record(set) (json-table.md §2): like json[b]_to_record(set) but the
+        // column shape is the composite type of the (typically NULL) first argument.
+        case HOOK_JSON_POPULATE:
+          rejectNamed(name, argNames);
+          return this.resolveJsonPopulate(
+            name,
+            name.startsWith("jsonb"),
+            name.endsWith("set"),
+            args,
+            alias,
+            argScope,
+            ptypes,
+          );
+        // unnest takes a column-definition list exactly when its array's element is an anonymous
+        // record (composite.md §13), so it resolves its argument before that check.
+        case HOOK_UNNEST:
+          rejectNamed(name, argNames);
+          return this.resolveUnnest(args, alias, columnDefs, argScope, ptypes);
+        // generate_series (functions.md §10).
+        case HOOK_GENERATE_SERIES:
+          rejectNamed(name, argNames);
+          noColumnDefinitions(name, columnDefs);
+          return this.resolveGenerateSeries(args, alias, argScope, ptypes);
+        // regexp_matches and regexp_split_to_table (regex.md §8c).
+        case HOOK_REGEXP_SET:
+          rejectNamed(name, argNames);
+          noColumnDefinitions(name, columnDefs);
+          return this.resolveRegexSrf(
+            name as "regexp_matches" | "regexp_split_to_table",
+            args,
+            alias,
+            argScope,
+            ptypes,
+          );
+        // The json / jsonb two-column set-returning functions (json-sql-functions.md §3):
+        // json[b]_each → (key text, value json[b]), json[b]_each_text → (key text, value text). The
+        // json variants return each member's verbatim sub-text (json.md §4).
+        case HOOK_JSON_EACH:
+          rejectNamed(name, argNames);
+          noColumnDefinitions(name, columnDefs);
+          switch (name) {
+            case "jsonb_each":
+              return this.resolveJsonEach(
+                name,
+                "jsonb_each",
+                scalarT("jsonb"),
+                true,
+                args,
+                alias,
+                argScope,
+                ptypes,
+              );
+            case "jsonb_each_text":
+              return this.resolveJsonEach(
+                name,
+                "jsonb_each_text",
+                scalarT("text"),
+                true,
+                args,
+                alias,
+                argScope,
+                ptypes,
+              );
+            case "json_each":
+              return this.resolveJsonEach(
+                name,
+                "json_each",
+                scalarT("json"),
+                false,
+                args,
+                alias,
+                argScope,
+                ptypes,
+              );
+            case "json_each_text":
+              return this.resolveJsonEach(
+                name,
+                "json_each_text",
+                scalarT("text"),
+                false,
+                args,
+                alias,
+                argScope,
+                ptypes,
+              );
+          }
+          throw new Error(`BUG: resolve_json_each registered for ${name}`);
+        // The json / jsonb single-column set-returning functions (json-sql-functions.md §3). The
+        // json array_elements variants return each element's verbatim sub-text (json.md §4).
+        case HOOK_JSON_ELEMENTS:
+          rejectNamed(name, argNames);
+          noColumnDefinitions(name, columnDefs);
+          switch (name) {
+            case "jsonb_array_elements":
+              return this.resolveJsonSrf(
+                name,
+                "jsonb_array_elements",
+                scalarT("jsonb"),
+                true,
+                args,
+                alias,
+                argScope,
+                ptypes,
+              );
+            case "jsonb_array_elements_text":
+              return this.resolveJsonSrf(
+                name,
+                "jsonb_array_elements_text",
+                scalarT("text"),
+                true,
+                args,
+                alias,
+                argScope,
+                ptypes,
+              );
+            case "jsonb_object_keys":
+              return this.resolveJsonSrf(
+                name,
+                "jsonb_object_keys",
+                scalarT("text"),
+                true,
+                args,
+                alias,
+                argScope,
+                ptypes,
+              );
+            case "json_object_keys":
+              return this.resolveJsonSrf(
+                name,
+                "json_object_keys",
+                scalarT("text"),
+                false,
+                args,
+                alias,
+                argScope,
+                ptypes,
+              );
+            case "json_array_elements":
+              return this.resolveJsonSrf(
+                name,
+                "json_array_elements",
+                scalarT("json"),
+                false,
+                args,
+                alias,
+                argScope,
+                ptypes,
+              );
+            case "json_array_elements_text":
+              return this.resolveJsonSrf(
+                name,
+                "json_array_elements_text",
+                scalarT("text"),
+                false,
+                args,
+                alias,
+                argScope,
+                ptypes,
+              );
+          }
+          throw new Error(`BUG: resolve_json_elements registered for ${name}`);
+        // jsonb_path_query(target jsonb, path jsonpath [, vars jsonb [, silent boolean]])
+        // (jsonpath.md §5.2): one jsonb row per item of the path's evaluation sequence over the
+        // context document, a bare string literal adapting. Its parameters are PostgreSQL's names,
+        // so named notation works. jsonb_path_query_tz is PostgreSQL's stable twin (jsonpath.md
+        // §5.1); it reads no time zone, since jed has no datetime items (§3.1).
+        case HOOK_JSONPATH_SET: {
+          noColumnDefinitions(name, columnDefs);
+          const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
+          const rargs = resolveJsonpathArgs(argScope, name, args, argNames, forbidden, ptypes);
+          if (name === "jsonb_path_query_tz") ptypes.nonimmutable = true;
+          const tier = reservedTierOf(this.hostRegistry());
+          const table = srfTable(tier, name, alias, scalarT("jsonb"));
+          return { table, srf: { kind: "jsonb_path_query", args: rargs } };
+        }
+        default:
+          throw new Error(`BUG: no FROM resolver hook ${hook}`);
+      }
     }
-    // Record-returning functions (R1, json-table.md §2): json[b]_to_record → one record row,
-    // json[b]_to_recordset → setof record. They take their column shape from the C0 col-def list
-    // `AS t(col type, …)`. Dispatched FIRST, before the col-def-list guard below.
-    if (
-      lname === "json_to_record" ||
-      lname === "jsonb_to_record" ||
-      lname === "json_to_recordset" ||
-      lname === "jsonb_to_recordset"
-    ) {
-      const jsonb = lname.startsWith("jsonb");
-      const set = lname.endsWith("set");
-      return this.resolveJsonRecord(lname, jsonb, set, args, alias, columnDefs, argScope, ptypes);
-    }
-    // json[b]_populate_record(set) (R2, json-table.md §2): like json[b]_to_record(set) but the
-    // column shape comes from the COMPOSITE TYPE of the (typically NULL) first argument.
-    if (
-      lname === "json_populate_record" ||
-      lname === "jsonb_populate_record" ||
-      lname === "json_populate_recordset" ||
-      lname === "jsonb_populate_recordset"
-    ) {
-      const jsonb = lname.startsWith("jsonb");
-      const set = lname.endsWith("set");
-      return this.resolveJsonPopulate(lname, jsonb, set, args, alias, argScope, ptypes);
-    }
-    // unnest takes a column-definition list exactly when its array's element is an anonymous record
-    // (composite.md §13), so it resolves its argument before applying the guard below.
-    if (lname === "unnest") return this.resolveUnnest(args, alias, columnDefs, argScope, ptypes);
-    // A column-definition list is valid ONLY on a record-returning function (PG).
-    if (columnDefs !== null) {
-      throw engineError(
-        "syntax_error",
-        "a column definition list is only allowed for a record-returning function, not " + name,
-      );
-    }
-    if (lname === "generate_series")
-      return this.resolveGenerateSeries(args, alias, argScope, ptypes);
-    if (lname === "regexp_matches" || lname === "regexp_split_to_table")
-      return this.resolveRegexSrf(lname, args, alias, argScope, ptypes);
-    // json/jsonb two-column SRFs (B3, json-sql-functions.md §3): json[b]_each → (key text, value
-    // json[b]), json[b]_each_text → (key text, value text). The json variants return each member's
-    // verbatim sub-text (json.md §4). Built on the C0 multi-column synthetic table.
-    switch (lname) {
-      case "jsonb_each":
-        return this.resolveJsonEach(
-          lname,
-          "jsonb_each",
-          scalarT("jsonb"),
-          true,
-          args,
-          alias,
-          argScope,
-          ptypes,
-        );
-      case "jsonb_each_text":
-        return this.resolveJsonEach(
-          lname,
-          "jsonb_each_text",
-          scalarT("text"),
-          true,
-          args,
-          alias,
-          argScope,
-          ptypes,
-        );
-      case "json_each":
-        return this.resolveJsonEach(
-          lname,
-          "json_each",
-          scalarT("json"),
-          false,
-          args,
-          alias,
-          argScope,
-          ptypes,
-        );
-      case "json_each_text":
-        return this.resolveJsonEach(
-          lname,
-          "json_each_text",
-          scalarT("text"),
-          false,
-          args,
-          alias,
-          argScope,
-          ptypes,
-        );
-    }
-    // jsonb_path_query(target, path [, vars [, silent]]) (P2, jsonpath.md §5.2): the SRF form — one
-    // `jsonb` row per item of the path's evaluation sequence over the context document. A bare string
-    // literal adapts. `jsonb_path_query_tz` is PostgreSQL's STABLE twin (jsonpath.md §5.1); it reads
-    // no time zone, since jed has no datetime items (§3.1).
-    if (lname === "jsonb_path_query" || lname === "jsonb_path_query_tz") {
-      const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
-      const rargs = resolveJsonpathArgs(argScope, lname, args, argNames, forbidden, ptypes);
-      if (lname.endsWith("_tz")) ptypes.nonimmutable = true;
-      const table = srfTable(reservedTierOf(this.hostRegistry()), lname, alias, scalarT("jsonb"));
-      return { table, srf: { kind: "jsonb_path_query", args: rargs } };
-    }
-    // json/jsonb single-column SRFs (B2, json-sql-functions.md §3). The json `array_elements`
-    // variants return each element's verbatim sub-text (json.md §4).
-    switch (lname) {
-      case "jsonb_array_elements":
-        return this.resolveJsonSrf(
-          lname,
-          "jsonb_array_elements",
-          scalarT("jsonb"),
-          true,
-          args,
-          alias,
-          argScope,
-          ptypes,
-        );
-      case "jsonb_array_elements_text":
-        return this.resolveJsonSrf(
-          lname,
-          "jsonb_array_elements_text",
-          scalarT("text"),
-          true,
-          args,
-          alias,
-          argScope,
-          ptypes,
-        );
-      case "jsonb_object_keys":
-        return this.resolveJsonSrf(
-          lname,
-          "jsonb_object_keys",
-          scalarT("text"),
-          true,
-          args,
-          alias,
-          argScope,
-          ptypes,
-        );
-      case "json_object_keys":
-        return this.resolveJsonSrf(
-          lname,
-          "json_object_keys",
-          scalarT("text"),
-          false,
-          args,
-          alias,
-          argScope,
-          ptypes,
-        );
-      case "json_array_elements":
-        return this.resolveJsonSrf(
-          lname,
-          "json_array_elements",
-          scalarT("json"),
-          false,
-          args,
-          alias,
-          argScope,
-          ptypes,
-        );
-      case "json_array_elements_text":
-        return this.resolveJsonSrf(
-          lname,
-          "json_array_elements_text",
-          scalarT("text"),
-          false,
-          args,
-          alias,
-          argScope,
-          ptypes,
-        );
-    }
+    rejectNamed(name, argNames);
+    noColumnDefinitions(name, columnDefs);
     throw engineError("undefined_function", "function does not exist: " + name).hinted(
       FUNCTION_NO_MATCH,
     );
@@ -56213,251 +56272,212 @@ export function resolveFuncCall(
       "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command",
     );
   }
-  if (reservedOf(scope).isVariadicFunc(lname)) {
-    rejectNamed(lname, e.argNames);
-    return resolveVariadicFunc(scope, e, ag, params);
-  }
-  // make_interval is the one named/defaulted function — it keeps its own resolver (§11).
-  if (lname === "make_interval") return resolveMakeInterval(scope, e, ag, params);
-  // make_timestamp / make_timestamptz are its named (un-defaulted) siblings (§11); make_timestamptz
-  // is overloaded on arity (a session-zone 6-arg form + an explicit-zone 7-arg form). Their own
-  // resolver picks the overload and normalizes named notation.
-  if (
-    lname === "make_timestamp" ||
-    lname === "make_timestamptz" ||
-    lname === "make_date" ||
-    lname === "make_time"
-  ) {
-    return resolveMakeTimestamp(scope, lname, e, ag, params);
-  }
-  // lower/upper are overloaded across the range accessors (range → element) and the text casing
-  // functions (text → text, collation.md §16). Resolve the single argument once and branch on its
-  // type, BEFORE the by-name kind dispatch (which would force the range path for both). functions.md §9
-  if (lname === "lower" || lname === "upper") {
-    rejectNamed(lname, e.argNames);
-    if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-    return resolveLowerUpper(scope, lname, e, ag, params);
-  }
-  // timezone(zone, value) is the desugar of `value AT TIME ZONE zone` (grammar.md §49, timezones.md
-  // §6) and a callable function. Overloaded on the value's family (timestamptz → timestamp, timestamp
-  // → timestamptz), so it resolves before the generic by-name dispatch. functions.md §9
-  if (lname === "timezone") {
-    rejectNamed(lname, e.argNames);
-    if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-    return resolveTimezone(scope, e, ag, params);
-  }
-  // date_trunc(unit, value[, zone]) (timezones.md §9.1) — polymorphic on the value family (the result
-  // type is the value type) + an optional 3rd zone arg only on a timestamptz, so it resolves before
-  // the generic by-name dispatch (which has no such polymorphism).
-  if (lname === "date_trunc") {
-    rejectNamed(lname, e.argNames);
-    if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-    return resolveDateTrunc(scope, e, ag, params);
-  }
-  // GROUPING(c1, …, ck) — the grouping-sets membership function (spec/design/aggregates.md §12). It
-  // is not an aggregate (no DISTINCT/FILTER — those already errored 42809 above) and only resolves
-  // inside a grouped query, so it is intercepted before the by-name dispatch.
-  if (lname === "grouping") {
-    rejectNamed(lname, e.argNames);
-    return resolveGrouping(scope, e, ag);
-  }
-  // jsonb_set / jsonb_set_lax / jsonb_insert (json-sql-functions.md §2) take a jsonb target, a
-  // text[] path (a bare `'{a,b}'` literal adapts, like `#>`), a jsonb new value, an optional boolean
-  // flag, and (jsonb_set_lax) an optional null_value_treatment text. Hand-resolved (like the
-  // accessor operators) — the text[] + adapting-literal + text-default signature is outside the
-  // catalog family mold — but with PostgreSQL's parameter names, so named notation works.
-  if (lname === "jsonb_set" || lname === "jsonb_set_lax" || lname === "jsonb_insert") {
-    if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-    const mode: PathSetMode = lname === "jsonb_insert" ? "insert" : "set";
-    return resolveJsonbSetInsert(
-      scope,
-      lname,
-      mode,
-      lname === "jsonb_set_lax",
-      e.args,
-      e.argNames,
-      ag,
-      params,
-    );
-  }
-  // The JSON-image functions (json-sql-functions.md §2.2) carry their argument's static type to eval
-  // (a composite's field names key its members), so they are hand-resolved: row_to_json takes any
-  // composite (the catalog has no `record` family); to_json / to_jsonb / array_to_json / json_scalar
-  // keep their catalog rows as data. JSON_SCALAR(expr) is PostgreSQL's JSCTOR_JSON_SCALAR, the same
-  // conversion as to_json.
-  if (
-    lname === "to_json" ||
-    lname === "to_jsonb" ||
-    lname === "array_to_json" ||
-    lname === "row_to_json" ||
-    lname === "json_scalar"
-  ) {
-    rejectNamed(lname, e.argNames);
-    if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-    return resolveJsonImage(scope, lname, e.args, ag, params);
-  }
-  // `json_object` / `jsonb_object` (json-sql-functions.md §2) build an object from one text[] of
-  // alternating keys/values, or two text[] (keys, values). Hand-resolved (the text[] arg + adapting
-  // literal are outside the catalog family mold), like jsonb_set.
-  if (lname === "json_object" || lname === "jsonb_object") {
-    rejectNamed(lname, e.argNames);
-    if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-    return resolveJsonObject(scope, lname, lname === "json_object", e.args, ag, params);
-  }
-  // The scalar jsonpath query functions (P2, jsonpath.md §5): `(target jsonb, path jsonpath
-  // [, vars jsonb [, silent boolean]])` and their `_tz` forms. Hand-resolved (the jsonpath arg +
-  // adapting-literal are outside the catalog family mold).
-  {
-    const tz = lname.endsWith("_tz");
-    const base = tz ? lname.slice(0, -3) : lname;
-    const pathFnKind: JsonPathFnKind | null =
-      base === "jsonb_path_exists"
-        ? "exists"
-        : base === "jsonb_path_query_first"
-          ? "queryFirst"
-          : base === "jsonb_path_query_array"
-            ? "queryArray"
-            : base === "jsonb_path_match"
-              ? "match"
-              : null;
-    if (pathFnKind !== null) {
-      if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-      return resolveJsonpathFn(scope, lname, pathFnKind, tz, e.args, e.argNames, ag, params);
+  // A name a resolver hook is registered with (builtin-registration.md §7 step 6b) is typed by the
+  // hook, which may decline an arity it does not take (break, to the generic path below). The
+  // registry answers which hook owns the call; no name list is read here. Each hook keeps its
+  // resolver's prologue: named notation 42883, `*` 42601. (A switch on the hook's id here rather
+  // than a dispatch function, so a hook's call adds no stack frame per nesting level.)
+  const hook = reservedOf(scope).scalarHook(lname);
+  if (hook !== HOOK_NONE) {
+    switch (hook) {
+      // The VARIADIC "any" functions (concat, format, num_nulls, the json builders;
+      // array-functions.md §12).
+      case HOOK_VARIADIC_ANY:
+        rejectNamed(lname, e.argNames);
+        return resolveVariadicFunc(scope, e, ag, params);
+      // make_interval, the one named and defaulted function (functions.md §11).
+      case HOOK_MAKE_INTERVAL:
+        return resolveMakeInterval(scope, e, ag, params);
+      // make_date / make_time / make_timestamp / make_timestamptz, its named siblings (§11);
+      // make_timestamptz is overloaded on arity (a session-zone 6-argument form and an
+      // explicit-zone 7-argument form). The resolver picks the overload and normalizes named
+      // notation.
+      case HOOK_MAKE_DATETIME:
+        return resolveMakeTimestamp(scope, lname, e, ag, params);
+      // lower / upper, overloaded across the range accessors (range → element) and the text casing
+      // functions (text → text, collation.md §16): the one argument resolves once and its type
+      // picks the overload (functions.md §9).
+      case HOOK_LOWER_UPPER:
+        noNamedNoStar(e);
+        return resolveLowerUpper(scope, lname, e, ag, params);
+      // timezone(zone, value), the desugar of `value AT TIME ZONE zone` (grammar.md §49,
+      // timezones.md §6) and a callable function, overloaded on the value's family.
+      case HOOK_TIMEZONE:
+        noNamedNoStar(e);
+        return resolveTimezone(scope, e, ag, params);
+      // date_trunc(unit, value[, zone]) (timezones.md §9.1): the result type is the value's, and
+      // the zone argument is taken only over a timestamptz.
+      case HOOK_DATE_TRUNC:
+        noNamedNoStar(e);
+        return resolveDateTrunc(scope, e, ag, params);
+      // jsonb_set / jsonb_set_lax / jsonb_insert (json-sql-functions.md §2): a jsonb target, a
+      // text[] path (a bare `'{a,b}'` literal adapts, like `#>`), a jsonb new value, an optional
+      // boolean flag and (jsonb_set_lax) an optional null_value_treatment text, with PostgreSQL's
+      // parameter names, so named notation works.
+      case HOOK_JSONB_SET: {
+        if (e.star) throw starArgument();
+        const mode: PathSetMode = lname === "jsonb_insert" ? "insert" : "set";
+        return resolveJsonbSetInsert(
+          scope,
+          lname,
+          mode,
+          lname === "jsonb_set_lax",
+          e.args,
+          e.argNames,
+          ag,
+          params,
+        );
+      }
+      // The JSON-image functions (json-sql-functions.md §2.2), which carry their argument's static
+      // type to evaluation (a composite's field names key its members): row_to_json takes any
+      // composite; JSON_SCALAR(expr) is PostgreSQL's JSCTOR_JSON_SCALAR, the same conversion as
+      // to_json.
+      case HOOK_JSON_IMAGE:
+        noNamedNoStar(e);
+        return resolveJsonImage(scope, lname as JsonImageFunc, e.args, ag, params);
+      // json_object / jsonb_object (json-sql-functions.md §2): an object from one text[] of
+      // alternating keys and values, or two text[] (keys, values).
+      case HOOK_JSON_OBJECT:
+        noNamedNoStar(e);
+        return resolveJsonObject(scope, lname, lname === "json_object", e.args, ag, params);
+      // The scalar jsonpath query functions (jsonpath.md §5): `(target jsonb, path jsonpath [, vars
+      // jsonb [, silent boolean]])` and their _tz forms.
+      case HOOK_JSONPATH: {
+        if (e.star) throw starArgument();
+        const tz = lname.endsWith("_tz");
+        const base = tz ? lname.slice(0, -3) : lname;
+        const kind: JsonPathFnKind =
+          base === "jsonb_path_exists"
+            ? "exists"
+            : base === "jsonb_path_query_first"
+              ? "queryFirst"
+              : base === "jsonb_path_match"
+                ? "match"
+                : "queryArray";
+        return resolveJsonpathFn(scope, lname, kind, tz, e.args, e.argNames, ag, params);
+      }
+      // The enum support functions (enum.md §6): anyenum slots, the argument supplying only its
+      // enum type.
+      case HOOK_ENUM_SUPPORT:
+        noNamedNoStar(e);
+        return resolveEnumFunc(scope, lname, e.args, ag, params);
+      // The array <-> text conversions (array-functions.md §15): array_to_string's anyarray slot
+      // binds no result type and string_to_array's text[] result is not scalar.
+      case HOOK_ARRAY_TEXT:
+        rejectNamed(lname, e.argNames);
+        return resolveArrayTextFunc(scope, e, ag, params);
+      // The polymorphic array functions (array-functions.md §2), whose anyarray / anyelement slots
+      // need §2's unification.
+      case HOOK_ARRAY:
+        rejectNamed(lname, e.argNames);
+        return resolveArrayFunc(scope, e, ag, params);
+      // The polymorphic range functions (range-functions.md §1, §4).
+      case HOOK_RANGE:
+        rejectNamed(lname, e.argNames);
+        return resolveRangeFunc(scope, e, ag, params);
+      // A range constructor (range-functions.md §2): a call whose name is a range type's name or
+      // alias, with a concrete range result and its bounds coerced to the element.
+      case HOOK_RANGE_CONSTRUCTOR:
+        rejectNamed(lname, e.argNames);
+        return resolveRangeCtor(scope, e, ag, params);
+      // The regex scalar functions (regex.md §8, §8b), which run on the regexFunc node.
+      case HOOK_REGEXP:
+        rejectNamed(lname, e.argNames);
+        return resolveRegexFunc(scope, e, ag, params);
+      // `div(a, b)`, the truncated (toward zero) integer quotient of two numerics at scale 0
+      // (PostgreSQL's div(numeric, numeric)). Integer and decimal operands are accepted (integers
+      // promote, as PostgreSQL's implicit casts do); a float or other operand is 42883. Two
+      // arguments only.
+      case HOOK_DIV: {
+        if (e.args.length !== 2) break;
+        noNamedNoStar(e);
+        const p = resolveOperandPair(scope, e.args[0]!, e.args[1]!, ag, params);
+        if (!decimalArgument(p.lt) || !decimalArgument(p.rt)) throw noFuncOverload("div");
+        return scalarFuncNode("div", [p.rl, p.rr], "decimal", undefined, true);
+      }
+      // `gcd(a, b)` / `lcm(a, b)` with the integer promotion the arithmetic operators do (an
+      // integer pair → the promoted integer, a decimal operand → numeric). Two arguments only.
+      case HOOK_GCD_LCM: {
+        if (e.args.length !== 2) break;
+        noNamedNoStar(e);
+        const { args, result } = resolveIntOrDecimalPair(
+          scope,
+          lname,
+          e.args[0]!,
+          e.args[1]!,
+          ag,
+          params,
+        );
+        return scalarFuncNode(lname as "gcd" | "lcm", args, result, undefined, true);
+      }
+      // Both width_bucket forms: `width_bucket(op, low, high, count)`, whose three value operands
+      // reconcile across the integer / decimal families PostgreSQL's implicit casts span
+      // (all-integer or mixed integer / decimal → numeric; all-float → float, a numeric literal
+      // adapting to a float operand) with an integer count and an i32 result; and
+      // `width_bucket(operand, thresholds)`, the array-threshold form (array-functions.md §14). Any
+      // other arity is declined.
+      case HOOK_WIDTH_BUCKET: {
+        if (e.args.length === 2) {
+          noNamedNoStar(e);
+          return resolveWidthBucketArray(scope, e.args[0]!, e.args[1]!, ag, params);
+        }
+        if (e.args.length !== 4) break;
+        noNamedNoStar(e);
+        const rargs: RExpr[] = [];
+        const tys: ResolvedType[] = [];
+        for (const a of e.args) {
+          const r = resolve(scope, a, null, ag, params);
+          rargs.push(r.node);
+          tys.push(r.type);
+        }
+        if (tys[3]!.kind !== "int" && tys[3]!.kind !== "null") throw noFuncOverload("width_bucket");
+        const anyFloat =
+          tys[0]!.kind === "float" || tys[1]!.kind === "float" || tys[2]!.kind === "float";
+        for (let i = 0; i < 3; i++) {
+          if (anyFloat) {
+            if (tys[i]!.kind === "float" || tys[i]!.kind === "null") continue;
+            const target = cheapestCoercion(argSource(e.args[i]!, tys[i]!), isFloat);
+            if (target === null) continue;
+            const r = resolve(scope, e.args[i]!, target.to, ag, params);
+            rargs[i] = r.node;
+            tys[i] = r.type;
+          } else if (!decimalArgument(tys[i]!)) throw noFuncOverload("width_bucket");
+        }
+        if (anyFloat && !tys.slice(0, 3).every((t) => t.kind === "float" || t.kind === "null")) {
+          throw noFuncOverload("width_bucket");
+        }
+        return scalarFuncNode("width_bucket", rargs, "i32", undefined, true);
+      }
+      // `mod(a, b)`, the function spelling of the `%` operator, through the same arithmetic
+      // machinery so mod() and % are observably identical (promotion, the integer / decimal / float
+      // kernels, 22012 / 22003). PostgreSQL's mod() is integer and numeric only; jed also takes the
+      // float operands `%` takes. Two arguments only.
+      case HOOK_MOD:
+        if (e.args.length !== 2) break;
+        noNamedNoStar(e);
+        return resolveBinary(scope, "mod", e.args[0]!, e.args[1]!, ag, params);
+      default:
+        throw new Error(`BUG: no scalar resolver hook ${hook}`);
     }
-  }
-  // The enum support functions (enum.md §6): anyenum slots, resolved by hand (the argument supplies
-  // only its enum type).
-  if (lname === "enum_first" || lname === "enum_last" || lname === "enum_range") {
-    rejectNamed(lname, e.argNames);
-    if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-    return resolveEnumFunc(scope, lname, e.args, ag, params);
-  }
-  // Otherwise the registry (the catalog descriptor tables) decides whether the name is an
-  // aggregate, a scalar function, or undefined — no hand-written name lists (extensibility.md §5).
-  if (isAgg) {
-    rejectNamed(lname, e.argNames);
-    const before = ag.specs.length;
-    const out = resolveAggregate(scope, e, ag, params);
-    rejectOuterLevelAggregate(ag, before);
-    return out;
-  }
-  // The array <-> text conversions (array-functions.md §15): array_to_string's anyarray slot binds
-  // no result type and string_to_array's text[] result is not scalar, so both have their own
-  // resolver (ahead of the generic polymorphic path, which cannot adapt their text slots).
-  if (lname === "array_to_string" || lname === "string_to_array") {
-    rejectNamed(lname, e.argNames);
-    return resolveArrayTextFunc(scope, e, ag, params);
-  }
-  // The polymorphic array functions (array-functions.md §2) are also kind === "function", so they
-  // must be intercepted BEFORE the generic scalar path — their anyarray/anyelement slots need §2
-  // unification, which lookupScalarOverload's exact-family match cannot do.
-  if (reservedOf(scope).isArrayFunc(lname)) {
-    rejectNamed(lname, e.argNames);
-    return resolveArrayFunc(scope, e, ag, params);
-  }
-  // The polymorphic range accessors (range-functions.md §1) are kind === "function" too, with an
-  // anyrange slot the generic scalar path cannot unify — intercept BEFORE the scalar gate.
-  if (reservedOf(scope).isRangeFunc(lname)) {
-    rejectNamed(lname, e.argNames);
-    return resolveRangeFunc(scope, e, ag, params);
-  }
-  // A range CONSTRUCTOR (range-functions.md §2): a call whose name is a range type name/alias. Like
-  // the array/range functions it is kind === "function", so it must be intercepted BEFORE the generic
-  // scalar path (isScalarFunc matches every function row, the constructor rows included) — its
-  // concrete-range result + element coercion are not the family-matched scalar mold.
-  if (isRangeCtorName(lname)) {
-    rejectNamed(lname, e.argNames);
-    return resolveRangeCtor(scope, e, ag, params);
-  }
-  // The regex scalar functions (regex.md §8 / §8b) are kind === "function" too, but return via a
-  // dedicated regexFunc node, so they are intercepted before the generic scalar path.
-  if (
-    lname === "regexp_replace" ||
-    lname === "regexp_match" ||
-    lname === "regexp_like" ||
-    lname === "regexp_count" ||
-    lname === "regexp_substr" ||
-    lname === "regexp_instr" ||
-    lname === "regexp_split_to_array"
-  ) {
-    rejectNamed(lname, e.argNames);
-    return resolveRegexFunc(scope, e, ag, params);
-  }
-  // `mod(a, b)` is the function spelling of the `%` (mod) operator — route it to the SAME arithmetic
-  // machinery so mod() and % are observably identical (promotion, the integer/decimal/float kernels,
-  // 22012/22003). PG's mod() is integer/numeric only; jed additionally accepts mod(float), the
-  // `%`-over-float extension. Only the two-arg form is mod(); else fall through → 42883.
-  if (lname === "mod" && e.args.length === 2) {
-    rejectNamed(lname, e.argNames);
-    if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-    return resolveBinary(scope, "mod", e.args[0]!, e.args[1]!, ag, params);
-  }
-  // `div(a, b)` — the truncated (toward zero) integer quotient of two numerics, at scale 0 (PG
-  // div(numeric, numeric)). Resolver-routed because the catalog name "div" already belongs to the
-  // `/` operator. Accepts integer + decimal operands (integers promote); a float/other operand →
-  // 42883. Two-arg only; else fall through → 42883.
-  if (lname === "div" && e.args.length === 2) {
-    rejectNamed(lname, e.argNames);
-    if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-    const p = resolveOperandPair(scope, e.args[0]!, e.args[1]!, ag, params);
-    if (!decimalArgument(p.lt) || !decimalArgument(p.rt)) throw noFuncOverload("div");
-    return scalarFuncNode("div", [p.rl, p.rr], "decimal", undefined, true);
-  }
-  // `gcd(a, b)` / `lcm(a, b)` — resolver-routed for the same integer-promotion the arithmetic
-  // operators do (a function row's "promoted" result would take only the first operand's width).
-  // EXACT/in-contract; integer → promoted integer, a decimal operand → numeric.
-  if ((lname === "gcd" || lname === "lcm") && e.args.length === 2) {
-    rejectNamed(lname, e.argNames);
-    if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-    const { args, result } = resolveIntOrDecimalPair(
-      scope,
-      lname,
-      e.args[0]!,
-      e.args[1]!,
-      ag,
-      params,
-    );
-    return scalarFuncNode(lname, args, result, undefined, true);
-  }
-  // `width_bucket(op, low, high, count)` — resolver-routed so the three value operands reconcile
-  // across the integer/decimal families PG's implicit casts span (all-integer or mixed
-  // integer/decimal → numeric; all-float → float, a numeric literal adapting to a float operand).
-  // count must be integer. result int4.
-  if (lname === "width_bucket" && e.args.length === 4) {
-    rejectNamed(lname, e.argNames);
-    if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-    const rargs: RExpr[] = [];
-    const tys: ResolvedType[] = [];
-    for (const a of e.args) {
-      const r = resolve(scope, a, null, ag, params);
-      rargs.push(r.node);
-      tys.push(r.type);
+  } else {
+    // GROUPING(c1, …, ck) — the grouping-sets membership function (spec/design/aggregates.md §12),
+    // a grammar form (builtin-registration.md §3.1 item 6). It is not an aggregate (no
+    // DISTINCT/FILTER — those already errored 42809 above) and only resolves inside a grouped
+    // query.
+    if (lname === "grouping") {
+      rejectNamed(lname, e.argNames);
+      return resolveGrouping(scope, e, ag);
     }
-    if (tys[3]!.kind !== "int" && tys[3]!.kind !== "null") throw noFuncOverload("width_bucket");
-    const anyFloat =
-      tys[0]!.kind === "float" || tys[1]!.kind === "float" || tys[2]!.kind === "float";
-    for (let i = 0; i < 3; i++) {
-      if (anyFloat) {
-        if (tys[i]!.kind === "float" || tys[i]!.kind === "null") continue;
-        const target = cheapestCoercion(argSource(e.args[i]!, tys[i]!), isFloat);
-        if (target === null) continue;
-        const r = resolve(scope, e.args[i]!, target.to, ag, params);
-        rargs[i] = r.node;
-        tys[i] = r.type;
-      } else if (!decimalArgument(tys[i]!)) throw noFuncOverload("width_bucket");
+    // Otherwise the registry (the catalog descriptor tables) decides whether the name is an
+    // aggregate, a scalar function, or undefined — no hand-written name lists (extensibility.md
+    // §5).
+    if (isAgg) {
+      rejectNamed(lname, e.argNames);
+      const before = ag.specs.length;
+      const out = resolveAggregate(scope, e, ag, params);
+      rejectOuterLevelAggregate(ag, before);
+      return out;
     }
-    if (anyFloat && !tys.slice(0, 3).every(t => t.kind === "float" || t.kind === "null")) {
-      throw noFuncOverload("width_bucket");
-    }
-    return scalarFuncNode("width_bucket", rargs, "i32", undefined, true);
-  }
-  // `width_bucket(operand, thresholds)` — the array-threshold variant (array-functions.md §14): a
-  // binary search over a sorted thresholds array, its operand paired with the array's element type
-  // like a quantified comparison.
-  if (lname === "width_bucket" && e.args.length === 2) {
-    rejectNamed(lname, e.argNames);
-    if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-    return resolveWidthBucketArray(scope, e.args[0]!, e.args[1]!, ag, params);
   }
   // No dedicated resolver owns the call: resolveFuncCallWithHosts resolves it as below.
   if (mode === "byName") throw GENERIC_FUNC_CALL;
@@ -56477,6 +56497,29 @@ export function resolveFuncCall(
   throw engineError("undefined_function", "function does not exist: " + e.name).hinted(
     FUNCTION_NO_MATCH,
   );
+}
+
+// noColumnDefinitions is the 42601 for a column-definition list on a set-returning function that
+// does not return record (PostgreSQL's rule).
+function noColumnDefinitions(name: string, columnDefs: TypeFieldDef[] | null): void {
+  if (columnDefs !== null) {
+    throw engineError(
+      "syntax_error",
+      "a column definition list is only allowed for a record-returning function, not " + name,
+    );
+  }
+}
+
+// starArgument is the 42601 for `name(*)` on a function other than count.
+function starArgument(): EngineError {
+  return engineError("syntax_error", "* is only valid as the argument of COUNT");
+}
+
+// noNamedNoStar is the scalar hooks' common prologue: named notation is 42883 (the name declares no
+// parameter names) and `*` is 42601.
+function noNamedNoStar(e: FuncCallArgs): void {
+  rejectNamed(e.name, e.argNames);
+  if (e.star) throw starArgument();
 }
 
 // resolveRegexFunc resolves regexp_replace/regexp_match (regex.md §8) → a regexFunc node whose result
@@ -56619,7 +56662,16 @@ function regexFuncNode(
     const pat = insensitive
       ? foldRegexPattern(rargs[1].value, scope.catalog.environment.property())
       : rargs[1].value;
-    program = compileRegex(pat);
+    // A constant pattern that does not compile is left to the per-row compile, so the call raises
+    // where execution first reaches it: PostgreSQL compiles a regexp_* function's pattern at its
+    // first call, and jed folds no raise (builtin-registration.md D7, §7 step 6b). A call no row
+    // reaches, a NULL argument and EXPLAIN raise nothing; the first row evaluated raises the error
+    // the resolve-time compile would have.
+    try {
+      program = compileRegex(pat);
+    } catch (err) {
+      if (!(err instanceof EngineError)) throw err;
+    }
   }
   // A precompiled program carries the one-shot compileCharged cost flag mutated on first eval, so a
   // reused plan would under-charge the 2nd+ execute — never cache such a plan.

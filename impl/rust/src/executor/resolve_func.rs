@@ -211,7 +211,7 @@ pub(crate) fn resolve_host_overloaded_call(
 /// `div(a, b)` past [`resolve_func_call_dispatch`]'s checks, in its own frame off the recursive path
 /// (cost.md §7.1).
 #[inline(never)]
-fn resolve_div(
+pub(crate) fn resolve_div(
     scope: &Scope,
     args: &[Expr],
     agg: &mut AggCtx,
@@ -236,7 +236,7 @@ fn resolve_div(
 
 /// `gcd(a, b)` / `lcm(a, b)` past [`resolve_func_call_dispatch`]'s checks, in its own frame.
 #[inline(never)]
-fn resolve_gcd_lcm(
+pub(crate) fn resolve_gcd_lcm(
     scope: &Scope,
     lname: &str,
     args: &[Expr],
@@ -266,7 +266,7 @@ fn resolve_gcd_lcm(
 /// `width_bucket(op, low, high, count)` past [`resolve_func_call_dispatch`]'s checks, in its own
 /// frame.
 #[inline(never)]
-fn resolve_width_bucket(
+pub(crate) fn resolve_width_bucket(
     scope: &Scope,
     args: &[Expr],
     agg: &mut AggCtx,
@@ -325,7 +325,8 @@ fn resolve_width_bucket(
 }
 
 /// [`resolve_func_call`] past its aggregate-only modifier checks and the host slot conversion: the
-/// per-name dispatch to the dedicated resolvers (and the aggregates), then the generic scalar path.
+/// grammar forms, the resolver hook registered for the name (builtin-registration.md §7 step 6b), the
+/// aggregates, then the generic scalar path.
 /// With `generic` set, a call no dedicated resolver owns is not resolved: `generic` is set to `true`
 /// and the (placeholder) error is the caller's to discard ([`resolve_host_overloaded_call`]).
 #[allow(clippy::too_many_arguments)]
@@ -367,159 +368,22 @@ fn resolve_func_call_dispatch(
             "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command",
         ));
     }
-    if reserved_of(scope).is_variadic_func(&lname) {
-        reject_named(&lname, arg_names)?;
-        return resolve_variadic_func(scope, &lname, args, star, variadic, agg, params);
-    }
-    // make_interval is the one named/defaulted function — it keeps its own resolver (§11).
-    if lname == "make_interval" {
-        return resolve_make_interval(scope, args, arg_names, star, agg, params);
-    }
-    // make_timestamp / make_timestamptz are its named (un-defaulted) siblings (§11); make_timestamptz
-    // is overloaded on arity (a session-zone 6-arg form + an explicit-zone 7-arg form). Their own
-    // resolver picks the overload and normalizes named notation.
-    if lname == "make_timestamp"
-        || lname == "make_timestamptz"
-        || lname == "make_date"
-        || lname == "make_time"
+    // A name a resolver hook is registered with (builtin-registration.md §7 step 6b) is typed by the
+    // hook, which may decline an arity it does not take (leaving the call to the generic path
+    // below). The registry answers which hook owns the call; no name list is read here.
+    if let Some(hook) = reserved_of(scope).scalar_hook(&lname)
+        && let Some(out) = run_scalar_hook(
+            hook, scope, &lname, args, arg_names, star, variadic, agg, params,
+        )
     {
-        return resolve_make_timestamp(scope, &lname, args, arg_names, star, agg, params);
+        return out;
     }
-    // lower/upper are overloaded across TWO families: the range accessors (range → element,
-    // range-functions.md §1) and the text casing functions (text → text, collation.md §16). Resolve
-    // the single argument once and branch on its type, BEFORE the by-name kind dispatch (which would
-    // force the range path for both). (functions.md §9)
-    if lname == "lower" || lname == "upper" {
-        reject_named(&lname, arg_names)?;
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        return resolve_lower_upper(scope, &lname, args, agg, params);
-    }
-    // `timezone(zone, value)` is the desugar of `value AT TIME ZONE zone` (grammar.md §49,
-    // timezones.md §6) and a callable function in its own right. It is overloaded on the value's
-    // family (timestamptz → timestamp, timestamp → timestamptz), so it resolves before the generic
-    // by-name dispatch (which has no such polymorphism). (functions.md §9)
-    if lname == "timezone" {
-        reject_named(&lname, arg_names)?;
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        return resolve_timezone(scope, args, agg, params);
-    }
-    // `date_trunc(unit, value[, zone])` (timezones.md §9.1) — polymorphic on the value family (the
-    // result type is the value type) + an optional 3rd zone arg only on a timestamptz, so it resolves
-    // before the generic by-name dispatch (which has no such polymorphism).
-    if lname == "date_trunc" {
-        reject_named(&lname, arg_names)?;
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        return resolve_date_trunc(scope, args, agg, params);
-    }
-    // GROUPING(c1, …, ck) — the grouping-sets membership function (spec/design/aggregates.md §12).
-    // It is not an aggregate (no DISTINCT/FILTER — those already errored 42809 above) and only
-    // resolves inside a grouped query, so it is intercepted before the by-name dispatch.
+    // GROUPING(c1, …, ck) — the grouping-sets membership function (spec/design/aggregates.md §12), a
+    // grammar form (builtin-registration.md §3.1 item 6). It is not an aggregate (no DISTINCT/FILTER
+    // — those already errored 42809 above) and only resolves inside a grouped query.
     if lname == "grouping" {
         reject_named(&lname, arg_names)?;
         return resolve_grouping(scope, args, star, agg, params);
-    }
-    // `jsonb_set` / `jsonb_set_lax` / `jsonb_insert` (json-sql-functions.md §2) take a jsonb target,
-    // a text[] path (a bare `'{a,b}'` literal adapts, like `#>`), a jsonb new value, an optional
-    // boolean flag, and (jsonb_set_lax) an optional null_value_treatment text. Hand-resolved (like the
-    // accessor operators) — the text[] + adapting-literal + text-default signature is outside the
-    // catalog family mold — but with PostgreSQL's parameter names, so named notation works.
-    if lname == "jsonb_set" || lname == "jsonb_set_lax" || lname == "jsonb_insert" {
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        let mode = if lname == "jsonb_insert" {
-            json::PathSetMode::Insert
-        } else {
-            json::PathSetMode::Set
-        };
-        let lax = lname == "jsonb_set_lax";
-        return resolve_jsonb_set_insert(scope, &lname, mode, lax, args, arg_names, agg, params);
-    }
-    // `json_object` / `jsonb_object` (json-sql-functions.md §2) build an object from one text[] of
-    // alternating keys/values, or two text[] (keys, values). Hand-resolved (the text[] arg + adapting
-    // literal are outside the catalog family mold), like jsonb_set.
-    // The JSON-image functions (json-sql-functions.md §2.2) carry their argument's static type to
-    // eval (a composite's field names key its members), so they are hand-resolved: `row_to_json`
-    // takes any composite (the catalog has no `record` family); `to_json` / `to_jsonb` /
-    // `array_to_json` / `json_scalar` keep their catalog rows as data. `JSON_SCALAR(expr)` is
-    // PostgreSQL's JSCTOR_JSON_SCALAR, the same conversion as `to_json`.
-    let image = match lname.as_str() {
-        "to_json" => Some(JsonImageFunc::ToJson),
-        "to_jsonb" => Some(JsonImageFunc::ToJsonb),
-        "array_to_json" => Some(JsonImageFunc::ArrayToJson),
-        "row_to_json" => Some(JsonImageFunc::RowToJson),
-        "json_scalar" => Some(JsonImageFunc::JsonScalar),
-        _ => None,
-    };
-    if let Some(func) = image {
-        reject_named(&lname, arg_names)?;
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        return resolve_json_image(scope, func, args, agg, params);
-    }
-    if lname == "json_object" || lname == "jsonb_object" {
-        reject_named(&lname, arg_names)?;
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        return resolve_json_object(scope, &lname, lname == "json_object", args, agg, params);
-    }
-    // The scalar jsonpath query functions (P2, jsonpath.md §5): `(target jsonb, path jsonpath
-    // [, vars jsonb [, silent boolean]])` and their `_tz` forms. Hand-resolved (the jsonpath arg +
-    // adapting-literal are outside the catalog family mold).
-    let base = lname.strip_suffix("_tz").unwrap_or(&lname);
-    if let Some(kind) = match base {
-        "jsonb_path_exists" => Some(JsonPathFnKind::Exists),
-        "jsonb_path_query_first" => Some(JsonPathFnKind::QueryFirst),
-        "jsonb_path_query_array" => Some(JsonPathFnKind::QueryArray),
-        "jsonb_path_match" => Some(JsonPathFnKind::Match),
-        _ => None,
-    } {
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        let tz = base.len() != lname.len();
-        return resolve_jsonpath_fn(scope, &lname, kind, tz, args, arg_names, agg, params);
-    }
-    // The enum support functions (enum.md §6): `anyenum` slots, resolved by hand (the argument
-    // supplies only its enum type).
-    if matches!(lname.as_str(), "enum_first" | "enum_last" | "enum_range") {
-        reject_named(&lname, arg_names)?;
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        return resolve_enum_func(scope, &lname, args, agg, params);
     }
     // Otherwise the registry (the catalog descriptor tables) decides whether the name is an
     // aggregate, a scalar function, or undefined — no hand-written name lists (extensibility.md §5).
@@ -531,148 +395,6 @@ fn resolve_func_call_dispatch(
         )?;
         reject_outer_level_aggregate(agg, before)?;
         return Ok(out);
-    }
-    // The array <-> text conversions (array-functions.md §15): array_to_string's anyarray slot binds
-    // no result type and string_to_array's text[] result is not scalar, so both have their own
-    // resolver (ahead of the generic polymorphic path, which cannot adapt their text slots).
-    if lname == "array_to_string" || lname == "string_to_array" {
-        reject_named(&lname, arg_names)?;
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        return resolve_array_text_func(scope, &lname, args, agg, params);
-    }
-    // The polymorphic array functions (array-functions.md §2) are also kind="function", so they
-    // must be intercepted BEFORE the generic scalar path — their `anyarray`/`anyelement` slots need
-    // §2 unification, which `lookup_scalar_overload`'s exact-family match cannot do.
-    if reserved_of(scope).is_array_func(&lname) {
-        reject_named(&lname, arg_names)?;
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        return resolve_array_func(scope, &lname, args, agg, params);
-    }
-    if reserved_of(scope).is_range_func(&lname) {
-        reject_named(&lname, arg_names)?;
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        return resolve_range_func(scope, &lname, args, agg, params);
-    }
-    // A range CONSTRUCTOR (range-functions.md §2): a call whose name is a range type name/alias.
-    // Like the array/range functions it is kind="function", so it must be intercepted BEFORE the
-    // generic scalar path (its concrete-range result + element coercion are not the family-matched
-    // scalar mold).
-    if is_range_ctor_name(&lname) {
-        reject_named(&lname, arg_names)?;
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        return resolve_range_ctor(scope, &lname, args, agg, params);
-    }
-    // The regex scalar functions (regex.md §8) are kind="function" too, but return text / text[] via
-    // a dedicated RegexFunc node — the scalar-result path cannot carry the array result — so they are
-    // intercepted before it, like the array/range functions above.
-    if matches!(
-        lname.as_str(),
-        "regexp_replace"
-            | "regexp_match"
-            | "regexp_like"
-            | "regexp_count"
-            | "regexp_substr"
-            | "regexp_instr"
-            | "regexp_split_to_array"
-    ) {
-        reject_named(&lname, arg_names)?;
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        return resolve_regex_func(scope, &lname, args, agg, params);
-    }
-    // `div(a, b)` — the truncated (toward zero) integer quotient of two numerics, at scale 0 (PG
-    // div(numeric, numeric)). Resolver-routed because the catalog name "div" already belongs to the
-    // `/` operator (verify.rb keys uniqueness on [name, arg_families], so a function row would clash
-    // with the `/` decimal row). Accepts integer + decimal operands (integers promote to numeric, as
-    // PG does); a float/other operand → 42883. Two-arg only; else fall through to 42883.
-    if lname == "div" && args.len() == 2 {
-        reject_named(&lname, arg_names)?;
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        return resolve_div(scope, args, agg, params);
-    }
-    // `gcd(a, b)` / `lcm(a, b)` — resolver-routed for the same integer-promotion the arithmetic
-    // operators do (a function row's "promoted" result would take only the first operand's width).
-    // EXACT/in-contract; integer → promoted integer, a decimal operand → numeric.
-    if (lname == "gcd" || lname == "lcm") && args.len() == 2 {
-        reject_named(&lname, arg_names)?;
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        return resolve_gcd_lcm(scope, &lname, args, agg, params);
-    }
-    // `width_bucket(op, low, high, count)` — resolver-routed so the three value operands reconcile
-    // across the integer/decimal families PG's implicit casts span (all-integer or mixed
-    // integer/decimal → numeric; all-float → float, a numeric literal adapting to a float operand).
-    // count must be integer. result int4.
-    if lname == "width_bucket" && args.len() == 4 {
-        reject_named(&lname, arg_names)?;
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        return resolve_width_bucket(scope, args, agg, params);
-    }
-    // `width_bucket(operand, thresholds)` — the array-threshold variant (array-functions.md §14):
-    // a binary search over a sorted thresholds array, its operand paired with the array's element
-    // type like a quantified comparison.
-    if lname == "width_bucket" && args.len() == 2 {
-        reject_named(&lname, arg_names)?;
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        return resolve_width_bucket_array(scope, &args[0], &args[1], agg, params);
-    }
-    // `mod(a, b)` is the function spelling of the `%` (mod) operator (catalog name "mod") — route it
-    // to the SAME arithmetic machinery so mod() and % are observably identical (promotion, the
-    // integer/decimal/float kernels, 22012/22003). PG's mod() is integer/numeric only; jed
-    // additionally accepts mod(float), the `%`-over-float extension (oracle_overrides.toml). Only the
-    // two-arg form is mod(); any other arity falls through to 42883.
-    if lname == "mod" && args.len() == 2 {
-        reject_named(&lname, arg_names)?;
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
-        return resolve_binary(scope, BinaryOp::Mod, &args[0], &args[1], agg, params);
     }
     if let Some(g) = generic {
         g.set(true);
@@ -706,7 +428,8 @@ fn resolve_func_call_dispatch(
 /// slots (source, pattern, flags) require text-or-null; the numeric slots (start/N/endoption/subexpr)
 /// require integer-or-null (a non-integer is 42883, jed's strict-typing stance). A constant pattern
 /// is precompiled once here (the precompilation contract, regex.md §5) — but only when the
-/// case-insensitive `i` flag is statically known (the flags arg absent or a constant).
+/// case-insensitive `i` flag is statically known (the flags arg absent or a constant), and only when
+/// it compiles: a malformed one raises at its first evaluation.
 pub(crate) fn resolve_regex_func(
     scope: &Scope,
     name: &str, // the exact (folded) name
@@ -797,7 +520,12 @@ pub(crate) fn regex_func_node(
             } else {
                 pat.clone()
             };
-            Some(crate::regex::compile(&pat)?)
+            // A constant pattern that does not compile is left to the per-row compile, so the call
+            // raises where execution first reaches it: PostgreSQL compiles a regexp_* function's
+            // pattern at its first call, and jed folds no raise (builtin-registration.md D7, §7 step
+            // 6b). A call no row reaches, a NULL argument and EXPLAIN raise nothing; the first row
+            // evaluated raises the error the resolve-time compile would have.
+            crate::regex::compile(&pat).ok()
         }
         _ => None,
     };
@@ -919,7 +647,7 @@ pub(crate) fn require_int_or_null(ty: &ResolvedType, name: &str) -> Result<()> {
 /// other argument, and a bare string literal beside an enum argument reads as that enum (PostgreSQL's
 /// unknown); an argument of no enum type at all (an untyped literal alone included) is `42883`. The
 /// node is stable and never folded: it reads the label table of the statement's catalog.
-fn resolve_enum_func(
+pub(crate) fn resolve_enum_func(
     scope: &Scope,
     name: &str,
     args: &[Expr],

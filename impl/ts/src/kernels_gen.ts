@@ -803,3 +803,238 @@ export const ENGINE_CODEC_ROWS: readonly EngineCodecRow[] = [
     host: false,
   },
 ];
+
+// One provisional resolver hook (kernels.toml [[resolver_hook]]): its name, whether it types a
+// set-returning call in FROM (else a call in an expression), the function names registered with
+// it, and whether it also serves the range constructors (every range type's name and alias).
+export interface ResolverHookRow {
+  readonly name: string;
+  readonly from: boolean;
+  readonly functions: readonly string[];
+  readonly rangeConstructors: boolean;
+}
+
+// Every resolver hook, in kernels.toml order.
+export const RESOLVER_HOOK_ROWS: readonly ResolverHookRow[] = [
+  {
+    name: "resolve_variadic_any",
+    from: false,
+    functions: [
+      "concat",
+      "concat_ws",
+      "format",
+      "json_build_array",
+      "json_build_object",
+      "jsonb_build_array",
+      "jsonb_build_object",
+      "num_nonnulls",
+      "num_nulls",
+    ],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_make_interval",
+    from: false,
+    functions: ["make_interval"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_make_datetime",
+    from: false,
+    functions: ["make_date", "make_time", "make_timestamp", "make_timestamptz"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_lower_upper",
+    from: false,
+    functions: ["lower", "upper"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_timezone",
+    from: false,
+    functions: ["timezone"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_date_trunc",
+    from: false,
+    functions: ["date_trunc"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_jsonb_set",
+    from: false,
+    functions: ["jsonb_insert", "jsonb_set", "jsonb_set_lax"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_json_image",
+    from: false,
+    functions: ["array_to_json", "json_scalar", "row_to_json", "to_json", "to_jsonb"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_json_object",
+    from: false,
+    functions: ["json_object", "jsonb_object"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_jsonpath",
+    from: false,
+    functions: [
+      "jsonb_path_exists",
+      "jsonb_path_exists_tz",
+      "jsonb_path_match",
+      "jsonb_path_match_tz",
+      "jsonb_path_query_array",
+      "jsonb_path_query_array_tz",
+      "jsonb_path_query_first",
+      "jsonb_path_query_first_tz",
+    ],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_enum_support",
+    from: false,
+    functions: ["enum_first", "enum_last", "enum_range"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_array_text",
+    from: false,
+    functions: ["array_to_string", "string_to_array"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_array",
+    from: false,
+    functions: [
+      "array_append",
+      "array_cat",
+      "array_dims",
+      "array_length",
+      "array_lower",
+      "array_ndims",
+      "array_position",
+      "array_positions",
+      "array_prepend",
+      "array_remove",
+      "array_replace",
+      "array_upper",
+      "cardinality",
+    ],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_range",
+    from: false,
+    functions: ["isempty", "lower_inc", "lower_inf", "range_merge", "upper_inc", "upper_inf"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_range_constructor",
+    from: false,
+    functions: [],
+    rangeConstructors: true,
+  },
+  {
+    name: "resolve_regexp",
+    from: false,
+    functions: [
+      "regexp_count",
+      "regexp_instr",
+      "regexp_like",
+      "regexp_match",
+      "regexp_replace",
+      "regexp_split_to_array",
+      "regexp_substr",
+    ],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_div",
+    from: false,
+    functions: ["div"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_gcd_lcm",
+    from: false,
+    functions: ["gcd", "lcm"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_width_bucket",
+    from: false,
+    functions: ["width_bucket"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_mod",
+    from: false,
+    functions: ["mod"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_json_to_record",
+    from: true,
+    functions: ["json_to_record", "json_to_recordset", "jsonb_to_record", "jsonb_to_recordset"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_json_populate",
+    from: true,
+    functions: [
+      "json_populate_record",
+      "json_populate_recordset",
+      "jsonb_populate_record",
+      "jsonb_populate_recordset",
+    ],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_unnest",
+    from: true,
+    functions: ["unnest"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_generate_series",
+    from: true,
+    functions: ["generate_series"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_regexp_set",
+    from: true,
+    functions: ["regexp_matches", "regexp_split_to_table"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_json_each",
+    from: true,
+    functions: ["json_each", "json_each_text", "jsonb_each", "jsonb_each_text"],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_json_elements",
+    from: true,
+    functions: [
+      "json_array_elements",
+      "json_array_elements_text",
+      "json_object_keys",
+      "jsonb_array_elements",
+      "jsonb_array_elements_text",
+      "jsonb_object_keys",
+    ],
+    rangeConstructors: false,
+  },
+  {
+    name: "resolve_jsonpath_set",
+    from: true,
+    functions: ["jsonb_path_query", "jsonb_path_query_tz"],
+    rangeConstructors: false,
+  },
+];

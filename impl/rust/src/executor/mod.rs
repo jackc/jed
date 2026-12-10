@@ -124,6 +124,8 @@ mod resolve;
 pub(crate) use resolve::*;
 mod resolve_func;
 pub(crate) use resolve_func::*;
+mod resolver_hooks;
+pub(crate) use resolver_hooks::*;
 mod resolve_agg;
 pub(crate) use resolve_agg::*;
 mod funcdef;

@@ -7,7 +7,9 @@
 //! a generated table; the tier answers the reserved component's part of each question, the host
 //! components' and the database's definitions answering theirs after it (D1). A row's kernel is
 //! still the engine arm its name and slots select (`scalar_func_id`, the dedicated resolvers), so a
-//! registered row binds the node it bound before (§5 item 4).
+//! registered row binds the node it bound before (§5 item 4). Each name a dedicated resolver types
+//! is registered with its resolver hook (§7 step 6b, kernels.toml `[[resolver_hook]]`,
+//! [`register_resolver_hooks`]), so the tier alone answers what owns a call.
 //!
 //! Like a built-in type's entry (§3.6 item 2), the tier is built once per process and the same tier
 //! is registered into every builder, so building an environment does not grow with the catalog. It
@@ -17,8 +19,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::executor::{
-    FuncKind, is_array_slot, is_element_slot, is_ordered_set_aggregate_name, is_range_ctor_name,
-    object_agg_classify,
+    FuncKind, ResolverHook, is_array_slot, is_element_slot, is_ordered_set_aggregate_name,
+    is_range_ctor_name, object_agg_classify, register_resolver_hooks,
 };
 use crate::operators::{AggregateDesc, OperatorDesc, SetReturningDesc, WindowDesc};
 
@@ -49,6 +51,10 @@ pub(crate) struct ReservedTier {
     set_returning_named: HashMap<&'static str, Vec<&'static SetReturningDesc>>,
     /// Each registered name's per-name facts.
     names: HashMap<&'static str, ReservedName>,
+    /// The resolver hook each name is registered with, for a call in an expression and in FROM
+    /// (builtin-registration.md §7 step 6b, [`register_resolver_hooks`]).
+    scalar_hooks: HashMap<&'static str, ResolverHook>,
+    set_hooks: HashMap<&'static str, ResolverHook>,
 }
 
 /// What the reserved tier registers under one name.
@@ -105,6 +111,25 @@ impl ReservedTier {
         let n = self.names.entry(name).or_default();
         n.hand_resolved = true;
         n.hand_set = set;
+    }
+
+    /// Register `name` with resolver hook `hook`, for a call in FROM when `from` (else in an
+    /// expression). A name has at most one hook of each call position.
+    pub(crate) fn register_resolver_hook(
+        &mut self,
+        name: &'static str,
+        hook: ResolverHook,
+        from: bool,
+    ) {
+        let into = if from {
+            &mut self.set_hooks
+        } else {
+            &mut self.scalar_hooks
+        };
+        assert!(
+            into.insert(name, hook).is_none(),
+            "BUG: function {name} has two resolver hooks"
+        );
     }
 
     /// Build the tier's lookups once its rows are registered.
@@ -214,6 +239,16 @@ impl ReservedTier {
         }
     }
 
+    /// The resolver hook registered for `name` in an expression.
+    pub(crate) fn scalar_hook(&self, name: &str) -> Option<ResolverHook> {
+        self.scalar_hooks.get(name).copied()
+    }
+
+    /// The resolver hook registered for `name` in FROM.
+    pub(crate) fn set_hook(&self, name: &str) -> Option<ResolverHook> {
+        self.set_hooks.get(name).copied()
+    }
+
     // --- the rows ---------------------------------------------------------------------------
 
     /// The `kind = "function"` rows of `name`, in registration order.
@@ -282,6 +317,7 @@ pub(crate) fn builtin_tier() -> &'static ReservedTier {
     TIER.get_or_init(|| {
         let mut t = ReservedTier::default();
         crate::operators::register_catalog_rows(&mut t);
+        register_resolver_hooks(&mut t);
         t.index();
         t
     })

@@ -15,8 +15,7 @@
 > step 6a (the catalog rows as the registry's reserved tier, no format change) is built
 > (2026-12-09), with D1's host-component order decided as an extension-level identity (§8 item
 > 10) and built (2026-12-10); step 6b (every dedicated resolver's names registered with a
-> provisional resolver hook, no format change) is built in Go (2026-12-10; Rust and TypeScript
-> following), the hooks retiring in 6c (§8 item 11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> provisional resolver hook, no format change) is built (2026-12-10), the hooks retiring in 6c (§8 item 11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1496,7 +1495,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      as plain signatures. The two differences step 3c left to this step (a bad constant regular
      expression raises at resolve, a bare literal in an `"any"` slot) are settled per name as each
      moves.
-     *Built in Go 2026-12-10 (Rust and TypeScript following); no format change.* kernels.toml gains
+     *Built 2026-12-10; no format change.* kernels.toml gains
      a `[[resolver_hook]]` table of 28 hooks — 20 for a call in an expression, 8 for a
      set-returning call in `FROM` — each naming the reserved component's function names it is
      registered with (the range-constructor hook serves every range type's name and alias, read from
