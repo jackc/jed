@@ -1208,7 +1208,11 @@ import type { ActiveTx, TxStatus } from "./snapshot.ts";
 import { Snapshot, txStatusOf } from "./snapshot.ts";
 import type { AttachmentCore, LaneAt, ReadPin } from "./session.ts";
 import {
+  aggregateKernelAt,
+  bindAggregateKernel,
   engineKernelNamed,
+  handAggregateKernel,
+  isPlainHandAggregate,
   type KernelBinding,
   kernelNotOffered,
   kregEqual,
@@ -51621,17 +51625,9 @@ export function finalizeArrayAgg(plan: AggPlan, elems: Value[]): Value {
   };
 }
 
-// MOMENT_SURFACES maps each one-argument statistical aggregate to its exact and float plans
-// (aggregates.md §23); MOMENT_STATS gives each statistical plan what it finalizes — a sample (N − 1)
-// or population (N) statistic, a standard deviation or a variance — and whether it is the float form.
-const MOMENT_SURFACES: Record<string, [AggPlan, AggPlan]> = {
-  var_pop: ["varPop", "varPopFloat"],
-  stddev_samp: ["stddevSamp", "stddevSampFloat"],
-  stddev: ["stddevSamp", "stddevSampFloat"],
-  stddev_pop: ["stddevPop", "stddevPopFloat"],
-  var_samp: ["varSamp", "varSampFloat"],
-  variance: ["varSamp", "varSampFloat"],
-};
+// MOMENT_STATS gives each one-argument statistical plan (aggregates.md §23; each aggregate kernel's,
+// engine_kernel.ts AGGREGATE_KERNEL_PLANS) what it finalizes — a sample (N − 1) or population (N)
+// statistic, a standard deviation or a variance — and whether it is the float form.
 const MOMENT_STATS: Partial<Record<AggPlan, { sample: boolean; stddev: boolean; float: boolean }>> =
   {
     varPop: { sample: false, stddev: false, float: false },
@@ -51684,8 +51680,8 @@ function foldFloatMoment(a: Acc, v: Value): void {
 }
 
 // The two-argument statistical aggregates (aggregates.md §23) over (Y, X) pairs whose arguments are
-// both non-NULL, numeric arguments widened to f64. PAIR_SURFACES maps each to its plan; PAIR_STATS
-// gives each plan its statistic.
+// both non-NULL, numeric arguments widened to f64. PAIR_STATS gives each plan (each aggregate
+// kernel's, engine_kernel.ts AGGREGATE_KERNEL_PLANS) its statistic.
 type PairStat =
   | "covarPop"
   | "covarSamp"
@@ -51698,19 +51694,6 @@ type PairStat =
   | "regrSlope"
   | "regrIntercept"
   | "regrR2";
-const PAIR_SURFACES: Record<string, AggPlan> = {
-  covar_pop: "covarPop",
-  regr_r2: "regrR2",
-  regr_intercept: "regrIntercept",
-  regr_slope: "regrSlope",
-  regr_sxy: "regrSxy",
-  regr_syy: "regrSyy",
-  regr_sxx: "regrSxx",
-  regr_avgy: "regrAvgy",
-  regr_avgx: "regrAvgx",
-  corr: "corr",
-  covar_samp: "covarSamp",
-};
 const PAIR_STATS: Partial<Record<AggPlan, PairStat>> = {
   covarPop: "covarPop",
   regrR2: "regrR2",
@@ -52865,26 +52848,8 @@ export function isAggregateCall(name: string, hosts: HostFunctions | null): bool
 // their result/arg mold is special), which fold a set of rows too.
 export function isAggregateName(t: ReservedTier, name: string): boolean {
   return (
-    t.hasAggregateRows(name) || objectAggClassify(name) !== null || isOrderedSetAggregateName(name)
+    t.hasAggregateRows(name) || isPlainHandAggregate(t, name) || isOrderedSetAggregateName(name)
   );
-}
-
-// objectAggClassify classifies a json[b]_object_agg[_unique] name → { asJson, unique }, else null.
-// These 2-argument aggregates are hand-resolved (the single-operand aggregate catalog can't express a
-// key/value pair), like jsonb_set among the scalar functions (json-sql-functions.md §4).
-export function objectAggClassify(name: string): { asJson: boolean; unique: boolean } | null {
-  switch (name) {
-    case "jsonb_object_agg":
-      return { asJson: false, unique: false };
-    case "json_object_agg":
-      return { asJson: true, unique: false };
-    case "jsonb_object_agg_unique":
-      return { asJson: false, unique: true };
-    case "json_object_agg_unique":
-      return { asJson: true, unique: true };
-    default:
-      return null;
-  }
 }
 
 // isOrderedSetAggregateName reports whether name (exact) is an ordered-set aggregate
@@ -53880,11 +53845,15 @@ export function resolveAggregate(
   const sub: AggCtx = { collecting: false, groupKeys: [], specs: [] };
   // json[b]_object_agg[_unique] take TWO operands (key, value) — resolve both and encode as a Row
   // operand for the single-operand aggregate framework (the fold splits the composite back out, B4).
-  const objAgg = objectAggClassify(name);
-  if (objAgg !== null) {
+  if (isPlainHandAggregate(reservedOf(scope), name)) {
     if (e.star || e.args.length !== 2) throw noAggOverload(name);
     const rk = resolve(scope, e.args[0]!, null, sub, params);
     const rv = resolve(scope, e.args[1]!, null, sub, params);
+    // The name's aggregate kernel gives the accumulator and the result type (builtin-registration.md
+    // §7 step 6c item 1 (c)).
+    const k = handAggregateKernel(reservedOf(scope), name, [rk.type, rv.type]);
+    if (k === null) throw noAggOverload(name);
+    const [objPlan, result, , objJson] = bindAggregateKernel(k, rk.type);
     // DISTINCT de-duplicates the (key, value) pair, so both need an equality (json has none).
     if (e.distinct) {
       rejectJsonDistinct(rk.type);
@@ -53898,16 +53867,15 @@ export function resolveAggregate(
     // The key/value pair travels as one Row operand; DISTINCT dedups that pair, FILTER and the
     // in-aggregate ORDER BY apply as for any aggregate.
     const operandRow: RExpr = { kind: "row", fields: [rk.node, rv.node] };
-    const result: ResolvedType = objAgg.asJson ? { kind: "json" } : { kind: "jsonb" };
     const slot = ag.groupKeys.length + ag.specs.length;
     ag.specs.push({
-      plan: "jsonObjectAgg",
+      plan: objPlan,
       operand: operandRow,
       distinct: e.distinct,
       filter,
       order,
-      jsonAsJson: objAgg.asJson,
-      jsonUnique: objAgg.unique,
+      jsonAsJson: objJson!.asJson,
+      jsonUnique: k.acc.unique,
       jsonTypes: [rk.type, rv.type],
     });
     return { node: { kind: "column", index: slot }, type: result };
@@ -53945,10 +53913,13 @@ export function resolveAggregate(
     host = h.entry;
   } else if (e.star) {
     // Only COUNT has a star overload (aggregates.md §5); SUM(*) is sum() with no argument, 42883.
-    if (!aggregateHasStar(reservedOf(scope), name)) throw noZeroArgFunction(name);
-    plan = "countStar";
+    const star = starAggregate(reservedOf(scope), name);
+    if (star === undefined) throw noZeroArgFunction(name);
+    [plan, result] = bindAggregateKernel(
+      aggregateKernelAt(reservedOf(scope), star, NO_ARG_TYPE),
+      NO_ARG_TYPE,
+    );
     operand = null;
-    result = { kind: "int", ty: "i64" };
   } else if (!isAggregateName(reservedOf(scope), name)) {
     // A host aggregate's name alone (extensibility.md §4.2.3). As for a built-in, an argument may
     // not contain a window function (window.md §7).
@@ -53989,7 +53960,10 @@ export function resolveAggregate(
       result = h.type;
       host = h.entry;
     } else {
-      [plan, result, floatWidth, jsonFlags] = aggregatePlan(name, r.desc!.result, r.tys[0]!);
+      [plan, result, floatWidth, jsonFlags] = bindAggregateKernel(
+        aggregateKernelAt(reservedOf(scope), r.desc!, r.tys[0]!),
+        r.tys[0]!,
+      );
       operand = { kind: "row", fields: r.nodes };
       argNodes = r.nodes;
     }
@@ -54047,7 +54021,10 @@ export function resolveAggregate(
         throw noAggOverload(name);
       }
       checkPolymorphicAggOperand(desc, r.type);
-      [plan, result, floatWidth, jsonFlags] = aggregatePlan(name, desc.result, r.type);
+      [plan, result, floatWidth, jsonFlags] = bindAggregateKernel(
+        aggregateKernelAt(reservedOf(scope), desc, r.type),
+        r.type,
+      );
       // MIN/MAX need an order: a non-comparable type has none (json, jsonpath, a host type
       // registered not comparable — layout-classes.md §13.3), PostgreSQL's missing overload.
       if ((plan === "min" || plan === "max") && !rtEquatable(r.type)) throw noAggOverload(name);
@@ -54567,39 +54544,27 @@ export function resolveOrderedSetAggregate(
     collation = sortTargetCollation(scope.catalog, orderKeyDeriv(scope, key));
   }
 
-  let plan: AggPlan;
-  let frac: RExpr | null;
-  let result: ResolvedType;
+  // The direct argument: mode takes none (mode(x) matches no overload, 42883); percentile_disc and
+  // percentile_cont one fraction, resolved before the kernel is chosen so an arity or type error on
+  // it is raised first. call holds the kernel's argument types, (fraction,) key.
+  let frac: RExpr | null = null;
+  let call: ResolvedType[];
   if (name === "mode") {
-    // mode() takes no direct argument; mode(x) matches no overload (42883).
     if (e.args.length !== 0) throw noAggOverload(name);
-    plan = "mode";
-    frac = null;
-    result = optype;
-  } else if (name === "percentile_disc") {
-    // An ARRAY fraction (percentile_disc(ARRAY[…])) returns an array of percentiles, one per element;
-    // a scalar fraction returns one value (aggregates.md §18).
-    const f = resolveOsaFraction(scope, name, e.args, ag, params);
-    frac = f.node;
-    plan = "percentileDisc";
-    result = arrayIf(optype, f.isArray);
+    call = [optype];
   } else {
-    // percentile_cont interpolates: over a NUMERIC input it widens to f64 and returns f64; over an
-    // INTERVAL input it interpolates in the interval domain (PG interval_lerp) and returns interval.
-    // Any other WITHIN GROUP type matches no overload (42883). An ARRAY fraction makes the result an
-    // array of those percentiles (aggregates.md §18).
     const f = resolveOsaFraction(scope, name, e.args, ag, params);
     frac = f.node;
-    if (optype.kind === "int" || optype.kind === "decimal" || optype.kind === "float") {
-      plan = "percentileCont";
-      result = arrayIf({ kind: "float", ty: "f64" }, f.isArray);
-    } else if (optype.kind === "interval") {
-      plan = "orderedSetContInterval";
-      result = arrayIf({ kind: "interval" }, f.isArray);
-    } else {
-      throw noAggOverload(name);
-    }
+    call = [f.type, optype];
   }
+  // The name's aggregate kernel whose slots admit the fraction and the WITHIN GROUP key gives the
+  // accumulator plan and the result type (builtin-registration.md §7 step 6c item 1 (c)):
+  // percentile_disc returns the key's type, percentile_cont f64 over a numeric key (widened) and
+  // interval over an interval (PG interval_lerp), each an array of them over an ARRAY fraction
+  // (aggregates.md §18). A key no kernel takes (percentile_cont over text) matches no overload.
+  const k = handAggregateKernel(reservedOf(scope), name, call);
+  if (k === null) throw noAggOverload(name);
+  const [plan, result] = bindAggregateKernel(k, optype);
 
   // FILTER (WHERE cond): resolved per input row with aggregates forbidden, exactly as for an ordinary
   // aggregate (aggregates.md §11) — a non-boolean cond is 42804, a nested aggregate 42803.
@@ -54635,17 +54600,17 @@ export function resolveOrderedSetAggregate(
 // synthetic key slot and a non-grouped column is 42803 — PG's "direct arguments … must use only
 // grouped columns"; a constant folds the usual way). An aggregate inside the fraction is 42803 (PG
 // forbids nesting). Resolved with a float hint so a bare numeric literal folds to f64. The returned
-// node is stored and evaluated per group at finalize. Returns { node, isArray } — a NUMERIC array
-// fraction (percentile_cont(ARRAY[…])) computes one percentile per element and returns an array (§18).
-// A non-numeric fraction or a wrong argument count matches no overload (42883); a NULL fraction yields
-// a NULL result at finalize.
+// node is stored and evaluated per group at finalize. Returns { node, type } — a NUMERIC array
+// fraction (percentile_cont(ARRAY[…])) computes one percentile per element and returns an array
+// (§18); an untyped NULL fraction is typed f64, the scalar form. A non-numeric fraction or a wrong
+// argument count matches no overload (42883); a NULL fraction yields a NULL result at finalize.
 export function resolveOsaFraction(
   scope: Scope,
   name: string,
   args: Expr[],
   ag: AggCtx,
   params: ParamTypes,
-): { node: RExpr; isArray: boolean } {
+): { node: RExpr; type: ResolvedType } {
   if (args.length !== 1) throw noAggOverload(name); // wrong argument count
   // The fraction is evaluated before the fold (it is a direct argument, not an aggregate operand),
   // so a nested aggregate is illegal — 42803, matching PG.
@@ -54653,29 +54618,20 @@ export function resolveOsaFraction(
     throw engineError("grouping_error", "aggregate function calls cannot be nested");
   }
   const r = resolve(scope, args[0]!, "f64", ag, params);
-  if (
-    r.type.kind === "null" ||
-    r.type.kind === "float" ||
-    r.type.kind === "int" ||
-    r.type.kind === "decimal"
-  ) {
-    return { node: r.node, isArray: false };
-  }
+  if (r.type.kind === "null") return { node: r.node, type: F64_RT };
+  if (r.type.kind === "float" || r.type.kind === "int" || r.type.kind === "decimal") return r;
   // A NUMERIC array fraction returns an array of percentiles, one per element (aggregates.md §18).
   if (
     r.type.kind === "array" &&
     (r.type.elem.kind === "float" || r.type.elem.kind === "int" || r.type.elem.kind === "decimal")
   ) {
-    return { node: r.node, isArray: true };
+    return r;
   }
   throw noAggOverload(name); // a non-numeric fraction matches no overload
 }
 
-// arrayIf returns Array(t) when isArray, else t — the result type of an ordered-set aggregate whose
-// direct argument is an array vs. a scalar fraction (aggregates.md §18).
-export function arrayIf(t: ResolvedType, isArray: boolean): ResolvedType {
-  return isArray ? { kind: "array", elem: t } : t;
-}
+// F64_RT is the f64 resolved type an untyped NULL percentile fraction takes.
+const F64_RT: ResolvedType = { kind: "float", ty: "f64" };
 
 // isHypotheticalSetName reports whether name is a hypothetical-set aggregate surface — rank /
 // dense_rank / percent_rank / cume_dist used with WITHIN GROUP (spec/design/aggregates.md §19).
@@ -54725,6 +54681,8 @@ export function resolveHypotheticalSetAggregate(
   const keyNodes: RExpr[] = [];
   const sorts: KeySort[] = [];
   const argNodes: RExpr[] = [];
+  // The argument types the kernel is matched against: the hypothetical row's, then the keys'.
+  const argTypes = new Array<ResolvedType>(e.args.length + keys.length);
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i]!;
     const arg = e.args[i]!;
@@ -54750,6 +54708,8 @@ export function resolveHypotheticalSetAggregate(
     if (!hypoArgCompatible(ar.type, ktype)) {
       throw noAggOverload(name);
     }
+    argTypes[i] = ar.type;
+    argTypes[e.args.length + i] = ktype;
     keyNodes.push(r.node);
     sorts.push(r.sort);
     argNodes.push(ar.node);
@@ -54758,28 +54718,11 @@ export function resolveHypotheticalSetAggregate(
   // FILTER (WHERE cond): per-input-row predicate (aggregates forbidden); restricts buffered rows.
   const filter = resolveAggFilter(scope, e.filter ?? null, params);
 
-  let plan: AggPlan;
-  let result: ResolvedType;
-  switch (name) {
-    case "rank":
-      plan = "hypoRank";
-      result = { kind: "int", ty: "i64" };
-      break;
-    case "dense_rank":
-      plan = "hypoDenseRank";
-      result = { kind: "int", ty: "i64" };
-      break;
-    case "percent_rank":
-      plan = "hypoPercentRank";
-      result = { kind: "float", ty: "f64" };
-      break;
-    case "cume_dist":
-      plan = "hypoCumeDist";
-      result = { kind: "float", ty: "f64" };
-      break;
-    default:
-      throw new Error("isHypotheticalSetName gates the four names above");
-  }
+  // The name's aggregate kernel (PostgreSQL's VARIADIC "any" hypothetical-set aggregate) gives the
+  // accumulator plan and the result type (builtin-registration.md §7 step 6c item 1 (c)).
+  const k = handAggregateKernel(reservedOf(scope), name, argTypes);
+  if (k === null) throw noAggOverload(name);
+  const [plan, result] = bindAggregateKernel(k, NO_ARG_TYPE);
   const slot = ag.groupKeys.length + ag.specs.length;
   ag.specs.push({
     plan,
@@ -55110,9 +55053,12 @@ function resolveWindowCallWith(
     } else if (e.star) {
       // Only COUNT has a star overload (aggregates.md §5); SUM(*) OVER () is sum() with no
       // argument, 42883.
-      if (!aggregateHasStar(reservedOf(scope), lname)) throw noZeroArgFunction(lname);
-      aggPlan = "countStar";
-      result = { kind: "int", ty: "i64" };
+      const star = starAggregate(reservedOf(scope), lname);
+      if (star === undefined) throw noZeroArgFunction(lname);
+      [aggPlan, result] = bindAggregateKernel(
+        aggregateKernelAt(reservedOf(scope), star, NO_ARG_TYPE),
+        NO_ARG_TYPE,
+      );
     } else if (!isAggregateName(reservedOf(scope), lname)) {
       // A host aggregate's name alone (extensibility.md §4.2.3): recomputed from the frame's start
       // whenever it moves, as min/max are, unless it has a moving implementation.
@@ -55156,9 +55102,8 @@ function resolveWindowCallWith(
         aggHost = h.entry;
         wargs.push(h.operand!);
       } else {
-        [aggPlan, result, aggFloatWidth, aggJsonFlags] = aggregatePlan(
-          lname,
-          r.desc!.result,
+        [aggPlan, result, aggFloatWidth, aggJsonFlags] = bindAggregateKernel(
+          aggregateKernelAt(reservedOf(scope), r.desc!, r.tys[0]!),
           r.tys[0]!,
         );
         wargs.push({ kind: "row", fields: r.nodes });
@@ -55211,7 +55156,10 @@ function resolveWindowCallWith(
           throw noAggOverload(lname);
         }
         checkPolymorphicAggOperand(desc, r.type);
-        [aggPlan, result, aggFloatWidth, aggJsonFlags] = aggregatePlan(lname, desc.result, r.type);
+        [aggPlan, result, aggFloatWidth, aggJsonFlags] = bindAggregateKernel(
+          aggregateKernelAt(reservedOf(scope), desc, r.type),
+          r.type,
+        );
         // MIN/MAX over a non-comparable type, as in the plain aggregate (layout-classes.md §13.3).
         if ((aggPlan === "min" || aggPlan === "max") && !rtEquatable(r.type))
           throw noAggOverload(lname);
@@ -55710,10 +55658,11 @@ export function resolveRangeBound(b: FrameBound, kt: Type): ResolvedBound {
 // re-encoding the name set in hand-written switches (the old known-name gate + result-type match
 // + name→variant match), it consults the registry's reserved tier of catalog rows
 // (reserved_tier.ts: the kind === "function" operator rows, and the aggregates) through the lookups
-// below, keyed by (name, arg_families). The per-row KERNEL is still reached by id (the `func` name
-// / the `plan`) and hand-written per core — §5 forbids codegenning the kernels. The only
-// function-specific hand-written data are the result-code / plan interpreters; the spec_constants
-// test proves them total over the catalog. Host-registered functions would extend these lookups.
+// below, keyed by (name, arg_families). A row's KERNEL is the engine kernel kernels.toml names for
+// it, bound by name in engine_kernel.ts (a scalar function's node, an aggregate row's accumulator
+// plan, AGGREGATE_KERNEL_PLANS; builtin-registration.md §7 step 6c item 1) and hand-written per core
+// — §5 forbids codegenning the kernels. The spec_constants test proves the bindings total over the
+// catalog. Host-registered functions would extend these lookups.
 
 // argFamily is the family a resolved type satisfies, for matching a catalog argFamilies slot.
 // null for the NULL family: an untyped NULL matches no *concrete* family (so abs(NULL)/sum(NULL)
@@ -55938,8 +55887,17 @@ export function scalarResultType(code: string, tys: ResolvedType[]): ScalarType 
 // lowercased catalog surface) has a COUNT(*)-style star overload — only COUNT does. The
 // data-driven replacement for the special-cased star arm.
 export function aggregateHasStar(t: ReservedTier, surface: string): boolean {
-  return t.aggregateRows(surface).some((a) => a.arg === "star");
+  return starAggregate(t, surface) !== undefined;
 }
+
+// starAggregate is the star row (arg = "star", COUNT(*)) of aggregate surface (exact), or undefined.
+export function starAggregate(t: ReservedTier, surface: string): AggregateDesc | undefined {
+  return t.aggregateRows(surface).find((a) => a.arg === "star");
+}
+
+// NO_ARG_TYPE is the argument type a kernel of no argument (count(*)'s) or of a fixed result (a
+// hypothetical-set aggregate's) is bound at.
+const NO_ARG_TYPE: ResolvedType = { kind: "null" };
 
 // lookupAggregateOverload returns the matched aggregate overload row for surface (the exact call
 // name, matched against the lowercased catalog surface) over a single operand of resolved type t:
@@ -55956,11 +55914,6 @@ export function lookupAggregateOverload(
     );
 }
 
-// aggregatePlan is the runtime plan + result type (+ the float width that rides on the Acc) for an
-// aggregate over operand type t, from the matched overload's surface + catalog result code (the PG
-// widening — aggregates.md §3). The plan is the aggregate's kernel id (fold/finalize switch on it);
-// selecting it from the registered result code keeps the name gate + overload validation
-// data-driven while the kernel stays hand-written (§5). surface is the (folded) call name.
 // resolveAggArgs resolves the arguments of a multi-argument aggregate call in sub (aggregates are
 // forbidden in them) and selects its catalog overload (aggregates.md §23). The overload must match
 // every argument's family; failing that, an untyped NULL or a bare string literal is unknown-typed and
@@ -56174,67 +56127,6 @@ export function selectAggregateOverload(
 function checkPolymorphicAggOperand(desc: AggregateDesc, t: ResolvedType): void {
   if (desc.result === "array_of_input" && t.kind === "null")
     throw ambiguousFuncOverload(desc.surface.toLowerCase());
-}
-
-export function aggregatePlan(
-  surface: string,
-  code: string,
-  t: ResolvedType,
-): [AggPlan, ResolvedType, ScalarType | undefined, JsonAggFlags?] {
-  if (surface === "count") return ["count", { kind: "int", ty: "i64" }, undefined];
-  if (surface === "sum" && code === "sum_widen") {
-    // SUM(i16|i32) → i64; SUM(i64) → decimal (PG widening).
-    if (t.kind === "int" && t.ty === "i64") return ["sumDecimal", { kind: "decimal" }, undefined];
-    return ["sumInt", { kind: "int", ty: "i64" }, undefined];
-  }
-  if (surface === "sum" && code === "decimal")
-    return ["sumDecimal", { kind: "decimal" }, undefined];
-  if (surface === "sum" && code === "same_as_input" && t.kind === "float") {
-    // SUM/AVG over float stay the input width (the canonical-order fold — float.md §7).
-    return ["sumFloat", { kind: "float", ty: t.ty }, t.ty];
-  }
-  if (surface === "avg" && code === "decimal") return ["avg", { kind: "decimal" }, undefined];
-  if (surface === "avg" && code === "same_as_input" && t.kind === "float") {
-    return ["avgFloat", { kind: "float", ty: t.ty }, t.ty];
-  }
-  if (surface === "min" && code === "same_as_input") return ["min", t, undefined];
-  if (surface === "max" && code === "same_as_input") return ["max", t, undefined];
-  if ((surface === "bool_and" || surface === "every") && code === "boolean")
-    return ["boolAnd", { kind: "bool" }, undefined];
-  if (surface === "bool_or" && code === "boolean") return ["boolOr", { kind: "bool" }, undefined];
-  if (surface === "bit_and" && code === "same_as_input") return ["bitAnd", t, undefined];
-  if (surface === "bit_or" && code === "same_as_input") return ["bitOr", t, undefined];
-  if (surface === "bit_xor" && code === "same_as_input") return ["bitXor", t, undefined];
-  // An array input stacks into one more dimension of the same (dimension-agnostic) array type.
-  if (surface === "regr_count") return ["regrCount", { kind: "int", ty: "i64" }, undefined];
-  // The statistical aggregates: exact over integer/decimal (a decimal result), float over float.
-  const pair = PAIR_SURFACES[surface];
-  if (pair !== undefined) return [pair, { kind: "float", ty: "f64" }, undefined];
-  const moment = MOMENT_SURFACES[surface];
-  if (moment !== undefined)
-    return code === "f64"
-      ? [moment[1], { kind: "float", ty: "f64" }, undefined]
-      : [moment[0], { kind: "decimal" }, undefined];
-  if (surface === "string_agg" && code === "text")
-    return ["stringAgg", { kind: "text" }, undefined];
-  if (surface === "string_agg" && code === "bytea")
-    return ["stringAgg", BYTEA_RT, undefined];
-  if (surface === "array_agg" && code === "array_of_input")
-    return t.kind === "array"
-      ? ["arrayAggArray", t, undefined]
-      : ["arrayAgg", { kind: "array", elem: t }, undefined];
-  // jsonb_agg / json_agg / jsonb_agg_strict / json_agg_strict (B4). The (surface, result-code) pair
-  // selects the result type + the two flags; the result code is "jsonb" or "json". asJson = the json
-  // result type; strict = the _strict variant (skip a NULL-valued row).
-  if (surface === "jsonb_agg" && code === "jsonb")
-    return ["jsonAgg", { kind: "jsonb" }, undefined, { asJson: false, strict: false }];
-  if (surface === "json_agg" && code === "json")
-    return ["jsonAgg", { kind: "json" }, undefined, { asJson: true, strict: false }];
-  if (surface === "jsonb_agg_strict" && code === "jsonb")
-    return ["jsonAgg", { kind: "jsonb" }, undefined, { asJson: false, strict: true }];
-  if (surface === "json_agg_strict" && code === "json")
-    return ["jsonAgg", { kind: "json" }, undefined, { asJson: true, strict: true }];
-  throw new Error(`aggregatePlan: unhandled (${surface}, ${code})`);
 }
 
 // JsonAggFlags carries the two B4 flags fixed at resolve (asJson → json result type; strict → skip a

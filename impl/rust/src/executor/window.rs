@@ -1913,8 +1913,8 @@ mod registry_tests {
                     tier.lookup_aggregate_overload(&lname, &probe)
                 }
                 .expect("expr overload resolves for its declared family");
-                // And its plan/result selection is total (panics via unreachable! otherwise).
-                let _ = aggregate_plan(&lname, found.result, &probe);
+                // And it has an aggregate kernel at the probe type (panics otherwise).
+                let _ = tier.aggregate_kernel_at(found, &probe).bind(&probe);
             }
         }
     }

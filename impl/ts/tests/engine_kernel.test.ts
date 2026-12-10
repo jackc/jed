@@ -7,20 +7,28 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { COSTS } from "../src/costs.ts";
 import {
+  AGGREGATE_KERNEL_PLANS,
+  aggregateKernelAt,
+  aggregateKernelsOf,
+  bindAggregateKernel,
   ENGINE_KERNEL_BINDERS,
   engineKernelNamed,
+  handAggregateKernel,
+  handAggregateKernels,
   operatorKernel,
   rowKernelAt,
   WINDOW_KERNEL_PLANS,
   windowKernelAt,
 } from "../src/engine_kernel.ts";
 import {
+  type AggPlan,
   type ResolvedType,
   type RExpr,
   resolvedTypeEqual,
   type WindowPlan,
 } from "../src/executor.ts";
 import { hostCallNode } from "../src/host_resolve.ts";
+import { BYTEA_RT } from "../src/host_type.ts";
 import { ENGINE_KERNEL_ROWS } from "../src/kernels_gen.ts";
 import {
   createMemoryDatabase,
@@ -100,18 +108,25 @@ function explainText(s: Session, sql: string): string {
 }
 
 // The hand-written binders bind exactly the kernels the catalog lists: a window kernel by its window
-// plan, every other kernel by a node binder.
+// plan, an aggregate kernel by its accumulator plan, every other kernel by a node binder.
 test("the hand-written binders bind exactly the kernels the catalog lists", () => {
   for (const k of ENGINE_KERNEL_ROWS) {
     const node = ENGINE_KERNEL_BINDERS.has(k.name);
     const window = WINDOW_KERNEL_PLANS.has(k.name);
+    const agg = AGGREGATE_KERNEL_PLANS.has(k.name);
     assert.ok(
-      node !== window && window === (k.window === true),
-      `kernel ${k.name}: node binder ${node}, window plan ${window}, window kernel ${k.window === true}`,
+      [node, window, agg].filter((b) => b).length === 1 &&
+        window === (k.window === true) &&
+        agg === (k.aggregate === true),
+      `kernel ${k.name}: node binder ${node}, window plan ${window}, accumulator plan ${agg}, window kernel ${k.window === true}, aggregate kernel ${k.aggregate === true}`,
     );
   }
   const catalog = ENGINE_KERNEL_ROWS.map((k) => k.name).sort();
-  const bound = [...ENGINE_KERNEL_BINDERS.keys(), ...WINDOW_KERNEL_PLANS.keys()].sort();
+  const bound = [
+    ...ENGINE_KERNEL_BINDERS.keys(),
+    ...WINDOW_KERNEL_PLANS.keys(),
+    ...AGGREGATE_KERNEL_PLANS.keys(),
+  ].sort();
   assert.deepEqual(bound, catalog);
 });
 
@@ -662,5 +677,146 @@ test("every window row binds a window kernel at each call form", () => {
       wk.plan === plan && resolvedTypeEqual(got, res),
       `${name}/${arity}: plan ${wk.plan} result ${rtName(got)}, want ${plan} ${rtName(res)}`,
     );
+  }
+});
+
+// Every catalog aggregate row binds an aggregate kernel at each of its argument types
+// (builtin-registration.md §7 step 6c item 1 (c), §8 item 12 (a)), which gives the accumulator plan
+// and the result type: a widening sum's per width, a float row's per width, a polymorphic row's from
+// its argument.
+test("every aggregate row binds an aggregate kernel", () => {
+  const tier = builtinTier();
+  for (const a of tier.aggregates) {
+    const ks = aggregateKernelsOf(tier, a);
+    assert.ok(ks.length > 0, `aggregate ${a.name} ${a.argFamilies.join(",")}: no kernel`);
+    for (const k of ks) {
+      assert.ok(
+        k.kernel.aggregate === true,
+        `aggregate ${a.name}: kernel ${k.kernel.name} is not an aggregate kernel`,
+      );
+    }
+  }
+  const row = (name: string, ...fams: string[]) => {
+    const a = tier.aggregates.find(
+      (d) =>
+        d.name === name &&
+        d.argFamilies.length === fams.length &&
+        d.argFamilies.every((f, i) => f === fams[i]),
+    );
+    assert.ok(a !== undefined, `no aggregate row ${name} ${fams.join(",")}`);
+    return a;
+  };
+  const i16 = resolvedTypeOf("i16");
+  const i32 = resolvedTypeOf("i32");
+  const i64 = resolvedTypeOf("i64");
+  const dec: ResolvedType = { kind: "decimal" };
+  const f32: ResolvedType = { kind: "float", ty: "f32" };
+  const f64: ResolvedType = { kind: "float", ty: "f64" };
+  const text: ResolvedType = { kind: "text" };
+  const textArr: ResolvedType = { kind: "array", elem: text };
+  const none: ResolvedType = { kind: "null" };
+  const cases: [ReturnType<typeof row>, ResolvedType, AggPlan, ResolvedType, ScalarType?][] = [
+    [row("count_star"), none, "countStar", i64],
+    [row("count", "any"), text, "count", i64],
+    [row("sum", "integer"), i16, "sumInt", i64],
+    [row("sum", "integer"), i32, "sumInt", i64],
+    [row("sum", "integer"), i64, "sumDecimal", dec],
+    [row("sum", "float"), f32, "sumFloat", f32, "f32"],
+    [row("sum", "float"), f64, "sumFloat", f64, "f64"],
+    [row("avg", "integer"), i16, "avg", dec],
+    [row("avg", "float"), f32, "avgFloat", f32, "f32"],
+    [row("min", "any"), text, "min", text],
+    [row("every", "boolean"), { kind: "bool" }, "boolAnd", { kind: "bool" }],
+    [row("bit_xor", "integer"), i32, "bitXor", i32],
+    [row("string_agg", "bytea", "bytea"), BYTEA_RT, "stringAgg", BYTEA_RT],
+    [row("variance", "decimal"), dec, "varSamp", dec],
+    [row("stddev", "float"), f32, "stddevSampFloat", f64],
+    [row("regr_count", "numeric", "numeric"), i32, "regrCount", i64],
+    [row("corr", "numeric", "numeric"), dec, "corr", f64],
+    [row("array_agg", "any"), text, "arrayAgg", textArr],
+    [row("array_agg", "any"), textArr, "arrayAggArray", textArr],
+    [row("json_agg_strict", "any"), text, "jsonAgg", { kind: "json" }],
+  ];
+  for (const [a, arg, plan, res, width] of cases) {
+    const [p, r, w] = bindAggregateKernel(aggregateKernelAt(tier, a, arg), arg);
+    assert.ok(
+      p === plan && resolvedTypeEqual(r, res) && w === width,
+      `${a.name} ${a.argFamilies.join(",")} at ${rtName(arg)}: plan ${p} result ${rtName(r)} width ${w}, want ${plan} ${rtName(res)} ${width}`,
+    );
+  }
+  const [, , , flags] = bindAggregateKernel(
+    aggregateKernelAt(tier, row("json_agg_strict", "any"), text),
+    text,
+  );
+  assert.deepEqual(flags, { asJson: true, strict: true });
+});
+
+// Every hand-resolved aggregate (no [[aggregate]] row) binds the aggregate kernel of its name whose
+// slots admit the call's argument types (builtin-registration.md §7 step 6c item 1 (c)): a fraction
+// and its array form, a numeric and an interval key, a VARIADIC "any" hypothetical row.
+test("every hand-resolved aggregate binds the aggregate kernel its call's types admit", () => {
+  const tier = builtinTier();
+  const names = [
+    "mode",
+    "percentile_disc",
+    "percentile_cont",
+    "rank",
+    "dense_rank",
+    "percent_rank",
+    "cume_dist",
+    "json_object_agg",
+    "jsonb_object_agg",
+    "json_object_agg_unique",
+    "jsonb_object_agg_unique",
+  ];
+  for (const name of names) {
+    assert.ok(
+      handAggregateKernels(tier, name).length > 0,
+      `hand-resolved aggregate ${name}: no kernel`,
+    );
+  }
+  assert.equal(tier.handAggregates?.size, names.length, "hand-resolved aggregates with kernels");
+  const i32 = resolvedTypeOf("i32");
+  const f64: ResolvedType = { kind: "float", ty: "f64" };
+  const text: ResolvedType = { kind: "text" };
+  const iv: ResolvedType = { kind: "interval" };
+  const dec: ResolvedType = { kind: "decimal" };
+  const none: ResolvedType = { kind: "null" };
+  const arr = (e: ResolvedType): ResolvedType => ({ kind: "array", elem: e });
+  const cases: [string, ResolvedType[], ResolvedType, AggPlan, ResolvedType][] = [
+    ["mode", [text], text, "mode", text],
+    ["percentile_disc", [f64, text], text, "percentileDisc", text],
+    ["percentile_disc", [arr(dec), text], text, "percentileDisc", arr(text)],
+    ["percentile_disc", [f64, arr(text)], arr(text), "percentileDisc", arr(text)],
+    ["percentile_disc", [arr(f64), arr(text)], arr(text), "percentileDisc", arr(arr(text))],
+    ["percentile_cont", [i32, dec], dec, "percentileCont", f64],
+    ["percentile_cont", [arr(f64), i32], i32, "percentileCont", arr(f64)],
+    ["percentile_cont", [f64, iv], iv, "orderedSetContInterval", iv],
+    ["percentile_cont", [arr(f64), iv], iv, "orderedSetContInterval", arr(iv)],
+    ["rank", [i32, text, i32, text], none, "hypoRank", resolvedTypeOf("i64")],
+    ["cume_dist", [i32, i32], none, "hypoCumeDist", f64],
+    ["json_object_agg", [text, i32], text, "jsonObjectAgg", { kind: "json" }],
+    ["jsonb_object_agg_unique", [text, i32], text, "jsonObjectAgg", { kind: "jsonb" }],
+  ];
+  for (const [name, args, at, plan, res] of cases) {
+    const k = handAggregateKernel(tier, name, args);
+    assert.ok(k !== null, `${name} ${args.length} args: no kernel`);
+    const [p, r] = bindAggregateKernel(k, at);
+    assert.ok(
+      p === plan && resolvedTypeEqual(r, res),
+      `${name} via ${k.kernel.name}: plan ${p} result ${rtName(r)}, want ${plan} ${rtName(res)}`,
+    );
+  }
+  const unique = handAggregateKernel(tier, "jsonb_object_agg_unique", [text, i32]);
+  assert.ok(unique?.acc.unique === true && unique.acc.json?.asJson === false);
+  const noKernel: [string, ResolvedType[]][] = [
+    ["percentile_cont", [f64, text]],
+    ["percentile_disc", [text, text]],
+    ["mode", [f64, text]],
+    ["rank", [i32, i32, i32]],
+  ];
+  for (const [name, args] of noKernel) {
+    const k = handAggregateKernel(tier, name, args);
+    assert.equal(k, null, `${name} ${args.length} args: kernel ${k?.kernel.name}, want none`);
   }
 });

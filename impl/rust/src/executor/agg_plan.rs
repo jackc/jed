@@ -282,17 +282,6 @@ pub(crate) enum MomentStat {
 }
 
 impl MomentStat {
-    /// The statistic a one-argument statistical aggregate's surface names.
-    pub(crate) fn from_surface(surface: &str) -> Option<MomentStat> {
-        Some(match surface {
-            "var_pop" => MomentStat::VarPop,
-            "stddev_samp" | "stddev" => MomentStat::StddevSamp,
-            "stddev_pop" => MomentStat::StddevPop,
-            "var_samp" | "variance" => MomentStat::VarSamp,
-            _ => return None,
-        })
-    }
-
     /// Whether the statistic is a sample (N − 1) rather than a population (N) one, and whether it
     /// is a standard deviation rather than a variance.
     pub(crate) fn sample_stddev(self) -> (bool, bool) {
@@ -319,26 +308,6 @@ pub(crate) enum PairStat {
     RegrAvgx,
     Corr,
     CovarSamp,
-}
-
-impl PairStat {
-    /// The statistic a two-argument statistical aggregate's surface names.
-    pub(crate) fn from_surface(surface: &str) -> Option<PairStat> {
-        Some(match surface {
-            "covar_pop" => PairStat::CovarPop,
-            "regr_r2" => PairStat::RegrR2,
-            "regr_intercept" => PairStat::RegrIntercept,
-            "regr_slope" => PairStat::RegrSlope,
-            "regr_sxy" => PairStat::RegrSxy,
-            "regr_syy" => PairStat::RegrSyy,
-            "regr_sxx" => PairStat::RegrSxx,
-            "regr_avgy" => PairStat::RegrAvgy,
-            "regr_avgx" => PairStat::RegrAvgx,
-            "corr" => PairStat::Corr,
-            "covar_samp" => PairStat::CovarSamp,
-            _ => return None,
-        })
-    }
 }
 
 /// The bitwise operation a bit aggregate folds with (aggregates.md §23).

@@ -14,6 +14,7 @@
 import type { BinaryOp } from "./ast.ts";
 import { EngineError, engineError } from "./errors.ts";
 import {
+  type AggPlan,
   type ArrayFuncName,
   familyMatches,
   familyParamType,
@@ -23,6 +24,7 @@ import {
   type ResolvedType,
   regexFuncNode,
   resolvedToScalar,
+  type JsonAggFlags,
   type ScalarFuncName,
   scalarResultType,
   type WindowPlan,
@@ -43,7 +45,7 @@ import {
 } from "./kernels_gen.ts";
 import { widenFloatTo } from "./kernels.ts";
 import type { LayoutClass } from "./layout_gen.ts";
-import type { OperatorDesc, WindowDesc } from "./operators.ts";
+import type { AggregateDesc, OperatorDesc, WindowDesc } from "./operators.ts";
 import type { ReservedTier } from "./reserved_tier.ts";
 import { regexMatchNode } from "./resolve.ts";
 import { type ParamTypes, resolvedTypeOf, type Scope } from "./scope.ts";
@@ -621,9 +623,15 @@ function attachRowKernels(t: ReservedTier): Map<OperatorDesc, RowKernel[]> {
     else list.push(rk);
   };
   const windows = new Map<WindowDesc, WindowKernel[]>();
+  const aggregates = new Map<AggregateDesc, AggregateKernel[]>();
+  const hand = new Map<string, AggregateKernel[]>();
   for (const k of ENGINE_KERNEL_ROWS) {
     if (k.window === true) {
       attachWindowKernel(t, k, windows);
+      continue;
+    }
+    if (k.aggregate === true) {
+      attachAggregateKernel(t, k, aggregates, hand);
       continue;
     }
     const bind = ENGINE_KERNEL_BINDERS.get(k.name)!;
@@ -650,6 +658,8 @@ function attachRowKernels(t: ReservedTier): Map<OperatorDesc, RowKernel[]> {
     }
   }
   t.windowKernels = windows;
+  t.aggregateKernels = aggregates;
+  t.handAggregates = hand;
   t.rowKernels = out;
   indexOperatorKernels(t);
   return out;
@@ -725,6 +735,319 @@ export function windowKernelAt(t: ReservedTier, w: WindowDesc, args: number): Wi
     for (const wk of kernels) if (wk.arity === args) return wk;
   }
   throw new Error(`BUG: catalog window function ${w.name} has no kernel of its call form`);
+}
+
+// AggregateKernelPlan is the accumulator an aggregate kernel is folded by: its plan, the float width
+// a float sum's or average's canonical fold rounds at, and the JSON aggregates' flags (json: the json
+// rather than the jsonb result; strict: json[b]_agg_strict's skipping of a NULL row; unique:
+// json[b]_object_agg_unique's duplicate-key error).
+export interface AggregateKernelPlan {
+  readonly plan: AggPlan;
+  readonly floatWidth?: ScalarType;
+  readonly json?: JsonAggFlags;
+  readonly unique?: boolean;
+}
+
+const JSONB_AGG: JsonAggFlags = { asJson: false, strict: false };
+const JSON_AGG: JsonAggFlags = { asJson: true, strict: false };
+const JSONB_AGG_STRICT: JsonAggFlags = { asJson: false, strict: true };
+const JSON_AGG_STRICT: JsonAggFlags = { asJson: true, strict: true };
+
+// AGGREGATE_KERNEL_PLANS binds each aggregate kernel (kernels.toml aggregate = true, the arms of the
+// catalog's [[aggregate]] rows and the hand-resolved aggregates, builtin-registration.md §7 step 6c
+// item 1 (c), §8 item 12 (a)) to the accumulator plan the aggregation and window stages fold it by.
+// A test checks that these, WINDOW_KERNEL_PLANS and ENGINE_KERNEL_BINDERS together bind exactly the
+// catalog's kernels.
+export const AGGREGATE_KERNEL_PLANS: ReadonlyMap<string, AggregateKernelPlan> = new Map<
+  string,
+  AggregateKernelPlan
+>([
+  ["star_count", { plan: "countStar" }],
+  ["any_count", { plan: "count" }],
+  ["int16_sum", { plan: "sumInt" }],
+  ["int32_sum", { plan: "sumInt" }],
+  ["int64_sum", { plan: "sumDecimal" }],
+  ["decimal_sum", { plan: "sumDecimal" }],
+  ["float32_sum", { plan: "sumFloat", floatWidth: "f32" }],
+  ["float64_sum", { plan: "sumFloat", floatWidth: "f64" }],
+  ["integer_avg", { plan: "avg" }],
+  ["decimal_avg", { plan: "avg" }],
+  ["float32_avg", { plan: "avgFloat", floatWidth: "f32" }],
+  ["float64_avg", { plan: "avgFloat", floatWidth: "f64" }],
+  ["any_min", { plan: "min" }],
+  ["any_max", { plan: "max" }],
+  ["boolean_bool_and", { plan: "boolAnd" }],
+  ["boolean_bool_or", { plan: "boolOr" }],
+  ["int16_bit_and", { plan: "bitAnd" }],
+  ["int32_bit_and", { plan: "bitAnd" }],
+  ["int64_bit_and", { plan: "bitAnd" }],
+  ["int16_bit_or", { plan: "bitOr" }],
+  ["int32_bit_or", { plan: "bitOr" }],
+  ["int64_bit_or", { plan: "bitOr" }],
+  ["int16_bit_xor", { plan: "bitXor" }],
+  ["int32_bit_xor", { plan: "bitXor" }],
+  ["int64_bit_xor", { plan: "bitXor" }],
+  ["text_string_agg", { plan: "stringAgg" }],
+  ["bytea_string_agg", { plan: "stringAgg" }],
+  ["integer_var_pop", { plan: "varPop" }],
+  ["decimal_var_pop", { plan: "varPop" }],
+  ["float_var_pop", { plan: "varPopFloat" }],
+  ["integer_var_samp", { plan: "varSamp" }],
+  ["decimal_var_samp", { plan: "varSamp" }],
+  ["float_var_samp", { plan: "varSampFloat" }],
+  ["integer_stddev_pop", { plan: "stddevPop" }],
+  ["decimal_stddev_pop", { plan: "stddevPop" }],
+  ["float_stddev_pop", { plan: "stddevPopFloat" }],
+  ["integer_stddev_samp", { plan: "stddevSamp" }],
+  ["decimal_stddev_samp", { plan: "stddevSamp" }],
+  ["float_stddev_samp", { plan: "stddevSampFloat" }],
+  ["numeric_covar_pop", { plan: "covarPop" }],
+  ["numeric_covar_samp", { plan: "covarSamp" }],
+  ["numeric_corr", { plan: "corr" }],
+  ["numeric_regr_count", { plan: "regrCount" }],
+  ["numeric_regr_avgx", { plan: "regrAvgx" }],
+  ["numeric_regr_avgy", { plan: "regrAvgy" }],
+  ["numeric_regr_sxx", { plan: "regrSxx" }],
+  ["numeric_regr_syy", { plan: "regrSyy" }],
+  ["numeric_regr_sxy", { plan: "regrSxy" }],
+  ["numeric_regr_slope", { plan: "regrSlope" }],
+  ["numeric_regr_intercept", { plan: "regrIntercept" }],
+  ["numeric_regr_r2", { plan: "regrR2" }],
+  ["any_array_agg", { plan: "arrayAgg" }],
+  ["any_jsonb_agg", { plan: "jsonAgg", json: JSONB_AGG }],
+  ["any_json_agg", { plan: "jsonAgg", json: JSON_AGG }],
+  ["any_jsonb_agg_strict", { plan: "jsonAgg", json: JSONB_AGG_STRICT }],
+  ["any_json_agg_strict", { plan: "jsonAgg", json: JSON_AGG_STRICT }],
+  // The hand-resolved aggregates (no [[aggregate]] row).
+  ["any_mode", { plan: "mode" }],
+  ["any_percentile_disc", { plan: "percentileDisc" }],
+  ["any_percentile_disc_multi", { plan: "percentileDisc" }],
+  ["numeric_percentile_cont", { plan: "percentileCont" }],
+  ["numeric_percentile_cont_multi", { plan: "percentileCont" }],
+  ["interval_percentile_cont", { plan: "orderedSetContInterval" }],
+  ["interval_percentile_cont_multi", { plan: "orderedSetContInterval" }],
+  ["any_hypothetical_rank", { plan: "hypoRank" }],
+  ["any_hypothetical_dense_rank", { plan: "hypoDenseRank" }],
+  ["any_hypothetical_percent_rank", { plan: "hypoPercentRank" }],
+  ["any_hypothetical_cume_dist", { plan: "hypoCumeDist" }],
+  ["any_json_object_agg", { plan: "jsonObjectAgg", json: JSON_AGG, unique: false }],
+  ["any_jsonb_object_agg", { plan: "jsonObjectAgg", json: JSONB_AGG, unique: false }],
+  ["any_json_object_agg_unique", { plan: "jsonObjectAgg", json: JSON_AGG, unique: true }],
+  ["any_jsonb_object_agg_unique", { plan: "jsonObjectAgg", json: JSONB_AGG, unique: true }],
+]);
+
+// KernelArgSlot is an aggregate kernel's argument slot as a hand-resolved aggregate's call is
+// matched against it: a pseudo-type (poly), or the built-in types it lists, each an array of the
+// type when array.
+export interface KernelArgSlot {
+  readonly poly: string | undefined;
+  readonly types: readonly ScalarType[];
+  readonly array: boolean;
+}
+
+// AggregateKernel is the aggregate kernel implementing an [[aggregate]] row, whole or at the exact
+// argument types its builtin entry names (types, null for a whole-row kernel), or a hand-resolved
+// aggregate's kernel, matched by its slots (kernels.toml builtin; builtin-registration.md §7 step 6c
+// item 1 (c)): the accumulator it is folded by and, unless the kernel's result is polymorphic
+// (resultPoly, its pseudo-type), the result type it fixes. Its state is the engine's (§8 item 12 (a)).
+export interface AggregateKernel {
+  readonly kernel: EngineKernelRow;
+  readonly types: readonly ScalarType[] | null;
+  readonly acc: AggregateKernelPlan;
+  readonly result: ResolvedType | null;
+  readonly resultPoly: string | undefined;
+  // slots are a hand-resolved aggregate's kernel's argument slots; null on a row's kernel.
+  readonly slots: readonly KernelArgSlot[] | null;
+}
+
+// kernelTypeOf is the resolved type a kernels.toml type name spells: a scalar id, or "T[]" an array
+// of one.
+function kernelTypeOf(kernel: string, name: string): ResolvedType {
+  const array = name.endsWith("[]");
+  const st = scalarTypeFromName(array ? name.slice(0, -2) : name);
+  if (st === undefined) throw new Error(`BUG: kernels.toml ${kernel} names unknown type ${name}`);
+  const t = resolvedTypeOf(st);
+  return array ? { kind: "array", elem: t } : t;
+}
+
+// newKernelArgSlot is kernel's argument slot s (kernels.toml: a pseudo-type, or types each a scalar
+// id or, all of them, an array of one, "f64[]").
+function newKernelArgSlot(kernel: string, s: KernelSlotRow): KernelArgSlot {
+  const types: ScalarType[] = [];
+  let array = false;
+  for (const b of s.builtins) {
+    array = b.endsWith("[]");
+    const st = scalarTypeFromName(array ? b.slice(0, -2) : b);
+    if (st === undefined) throw new Error(`BUG: kernels.toml ${kernel} names unknown type ${b}`);
+    types.push(st);
+  }
+  return { poly: s.polymorphic, types, array };
+}
+
+// attachAggregateKernel attaches aggregate kernel k to the [[aggregate]] rows its builtin entries
+// name (into aggregates): an entry by families to the row of its name with exactly those argument
+// families, one by types to the row of its name whose families admit them (verify.rb check 28 holds
+// that every argument type tuple of every row has exactly one); a name-only entry (a hand-resolved
+// aggregate's) into hand under the name, with its parsed slots.
+function attachAggregateKernel(
+  t: ReservedTier,
+  k: EngineKernelRow,
+  aggregates: Map<AggregateDesc, AggregateKernel[]>,
+  hand: Map<string, AggregateKernel[]>,
+): void {
+  const acc = AGGREGATE_KERNEL_PLANS.get(k.name);
+  if (acc === undefined) throw new Error(`BUG: aggregate kernel ${k.name} has no accumulator plan`);
+  const resultPoly = k.result.polymorphic;
+  const result = resultPoly === undefined ? kernelTypeOf(k.name, k.result.builtins[0]!) : null;
+  const push = <K>(m: Map<K, AggregateKernel[]>, key: K, ak: AggregateKernel): void => {
+    const list = m.get(key);
+    if (list === undefined) m.set(key, [ak]);
+    else list.push(ak);
+  };
+  for (const b of k.builtin) {
+    if (!b.families && b.types.length === 0) {
+      // A hand-resolved aggregate's kernel ({ name } alone): matched by its slots at the call.
+      const slots = k.args.map((s) => newKernelArgSlot(k.name, s));
+      push(hand, b.name, { kernel: k, types: null, acc, result, resultPoly, slots });
+      continue;
+    }
+    let types: ScalarType[] | null = null;
+    if (!b.families) {
+      types = b.types.map((name) => {
+        const st = scalarTypeFromName(name);
+        if (st === undefined)
+          throw new Error(`BUG: kernels.toml ${k.name} names unknown type ${name}`);
+        return st;
+      });
+    }
+    for (const a of t.aggregates) {
+      if (a.name !== b.name || a.argFamilies.length !== b.types.length) continue;
+      if (types === null) {
+        if (a.argFamilies.every((f, j) => f === b.types[j]))
+          push(aggregates, a, { kernel: k, types: null, acc, result, resultPoly, slots: null });
+      } else if (familyMatches(a.argFamilies[0]!, resolvedTypeOf(types[0]!))) {
+        push(aggregates, a, { kernel: k, types, acc, result, resultPoly, slots: null });
+      }
+    }
+  }
+}
+
+const NO_AGGREGATE_KERNELS: readonly AggregateKernel[] = [];
+
+// aggregateKernelAt is the aggregate kernel of row a of tier t at argument type ty (its first
+// argument's; every row whose kernels name exact types has one argument): the row's whole-row
+// kernel, or the one naming ty's type.
+export function aggregateKernelAt(
+  t: ReservedTier,
+  a: AggregateDesc,
+  ty: ResolvedType,
+): AggregateKernel {
+  if (t.aggregateKernels === null) attachRowKernels(t);
+  const kernels = t.aggregateKernels!.get(a) ?? NO_AGGREGATE_KERNELS;
+  if (kernels.length === 1 && kernels[0]!.types === null) return kernels[0]!;
+  const st = ty.kind === "int" || ty.kind === "float" ? ty.ty : undefined;
+  for (const ak of kernels) if (ak.types !== null && ak.types[0] === st) return ak;
+  throw new Error(`BUG: catalog aggregate ${a.name} has no kernel at ${JSON.stringify(ty)}`);
+}
+
+// aggregateKernelsOf is the aggregate kernels attached to row a of tier t (for the tests).
+export function aggregateKernelsOf(t: ReservedTier, a: AggregateDesc): readonly AggregateKernel[] {
+  if (t.aggregateKernels === null) attachRowKernels(t);
+  return t.aggregateKernels!.get(a) ?? NO_AGGREGATE_KERNELS;
+}
+
+// bindAggregateKernel is the accumulator plan, result type, float width and JSON flags of a call of
+// kernel ak whose (first) argument has type ty, as a registration naming the kernel would bind it:
+// the engine's own accumulator, with no callback. An anyelement result is ty; an anyarray one
+// (array_agg's) is the array of ty, or ty itself over an array input, which the array form's
+// accumulator stacks one dimension deeper (PostgreSQL's array_agg(anyarray), arrays being
+// dimension-agnostic, array.md).
+export function bindAggregateKernel(
+  ak: AggregateKernel,
+  ty: ResolvedType,
+): [AggPlan, ResolvedType, ScalarType | undefined, JsonAggFlags | undefined] {
+  const acc = ak.acc;
+  if (ak.result !== null) return [acc.plan, ak.result, acc.floatWidth, acc.json];
+  if (ak.resultPoly === "anyarray") {
+    if (acc.plan === "arrayAgg" && ty.kind === "array")
+      return ["arrayAggArray", ty, acc.floatWidth, acc.json];
+    return [acc.plan, { kind: "array", elem: ty }, acc.floatWidth, acc.json];
+  }
+  return [acc.plan, ty, acc.floatWidth, acc.json];
+}
+
+// argSlotAdmits reports whether an argument of type ty meets slot s: any type an "any" or
+// anyelement slot, an array an anyarray slot, and otherwise one of the listed types (or an array of
+// one).
+function argSlotAdmits(s: KernelArgSlot, ty: ResolvedType): boolean {
+  if (s.poly === "any" || s.poly === "anyelement") return true;
+  if (s.poly === "anyarray") return ty.kind === "array";
+  if (s.array) {
+    if (ty.kind !== "array") return false;
+    ty = ty.elem;
+  } else if (ty.kind === "array") return false;
+  let st: ScalarType;
+  switch (ty.kind) {
+    case "int":
+    case "float":
+      st = ty.ty;
+      break;
+    case "decimal":
+      st = "decimal";
+      break;
+    case "interval":
+      st = "interval";
+      break;
+    default:
+      return false;
+  }
+  return s.types.includes(st);
+}
+
+// aggregateKernelAdmits reports whether a hand-resolved aggregate's kernel ak takes a call of
+// argument types args (an ordered-set aggregate's direct arguments, then its aggregated ones): one
+// per slot, or, for a VARIADIC "any" hypothetical-set kernel, as many direct arguments as
+// aggregated, at least one each.
+function aggregateKernelAdmits(ak: AggregateKernel, args: readonly ResolvedType[]): boolean {
+  const slots = ak.slots!;
+  if (ak.kernel.variadic === true) {
+    if (args.length === 0 || args.length % 2 !== 0) return false;
+    const half = args.length / 2;
+    for (let i = 0; i < args.length; i++) {
+      if (!argSlotAdmits(slots[i < half ? 0 : 1]!, args[i]!)) return false;
+    }
+    return true;
+  }
+  if (args.length !== slots.length) return false;
+  for (let i = 0; i < args.length; i++) if (!argSlotAdmits(slots[i]!, args[i]!)) return false;
+  return true;
+}
+
+// handAggregateKernels is the aggregate kernels of hand-resolved aggregate name of tier t (one with
+// no [[aggregate]] row: the ordered-set and hypothetical-set aggregates, json[b]_object_agg[_unique]),
+// in kernels.toml order; empty for any other name.
+export function handAggregateKernels(t: ReservedTier, name: string): readonly AggregateKernel[] {
+  if (t.handAggregates === null) attachRowKernels(t);
+  return t.handAggregates!.get(name) ?? NO_AGGREGATE_KERNELS;
+}
+
+// isPlainHandAggregate reports a hand-resolved aggregate of tier t that is neither ordered-set nor
+// hypothetical-set: json[b]_object_agg[_unique], whose kernels take a (key, value) pair.
+export function isPlainHandAggregate(t: ReservedTier, name: string): boolean {
+  const ks = handAggregateKernels(t, name);
+  return ks.length > 0 && (ks[0]!.kernel.directArgs ?? -1) < 0;
+}
+
+// handAggregateKernel is the aggregate kernel of hand-resolved aggregate name of tier t whose slots
+// admit the call's argument types args (an ordered-set aggregate's direct arguments, then its
+// aggregated ones), in kernels.toml order; null when none does.
+export function handAggregateKernel(
+  t: ReservedTier,
+  name: string,
+  args: readonly ResolvedType[],
+): AggregateKernel | null {
+  for (const ak of handAggregateKernels(t, name)) if (aggregateKernelAdmits(ak, args)) return ak;
+  return null;
 }
 
 const NO_ROW_KERNELS: readonly RowKernel[] = [];

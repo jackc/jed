@@ -6,11 +6,12 @@
 //! ([`ExtensionRegistry::reserved_tier`](crate::extension::ExtensionRegistry::reserved_tier)), never
 //! a generated table; the tier answers the reserved component's part of each question, the host
 //! components' and the database's definitions answering theirs after it (D1). Every operator row,
-//! every scalar function row no resolver hook types and every window row names its engine kernels
-//! (kernels.toml builtin, §7 step 6c item 1 (a)–(c)), attached to the row here
+//! every scalar function row no resolver hook types, every window row and every aggregate row names
+//! its engine kernels (kernels.toml builtin, §7 step 6c item 1 (a)–(c)), attached to the row here
 //! ([`ReservedTier::kernel_at`], [`ReservedTier::operator_kernel`],
-//! [`ReservedTier::window_kernel_at`]) and bound by name (executor/engine_kernel.rs); the other
-//! rows' arms (the aggregates', §8 item 12, and the hooked rows') are still chosen by their
+//! [`ReservedTier::window_kernel_at`], [`ReservedTier::aggregate_kernel_at`]) and bound by name
+//! (executor/engine_kernel.rs), as are the hand-resolved aggregates' kernels
+//! ([`ReservedTier::hand_aggregate_kernel`]); the hooked rows' arms are still chosen by their
 //! resolvers. Either way a registered row binds the node or plan it bound before, and it is still
 //! registered by an internal call (§5 item 4). Each name a dedicated resolver types
 //! is registered with its resolver hook (§7 step 6b, kernels.toml `[[resolver_hook]]`,
@@ -24,11 +25,11 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::executor::{
-    ArithOp, CmpOp, FuncKind, ResolvedType, ResolverHook, RowKernel, WindowKernel, family_matches,
-    family_param_type, is_array_slot, is_element_slot, is_ordered_set_aggregate_name,
-    is_range_ctor_name, kernel_binder, object_agg_classify, polymorphic_slot_kind,
-    register_resolver_hooks, resolved_to_scalar, resolved_type_of, scalar_result_type,
-    window_kernel_plan,
+    AggregateKernel, ArithOp, CmpOp, FuncKind, KernelArgSlot, ResolvedType, ResolverHook,
+    RowKernel, WindowKernel, aggregate_kernel_plan, family_matches, family_param_type,
+    is_array_slot, is_element_slot, is_ordered_set_aggregate_name, is_range_ctor_name,
+    kernel_binder, polymorphic_slot_kind, register_resolver_hooks, resolved_to_scalar,
+    resolved_type_of, scalar_result_type, window_kernel_plan,
 };
 use crate::kernels_gen::{ENGINE_KERNEL_ROWS, EngineKernelRow};
 use crate::operators::{AggregateDesc, OperatorDesc, SetReturningDesc, WindowDesc};
@@ -73,6 +74,19 @@ pub(crate) struct ReservedTier {
     /// to `windows` ([`attach_window_kernel`](Self::attach_window_kernel); builtin-registration.md
     /// §7 step 6c item 1 (c)).
     window_kernels: Vec<Vec<WindowKernel>>,
+    /// The aggregate kernels implementing each aggregate row (kernels.toml builtin), parallel to
+    /// `aggregates`: one whole-row kernel, or one per exact argument type
+    /// ([`attach_aggregate_kernel`](Self::attach_aggregate_kernel); builtin-registration.md §7 step
+    /// 6c item 1 (c)).
+    aggregate_kernels: Vec<Vec<AggregateKernel>>,
+    /// The aggregate kernels of each hand-resolved aggregate (one with no `[[aggregate]]` row: the
+    /// ordered-set and hypothetical-set aggregates, `json[b]_object_agg[_unique]`) by its name, each
+    /// name's in kernels.toml order. A short list scanned by name, so asking whether a name is one
+    /// hashes nothing.
+    hand_aggregates: Vec<(&'static str, Vec<AggregateKernel>)>,
+    /// The hand-resolved aggregates that are neither ordered-set nor hypothetical-set
+    /// (`json[b]_object_agg[_unique]`), which every aggregate call asks about first.
+    plain_hand_aggregates: Vec<&'static str>,
     /// The operator rows' kernels at the concrete argument types each row runs at, by row name and
     /// the types' indexes (`NO_TYPE` for a unary row's absent second operand), each a packed
     /// [`kernel_ref`] ([`index_operator_kernels`](Self::index_operator_kernels);
@@ -262,9 +276,14 @@ impl ReservedTier {
     fn attach_row_kernels(&mut self) {
         self.row_kernels = self.operators.iter().map(|_| Vec::new()).collect();
         self.window_kernels = self.windows.iter().map(|_| Vec::new()).collect();
+        self.aggregate_kernels = self.aggregates.iter().map(|_| Vec::new()).collect();
         for k in ENGINE_KERNEL_ROWS {
             if k.window {
                 self.attach_window_kernel(k);
+                continue;
+            }
+            if k.aggregate {
+                self.attach_aggregate_kernel(k);
                 continue;
             }
             let bind = kernel_binder(k.name).expect("every catalog kernel has a binder");
@@ -311,6 +330,12 @@ impl ReservedTier {
                 }
             }
         }
+        self.plain_hand_aggregates = self
+            .hand_aggregates
+            .iter()
+            .filter(|(_, ks)| ks[0].kernel.direct_args < 0)
+            .map(|(n, _)| *n)
+            .collect();
         self.index_operator_kernels();
     }
 
@@ -356,6 +381,143 @@ impl ReservedTier {
                     w.name
                 )
             })
+    }
+
+    /// Attach aggregate kernel `k` to what its builtin entries name: an entry by families to the
+    /// `[[aggregate]]` row of its name with exactly those argument families, one by types to the row
+    /// of its name whose families admit them (verify.rb check 28 holds that every argument type tuple
+    /// of every row has exactly one), and one by name alone to that hand-resolved aggregate, matched
+    /// by the kernel's slots at the call.
+    fn attach_aggregate_kernel(&mut self, k: &'static EngineKernelRow) {
+        let plan = aggregate_kernel_plan(k.name)
+            .unwrap_or_else(|| panic!("BUG: aggregate kernel {} has no accumulator plan", k.name));
+        let result = if k.result.polymorphic.is_empty() {
+            let code = k.result.builtins[0];
+            let (name, array) = match code.strip_suffix("[]") {
+                Some(elem) => (elem, true),
+                None => (code, false),
+            };
+            let st = ScalarType::from_name(name).unwrap_or_else(|| {
+                panic!(
+                    "BUG: aggregate kernel {} returns unknown type {code}",
+                    k.name
+                )
+            });
+            let t = resolved_type_of(st);
+            Some(if array {
+                ResolvedType::Array(Box::new(t))
+            } else {
+                t
+            })
+        } else {
+            None
+        };
+        let kernel =
+            |types: Option<Box<[ScalarType]>>, slots: Box<[KernelArgSlot]>| AggregateKernel {
+                kernel: k,
+                types,
+                plan,
+                result: result.clone(),
+                slots,
+            };
+        for b in k.builtin {
+            if !b.families && b.types.is_empty() {
+                // A hand-resolved aggregate's kernel ({ name } alone): matched by its slots at the
+                // call.
+                let slots = k
+                    .args
+                    .iter()
+                    .map(|s| KernelArgSlot::new(k.name, s))
+                    .collect();
+                let hk = kernel(None, slots);
+                match self.hand_aggregates.iter_mut().find(|(n, _)| *n == b.name) {
+                    Some((_, ks)) => ks.push(hk),
+                    None => self.hand_aggregates.push((b.name, vec![hk])),
+                }
+                continue;
+            }
+            let types: Option<Box<[ScalarType]>> = (!b.families).then(|| {
+                b.types
+                    .iter()
+                    .map(|t| {
+                        ScalarType::from_name(t).unwrap_or_else(|| {
+                            panic!("BUG: kernels.toml {} names unknown type {t}", k.name)
+                        })
+                    })
+                    .collect()
+            });
+            for (i, a) in self.aggregates.iter().enumerate() {
+                if a.name != b.name || a.arg_families.len() != b.types.len() {
+                    continue;
+                }
+                let attach = match &types {
+                    None => a.arg_families == b.types,
+                    Some(types) => family_matches(a.arg_families[0], &resolved_type_of(types[0])),
+                };
+                if attach {
+                    self.aggregate_kernels[i].push(kernel(types.clone(), Box::new([])));
+                }
+            }
+        }
+    }
+
+    /// The aggregate kernel of aggregate row `desc` at argument type `t` (its first argument's;
+    /// every row whose kernels name exact types has one argument): the row's whole-row kernel, or
+    /// the one naming `t`'s type.
+    pub(crate) fn aggregate_kernel_at(
+        &self,
+        desc: &'static AggregateDesc,
+        t: &ResolvedType,
+    ) -> &AggregateKernel {
+        let ks = match static_index(&self.aggregates, desc) {
+            Some(i) => self.aggregate_kernels[i].as_slice(),
+            None => &[],
+        };
+        if let [k] = ks
+            && k.types.is_none()
+        {
+            return k;
+        }
+        let st = match t {
+            ResolvedType::Int(s) | ResolvedType::Float(s) => Some(*s),
+            _ => None,
+        };
+        ks.iter()
+            .find(|k| st.is_some() && k.types.as_deref().map(|ts| ts[0]) == st)
+            .unwrap_or_else(|| {
+                panic!(
+                    "BUG: catalog aggregate {} has no kernel at {}",
+                    desc.name,
+                    t.type_name()
+                )
+            })
+    }
+
+    /// The aggregate kernel of hand-resolved aggregate `name` whose slots admit the call's argument
+    /// types `args` (an ordered-set aggregate's direct arguments, then its aggregated ones), in
+    /// kernels.toml order; `None` when none does.
+    pub(crate) fn hand_aggregate_kernel(
+        &self,
+        name: &str,
+        args: &[ResolvedType],
+    ) -> Option<&AggregateKernel> {
+        self.hand_aggregate_kernels(name)
+            .iter()
+            .find(|k| k.admits(args))
+    }
+
+    /// The aggregate kernels of hand-resolved aggregate `name`, in kernels.toml order.
+    fn hand_aggregate_kernels(&self, name: &str) -> &[AggregateKernel] {
+        self.hand_aggregates
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map_or(&[], |(_, ks)| ks.as_slice())
+    }
+
+    /// Whether `name` is a hand-resolved aggregate that is neither ordered-set nor
+    /// hypothetical-set: `json[b]_object_agg[_unique]`, whose kernels take a (key, value) pair.
+    pub(crate) fn is_plain_hand_aggregate(&self, name: &str) -> bool {
+        self.plain_hand_aggregates.contains(&name)
     }
 
     /// Index every operator row with concrete argument families by the scalar type tuples it runs
@@ -585,14 +747,7 @@ impl ReservedTier {
     /// order from one generated static slice, so a row's position is its offset from the first; the
     /// identity check keeps this exact.
     fn row_index(&self, desc: &'static OperatorDesc) -> Option<usize> {
-        let first: &OperatorDesc = self.operators.first()?;
-        let at = (desc as *const OperatorDesc as usize)
-            .wrapping_sub(first as *const OperatorDesc as usize)
-            / std::mem::size_of::<OperatorDesc>();
-        match self.operators.get(at) {
-            Some(o) if std::ptr::eq(*o, desc) => Some(at),
-            _ => self.operators.iter().position(|o| std::ptr::eq(*o, desc)),
-        }
+        static_index(&self.operators, desc)
     }
 
     /// The engine kernels attached to operator row `desc`, in kernels.toml order.
@@ -652,7 +807,7 @@ impl ReservedTier {
     /// (`mode`, `percentile_cont`, `percentile_disc`), which fold a set of rows too.
     pub(crate) fn is_aggregate_name(&self, name: &str) -> bool {
         self.aggregates_named.contains_key(name)
-            || object_agg_classify(name).is_some()
+            || self.is_plain_hand_aggregate(name)
             || is_ordered_set_aggregate_name(name)
     }
 
@@ -766,6 +921,18 @@ impl ReservedTier {
     }
 }
 
+/// The position of row `desc` in `rows`. The rows are registered in order from one generated static
+/// slice, so a row's position is its offset from the first; the identity check keeps this exact.
+fn static_index<T>(rows: &[&'static T], desc: &'static T) -> Option<usize> {
+    let first: &T = rows.first()?;
+    let at = (desc as *const T as usize).wrapping_sub(first as *const T as usize)
+        / std::mem::size_of::<T>().max(1);
+    match rows.get(at) {
+        Some(o) if std::ptr::eq(*o, desc) => Some(at),
+        _ => rows.iter().position(|o| std::ptr::eq(*o, desc)),
+    }
+}
+
 /// The process-wide reserved tier, built once by the generated registrations.
 pub(crate) fn builtin_tier() -> &'static ReservedTier {
     static TIER: OnceLock<ReservedTier> = OnceLock::new();
@@ -836,6 +1003,354 @@ mod tests {
                 r.type_name(),
                 res.type_name()
             );
+        }
+    }
+
+    // Every catalog aggregate row binds an aggregate kernel at each of its argument types
+    // (builtin-registration.md §7 step 6c item 1 (c), §8 item 12 (a)), which gives the accumulator
+    // plan and the result type: a widening sum's per width, a float row's per width, a polymorphic
+    // row's from its argument.
+    #[test]
+    fn aggregate_row_kernels() {
+        use crate::executor::{AggPlan as P, BitOp, MomentStat, PairStat};
+        let tier = builtin_tier();
+        for (i, a) in tier.aggregates.iter().enumerate() {
+            assert!(
+                !tier.aggregate_kernels[i].is_empty(),
+                "aggregate {} {:?}: no kernel",
+                a.name,
+                a.arg_families
+            );
+            for k in &tier.aggregate_kernels[i] {
+                assert!(
+                    k.kernel.aggregate,
+                    "aggregate {}: kernel {} is not an aggregate kernel",
+                    a.name, k.kernel.name
+                );
+            }
+        }
+        let row = |name: &str, fams: &[&str]| -> &'static AggregateDesc {
+            tier.aggregates
+                .iter()
+                .copied()
+                .find(|a| a.name == name && a.arg_families == fams)
+                .unwrap_or_else(|| panic!("no aggregate row {name} {fams:?}"))
+        };
+        let (i16t, i32t, i64t) = (
+            resolved_type_of(ScalarType::Int16),
+            resolved_type_of(ScalarType::Int32),
+            resolved_type_of(ScalarType::Int64),
+        );
+        let (dec, f32t, f64t) = (
+            ResolvedType::Decimal,
+            resolved_type_of(ScalarType::Float32),
+            resolved_type_of(ScalarType::Float64),
+        );
+        let text = ResolvedType::Text;
+        let text_arr = ResolvedType::Array(Box::new(text.clone()));
+        let bytea = ResolvedType::bytea();
+        let cases: Vec<(&AggregateDesc, ResolvedType, P, ResolvedType)> = vec![
+            (
+                row("count_star", &[]),
+                ResolvedType::Null,
+                P::CountStar,
+                i64t.clone(),
+            ),
+            (row("count", &["any"]), text.clone(), P::Count, i64t.clone()),
+            (
+                row("sum", &["integer"]),
+                i16t.clone(),
+                P::SumInt,
+                i64t.clone(),
+            ),
+            (
+                row("sum", &["integer"]),
+                i32t.clone(),
+                P::SumInt,
+                i64t.clone(),
+            ),
+            (
+                row("sum", &["integer"]),
+                i64t.clone(),
+                P::SumDecimal,
+                dec.clone(),
+            ),
+            (
+                row("sum", &["float"]),
+                f32t.clone(),
+                P::SumFloat(ScalarType::Float32),
+                f32t.clone(),
+            ),
+            (
+                row("sum", &["float"]),
+                f64t.clone(),
+                P::SumFloat(ScalarType::Float64),
+                f64t.clone(),
+            ),
+            (row("avg", &["integer"]), i16t.clone(), P::Avg, dec.clone()),
+            (
+                row("avg", &["float"]),
+                f32t.clone(),
+                P::AvgFloat(ScalarType::Float32),
+                f32t.clone(),
+            ),
+            (row("min", &["any"]), text.clone(), P::Min, text.clone()),
+            (
+                row("every", &["boolean"]),
+                ResolvedType::Bool,
+                P::BoolAnd,
+                ResolvedType::Bool,
+            ),
+            (
+                row("bit_xor", &["integer"]),
+                i32t.clone(),
+                P::Bit(BitOp::Xor),
+                i32t.clone(),
+            ),
+            (
+                row("string_agg", &["bytea", "bytea"]),
+                bytea.clone(),
+                P::StringAgg,
+                bytea.clone(),
+            ),
+            (
+                row("variance", &["decimal"]),
+                dec.clone(),
+                P::Moment {
+                    stat: MomentStat::VarSamp,
+                    float: false,
+                },
+                dec.clone(),
+            ),
+            (
+                row("stddev", &["float"]),
+                f32t.clone(),
+                P::Moment {
+                    stat: MomentStat::StddevSamp,
+                    float: true,
+                },
+                f64t.clone(),
+            ),
+            (
+                row("regr_count", &["numeric", "numeric"]),
+                i32t.clone(),
+                P::RegrCount,
+                i64t.clone(),
+            ),
+            (
+                row("corr", &["numeric", "numeric"]),
+                dec.clone(),
+                P::Pair {
+                    stat: PairStat::Corr,
+                },
+                f64t.clone(),
+            ),
+            (
+                row("array_agg", &["any"]),
+                text.clone(),
+                P::ArrayAgg { nested: false },
+                text_arr.clone(),
+            ),
+            (
+                row("array_agg", &["any"]),
+                text_arr.clone(),
+                P::ArrayAgg { nested: true },
+                text_arr.clone(),
+            ),
+            (
+                row("json_agg_strict", &["any"]),
+                text.clone(),
+                P::JsonAgg {
+                    compact: true,
+                    strict: true,
+                },
+                ResolvedType::Json,
+            ),
+        ];
+        for (desc, arg, plan, res) in &cases {
+            let (p, r) = tier.aggregate_kernel_at(desc, arg).bind(arg);
+            assert!(
+                p == *plan && r == *res,
+                "{} {:?} at {}: result {}, want {}",
+                desc.name,
+                desc.arg_families,
+                arg.type_name(),
+                r.type_name(),
+                res.type_name()
+            );
+        }
+    }
+
+    // Every hand-resolved aggregate (no [[aggregate]] row) binds the aggregate kernel of its name
+    // whose slots admit the call's argument types (builtin-registration.md §7 step 6c item 1 (c)): a
+    // fraction and its array form, a numeric and an interval key, a VARIADIC "any" hypothetical row.
+    #[test]
+    fn hand_aggregate_kernels() {
+        use crate::executor::AggPlan as P;
+        let tier = builtin_tier();
+        let names = [
+            "mode",
+            "percentile_disc",
+            "percentile_cont",
+            "rank",
+            "dense_rank",
+            "percent_rank",
+            "cume_dist",
+            "json_object_agg",
+            "jsonb_object_agg",
+            "json_object_agg_unique",
+            "jsonb_object_agg_unique",
+        ];
+        for name in names {
+            assert!(
+                !tier.hand_aggregate_kernels(name).is_empty(),
+                "hand-resolved aggregate {name}: no kernel"
+            );
+        }
+        assert_eq!(tier.hand_aggregates.len(), names.len());
+        for name in names {
+            assert_eq!(
+                tier.is_plain_hand_aggregate(name),
+                name.contains("object_agg"),
+                "{name}: plain hand-resolved aggregate"
+            );
+        }
+        let i32t = resolved_type_of(ScalarType::Int32);
+        let f64t = resolved_type_of(ScalarType::Float64);
+        let (text, iv, dec) = (
+            ResolvedType::Text,
+            ResolvedType::Interval,
+            ResolvedType::Decimal,
+        );
+        let arr = |e: &ResolvedType| ResolvedType::Array(Box::new(e.clone()));
+        let null = ResolvedType::Null;
+        let text_arr = arr(&text);
+        let cases: Vec<(&str, Vec<ResolvedType>, &ResolvedType, P, ResolvedType)> = vec![
+            (
+                "mode",
+                vec![text.clone()],
+                &text,
+                P::OrderedSetMode,
+                text.clone(),
+            ),
+            (
+                "percentile_disc",
+                vec![f64t.clone(), text.clone()],
+                &text,
+                P::OrderedSetDisc,
+                text.clone(),
+            ),
+            (
+                "percentile_disc",
+                vec![arr(&dec), text.clone()],
+                &text,
+                P::OrderedSetDisc,
+                arr(&text),
+            ),
+            (
+                "percentile_disc",
+                vec![f64t.clone(), text_arr.clone()],
+                &text_arr,
+                P::OrderedSetDisc,
+                text_arr.clone(),
+            ),
+            (
+                "percentile_disc",
+                vec![arr(&f64t), text_arr.clone()],
+                &text_arr,
+                P::OrderedSetDisc,
+                arr(&text_arr),
+            ),
+            (
+                "percentile_cont",
+                vec![i32t.clone(), dec.clone()],
+                &dec,
+                P::OrderedSetCont,
+                f64t.clone(),
+            ),
+            (
+                "percentile_cont",
+                vec![arr(&f64t), i32t.clone()],
+                &i32t,
+                P::OrderedSetCont,
+                arr(&f64t),
+            ),
+            (
+                "percentile_cont",
+                vec![f64t.clone(), iv.clone()],
+                &iv,
+                P::OrderedSetContInterval,
+                iv.clone(),
+            ),
+            (
+                "percentile_cont",
+                vec![arr(&f64t), iv.clone()],
+                &iv,
+                P::OrderedSetContInterval,
+                arr(&iv),
+            ),
+            (
+                "rank",
+                vec![i32t.clone(), text.clone(), i32t.clone(), text.clone()],
+                &null,
+                P::HypoRank,
+                resolved_type_of(ScalarType::Int64),
+            ),
+            (
+                "cume_dist",
+                vec![i32t.clone(), i32t.clone()],
+                &null,
+                P::HypoCumeDist,
+                f64t.clone(),
+            ),
+            (
+                "json_object_agg",
+                vec![text.clone(), i32t.clone()],
+                &text,
+                P::JsonObjectAgg {
+                    json: true,
+                    unique: false,
+                },
+                ResolvedType::Json,
+            ),
+            (
+                "jsonb_object_agg_unique",
+                vec![text.clone(), i32t.clone()],
+                &text,
+                P::JsonObjectAgg {
+                    json: false,
+                    unique: true,
+                },
+                ResolvedType::Jsonb,
+            ),
+        ];
+        for (name, args, key, plan, res) in &cases {
+            let k = tier
+                .hand_aggregate_kernel(name, args)
+                .unwrap_or_else(|| panic!("{name} {} args: no kernel", args.len()));
+            let (p, r) = k.bind(key);
+            assert!(
+                p == *plan && r == *res,
+                "{name} via {}: result {}, want {}",
+                k.kernel.name,
+                r.type_name(),
+                res.type_name()
+            );
+        }
+        let none: Vec<(&str, Vec<ResolvedType>)> = vec![
+            ("percentile_cont", vec![f64t.clone(), text.clone()]),
+            ("percentile_disc", vec![text.clone(), text.clone()]),
+            ("mode", vec![f64t.clone(), text.clone()]),
+            ("rank", vec![i32t.clone(), i32t.clone(), i32t.clone()]),
+        ];
+        for (name, args) in &none {
+            if let Some(k) = tier.hand_aggregate_kernel(name, args) {
+                panic!(
+                    "{name} {} args: kernel {}, want none",
+                    args.len(),
+                    k.kernel.name
+                );
+            }
         }
     }
 

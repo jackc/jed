@@ -21,8 +21,7 @@
 > kernels, no format change) is built (2026-12-10); item 1 (c) for the window rows (no format
 > change; the set-returning rows are all hooked) is built (2026-12-10), and item 1 (c) for the
 > aggregate rows and the hand-resolved aggregates (one aggregate kernel per row or PostgreSQL
-> aggregate over the engine's state, §8 item 12 (a); no format change) is built in Go (2026-12-10;
-> Rust and TypeScript following).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> aggregate over the engine's state, §8 item 12 (a); no format change) is built (2026-12-10).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1661,8 +1660,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         (item 4). The aggregate rows' kernel waited on a decision (§8 item 12). No corpus entry
         moved; planning twenty window calls and executing six over 2000 rows changed within noise
         (planning slightly faster, identical allocations).
-        *(c) built in Go for the aggregate rows (2026-12-10; Rust and TypeScript following), as §8
-        item 12 (a) decided.* 56 **aggregate kernels** (kernels.toml `aggregate = true`,
+        *(c) built for the aggregate rows (2026-12-10), as §8 item 12 (a)
+        decided.* 56 **aggregate kernels** (kernels.toml `aggregate = true`,
         PostgreSQL's `prokind = 'a'`) name the arms of the 53 `[[aggregate]]` rows, each the whole
         aggregate over a state the engine keeps outside the contract: its slots are the aggregated
         arguments and the result, its facts PostgreSQL's `pg_proc` row for the aggregate
@@ -1909,5 +1908,5 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     `CREATE AGGREGATE f(t) (KERNEL = 'k')`, a host reusing a built-in aggregate whole. (c)'s
     step/final split for the aggregates whose state is a SQL type stays open as a later addition
     that breaks nothing. The hand-resolved aggregates follow the same shape.
-    *Built in Go 2026-12-10 (Rust and TypeScript following):* the 53 rows' 56 kernels and the
+    *Built 2026-12-10:* the 53 rows' 56 kernels and the
     hand-resolved aggregates' 15, as §7 step 6c item 1 (c) describes; `aggregatePlan` is gone.

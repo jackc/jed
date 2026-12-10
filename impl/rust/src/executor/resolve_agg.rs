@@ -1542,7 +1542,26 @@ impl ReservedTier {
     /// Whether aggregate `surface` (lowercase function name) has a `COUNT(*)`-style star overload —
     /// only COUNT does. The data-driven replacement for the special-cased `_ if star` arm.
     pub(crate) fn aggregate_has_star(&self, surface: &str) -> bool {
-        self.aggregate_rows(surface).iter().any(|a| a.arg == "star")
+        self.star_aggregate(surface).is_some()
+    }
+
+    /// The star row (`arg = "star"`, `COUNT(*)`) of aggregate `surface`, if it has one.
+    pub(crate) fn star_aggregate(&self, surface: &str) -> Option<&'static AggregateDesc> {
+        self.aggregate_rows(surface)
+            .iter()
+            .copied()
+            .find(|a| a.arg == "star")
+    }
+
+    /// The accumulator plan and result type of `COUNT(*)`-style star aggregate `surface`: its star
+    /// row's aggregate kernel bound (builtin-registration.md §7 step 6c item 1 (c)); `None` when the
+    /// name has no star overload.
+    pub(crate) fn star_aggregate_plan(&self, surface: &str) -> Option<(AggPlan, ResolvedType)> {
+        let desc = self.star_aggregate(surface)?;
+        Some(
+            self.aggregate_kernel_at(desc, &ResolvedType::Null)
+                .bind(&ResolvedType::Null),
+        )
     }
 
     /// The matched aggregate overload row for `surface` over a single operand of resolved type
@@ -1858,113 +1877,6 @@ pub(crate) fn check_polymorphic_agg_operand(desc: &AggregateDesc, t: &ResolvedTy
     Ok(())
 }
 
-/// The runtime plan + result type for an aggregate over operand type `t`, from the matched
-/// overload's `surface` + catalog `result` code (the PG widening — aggregates.md §3). The plan
-/// is the aggregate's kernel id (fold/finalize switch on it); selecting it from the registered
-/// `result` code keeps the name gate + overload validation data-driven while the kernel stays
-/// hand-written (§5). `surface` is the (folded) call name; `result` the matched row's code.
-pub(crate) fn aggregate_plan(
-    surface: &str,
-    result: &str,
-    t: &ResolvedType,
-) -> (AggPlan, ResolvedType) {
-    match (surface, result) {
-        ("count", _) => (AggPlan::Count, ResolvedType::Int(ScalarType::Int64)),
-        // SUM(i16|i32) → i64; SUM(i64) → decimal (PG widening).
-        ("sum", "sum_widen") => match t {
-            ResolvedType::Int(it) if *it == ScalarType::Int64 => {
-                (AggPlan::SumDecimal, ResolvedType::Decimal)
-            }
-            ResolvedType::Int(_) => (AggPlan::SumInt, ResolvedType::Int(ScalarType::Int64)),
-            _ => unreachable!("sum_widen matches only the integer family"),
-        },
-        ("sum", "decimal") => (AggPlan::SumDecimal, ResolvedType::Decimal),
-        // SUM(float)/AVG(float) → SAME width (the canonical-order fold — float.md §7).
-        ("sum", "same_as_input") => {
-            let ft = resolved_scalar_type(t);
-            (AggPlan::SumFloat(ft), ResolvedType::Float(ft))
-        }
-        ("avg", "decimal") => (AggPlan::Avg, ResolvedType::Decimal),
-        ("avg", "same_as_input") => {
-            let ft = resolved_scalar_type(t);
-            (AggPlan::AvgFloat(ft), ResolvedType::Float(ft))
-        }
-        // MIN/MAX accept any ordered scalar; the result is the argument's own type.
-        ("min", "same_as_input") => (AggPlan::Min, t.clone()),
-        ("max", "same_as_input") => (AggPlan::Max, t.clone()),
-        ("bool_and" | "every", "boolean") => (AggPlan::BoolAnd, ResolvedType::Bool),
-        ("bool_or", "boolean") => (AggPlan::BoolOr, ResolvedType::Bool),
-        ("bit_and", "same_as_input") => (AggPlan::Bit(BitOp::And), t.clone()),
-        ("bit_or", "same_as_input") => (AggPlan::Bit(BitOp::Or), t.clone()),
-        ("bit_xor", "same_as_input") => (AggPlan::Bit(BitOp::Xor), t.clone()),
-        ("regr_count", "i64") => (AggPlan::RegrCount, ResolvedType::Int(ScalarType::Int64)),
-        // The two-argument statistical aggregates: numeric arguments widened to f64.
-        (s, "f64") if PairStat::from_surface(s).is_some() => (
-            AggPlan::Pair {
-                stat: PairStat::from_surface(s).unwrap(),
-            },
-            ResolvedType::Float(ScalarType::Float64),
-        ),
-        // The statistical aggregates: exact over integer/decimal (a decimal result), float over
-        // float.
-        (s, "decimal" | "f64") if MomentStat::from_surface(s).is_some() => {
-            let stat = MomentStat::from_surface(s).unwrap();
-            if result == "f64" {
-                (
-                    AggPlan::Moment { stat, float: true },
-                    ResolvedType::Float(ScalarType::Float64),
-                )
-            } else {
-                (
-                    AggPlan::Moment { stat, float: false },
-                    ResolvedType::Decimal,
-                )
-            }
-        }
-        ("string_agg", "text") => (AggPlan::StringAgg, ResolvedType::Text),
-        ("string_agg", "bytea") => (AggPlan::StringAgg, ResolvedType::bytea()),
-        // An array input stacks into one more dimension of the same (dimension-agnostic) array type.
-        ("array_agg", "array_of_input") => match t {
-            ResolvedType::Array(_) => (AggPlan::ArrayAgg { nested: true }, t.clone()),
-            _ => (
-                AggPlan::ArrayAgg { nested: false },
-                ResolvedType::Array(Box::new(t.clone())),
-            ),
-        },
-        // json/jsonb array aggregates (B4). `compact` is the json (vs jsonb) render; `_strict`
-        // skips a NULL input. The result type is json/jsonb (the catalog `result` code).
-        ("jsonb_agg", "jsonb") => (
-            AggPlan::JsonAgg {
-                compact: false,
-                strict: false,
-            },
-            ResolvedType::Jsonb,
-        ),
-        ("json_agg", "json") => (
-            AggPlan::JsonAgg {
-                compact: true,
-                strict: false,
-            },
-            ResolvedType::Json,
-        ),
-        ("jsonb_agg_strict", "jsonb") => (
-            AggPlan::JsonAgg {
-                compact: false,
-                strict: true,
-            },
-            ResolvedType::Jsonb,
-        ),
-        ("json_agg_strict", "json") => (
-            AggPlan::JsonAgg {
-                compact: true,
-                strict: true,
-            },
-            ResolvedType::Json,
-        ),
-        _ => unreachable!("aggregate_plan: unhandled ({surface}, {result})"),
-    }
-}
-
 /// Resolve an aggregate call into a synthetic-row reference, collecting its `AggSpec`. Only
 /// valid in `Collect` mode; in `Forbidden` mode (WHERE/ON/nested) it is 42803. The operand is
 /// resolved in a fresh `Forbidden` sub-context (a nested aggregate is 42803; its columns
@@ -2043,16 +1955,23 @@ pub(crate) fn resolve_aggregate(
     let mut sub = AggCtx::Forbidden;
     // json[b]_object_agg[_unique] take TWO operands (key, value) — resolve both and encode as a Row
     // operand for the single-operand aggregate framework (the fold splits the composite back out).
-    if let Some((json, unique)) = object_agg_classify(name) {
+    if reserved_of(scope).is_plain_hand_aggregate(name) {
         if star || args.len() != 2 {
             return Err(no_agg_overload(name));
         }
         let (rk, kt) = resolve(scope, &args[0], None, &mut sub, params)?;
         let (rv, vt) = resolve(scope, &args[1], None, &mut sub, params)?;
+        let kv = [kt, vt];
+        // The name's aggregate kernel gives the accumulator plan and the result type
+        // (builtin-registration.md §7 step 6c item 1 (c)).
+        let Some(k) = reserved_of(scope).hand_aggregate_kernel(name, &kv) else {
+            return Err(no_agg_overload(name));
+        };
+        let (plan, result) = k.bind(&kv[0]);
         // DISTINCT de-duplicates the (key, value) pair, so both need an equality (json has none).
         if distinct {
-            reject_json_distinct(&kt)?;
-            reject_json_distinct(&vt)?;
+            reject_json_distinct(&kv[0])?;
+            reject_json_distinct(&kv[1])?;
         }
         let order = match agg_order {
             Some(keys) => Some(resolve_agg_order(
@@ -2067,12 +1986,6 @@ pub(crate) fn resolve_aggregate(
         };
         let filter = resolve_agg_filter(scope, filter, params)?;
         let operand = RExpr::Row(vec![rk, rv]);
-        let plan = AggPlan::JsonObjectAgg { json, unique };
-        let result = if json {
-            ResolvedType::Json
-        } else {
-            ResolvedType::Jsonb
-        };
         // The key/value pair travels as one Row operand; DISTINCT dedups that pair, FILTER and the
         // in-aggregate ORDER BY apply as for any aggregate. It collects into `Collect` or
         // `GroupedWindow` (a grouped query that also windows), exactly like any aggregate
@@ -2091,7 +2004,7 @@ pub(crate) fn resolve_aggregate(
                     hypo: None,
                     order,
                     collation: None,
-                    json_tys: vec![kt.clone(), vt.clone()],
+                    json_tys: Vec::from(kv),
                     host: None,
                     direct: Vec::new(),
                 });
@@ -2112,7 +2025,7 @@ pub(crate) fn resolve_aggregate(
                     hypo: None,
                     order,
                     collation: None,
-                    json_tys: vec![kt.clone(), vt.clone()],
+                    json_tys: Vec::from(kv),
                     host: None,
                     direct: Vec::new(),
                 });
@@ -2134,15 +2047,10 @@ pub(crate) fn resolve_aggregate(
     } else if star {
         // Only COUNT has a star overload (aggregates.md §5); `SUM(*)` is sum() with no argument,
         // 42883.
-        if !reserved_of(scope).aggregate_has_star(name) {
+        let Some((plan, result)) = reserved_of(scope).star_aggregate_plan(name) else {
             return Err(no_zero_arg_function(name));
-        }
-        (
-            AggPlan::CountStar,
-            None,
-            ResolvedType::Int(ScalarType::Int64),
-            Vec::new(),
-        )
+        };
+        (plan, None, result, Vec::new())
     } else if !reserved_of(scope).is_aggregate_name(name) {
         // A host aggregate's name alone (extensibility.md §4.2.3). As for a built-in, an argument
         // may not contain a window function (window.md §7).
@@ -2205,7 +2113,9 @@ pub(crate) fn resolve_aggregate(
                 }
             },
         };
-        let (plan, result) = aggregate_plan(name, desc.result, &tys[0]);
+        let (plan, result) = reserved_of(scope)
+            .aggregate_kernel_at(desc, &tys[0])
+            .bind(&tys[0]);
         if distinct {
             for t in &tys {
                 reject_json_distinct(t)?;
@@ -2281,7 +2191,7 @@ pub(crate) fn resolve_aggregate(
             return Err(host_err.unwrap_or_else(|| no_agg_overload(name)));
         };
         check_polymorphic_agg_operand(desc, &t)?;
-        let (plan, result) = aggregate_plan(name, desc.result, &t);
+        let (plan, result) = reserved_of(scope).aggregate_kernel_at(desc, &t).bind(&t);
         // MIN/MAX need an order: a non-comparable type has none (json, jsonpath, a host type
         // registered not comparable — layout-classes.md §13.3), PostgreSQL's missing overload.
         if matches!(plan, AggPlan::Min | AggPlan::Max) && !t.equatable() {
@@ -3086,44 +2996,30 @@ pub(crate) fn resolve_ordered_set_aggregate(
         None => None,
     };
 
-    let lname = name.to_string();
-    let (plan, frac, result) = match lname.as_str() {
-        "mode" => {
-            // mode() takes no direct argument; mode(x) matches no overload (42883).
-            if !args.is_empty() {
-                return Err(no_agg_overload(&lname));
-            }
-            (AggPlan::OrderedSetMode, None, optype.clone())
+    // The direct argument: mode takes none (mode(x) matches no overload, 42883); percentile_disc
+    // and percentile_cont one fraction, resolved before the kernel is chosen so an arity or type
+    // error on it is raised first. `call` holds the kernel's argument types, (fraction,) key.
+    let mut frac = None;
+    let mut call = [ResolvedType::Null, ResolvedType::Null];
+    let mut n = 0;
+    if name == "mode" {
+        if !args.is_empty() {
+            return Err(no_agg_overload(name));
         }
-        "percentile_disc" => {
-            // An ARRAY fraction (`percentile_disc(ARRAY[…])`) returns an array of percentiles, one
-            // per element; a scalar fraction returns one value (aggregates.md §18).
-            let (frac, is_array) = resolve_osa_fraction(scope, &lname, args, agg, params)?;
-            let result = array_if(optype.clone(), is_array);
-            (AggPlan::OrderedSetDisc, Some(frac), result)
-        }
-        "percentile_cont" => {
-            // percentile_cont interpolates: over a NUMERIC input it widens to f64 and returns f64;
-            // over an INTERVAL input it interpolates in the interval domain (PG `interval_lerp`) and
-            // returns interval. Any other WITHIN GROUP type matches no overload (42883). An ARRAY
-            // fraction makes the result an array of those percentiles (aggregates.md §18).
-            let (frac, is_array) = resolve_osa_fraction(scope, &lname, args, agg, params)?;
-            match optype {
-                ResolvedType::Int(_) | ResolvedType::Decimal | ResolvedType::Float(_) => (
-                    AggPlan::OrderedSetCont,
-                    Some(frac),
-                    array_if(ResolvedType::Float(ScalarType::Float64), is_array),
-                ),
-                ResolvedType::Interval => (
-                    AggPlan::OrderedSetContInterval,
-                    Some(frac),
-                    array_if(ResolvedType::Interval, is_array),
-                ),
-                _ => return Err(no_agg_overload(&lname)),
-            }
-        }
-        _ => unreachable!("is_ordered_set_aggregate_name gates the three names above"),
+    } else {
+        let (f, ft) = resolve_osa_fraction(scope, name, args, agg, params)?;
+        (frac, call[0], n) = (Some(f), ft, 1);
+    }
+    // The name's aggregate kernel whose slots admit the fraction and the WITHIN GROUP key gives the
+    // accumulator plan and the result type (builtin-registration.md §7 step 6c item 1 (c)):
+    // percentile_disc returns the key's type, percentile_cont f64 over a numeric key (widened) and
+    // interval over an interval (PG `interval_lerp`), each an array of them over an ARRAY fraction
+    // (aggregates.md §18). A key no kernel takes (percentile_cont over text) matches no overload.
+    call[n] = optype;
+    let Some(k) = reserved_of(scope).hand_aggregate_kernel(name, &call[..=n]) else {
+        return Err(no_agg_overload(name));
     };
+    let (plan, result) = k.bind(&call[n]);
 
     // FILTER (WHERE cond): resolved per input row with aggregates forbidden, exactly as for an
     // ordinary aggregate (aggregates.md §11) — a non-boolean cond is 42804, a nested aggregate
@@ -3247,7 +3143,18 @@ pub(crate) fn resolve_hypothetical_set_aggregate(
     let mut key_nodes: Vec<RExpr> = Vec::with_capacity(keys.len());
     let mut sorts: Vec<KeySort> = Vec::with_capacity(keys.len());
     let mut arg_nodes: Vec<RExpr> = Vec::with_capacity(args.len());
-    for (key, arg) in keys.iter().zip(args.iter()) {
+    // The argument types the kernel is matched against: the hypothetical row's, then the keys'
+    // (held on the stack for up to four keys).
+    let n = args.len() + keys.len();
+    let mut arg_buf: [ResolvedType; 8] = std::array::from_fn(|_| ResolvedType::Null);
+    let mut arg_spill: Vec<ResolvedType> = Vec::new();
+    let arg_types: &mut [ResolvedType] = if n > arg_buf.len() {
+        arg_spill.resize(n, ResolvedType::Null);
+        &mut arg_spill
+    } else {
+        &mut arg_buf[..n]
+    };
+    for (i, (key, arg)) in keys.iter().zip(args.iter()).enumerate() {
         let (knode, ktype, sort) = resolve_agg_sort_key(scope, key, params)?;
         // The hypothetical direct arg, evaluated per group (grouped context); a literal adapts to the
         // key's scalar type via the hint. Its type must match the key's family (else 42883).
@@ -3273,6 +3180,7 @@ pub(crate) fn resolve_hypothetical_set_aggregate(
         if !hypo_arg_compatible(&atype, &ktype) {
             return Err(no_agg_overload(&lname));
         }
+        (arg_types[i], arg_types[args.len() + i]) = (atype, ktype);
         key_nodes.push(knode);
         sorts.push(sort);
         arg_nodes.push(anode);
@@ -3281,19 +3189,12 @@ pub(crate) fn resolve_hypothetical_set_aggregate(
     // FILTER (WHERE cond): per-input-row predicate (aggregates forbidden); restricts buffered rows.
     let rfilter = resolve_agg_filter(scope, filter, params)?;
 
-    let (plan, result) = match lname.as_str() {
-        "rank" => (AggPlan::HypoRank, ResolvedType::Int(ScalarType::Int64)),
-        "dense_rank" => (AggPlan::HypoDenseRank, ResolvedType::Int(ScalarType::Int64)),
-        "percent_rank" => (
-            AggPlan::HypoPercentRank,
-            ResolvedType::Float(ScalarType::Float64),
-        ),
-        "cume_dist" => (
-            AggPlan::HypoCumeDist,
-            ResolvedType::Float(ScalarType::Float64),
-        ),
-        _ => unreachable!("is_hypothetical_set_name gates the four names above"),
+    // The name's aggregate kernel (PostgreSQL's VARIADIC "any" hypothetical-set aggregate) gives
+    // the accumulator plan and the result type (builtin-registration.md §7 step 6c item 1 (c)).
+    let Some(k) = reserved_of(scope).hand_aggregate_kernel(&lname, arg_types) else {
+        return Err(no_agg_overload(&lname));
     };
+    let (plan, result) = k.bind(&ResolvedType::Null);
     let hypo = HypoParams {
         args: arg_nodes,
         keys: key_nodes,
@@ -3377,17 +3278,18 @@ pub(crate) fn hypo_arg_compatible(arg: &ResolvedType, key: &ResolvedType) -> boo
 /// synthetic key slot and a non-grouped column is `42803` — PG's *"direct arguments … must use only
 /// grouped columns"*); a constant folds the usual way. An aggregate inside the fraction is `42803`
 /// (PG forbids nesting). Resolved with a float hint so a bare numeric literal folds to `f64`. The
-/// returned node is stored and evaluated per group at finalize. Returns `(node, is_array)` — a
-/// NUMERIC array fraction (`percentile_cont(ARRAY[…])`) computes one percentile per element and
-/// returns an array (§18). A non-numeric fraction or a wrong argument count matches no overload
-/// (`42883`); a NULL fraction yields a NULL result at finalize.
+/// returned node is stored and evaluated per group at finalize. Returns `(node, type)` — a NUMERIC
+/// array fraction (`percentile_cont(ARRAY[…])`) computes one percentile per element and returns an
+/// array (§18); an untyped NULL fraction is typed `f64`, the scalar form. A non-numeric fraction or
+/// a wrong argument count matches no overload (`42883`); a NULL fraction yields a NULL result at
+/// finalize.
 pub(crate) fn resolve_osa_fraction(
     scope: &Scope,
     name: &str,
     args: &[Expr],
     agg: &mut AggCtx,
     params: &mut ParamTypes,
-) -> Result<(RExpr, bool)> {
+) -> Result<(RExpr, ResolvedType)> {
     let [arg] = args else {
         return Err(no_agg_overload(name)); // wrong argument count
     };
@@ -3401,29 +3303,17 @@ pub(crate) fn resolve_osa_fraction(
     }
     let (rarg, rtype) = resolve(scope, arg, Some(ScalarType::Float64), agg, params)?;
     match rtype {
-        ResolvedType::Null
-        | ResolvedType::Float(_)
-        | ResolvedType::Int(_)
-        | ResolvedType::Decimal => Ok((rarg, false)),
-        ResolvedType::Array(elem)
+        ResolvedType::Null => Ok((rarg, ResolvedType::Float(ScalarType::Float64))),
+        ResolvedType::Float(_) | ResolvedType::Int(_) | ResolvedType::Decimal => Ok((rarg, rtype)),
+        ResolvedType::Array(ref elem)
             if matches!(
-                *elem,
+                **elem,
                 ResolvedType::Float(_) | ResolvedType::Int(_) | ResolvedType::Decimal
             ) =>
         {
-            Ok((rarg, true))
+            Ok((rarg, rtype))
         }
         _ => Err(no_agg_overload(name)), // a non-numeric fraction matches no overload
-    }
-}
-
-/// `Array(t)` when `is_array`, else `t` — the result type of an ordered-set aggregate whose direct
-/// argument is an array vs. a scalar fraction (aggregates.md §18).
-pub(crate) fn array_if(t: ResolvedType, is_array: bool) -> ResolvedType {
-    if is_array {
-        ResolvedType::Array(Box::new(t))
-    } else {
-        t
     }
 }
 
@@ -3603,19 +3493,6 @@ impl FuncKind {
             FuncKind::Window => "window function",
             FuncKind::SetReturning => "set-returning function",
         }
-    }
-}
-
-/// Classify a `json[b]_object_agg[_unique]` name → (is-json, is-unique). `None` otherwise. These
-/// 2-argument aggregates are hand-resolved (the single-operand aggregate catalog can't express a
-/// key/value pair), like `jsonb_set` among the scalar functions. (json-sql-functions.md §4)
-pub(crate) fn object_agg_classify(name: &str) -> Option<(bool, bool)> {
-    match name {
-        "jsonb_object_agg" => Some((false, false)),
-        "json_object_agg" => Some((true, false)),
-        "jsonb_object_agg_unique" => Some((false, true)),
-        "json_object_agg_unique" => Some((true, true)),
-        _ => None,
     }
 }
 
@@ -3832,10 +3709,10 @@ fn resolve_window_spec(
             (AggPlan::Host, result)
         } else if star {
             // `SUM(*) OVER ()` is sum() with no argument, 42883.
-            if !reserved_of(scope).aggregate_has_star(&lname) {
+            let Some(bound) = reserved_of(scope).star_aggregate_plan(&lname) else {
                 return Err(no_zero_arg_function(&lname));
-            }
-            (AggPlan::CountStar, ResolvedType::Int(ScalarType::Int64))
+            };
+            bound
         } else if !reserved_of(scope).is_aggregate_name(&lname) {
             // A host aggregate's name alone (extensibility.md §4.2.3): recomputed from the frame's
             // start whenever it moves, as min/max are, unless it has a moving implementation.
@@ -3876,7 +3753,9 @@ fn resolve_window_spec(
                 }
                 (None, desc) => {
                     let desc = desc.expect("a built-in overload when no host aggregate");
-                    let (plan, result) = aggregate_plan(&lname, desc.result, &tys[0]);
+                    let (plan, result) = reserved_of(scope)
+                        .aggregate_kernel_at(desc, &tys[0])
+                        .bind(&tys[0]);
                     wargs.push(RExpr::Row(rargs));
                     (plan, result)
                 }
@@ -3926,7 +3805,7 @@ fn resolve_window_spec(
                     return Err(host_err.unwrap_or_else(|| no_agg_overload(&lname)));
                 };
                 check_polymorphic_agg_operand(desc, &t)?;
-                let (plan, result) = aggregate_plan(&lname, desc.result, &t);
+                let (plan, result) = reserved_of(scope).aggregate_kernel_at(desc, &t).bind(&t);
                 // MIN/MAX over a non-comparable type, as in the plain aggregate (layout-classes.md §13.3).
                 if matches!(plan, AggPlan::Min | AggPlan::Max) && !t.equatable() {
                     return Err(no_agg_overload(&lname));

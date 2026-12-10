@@ -4,11 +4,11 @@
 // (operators.ts), which registerBuiltins runs. Resolution reads a statement's registry
 // (HostFunctions.reservedTier), never a module table; the tier answers the reserved component's part
 // of each question, the host components' and the database's definitions answering theirs after it
-// (D1). Every operator row, every scalar function row no resolver hook types and every window row
-// names its engine kernels (kernels.toml builtin, §7 step 6c item 1 (a)–(c)), attached to the row on
-// first use and bound by name (engine_kernel.ts); the other rows' arms (the aggregates', §8 item 12,
-// and the hooked rows') are still chosen by their resolvers. Either way a registered row binds the
-// node or plan it bound before, and it is still registered by an internal call (§5 item 4).
+// (D1). Every operator row, every scalar function row no resolver hook types, every window row and
+// every aggregate row names its engine kernels (kernels.toml builtin, §7 step 6c item 1 (a)–(c)), as
+// does each hand-resolved aggregate, attached on first use and bound by name (engine_kernel.ts); the
+// hooked rows' arms are still chosen by their resolvers. Either way a registered row binds the node
+// or plan it bound before, and it is still registered by an internal call (§5 item 4).
 //
 // Like a built-in type's entry (§3.6 item 2), the tier is built once per process and the same tier is
 // registered into every builder, so building an environment does not grow with the catalog. It is
@@ -27,7 +27,12 @@ import {
   type WindowDesc,
 } from "./operators.ts";
 import { HOOK_NONE, type ResolverHookId, registerResolverHooks } from "./resolver_hooks.ts";
-import type { OperatorKernelIndex, RowKernel, WindowKernel } from "./engine_kernel.ts";
+import type {
+  AggregateKernel,
+  OperatorKernelIndex,
+  RowKernel,
+  WindowKernel,
+} from "./engine_kernel.ts";
 
 // ReservedName is what the reserved tier registers under one name. scalar: a kind = "function" row;
 // variadic: one of them VARIADIC; arrayFunc / rangeFunc: one of them has an anyarray / anyelement or
@@ -92,6 +97,13 @@ export class ReservedTier {
   // windowKernels holds the window kernels implementing each window row's call forms (kernels.toml
   // window = true; builtin-registration.md §7 step 6c item 1 (c)), attached with rowKernels.
   windowKernels: Map<WindowDesc, WindowKernel[]> | null = null;
+  // aggregateKernels holds the aggregate kernels implementing each aggregate row (kernels.toml
+  // aggregate = true; builtin-registration.md §7 step 6c item 1 (c), §8 item 12 (a)), and
+  // handAggregates each hand-resolved aggregate's (one with no [[aggregate]] row: the ordered-set and
+  // hypothetical-set aggregates, json[b]_object_agg[_unique]) by its name, in kernels.toml order;
+  // both attached with rowKernels.
+  aggregateKernels: Map<AggregateDesc, AggregateKernel[]> | null = null;
+  handAggregates: Map<string, AggregateKernel[]> | null = null;
 
   // functions indexes the kind = "function" rows by name, bySymbol every row with a symbol by it,
   // byName every row by name, byKind every row by kind; each list in registration order.

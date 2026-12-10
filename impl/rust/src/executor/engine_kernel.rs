@@ -849,6 +849,235 @@ impl WindowKernel {
     }
 }
 
+/// Each aggregate kernel (kernels.toml `aggregate = true`, the arms of the catalog's `[[aggregate]]`
+/// rows and the hand-resolved aggregates', builtin-registration.md §7 step 6c item 1 (c), §8 item 12
+/// (a)) bound to the accumulator plan the aggregation and window stages fold it by. A test checks
+/// that these, the window plans and the node binders together bind exactly the catalog's kernels.
+pub(crate) const AGGREGATE_KERNEL_PLANS: &[(&str, AggPlan)] = &[
+    ("star_count", AggPlan::CountStar),
+    ("any_count", AggPlan::Count),
+    ("int16_sum", AggPlan::SumInt),
+    ("int32_sum", AggPlan::SumInt),
+    ("int64_sum", AggPlan::SumDecimal),
+    ("decimal_sum", AggPlan::SumDecimal),
+    ("float32_sum", AggPlan::SumFloat(ScalarType::Float32)),
+    ("float64_sum", AggPlan::SumFloat(ScalarType::Float64)),
+    ("integer_avg", AggPlan::Avg),
+    ("decimal_avg", AggPlan::Avg),
+    ("float32_avg", AggPlan::AvgFloat(ScalarType::Float32)),
+    ("float64_avg", AggPlan::AvgFloat(ScalarType::Float64)),
+    ("any_min", AggPlan::Min),
+    ("any_max", AggPlan::Max),
+    ("boolean_bool_and", AggPlan::BoolAnd),
+    ("boolean_bool_or", AggPlan::BoolOr),
+    ("int16_bit_and", AggPlan::Bit(BitOp::And)),
+    ("int32_bit_and", AggPlan::Bit(BitOp::And)),
+    ("int64_bit_and", AggPlan::Bit(BitOp::And)),
+    ("int16_bit_or", AggPlan::Bit(BitOp::Or)),
+    ("int32_bit_or", AggPlan::Bit(BitOp::Or)),
+    ("int64_bit_or", AggPlan::Bit(BitOp::Or)),
+    ("int16_bit_xor", AggPlan::Bit(BitOp::Xor)),
+    ("int32_bit_xor", AggPlan::Bit(BitOp::Xor)),
+    ("int64_bit_xor", AggPlan::Bit(BitOp::Xor)),
+    ("text_string_agg", AggPlan::StringAgg),
+    ("bytea_string_agg", AggPlan::StringAgg),
+    ("integer_var_pop", moment(MomentStat::VarPop, false)),
+    ("decimal_var_pop", moment(MomentStat::VarPop, false)),
+    ("float_var_pop", moment(MomentStat::VarPop, true)),
+    ("integer_var_samp", moment(MomentStat::VarSamp, false)),
+    ("decimal_var_samp", moment(MomentStat::VarSamp, false)),
+    ("float_var_samp", moment(MomentStat::VarSamp, true)),
+    ("integer_stddev_pop", moment(MomentStat::StddevPop, false)),
+    ("decimal_stddev_pop", moment(MomentStat::StddevPop, false)),
+    ("float_stddev_pop", moment(MomentStat::StddevPop, true)),
+    ("integer_stddev_samp", moment(MomentStat::StddevSamp, false)),
+    ("decimal_stddev_samp", moment(MomentStat::StddevSamp, false)),
+    ("float_stddev_samp", moment(MomentStat::StddevSamp, true)),
+    ("numeric_covar_pop", pair(PairStat::CovarPop)),
+    ("numeric_covar_samp", pair(PairStat::CovarSamp)),
+    ("numeric_corr", pair(PairStat::Corr)),
+    ("numeric_regr_count", AggPlan::RegrCount),
+    ("numeric_regr_avgx", pair(PairStat::RegrAvgx)),
+    ("numeric_regr_avgy", pair(PairStat::RegrAvgy)),
+    ("numeric_regr_sxx", pair(PairStat::RegrSxx)),
+    ("numeric_regr_syy", pair(PairStat::RegrSyy)),
+    ("numeric_regr_sxy", pair(PairStat::RegrSxy)),
+    ("numeric_regr_slope", pair(PairStat::RegrSlope)),
+    ("numeric_regr_intercept", pair(PairStat::RegrIntercept)),
+    ("numeric_regr_r2", pair(PairStat::RegrR2)),
+    ("any_array_agg", AggPlan::ArrayAgg { nested: false }),
+    ("any_jsonb_agg", json_agg(false, false)),
+    ("any_json_agg", json_agg(true, false)),
+    ("any_jsonb_agg_strict", json_agg(false, true)),
+    ("any_json_agg_strict", json_agg(true, true)),
+    // The hand-resolved aggregates (no [[aggregate]] row).
+    ("any_mode", AggPlan::OrderedSetMode),
+    ("any_percentile_disc", AggPlan::OrderedSetDisc),
+    ("any_percentile_disc_multi", AggPlan::OrderedSetDisc),
+    ("numeric_percentile_cont", AggPlan::OrderedSetCont),
+    ("numeric_percentile_cont_multi", AggPlan::OrderedSetCont),
+    ("interval_percentile_cont", AggPlan::OrderedSetContInterval),
+    (
+        "interval_percentile_cont_multi",
+        AggPlan::OrderedSetContInterval,
+    ),
+    ("any_hypothetical_rank", AggPlan::HypoRank),
+    ("any_hypothetical_dense_rank", AggPlan::HypoDenseRank),
+    ("any_hypothetical_percent_rank", AggPlan::HypoPercentRank),
+    ("any_hypothetical_cume_dist", AggPlan::HypoCumeDist),
+    ("any_json_object_agg", object_agg(true, false)),
+    ("any_jsonb_object_agg", object_agg(false, false)),
+    ("any_json_object_agg_unique", object_agg(true, true)),
+    ("any_jsonb_object_agg_unique", object_agg(false, true)),
+];
+
+/// A one-argument statistical aggregate's plan: exact over integer/decimal, `float` over float.
+const fn moment(stat: MomentStat, float: bool) -> AggPlan {
+    AggPlan::Moment { stat, float }
+}
+
+/// A two-argument statistical aggregate's plan.
+const fn pair(stat: PairStat) -> AggPlan {
+    AggPlan::Pair { stat }
+}
+
+/// A JSON array aggregate's plan: the `json` (`compact`) or `jsonb` render, skipping a NULL input
+/// when `strict`.
+const fn json_agg(compact: bool, strict: bool) -> AggPlan {
+    AggPlan::JsonAgg { compact, strict }
+}
+
+/// A JSON object aggregate's plan: the `json` or `jsonb` render, `22030` on a duplicate key when
+/// `unique`.
+const fn object_agg(json: bool, unique: bool) -> AggPlan {
+    AggPlan::JsonObjectAgg { json, unique }
+}
+
+/// The accumulator plan of the aggregate kernel named `name`.
+pub(crate) fn aggregate_kernel_plan(name: &str) -> Option<AggPlan> {
+    AGGREGATE_KERNEL_PLANS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, p)| *p)
+}
+
+/// The aggregate kernel implementing an `[[aggregate]]` row, whole or at the exact argument type its
+/// builtin entry names, or one of a hand-resolved aggregate's kernels (kernels.toml builtin;
+/// builtin-registration.md §7 step 6c item 1 (c)): the accumulator plan it is folded by and, unless
+/// the kernel's result is polymorphic, the result type it fixes. Its state is the engine's (§8 item
+/// 12 (a)). Attached once, when the process-wide reserved tier is built.
+pub(crate) struct AggregateKernel {
+    pub(crate) kernel: &'static EngineKernelRow,
+    /// The exact argument types an `args` builtin entry names; `None` for a whole-row kernel (and a
+    /// hand-resolved aggregate's).
+    pub(crate) types: Option<Box<[ScalarType]>>,
+    pub(crate) plan: AggPlan,
+    /// The fixed result type; `None` when the result is polymorphic (the kernel's pseudo-type).
+    pub(crate) result: Option<ResolvedType>,
+    /// A hand-resolved aggregate's kernel's argument slots, which a call is matched against
+    /// ([`admits`](Self::admits)); empty on a row's kernel.
+    pub(crate) slots: Box<[KernelArgSlot]>,
+}
+
+/// An aggregate kernel's argument slot as a hand-resolved aggregate's call is matched against it: a
+/// pseudo-type (`poly`), or the built-in types it lists, each an array of the type when `array`.
+pub(crate) struct KernelArgSlot {
+    poly: &'static str,
+    types: Box<[ScalarType]>,
+    array: bool,
+}
+
+impl KernelArgSlot {
+    /// Kernel `kernel`'s argument slot `s` (kernels.toml: a pseudo-type, or types each a scalar id
+    /// or, all of them, an array of one, `"f64[]"`).
+    pub(crate) fn new(kernel: &str, s: &crate::kernels_gen::EngineKernelSlot) -> KernelArgSlot {
+        let mut array = false;
+        let types = s
+            .builtins
+            .iter()
+            .map(|b| {
+                let name = match b.strip_suffix("[]") {
+                    Some(elem) => {
+                        array = true;
+                        elem
+                    }
+                    None => b,
+                };
+                ScalarType::from_name(name)
+                    .unwrap_or_else(|| panic!("BUG: kernels.toml {kernel} names unknown type {b}"))
+            })
+            .collect();
+        KernelArgSlot {
+            poly: s.polymorphic,
+            types,
+            array,
+        }
+    }
+
+    /// Whether an argument of type `t` meets the slot: any type an `"any"` or anyelement slot, an
+    /// array an anyarray slot, and otherwise one of the listed types (or an array of one).
+    fn admits(&self, t: &ResolvedType) -> bool {
+        match self.poly {
+            "any" | "anyelement" => return true,
+            "anyarray" => return matches!(t, ResolvedType::Array(_)),
+            _ => {}
+        }
+        let t = match (self.array, t) {
+            (true, ResolvedType::Array(elem)) => &**elem,
+            (true, _) | (false, ResolvedType::Array(_)) => return false,
+            (false, t) => t,
+        };
+        let st = match t {
+            ResolvedType::Int(s) | ResolvedType::Float(s) => *s,
+            ResolvedType::Decimal => ScalarType::Decimal,
+            ResolvedType::Interval => ScalarType::Interval,
+            _ => return false,
+        };
+        self.types.contains(&st)
+    }
+}
+
+impl AggregateKernel {
+    /// Whether a hand-resolved aggregate's kernel takes a call of argument types `args` (an
+    /// ordered-set aggregate's direct arguments, then its aggregated ones): one per slot, or, for a
+    /// VARIADIC "any" hypothetical-set kernel, as many direct arguments as aggregated, at least one
+    /// each.
+    pub(crate) fn admits(&self, args: &[ResolvedType]) -> bool {
+        if self.kernel.variadic {
+            if args.is_empty() || !args.len().is_multiple_of(2) {
+                return false;
+            }
+            let half = args.len() / 2;
+            return args
+                .iter()
+                .enumerate()
+                .all(|(i, t)| self.slots[usize::from(i >= half)].admits(t));
+        }
+        args.len() == self.slots.len()
+            && std::iter::zip(&*self.slots, args).all(|(s, t)| s.admits(t))
+    }
+
+    /// The accumulator plan and result type of a call of the kernel whose (first) argument has type
+    /// `t`, as a registration naming the kernel would bind it: the engine's own accumulator, with no
+    /// callback. An anyelement result is `t`; an anyarray one (array_agg's) is the array of `t`, or
+    /// `t` itself over an array input, which the array form's accumulator stacks one dimension
+    /// deeper (PostgreSQL's `array_agg(anyarray)`, arrays being dimension-agnostic, array.md).
+    pub(crate) fn bind(&self, t: &ResolvedType) -> (AggPlan, ResolvedType) {
+        if let Some(r) = &self.result {
+            return (self.plan, r.clone());
+        }
+        if self.kernel.result.polymorphic != "anyarray" {
+            return (self.plan, t.clone());
+        }
+        match (self.plan, t) {
+            (AggPlan::ArrayAgg { .. }, ResolvedType::Array(_)) => {
+                (AggPlan::ArrayAgg { nested: true }, t.clone())
+            }
+            _ => (self.plan, ResolvedType::Array(Box::new(t.clone()))),
+        }
+    }
+}
+
 /// Bind a call of host function `id`, which names an engine kernel, to the built-in node that runs
 /// the kernel ([`host_call_node`]'s form for such a function). Its own never-inlined frame: a host
 /// call node is built on the recursive path of an operator chain (spec/design/cost.md §7.1).
@@ -1048,7 +1277,8 @@ mod tests {
     use super::*;
 
     // The hand-written binders bind exactly the kernels the shared catalog lists: the listed ones
-    // and the operator rows' by name, and a window kernel by its window plan, all disjoint.
+    // and the operator rows' by name, a window kernel by its window plan and an aggregate kernel by
+    // its accumulator plan, all disjoint.
     #[test]
     fn engine_kernel_binders_match_catalog() {
         let mut catalog: Vec<&str> = crate::kernels_gen::ENGINE_KERNEL_ROWS
@@ -1058,11 +1288,16 @@ mod tests {
         for k in crate::kernels_gen::ENGINE_KERNEL_ROWS {
             let node = kernel_binder(k.name).is_some();
             let window = window_kernel_plan(k.name).is_some();
+            let agg = aggregate_kernel_plan(k.name).is_some();
             assert!(
-                node != window && window == k.window,
-                "kernel {}: node binder {node}, window plan {window}, window kernel {}",
+                [node, window, agg].iter().filter(|b| **b).count() == 1
+                    && window == k.window
+                    && agg == k.aggregate,
+                "kernel {}: node binder {node}, window plan {window}, accumulator plan {agg}, \
+                 window kernel {}, aggregate kernel {}",
                 k.name,
-                k.window
+                k.window,
+                k.aggregate
             );
         }
         let mut bound: Vec<&str> = ENGINE_KERNEL_BINDERS.iter().map(|(n, _)| *n).collect();
@@ -1079,6 +1314,7 @@ mod tests {
                 .filter(|n| operator_row_binder(n).is_some()),
         );
         bound.extend(WINDOW_KERNEL_PLANS.iter().map(|(n, _)| *n));
+        bound.extend(AGGREGATE_KERNEL_PLANS.iter().map(|(n, _)| *n));
         catalog.sort_unstable();
         bound.sort_unstable();
         assert_eq!(bound, catalog);

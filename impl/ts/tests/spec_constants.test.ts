@@ -20,7 +20,12 @@ import {
 } from "../src/types.ts";
 import { MAX_INT_DIGITS, MAX_PRECISION, MAX_SCALE } from "../src/decimal.ts";
 import { builtinTier } from "../src/reserved_tier.ts";
-import { ENGINE_KERNEL_BINDERS, rowKernelAt } from "../src/engine_kernel.ts";
+import {
+  AGGREGATE_KERNEL_PLANS,
+  aggregateKernelAt,
+  ENGINE_KERNEL_BINDERS,
+  rowKernelAt,
+} from "../src/engine_kernel.ts";
 import type { ResolvedType } from "../src/executor.ts";
 import { familyMembers } from "../src/host_signature.ts";
 import { HOOK_NONE } from "../src/resolver_hooks.ts";
@@ -308,8 +313,8 @@ test("cost schedule matches spec/cost/schedule.toml", () => {
 });
 
 test("function registry covers the catalog (extensibility.md §5)", () => {
-  // Resolution is data-driven over the generated tables, but the result-code interpreters in the
-  // executor (scalarResultType / aggregatePlan) stay hand-written. A catalog row with a result
+  // Resolution is data-driven over the generated tables, but the result-code interpreter in the
+  // executor (scalarResultType) and the kernel bindings stay hand-written. A catalog row with a result
   // code no interpreter handles must fail here, not silently at some query's resolve. (The eval
   // kernel is reached by the function name / the plan; the cross-core Rust + Go cross-check tests
   // additionally pin their per-core kernel-id maps.)
@@ -373,7 +378,7 @@ test("function registry covers the catalog (extensibility.md §5)", () => {
     "decimal",
     "sum_widen",
     "same_as_input",
-    // json[b]_agg / json[b]_agg_strict (B4) — aggregatePlan maps (surface, "jsonb"|"json") → jsonAgg.
+    // json[b]_agg / json[b]_agg_strict (B4) — their aggregate kernels' plan is jsonAgg.
     "jsonb",
     "json",
     // bool_and (aggregates.md §23).
@@ -391,6 +396,29 @@ test("function registry covers the catalog (extensibility.md §5)", () => {
       AGG_RESULT_CODES.has(a.result),
       `aggregate ${a.name} has unhandled result code ${a.result}`,
     );
+    // Every argument type of the row binds an aggregate kernel (kernels.toml builtin,
+    // builtin-registration.md §7 step 6c item 1 (c)): aggregateKernelAt throws when none does.
+    const first = a.argFamilies[0];
+    const probes: ResolvedType[] =
+      first === undefined
+        ? [{ kind: "null" }]
+        : first === "any"
+          ? [{ kind: "text" }]
+          : first === "numeric"
+            ? [
+                ...familyMembers("integer"),
+                ...familyMembers("decimal"),
+                ...familyMembers("float"),
+              ].map(resolvedTypeOf)
+            : familyMembers(first).map(resolvedTypeOf);
+    assert.ok(probes.length > 0, `aggregate ${a.name}: no probe type for family ${first}`);
+    for (const t of probes) {
+      const ak = aggregateKernelAt(builtinTier(), a, t);
+      assert.ok(
+        AGGREGATE_KERNEL_PLANS.has(ak.kernel.name),
+        `aggregate ${a.name} at ${JSON.stringify(t)}: kernel ${ak.kernel.name} has no accumulator plan`,
+      );
+    }
   }
 });
 

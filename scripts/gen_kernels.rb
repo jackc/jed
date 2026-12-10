@@ -464,16 +464,13 @@ def rust_file
         pub frame_sensitive: bool,
         /// An aggregate kernel (kernels.toml `aggregate`): the whole aggregate over a state the
         /// engine keeps; binding it gives the accumulator.
-        #[allow(dead_code)] // read once the core binds aggregate kernels (6c item 1 (c))
         pub aggregate: bool,
         /// An ordered-set aggregate kernel's direct-argument count (its first slots; -1 for any
         /// other kernel), a hypothetical-set one, and its direct and aggregated slots each repeated
         /// (VARIADIC "any").
-        #[allow(dead_code)] // read once the core binds the hand-resolved aggregates by kernel
         pub direct_args: i32,
-        #[allow(dead_code)] // read once the core binds the hand-resolved aggregates by kernel
+        #[allow(dead_code)] // a hypothetical-set call is told by its WITHIN GROUP syntax
         pub hypothetical: bool,
-        #[allow(dead_code)] // read once the core binds the hand-resolved aggregates by kernel
         pub variadic: bool,
         /// The catalog rows the kernel implements, in kernels.toml order.
         pub builtin: &'static [EngineKernelBuiltin],
