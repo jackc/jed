@@ -1142,6 +1142,8 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "host.kernel_context",
   // Host functions naming engine kernels (builtin-registration.md §3.2 item 5, D3).
   "host.engine_kernels",
+  // Host types naming engine type codecs (builtin-registration.md §3.6 item 1).
+  "host.type_codecs",
   // Host functions with family, polymorphic and container signatures (builtin-registration.md §3.1
   // items 1–2, extensibility.md §4.2.6).
   "host.generic_signatures",
@@ -1303,6 +1305,9 @@ export type { KernelField, KernelSlot, KernelSpec } from "./kernel_registry.ts";
 // (HostFunctionSpec.engineKernel) instead of supplying a callback.
 export { engineKernels } from "./engine_kernel.ts";
 export type { EngineKernelInfo, EngineKernelSlot } from "./engine_kernel.ts";
+// Type codecs (builtin-registration.md §3.6 item 1, host-types.md §2): the named codecs a host type
+// may take its input and output from (HostCodecTypeSpec.codec).
+export { engineCodecs } from "./engine_codec.ts";
 // The host kernel call context (extensibility.md §4.2.4): every kernel's first parameter.
 export type { HostContext } from "./host_context.ts";
 // Typed kernels and prepare hooks (extensibility.md §4.2.8): a call's resolved types as a kernel reads
@@ -1348,6 +1353,7 @@ export type {
   HostGistOpclassSpec,
   HostGistOperatorSpec,
   HostBytesTypeSpec,
+  HostCodecTypeSpec,
   HostIntInput,
   HostIntOutput,
   HostIntTypeSpec,

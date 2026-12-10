@@ -1,0 +1,467 @@
+// Type codecs (spec/functions/kernels.toml [[codec]]; spec/design/builtin-registration.md §3.6
+// item 1; mirrors impl/go/engine_codec.go): the named engine kernels that supply a scalar type's text
+// input and output and, for a type that takes one, its type modifier's packing. Every built-in scalar
+// type names its codec when registerBuiltins registers it through the host-type path; a host type
+// may name one whose row says `host` (HostCodecTypeSpec). The rows (name, type, class, typmod,
+// session input, host flag) are generated (kernels_gen.ts); the binding of a name to its code is this
+// file, hand-written (CLAUDE.md §5), and the engine_codec unit test checks that every row has a
+// binder.
+//
+// Several inputs and outputs are owned by modules that import host_type.ts (directly or through an
+// import cycle), so they are installed here as hooks by their owners (kernels.ts, value.ts,
+// timezone.ts) and read only when a codec runs.
+
+import { engineError } from "./errors.ts";
+import { INTERVAL_QUALIFIERS } from "./datetime_units_gen.ts";
+import { ENGINE_CODEC_ROWS, type EngineCodecRow } from "./kernels_gen.ts";
+import type { ScalarType } from "./types.ts";
+import { parseUuid, renderUuid } from "./uuid.ts";
+import { decodeByteaLiteral, renderByteaHex } from "./bytea.ts";
+import { parseDate, renderDate } from "./date.ts";
+import { parseTime, renderTime } from "./time.ts";
+import {
+  MAX_TIMESTAMP_PRECISION,
+  parseTimestamp,
+  renderTimestamp,
+  renderTimestamptz,
+} from "./timestamp.ts";
+import type {
+  HostBoolIO,
+  HostIntInput,
+  HostIntOutput,
+  HostTypeInput,
+  HostTypeOutput,
+  PreloadedTypmod,
+  WidthOfTypmod,
+} from "./host_type.ts";
+import type { Decimal } from "./decimal.ts";
+import type { Interval } from "./interval.ts";
+import type { Typmod } from "./resolve.ts";
+import type { JsonNode } from "./json.ts";
+
+// ---- hooks: the inputs and outputs owned by modules that import host_type.ts ------------------
+
+// intInputHook is the integers' text input, parseIntLiteral (set by kernels.ts, which owns it).
+let intInputHook: ((text: string, ty: ScalarType) => bigint) | null = null;
+
+export function setIntInputHook(f: (text: string, ty: ScalarType) => bigint): void {
+  intInputHook = f;
+}
+
+// timestamptzInputHook is timestamptz_in in UTC, parseTimestamptz with an offset-less input read at
+// +00 (set by timezone.ts, which owns it).
+let timestamptzInputHook: ((text: string) => bigint) | null = null;
+
+export function setTimestamptzInputHook(f: (text: string) => bigint): void {
+  timestamptzInputHook = f;
+}
+
+// boolInputHook is boolean's text input, parseBoolLiteral (set by kernels.ts, which owns it).
+let boolInputHook: ((text: string) => boolean) | null = null;
+
+export function setBoolInputHook(f: (text: string) => boolean): void {
+  boolInputHook = f;
+}
+
+// floatInputHook is the floats' text input, parseFloatLiteral (set by kernels.ts, which owns it);
+// floatOutputHook is their output, renderFloatPg (set by value.ts, likewise).
+let floatInputHook: ((text: string, ty: ScalarType) => number) | null = null;
+let floatOutputHook: ((v: number, is32: boolean) => string) | null = null;
+
+export function setFloatInputHook(f: (text: string, ty: ScalarType) => number): void {
+  floatInputHook = f;
+}
+
+export function setFloatOutputHook(f: (v: number, is32: boolean) => string): void {
+  floatOutputHook = f;
+}
+
+// stringInputHook is the string types' text check, checkTextEncoding (set by kernels.ts, which
+// imports lexer.ts, its owner).
+let stringInputHook: ((text: string) => void) | null = null;
+
+export function setStringInputHook(f: (text: string) => void): void {
+  stringInputHook = f;
+}
+
+// decimalInputHook is numeric_in with no typmod, parseDecimalLiteral plus the unconstrained value caps
+// (Decimal.checkCap), and intervalInputHook and intervalOutputHook are interval_in with no typmod and
+// interval_out, parseInterval and renderInterval (set by kernels.ts, which imports their owners;
+// importing interval.ts here would evaluate timezone.ts, which sets a hook here, too early).
+let decimalInputHook: ((text: string) => Decimal) | null = null;
+let intervalInputHook: ((text: string) => Interval) | null = null;
+let intervalOutputHook: ((v: Interval) => string) | null = null;
+
+export function setDecimalIntervalHooks(
+  decimalInput: (text: string) => Decimal,
+  intervalInput: (text: string) => Interval,
+  intervalOutput: (v: Interval) => string,
+): void {
+  decimalInputHook = decimalInput;
+  intervalInputHook = intervalInput;
+  intervalOutputHook = intervalOutput;
+}
+
+// jsonInputHook, jsonbInputHook, jsonbOutputHook and jsonpathInputHook are json_in (validateJson: the
+// well-formedness check, the text kept verbatim), jsonb_in and jsonb_out (jsonbIn, jsonbOut) and
+// jsonpath_in (the jsonpath compiler under the ASCII casing table, as the type-level input reads no
+// environment, and its canonical render), set by kernels.ts, which imports their owners (jsonpath.ts
+// imports kernels.ts, so importing it here would close an import cycle).
+let jsonInputHook: ((text: string) => void) | null = null;
+let jsonbInputHook: ((text: string) => JsonNode) | null = null;
+let jsonbOutputHook: ((v: JsonNode) => string) | null = null;
+let jsonpathInputHook: ((text: string) => string) | null = null;
+
+export function setJsonHooks(
+  jsonInput: (text: string) => void,
+  jsonbInput: (text: string) => JsonNode,
+  jsonbOutput: (v: JsonNode) => string,
+  jsonpathInput: (text: string) => string,
+): void {
+  jsonInputHook = jsonInput;
+  jsonbInputHook = jsonbInput;
+  jsonbOutputHook = jsonbOutput;
+  jsonpathInputHook = jsonpathInput;
+}
+
+// ---- the inline value forms -------------------------------------------------------------------
+
+// The input and output of the built-in types whose values are not host values (layout-classes.md
+// §13.7): no host type takes them (the classes are not a host's to claim yet, or the codec has a
+// typmod or a session input), so they have no API type. An f32's value is carried as the number of
+// its binary32 value.
+export type PreloadedFloatIO = { input: (text: string) => number; output: (v: number) => string };
+export type PreloadedStringIO = { input: (text: string) => string; output: (v: string) => string };
+export type PreloadedDecimalIO = {
+  input: (text: string) => Decimal;
+  output: (v: Decimal) => string;
+};
+export type PreloadedIntervalIO = {
+  input: (text: string) => Interval;
+  output: (v: Interval) => string;
+};
+export type PreloadedJsonbIO = {
+  input: (text: string) => JsonNode;
+  output: (v: JsonNode) => string;
+};
+
+// ---- typmod packings (format.md *Type reference*; layout-classes.md §13.8 item 5) -------------
+
+// MAX_LENGTH_TYPMOD is varchar(n)'s and char(n)'s largest n (types.md §15).
+const MAX_LENGTH_TYPMOD = 10485760;
+
+// LENGTH_TYPMOD is text's, varchar's and bpchar's packing: the length n.
+const LENGTH_TYPMOD: PreloadedTypmod = {
+  pack: (tm) => tm.varcharLen ?? -1,
+  unpack: (v) =>
+    v < 1 || v > MAX_LENGTH_TYPMOD ? null : { decimal: null, varcharLen: v, temporal: null },
+};
+
+// DECIMAL_TYPMOD is decimal's packing: p << 16 | (s & 0xFFFF), s as an i16.
+const DECIMAL_TYPMOD: PreloadedTypmod = {
+  pack: (tm) =>
+    tm.decimal === null ? -1 : (tm.decimal.precision << 16) | (tm.decimal.scale & 0xffff) | 0,
+  unpack: (v) => {
+    const p = v >>> 16;
+    const raw = v & 0xffff;
+    const s = raw >= 0x8000 ? raw - 0x10000 : raw;
+    if (v < 0 || p < 1 || p > 1000 || s < -1000 || s > 1000) return null;
+    return { decimal: { precision: p, scale: s }, varcharLen: null, temporal: null };
+  },
+};
+
+// PRECISION_TYPMOD is timestamp's, timestamptz's and time's packing: the fractional-second precision.
+const PRECISION_TYPMOD: PreloadedTypmod = {
+  pack: (tm) => tm.temporal?.precision ?? -1,
+  unpack: (v) =>
+    v < 0 || v > MAX_TIMESTAMP_PRECISION
+      ? null
+      : { decimal: null, varcharLen: null, temporal: { fields: 0, precision: v } },
+};
+
+// INTERVAL_NO_PRECISION is the low half of interval's typmod when it has no precision.
+const INTERVAL_NO_PRECISION = 0xffff;
+
+// INTERVAL_TYPMOD is interval's packing: fields << 16 | precision, the fields its datetime_units.toml
+// qualifier code (0 for none) and 0xFFFF for no precision; neither is −1.
+const INTERVAL_TYPMOD: PreloadedTypmod = {
+  pack: (tm) => {
+    const t = tm.temporal;
+    if (t === null) return -1;
+    const prec = t.precision ?? INTERVAL_NO_PRECISION;
+    if (t.fields === 0 && prec === INTERVAL_NO_PRECISION) return -1;
+    return (t.fields << 16) | prec | 0;
+  },
+  unpack: (v) => {
+    if (v < 0) return null;
+    const fields = v >>> 16;
+    const prec = v & 0xffff;
+    if (fields > 0xff) return null;
+    if (prec !== INTERVAL_NO_PRECISION && prec > MAX_TIMESTAMP_PRECISION) return null;
+    if (fields === 0 && prec === INTERVAL_NO_PRECISION) return null;
+    if (fields !== 0) {
+      const q = INTERVAL_QUALIFIERS.find((x) => x.code === fields);
+      if (q === undefined || (prec !== INTERVAL_NO_PRECISION && q.least !== "second")) return null;
+    }
+    return {
+      decimal: null,
+      varcharLen: null,
+      temporal: { fields, precision: prec === INTERVAL_NO_PRECISION ? null : prec },
+    };
+  },
+};
+
+// decimalWidthOfTypmod is decimal's rule from typmod to stored width (layout-classes.md §13.7 7h
+// item 2; decimal.md §6a), its codec's: a numeric(p,s) table column takes a 2-byte slot for p <= 4,
+// 4 for p <= 9, 8 for p <= 18 and 16 for p <= 38 (format.md "Fixed-width column slot"; v61 for 16);
+// a wider precision or an unconstrained numeric keeps the variable-width codec (0). The class is
+// decimal at every width (§14 item 10).
+function decimalWidthOfTypmod(tm: Typmod): 0 | 2 | 4 | 8 | 16 {
+  if (tm.decimal === null) return 0;
+  const p = tm.decimal.precision;
+  if (p < 1 || p > 38) return 0;
+  return p <= 4 ? 2 : p <= 9 ? 4 : p <= 18 ? 8 : 16;
+}
+
+// ---- the codecs -------------------------------------------------------------------------------
+
+// EngineCodec is a codec's bound code: the input and output of every value form it serves.
+export interface EngineCodec {
+  readonly row: EngineCodecRow;
+  // The host forms — a body (varbytes, bytes(n)), an integer or a boolean: what a host type naming
+  // the codec takes, and what a body-held built-in (uuid, bytea) runs on.
+  input: HostTypeInput | null;
+  output: HostTypeOutput | null;
+  intInput: HostIntInput | null;
+  intOutput: HostIntOutput | null;
+  boolIO: HostBoolIO | null;
+  // The inline forms of the built-in types whose values are not host values.
+  floatIO: PreloadedFloatIO | null;
+  stringIO: PreloadedStringIO | null;
+  jsonbIO: PreloadedJsonbIO | null;
+  decimalIO: PreloadedDecimalIO | null;
+  intervalIO: PreloadedIntervalIO | null;
+  // widthOfTypmod is the codec's rule from a typmod to a table column's slot width (decimal's,
+  // layout-classes.md §14 item 11); null for every other codec.
+  widthOfTypmod: WidthOfTypmod | null;
+  // typmod is the codec's typmod packing into a type reference's i32 and back (format.md *Type
+  // reference*, the row's typmod); null for a codec with none.
+  typmod: PreloadedTypmod | null;
+}
+
+// ENGINE_CODECS is every bound codec, indexed like ENGINE_CODEC_ROWS.
+export const ENGINE_CODECS: readonly EngineCodec[] = ENGINE_CODEC_ROWS.map(bindEngineCodec);
+
+// engineCodecNamed is the codec named name, or null.
+export function engineCodecNamed(name: string): EngineCodec | null {
+  for (const c of ENGINE_CODECS) if (c.row.name === name) return c;
+  return null;
+}
+
+// engineCodecs lists the names of the type codecs a host type may name (HostCodecTypeSpec.codec), in
+// catalog order (spec/functions/kernels.toml [[codec]] with host = true). The result is a fresh copy.
+export function engineCodecs(): string[] {
+  const out: string[] = [];
+  for (const c of ENGINE_CODECS) if (c.row.host) out.push(c.row.name);
+  return out;
+}
+
+// codecBound reports a codec with code for its class's value form.
+export function codecBound(c: EngineCodec): boolean {
+  return (
+    c.input !== null ||
+    c.intInput !== null ||
+    c.boolIO !== null ||
+    c.floatIO !== null ||
+    c.stringIO !== null ||
+    c.jsonbIO !== null ||
+    c.decimalIO !== null ||
+    c.intervalIO !== null
+  );
+}
+
+// bindEngineCodec binds a codec row to its code from its name, and its typmod packing from the row's
+// typmod. The inputs and outputs are PostgreSQL's typinput and typoutput as each type's design doc
+// states them, with their error texts. A row with no binder is left with only its row (the unit test
+// fails on it).
+function bindEngineCodec(row: EngineCodecRow): EngineCodec {
+  const c: EngineCodec = {
+    row,
+    input: null,
+    output: null,
+    intInput: null,
+    intOutput: null,
+    boolIO: null,
+    floatIO: null,
+    stringIO: null,
+    jsonbIO: null,
+    decimalIO: null,
+    intervalIO: null,
+    widthOfTypmod: null,
+    typmod: null,
+  };
+  switch (row.typmod) {
+    case "length":
+      c.typmod = LENGTH_TYPMOD;
+      break;
+    case "decimal":
+      c.typmod = DECIMAL_TYPMOD;
+      c.widthOfTypmod = decimalWidthOfTypmod;
+      break;
+    case "precision":
+      c.typmod = PRECISION_TYPMOD;
+      break;
+    case "interval":
+      c.typmod = INTERVAL_TYPMOD;
+      break;
+  }
+  switch (row.name) {
+    case "int16_io":
+      bindIntCodec(c, "i16");
+      break;
+    case "int32_io":
+      bindIntCodec(c, "i32");
+      break;
+    case "int64_io":
+      bindIntCodec(c, "i64");
+      break;
+    case "bool_io":
+      // boolin (parseBoolLiteral: PostgreSQL's literal forms, 22P02) and boolout (`t` and `f`).
+      c.boolIO = {
+        input: (text: string): boolean => boolInputHook!(text),
+        output: (v: boolean): string => (v ? "t" : "f"),
+      };
+      break;
+    case "text_io":
+    case "bpchar_io":
+      // textin / bpcharin: valid UTF-8 without NUL (22021), the text kept as written. bpchar's
+      // padding is its length typmod's, applied where a use declares one (bpchar.md §3).
+      c.stringIO = {
+        input: (text: string): string => {
+          stringInputHook!(text);
+          return text;
+        },
+        output: (v: string): string => v,
+      };
+      break;
+    case "decimal_io":
+      // numeric_in with the value caps of an unconstrained numeric (decimal.md §6); numeric_out.
+      c.decimalIO = {
+        input: (text: string): Decimal => decimalInputHook!(text),
+        output: (v: Decimal): string => v.render(),
+      };
+      break;
+    case "bytea_io":
+      // byteain / byteaout (types.md §13).
+      c.input = decodeByteaLiteral;
+      c.output = renderByteaHex;
+      break;
+    case "uuid_io":
+      // uuid_in (its own 22P02 text) and uuid_out (types.md §14).
+      c.input = (text: string): Uint8Array => {
+        const r = parseUuid(text);
+        if ("error" in r) {
+          throw engineError(
+            "invalid_text_representation",
+            "invalid input syntax for type uuid: " + r.error,
+          );
+        }
+        return r.bytes;
+      };
+      c.output = renderUuid;
+      break;
+    case "timestamp_io":
+      c.intInput = parseTimestamp;
+      c.intOutput = renderTimestamp;
+      break;
+    case "timestamptz_io":
+      // timestamptz_in / timestamptz_out at the type level read no environment, so they take the
+      // instant in UTC (renderTimestamptz's canonical +00); a cast or a literal reads the session
+      // zone (the row's session_input, timestamp.md §3).
+      c.intInput = (text: string): bigint => timestamptzInputHook!(text);
+      c.intOutput = renderTimestamptz;
+      break;
+    case "interval_io":
+      // interval_in (interval.md §3's PostgreSQL subset) and interval_out (IntervalStyle postgres).
+      c.intervalIO = {
+        input: (text: string): Interval => intervalInputHook!(text),
+        output: (v: Interval): string => intervalOutputHook!(v),
+      };
+      break;
+    case "float32_io":
+      bindFloatCodec(c, "f32");
+      break;
+    case "float64_io":
+      bindFloatCodec(c, "f64");
+      break;
+    case "date_io":
+      c.intInput = parseDate;
+      c.intOutput = renderDate;
+      break;
+    case "time_io":
+      c.intInput = parseTime;
+      c.intOutput = renderTime;
+      break;
+    case "json_io":
+      // json_in keeps the text verbatim once it is well formed (json.md §4).
+      c.stringIO = {
+        input: (text: string): string => {
+          jsonInputHook!(text);
+          return text;
+        },
+        output: (v: string): string => v,
+      };
+      break;
+    case "jsonb_io":
+      c.jsonbIO = {
+        input: (text: string): JsonNode => jsonbInputHook!(text),
+        output: (v: JsonNode): string => jsonbOutputHook!(v),
+      };
+      break;
+    case "jsonpath_io":
+      // jsonpath_in compiles under the ASCII casing table and keeps the canonical render
+      // (jsonpath.md §2.3).
+      c.stringIO = {
+        input: (text: string): string => jsonpathInputHook!(text),
+        output: (v: string): string => v,
+      };
+      break;
+  }
+  return c;
+}
+
+// bindIntCodec binds an integer's int2in/int4in/int8in (parseIntLiteral: types.md §5's 22P02 and
+// 22003) and its decimal-digit output.
+function bindIntCodec(c: EngineCodec, s: ScalarType): void {
+  c.intInput = (text: string): bigint => intInputHook!(text, s);
+  c.intOutput = (v: bigint): string => v.toString();
+}
+
+// bindFloatCodec binds float4in/float8in (parseFloatLiteral: float.md §4) and float4out/float8out
+// (renderFloatPg: the shortest round trip, float.md §9).
+function bindFloatCodec(c: EngineCodec, s: "f32" | "f64"): void {
+  c.floatIO = {
+    input: (text: string): number => floatInputHook!(text, s),
+    output: (v: number): string => floatOutputHook!(v, s === "f32"),
+  };
+}
+
+// hostCodecError is a host type's registration error for naming codec: 42883 for an unknown one,
+// 0A000 for one the catalog does not offer a host type (its class not yet a host's to claim, a typmod
+// or a session input: kernels.toml's host flag); null when the codec is offered.
+export function hostCodecError(typeName: string, codec: string): Error | null {
+  const c = engineCodecNamed(codec);
+  if (c === null) {
+    return engineError(
+      "undefined_function",
+      `host type ${typeName}: type codec ${JSON.stringify(codec)} does not exist`,
+    );
+  }
+  if (!c.row.host) {
+    return engineError(
+      "feature_not_supported",
+      `host type ${typeName}: type codec ${codec} is not offered to a host type`,
+    );
+  }
+  return null;
+}

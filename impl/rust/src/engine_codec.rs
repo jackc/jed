@@ -1,0 +1,285 @@
+//! Type codecs (spec/functions/kernels.toml `[[codec]]`; spec/design/builtin-registration.md §3.6
+//! item 1): the named engine kernels that supply a scalar type's text input and output and, for a
+//! type that takes one, its type modifier's packing. Every built-in scalar type names its codec when
+//! `register_builtins` registers it through `register_type`; a host type may name one whose row
+//! says `host` ([`HostType::new_codec`](crate::HostType::new_codec)). The rows (name, type, class,
+//! typmod, session input, host flag) are generated (kernels_gen.rs); the binding of a name to its
+//! code is this file, hand-written (CLAUDE.md §5), and a unit test checks that every row has a
+//! binder.
+
+use std::sync::{Arc, OnceLock};
+
+use crate::decimal::Decimal;
+use crate::error::{EngineError, Result};
+use crate::format::type_directory::{
+    DECIMAL_TYPMOD, INTERVAL_TYPMOD, LENGTH_TYPMOD, PRECISION_TYPMOD, TypmodPacking,
+};
+use crate::host_type::{
+    DecimalInput, DecimalOutput, FloatInput, FloatOutput, HostBoolInput, HostBoolOutput,
+    HostIntInput, HostIntOutput, HostTypeInput, HostTypeOutput, IntervalInput, IntervalOutput,
+    JsonbInput, JsonbOutput, StringInput, StringOutput, WidthOfTypmod,
+};
+use crate::kernels_gen::{ENGINE_CODEC_ROWS, EngineCodecRow};
+use crate::sqlstate::SqlState;
+use crate::types::ScalarType;
+
+/// A codec's bound code: the input and output of every value form it serves.
+pub(crate) struct EngineCodec {
+    pub(crate) row: &'static EngineCodecRow,
+    // The host forms — a body (varbytes, bytes(n)), an integer or a boolean: what a host type naming
+    // the codec takes, and what a body-held built-in (uuid, bytea) runs on.
+    pub(crate) input: Option<HostTypeInput>,
+    pub(crate) output: Option<HostTypeOutput>,
+    pub(crate) int_input: Option<HostIntInput>,
+    pub(crate) int_output: Option<HostIntOutput>,
+    pub(crate) bool_input: Option<HostBoolInput>,
+    pub(crate) bool_output: Option<HostBoolOutput>,
+    // The inline forms of the built-in types whose values are not host values (layout-classes.md
+    // §13.7): no host type takes them (the classes are not a host's to claim yet, or the codec has a
+    // typmod or a session input).
+    pub(crate) float_input: Option<FloatInput>,
+    pub(crate) float_output: Option<FloatOutput>,
+    pub(crate) string_input: Option<StringInput>,
+    pub(crate) string_output: Option<StringOutput>,
+    pub(crate) jsonb_input: Option<JsonbInput>,
+    pub(crate) jsonb_output: Option<JsonbOutput>,
+    pub(crate) decimal_input: Option<DecimalInput>,
+    pub(crate) decimal_output: Option<DecimalOutput>,
+    pub(crate) interval_input: Option<IntervalInput>,
+    pub(crate) interval_output: Option<IntervalOutput>,
+    /// The codec's rule from a typmod to a table column's slot width (decimal's, layout-classes.md
+    /// §14 item 11); `None` for every other codec.
+    pub(crate) width_of_typmod: Option<WidthOfTypmod>,
+    /// The codec's typmod packing into a type reference's `i32` and back (format.md *Type
+    /// reference*, the row's typmod); `None` for a codec with none.
+    pub(crate) packing: Option<TypmodPacking>,
+}
+
+impl EngineCodec {
+    /// Whether the codec has code for its class's value form.
+    pub(crate) fn bound(&self) -> bool {
+        self.input.is_some()
+            || self.int_input.is_some()
+            || self.bool_input.is_some()
+            || self.float_input.is_some()
+            || self.string_input.is_some()
+            || self.jsonb_input.is_some()
+            || self.decimal_input.is_some()
+            || self.interval_input.is_some()
+    }
+}
+
+/// Every bound codec, indexed like [`ENGINE_CODEC_ROWS`].
+pub(crate) fn bound_codecs() -> &'static [EngineCodec] {
+    static CODECS: OnceLock<Vec<EngineCodec>> = OnceLock::new();
+    CODECS.get_or_init(|| ENGINE_CODEC_ROWS.iter().map(bind_codec).collect())
+}
+
+/// The codec named `name`, if any.
+pub(crate) fn engine_codec_named(name: &str) -> Option<&'static EngineCodec> {
+    bound_codecs().iter().find(|c| c.row.name == name)
+}
+
+/// The names of the type codecs a host type may name
+/// ([`HostType::new_codec`](crate::HostType::new_codec)), in catalog order
+/// (spec/functions/kernels.toml `[[codec]]` with `host = true`). The names are jed's public API.
+pub fn engine_codecs() -> Vec<String> {
+    ENGINE_CODEC_ROWS
+        .iter()
+        .filter(|r| r.host)
+        .map(|r| r.name.to_string())
+        .collect()
+}
+
+/// A host type's registration error for naming `codec`: `42883` for an unknown one, `0A000` for one
+/// the catalog does not offer a host type (its class not yet a host's to claim, a typmod or a
+/// session input: kernels.toml's `host` flag).
+pub(crate) fn host_codec_error(type_name: &str, codec: &str) -> Result<()> {
+    match engine_codec_named(codec) {
+        None => Err(EngineError::new(
+            SqlState::UndefinedFunction,
+            format!("host type {type_name}: type codec \"{codec}\" does not exist"),
+        )),
+        Some(c) if !c.row.host => Err(EngineError::new(
+            SqlState::FeatureNotSupported,
+            format!("host type {type_name}: type codec {codec} is not offered to a host type"),
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Bind one codec row to its code by name, with its typmod packing from the row's typmod.
+fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
+    let mut c = EngineCodec {
+        row,
+        input: None,
+        output: None,
+        int_input: None,
+        int_output: None,
+        bool_input: None,
+        bool_output: None,
+        float_input: None,
+        float_output: None,
+        string_input: None,
+        string_output: None,
+        jsonb_input: None,
+        jsonb_output: None,
+        decimal_input: None,
+        decimal_output: None,
+        interval_input: None,
+        interval_output: None,
+        width_of_typmod: None,
+        packing: None,
+    };
+    bind_codec_code(&mut c);
+    match row.typmod {
+        "length" => c.packing = Some(LENGTH_TYPMOD),
+        "decimal" => {
+            c.packing = Some(DECIMAL_TYPMOD);
+            c.width_of_typmod = Some(crate::host_type::decimal_width_of_typmod);
+        }
+        "precision" => c.packing = Some(PRECISION_TYPMOD),
+        "interval" => c.packing = Some(INTERVAL_TYPMOD),
+        _ => {}
+    }
+    c
+}
+
+/// Set `c`'s code from its name. The inputs and outputs are PostgreSQL's typinput and typoutput as
+/// each type's design doc states them, with their error texts.
+fn bind_codec_code(c: &mut EngineCodec) {
+    match c.row.name {
+        "int16_io" => bind_int_codec(c, ScalarType::Int16),
+        "int32_io" => bind_int_codec(c, ScalarType::Int32),
+        "int64_io" => bind_int_codec(c, ScalarType::Int64),
+        "bool_io" => {
+            c.bool_input = Some(Arc::new(crate::executor::parse_bool_literal));
+            c.bool_output = Some(Arc::new(|v: bool| if v { "t" } else { "f" }.to_string()));
+        }
+        "text_io" | "bpchar_io" => {
+            // textin / bpcharin: a NUL byte is 22021 (an invalid sequence cannot reach a &str).
+            // bpchar's padding is its length typmod's, applied where a use declares one (bpchar.md
+            // §3).
+            c.string_input = Some(Arc::new(|text: &str| {
+                crate::executor::decode_utf8_text(text.as_bytes())
+            }));
+            c.string_output = Some(Arc::new(|v: &str| v.to_string()));
+        }
+        "decimal_io" => {
+            // numeric_in with the value caps of an unconstrained numeric (decimal.md §6);
+            // numeric_out.
+            c.decimal_input = Some(Arc::new(|text: &str| {
+                crate::executor::parse_decimal_literal(text)?.check_cap()
+            }));
+            c.decimal_output = Some(Arc::new(Decimal::render));
+        }
+        "bytea_io" => {
+            // byteain / byteaout (types.md §13).
+            c.input = Some(Arc::new(crate::host_type::byteain));
+            c.output = Some(Arc::new(|body: &[u8]| crate::value::render_bytea_hex(body)));
+        }
+        "uuid_io" => {
+            // uuid_in / uuid_out (types.md §14).
+            c.input = Some(Arc::new(|text: &str| {
+                crate::host_type::uuid_in(text).map(|b| b.to_vec())
+            }));
+            c.output = Some(Arc::new(|body: &[u8]| match <&[u8; 16]>::try_from(body) {
+                Ok(u) => crate::value::render_uuid(u),
+                Err(_) => String::new(),
+            }));
+        }
+        "timestamp_io" => {
+            c.int_input = Some(Arc::new(crate::timestamp::parse_timestamp));
+            c.int_output = Some(Arc::new(crate::timestamp::render_timestamp));
+        }
+        "timestamptz_io" => {
+            // timestamptz_in / timestamptz_out at the type level read no environment, so they take
+            // the instant in UTC (the canonical +00); a cast or a literal reads the session zone
+            // (the row's session_input, timestamp.md §3).
+            c.int_input = Some(Arc::new(|text: &str| {
+                crate::timestamp::parse_timestamptz(text, &crate::timezone::ZoneRef::Fixed(0))
+            }));
+            c.int_output = Some(Arc::new(crate::timestamp::render_timestamptz));
+        }
+        "interval_io" => {
+            c.interval_input = Some(Arc::new(crate::interval::parse_interval));
+            c.interval_output = Some(Arc::new(crate::interval::render_interval));
+        }
+        "float32_io" => {
+            // float4in carried widened; float4out narrows it back (float.md §4, §9).
+            c.float_input = Some(Arc::new(|text: &str| {
+                crate::executor::parse_f32_literal(text).map(f64::from)
+            }));
+            c.float_output = Some(Arc::new(|v: f64| crate::value::render_float_pg(v, true)));
+        }
+        "float64_io" => {
+            c.float_input = Some(Arc::new(crate::executor::parse_f64_literal));
+            c.float_output = Some(Arc::new(|v: f64| crate::value::render_float_pg(v, false)));
+        }
+        "date_io" => {
+            c.int_input = Some(Arc::new(|text: &str| {
+                crate::date::parse_date(text).map(i64::from)
+            }));
+            // A date value is an i32 day count; the output takes it widened.
+            c.int_output = Some(Arc::new(|v: i64| crate::date::render_date(v as i32)));
+        }
+        "time_io" => {
+            c.int_input = Some(Arc::new(crate::time::parse_time));
+            c.int_output = Some(Arc::new(crate::time::render_time));
+        }
+        "json_io" => {
+            // json_in keeps the text verbatim once it is well formed (json.md §4).
+            c.string_input = Some(Arc::new(|text: &str| {
+                crate::json::validate_json(text)?;
+                Ok(text.to_string())
+            }));
+            c.string_output = Some(Arc::new(|v: &str| v.to_string()));
+        }
+        "jsonb_io" => {
+            c.jsonb_input = Some(Arc::new(crate::json::jsonb_in));
+            c.jsonb_output = Some(Arc::new(crate::json::jsonb_out));
+        }
+        "jsonpath_io" => {
+            // jsonpath_in compiles under the ASCII casing table (the type-level input reads no
+            // environment) and keeps the canonical render (jsonpath.md §2.3).
+            c.string_input = Some(Arc::new(|text: &str| {
+                Ok(crate::jsonpath::JsonPath::compile(text, None)?.render())
+            }));
+            c.string_output = Some(Arc::new(|v: &str| v.to_string()));
+        }
+        _ => {}
+    }
+}
+
+/// Bind an integer's int2in/int4in/int8in (the integer text input: types.md §5's 22P02 and 22003)
+/// and its decimal-digit output.
+fn bind_int_codec(c: &mut EngineCodec, s: ScalarType) {
+    c.int_input = Some(Arc::new(move |text: &str| {
+        crate::executor::parse_int_literal(text, s)
+    }));
+    c.int_output = Some(Arc::new(|v: i64| v.to_string()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Every codec row is bound.
+    #[test]
+    fn every_codec_is_bound() {
+        for c in bound_codecs() {
+            assert!(c.bound(), "codec {} has no binder", c.row.name);
+        }
+    }
+
+    // engine_codecs lists exactly the codecs a host may name, in catalog order.
+    #[test]
+    fn engine_codecs_enumeration() {
+        assert_eq!(
+            engine_codecs(),
+            [
+                "int16_io", "int32_io", "int64_io", "bool_io", "bytea_io", "uuid_io", "date_io"
+            ]
+        );
+    }
+}

@@ -6,7 +6,8 @@
 //! modifier (§2.5) — `bounded` (`varbytes`, a length) and `step64` (`int64`, a step) — `flag`
 //! (the `bool` class), and `tag` and `scaled`, whose class follows their typmod (layout-classes.md
 //! §13.7 7i) — `wide16`, `wide32` and `wide64`, a widening chain joined by graded implicit kernel
-//! casts (builtin-registration.md §3.5 items 2–3, D9) — with a few functions, casts and an operator, so the corpus can exercise every
+//! casts (builtin-registration.md §3.5 items 2–3, D9) — `isodate` and `rawbytes`, which name the
+//! engine type codecs `date_io` and `bytea_io` (builtin-registration.md §3.6 item 1) — with a few functions, casts and an operator, so the corpus can exercise every
 //! class's bytes, keys and plans, a host type's unification with a built-in one, and typmods — three
 //! functions over the json types, so a preloaded type is a host function's parameter (host-types.md
 //! §2.2) — six functions with lane kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane
@@ -765,8 +766,8 @@ fn component_of(name: &str, args: &[&str]) -> String {
     format!("{COMPONENT_ID}/{name}({})", args.join(","))
 }
 
-/// Add the seventeen types, their functions, `json_size`, `jsonb_count`, `path_size`,
-/// `lower(icase)`, `mod(ord64, ord64)`, `twice(text)`, `widest` and `rung`, the
+/// Add the nineteen types (two naming engine type codecs), their functions, `json_size`,
+/// `jsonb_count`, `path_size`, `lower(icase)`, `mod(ord64, ord64)`, `twice(text)`, `widest` and `rung`, the
 /// `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag` casts, the implicit `label → text` cast, the
 /// wide chain's kernel casts, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`, `ord64 ## ord64` (ord_near),
 /// ord_heavy (declared cost 25), the six lane-kernel functions, the six aggregates, the seven
@@ -1016,6 +1017,12 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             ord_output,
         ));
     }
+    // isodate and rawbytes name engine type codecs (builtin-registration.md §3.6 item 1): isodate is
+    // an int32 type whose input and output are date's (date_io), rawbytes a varbytes type whose input
+    // and output are bytea's (bytea_io). Neither is date or bytea: each has its own name, no function
+    // and no cast but the I/O casts to text.
+    types.push(HostType::new_codec("isodate", COMPONENT_ID, "date_io"));
+    types.push(HostType::new_codec("rawbytes", COMPONENT_ID, "bytea_io"));
     // widest and rung grade the wide16 → wide32 → wide64 chain's coercion costs (host-types.md
     // §6.2, builtin-registration.md D9): each names the overload it ran.
     for w in ["wide32", "wide64"] {

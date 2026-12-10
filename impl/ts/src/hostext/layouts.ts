@@ -1128,7 +1128,8 @@ function componentOf(name: string, args: string[]): string {
   return `${LAYOUTS_COMPONENT_ID}/${name}(${args.join(",")})`;
 }
 
-// registerLayouts adds the seventeen types, their functions, json_size, jsonb_count, path_size,
+// registerLayouts adds the nineteen types (two naming engine type codecs), their functions,
+// json_size, jsonb_count, path_size,
 // lower(icase), mod(ord64, ord64), twice(text), widest and rung, the i64/ord64, i64/step64 and
 // boolean/flag casts, the implicit label → text cast, the wide chain's kernel casts, `ord64 + i64`,
 // `ord64 <-> ord64`, `ord64 ^ ord64`,
@@ -1253,6 +1254,12 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
       output: ordOutput,
     });
   }
+  // isodate and rawbytes name engine type codecs (builtin-registration.md §3.6 item 1): isodate is
+  // an int32 type whose input and output are date's (date_io), rawbytes a varbytes type whose input
+  // and output are bytea's (bytea_io). Neither is date or bytea: each has its own name, no function
+  // and no cast but the I/O casts to text.
+  b.registerType({ name: "isodate", componentId: LAYOUTS_COMPONENT_ID, codec: "date_io" });
+  b.registerType({ name: "rawbytes", componentId: LAYOUTS_COMPONENT_ID, codec: "bytea_io" });
   for (const f of functions()) {
     b.registerFunction({
       name: f.name,

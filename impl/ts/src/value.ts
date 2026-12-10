@@ -22,14 +22,8 @@ import { type ZoneRef, renderTimestamptzIn } from "./timezone.ts";
 import { type JsonNode, jsonNodeCmp, jsonbOut } from "./json.ts";
 import { type EnumLabel, compareSortKeys } from "./enum_type.ts";
 import type { HostTypeEntry } from "./host_type.ts";
-import {
-  BYTEA_HOST,
-  hostCmp,
-  hostOutput,
-  setFloatOutputHook,
-  UUID_HOST,
-  uuidHostValue,
-} from "./host_type.ts";
+import { BYTEA_HOST, hostCmp, hostOutput, UUID_HOST, uuidHostValue } from "./host_type.ts";
+import { setFloatOutputHook } from "./engine_codec.ts";
 import { parseUuid, renderUuid } from "./uuid.ts";
 import { decodeHexPairs, filledPrefix, hexVal, parseByteaHex, renderByteaHex } from "./bytea.ts";
 

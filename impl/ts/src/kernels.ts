@@ -49,20 +49,15 @@ import {
   typeCanonicalName,
   typeHostEntry,
 } from "./types.ts";
+import { BYTEA_HOST, BYTEA_RT, parseHost, rtIsBytea, UUID_HOST, UUID_RT } from "./host_type.ts";
 import {
-  BYTEA_HOST,
-  BYTEA_RT,
-  parseHost,
-  rtIsBytea,
   setBoolInputHook,
   setDecimalIntervalHooks,
-  setJsonHooks,
   setFloatInputHook,
-  setStringInputHook,
   setIntInputHook,
-  UUID_HOST,
-  UUID_RT,
-} from "./host_type.ts";
+  setJsonHooks,
+  setStringInputHook,
+} from "./engine_codec.ts";
 import { hostAssignCast, hostAssignToScalar, hostLiteralConst } from "./host_resolve.ts";
 import { checkTextEncoding, radixDigitValue } from "./lexer.ts";
 import { hasEquality } from "./layout.ts";

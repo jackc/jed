@@ -14,7 +14,7 @@ import { compareTextC } from "./value.ts";
 import { engineError } from "./errors.ts";
 import { crc32Ieee } from "./format.ts";
 import { lz4Compress, lz4Decompress } from "./lz4.ts";
-import { setTimestamptzInputHook } from "./host_type.ts";
+import { setTimestamptzInputHook } from "./engine_codec.ts";
 import {
   NEG_INFINITY,
   POS_INFINITY,

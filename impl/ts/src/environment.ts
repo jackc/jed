@@ -36,11 +36,13 @@ import { type HostAggEntry, type HostAggregateSpec, newHostAggregate } from "./h
 import {
   copyRegistration,
   type HostCastSpec,
+  type HostCodecTypeSpec,
   type HostGistOpclassSpec,
   type HostOperatorSpec,
   type HostRegistration,
   type HostTypeEntry,
   type HostTypeSpec,
+  registerBuiltins,
   registerHostCast,
   registerHostGistOpclass,
   registerHostOperator,
@@ -150,6 +152,23 @@ export function insecureSeededKeyEntropy(
   return builder;
 }
 
+// seededContents is a new builder's contents: emptyContents with jed's own types registered first,
+// through the host-type registration path (registerBuiltins, builtin-registration.md §3.6).
+function seededContents(): Contents {
+  const c = emptyContents();
+  registerBuiltins(c.hosts);
+  return c;
+}
+
+// defaultBuiltinList is the built-in types a builder registers, in registration order: the
+// process-wide entries (builtin-registration.md §3.6 item 2) an Environment made without a builder
+// carries for toBuilder. Computed once.
+let defaultBuiltinList: readonly HostTypeEntry[] | null = null;
+function defaultBuiltins(): readonly HostTypeEntry[] {
+  if (defaultBuiltinList === null) defaultBuiltinList = seededContents().hosts.types;
+  return defaultBuiltinList;
+}
+
 function emptyContents(): Contents {
   return {
     collations: new Map(),
@@ -184,11 +203,15 @@ export class Environment {
   private readonly random: RandomSource;
   private readonly clock: ClockSource;
   private readonly keyEntropy: KeyEntropy;
+  // builtins are jed's own types as the builder registered them (registerBuiltins): process-wide
+  // entries, never copied, kept apart from the host types so the built-in-only fast path stays.
+  private readonly builtins: readonly HostTypeEntry[];
 
   // The `contents` parameter is internal (EnvironmentBuilder.build); a host calls `new Environment()`
   // for the empty default.
   constructor(contents?: Contents) {
     const c = contents ?? emptyContents();
+    this.builtins = c.hosts.builtins ?? defaultBuiltins();
     this.collationSet = c.collations;
     this.propertyTable = c.property;
     this.zoneSet = c.zones;
@@ -235,7 +258,7 @@ export class Environment {
       hs?.entries() ?? [],
       hs?.aggregates ?? [],
       {
-        types: [...(hs?.types ?? [])],
+        types: [...this.builtins, ...(hs?.types ?? [])],
         casts: [...(hs?.casts ?? [])],
         operators: [...(hs?.operators ?? [])],
       },
@@ -248,7 +271,11 @@ export class Environment {
       functions: thawed.functions,
       aggregates: thawed.aggregates,
       kernels: thawed.kernels,
-      hosts: thawed.hosts,
+      hosts: {
+        types: [...(thawed.hosts.builtins ?? []), ...thawed.hosts.types],
+        casts: thawed.hosts.casts,
+        operators: thawed.hosts.operators,
+      },
       random: this.random,
       clock: this.clock,
       keyEntropy: this.keyEntropy,
@@ -347,9 +374,11 @@ export class EnvironmentBuilder {
   private readonly contents: Contents;
 
   // The `contents` parameter is internal (Environment.toBuilder); a host calls
-  // `new EnvironmentBuilder()` or Environment.builder().
+  // `new EnvironmentBuilder()` or Environment.builder(). A new builder holds jed's own types,
+  // registered first through registerType's path (registerBuiltins), so a host type cannot reuse a
+  // built-in's name.
   constructor(contents?: Contents) {
-    this.contents = contents ?? emptyContents();
+    this.contents = contents ?? seededContents();
   }
 
   static {
@@ -442,7 +471,11 @@ export class EnvironmentBuilder {
   // Register it before the functions, casts and operators that name it. 42602 for a name that is not
   // a lowercase identifier, 42710 for a built-in type name or a host type already registered, 22023
   // for an empty component identity or a missing input or output.
-  registerType(spec: HostTypeSpec): this {
+  // A HostCodecTypeSpec takes its input and output from a named engine type codec (engineCodecs):
+  // 42883 for an unknown codec, 0A000 for one not offered to a host type.
+  registerType(spec: HostTypeSpec): this;
+  registerType(spec: HostCodecTypeSpec): this;
+  registerType(spec: HostTypeSpec | HostCodecTypeSpec): this {
     registerHostType(this.contents.hosts, spec);
     return this;
   }

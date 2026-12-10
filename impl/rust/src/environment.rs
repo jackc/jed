@@ -79,6 +79,10 @@ impl Default for Environment {
 }
 
 impl Default for EnvironmentBuilder {
+    /// A builder holding only the built-in data: the collation `C` and ASCII casing, `UTC` and fixed
+    /// offsets, jed's own types (registered first, through
+    /// [`register_type`](EnvironmentBuilder::register_type)'s path, so a host type cannot reuse a
+    /// built-in's name), no host functions, OS randomness, and the wall clock.
     fn default() -> Self {
         EnvironmentBuilder {
             contents: Contents {
@@ -86,7 +90,7 @@ impl Default for EnvironmentBuilder {
                 property: None,
                 zones: Arc::new(BTreeMap::new()),
                 zones_folded: Arc::new(BTreeMap::new()),
-                functions: Arc::new(ExtensionRegistry::default()),
+                functions: Arc::new(ExtensionRegistry::with_builtins()),
                 random: crate::seam::os_random_source(),
                 clock: crate::seam::wall_clock(),
                 key_entropy: KeyEntropy::Os,
@@ -182,9 +186,13 @@ impl EnvironmentBuilder {
 
     /// Register a host type (spec/design/host-types.md §2), usable from SQL by its name. Fails with
     /// `42602` for a name that is not a lowercase identifier, `42710` for a built-in type name or a
-    /// host type already registered, and `22023` for an empty component identity or a category
-    /// outside printable ASCII (spec/design/host-types.md §2.4). Register a type
-    /// before the functions, casts and operators that name it.
+    /// host type already registered, `22023` for an empty component identity or a category outside
+    /// printable ASCII (spec/design/host-types.md §2.4), and, for a type naming a type codec
+    /// ([`HostType::new_codec`](crate::HostType::new_codec)), `42883` for an unknown codec and
+    /// `0A000` for one not offered to a host type. Register a type before the functions, casts and
+    /// operators that name it. jed's own types are registered through this path too, first, by the
+    /// builder itself (builtin-registration.md §3.6): only they register under the reserved empty
+    /// component.
     pub fn register_type(mut self, t: crate::host_type::HostType) -> Result<Self> {
         Arc::make_mut(&mut self.contents.functions)
             .hosts

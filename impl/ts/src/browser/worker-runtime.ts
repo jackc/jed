@@ -14,6 +14,7 @@ import type { BrowserCreateOptions } from "./async.ts";
 export type { EnvironmentBuilder } from "../environment.ts";
 export type { HostFunctionSpec, HostKernel, HostBatchKernel, Volatility } from "../extension.ts";
 export { engineKernels } from "../engine_kernel.ts";
+export { engineCodecs } from "../engine_codec.ts";
 export {
   kernelClass,
   kernelComposite,
@@ -48,6 +49,7 @@ export type {
   HostGistOpclassSpec,
   HostGistOperatorSpec,
   HostBytesTypeSpec,
+  HostCodecTypeSpec,
   HostIntInput,
   HostIntOutput,
   HostIntTypeSpec,

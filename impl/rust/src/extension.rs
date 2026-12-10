@@ -1737,6 +1737,15 @@ pub(crate) struct ExtensionRegistry {
 }
 
 impl ExtensionRegistry {
+    /// A builder's fresh registry: jed's own types registered first, through the host-type
+    /// registration path (builtin-registration.md §3.6), so a host type cannot reuse a built-in's
+    /// name.
+    pub(crate) fn with_builtins() -> ExtensionRegistry {
+        let mut r = ExtensionRegistry::default();
+        r.hosts.register_builtins();
+        r
+    }
+
     /// Register a host scalar function. Errors on a **negative cost** or size cost, or an empty
     /// component identity (`22023`), an unknown type or family name (`42704`), a generic result the
     /// slots cannot decide (`42P13`, extensibility.md §4.2.6), a lane or engine kernel with a

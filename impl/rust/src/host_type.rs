@@ -237,6 +237,17 @@ pub struct HostType {
     /// The class rule ([`HostType::with_class_rule`], layout-classes.md §13.7 7i): the class a use
     /// with a typmod takes; `None` when every use takes the registered class.
     pub(crate) class_rule: Option<HostClassRule>,
+    /// The named type codec (spec/functions/kernels.toml `[[codec]]`) the type's input and output
+    /// come from — [`HostType::new_codec`]'s, or a built-in type's (builtin-registration.md §3.6
+    /// item 1); `None` for a type with its own callbacks.
+    pub(crate) codec: Option<String>,
+    /// The scalars.toml row of one of jed's own types, registered by `register_builtins` under the
+    /// reserved component (builtin-registration.md §3.6, D5, D6); `None` for a host type. Its family
+    /// binding, its inline value form and its role are fields a host type does not set (§5).
+    pub(crate) builtin: Option<&'static crate::layout_gen::ScalarLayoutRow>,
+    /// A built-in type's one process-wide entry (§3.6 item 2): `register_type` registers it in every
+    /// environment, so a built-in's entry is the same object everywhere.
+    pub(crate) interned: Option<HostEntry>,
 }
 
 impl HostType {
@@ -268,6 +279,9 @@ impl HostType {
             preferred: false,
             typmod: None,
             class_rule: None,
+            codec: None,
+            builtin: None,
+            interned: None,
         }
     }
 
@@ -320,6 +334,9 @@ impl HostType {
             preferred: false,
             typmod: None,
             class_rule: None,
+            codec: None,
+            builtin: None,
+            interned: None,
         }
     }
 
@@ -352,6 +369,50 @@ impl HostType {
             preferred: false,
             typmod: None,
             class_rule: None,
+            codec: None,
+            builtin: None,
+            interned: None,
+        }
+    }
+
+    /// A host type whose text input and output are the named engine type codec
+    /// (spec/functions/kernels.toml `[[codec]]`, spec/design/builtin-registration.md §3.6 item 1),
+    /// such as `"date_io"`: its layout class is the codec's, and its values are of that class's host
+    /// form — a body for `bytes(n)` and `varbytes`, an integer for an integer class, a boolean for
+    /// `bool`. [`engine_codecs`](crate::engine_codecs) lists the codecs offered; naming one that does
+    /// not exist is SQLSTATE `42883` at registration, and one not offered to a host type (its class
+    /// not yet a host's, or it has a type modifier or reads the session) `0A000`.
+    pub fn new_codec(
+        name: impl Into<String>,
+        component_id: impl Into<String>,
+        codec: impl Into<String>,
+    ) -> Self {
+        let codec = codec.into();
+        let (class, width) = match crate::engine_codec::engine_codec_named(&codec) {
+            Some(c) => (c.row.class, usize::from(c.row.param)),
+            None => (LayoutClass::Varbytes, 0),
+        };
+        HostType {
+            name: name.into(),
+            component_id: component_id.into(),
+            version: 0,
+            class,
+            width,
+            input: None,
+            output: None,
+            int_input: None,
+            int_output: None,
+            bool_input: None,
+            bool_output: None,
+            key: None,
+            not_comparable: false,
+            category: 'U',
+            preferred: false,
+            typmod: None,
+            class_rule: None,
+            codec: Some(codec),
+            builtin: None,
+            interned: None,
         }
     }
 
@@ -1074,26 +1135,137 @@ pub(crate) fn missing_gist_err(h: &HostTypeRef) -> EngineError {
 /// The longest host GiST bound a row may produce (host-types.md §7.1).
 pub(crate) const MAX_HOST_GIST_BOUND: usize = 1024;
 
-/// The preloaded `uuid` (layout-classes.md §13.2, host-types.md §2.2): class `bytes(16)` with
-/// `uuid_in`/`uuid_out` as its input and output, entered before any host registration. Its values
-/// are held inline as [`Value::Uuid`] (no type handle per value, as a built-in scalar's).
-pub(crate) fn uuid_entry() -> &'static HostEntry {
-    static UUID: OnceLock<HostEntry> = OnceLock::new();
-    UUID.get_or_init(|| {
-        HostEntry(Arc::new(HostTypeEntry {
-            name: "uuid".to_string(),
-            component_id: "jed".to_string(),
-            version: 0,
-            layout: HostLayout::of_class(LayoutClass::Bytes, 16),
-            input: Some(Arc::new(|text: &str| uuid_in(text).map(|b| b.to_vec()))),
-            output: Some(Arc::new(|body: &[u8]| match <&[u8; 16]>::try_from(body) {
-                Ok(u) => crate::value::render_uuid(u),
-                Err(_) => String::new(),
-            })),
-            int_input: None,
-            int_output: None,
-            bool_input: None,
-            bool_output: None,
+// ---- the built-in types as registrations (builtin-registration.md §3.6 items 1–2, D6) ----------
+
+/// The built-in scalar types are registrations (builtin-registration.md §3.6 items 1–2, D6): each is
+/// a [`HostType`] built from its scalars.toml row that names its type codec
+/// (spec/functions/kernels.toml `[[codec]]`), and `register_builtins` registers every one through
+/// `register_type`, the role types first. A built-in's entry is built once per process by the same
+/// conversion `register_type` applies to a host type ([`HostType::new_entry`]), in a fixed order
+/// ([`BUILTIN_ID_ORDER`]: uuid first, then bytea, the integers, the temporal types, boolean, the
+/// floats, the string types, decimal, interval and the json types, host-types.md §2.2), so every
+/// environment registers the same entry.
+///
+/// `uuid` and `bytea` hold their values as host bodies (layout-classes.md §13.2, §13.7; inline as
+/// [`Value::Uuid`] and [`Value::Bytea`], no type handle per value); every other built-in keeps its
+/// inline value form (`Value::Int`, `Value::Date`, `Value::Text`, `Value::Jsonb`, …: 7b item 6, 7c
+/// item 4, 7d item 4, 7f item 3, 7g item 5, 7h item 5, 7j item 6) and its catalog type stays
+/// `Type::Scalar` of its own scalar, never its class's carrier, bound to its entry through
+/// [`preloaded_of_scalar`]. The type-level input and output are its codec's; the session-zone input
+/// and rendering of `timestamptz`, the typmods' application and every cast, operator and function
+/// stay the engine's (7c item 3, 7g item 3, 7h item 3).
+struct Builtins {
+    /// Every built-in type as a registration, in scalars.toml order (§3.6 item 1). Each names its
+    /// codec, the codec row naming the type.
+    types: Vec<HostType>,
+    /// The process-wide entries, in [`BUILTIN_ID_ORDER`].
+    entries: Vec<HostEntry>,
+}
+
+/// The order the built-in entries are built in (host-types.md §2.2); the `*_entry` accessors index
+/// it.
+const BUILTIN_ID_ORDER: [&str; 19] = [
+    "uuid",
+    "bytea",
+    "i16",
+    "i32",
+    "i64",
+    "date",
+    "time",
+    "timestamp",
+    "timestamptz",
+    "boolean",
+    "f32",
+    "f64",
+    "text",
+    "bpchar",
+    "decimal",
+    "interval",
+    "json",
+    "jsonb",
+    "jsonpath",
+];
+
+/// The built-in types and their process-wide entries, built on first use.
+fn builtins() -> &'static Builtins {
+    static BUILTINS: OnceLock<Builtins> = OnceLock::new();
+    BUILTINS.get_or_init(|| {
+        let mut types: Vec<HostType> = crate::layout_gen::SCALAR_LAYOUTS
+            .iter()
+            .map(builtin_type)
+            .collect();
+        let mut entries = Vec::with_capacity(BUILTIN_ID_ORDER.len());
+        for name in BUILTIN_ID_ORDER {
+            let Some(t) = types.iter_mut().find(|t| t.name == name) else {
+                panic!("BUG: no built-in type {name}");
+            };
+            let kind = if t.not_comparable {
+                HOST_KIND_NOT_COMPARABLE
+            } else {
+                HOST_KIND_CLASS
+            };
+            let e = HostEntry(Arc::new(t.new_entry(kind, t.width as u8)));
+            t.interned = Some(e.clone());
+            entries.push(e);
+        }
+        Builtins { types, entries }
+    })
+}
+
+/// A built-in type as a registration, from its scalars.toml row (no value entry is built here).
+fn builtin_type(row: &'static crate::layout_gen::ScalarLayoutRow) -> HostType {
+    use crate::layout_gen::RULE_NONE;
+    let codec = crate::kernels_gen::ENGINE_CODEC_ROWS
+        .iter()
+        .find(|c| c.builtin == row.id)
+        .map(|c| c.name.to_string());
+    HostType {
+        name: row.id.to_string(),
+        component_id: String::new(),
+        version: 0,
+        class: row.class,
+        width: usize::from(row.param),
+        input: None,
+        output: None,
+        int_input: None,
+        int_output: None,
+        bool_input: None,
+        bool_output: None,
+        key: None,
+        // A row whose equality and order are `none` (json, jsonpath) is a not-comparable type
+        // (layout-classes.md §13.3 item 4, §13.7 7j item 3). bpchar's custom comparison stays the
+        // engine's (7g item 3), so it keeps the class kind.
+        not_comparable: row.equality == RULE_NONE && row.order == RULE_NONE,
+        category: char::from(row.category),
+        preferred: row.preferred,
+        typmod: None,
+        class_rule: None,
+        codec,
+        builtin: Some(row),
+        interned: None,
+    }
+}
+
+impl HostType {
+    /// The entry `register_type` registers for this type (kind and width validated by it): its own
+    /// callbacks, or its codec's input and output in its class's value form. A built-in's entry also
+    /// takes its codec's inline forms and typmod packing, its scalar binding and its directory flags
+    /// (builtin-registration.md §3.6 item 1).
+    pub(crate) fn new_entry(&self, kind: u8, width: u8) -> HostTypeEntry {
+        let mut e = HostTypeEntry {
+            name: self.name.clone(),
+            component_id: self.component_id.clone(),
+            version: self.version,
+            layout: HostLayout {
+                kind,
+                ..HostLayout::of_class(self.class, width)
+            },
+            input: self.input.clone(),
+            output: self.output.clone(),
+            int_input: self.int_input.clone(),
+            int_output: self.int_output.clone(),
+            bool_input: self.bool_input.clone(),
+            bool_output: self.bool_output.clone(),
             float_input: None,
             float_output: None,
             string_input: None,
@@ -1106,18 +1278,63 @@ pub(crate) fn uuid_entry() -> &'static HostEntry {
             jsonb_output: None,
             width_of_typmod: None,
             gist: None,
-            key: None,
+            key: self.key.clone(),
             unavailable: None,
-            scalar: Some(ScalarType::Uuid),
-            dir_flags: preloaded_dir_flags(ScalarType::Uuid),
+            scalar: None,
+            dir_flags: 0,
             packing: None,
-            category: ScalarType::Uuid.layout().category,
-            preferred: ScalarType::Uuid.layout().preferred,
-            typmod: None,
-            class_rule: None,
+            category: self.category as u8,
+            preferred: self.preferred,
+            typmod: self.typmod.clone(),
+            class_rule: self.class_rule.clone(),
             spill_id: OnceLock::new(),
-        }))
-    })
+        };
+        let Some(c) = self
+            .codec
+            .as_deref()
+            .and_then(crate::engine_codec::engine_codec_named)
+        else {
+            return e;
+        };
+        e.input.clone_from(&c.input);
+        e.output.clone_from(&c.output);
+        e.int_input.clone_from(&c.int_input);
+        e.int_output.clone_from(&c.int_output);
+        e.bool_input.clone_from(&c.bool_input);
+        e.bool_output.clone_from(&c.bool_output);
+        let Some(row) = self.builtin else {
+            return e;
+        };
+        e.float_input.clone_from(&c.float_input);
+        e.float_output.clone_from(&c.float_output);
+        e.string_input.clone_from(&c.string_input);
+        e.string_output.clone_from(&c.string_output);
+        e.jsonb_input.clone_from(&c.jsonb_input);
+        e.jsonb_output.clone_from(&c.jsonb_output);
+        e.decimal_input.clone_from(&c.decimal_input);
+        e.decimal_output.clone_from(&c.decimal_output);
+        e.interval_input.clone_from(&c.interval_input);
+        e.interval_output.clone_from(&c.interval_output);
+        e.width_of_typmod = c.width_of_typmod;
+        e.packing = c.packing;
+        let Some(s) = ScalarType::from_name(row.id) else {
+            panic!("BUG: built-in type {} has no scalar", row.id);
+        };
+        e.scalar = Some(s);
+        e.dir_flags = preloaded_dir_flags(s);
+        e
+    }
+}
+
+/// The built-in types as registrations, in scalars.toml order.
+pub(crate) fn builtin_types() -> &'static [HostType] {
+    &builtins().types
+}
+
+/// The preloaded `uuid` (layout-classes.md §13.2, host-types.md §2.2): class `bytes(16)`, codec
+/// `uuid_io` (`uuid_in`/`uuid_out`).
+pub(crate) fn uuid_entry() -> &'static HostEntry {
+    &builtins().entries[0]
 }
 
 /// The persisted reference of a `uuid` column, field or element type: the preloaded entry, bound.
@@ -1126,7 +1343,7 @@ pub(crate) fn uuid_type_ref() -> HostTypeRef {
 }
 
 /// `uuid_in` (types.md §14): PostgreSQL's flexible uuid input over text, `22P02` on malformed
-/// input. The preloaded `uuid`'s input.
+/// input. The `uuid_io` codec's input.
 pub(crate) fn uuid_in(text: &str) -> Result<[u8; 16]> {
     crate::value::parse_uuid(text).map_err(|detail| {
         EngineError::new(
@@ -1136,47 +1353,10 @@ pub(crate) fn uuid_in(text: &str) -> Result<[u8; 16]> {
     })
 }
 
-/// The preloaded `bytea` (layout-classes.md §13.7, host-types.md §2.2): class `varbytes` with
-/// `byteain`/`byteaout` (types.md §13) as its input and output, entered after `uuid`. Its values are
-/// held inline as [`Value::Bytea`] (no type handle per value, as a built-in scalar's).
+/// The preloaded `bytea` (layout-classes.md §13.7, host-types.md §2.2): class `varbytes`, codec
+/// `bytea_io` (`byteain`/`byteaout`, types.md §13).
 pub(crate) fn bytea_entry() -> &'static HostEntry {
-    static BYTEA: OnceLock<HostEntry> = OnceLock::new();
-    BYTEA.get_or_init(|| {
-        HostEntry(Arc::new(HostTypeEntry {
-            name: "bytea".to_string(),
-            component_id: "jed".to_string(),
-            version: 0,
-            layout: HostLayout::of_class(LayoutClass::Varbytes, 0),
-            input: Some(Arc::new(byteain)),
-            output: Some(Arc::new(|body: &[u8]| crate::value::render_bytea_hex(body))),
-            int_input: None,
-            int_output: None,
-            bool_input: None,
-            bool_output: None,
-            float_input: None,
-            float_output: None,
-            string_input: None,
-            string_output: None,
-            decimal_input: None,
-            decimal_output: None,
-            interval_input: None,
-            interval_output: None,
-            jsonb_input: None,
-            jsonb_output: None,
-            width_of_typmod: None,
-            gist: None,
-            key: None,
-            unavailable: None,
-            scalar: Some(ScalarType::Bytea),
-            dir_flags: preloaded_dir_flags(ScalarType::Bytea),
-            packing: None,
-            category: ScalarType::Bytea.layout().category,
-            preferred: ScalarType::Bytea.layout().preferred,
-            typmod: None,
-            class_rule: None,
-            spill_id: OnceLock::new(),
-        }))
-    })
+    &builtins().entries[1]
 }
 
 /// The persisted reference of a `bytea` column, field or element type: the preloaded entry, bound.
@@ -1185,345 +1365,95 @@ pub(crate) fn bytea_type_ref() -> HostTypeRef {
 }
 
 /// `byteain` (types.md §13): the `\x` hex or the escape input form, `22P02` on malformed input.
-/// The preloaded `bytea`'s input.
+/// The `bytea_io` codec's input.
 pub(crate) fn byteain(text: &str) -> Result<Vec<u8>> {
     crate::executor::decode_bytea_literal(text)
 }
 
-/// The preloaded integers (layout-classes.md §13.7 7b, host-types.md §2.2): classes `int16`,
-/// `int32` and `int64` from their scalars.toml rows, `int2in`/`int4in`/`int8in` (the integer text
-/// input, types.md §5's `22P02` and `22003`) and `int2out`/`int4out`/`int8out` (the decimal digits)
-/// as their input and output, entered third to fifth after `bytea`. Their values stay inline
-/// (`Value::Int`) and their catalog type stays `Type::Scalar` of their width, which names its entry
-/// through [`preloaded_of_scalar`]: the entries are type-level only (the registry's names, the
-/// signature type, persistence by stable code, availability).
+/// The preloaded integers (layout-classes.md §13.7 7b): classes `int16`, `int32` and `int64`, codecs
+/// `int16_io`, `int32_io` and `int64_io`.
 pub(crate) fn i16_entry() -> &'static HostEntry {
-    static I16: OnceLock<HostEntry> = OnceLock::new();
-    I16.get_or_init(|| preloaded_int_entry(ScalarType::Int16))
+    &builtins().entries[2]
 }
 
 /// The preloaded `i32` ([`i16_entry`]).
 pub(crate) fn i32_entry() -> &'static HostEntry {
-    static I32: OnceLock<HostEntry> = OnceLock::new();
-    I32.get_or_init(|| preloaded_int_entry(ScalarType::Int32))
+    &builtins().entries[3]
 }
 
 /// The preloaded `i64` ([`i16_entry`]).
 pub(crate) fn i64_entry() -> &'static HostEntry {
-    static I64: OnceLock<HostEntry> = OnceLock::new();
-    I64.get_or_init(|| preloaded_int_entry(ScalarType::Int64))
+    &builtins().entries[4]
 }
 
-/// A preloaded integer's entry from its scalar's layout row.
-fn preloaded_int_entry(s: ScalarType) -> HostEntry {
-    preloaded_inline_entry(
-        s,
-        None,
-        Arc::new(move |text: &str| crate::executor::parse_int_literal(text, s)),
-        Arc::new(|v: i64| v.to_string()),
-    )
-}
-
-/// The preloaded temporal types (layout-classes.md §13.7 7c, host-types.md §2.2): `date` of class
-/// `int32`, `time`, `timestamp` and `timestamptz` of class `int64`, from their scalars.toml rows
-/// (category `D`, none preferred: D9), entered sixth to ninth after `i64`. Their input
-/// and output are the existing literal parsing and canonical rendering (`date_in`/`date_out`,
-/// `time_in`/`time_out`, `timestamp_in`/`timestamp_out`, `timestamptz_in`/`timestamptz_out`:
-/// date.md §2–§3, time.md §2–§3, timestamp.md §3–§4), with their `22007`/`22008` texts; the
-/// zone-free, clock-free form: `timestamptz`'s reads an offset-less input as UTC and renders the
-/// canonical `+00`, and none reads `now`, `today` or the other clock-relative specials. Like the
-/// integers' their values stay inline (`Value::Date`, `Value::Time`, `Value::Timestamp`,
-/// `Value::Timestamptz`) and their catalog type stays `Type::Scalar` of their own scalar, never
-/// their class's carrier: the entries are type-level only. The session-zone input and rendering,
-/// the specials and every cast stay the intrinsic ones (7c item 3).
+/// The preloaded temporal types (layout-classes.md §13.7 7c): `date` of class `int32`, `time`,
+/// `timestamp` and `timestamptz` of class `int64`, codecs `date_io`, `time_io`, `timestamp_io` and
+/// `timestamptz_io` (the last taken in UTC).
 pub(crate) fn date_entry() -> &'static HostEntry {
-    static DATE: OnceLock<HostEntry> = OnceLock::new();
-    DATE.get_or_init(|| {
-        preloaded_inline_entry(
-            ScalarType::Date,
-            None,
-            Arc::new(|text: &str| crate::date::parse_date(text).map(i64::from)),
-            // A date value is an i32 day count (Value::Date); the entry's output takes it widened.
-            Arc::new(|v: i64| crate::date::render_date(v as i32)),
-        )
-    })
+    &builtins().entries[5]
 }
 
 /// The preloaded `time` ([`date_entry`]).
 pub(crate) fn time_entry() -> &'static HostEntry {
-    static TIME: OnceLock<HostEntry> = OnceLock::new();
-    TIME.get_or_init(|| {
-        preloaded_inline_entry(
-            ScalarType::Time,
-            Some(crate::format::type_directory::PRECISION_TYPMOD),
-            Arc::new(crate::time::parse_time),
-            Arc::new(crate::time::render_time),
-        )
-    })
+    &builtins().entries[6]
 }
 
 /// The preloaded `timestamp` ([`date_entry`]).
 pub(crate) fn timestamp_entry() -> &'static HostEntry {
-    static TIMESTAMP: OnceLock<HostEntry> = OnceLock::new();
-    TIMESTAMP.get_or_init(|| {
-        preloaded_inline_entry(
-            ScalarType::Timestamp,
-            Some(crate::format::type_directory::PRECISION_TYPMOD),
-            Arc::new(crate::timestamp::parse_timestamp),
-            Arc::new(crate::timestamp::render_timestamp),
-        )
-    })
+    &builtins().entries[7]
 }
 
-/// The preloaded `timestamptz` ([`date_entry`]): its input and output taken in UTC.
+/// The preloaded `timestamptz` ([`date_entry`]).
 pub(crate) fn timestamptz_entry() -> &'static HostEntry {
-    static TIMESTAMPTZ: OnceLock<HostEntry> = OnceLock::new();
-    TIMESTAMPTZ.get_or_init(|| {
-        preloaded_inline_entry(
-            ScalarType::Timestamptz,
-            Some(crate::format::type_directory::PRECISION_TYPMOD),
-            Arc::new(|text: &str| {
-                crate::timestamp::parse_timestamptz(text, &crate::timezone::ZoneRef::Fixed(0))
-            }),
-            Arc::new(crate::timestamp::render_timestamptz),
-        )
-    })
+    &builtins().entries[8]
 }
 
-/// The preloaded `boolean` (layout-classes.md §13.7 7d, host-types.md §2.2): class `bool` from its
-/// scalars.toml row (category `B`, preferred), `boolin` (the literal forms, types.md §9, with their
-/// `22P02`) and `boolout` (`t` / `f`) as its input and output, entered tenth after `timestamptz`.
-/// Like the integers' its values stay inline (`Value::Bool`) and its catalog type stays
-/// `Type::Scalar(Bool)`: the entry is type-level only. Three-valued logic, the connectives and every
-/// cast stay intrinsic.
+/// The preloaded `boolean` (layout-classes.md §13.7 7d): class `bool`, codec `bool_io`.
 pub(crate) fn bool_entry() -> &'static HostEntry {
-    static BOOL: OnceLock<HostEntry> = OnceLock::new();
-    BOOL.get_or_init(|| {
-        let s = ScalarType::Bool;
-        HostEntry(Arc::new(HostTypeEntry {
-            name: s.canonical_name().to_string(),
-            component_id: "jed".to_string(),
-            version: 0,
-            layout: HostLayout::of_class(LayoutClass::Bool, 0),
-            input: None,
-            output: None,
-            int_input: None,
-            int_output: None,
-            bool_input: Some(Arc::new(crate::executor::parse_bool_literal)),
-            bool_output: Some(Arc::new(|v: bool| if v { "t" } else { "f" }.to_string())),
-            float_input: None,
-            float_output: None,
-            string_input: None,
-            string_output: None,
-            decimal_input: None,
-            decimal_output: None,
-            interval_input: None,
-            interval_output: None,
-            jsonb_input: None,
-            jsonb_output: None,
-            width_of_typmod: None,
-            gist: None,
-            key: None,
-            unavailable: None,
-            scalar: Some(s),
-            dir_flags: preloaded_dir_flags(s),
-            packing: None,
-            category: s.layout().category,
-            preferred: s.layout().preferred,
-            typmod: None,
-            class_rule: None,
-            spill_id: OnceLock::new(),
-        }))
-    })
+    &builtins().entries[9]
 }
 
-/// The preloaded floats (layout-classes.md §13.7 7f, host-types.md §2.2): classes `float32` and
-/// `float64` from their scalars.toml rows (category `N`, neither preferred: D9), `float4in` /
-/// `float8in` (the float literal parsing, float.md §4's spellings with its `22P02` and `22003`
-/// texts) and `float4out` / `float8out` (the shortest round trip, float.md §9) as their input and
-/// output, entered eleventh and twelfth after `boolean`. Like the integers' their values stay
-/// inline (`Value::Float32`, `Value::Float64`) and their catalog type stays `Type::Scalar` of their
-/// own scalar: the entries are type-level only, and the arithmetic, casts, promotion, aggregates,
-/// functions and renderings stay intrinsic (7f item 2). No host type may claim a float class.
+/// The preloaded floats (layout-classes.md §13.7 7f): classes `float32` and `float64`, codecs
+/// `float32_io` and `float64_io`. No host type may claim a float class.
 pub(crate) fn f32_entry() -> &'static HostEntry {
-    static F32: OnceLock<HostEntry> = OnceLock::new();
-    F32.get_or_init(|| {
-        preloaded_float_entry(
-            ScalarType::Float32,
-            Arc::new(|text: &str| crate::executor::parse_f32_literal(text).map(f64::from)),
-            // An f32 value is carried widened; its output narrows it back (float4out).
-            Arc::new(|v: f64| crate::value::render_float_pg(v, true)),
-        )
-    })
+    &builtins().entries[10]
 }
 
 /// The preloaded `f64` ([`f32_entry`]).
 pub(crate) fn f64_entry() -> &'static HostEntry {
-    static F64: OnceLock<HostEntry> = OnceLock::new();
-    F64.get_or_init(|| {
-        preloaded_float_entry(
-            ScalarType::Float64,
-            Arc::new(crate::executor::parse_f64_literal),
-            Arc::new(|v: f64| crate::value::render_float_pg(v, false)),
-        )
-    })
+    &builtins().entries[11]
 }
 
-/// A preloaded float's entry (layout-classes.md §13.7 7f): its class, category and preferred flag
-/// from its scalar's layout row, `input` and `output` as its I/O.
-fn preloaded_float_entry(s: ScalarType, input: FloatInput, output: FloatOutput) -> HostEntry {
-    let class = if s == ScalarType::Float32 {
-        LayoutClass::Float32
-    } else {
-        LayoutClass::Float64
-    };
-    HostEntry(Arc::new(HostTypeEntry {
-        name: s.canonical_name().to_string(),
-        component_id: "jed".to_string(),
-        version: 0,
-        layout: HostLayout::of_class(class, 0),
-        input: None,
-        output: None,
-        int_input: None,
-        int_output: None,
-        bool_input: None,
-        bool_output: None,
-        float_input: Some(input),
-        float_output: Some(output),
-        string_input: None,
-        string_output: None,
-        decimal_input: None,
-        decimal_output: None,
-        interval_input: None,
-        interval_output: None,
-        jsonb_input: None,
-        jsonb_output: None,
-        width_of_typmod: None,
-        gist: None,
-        key: None,
-        unavailable: None,
-        scalar: Some(s),
-        dir_flags: preloaded_dir_flags(s),
-        packing: None,
-        category: s.layout().category,
-        preferred: s.layout().preferred,
-        typmod: None,
-        class_rule: None,
-        spill_id: OnceLock::new(),
-    }))
-}
-
-/// The preloaded string types (layout-classes.md §13.7 7g, host-types.md §2.2): `text` (aliases
-/// `varchar`, `character varying`, `string`) and `bpchar` (the `char(n)`/`character(n)`
-/// spellings), both of class `varbytes` from their scalars.toml rows (category `S`, `text` the
-/// preferred one), entered thirteenth and fourteenth after `f64`. Their input is `textin` /
-/// `bpcharin` ([`crate::executor::decode_utf8_text`]: a NUL byte is `22021`; an invalid sequence
-/// cannot reach a `&str`) and their output `textout` / `bpcharout`, the text itself. `bpchar`'s
-/// padding is its length typmod's (bpchar.md §3), which stays intrinsic like `varchar(n)`'s: the
-/// type-level input of an unbounded `bpchar` keeps the text as written. Their values stay inline
-/// ([`Value::Text`], [`Value::Bpchar`]) and their catalog type stays `Type::Scalar` of their own
-/// scalar — never held as bodies like `bytea`'s, the same class: the entries are type-level only,
-/// and collation, `bpchar`'s key, the `varchar(n)` check and every string function, operator and
-/// cast stay intrinsic. `varchar(n)` is `text` with a length typmod, so it has no entry.
+/// The preloaded string types (layout-classes.md §13.7 7g): `text` and `bpchar`, both of class
+/// `varbytes`, codecs `text_io` and `bpchar_io`. `varchar(n)` is `text` with a length typmod, so it
+/// has no entry.
 pub(crate) fn text_entry() -> &'static HostEntry {
-    static TEXT: OnceLock<HostEntry> = OnceLock::new();
-    TEXT.get_or_init(|| preloaded_string_entry(ScalarType::Text))
+    &builtins().entries[12]
 }
 
 /// The preloaded `bpchar` ([`text_entry`]).
 pub(crate) fn bpchar_entry() -> &'static HostEntry {
-    static BPCHAR: OnceLock<HostEntry> = OnceLock::new();
-    BPCHAR.get_or_init(|| preloaded_string_entry(ScalarType::Bpchar))
+    &builtins().entries[13]
 }
 
-/// A preloaded string type's entry (layout-classes.md §13.7 7g): class `varbytes`, its category and
-/// preferred flag from its scalar's layout row, `textin`/`textout` as its I/O.
-fn preloaded_string_entry(s: ScalarType) -> HostEntry {
-    HostEntry(Arc::new(HostTypeEntry {
-        name: s.canonical_name().to_string(),
-        component_id: "jed".to_string(),
-        version: 0,
-        layout: HostLayout::of_class(LayoutClass::Varbytes, 0),
-        input: None,
-        output: None,
-        int_input: None,
-        int_output: None,
-        bool_input: None,
-        bool_output: None,
-        float_input: None,
-        float_output: None,
-        string_input: Some(Arc::new(|text: &str| {
-            crate::executor::decode_utf8_text(text.as_bytes())
-        })),
-        string_output: Some(Arc::new(|v: &str| v.to_string())),
-        decimal_input: None,
-        decimal_output: None,
-        interval_input: None,
-        interval_output: None,
-        jsonb_input: None,
-        jsonb_output: None,
-        width_of_typmod: None,
-        gist: None,
-        key: None,
-        unavailable: None,
-        scalar: Some(s),
-        dir_flags: preloaded_dir_flags(s),
-        packing: Some(crate::format::type_directory::LENGTH_TYPMOD),
-        category: s.layout().category,
-        preferred: s.layout().preferred,
-        typmod: None,
-        class_rule: None,
-        spill_id: OnceLock::new(),
-    }))
-}
-
-/// The preloaded `decimal` and `interval` (layout-classes.md §13.7 7h, host-types.md §2.2): classes
-/// `decimal` and `interval` from their scalars.toml rows (`decimal` category `N`, not preferred,
-/// aliases `numeric` and `dec`; `interval` category `T`, preferred), entered fifteenth and sixteenth
-/// after `bpchar`. `decimal`'s input is `numeric_in` ([`crate::executor::parse_decimal_literal`]
-/// with the value caps of an unconstrained `numeric`, [`Decimal::check_cap`]: decimal.md §6's
-/// spellings and `22P02` texts, `22003` over the caps) and its output `numeric_out` (the value at
-/// its display scale); `interval`'s are `interval_in` ([`crate::interval::parse_interval`]:
-/// interval.md §3's PostgreSQL subset with its `22007` and `22008` texts) and `interval_out`
-/// ([`crate::interval::render_interval`], `IntervalStyle = postgres`). The type-level input takes
-/// no typmod: a `numeric(p,s)` or an interval qualifier or precision stays the typmod's, intrinsic
-/// (7h item 3). `decimal`'s entry carries its rule from typmod to stored width (7h item 2,
-/// [`decimal_width_of_typmod`]). Their values stay inline ([`Value::Decimal`], [`Value::Interval`])
-/// and their catalog type stays `Type::Scalar` of their own scalar: the entries are type-level only,
-/// and the arithmetic, casts, promotion, aggregates, functions and renderings stay intrinsic. No
-/// host type may claim either class.
+/// The preloaded `decimal` and `interval` (layout-classes.md §13.7 7h): classes `decimal` and
+/// `interval`, codecs `decimal_io` (with its typmod-to-width rule, [`decimal_width_of_typmod`]) and
+/// `interval_io`. No host type may claim either class.
 pub(crate) fn decimal_entry() -> &'static HostEntry {
-    static DECIMAL: OnceLock<HostEntry> = OnceLock::new();
-    DECIMAL.get_or_init(|| {
-        let mut e = preloaded_scalar_entry(ScalarType::Decimal);
-        e.decimal_input = Some(Arc::new(|text: &str| {
-            crate::executor::parse_decimal_literal(text)?.check_cap()
-        }));
-        e.decimal_output = Some(Arc::new(Decimal::render));
-        e.width_of_typmod = Some(decimal_width_of_typmod);
-        e.packing = Some(crate::format::type_directory::DECIMAL_TYPMOD);
-        HostEntry(Arc::new(e))
-    })
+    &builtins().entries[14]
 }
 
 /// The preloaded `interval` ([`decimal_entry`]).
 pub(crate) fn interval_entry() -> &'static HostEntry {
-    static INTERVAL: OnceLock<HostEntry> = OnceLock::new();
-    INTERVAL.get_or_init(|| {
-        let mut e = preloaded_scalar_entry(ScalarType::Interval);
-        e.interval_input = Some(Arc::new(crate::interval::parse_interval));
-        e.interval_output = Some(Arc::new(crate::interval::render_interval));
-        e.packing = Some(crate::format::type_directory::INTERVAL_TYPMOD);
-        HostEntry(Arc::new(e))
-    })
+    &builtins().entries[15]
 }
 
 /// `decimal`'s rule from typmod to stored width (layout-classes.md §13.7 7h item 2; decimal.md
-/// §6a): a `numeric(p,s)` table column takes a 2-byte slot for `p ≤ 4`, 4 for `p ≤ 9`, 8 for
-/// `p ≤ 18` and 16 for `p ≤ 38` (format.md "Fixed-width column slot"; v61 for 16); a wider
+/// §6a), its codec's: a `numeric(p,s)` table column takes a 2-byte slot for `p ≤ 4`, 4 for `p ≤ 9`,
+/// 8 for `p ≤ 18` and 16 for `p ≤ 38` (format.md "Fixed-width column slot"; v61 for 16); a wider
 /// precision or an unconstrained `numeric` keeps the variable-width codec (0). The class is
 /// `decimal` at every width (§14 item 10).
-fn decimal_width_of_typmod(tm: Typmod) -> u8 {
+pub(crate) fn decimal_width_of_typmod(tm: Typmod) -> u8 {
     match tm.decimal.map(|d| d.precision) {
         Some(1..=4) => 2,
         Some(5..=9) => 4,
@@ -1533,153 +1463,23 @@ fn decimal_width_of_typmod(tm: Typmod) -> u8 {
     }
 }
 
-/// The preloaded `json`, `jsonb` and `jsonpath` (layout-classes.md §13.7 7j, host-types.md §2.2),
-/// from their scalars.toml rows (category `U`, not preferred): `json` of class `varbytes` and
-/// `jsonpath` of class `varbytes`, both not comparable (their rows' `equality` and `order` are
-/// `none`, which [`preloaded_scalar_entry`] reads), and `jsonb` of its own class `jsonb`, entered
-/// seventeenth to nineteenth after `interval`. Their input and output are `json_in` / `json_out`
-/// ([`crate::json::validate_json`]: the well-formedness check with its `22P02` texts and the `54001`
-/// nesting gate, the text kept verbatim, json.md §4, §6.2), `jsonb_in` / `jsonb_out`
-/// ([`crate::json::jsonb_in`]: the canonicalized node tree with its `22P02` and `22P05` texts;
-/// [`crate::json::jsonb_out`]: the canonical rendering, json.md §2, §6.2) and `jsonpath_in` /
-/// `jsonpath_out` (the jsonpath compiler with its `42601`, `22P02` and `0A000` texts, under the
-/// ASCII casing table as the type-level input reads no environment; the canonical render,
-/// jsonpath.md §2, §2.3). Every one is storable: a `jsonpath` value is stored as its canonical
-/// text, as json's (jsonpath.md §1, format v75). Their values stay inline ([`Value::Json`], [`Value::Jsonb`], [`Value::JsonPath`]) and their
-/// catalog type stays `Type::Scalar` of their own scalar: the entries are type-level only, and the
-/// operators, functions, casts, the jsonpath compiler and evaluator and the GIN `jsonb_ops` terms
-/// stay intrinsic (7j item 4). No host type may claim the class `jsonb`.
+/// The preloaded `json`, `jsonb` and `jsonpath` (layout-classes.md §13.7 7j): `json` and `jsonpath`
+/// of class `varbytes`, both not comparable (their rows' `equality` and `order` are `none`), and
+/// `jsonb` of its own class `jsonb`; codecs `json_io`, `jsonb_io` and `jsonpath_io`. Every one is
+/// storable (a `jsonpath` value as its canonical text, jsonpath.md §1, format v75). No host type may
+/// claim the class `jsonb`.
 pub(crate) fn json_entry() -> &'static HostEntry {
-    static JSON: OnceLock<HostEntry> = OnceLock::new();
-    JSON.get_or_init(|| {
-        let mut e = preloaded_scalar_entry(ScalarType::Json);
-        e.string_input = Some(Arc::new(|text: &str| {
-            crate::json::validate_json(text)?;
-            Ok(text.to_string())
-        }));
-        e.string_output = Some(Arc::new(|v: &str| v.to_string()));
-        HostEntry(Arc::new(e))
-    })
+    &builtins().entries[16]
 }
 
 /// The preloaded `jsonb` ([`json_entry`]).
 pub(crate) fn jsonb_entry() -> &'static HostEntry {
-    static JSONB: OnceLock<HostEntry> = OnceLock::new();
-    JSONB.get_or_init(|| {
-        let mut e = preloaded_scalar_entry(ScalarType::Jsonb);
-        e.jsonb_input = Some(Arc::new(crate::json::jsonb_in));
-        e.jsonb_output = Some(Arc::new(crate::json::jsonb_out));
-        HostEntry(Arc::new(e))
-    })
+    &builtins().entries[17]
 }
 
 /// The preloaded `jsonpath` ([`json_entry`]).
 pub(crate) fn jsonpath_entry() -> &'static HostEntry {
-    static JSONPATH: OnceLock<HostEntry> = OnceLock::new();
-    JSONPATH.get_or_init(|| {
-        let mut e = preloaded_scalar_entry(ScalarType::JsonPath);
-        e.string_input = Some(Arc::new(|text: &str| {
-            Ok(crate::jsonpath::JsonPath::compile(text, None)?.render())
-        }));
-        e.string_output = Some(Arc::new(|v: &str| v.to_string()));
-        HostEntry(Arc::new(e))
-    })
-}
-
-/// A preloaded entry with no I/O yet (`decimal`, `interval`, the json types: layout-classes.md
-/// §13.7 7h, 7j): its class, category and preferred flag from its scalar's layout row. A row whose
-/// `equality` and `order` are `none` (`json`, `jsonpath`) is a not-comparable type
-/// (layout-classes.md §13.3 item 4, §13.7 7j item 3).
-fn preloaded_scalar_entry(s: ScalarType) -> HostTypeEntry {
-    let row = s.layout();
-    let mut layout = HostLayout::of_class(row.class, 0);
-    if row.equality == crate::layout_gen::RULE_NONE && row.order == crate::layout_gen::RULE_NONE {
-        layout.kind = HOST_KIND_NOT_COMPARABLE;
-    }
-    HostTypeEntry {
-        name: s.canonical_name().to_string(),
-        component_id: "jed".to_string(),
-        version: 0,
-        layout,
-        input: None,
-        output: None,
-        int_input: None,
-        int_output: None,
-        bool_input: None,
-        bool_output: None,
-        float_input: None,
-        float_output: None,
-        string_input: None,
-        string_output: None,
-        decimal_input: None,
-        decimal_output: None,
-        interval_input: None,
-        interval_output: None,
-        jsonb_input: None,
-        jsonb_output: None,
-        width_of_typmod: None,
-        gist: None,
-        key: None,
-        unavailable: None,
-        scalar: Some(s),
-        dir_flags: preloaded_dir_flags(s),
-        packing: None,
-        category: s.layout().category,
-        preferred: s.layout().preferred,
-        typmod: None,
-        class_rule: None,
-        spill_id: OnceLock::new(),
-    }
-}
-
-/// A preloaded entry of an integer class whose values stay inline (an integer, a temporal type:
-/// layout-classes.md §13.7 7b, 7c): its class, category and preferred flag from its scalar's layout
-/// row, `input` and `output` as its I/O.
-fn preloaded_inline_entry(
-    s: ScalarType,
-    packing: Option<crate::format::type_directory::TypmodPacking>,
-    input: HostIntInput,
-    output: HostIntOutput,
-) -> HostEntry {
-    let class = match s {
-        ScalarType::Int16 => LayoutClass::Int16,
-        ScalarType::Int32 | ScalarType::Date => LayoutClass::Int32,
-        _ => LayoutClass::Int64,
-    };
-    HostEntry(Arc::new(HostTypeEntry {
-        name: s.canonical_name().to_string(),
-        component_id: "jed".to_string(),
-        version: 0,
-        layout: HostLayout::of_class(class, 0),
-        input: None,
-        output: None,
-        int_input: Some(input),
-        int_output: Some(output),
-        bool_input: None,
-        bool_output: None,
-        float_input: None,
-        float_output: None,
-        string_input: None,
-        string_output: None,
-        decimal_input: None,
-        decimal_output: None,
-        interval_input: None,
-        interval_output: None,
-        jsonb_input: None,
-        jsonb_output: None,
-        width_of_typmod: None,
-        gist: None,
-        key: None,
-        unavailable: None,
-        scalar: Some(s),
-        dir_flags: preloaded_dir_flags(s),
-        packing,
-        category: s.layout().category,
-        preferred: s.layout().preferred,
-        typmod: None,
-        class_rule: None,
-        spill_id: OnceLock::new(),
-    }))
+    &builtins().entries[18]
 }
 
 /// The preloaded type the catalog family of scalar `s` names (every built-in scalar has one —
@@ -3037,7 +2837,17 @@ pub(crate) fn builtin_prefix_accepts(symbol: &str, t: &crate::executor::Resolved
 /// in [`ExtensionRegistry`](crate::extension::ExtensionRegistry)).
 #[derive(Clone, Default)]
 pub(crate) struct HostTypeRegistry {
+    /// Every registered host type (host-types.md §2), searched by name.
     pub(crate) types: Vec<HostEntry>,
+    /// jed's own types, which `register_builtins` registers first (builtin-registration.md §3.6), in
+    /// registration order: process-wide entries, shared by every environment and never copied (a
+    /// registry's clone shares the list). SQL still names them through the built-in names
+    /// (`ScalarType::from_name`, [`preloaded_named`]), so they are kept apart from the host types the
+    /// name lookups search.
+    pub(crate) builtins: Arc<Vec<HostEntry>>,
+    /// Set while `register_builtins` registers jed's own types, the only registrations the reserved
+    /// empty component admits (builtin-registration.md §3.6 item 3).
+    seeding: bool,
     /// Every registered cast, in registration order; added only by [`add_cast`](Self::add_cast).
     pub(crate) casts: Vec<HostCastEntry>,
     /// The registered entries of the cast registry (layout-classes.md §13.9): each registered cast's
@@ -3077,8 +2887,36 @@ impl HostTypeRegistry {
         })
     }
 
+    /// Register jed's own scalar types through [`register_type`](Self::register_type)'s path, as a
+    /// host registers its own (builtin-registration.md §2, §3.6, D6): the role types first, then
+    /// every other built-in type, each group in scalars.toml order, under the reserved empty
+    /// component, which only this routine may register under (§3.6 item 3). A builder calls it
+    /// before the host's first call, so a host type reusing a built-in's name is `42710` like any
+    /// duplicate (D6).
+    pub(crate) fn register_builtins(&mut self) {
+        self.seeding = true;
+        for role in [true, false] {
+            for t in builtin_types() {
+                if t.builtin.is_some_and(|r| r.role == role)
+                    && let Err(e) = self.register(t)
+                {
+                    panic!("BUG: registering the built-in type {}: {e}", t.name);
+                }
+            }
+        }
+        self.seeding = false;
+    }
+
     /// Register a host type (the checks of `register_type`).
     pub(crate) fn register_type(&mut self, t: HostType) -> Result<()> {
+        self.register(&t)
+    }
+
+    /// The one registration path of a type, a host's or (while seeding) one of jed's own: the
+    /// checks of `register_type`, then the entry. A built-in registers its one process-wide entry
+    /// (§3.6 item 2), built by the same conversion ([`HostType::new_entry`]).
+    fn register(&mut self, t: &HostType) -> Result<()> {
+        let reserved = t.builtin.is_some() && self.seeding;
         if !is_host_type_name(&t.name) {
             return Err(EngineError::new(
                 SqlState::InvalidName,
@@ -3086,20 +2924,26 @@ impl HostTypeRegistry {
             ));
         }
         // A polymorphic pseudo-type name is a host signature's slot (extensibility.md §4.2.6).
-        if builtin_type_name(&t.name)
+        if (!reserved && builtin_type_name(&t.name))
             || crate::executor::is_polymorphic_type_name(&t.name)
             || self.host_type(&t.name).is_some()
+            || (reserved && self.builtins.iter().any(|e| e.name == t.name))
         {
             return Err(EngineError::new(
                 SqlState::DuplicateObject,
                 format!("type \"{}\" already exists", t.name),
             ));
         }
-        if t.component_id.is_empty() {
+        if t.component_id.is_empty() && !reserved {
             return Err(EngineError::new(
                 SqlState::InvalidParameterValue,
                 format!("host type {}: component identity must not be empty", t.name),
             ));
+        }
+        if let Some(codec) = &t.codec
+            && !reserved
+        {
+            crate::engine_codec::host_codec_error(&t.name, codec)?;
         }
         let mut width = 0u8;
         if t.class == LayoutClass::Bytes {
@@ -3196,43 +3040,15 @@ impl HostTypeRegistry {
             (true, false) => HOST_KIND_CUSTOM_KEY,
             (false, true) => HOST_KIND_NOT_COMPARABLE,
         };
-        self.types.push(HostEntry(Arc::new(HostTypeEntry {
-            name: t.name,
-            component_id: t.component_id,
-            version: t.version,
-            layout: HostLayout {
-                kind,
-                ..HostLayout::of_class(t.class, width)
-            },
-            input: t.input,
-            output: t.output,
-            int_input: t.int_input,
-            int_output: t.int_output,
-            bool_input: t.bool_input,
-            bool_output: t.bool_output,
-            float_input: None,
-            float_output: None,
-            string_input: None,
-            string_output: None,
-            decimal_input: None,
-            decimal_output: None,
-            interval_input: None,
-            interval_output: None,
-            jsonb_input: None,
-            jsonb_output: None,
-            width_of_typmod: None,
-            gist: None,
-            key: t.key,
-            unavailable: None,
-            scalar: None,
-            dir_flags: 0,
-            packing: None,
-            category: t.category as u8,
-            preferred: t.preferred,
-            typmod: t.typmod,
-            class_rule: t.class_rule,
-            spill_id: OnceLock::new(),
-        })));
+        if reserved {
+            let Some(e) = &t.interned else {
+                panic!("BUG: built-in type {} has no process-wide entry", t.name);
+            };
+            Arc::make_mut(&mut self.builtins).push(e.clone());
+            return Ok(());
+        }
+        self.types
+            .push(HostEntry(Arc::new(t.new_entry(kind, width))));
         Ok(())
     }
 
@@ -3267,6 +3083,14 @@ impl HostTypeRegistry {
         op: HostGistOpclass,
     ) -> Result<()> {
         let Some(pos) = self.types.iter().position(|e| e.name == type_name) else {
+            if self.builtins.iter().any(|e| e.name == type_name) {
+                // jed's own types are the reserved component's (builtin-registration.md D1's
+                // ownership, as a cast's): a host gives an opclass only to a type it registered.
+                return Err(EngineError::new(
+                    SqlState::InsufficientPrivilege,
+                    format!("must be owner of type {type_name}"),
+                ));
+            }
             return Err(EngineError::new(
                 SqlState::UndefinedObject,
                 format!("type \"{type_name}\" does not exist"),
@@ -4282,5 +4106,154 @@ mod tests {
             );
             assert_eq!(e.comparable(), s.has_equality(), "{s:?}");
         }
+    }
+
+    /// Every built-in type names its own codec, and its process-wide entry takes the codec's class
+    /// (builtin-registration.md §3.6 item 1). Mirrors impl/go TestEngineCodecsBound.
+    #[test]
+    fn builtin_types_name_their_codecs() {
+        for t in builtin_types() {
+            let c = t
+                .codec
+                .as_deref()
+                .and_then(crate::engine_codec::engine_codec_named)
+                .unwrap_or_else(|| panic!("built-in type {} names no codec", t.name));
+            assert_eq!(
+                c.row.builtin, t.name,
+                "codec {} is not {}'s",
+                c.row.name, t.name
+            );
+            let e = t.interned.as_ref().expect("a process-wide entry");
+            assert!(e.name == t.name && e.preloaded() && e.component_id.is_empty());
+            assert_eq!((c.row.class, usize::from(c.row.param)), (t.class, t.width));
+            assert_eq!(e.class(), c.row.class, "{}", t.name);
+            let s = ScalarType::from_name(&t.name).unwrap();
+            assert!(
+                Arc::ptr_eq(&preloaded_of_scalar(s).unwrap().0, &e.0),
+                "{}",
+                t.name
+            );
+        }
+    }
+
+    /// register_builtins registers the role types first, then the others, each in scalars.toml
+    /// order, and every builder (and every Environment it builds) holds the same process-wide
+    /// entries, apart from the host types the name lookups search. Mirrors impl/go
+    /// TestBuiltinTypesRegisteredRoleFirst.
+    #[test]
+    fn builtin_types_registered_role_first() {
+        let (r1, r2) = (
+            crate::extension::ExtensionRegistry::with_builtins(),
+            crate::extension::ExtensionRegistry::with_builtins(),
+        );
+        assert_eq!(r1.hosts.builtins.len(), builtin_types().len());
+        assert!(r1.hosts.types.is_empty());
+        let names: Vec<&str> = r1.hosts.builtins.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "i16",
+                "i32",
+                "i64",
+                "boolean",
+                "text",
+                "bpchar",
+                "decimal",
+                "f32",
+                "f64",
+                "bytea",
+                "uuid",
+                "timestamp",
+                "timestamptz",
+                "interval",
+                "date",
+                "time",
+                "json",
+                "jsonb",
+                "jsonpath",
+            ]
+        );
+        for (a, b) in r1.hosts.builtins.iter().zip(r2.hosts.builtins.iter()) {
+            assert!(
+                Arc::ptr_eq(&a.0, &b.0),
+                "built-in {} is not one entry",
+                a.name
+            );
+        }
+        let env = crate::Environment::builder().build();
+        let again = env.to_builder().build();
+        for e in [&env, &again] {
+            let hosts = &e.functions().hosts;
+            assert!(hosts.types.is_empty());
+            assert!(
+                hosts
+                    .builtins
+                    .iter()
+                    .zip(r1.hosts.builtins.iter())
+                    .all(|(a, b)| Arc::ptr_eq(&a.0, &b.0))
+                    && hosts.builtins.len() == r1.hosts.builtins.len()
+            );
+        }
+        assert!(Arc::ptr_eq(
+            &env.functions().hosts.builtins,
+            &again.functions().hosts.builtins
+        ));
+    }
+
+    /// A host type naming a codec: an unknown one is 42883, one not offered 0A000; a built-in's
+    /// name is 42710 and the reserved component 22023 for a host; a GiST opclass on a built-in is
+    /// 42501. Mirrors impl/go TestHostCodecTypeRegistration.
+    #[test]
+    fn host_codec_type_registration() {
+        let mut r = crate::extension::ExtensionRegistry::with_builtins();
+        let code = |res: Result<()>| res.unwrap_err().code().to_string();
+        let mut reg = |t: HostType| code(r.hosts.register_type(t));
+        assert_eq!(
+            reg(HostType::new_codec("nodate", "test/x", "nope_io")),
+            "42883"
+        );
+        assert_eq!(
+            reg(HostType::new_codec("myfloat", "test/x", "float64_io")),
+            "0A000"
+        );
+        assert_eq!(
+            reg(HostType::new_codec("mytime", "test/x", "time_io")),
+            "0A000"
+        );
+        assert_eq!(
+            reg(HostType::new_codec("date", "test/x", "date_io")),
+            "42710"
+        );
+        assert_eq!(
+            reg(HostType::new_codec("jsonb", "test/x", "bytea_io")),
+            "42710"
+        );
+        assert_eq!(reg(HostType::new_codec("isodate", "", "date_io")), "22023");
+        let op = HostGistOpclass {
+            name: "u".into(),
+            operators: Vec::new(),
+            leaf_key: None,
+            union: None,
+            consistent: None,
+        };
+        assert_eq!(code(r.hosts.register_gist_opclass("uuid", op)), "42501");
+        r.hosts
+            .register_type(HostType::new_codec("isodate", "test/x", "date_io"))
+            .unwrap();
+        let e = r.hosts.host_type("isodate").unwrap();
+        assert_eq!(e.class(), LayoutClass::Int32);
+        assert!(!e.preloaded() && e.component_id == "test/x");
+        let v = (e.int_input.as_ref().unwrap())("2024-02-29").unwrap();
+        assert_eq!((e.int_output.as_ref().unwrap())(v), "2024-02-29");
+        let iso = HostType::new_codec("isodate", "test/x", "date_io");
+        assert_eq!(iso.handle().int_value(0).as_host_int(), Some(0));
+        r.hosts
+            .register_type(HostType::new_codec("rawbytes", "test/x", "bytea_io"))
+            .unwrap();
+        let e = r.hosts.host_type("rawbytes").unwrap();
+        assert_eq!(e.class(), LayoutClass::Varbytes);
+        let body = (e.input.as_ref().unwrap())("\\x0aff").unwrap();
+        assert_eq!(body, [0x0a, 0xff]);
+        assert_eq!((e.output.as_ref().unwrap())(&body), "\\x0aff");
     }
 }

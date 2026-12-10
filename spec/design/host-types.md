@@ -189,7 +189,7 @@ The other classes need the custom equality, order and key of
 
 Every environment starts with jed's **preloaded types**, entered by the engine through this
 section's path before any host registration ([layout-classes.md §13.2](layout-classes.md)).
-*Registered through `RegisterType` (built 2026-12-09, Go; Rust and TypeScript following;
+*Registered through `RegisterType` (built 2026-12-09;
 [builtin-registration.md §3.6](builtin-registration.md) items 1–3):* `NewEnvironmentBuilder` calls
 `registerBuiltins`, which registers each built-in type as a `HostType` built from its scalars.toml
 row and naming its type codec (§2), the role types first (D6), under the reserved empty component

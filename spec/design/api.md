@@ -1823,7 +1823,9 @@ TS `class: "bool"`, and its value is built and read as a boolean (Go `BoolValue`
 A type may take its input and output from a named engine type codec instead of callbacks
 ([host-types.md §2](host-types.md), [builtin-registration.md §3.6](builtin-registration.md) item 1):
 Go `NewHostCodecType(name, componentID, codec)`, the class being the codec's, and `EngineCodecs()`
-listing the codecs offered (`date_io`, `bytea_io`, …; Rust and TypeScript following). jed's own
+listing the codecs offered (`date_io`, `bytea_io`, …); Rust `HostType::new_codec(name,
+component_id, codec)` and `engine_codecs()`; TypeScript `registerType({ name, componentId, codec })`
+and `engineCodecs()`. jed's own
 types register through the same `RegisterType`, first, when a builder is created.
 A `varbytes` type may instead compare by a custom key or be not comparable
 ([host-types.md §2.3](host-types.md)): Go `.WithKey(key)` / `.NotComparable()`, Rust

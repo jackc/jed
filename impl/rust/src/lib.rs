@@ -37,6 +37,7 @@ mod datetime_fn;
 mod datetime_units_gen;
 mod decimal;
 mod encoding;
+mod engine_codec;
 mod engine_kernel;
 mod enum_type;
 mod environment;
@@ -153,6 +154,7 @@ pub use extension::{
 // (builtin-registration.md D12).
 pub use kernel_registry::{Kernel, KernelField, KernelSlot};
 // The engine kernels a host function may name instead of a callback (extensibility.md §4.2.5).
+pub use engine_codec::engine_codecs;
 pub use engine_kernel::{EngineKernelInfo, EngineKernelSlot, engine_kernels};
 // Host aggregates (spec/design/extensibility.md §4.2.3).
 pub use host_aggregate::{
@@ -1112,6 +1114,8 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "host.kernel_context",
     // Host functions naming engine kernels (builtin-registration.md §3.2 item 5, D3).
     "host.engine_kernels",
+    // Host types naming engine type codecs (builtin-registration.md §3.6 item 1).
+    "host.type_codecs",
     // Host functions with family, polymorphic and container signatures
     // (builtin-registration.md §3.1 items 1–2, extensibility.md §4.2.6).
     "host.generic_signatures",

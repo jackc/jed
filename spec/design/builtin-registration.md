@@ -10,8 +10,8 @@
 > definitions, format v80) and item 4 (ordered-set and hypothetical-set aggregates and
 > ordered-set `CREATE AGGREGATE`, format v81) are built (2026-12-09); step 5a (§3.5 items 2–5 and D9's one
 > resolution algorithm, no format change) is built (2026-12-09); step 5b (§3.6 items 1–3:
-> built-in types through `RegisterType`, named type codecs, no format change) is built in the Go
-> core (2026-12-09), Rust and TypeScript following; retiring the non-role `scalarType` members
+> built-in types through `RegisterType`, named type codecs, no format change) is built
+> (2026-12-09); retiring the non-role `scalarType` members
 > (§3.6 item 5) moves after step 6 (§7).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
@@ -650,7 +650,7 @@ so.
    `HostType` cannot (intrinsic I/O for the float, decimal, interval and jsonb classes, the
    session-aware input of `timestamptz`, typmod packing, the family binding, `inline`) become
    registration fields, a named engine kernel supplying the codec, which a host type of the same
-   class may name too. L. *Built 2026-12-09 (step 5b, Go; Rust and TypeScript following):* the
+   class may name too. L. *Built 2026-12-09 (step 5b):* the
    **type codecs** are a second table of the kernel catalog, `kernels.toml` `[[codec]]` (codegen'd
    into `kernels_gen`, verify.rb check 26): one per scalars.toml type (`int32_io`, `date_io`,
    `timestamptz_io`, `jsonb_io`, …), each naming its type, its typmod packing (`none`, `length`,
@@ -1396,7 +1396,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    rule over the catalog); built-in common types come from `select_common_type` over the cast data
    (Go `commonBuiltinScalar`); §3.5 items 2–5 as built above. The derivation needed no special
    case; the corpus moved only where cast ownership and the new host-cast cases change it.
-   **5b built in Go** (2026-12-09; Rust and TypeScript following; no format change): §3.6 items
+   **5b built** (2026-12-09; no format change): §3.6 items
    1–3 as built above — `registerBuiltins` registers every built-in scalar type through
    `RegisterType`, the role types first, each naming its type codec from kernels.toml's
    `[[codec]]` table; each built-in's entry is one process-wide object with its constant id; the

@@ -736,7 +736,7 @@ Not overloadable:
 2026-12-09). A host binds a prefix symbol to a registered one-argument function: Go
 `NewHostPrefixOperator(symbol, function, operand)`, Rust `HostOperator::prefix(symbol, function,
 operand)`, TypeScript `{ symbol, function, right, prefix: true }`, registered with
-`RegisterOperator` (Rust and TS following). The symbol is `-` or any symbol that lexes as one
+`RegisterOperator`. The symbol is `-` or any symbol that lexes as one
 operator token and parses in prefix position (`~`, `!!`, `@-`, …; PostgreSQL's `~inet`); the
 function takes exactly the operand type (`42883`). The facts are a binary operator's where
 PostgreSQL allows them: a commutator is `42P13` ("only binary operators can have commutators", as

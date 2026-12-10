@@ -19,8 +19,8 @@ import {
   RULE_CUSTOM,
   RULE_NONE,
   SCALAR_LAYOUTS,
+  type ScalarLayoutRow,
 } from "./layout_gen.ts";
-import { INTERVAL_QUALIFIERS } from "./datetime_units_gen.ts";
 import {
   ALL_SCALAR_TYPES,
   type DecimalTypmod,
@@ -32,16 +32,17 @@ import {
   scalarTypeFromName,
   type TemporalTypmod,
 } from "./types.ts";
-import { parseUuid, renderUuid } from "./uuid.ts";
-import { decodeByteaLiteral, renderByteaHex } from "./bytea.ts";
-import { parseDate, renderDate } from "./date.ts";
-import { parseTime, renderTime } from "./time.ts";
 import {
-  MAX_TIMESTAMP_PRECISION,
-  parseTimestamp,
-  renderTimestamp,
-  renderTimestamptz,
-} from "./timestamp.ts";
+  type EngineCodec,
+  engineCodecNamed,
+  hostCodecError,
+  type PreloadedDecimalIO,
+  type PreloadedFloatIO,
+  type PreloadedIntervalIO,
+  type PreloadedJsonbIO,
+  type PreloadedStringIO,
+} from "./engine_codec.ts";
+import { ENGINE_CODEC_ROWS } from "./kernels_gen.ts";
 import type { Value } from "./value.ts";
 import type { ResolvedType } from "./executor.ts";
 import type { OperDef } from "./opdef.ts";
@@ -128,6 +129,25 @@ export interface HostTypmodSpec<A> {
 // with others in CASE, COALESCE, VALUES and set operations; a preferred type is its category's
 // preferred one, as text is among the string types.
 export type HostTypeSpec = HostBytesTypeSpec | HostIntTypeSpec | HostBoolTypeSpec;
+
+// HostCodecTypeSpec registers a type whose text input and output are the named engine type codec
+// `codec` (spec/functions/kernels.toml [[codec]], builtin-registration.md §3.6 item 1; host-types.md
+// §2): its layout class is the codec's, and its values are of that class's host form — a body for
+// bytes(n) and varbytes, a bigint for an integer class, a boolean for bool. engineCodecs() lists the
+// codecs offered; naming one that does not exist is SQLSTATE 42883 at registration, and one not
+// offered to a host type (its class not yet a host's, or it has a type modifier or reads the session)
+// 0A000. `key` and `comparable: false` are varbytes only, as for HostBytesTypeSpec. registerType takes
+// it as an overload beside HostTypeSpec, so a HostTypeSpec literal keeps its contextual typing.
+export interface HostCodecTypeSpec {
+  name: string;
+  componentId: string;
+  codec: string;
+  version?: number;
+  key?: HostTypeKey;
+  comparable?: boolean;
+  category?: string;
+  preferred?: boolean;
+}
 
 // HostTypeKey is a host type's custom key (spec/design/host-types.md §2.3): a total function of a
 // value's body whose bytes order and equate the type's values. It cannot fail and must be pure.
@@ -362,70 +382,6 @@ export const NO_TYPMOD_PARTS: TypmodParts = { decimal: null, varcharLen: null, t
 export type PreloadedTypmod = {
   pack: (tm: TypmodParts) => number;
   unpack: (v: number) => TypmodParts | null;
-};
-
-// MAX_LENGTH_TYPMOD is varchar(n)'s and char(n)'s largest n (types.md §15).
-const MAX_LENGTH_TYPMOD = 10485760;
-
-// LENGTH_TYPMOD is text's, varchar's and bpchar's packing: the length n.
-const LENGTH_TYPMOD: PreloadedTypmod = {
-  pack: (tm) => tm.varcharLen ?? -1,
-  unpack: (v) =>
-    v < 1 || v > MAX_LENGTH_TYPMOD ? null : { decimal: null, varcharLen: v, temporal: null },
-};
-
-// DECIMAL_TYPMOD is decimal's packing: p << 16 | (s & 0xFFFF), s as an i16.
-const DECIMAL_TYPMOD: PreloadedTypmod = {
-  pack: (tm) =>
-    tm.decimal === null ? -1 : (tm.decimal.precision << 16) | (tm.decimal.scale & 0xffff) | 0,
-  unpack: (v) => {
-    const p = v >>> 16;
-    const raw = v & 0xffff;
-    const s = raw >= 0x8000 ? raw - 0x10000 : raw;
-    if (v < 0 || p < 1 || p > 1000 || s < -1000 || s > 1000) return null;
-    return { decimal: { precision: p, scale: s }, varcharLen: null, temporal: null };
-  },
-};
-
-// PRECISION_TYPMOD is timestamp's, timestamptz's and time's packing: the fractional-second precision.
-const PRECISION_TYPMOD: PreloadedTypmod = {
-  pack: (tm) => tm.temporal?.precision ?? -1,
-  unpack: (v) =>
-    v < 0 || v > MAX_TIMESTAMP_PRECISION
-      ? null
-      : { decimal: null, varcharLen: null, temporal: { fields: 0, precision: v } },
-};
-
-// INTERVAL_NO_PRECISION is the low half of interval's typmod when it has no precision.
-const INTERVAL_NO_PRECISION = 0xffff;
-
-// INTERVAL_TYPMOD is interval's packing: fields << 16 | precision, the fields its datetime_units.toml
-// qualifier code (0 for none) and 0xFFFF for no precision; neither is −1.
-const INTERVAL_TYPMOD: PreloadedTypmod = {
-  pack: (tm) => {
-    const t = tm.temporal;
-    if (t === null) return -1;
-    const prec = t.precision ?? INTERVAL_NO_PRECISION;
-    if (t.fields === 0 && prec === INTERVAL_NO_PRECISION) return -1;
-    return (t.fields << 16) | prec | 0;
-  },
-  unpack: (v) => {
-    if (v < 0) return null;
-    const fields = v >>> 16;
-    const prec = v & 0xffff;
-    if (fields > 0xff) return null;
-    if (prec !== INTERVAL_NO_PRECISION && prec > MAX_TIMESTAMP_PRECISION) return null;
-    if (fields === 0 && prec === INTERVAL_NO_PRECISION) return null;
-    if (fields !== 0) {
-      const q = INTERVAL_QUALIFIERS.find((x) => x.code === fields);
-      if (q === undefined || (prec !== INTERVAL_NO_PRECISION && q.least !== "second")) return null;
-    }
-    return {
-      decimal: null,
-      varcharLen: null,
-      temporal: { fields, precision: prec === INTERVAL_NO_PRECISION ? null : prec },
-    };
-  },
 };
 
 // preloadedDirFlags is a preloaded type's type-directory flags from its scalars.toml rules
@@ -837,520 +793,164 @@ const CARRIER: Partial<Record<LayoutClass, ScalarType>> = {
   varbytes: "bytea",
 };
 
-// UUID_LAYOUT_ROW is uuid's scalars.toml row, whose category and preferred flag the preloaded type
-// takes (host-types.md §2.4).
-const UUID_LAYOUT_ROW = SCALAR_LAYOUTS.find((r) => r.id === "uuid")!;
-
-// UUID_HOST is the preloaded `uuid` (layout-classes.md §13.2, host-types.md §2.2): class bytes(16)
-// from its scalars.toml row, uuid_in and uuid_out as its input and output (its input raises its own
-// 22P02 text). It is never in a registry: SQL finds it by name before the registered types
-// (hostTypeNamed), and its values carry this one entry.
-export const UUID_HOST: HostTypeEntry = new HostTypeEntry(
-  "uuid",
-  "jed",
-  0,
-  (text: string): Uint8Array => {
-    const r = parseUuid(text);
-    if ("error" in r) {
-      throw engineError(
-        "invalid_text_representation",
-        "invalid input syntax for type uuid: " + r.error,
-      );
-    }
-    return r.bytes;
-  },
-  renderUuid,
-  null,
-  "",
-  { classCode: HOST_CLASS_CODE.get("bytes")!, width: 16, gist: false, kind: 0 },
-  null,
-  null,
-  { family: "uuid", scalar: "uuid" },
-  null,
-  UUID_LAYOUT_ROW.category,
-  UUID_LAYOUT_ROW.preferred,
-);
-
-// UUID_RT is uuid's resolved type: the preloaded host type.
-export const UUID_RT: ResolvedType = { kind: "host", t: UUID_HOST };
-
-// BYTEA_LAYOUT_ROW is bytea's scalars.toml row, whose category and preferred flag the preloaded type
-// takes (host-types.md §2.4).
-const BYTEA_LAYOUT_ROW = SCALAR_LAYOUTS.find((r) => r.id === "bytea")!;
-
-// BYTEA_HOST is the preloaded `bytea` (layout-classes.md §13.7, host-types.md §2.2): class varbytes
-// from its scalars.toml row, byteain and byteaout (types.md §13) as its input and output (its input
-// raises its own 22P02 texts). It is entered after uuid and, like it, is never in a registry.
-export const BYTEA_HOST: HostTypeEntry = new HostTypeEntry(
-  "bytea",
-  "jed",
-  0,
-  decodeByteaLiteral,
-  renderByteaHex,
-  null,
-  "",
-  { classCode: HOST_CLASS_CODE.get("varbytes")!, width: 0, gist: false, kind: 0 },
-  null,
-  null,
-  { family: "bytea", scalar: "bytea" },
-  null,
-  BYTEA_LAYOUT_ROW.category,
-  BYTEA_LAYOUT_ROW.preferred,
-);
-
-// BYTEA_RT is bytea's resolved type: the preloaded host type.
-export const BYTEA_RT: ResolvedType = { kind: "host", t: BYTEA_HOST };
-
-// intInputHook is the integers' text input, parseIntLiteral (set by kernels.ts, which owns it and
-// imports this module).
-let intInputHook: ((text: string, ty: ScalarType) => bigint) | null = null;
-
-export function setIntInputHook(f: (text: string, ty: ScalarType) => bigint): void {
-  intInputHook = f;
-}
-
-// timestamptzInputHook is timestamptz_in in UTC, parseTimestamptz with an offset-less input read at
-// +00 (set by timezone.ts, which owns it and imports, through format.ts, this module).
-let timestamptzInputHook: ((text: string) => bigint) | null = null;
-
-export function setTimestamptzInputHook(f: (text: string) => bigint): void {
-  timestamptzInputHook = f;
-}
-
-// preloadedInlineType builds a preloaded type of an integer class whose values stay inline (an
-// integer, a temporal type: layout-classes.md §13.7 7b, 7c): its class, category and preferred flag
-// from its scalars.toml row, input and output as its I/O. Its entry is type-level only: the catalog
-// binding, the registry's names, persistence by stable code.
-function preloadedInlineType(
-  s: ScalarType,
-  family: string,
-  input: HostIntInput,
-  output: HostIntOutput,
-  typmod: PreloadedTypmod | null = null,
-): HostTypeEntry {
-  const row = SCALAR_LAYOUTS.find((r) => r.id === s)!;
-  return new HostTypeEntry(
-    s,
-    "jed",
-    0,
-    null,
-    null,
-    null,
-    "",
-    { classCode: HOST_CLASS_CODE.get(row.class)!, width: row.param, gist: false, kind: 0 },
-    input,
-    output,
-    { family, scalar: s, inline: true, ...(typmod !== null ? { typmod } : {}) },
-    null,
-    row.category,
-    row.preferred,
-  );
-}
-
-// preloadedIntType builds a preloaded integer (layout-classes.md §13.7 7b): int2in/int4in/int8in
-// (parseIntLiteral: types.md §5's 22P02 and 22003) and int2out/int4out/int8out (the decimal digits)
-// as its input and output.
-function preloadedIntType(s: "i16" | "i32" | "i64"): HostTypeEntry {
-  return preloadedInlineType(
-    s,
-    "integer",
-    (text: string): bigint => intInputHook!(text, s),
-    (v: bigint): string => v.toString(),
-  );
-}
-
-// I16_HOST, I32_HOST and I64_HOST are the preloaded integers (layout-classes.md §13.7 7b,
-// host-types.md §2.2), entered third to fifth after uuid and bytea, of classes int16, int32 and
-// int64, persisted as stable type codes 1, 2 and 3. Their values stay inline ({kind: "int"}), so no
-// value carries one, and their resolved type stays the intrinsic integer type.
-export const I16_HOST: HostTypeEntry = preloadedIntType("i16");
-export const I32_HOST: HostTypeEntry = preloadedIntType("i32");
-export const I64_HOST: HostTypeEntry = preloadedIntType("i64");
-
-// DATE_HOST, TIME_HOST, TIMESTAMP_HOST and TIMESTAMPTZ_HOST are the preloaded temporal types
-// (layout-classes.md §13.7 7c, host-types.md §2.2), entered sixth to ninth: date of class int32,
-// time, timestamp and timestamptz of class int64, persisted as stable type codes 16, 24, 9 and 10.
-// Their input and output are the existing literal parsing and canonical rendering (date_in/date_out,
-// time_in/time_out, timestamp_in/timestamp_out, timestamptz_in/timestamptz_out: date.md §2–§3,
-// time.md §2–§3, timestamp.md §3–§4), with their 22007/22008 texts; timestamptz's, which read and
-// render an instant relative to a zone, are taken in UTC (renderTimestamptz's canonical +00). None
-// reads the clock-relative specials. Like the integers' their values stay inline ({kind: "date"},
-// {kind: "time"}, {kind: "timestamp"}, {kind: "timestamptz"}), so the entries are type-level only:
-// the session-zone input and rendering, the specials and every cast stay the intrinsic ones (7c
-// item 3).
-export const DATE_HOST: HostTypeEntry = preloadedInlineType("date", "date", parseDate, renderDate);
-export const TIME_HOST: HostTypeEntry = preloadedInlineType(
-  "time",
-  "time",
-  parseTime,
-  renderTime,
-  PRECISION_TYPMOD,
-);
-export const TIMESTAMP_HOST: HostTypeEntry = preloadedInlineType(
-  "timestamp",
-  "timestamp",
-  parseTimestamp,
-  renderTimestamp,
-  PRECISION_TYPMOD,
-);
-export const TIMESTAMPTZ_HOST: HostTypeEntry = preloadedInlineType(
-  "timestamptz",
-  "timestamptz",
-  (text: string): bigint => timestamptzInputHook!(text),
-  renderTimestamptz,
-  PRECISION_TYPMOD,
-);
-
-// boolInputHook is boolean's text input, parseBoolLiteral (set by kernels.ts, which owns it and
-// imports this module).
-let boolInputHook: ((text: string) => boolean) | null = null;
-
-export function setBoolInputHook(f: (text: string) => boolean): void {
-  boolInputHook = f;
-}
-
-// BOOLEAN_LAYOUT_ROW is boolean's scalars.toml row, whose class, category and preferred flag the
-// preloaded type takes (host-types.md §2.4).
-const BOOLEAN_LAYOUT_ROW = SCALAR_LAYOUTS.find((r) => r.id === "boolean")!;
-
-// BOOL_HOST is the preloaded `boolean` (layout-classes.md §13.7 7d, host-types.md §2.2), entered
-// tenth: class bool from its scalars.toml row, persisted as stable type code 5, boolin
-// (parseBoolLiteral: PostgreSQL's literal forms, 22P02) and boolout (`t` and `f`) as its input and
-// output. Like the integers' its values stay inline ({kind: "bool"}), so the entry is type-level
-// only: three-valued logic, the connectives and every cast stay intrinsic.
-export const BOOL_HOST: HostTypeEntry = new HostTypeEntry(
-  "boolean",
-  "jed",
-  0,
-  null,
-  null,
-  null,
-  "",
-  {
-    classCode: HOST_CLASS_CODE.get(BOOLEAN_LAYOUT_ROW.class)!,
-    width: BOOLEAN_LAYOUT_ROW.param,
-    gist: false,
-    kind: 0,
-  },
-  null,
-  null,
-  { family: "boolean", scalar: "boolean", inline: true },
-  null,
-  BOOLEAN_LAYOUT_ROW.category,
-  BOOLEAN_LAYOUT_ROW.preferred,
-  null,
-  { input: (text: string): boolean => boolInputHook!(text), output: (v) => (v ? "t" : "f") },
-);
-
-// floatInputHook is the floats' text input, parseFloatLiteral (set by kernels.ts, which owns it and
-// imports this module); floatOutputHook is their output, renderFloatPg (set by value.ts, likewise).
-let floatInputHook: ((text: string, ty: ScalarType) => number) | null = null;
-let floatOutputHook: ((v: number, is32: boolean) => string) | null = null;
-
-export function setFloatInputHook(f: (text: string, ty: ScalarType) => number): void {
-  floatInputHook = f;
-}
-
-export function setFloatOutputHook(f: (v: number, is32: boolean) => string): void {
-  floatOutputHook = f;
-}
-
-// PreloadedFloatIO is a preloaded float's input and output (HostTypeEntry.floatInput, floatOutput).
-type PreloadedFloatIO = { input: (text: string) => number; output: (v: number) => string };
-
-// preloadedFloatType builds a preloaded float (layout-classes.md §13.7 7f): its class, category and
-// preferred flag from its scalars.toml row, float4in/float8in (parseFloatLiteral: float.md §4's
-// spellings, with its 22P02 and 22003 texts) and float4out/float8out (renderFloatPg: the shortest
-// round trip, float.md §9) as its input and output.
-function preloadedFloatType(s: "f32" | "f64"): HostTypeEntry {
-  const row = SCALAR_LAYOUTS.find((r) => r.id === s)!;
-  return new HostTypeEntry(
-    s,
-    "jed",
-    0,
-    null,
-    null,
-    null,
-    "",
-    { classCode: HOST_CLASS_CODE.get(row.class)!, width: row.param, gist: false, kind: 0 },
-    null,
-    null,
-    { family: "float", scalar: s, inline: true },
-    null,
-    row.category,
-    row.preferred,
-    null,
-    null,
-    {
-      input: (text: string): number => floatInputHook!(text, s),
-      output: (v: number): string => floatOutputHook!(v, s === "f32"),
-    },
-  );
-}
-
-// F32_HOST and F64_HOST are the preloaded floats (layout-classes.md §13.7 7f, host-types.md §2.2),
-// entered eleventh and twelfth, of classes float32 and float64 (category N, f64 preferred),
-// persisted as stable type codes 13 and 12. Like the integers' their values stay inline ({kind:
-// "f32"}, {kind: "f64"}), so the entries are type-level only: no engine path calls this input or
-// output, and the arithmetic, casts, promotion, aggregates, functions and renderings stay intrinsic
-// (7f item 2). No host may claim a float class (float32 and float64 stay `host = false`).
-export const F32_HOST: HostTypeEntry = preloadedFloatType("f32");
-export const F64_HOST: HostTypeEntry = preloadedFloatType("f64");
-
-// stringInputHook is the string types' text check, checkTextEncoding (set by kernels.ts, which imports
-// lexer.ts, its owner, and this module; host_type.ts importing lexer.ts would close an import cycle).
-let stringInputHook: ((text: string) => void) | null = null;
-
-export function setStringInputHook(f: (text: string) => void): void {
-  stringInputHook = f;
-}
-
-// PreloadedStringIO is a preloaded string type's input and output (HostTypeEntry.stringInput,
-// stringOutput).
-type PreloadedStringIO = { input: (text: string) => string; output: (v: string) => string };
-
-// preloadedStringType builds a preloaded string type (layout-classes.md §13.7 7g): its class,
-// category and preferred flag from its scalars.toml row, textin/bpcharin (checkTextEncoding: valid
-// UTF-8 without NUL, else 22021 naming the bad sequence, the text kept as written) and
-// textout/bpcharout (the text itself) as its input and output. bpchar's padding is its length
-// typmod's (bpchar.md §3), which stays intrinsic like varchar(n)'s (7g item 3): the type-level input
-// of an unbounded bpchar keeps the text as written.
-function preloadedStringType(s: "text" | "bpchar"): HostTypeEntry {
-  const row = SCALAR_LAYOUTS.find((r) => r.id === s)!;
-  return new HostTypeEntry(
-    s,
-    "jed",
-    0,
-    null,
-    null,
-    null,
-    "",
-    { classCode: HOST_CLASS_CODE.get(row.class)!, width: row.param, gist: false, kind: 0 },
-    null,
-    null,
-    { family: s, scalar: s, inline: true, typmod: LENGTH_TYPMOD },
-    null,
-    row.category,
-    row.preferred,
-    null,
-    null,
-    null,
-    {
-      input: (text: string): string => {
-        stringInputHook!(text);
-        return text;
-      },
-      output: (v: string): string => v,
-    },
-  );
-}
-
-// TEXT_HOST and BPCHAR_HOST are the preloaded string types (layout-classes.md §13.7 7g,
-// host-types.md §2.2), entered thirteenth and fourteenth, both of class varbytes (category S, text
-// preferred), persisted as stable type codes 4 and 23. varchar(n) is text with a length typmod, not
-// a type of its own. Like the integers' their values stay inline ({kind: "text"}, {kind: "bpchar"}),
-// never held as bodies like bytea's (the same class), so the entries are type-level only: no engine
-// path calls this input or output, and collation, bpchar's key and padding, the varchar(n) check,
-// pattern matching and every string function, operator and cast stay intrinsic (7g item 3).
-export const TEXT_HOST: HostTypeEntry = preloadedStringType("text");
-export const BPCHAR_HOST: HostTypeEntry = preloadedStringType("bpchar");
-
-// decimalInputHook is numeric_in with no typmod, parseDecimalLiteral plus the unconstrained value caps
-// (Decimal.checkCap), and intervalInputHook and intervalOutputHook are interval_in with no typmod and
-// interval_out, parseInterval and renderInterval (set by kernels.ts, which imports their owners and
-// this module; host_type.ts importing interval.ts would evaluate timezone.ts, which sets a hook here,
-// before this module).
-let decimalInputHook: ((text: string) => Decimal) | null = null;
-let intervalInputHook: ((text: string) => Interval) | null = null;
-let intervalOutputHook: ((v: Interval) => string) | null = null;
-
-export function setDecimalIntervalHooks(
-  decimalInput: (text: string) => Decimal,
-  intervalInput: (text: string) => Interval,
-  intervalOutput: (v: Interval) => string,
-): void {
-  decimalInputHook = decimalInput;
-  intervalInputHook = intervalInput;
-  intervalOutputHook = intervalOutput;
-}
-
-// PreloadedDecimalIO and PreloadedIntervalIO are the preloaded decimal's and interval's input and
-// output (HostTypeEntry.decimalInput, decimalOutput, intervalInput, intervalOutput).
-type PreloadedDecimalIO = { input: (text: string) => Decimal; output: (v: Decimal) => string };
-type PreloadedIntervalIO = { input: (text: string) => Interval; output: (v: Interval) => string };
-
 // WidthOfTypmod is a type's rule from a declared typmod to a table column's stored slot width
 // (HostTypeEntry.widthOfTypmod): 0 keeps the class's variable-width codec.
 export type WidthOfTypmod = (tm: Typmod) => 0 | 2 | 4 | 8 | 16;
 
-// decimalWidthOfTypmod is decimal's rule from typmod to stored width (layout-classes.md §13.7 7h
-// item 2; decimal.md §6a): a numeric(p,s) table column takes a 2-byte slot for p <= 4, 4 for p <= 9,
-// 8 for p <= 18 and 16 for p <= 38 (format.md "Fixed-width column slot"; v61 for 16); a wider
-// precision or an unconstrained numeric keeps the variable-width codec (0). The class is decimal at
-// every width (§14 item 10).
-function decimalWidthOfTypmod(tm: Typmod): 0 | 2 | 4 | 8 | 16 {
-  if (tm.decimal === null) return 0;
-  const p = tm.decimal.precision;
-  if (p < 1 || p > 38) return 0;
-  return p <= 4 ? 2 : p <= 9 ? 4 : p <= 18 ? 8 : 16;
+// The built-in scalar types are registrations (builtin-registration.md §3.6 items 1–2, D6): each is
+// a HostCodecTypeSpec built from its scalars.toml row (BUILTIN_TYPES) that names its type codec
+// (spec/functions/kernels.toml [[codec]]), and registerBuiltins registers every one through the
+// host-type registration path (addHostType), the role types first. A built-in's entry is built once
+// per process by the same conversion the path applies to a host type (newEntry), in a fixed order
+// below, so every environment registers the same entry (§3.6 item 2): uuid first, then bytea, the
+// integers, the temporal types, boolean, the floats, the string types, decimal, interval and the json
+// types (host-types.md §2.2).
+//
+// uuid and bytea hold their values as host bodies (layout-classes.md §13.2, §13.7); every other
+// built-in keeps its inline value form ({kind: "int"}, {kind: "date"}, {kind: "text"}, {kind:
+// "jsonb"}, …: 7b item 6, 7c item 4, 7d item 4, 7f item 3, 7g item 5, 7h item 5, 7j item 6), its
+// catalog binding carrying its own scalar, which every scalar reader reads. The type-level input and
+// output are its codec's; the session-zone input and rendering of timestamptz, the typmods'
+// application and every cast stay the engine's (7c item 3, 7g item 3, 7h item 3). The family binding,
+// the inline value form and the role are fields a host type does not set (builtin-registration.md
+// §5).
+
+// BuiltinType is one of jed's own types as a registration: the spec registerBuiltins passes, its
+// scalars.toml row, its codec, and its one process-wide entry (set by builtinEntry).
+type BuiltinType = {
+  spec: HostCodecTypeSpec;
+  row: ScalarLayoutRow;
+  codec: EngineCodec;
+  entry: HostTypeEntry | null;
+};
+
+// BUILTIN_TYPES is every built-in scalar type as a registration, in scalars.toml order
+// (builtin-registration.md §3.6 item 1), under the reserved empty component. Each names its codec,
+// the codec row naming the type. A row whose equality and order are `none` (json, jsonpath) is a
+// not-comparable type (layout-classes.md §13.3 item 4, §13.7 7j item 3); bpchar's custom comparison
+// stays the engine's (7g item 3), so it keeps the class kind.
+const BUILTIN_TYPES: readonly BuiltinType[] = SCALAR_LAYOUTS.map((row) => {
+  let codec = "";
+  for (const c of ENGINE_CODEC_ROWS) if (c.builtin === row.id) codec = c.name;
+  return {
+    spec: {
+      name: row.id,
+      componentId: "",
+      codec,
+      comparable: !(row.equality === RULE_NONE && row.order === RULE_NONE),
+      category: row.category,
+      preferred: row.preferred,
+    },
+    row,
+    codec: engineCodecNamed(codec)!,
+    entry: null,
+  };
+});
+
+// builtinEntry builds the process-wide entry of the built-in type named name.
+function builtinEntry(name: string): HostTypeEntry {
+  const b = BUILTIN_TYPES.find((t) => t.row.id === name);
+  if (b === undefined) throw new Error(`BUG: no built-in type ${name}`);
+  const kind = b.spec.comparable === false ? HOST_KIND_NOT_COMPARABLE : HOST_KIND_CLASS;
+  const layout: HostLayout = {
+    classCode: HOST_CLASS_CODE.get(b.row.class)!,
+    width: b.row.param,
+    gist: false,
+    kind,
+  };
+  b.entry = newEntry(
+    b.spec,
+    layout,
+    0,
+    b.row.category,
+    b.row.preferred,
+    null,
+    null,
+    b.codec,
+    b.row,
+  );
+  return b.entry;
 }
 
-// preloadedDecimalIntervalType builds the preloaded decimal or interval (layout-classes.md §13.7
-// 7h): its class, category and preferred flag from its scalars.toml row (decimal category N, not
-// preferred; interval category T, preferred). decimal's input is numeric_in (decimal.md §6's
-// spellings and 22P02 texts, with the value caps of an unconstrained numeric, 22003) and its output
-// numeric_out (the value at its display scale); interval's are interval_in (interval.md §3's
-// PostgreSQL subset with its 22007 and 22008 texts) and interval_out (IntervalStyle postgres). The
-// type-level input takes no typmod: a numeric(p,s) or an interval qualifier or precision stays the
-// typmod's, intrinsic (7h item 3). decimal's entry carries its typmod-to-width rule (7h item 2).
-function preloadedDecimalIntervalType(s: "decimal" | "interval"): HostTypeEntry {
-  const row = SCALAR_LAYOUTS.find((r) => r.id === s)!;
-  const dec = s === "decimal";
-  return new HostTypeEntry(
-    s,
-    "jed",
-    0,
-    null,
-    null,
-    null,
-    "",
-    { classCode: HOST_CLASS_CODE.get(row.class)!, width: row.param, gist: false, kind: 0 },
-    null,
-    null,
-    { family: s, scalar: s, inline: true, typmod: dec ? DECIMAL_TYPMOD : INTERVAL_TYPMOD },
-    null,
-    row.category,
-    row.preferred,
-    null,
-    null,
-    null,
-    null,
-    dec
-      ? {
-          input: (text: string): Decimal => decimalInputHook!(text),
-          output: (v: Decimal): string => v.render(),
-        }
-      : null,
-    dec
-      ? null
-      : {
-          input: (text: string): Interval => intervalInputHook!(text),
-          output: (v: Interval): string => intervalOutputHook!(v),
-        },
-    dec ? decimalWidthOfTypmod : null,
-  );
-}
+// UUID_HOST is the preloaded `uuid` (layout-classes.md §13.2, host-types.md §2.2): class bytes(16)
+// from its scalars.toml row, uuid_in and uuid_out (uuid_io) as its input and output (its input raises
+// its own 22P02 text). It is in no frozen registry's name lookups: SQL finds it by name before the
+// registered types (hostTypeNamed), and its values carry this one entry.
+export const UUID_HOST: HostTypeEntry = builtinEntry("uuid");
+
+// UUID_RT is uuid's resolved type: the preloaded host type.
+export const UUID_RT: ResolvedType = { kind: "host", t: UUID_HOST };
+
+// BYTEA_HOST is the preloaded `bytea` (layout-classes.md §13.7, host-types.md §2.2): class varbytes
+// from its scalars.toml row, byteain and byteaout (bytea_io, types.md §13) as its input and output
+// (its input raises its own 22P02 texts). Like uuid it is in no frozen registry's name lookups.
+export const BYTEA_HOST: HostTypeEntry = builtinEntry("bytea");
+
+// BYTEA_RT is bytea's resolved type: the preloaded host type.
+export const BYTEA_RT: ResolvedType = { kind: "host", t: BYTEA_HOST };
+
+// I16_HOST, I32_HOST and I64_HOST are the preloaded integers (layout-classes.md §13.7 7b,
+// host-types.md §2.2), of classes int16, int32 and int64, persisted as stable type codes 1, 2 and 3.
+// Their values stay inline ({kind: "int"}), so no value carries one, and their resolved type stays
+// the intrinsic integer type.
+export const I16_HOST: HostTypeEntry = builtinEntry("i16");
+export const I32_HOST: HostTypeEntry = builtinEntry("i32");
+export const I64_HOST: HostTypeEntry = builtinEntry("i64");
+
+// DATE_HOST, TIME_HOST, TIMESTAMP_HOST and TIMESTAMPTZ_HOST are the preloaded temporal types
+// (layout-classes.md §13.7 7c, host-types.md §2.2): date of class int32, time, timestamp and
+// timestamptz of class int64, persisted as stable type codes 16, 24, 9 and 10. Their values stay
+// inline ({kind: "date"}, {kind: "time"}, {kind: "timestamp"}, {kind: "timestamptz"}).
+export const DATE_HOST: HostTypeEntry = builtinEntry("date");
+export const TIME_HOST: HostTypeEntry = builtinEntry("time");
+export const TIMESTAMP_HOST: HostTypeEntry = builtinEntry("timestamp");
+export const TIMESTAMPTZ_HOST: HostTypeEntry = builtinEntry("timestamptz");
+
+// BOOL_HOST is the preloaded `boolean` (layout-classes.md §13.7 7d, host-types.md §2.2): class bool,
+// persisted as stable type code 5. Its values stay inline ({kind: "bool"}).
+export const BOOL_HOST: HostTypeEntry = builtinEntry("boolean");
+
+// F32_HOST and F64_HOST are the preloaded floats (layout-classes.md §13.7 7f, host-types.md §2.2), of
+// classes float32 and float64 (category N, f64 preferred), persisted as stable type codes 13 and 12.
+// Their values stay inline ({kind: "f32"}, {kind: "f64"}). No host may claim a float class.
+export const F32_HOST: HostTypeEntry = builtinEntry("f32");
+export const F64_HOST: HostTypeEntry = builtinEntry("f64");
+
+// TEXT_HOST and BPCHAR_HOST are the preloaded string types (layout-classes.md §13.7 7g,
+// host-types.md §2.2), both of class varbytes (category S, text preferred), persisted as stable type
+// codes 4 and 23. Their values stay inline ({kind: "text"}, {kind: "bpchar"}), never held as bodies
+// like bytea's (the same class).
+export const TEXT_HOST: HostTypeEntry = builtinEntry("text");
+export const BPCHAR_HOST: HostTypeEntry = builtinEntry("bpchar");
 
 // DECIMAL_HOST and INTERVAL_HOST are the preloaded decimal and interval (layout-classes.md §13.7 7h,
-// host-types.md §2.2), entered fifteenth and sixteenth, of classes decimal and interval, persisted
-// as stable type codes 6 and 11 (numeric and dec name decimal). Like the integers' their values stay
-// inline ({kind: "decimal"}, {kind: "interval"}), so the entries are type-level only: no engine path
-// calls this input or output, and the arithmetic, casts, promotion, aggregates, functions and
-// renderings stay intrinsic. No host may claim either class (decimal and interval stay
-// `host = false`).
-export const DECIMAL_HOST: HostTypeEntry = preloadedDecimalIntervalType("decimal");
-export const INTERVAL_HOST: HostTypeEntry = preloadedDecimalIntervalType("interval");
-
-// jsonInputHook, jsonbInputHook, jsonbOutputHook and jsonpathInputHook are json_in (validateJson: the
-// well-formedness check, the text kept verbatim), jsonb_in and jsonb_out (jsonbIn, jsonbOut) and
-// jsonpath_in (the jsonpath compiler and its canonical render), set by kernels.ts, which imports
-// their owners and this module (jsonpath.ts imports kernels.ts, so host_type.ts importing it would
-// close an import cycle).
-let jsonInputHook: ((text: string) => void) | null = null;
-let jsonbInputHook: ((text: string) => JsonNode) | null = null;
-let jsonbOutputHook: ((v: JsonNode) => string) | null = null;
-let jsonpathInputHook: ((text: string) => string) | null = null;
-
-export function setJsonHooks(
-  jsonInput: (text: string) => void,
-  jsonbInput: (text: string) => JsonNode,
-  jsonbOutput: (v: JsonNode) => string,
-  jsonpathInput: (text: string) => string,
-): void {
-  jsonInputHook = jsonInput;
-  jsonbInputHook = jsonbInput;
-  jsonbOutputHook = jsonbOutput;
-  jsonpathInputHook = jsonpathInput;
-}
-
-// PreloadedJsonbIO is the preloaded jsonb's input and output (HostTypeEntry.jsonbInput,
-// jsonbOutput).
-type PreloadedJsonbIO = { input: (text: string) => JsonNode; output: (v: JsonNode) => string };
-
-// preloadedJsonType builds a preloaded json type (layout-classes.md §13.7 7j): its class, category
-// and preferred flag from its scalars.toml row (each of category U, not preferred), and its
-// comparability from the row's rules: json and jsonpath, whose equality and order are `none`, are not
-// comparable (§13.3 item 4, 7j item 3), jsonb compares by its class. json's input is json_in (the
-// well-formedness check with its 22P02 and 54001 texts, the text kept verbatim, json.md §4, §6.2,
-// §6.4), its output the text; jsonb's are jsonb_in (the canonicalized node tree with its 22P02,
-// 22P05 and 54001 texts) and jsonb_out (the canonical rendering, json.md §2, §6.2); jsonpath's input
-// is jsonpath_in (the compiler with its 42601, 22P02 and 0A000 texts; no casing table, as the
-// type-level input reads no environment, jsonpath.md §2, §8) and its output the canonical text
-// (§2.3). Every one is storable: a jsonpath value is stored as its canonical text, as json's
-// (jsonpath.md §1, format v75).
-function preloadedJsonType(s: "json" | "jsonb" | "jsonpath"): HostTypeEntry {
-  const row = SCALAR_LAYOUTS.find((r) => r.id === s)!;
-  const kind =
-    row.equality === RULE_NONE && row.order === RULE_NONE
-      ? HOST_KIND_NOT_COMPARABLE
-      : HOST_KIND_CLASS;
-  let stringIO: PreloadedStringIO | null = null;
-  let jsonbIO: PreloadedJsonbIO | null = null;
-  if (s === "json") {
-    stringIO = {
-      input: (text: string): string => {
-        jsonInputHook!(text);
-        return text;
-      },
-      output: (v: string): string => v,
-    };
-  } else if (s === "jsonpath") {
-    stringIO = {
-      input: (text: string): string => jsonpathInputHook!(text),
-      output: (v: string): string => v,
-    };
-  } else {
-    jsonbIO = {
-      input: (text: string): JsonNode => jsonbInputHook!(text),
-      output: (v: JsonNode): string => jsonbOutputHook!(v),
-    };
-  }
-  return new HostTypeEntry(
-    s,
-    "jed",
-    0,
-    null,
-    null,
-    null,
-    "",
-    { classCode: HOST_CLASS_CODE.get(row.class)!, width: row.param, gist: false, kind },
-    null,
-    null,
-    { family: s, scalar: s, inline: true },
-    null,
-    row.category,
-    row.preferred,
-    null,
-    null,
-    null,
-    stringIO,
-    null,
-    null,
-    null,
-    jsonbIO,
-  );
-}
+// host-types.md §2.2), of classes decimal and interval, persisted as stable type codes 6 and 11.
+// Their values stay inline ({kind: "decimal"}, {kind: "interval"}); decimal's entry carries its
+// codec's typmod-to-width rule (7h item 2). No host may claim either class.
+export const DECIMAL_HOST: HostTypeEntry = builtinEntry("decimal");
+export const INTERVAL_HOST: HostTypeEntry = builtinEntry("interval");
 
 // JSON_HOST, JSONB_HOST and JSONPATH_HOST are the preloaded json types (layout-classes.md §13.7 7j,
-// host-types.md §2.2), entered seventeenth to nineteenth, of classes varbytes, jsonb and varbytes,
-// persisted as stable type codes 18, 19 and 20. Like the integers' their values stay inline ({kind:
-// "json"}, {kind: "jsonb"}, {kind: "jsonpath"}), never held as bodies like bytea's (json's and
-// jsonpath's class), so the entries are type-level only: no engine path calls this input or output,
-// and the operators, functions, casts, the jsonpath compiler and evaluator and the GIN jsonb_ops
-// terms stay intrinsic (7j item 4). No host may claim the class jsonb (`host = false`).
-export const JSON_HOST: HostTypeEntry = preloadedJsonType("json");
-export const JSONB_HOST: HostTypeEntry = preloadedJsonType("jsonb");
-export const JSONPATH_HOST: HostTypeEntry = preloadedJsonType("jsonpath");
+// host-types.md §2.2), of classes varbytes, jsonb and varbytes (json and jsonpath not comparable),
+// persisted as stable type codes 18, 19 and 20. Their values stay inline ({kind: "json"}, {kind:
+// "jsonb"}, {kind: "jsonpath"}). No host may claim the class jsonb.
+export const JSON_HOST: HostTypeEntry = builtinEntry("json");
+export const JSONB_HOST: HostTypeEntry = builtinEntry("jsonb");
+export const JSONPATH_HOST: HostTypeEntry = builtinEntry("jsonpath");
+
+// registerBuiltins registers jed's own scalar types through the host-type registration path, as a
+// host registers its own (builtin-registration.md §2, §3.6, D6): the role types first, then every
+// other built-in type, each group in scalars.toml order, under the reserved empty component, which
+// only this routine may register under (§3.6 item 3). The EnvironmentBuilder constructor calls it
+// before the host's first call, so a host type reusing a built-in's name is 42710 like any duplicate
+// (D6).
+export function registerBuiltins(reg: HostRegistration): void {
+  for (const role of [true, false]) {
+    for (const b of BUILTIN_TYPES) {
+      if (b.row.role === role) addHostType(reg, b.spec, b);
+    }
+  }
+}
 
 // preloadedOfScalar is the preloaded type the catalog family of scalar s names (UUID_HOST for
 // "uuid", BYTEA_HOST for "bytea", and every other built-in scalar's inline entry for its own), or
@@ -2049,7 +1649,14 @@ export function builtinPrefixAccepts(symbol: string, t: HostSig): boolean {
 
 // HostRegistration is the mutable host-extension state of an EnvironmentBuilder.
 export type HostRegistration = {
+  // A builder's types: jed's own (registerBuiltins, first) and then the host's. A frozen
+  // registration (copyRegistration) holds only the host's, the built-ins in builtins.
   types: HostTypeEntry[];
+  // builtins are jed's own types in a frozen registration (copyRegistration), in registration order:
+  // process-wide entries, shared by every environment and never copied. SQL still names them through
+  // the built-in names (scalarTypeFromName, preloadedNamed), so they are kept apart from the host
+  // types the name lookups search. Absent on a builder's registration.
+  builtins?: readonly HostTypeEntry[];
   casts: HostCastEntry[];
   operators: HostOperatorEntry[];
 };
@@ -2099,33 +1706,67 @@ export function sigType(types: readonly HostTypeEntry[], name: string): HostSig 
 }
 
 // registerHostType validates and adds a host type (host-types.md §2): 42602 for a name that is not a
-// lowercase identifier, 42710 for a built-in type name or a host type already registered, and 22023
+// lowercase identifier, 42710 for a built-in type name or a host type already registered, 22023
 // for an empty component identity, a missing input or output, a category that is not one printable
 // ASCII character (§2.4), or a custom key or `comparable: false` that is combined or not on varbytes
-// (§2.3).
-export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
+// (§2.3), and, for a type naming a type codec (HostCodecTypeSpec), 42883 for an unknown codec and
+// 0A000 for one not offered to a host type. jed's own types are registered through this path too,
+// first, by the builder itself (registerBuiltins): only they register under the reserved empty
+// component.
+export function registerHostType(reg: HostRegistration, t: HostTypeSpec | HostCodecTypeSpec): void {
+  addHostType(reg, t, null);
+}
+
+// addHostType is registerHostType's path; builtin is set only by registerBuiltins (the seeding of
+// builtin-registration.md §3.6 item 3), which registers each built-in's one process-wide entry.
+function addHostType(
+  reg: HostRegistration,
+  t: HostTypeSpec | HostCodecTypeSpec,
+  builtin: BuiltinType | null,
+): void {
   if (typeof t.name !== "string" || !isHostTypeName(t.name)) {
     throw engineError("invalid_name", `invalid host type name ${JSON.stringify(t.name)}`);
   }
+  const reserved = builtin !== null;
   if (
-    builtinTypeName(t.name) ||
+    (!reserved && builtinTypeName(t.name)) ||
     POLYMORPHIC_TYPE_NAMES.includes(t.name) ||
     findHostType(reg.types, t.name) !== null
   ) {
     throw engineError("duplicate_object", `type ${JSON.stringify(t.name)} already exists`);
   }
-  if (typeof t.componentId !== "string" || t.componentId === "") {
+  if (typeof t.componentId !== "string" || (t.componentId === "" && !reserved)) {
     throw engineError(
       "invalid_parameter_value",
       `host type ${t.name}: component identity must not be empty`,
     );
   }
-  const layout = parseHostClass(t.name, t.class);
-  if (typeof t.input !== "function" || typeof t.output !== "function") {
-    throw engineError(
-      "invalid_parameter_value",
-      `host type ${t.name}: input and output are required`,
-    );
+  let codec: EngineCodec | null = builtin?.codec ?? null;
+  if (codec === null && "codec" in t && t.codec !== undefined) {
+    const name = String(t.codec);
+    const err = hostCodecError(t.name, name);
+    if (err !== null) throw err;
+    codec = engineCodecNamed(name)!;
+  }
+  const spec = t as HostBytesTypeSpec | HostIntTypeSpec | HostBoolTypeSpec;
+  let layout: HostLayout;
+  if (codec !== null) {
+    // The codec supplies the class and the input and output (bound for every row: the engine_codec
+    // unit test).
+    layout = {
+      classCode: HOST_CLASS_CODE.get(codec.row.class)!,
+      width: codec.row.class === "bytes" ? codec.row.param : 0,
+      gist: false,
+      kind: 0,
+    };
+  } else {
+    layout = parseHostClass(t.name, spec.class);
+    if (typeof spec.input !== "function" || typeof spec.output !== "function") {
+      throw engineError(
+        "invalid_parameter_value",
+        `host type ${t.name}: input and output are required`,
+      );
+    }
   }
   const version = t.version ?? 0;
   if (!Number.isInteger(version) || version < 0 || version > 0xffffffff) {
@@ -2141,25 +1782,26 @@ export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
   const preferred = t.preferred === true;
   const cls = HOST_CLASS_OF_CODE.get(layout.classCode);
   const isInt = cls === "int16" || cls === "int32" || cls === "int64";
-  if (cls === "bool" && t.typmod !== undefined && t.typmod !== null) {
+  const tmSpec = codec !== null ? undefined : spec.typmod;
+  if (cls === "bool" && tmSpec !== undefined && tmSpec !== null) {
     // A bool type takes no typmod (layout-classes.md §13.7 7d item 2).
     throw engineError(
       "invalid_parameter_value",
       `host type ${t.name}: a bool class takes no type modifier`,
     );
   }
-  const tmSpec = t.typmod as
+  const tm = tmSpec as
     | HostTypmodSpec<HostTypmodApply>
     | HostTypmodSpec<HostIntTypmodApply>
     | undefined;
-  const classOf = tmSpec?.classOf ?? null;
+  const classOf = tm?.classOf ?? null;
   if (classOf !== null && typeof classOf !== "function") {
     throw engineError(
       "invalid_parameter_value",
       `host type ${t.name}: a class rule must be a function`,
     );
   }
-  if (classOf !== null && tmSpec!.in === undefined) {
+  if (classOf !== null && tm!.in === undefined) {
     // A class rule maps a typmod to a class (layout-classes.md §13.7 7i item 1): a typmod spec of
     // only classOf registers no type modifier.
     throw engineError(
@@ -2167,7 +1809,7 @@ export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
       `host type ${t.name}: a class rule needs a type modifier`,
     );
   }
-  const typmod = registrationTypmod(t.name, tmSpec, isInt);
+  const typmod = registrationTypmod(t.name, tm, isInt);
   const key = t.key ?? null;
   if (key !== null && typeof key !== "function") {
     throw engineError("invalid_parameter_value", `host type ${t.name}: key must be a function`);
@@ -2194,72 +1836,103 @@ export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
   }
   if (key !== null) layout.kind = HOST_KIND_CUSTOM_KEY;
   else if (notComparable) layout.kind = HOST_KIND_NOT_COMPARABLE;
-  if (cls === "bool") {
+  if (builtin !== null) {
+    // A built-in's one process-wide entry, built by the same conversion (§3.6 item 2).
+    reg.types.push(builtin.entry!);
+    return;
+  }
+  reg.types.push(newEntry(t, layout, version, category, preferred, typmod, key, codec, null));
+}
+
+// newEntry is the entry the registration path registers for t (its layout, version, category,
+// preferred flag, typmod and key validated by it): t's own input and output, or its codec's in its
+// class's value form. A built-in's entry (row set) also takes its codec's inline forms and typmod
+// packing, its family binding, its inline flag and its scalar, whose rules give its directory flags
+// (builtin-registration.md §3.6 item 1).
+function newEntry(
+  t: HostTypeSpec | HostCodecTypeSpec,
+  layout: HostLayout,
+  version: number,
+  category: string,
+  preferred: boolean,
+  typmod: HostEntryTypmod | null,
+  key: HostTypeKey | null,
+  codec: EngineCodec | null,
+  row: ScalarLayoutRow | null,
+): HostTypeEntry {
+  const cls = HOST_CLASS_OF_CODE.get(layout.classCode);
+  let input: HostTypeInput | null = null;
+  let output: HostTypeOutput | null = null;
+  let intInput: HostIntInput | null = null;
+  let intOutput: HostIntOutput | null = null;
+  let boolIO: HostBoolIO | null = null;
+  if (codec !== null) {
+    input = codec.input;
+    output = codec.output;
+    intInput = codec.intInput;
+    intOutput = codec.intOutput;
+    boolIO = codec.boolIO;
+  } else if (cls === "bool") {
     const bt = t as HostBoolTypeSpec;
-    reg.types.push(
-      new HostTypeEntry(
-        t.name,
-        t.componentId,
-        version,
-        null,
-        null,
-        null,
-        "",
-        layout,
-        null,
-        null,
-        null,
-        null,
-        category,
-        preferred,
-        null,
-        { input: bt.input, output: bt.output },
-      ),
-    );
-    return;
-  }
-  if (isInt) {
+    boolIO = { input: bt.input, output: bt.output };
+  } else if (cls === "int16" || cls === "int32" || cls === "int64") {
     const it = t as HostIntTypeSpec;
-    reg.types.push(
-      new HostTypeEntry(
-        t.name,
-        t.componentId,
-        version,
-        null,
-        null,
-        null,
-        "",
-        layout,
-        it.input,
-        it.output,
-        null,
-        null,
-        category,
-        preferred,
-        typmod,
-      ),
-    );
-    return;
+    intInput = it.input;
+    intOutput = it.output;
+  } else {
+    const bt = t as HostBytesTypeSpec;
+    input = bt.input;
+    output = bt.output;
   }
-  const bt = t as HostBytesTypeSpec;
-  reg.types.push(
-    new HostTypeEntry(
+  if (codec === null || row === null) {
+    return new HostTypeEntry(
       t.name,
       t.componentId,
       version,
-      bt.input,
-      bt.output,
+      input,
+      output,
       null,
       "",
       layout,
-      null,
-      null,
+      intInput,
+      intOutput,
       null,
       key,
       category,
       preferred,
       typmod,
-    ),
+      boolIO,
+    );
+  }
+  const scalar = row.id as ScalarType;
+  return new HostTypeEntry(
+    t.name,
+    t.componentId,
+    version,
+    input,
+    output,
+    null,
+    "",
+    layout,
+    intInput,
+    intOutput,
+    {
+      family: row.family,
+      scalar,
+      inline: scalar !== "uuid" && scalar !== "bytea",
+      ...(codec.typmod !== null ? { typmod: codec.typmod } : {}),
+    },
+    key,
+    category,
+    preferred,
+    typmod,
+    boolIO,
+    codec.floatIO,
+    codec.stringIO,
+    codec.decimalIO,
+    codec.intervalIO,
+    codec.widthOfTypmod,
+    codec.jsonbIO,
   );
 }
 
@@ -2342,6 +2015,11 @@ export function registerHostGistOpclass(
   const e = findHostType(reg.types, typeName);
   if (e === null) {
     throw engineError("undefined_object", `type ${JSON.stringify(typeName)} does not exist`);
+  }
+  if (e.preloaded()) {
+    // jed's own types are the reserved component's (builtin-registration.md D1's ownership, as a
+    // cast's): a host gives an opclass only to a type it registered.
+    throw engineError("insufficient_privilege", `must be owner of type ${typeName}`);
   }
   if (e.gist !== null) {
     throw engineError(
@@ -2430,7 +2108,7 @@ export function registerHostCast<F extends FnSig>(
 ): F | null {
   const src = sigType(reg.types, c.source);
   const dst = sigType(reg.types, c.target);
-  const owns = (t: HostSig): boolean => sigIsHost(t) && reg.types.includes(t);
+  const owns = (t: HostSig): boolean => sigIsHost(t) && !t.preloaded() && reg.types.includes(t);
   if (!owns(src) && !owns(dst)) {
     // PostgreSQL's CREATE CAST check: "must be owner of type %s or type %s".
     throw engineError(
@@ -2748,13 +2426,21 @@ export function remapSig(t: HostSig, remap: Map<HostTypeEntry, HostTypeEntry>): 
 
 // copyRegistration copies host type entries (and their opclasses) and re-points every signature in
 // the casts and operators to the copies, so a builder and the environments it builds never share a
-// mutable entry. remap receives the old → new entry map for the caller's functions.
+// mutable entry. remap receives the old → new entry map for the caller's functions. jed's own types
+// (preloaded entries, registerBuiltins) are not copied: they move, as they are, to the result's
+// builtins, out of its types (builtin-registration.md §3.6 item 2).
 export function copyRegistration(
   reg: HostRegistration,
   remap: Map<HostTypeEntry, HostTypeEntry>,
 ): HostRegistration {
   const types: HostTypeEntry[] = [];
+  const builtins: HostTypeEntry[] = [];
   for (const e of reg.types) {
+    if (e.preloaded()) {
+      // A built-in's entry is process-wide and immutable (builtin-registration.md §3.6 item 2).
+      builtins.push(e);
+      continue;
+    }
     const c = e.clone();
     remap.set(e, c);
     types.push(c);
@@ -2773,6 +2459,7 @@ export function copyRegistration(
   }
   return {
     types,
+    builtins,
     casts: reg.casts.map((c) => ({
       ...c,
       source: remapSig(c.source, remap),

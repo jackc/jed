@@ -101,7 +101,7 @@ its `bytea` casts, and the API still reads and binds it as a uuid, not as a host
 | `bool` type | `jed.NewHostBoolType(name, component, input, output)` | `HostType::new_bool(name, component, input, output)` | `{ …, class: "bool" }` |
 | build a `bool` value | `t.BoolValue(v)`, `jed.HostBoolValue(name, v)` | `t.handle().bool_value(v)`, `Value::host_bool(name, v)` | `hostBoolValue(name, v)` |
 | read a `bool` value | `v.HostBool()` | `v.as_host_bool()` | `v.bool` |
-| input and output from a type codec | `jed.NewHostCodecType(name, component, "date_io")`, `jed.EngineCodecs()` | following | following |
+| input and output from a type codec | `jed.NewHostCodecType(name, component, "date_io")`, `jed.EngineCodecs()` | `HostType::new_codec(name, component, "date_io")`, `jed::engine_codecs()` | `{ name, componentId, codec: "date_io" }`, `engineCodecs()` |
 
 <CodeTabs topic="host-type-classes" />
 
