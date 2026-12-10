@@ -934,8 +934,13 @@ the value 3), `count_rows(*) → i64` (initial 0, step +1; moving state `i64`, i
 PostgreSQL's `array_append` as a transition), `nn_count(i64) → i64` (non-strict, initial 0, step
 +1), `coll_of(text) → text` (stable; the state keeps the first argument and the final returns
 `Collation()`), `coll_of_imm(text) → text` (the same, immutable) and `null_moving(i64) → i64` (the
-sum, whose moving step returns NULL for a negative value). Corpus
-`query/host_aggregate_extras_jed.test`, `resource/query_memory_host_aggregate_inputs_jed.test`.
+sum, whose moving step returns NULL for a negative value); then the kernels
+`array_append(anycompatiblearray, anycompatible) → anycompatiblearray` (immutable, non-strict,
+`WithKeepsInputs(true)`: PostgreSQL's `array_append`, a NULL array appending to an empty one) and
+`array_first(anycompatiblearray) → anycompatible` (immutable, strict: the first element, NULL for
+an empty array), the transition and final function of a polymorphic `CREATE AGGREGATE`. Corpus
+`query/host_aggregate_extras_jed.test`, `resource/query_memory_host_aggregate_inputs_jed.test`,
+`ddl/create_aggregate_polymorphic_jed.test`, `resource/query_memory_sql_aggregate_inputs_jed.test`.
 
 **Deferred:** `merge` (PostgreSQL's `COMBINEFUNC`) until a site combines partial states (a striped
 fold, a parallel plan): jed has none (memory.md §6.6.1), so the host API takes no combine function
@@ -1064,6 +1069,7 @@ public name, a contract and facts:
 | `name` | the public name a registration names (`int64_add`, `text_upper`) — public API: renaming or retiring one is a compatibility change |
 | `args`, `result` | the contract: one **slot** per argument and one for the result, each `{ classes = [...] }` or `{ types = [...] }` |
 | `volatility`, `strict`, `traps`, `preserves_equality`, `errors` | the kernel's facts, a registration's defaults |
+| `keeps_inputs` | optional (default false): as an aggregate's transition, the state the kernel returns retains the row's arguments, so a `CREATE AGGREGATE` over it charges them to query memory ([builtin-registration.md](builtin-registration.md) §3.4 item 3); `text_concat` declares it |
 | `cost`, `result_byte_cost` | what one call charges (a schedule unit), and per byte of a result it builds |
 | `builtin` | the built-in signature(s) the kernel computes, for the cross-check |
 
@@ -1090,11 +1096,12 @@ apply as to any host function). At `RegisterFunction`:
   small as argument 2 (it takes a type of class int64)*, *… does not return text (it returns a type
   of class int64)*, *… takes 2 arguments, not 1*);
 - the function's facts **are** the kernel's (D2; [builtin-registration.md](builtin-registration.md)
-  D12 sub-question (c)): volatility, strictness, `traps` and `preserves_equality`. Each fact the
+  D12 sub-question (c)): volatility, strictness, `traps`, `preserves_equality` and `keeps_inputs`
+  (`HostFunction.WithKeepsInputs`; a host `Kernel` declares it with `WithKeepsInputs`). Each fact the
   function does not declare is the kernel's; a declared one may restate the kernel's and must match
   it. A declared fact that differs, weaker or stronger, is `22023` (*host function F: engine kernel
   int64_add has volatility = immutable; the registration declares volatility = stable*, and likewise
-  `traps`, `preserves_equality` and `strict`, each value as kernels.toml spells it). A weaker fact
+  `traps`, `preserves_equality`, `strict` and `keeps_inputs`, each value as kernels.toml spells it). A weaker fact
   is refused too: it has no real use (an immutable kernel declared `stable` only loses folding and
   index use it is entitled to), and it would make a fact belong to two places;
 - a declared cost (`WithCost`, `WithSizeCost`) is `22023`: the kernel charges its own cost, the

@@ -277,6 +277,7 @@ field EngineError.TableName string
 field EngineKernelInfo.Args []EngineKernelSlot
 field EngineKernelInfo.Cost int64
 field EngineKernelInfo.Errors []string
+field EngineKernelInfo.KeepsInputs bool
 field EngineKernelInfo.Name string
 field EngineKernelInfo.PreservesEquality bool
 field EngineKernelInfo.Result EngineKernelSlot
@@ -554,6 +555,7 @@ method (*HostContext) Variadic() bool
 method (*HostFunction) WithComponentID(string) *HostFunction
 method (*HostFunction) WithCost(int64) *HostFunction
 method (*HostFunction) WithDefaults(...Value) *HostFunction
+method (*HostFunction) WithKeepsInputs(bool) *HostFunction
 method (*HostFunction) WithParamNames(...string) *HostFunction
 method (*HostFunction) WithPrepare(HostPrepare) *HostFunction
 method (*HostFunction) WithPreservesEquality(bool) *HostFunction
@@ -578,6 +580,7 @@ method (*HostType) WithKey(HostTypeKey) *HostType
 method (*HostType) WithTypmod(HostTypmodIn, HostTypmodOut, HostTypmodApply) *HostType
 method (*HostType) WithVersion(uint32) *HostType
 method (*Kernel) WithCost(int64) *Kernel
+method (*Kernel) WithKeepsInputs(bool) *Kernel
 method (*Kernel) WithPrepare(HostPrepare) *Kernel
 method (*Kernel) WithPreservesEquality(bool) *Kernel
 method (*Kernel) WithSizeCost(int64) *Kernel

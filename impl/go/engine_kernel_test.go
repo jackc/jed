@@ -58,7 +58,7 @@ func TestEngineKernelsEnumeration(t *testing.T) {
 	for i, info := range list {
 		k := &engineKernelRows[i]
 		if info.Name != k.name || len(info.Args) != len(k.args) || info.Volatility != k.volatility ||
-			info.Strict != k.strict || info.Traps != k.traps || info.PreservesEquality != k.preservesEquality ||
+			info.Strict != k.strict || info.Traps != k.traps || info.PreservesEquality != k.preservesEquality || info.KeepsInputs != k.keepsInputs ||
 			info.Cost != k.cost || info.ResultByteCost != k.resultByteCost || !slices.Equal(info.Errors, k.errors) {
 			t.Fatalf("kernel %d: listed %+v, catalog %+v", i, info, *k)
 		}
@@ -190,6 +190,8 @@ func TestEngineKernelDeclaredFacts(t *testing.T) {
 		{NewEngineKernelFunction("f", m2, "money", "int64_add").WithVolatility(VolatilityVolatile), "has volatility = immutable; the registration declares volatility = volatile"},
 		{NewEngineKernelFunction("f", []string{"text"}, "text", "text_upper").WithTraps(true), "engine kernel text_upper has traps = false; the registration declares traps = true"},
 		{NewEngineKernelFunction("f", []string{"text"}, "text", "text_upper").WithPreservesEquality(false), "has preserves_equality = true; the registration declares preserves_equality = false"},
+		{NewEngineKernelFunction("f", m2, "money", "int64_add").WithKeepsInputs(true), "has keeps_inputs = false; the registration declares keeps_inputs = true"},
+		{NewEngineKernelFunction("f", []string{"text", "text"}, "text", "text_concat").WithKeepsInputs(false), "has keeps_inputs = true; the registration declares keeps_inputs = false"},
 		{NewEngineKernelFunction("f", m2, "money", "int64_add").WithCost(1), "charges its own cost"},
 		{NewEngineKernelFunction("f", []string{"text"}, "text", "text_upper").WithSizeCost(1), "charges its own cost"},
 	} {

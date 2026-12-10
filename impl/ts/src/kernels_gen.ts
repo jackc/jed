@@ -31,6 +31,8 @@ export interface EngineKernelRow {
   // The unit charged per payload byte of the result ("" when none), and its weight.
   readonly resultByteUnit: string;
   readonly resultByteCost: number;
+  // As an aggregate's transition, the state retains the row's arguments.
+  readonly keepsInputs: boolean;
 }
 
 // Every engine kernel, in kernels.toml order.
@@ -51,6 +53,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int16_sub",
@@ -68,6 +71,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int16_mul",
@@ -85,6 +89,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int16_div",
@@ -102,6 +107,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int16_mod",
@@ -119,6 +125,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int16_neg",
@@ -133,6 +140,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int16_abs",
@@ -147,6 +155,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int32_add",
@@ -164,6 +173,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int32_sub",
@@ -181,6 +191,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int32_mul",
@@ -198,6 +209,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int32_div",
@@ -215,6 +227,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int32_mod",
@@ -232,6 +245,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int32_neg",
@@ -246,6 +260,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int32_abs",
@@ -260,6 +275,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int64_add",
@@ -277,6 +293,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int64_sub",
@@ -294,6 +311,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int64_mul",
@@ -311,6 +329,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int64_div",
@@ -328,6 +347,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int64_mod",
@@ -345,6 +365,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int64_neg",
@@ -359,6 +380,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "int64_abs",
@@ -373,6 +395,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "text_lower",
@@ -387,6 +410,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "text_upper",
@@ -401,6 +425,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "text_length",
@@ -415,6 +440,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "text_concat",
@@ -432,6 +458,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "scalar_byte",
     resultByteCost: 1,
+    keepsInputs: true,
   },
   {
     name: "text_btrim",
@@ -446,6 +473,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "text_ltrim",
@@ -460,6 +488,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "text_rtrim",
@@ -474,6 +503,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
   {
     name: "text_substr",
@@ -492,5 +522,6 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     cost: 1,
     resultByteUnit: "",
     resultByteCost: 0,
+    keepsInputs: false,
   },
 ];

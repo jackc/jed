@@ -491,11 +491,41 @@ so.
    `RegisterAggregate` takes none and SQL's `COMBINEFUNC` is checked (a function over `(STYPE,
    STYPE)` returning `STYPE`) and persisted, never called. `CREATE AGGREGATE` gains `name(*)`,
    non-strict and stable or volatile functions (a prepare hook stays `0A000`), and `MSFUNC`,
-   `MINVFUNC`, `MSTYPE`, `MFINALFUNC`, `MINITCOND` with PostgreSQL's checks; "keeps its inputs" has
-   no SQL spelling yet (a SQL aggregate charges no inputs), and a SQL aggregate's argument types
-   stay concrete (D12a's functions have no polymorphic signature to name). Corpus
+   `MINVFUNC`, `MSTYPE`, `MFINALFUNC`, `MINITCOND` with PostgreSQL's checks. Corpus
    `query/host_aggregate_extras_jed.test` (capability `host.aggregate_extras`) and
    `ddl/create_aggregate_extras_jed.test` (`ddl.create_aggregate_extras`).
+   - *Keeps its inputs, for a SQL aggregate (built, Go):* a fact of the **transition kernel**, with
+     no SQL spelling, as D12 sub-question (c) settled for `preserves_equality` (a definition's facts
+     are its kernel's). `Kernel.WithKeepsInputs` and `HostFunction.WithKeepsInputs` declare it
+     (a function naming an engine kernel takes the kernel's; a different declared value is
+     `22023`), and `kernels.toml`'s optional `keeps_inputs` declares it for jed's own kernels whose
+     result retains their arguments: `text_concat` is the one engine kernel that grows its first
+     argument by its second (there is no engine `array_append` kernel; the array surface is
+     hand-written). A `CREATE AGGREGATE` whose `SFUNC` is bound to such a kernel charges each added
+     row's arguments as a `KeepsInputs()` host aggregate does, so an aggregate over the layouts
+     extension's `array_append` kernel peaks with `array_agg` (corpus
+     `resource/query_memory_sql_aggregate_inputs_jed.test`, `ddl.create_aggregate_keeps_inputs`).
+     Without it an uncharged SQL aggregate would be a hole in the §13 guardrails.
+   - *Polymorphic SQL aggregates (built, Go):* `CREATE AGGREGATE`'s argument types, `STYPE` and its
+     final function's result may be polymorphic pseudo-types (`anyelement`, `anyarray`,
+     `anycompatible`, `anycompatiblearray`, `anyrange`, `anyenum`; `"any"` stays `0A000`), with
+     PostgreSQL's DefineAggregate rules: a polymorphic state or result needs an argument that
+     determines it (`42P13` "cannot determine transition / result data type"); the transition,
+     final and combine functions are looked up by the pseudo-type spellings (a definition by its
+     parameters', a preloaded polymorphic function by its slots'; `42883` otherwise); the strict
+     no-`INITCOND` rule compares spellings; and a polymorphic state's `INITCOND` is read at each
+     call as the bound state type (`22P02` at the call, as PostgreSQL reads it at run time). A call
+     binds the argument, state and result types as a polymorphic host aggregate's do and builds its
+     transition and final calls over them. A polymorphic aggregate has no moving implementation
+     (`0A000`; PostgreSQL creates one; ledgered), mirroring the host refusal. An operator's and a
+     cast's types stay concrete (D12 item 7): PostgreSQL allows polymorphic operators, but jed's
+     operator resolution has no per-call binding for a definition, so that is not cheap. Corpus
+     `ddl/create_aggregate_polymorphic_jed.test` (`ddl.create_aggregate_polymorphic`),
+     oracle-checked by hand against an `array_append`-based aggregate.
+   - *Follow-up (not blocking):* the per-call aggregate accumulator grew with the host-aggregate
+     fields (`hostDB`, `hostRng`, `hostCount`, `hostAdded`), measured as about 4% more bytes per
+     operation on window queries (8.10 → 8.42 MB/op, `BenchmarkWindowSlidingBuiltinCount`). Moving
+     the host-only fields behind one pointer would recover it.
 4. **Ordered-set and hypothetical-set aggregates** (`WITHIN GROUP`, direct arguments). L.
 5. **Window functions**: a partition, peer-group and frame accessor, the `frame_sensitive` and
    `requires_order` flags. L.
@@ -1015,7 +1045,8 @@ weakens the first and third.
      - **Signature types.** An operand, argument, state, source or target type is any type D12a's
        `CREATE FUNCTION` takes as a concrete parameter: a built-in scalar, a host type, an enum, a
        composite, a domain, a table's row type, or an array of any of these. A pseudo-type is
-       `0A000` (nothing polymorphic is defined). An operator or aggregate over a database type binds
+       `0A000` for an operator or cast (an aggregate's may be polymorphic since step 4, §3.4
+       item 3). An operator or aggregate over a database type binds
        its function's catalog slots as a call does: a domain operand or argument is coerced to the
        domain, its checks included, and an aggregate keeps its catalog argument, state and result
        types (a domain state's `INITCOND` is checked at `CREATE`, `23514`). A cast between two
@@ -1096,7 +1127,8 @@ weakens the first and third.
        §5.7–§5.9), each with a `definition` that recreates the row. A dump writes types, then
        functions, operators, aggregates and casts.
      - **Divergences from PostgreSQL** (ledgered in `oracle_overrides.toml`): a pseudo-type
-       signature type; `RESTRICT` as a class; an unknown attribute `42601` (PostgreSQL warns); a built-in
+       operator or cast type, and a polymorphic aggregate's moving implementation; `RESTRICT` as a
+       class; an unknown attribute `42601` (PostgreSQL warns); a built-in
        operator that accepts the types `42723`; `DROP CAST` with dependents `2BP01` (PostgreSQL's
        uses reference the function, so its `DROP CAST` has none); `CASCADE` not dropping stored
        expressions; `INITCOND`'s UTC reading. EXPLAIN renders a prefix operator `(!! #0)`.

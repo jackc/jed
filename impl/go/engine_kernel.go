@@ -50,6 +50,9 @@ type EngineKernelInfo struct {
 	Errors []string
 	// PreservesEquality reports that equal arguments give equal results.
 	PreservesEquality bool
+	// KeepsInputs reports that, as an aggregate's transition function, the state the kernel returns
+	// retains the row's arguments (charged to query memory per added row).
+	KeepsInputs bool
 	// Cost is the units the kernel charges to the statement's cost meter per call, before its
 	// arguments; ResultByteCost the units per byte of a result it builds (0 when none).
 	Cost           int64
@@ -69,7 +72,7 @@ func EngineKernels() []EngineKernelInfo {
 		}
 		out[i] = EngineKernelInfo{
 			Name: k.name, Args: args, Result: k.result.info(), Volatility: k.volatility, Strict: k.strict,
-			Traps: k.traps, Errors: append([]string(nil), k.errors...), PreservesEquality: k.preservesEquality,
+			Traps: k.traps, Errors: append([]string(nil), k.errors...), PreservesEquality: k.preservesEquality, KeepsInputs: k.keepsInputs,
 			Cost: k.cost, ResultByteCost: k.resultByteCost,
 		}
 	}
@@ -244,6 +247,7 @@ const (
 	declStrict
 	declCost
 	declSizeCost
+	declKeepsInputs
 )
 
 // volatilityName is a volatility as kernels.toml spells it, for a message.
@@ -300,7 +304,11 @@ func resolveEngineKernel(f *HostFunction, entry *hostFuncEntry) error {
 	if f.declared&declStrict != 0 && f.strict != k.strict {
 		return mismatch("strict", strconv.FormatBool(k.strict), strconv.FormatBool(f.strict))
 	}
+	if f.declared&declKeepsInputs != 0 && f.keepsInputs != k.keepsInputs {
+		return mismatch("keeps_inputs", strconv.FormatBool(k.keepsInputs), strconv.FormatBool(f.keepsInputs))
+	}
 	entry.volatility, entry.traps, entry.preservesEquality, entry.strict = k.volatility, k.traps, k.preservesEquality, k.strict
+	entry.keepsInputs = k.keepsInputs
 	entry.cost, entry.perByte = k.cost, 0
 	entry.ekernel = k
 	return nil

@@ -1217,6 +1217,14 @@ id = "ddl.create_aggregate_extras"
 description = "CREATE AGGREGATE extras (spec/design/builtin-registration.md §3.4 item 3, grammar.md §63; format v78): name(*) (called name(*), name() 42809; DROP AGGREGATE name(*)), a non-strict transition or final function (PostgreSQL's fold: NULL arguments and a NULL state reach a non-strict step, a non-strict final sees a NULL state, DISTINCT keeps one NULL), stable and volatile functions (a prepare hook stays 0A000), MSFUNC / MINVFUNC / MSTYPE / MFINALFUNC / MINITCOND with PostgreSQL's 42P13 / 42804 checks, used by a window frame whose start can advance, and COMBINEFUNC, checked and persisted but never called. Builds on ddl.create_aggregate and host.aggregate_extras."
 
 [[capability]]
+id = "ddl.create_aggregate_polymorphic"
+description = "A polymorphic CREATE AGGREGATE (spec/design/builtin-registration.md §3.4 item 3, grammar.md §63): argument, state and final-result types may be polymorphic pseudo-types (not \"any\"), bound per call as a polymorphic host aggregate's are; PostgreSQL's DefineAggregate checks (42P13 cannot determine transition / result data type, the functions looked up by the pseudo-types, 42883), a polymorphic state's INITCOND read at each call as the bound type (22P02 there), a preloaded polymorphic function usable as the transition or final function, DROP AGGREGATE by the pseudo-type signature. A polymorphic aggregate has no moving implementation (0A000). Builds on ddl.create_aggregate_extras."
+
+[[capability]]
+id = "ddl.create_aggregate_keeps_inputs"
+description = "The transition kernel's keeps-inputs fact (spec/design/builtin-registration.md §3.4 item 3, memory.md §6.3): a CREATE AGGREGATE whose SFUNC is bound to a kernel declaring keeps_inputs (kernels.toml's text_concat; Kernel.WithKeepsInputs; HostFunction.WithKeepsInputs) charges each added row's arguments to query memory as array_agg's retained inputs are. No SQL spelling. Builds on ddl.create_aggregate and resource.query_memory."
+
+[[capability]]
 id = "host.comparison_casts"
 description = "The implicit-cast reconciliation of two different host types (spec/design/host-types.md §5.2) in every comparison form, not only the binary operators: IS [NOT] DISTINCT FROM, NULLIF (the result is the first argument of the implied =), IN and op ANY/ALL over a subquery (the body's column; a value of it is converted when the cast runs that way), and op ANY/ALL over an array (its element type, an element-wise array cast when the elements are converted). Oracle-checked against PostgreSQL's inet/cidr. Builds on host.operators."
 

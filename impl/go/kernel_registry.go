@@ -101,6 +101,7 @@ type Kernel struct {
 	strict            bool
 	traps             bool
 	preservesEquality bool
+	keepsInputs       bool
 	cost              int64
 	perByte           int64
 	kernel            HostKernel
@@ -147,6 +148,13 @@ func (k *Kernel) WithPreservesEquality(preserves bool) *Kernel {
 	return k
 }
 
+// WithKeepsInputs declares whether, as an aggregate's transition function (CREATE AGGREGATE …
+// SFUNC naming a function bound to the kernel), the state the kernel returns retains the row's
+// arguments (default false) and returns k: the aggregate then charges each added row's arguments to
+// query memory, as array_agg's retained inputs are. The fact has no SQL spelling: a definition's
+// facts are its kernel's (builtin-registration.md D12 sub-question c, §3.4 item 3).
+func (k *Kernel) WithKeepsInputs(keeps bool) *Kernel { k.keepsInputs = keeps; return k }
+
 // WithCost sets the cost charged per call (default 1) and returns k. A negative cost fails
 // registration with SQLSTATE 22023.
 func (k *Kernel) WithCost(c int64) *Kernel { k.cost = c; return k }
@@ -190,6 +198,7 @@ type kernelEntry struct {
 	strict            bool
 	traps             bool
 	preservesEquality bool
+	keepsInputs       bool
 	cost              int64
 	perByte           int64
 	kernel            HostKernel
@@ -238,7 +247,7 @@ func (b *EnvironmentBuilder) RegisterKernel(k *Kernel) error {
 	}
 	e := &kernelEntry{
 		name: k.name, component: k.name[:i], version: k.version, volatility: k.volatility, strict: k.strict,
-		traps: k.traps, preservesEquality: k.preservesEquality, cost: k.cost, perByte: k.perByte,
+		traps: k.traps, preservesEquality: k.preservesEquality, keepsInputs: k.keepsInputs, cost: k.cost, perByte: k.perByte,
 		kernel: k.kernel, batchKernel: k.batchKernel, laneKernel: k.laneKernel, prepare: k.prepare,
 	}
 	e.args = make([]kernelContractSlot, len(k.args))

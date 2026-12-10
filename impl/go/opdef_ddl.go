@@ -306,18 +306,40 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 	}
 	args := make([]defType, len(ca.Args))
 	for i, a := range ca.Args {
-		t, err := snap.declaredDefType("an aggregate", a)
+		t, err := snap.declaredAggType(a)
 		if err != nil {
 			return err
 		}
 		d.Args = append(d.Args, t.sp)
 		args[i] = t
 	}
-	state, err := snap.declaredDefType("an aggregate", *ca.SType)
+	state, err := snap.declaredAggType(*ca.SType)
 	if err != nil {
 		return err
 	}
 	d.SType = state.sp
+	// A polymorphic state or result needs an argument that determines it (PostgreSQL's
+	// check_valid_polymorphic_signature, 42P13).
+	poly := anyPoly(args)
+	polyRule := func(t defType, what string) error {
+		if !t.poly() {
+			return nil
+		}
+		b := &EnvironmentBuilder{types: reg.types}
+		if _, err := b.parseHostResult(ca.Name, t.sp, defSlots(args)); err != nil {
+			if errState(err) == InvalidFunctionDefinition {
+				return newError(InvalidFunctionDefinition, "cannot determine "+what+" data type")
+			}
+			return err
+		}
+		return nil
+	}
+	if err := polyRule(state, "transition"); err != nil {
+		return err
+	}
+	if poly && ca.MSType != nil {
+		return newError(FeatureNotSupported, "a polymorphic aggregate has no moving-aggregate implementation")
+	}
 	// transition looks a transition function up over (st, args…): it must return st and be usable.
 	transition := func(name string, st defType, what string) (*hostFuncEntry, error) {
 		stepArgs := append([]defType{st}, args...)
@@ -326,7 +348,7 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 			return nil, newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", name, defTypesDisplay(stepArgs)))
 		}
 		fn := reg.function(f)
-		if res, _ := snap.functionResult(fn); !resolvedTypeEqual(res, st.rt()) {
+		if !snap.functionReturns(fn, st) {
 			return nil, newError(DatatypeMismatch, fmt.Sprintf("return type of %s function %s is not %s", what, name, st.sp))
 		}
 		if why := aggFunctionUsable(fn); why != "" {
@@ -337,7 +359,7 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 	// A strict transition without an initial state adopts the first argument as the state, so the
 	// state must be of its type (PostgreSQL's 42P13).
 	omitted := func(fn *hostFuncEntry, st defType, init *string) error {
-		if fn.strict && init == nil && (len(args) == 0 || !resolvedTypeEqual(args[0].rt(), st.rt())) {
+		if fn.strict && init == nil && (len(args) == 0 || !sameDefType(args[0], st)) {
 			return newError(InvalidFunctionDefinition, "must not omit initial value when transition function is strict and transition type is not compatible with input type")
 		}
 		return nil
@@ -360,6 +382,11 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 			return newError(FeatureNotSupported, fmt.Sprintf("function %s cannot be an aggregate's final function: %s", ca.FinalFunc, why))
 		}
 		result, resultSp = snap.functionResult(reg.function(ff))
+		if rt, ok := snap.aggTypeOf(snap.functionResultSpelling(reg.function(ff))); ok {
+			if err := polyRule(rt, "result"); err != nil {
+				return err
+			}
+		}
 	}
 	if ca.MSType != nil {
 		mstate, err := snap.declaredDefType("an aggregate", *ca.MSType)
@@ -407,11 +434,13 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 		if !ok {
 			return newError(UndefinedFunction, fmt.Sprintf("function %s(%s, %s) does not exist", ca.CombineFunc, state.sp, state.sp))
 		}
-		if res, _ := snap.functionResult(reg.function(cf)); !resolvedTypeEqual(res, state.rt()) {
+		if !snap.functionReturns(reg.function(cf), state) {
 			return newError(DatatypeMismatch, fmt.Sprintf("return type of combine function %s is not %s", ca.CombineFunc, state.sp))
 		}
 	}
-	if ca.InitCond != nil {
+	if ca.InitCond != nil && !state.poly() {
+		// A polymorphic state's initial condition is read at each call, as its bound type
+		// (PostgreSQL reads it at run time).
 		if _, err := db.readInitCond(snap, state, *ca.InitCond); err != nil {
 			return err
 		}
@@ -419,7 +448,20 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 	dup := snap.aggregates[d.key()] != nil
 	for i := range reg.aggregates {
 		a := &reg.aggregates[i]
-		if a.name == d.Name && a.def == nil && resolvedTypesEqual(a.argResolved(), defRTs(args)) {
+		if a.name != d.Name || a.def != nil {
+			continue
+		}
+		if poly {
+			if a.gen != nil && len(a.gen.slots) == len(args) {
+				same := true
+				for j, sl := range a.gen.slots {
+					same = same && sl.name() == args[j].b.slot().name()
+				}
+				dup = dup || same
+			}
+			continue
+		}
+		if a.gen == nil && resolvedTypesEqual(a.argResolved(), defRTs(args)) {
 			dup = true
 		}
 	}
@@ -428,6 +470,21 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 	}
 	db.working().putAggregate(d)
 	return nil
+}
+
+// declaredAggType resolves a declared type of an aggregate (an argument or a state type): a
+// definition type, or a polymorphic pseudo-type (builtin-registration.md §3.4 item 3); "any" is
+// 0A000.
+func (s *snapshot) declaredAggType(decl funcParamDecl) (defType, error) {
+	sp, err := s.funcTypeSpelling(decl.TypeName, decl.Array)
+	if err != nil {
+		return defType{}, positionError(err, decl.TypePos)
+	}
+	t, ok := s.aggTypeOf(sp)
+	if !ok {
+		return defType{}, positionError(newError(FeatureNotSupported, "an aggregate over pseudo-type "+sp+" is not supported"), decl.TypePos)
+	}
+	return t, nil
 }
 
 // readInitCond reads an aggregate's initial condition as state type t (22P02 for text it does not

@@ -34,6 +34,8 @@ pub struct EngineKernelRow {
     /// The unit charged per payload byte of the result ("" when none), and its weight.
     pub result_byte_unit: &'static str,
     pub result_byte_cost: i64,
+    /// As an aggregate's transition, the state retains the row's arguments.
+    pub keeps_inputs: bool,
 }
 
 /// Every engine kernel, in kernels.toml order.
@@ -63,6 +65,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int16_sub",
@@ -89,6 +92,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int16_mul",
@@ -115,6 +119,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int16_div",
@@ -141,6 +146,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int16_mod",
@@ -167,6 +173,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int16_neg",
@@ -187,6 +194,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int16_abs",
@@ -207,6 +215,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int32_add",
@@ -233,6 +242,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int32_sub",
@@ -259,6 +269,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int32_mul",
@@ -285,6 +296,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int32_div",
@@ -311,6 +323,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int32_mod",
@@ -337,6 +350,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int32_neg",
@@ -357,6 +371,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int32_abs",
@@ -377,6 +392,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int64_add",
@@ -403,6 +419,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int64_sub",
@@ -429,6 +446,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int64_mul",
@@ -455,6 +473,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int64_div",
@@ -481,6 +500,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int64_mod",
@@ -507,6 +527,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int64_neg",
@@ -527,6 +548,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "int64_abs",
@@ -547,6 +569,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "text_lower",
@@ -567,6 +590,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "text_upper",
@@ -587,6 +611,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "text_length",
@@ -607,6 +632,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "text_concat",
@@ -633,6 +659,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "scalar_byte",
         result_byte_cost: 1,
+        keeps_inputs: true,
     },
     EngineKernelRow {
         name: "text_btrim",
@@ -653,6 +680,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "text_ltrim",
@@ -673,6 +701,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "text_rtrim",
@@ -693,6 +722,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
     EngineKernelRow {
         name: "text_substr",
@@ -723,5 +753,6 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         cost: 1,
         result_byte_unit: "",
         result_byte_cost: 0,
+        keeps_inputs: false,
     },
 ];

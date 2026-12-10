@@ -948,7 +948,13 @@ func Register(b *jed.EnvironmentBuilder) error {
 //     input collation (HostContext.Collation);
 //   - coll_of_imm(text) → text, immutable: the same, whose final's read is 38004;
 //   - null_moving(i64) → i64: the sum, whose moving step (state i64, no initial state, inverse the
-//     difference) returns NULL for a negative value (22004).
+//     difference) returns NULL for a negative value (22004);
+//   - last, the kernel array_append(anycompatiblearray, anycompatible) → anycompatiblearray,
+//     immutable, non-strict, keeps inputs: PostgreSQL's array_append (a NULL array appends to an
+//     empty one), the transition of a polymorphic CREATE AGGREGATE that charges its inputs to query
+//     memory as array_agg does (builtin-registration.md §3.4 item 3); then the kernel
+//     array_first(anycompatiblearray) → anycompatible, immutable and strict: the first element
+//     (NULL for an empty array), a polymorphic aggregate's final function.
 func registerAggregateExtras(b *jed.EnvironmentBuilder) error {
 	t := jed.KernelType
 	nnSum := jed.NewKernel(KernelPrefix+"nn_sum", []jed.KernelSlot{t("i64"), t("i64")}, t("i64"),
@@ -1031,7 +1037,31 @@ func registerAggregateExtras(b *jed.EnvironmentBuilder) error {
 			return err
 		}
 	}
-	return nil
+	appendKernel := jed.NewKernel(KernelPrefix+"array_append", []jed.KernelSlot{t("anycompatiblearray"), t("anycompatible")}, t("anycompatiblearray"),
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			var a jed.ArrayVal
+			if !args[0].IsNull() {
+				if err := args[0].Scan(&a); err != nil {
+					return jed.Value{}, err
+				}
+			}
+			return jed.ArrayValue(append(append([]jed.Value(nil), a.Elements...), args[1])), nil
+		}).WithVolatility(jed.VolatilityImmutable).WithStrict(false).WithKeepsInputs(true)
+	if err := b.RegisterKernel(appendKernel); err != nil {
+		return err
+	}
+	firstKernel := jed.NewKernel(KernelPrefix+"array_first", []jed.KernelSlot{t("anycompatiblearray")}, t("anycompatible"),
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			var a jed.ArrayVal
+			if err := args[0].Scan(&a); err != nil {
+				return jed.Value{}, err
+			}
+			if len(a.Elements) == 0 {
+				return jed.NullValue(), nil
+			}
+			return a.Elements[0], nil
+		}).WithVolatility(jed.VolatilityImmutable)
+	return b.RegisterKernel(firstKernel)
 }
 
 // registerPrefix registers the prefix operators (builtin-registration.md §3.4 item 2), after the

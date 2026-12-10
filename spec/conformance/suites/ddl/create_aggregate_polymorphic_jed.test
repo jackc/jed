@@ -1,0 +1,179 @@
+# A polymorphic CREATE AGGREGATE (spec/design/builtin-registration.md §3.4 item 3; grammar.md §63):
+# the argument types, the state type and the final function's result may be polymorphic
+# pseudo-types (anyelement, anyarray, anycompatible, anycompatiblearray, anyrange, anyenum; not
+# "any"), bound per call as a polymorphic host aggregate's are, with PostgreSQL's DefineAggregate
+# checks: a polymorphic state or result needs an argument that determines it (42P13 "cannot determine
+# transition data type"), the transition and final functions are looked up by the pseudo-types
+# (42883), and a polymorphic state's INITCOND is read at each call as the bound type (22P02 there,
+# not at CREATE). Disk mode reopens before every record. jed-only: the functions are the layouts
+# extension's kernels. The blocks marked "oracle-checkable" give PostgreSQL 18's rows for the same
+# definitions with my_append as LANGUAGE internal 'array_append' (s_append the same, STRICT) and
+# my_first as LANGUAGE sql STRICT 'select $1[1]', over int4 / int8 / text (checked by hand against
+# the jed_oracle cluster, 2026-12-09: each block's rows and each error's SQLSTATE match).
+# requires: ddl.create_aggregate, ddl.create_aggregate_extras, ddl.create_aggregate_polymorphic, ddl.create_function, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.group_by, query.aggregates, query.aggregate_filter, query.aggregate_order_by, query.subquery_scalar, query.window, query.window_aggregate, query.window_frame, host.typed_kernels, types.i32, types.i64, types.text, types.array
+# load-extension: layouts
+
+statement ok
+CREATE FUNCTION my_append(anycompatiblearray, anycompatible) RETURNS anycompatiblearray LANGUAGE internal AS 'jed.example/layouts.array_append'
+
+statement ok
+CREATE FUNCTION my_first(anycompatiblearray) RETURNS anycompatible LANGUAGE internal AS 'jed.example/layouts.array_first'
+
+statement ok
+CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, g i32, x i64, s text)
+
+statement ok
+INSERT INTO t VALUES (1, 1, 1, 'a'), (2, 1, NULL, NULL), (3, 1, 3, 'b'), (4, 2, NULL, NULL), (5, 3, 4, 'c')
+
+# ---- the state binds per call -------------------------------------------------------------------------
+
+statement ok
+CREATE AGGREGATE pa(anycompatible) (SFUNC = my_append, STYPE = anycompatiblearray)
+
+# oracle-checkable. my_append is not strict, so NULL arguments are appended.
+# types: i32, i64[]
+query IT nosort
+SELECT g, pa(x ORDER BY id) FROM t GROUP BY g ORDER BY g
+----
+1
+{1,NULL,3}
+2
+{NULL}
+3
+{4}
+
+# oracle-checkable. The state and result types are the call's: text[] over text, i32[] over i32.
+# types: text[], i32[]
+query TT nosort
+SELECT pa(s ORDER BY id), pa(id ORDER BY id) FROM t
+----
+{a,NULL,b,NULL,c}
+{1,2,3,4,5}
+
+# oracle-checkable. DISTINCT keeps one NULL; over no rows the state never started: NULL.
+# types: i64[], i64[]
+query TT nosort
+SELECT pa(DISTINCT x ORDER BY x), (SELECT pa(x) FROM t WHERE false) FROM t
+----
+{1,3,4,NULL}
+NULL
+
+# oracle-checkable.
+# types: i64[]
+query T nosort
+SELECT pa(x ORDER BY id) FILTER (WHERE id > 2) FROM t
+----
+{3,NULL,4}
+
+# oracle-checkable. A window frame whose start advances refolds (a polymorphic aggregate has no
+# moving implementation).
+# types: i32, i64[]
+query IT nosort
+SELECT id, pa(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+1
+{1}
+2
+{1,NULL}
+3
+{NULL,3}
+4
+{3,NULL}
+5
+{NULL,4}
+
+# ---- INITCOND and FINALFUNC ---------------------------------------------------------------------------
+
+statement ok
+CREATE AGGREGATE pe(anycompatible) (SFUNC = my_append, STYPE = anycompatiblearray, INITCOND = '{}')
+
+# oracle-checkable. The initial condition is read as the bound state type.
+# types: i64[], i64[], text[]
+query TTT nosort
+SELECT pe(x ORDER BY id), (SELECT pe(x) FROM t WHERE false), (SELECT pe(s ORDER BY id) FROM t WHERE id > 3) FROM t
+----
+{1,NULL,3,NULL,4}
+{}
+{NULL,c}
+
+statement ok
+CREATE AGGREGATE pf(anycompatible) (SFUNC = my_append, STYPE = anycompatiblearray, FINALFUNC = my_first)
+
+# oracle-checkable. A polymorphic final function's result binds from the state: i64, text.
+# types: i64, text
+query IT nosort
+SELECT pf(x ORDER BY id DESC), pf(s ORDER BY id) FROM t
+----
+4
+a
+
+# A preloaded polymorphic function can be the transition: layouts' append_to is strict, so NULL
+# arguments are skipped. oracle-checkable (as s_append).
+statement ok
+CREATE AGGREGATE sp(anycompatible) (SFUNC = append_to, STYPE = anycompatiblearray, INITCOND = '{}')
+
+# types: i32, i64[]
+query IT nosort
+SELECT g, sp(x ORDER BY id) FROM t GROUP BY g ORDER BY g
+----
+1
+{1,3}
+2
+{}
+3
+{4}
+
+# ---- errors -------------------------------------------------------------------------------------------
+
+# A polymorphic state needs a polymorphic argument that determines it.
+statement error 42P13 cannot determine transition data type
+CREATE AGGREGATE bad(i64) (SFUNC = my_append, STYPE = anycompatiblearray)
+
+# The functions are looked up by the pseudo-types: there is no my_append(anyarray, anyelement), no
+# my_first(i64), no my_append(i64).
+statement error 42883
+CREATE AGGREGATE bad(anyelement) (SFUNC = my_append, STYPE = anyarray)
+
+statement error 42883
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = my_first)
+
+# A strict transition whose state type is not its argument's needs an initial condition.
+statement error 42P13 must not omit initial value
+CREATE AGGREGATE bad(anycompatible) (SFUNC = append_to, STYPE = anycompatiblearray)
+
+# A polymorphic state's initial condition is read at the call, as the bound type.
+statement ok
+CREATE AGGREGATE bad5(anycompatible) (SFUNC = my_append, STYPE = anycompatiblearray, INITCOND = 'x')
+
+statement error 22P02
+SELECT bad5(x) FROM t
+
+statement error 42723
+CREATE AGGREGATE pa(anycompatible) (SFUNC = my_append, STYPE = anycompatiblearray)
+
+# jed: a polymorphic aggregate has no moving-aggregate implementation (0A000; PostgreSQL creates
+# one, ledgered), and "any" is no aggregate type.
+statement error 0A000
+CREATE AGGREGATE pm(anycompatible) (SFUNC = my_append, STYPE = anycompatiblearray, MSFUNC = my_append, MINVFUNC = my_append, MSTYPE = anycompatiblearray)
+
+statement error 0A000
+CREATE AGGREGATE bad("any") (SFUNC = my_append, STYPE = anycompatiblearray)
+
+# The definitions survive a reopen and drop by their pseudo-type signatures.
+# types: i64[]
+query T nosort
+SELECT pa(x ORDER BY id) FROM t WHERE g = 1
+----
+{1,NULL,3}
+
+statement ok
+DROP AGGREGATE pa(anycompatible)
+
+statement ok
+DROP AGGREGATE pe(anycompatible), pf(anycompatible), sp(anycompatible), bad5(anycompatible)
+
+statement error 42883
+SELECT pa(x) FROM t

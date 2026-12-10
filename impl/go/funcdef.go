@@ -431,10 +431,12 @@ func funcEntryOf(reg *hostRegistry, d *funcDef, args []funcBoundType, result fun
 			return hostFuncEntry{}, newError(InvalidParameterValue, "function "+d.Name+": an engine kernel takes concrete scalar argument and result types")
 		}
 		entry.volatility, entry.strict, entry.traps, entry.preservesEquality, entry.cost = k.facts()
+		entry.keepsInputs = k.engine.keepsInputs
 		entry.ekernel = k.engine
 	default:
 		h := k.host
 		entry.volatility, entry.strict, entry.traps, entry.preservesEquality, entry.cost = k.facts()
+		entry.keepsInputs = h.keepsInputs
 		entry.perByte, entry.prepare = h.perByte, h.prepare
 		entry.kernel, entry.batchKernel, entry.laneKernel = h.kernel, h.batchKernel, h.laneKernel
 		comp := h.component

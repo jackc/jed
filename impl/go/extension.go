@@ -196,6 +196,9 @@ type HostFunction struct {
 	// (builtin-registration.md D2): see WithTraps / WithPreservesEquality.
 	traps             bool
 	preservesEquality bool
+	// keepsInputs (default false) declares that, as an aggregate's transition function, the state the
+	// function returns retains the row's arguments (WithKeepsInputs).
+	keepsInputs bool
 	// strict (default true) is PostgreSQL's RETURNS NULL ON NULL INPUT: a NULL argument gives NULL
 	// without a call. WithStrict(false) is CALLED ON NULL INPUT (builtin-registration.md §3.1 item 3).
 	strict bool
@@ -341,6 +344,16 @@ func (f *HostFunction) WithPreservesEquality(preserves bool) *HostFunction {
 	return f
 }
 
+// WithKeepsInputs declares whether, as an aggregate's transition function (CREATE AGGREGATE …
+// SFUNC), the state the function returns retains the row's arguments (default false) and returns f.
+// An aggregate over such a transition charges each added row's arguments to query memory, as
+// array_agg's retained inputs are (builtin-registration.md §3.4 item 3). A function naming an engine
+// kernel takes the kernel's value; declaring a different one fails with SQLSTATE 22023.
+func (f *HostFunction) WithKeepsInputs(keeps bool) *HostFunction {
+	f.keepsInputs, f.declared = keeps, f.declared|declKeepsInputs
+	return f
+}
+
 // WithCost sets the cost charged to the statement's execution-cost meter for each call (default
 // 1) and returns f. A negative cost fails at registration with SQLSTATE 22023.
 func (f *HostFunction) WithCost(c int64) *HostFunction {
@@ -459,6 +472,9 @@ type hostFuncEntry struct {
 	// WithPreservesEquality), read through hostTrapClass.
 	traps             bool
 	preservesEquality bool
+	// keepsInputs is the declared transition fact (HostFunction.WithKeepsInputs, Kernel's, an engine
+	// kernel's keeps_inputs), read when the function is an aggregate's transition.
+	keepsInputs bool
 	// strict and perByte are HostFunction.WithStrict and WithSizeCost.
 	strict  bool
 	perByte int64
@@ -1257,6 +1273,7 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 		cost:              f.cost,
 		traps:             f.traps,
 		preservesEquality: f.preservesEquality,
+		keepsInputs:       f.keepsInputs,
 		strict:            f.strict,
 		perByte:           f.perByte,
 		componentID:       f.componentID,

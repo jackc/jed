@@ -312,6 +312,61 @@ func (s *snapshot) defTypeOf(text string) (defType, bool) {
 	return defType{sp: text, b: b}, true
 }
 
+// aggTypeOf binds a stored aggregate type spelling: a definition type, or a polymorphic pseudo-type
+// (anyelement, anyarray, anycompatible, …; not "any"), which an aggregate's arguments, state and
+// result may be (builtin-registration.md §3.4 item 3). ok=false when it does not resolve.
+func (s *snapshot) aggTypeOf(text string) (defType, bool) {
+	b, err := s.funcType(text)
+	if err != nil || (b.pseudo && b.poly == slotAny) {
+		return defType{}, false
+	}
+	return defType{sp: text, b: b}, true
+}
+
+// aggTypesOf is aggTypeOf over a list (ok=false when one does not resolve).
+func (s *snapshot) aggTypesOf(texts []string) ([]defType, bool) {
+	out := make([]defType, len(texts))
+	for i, t := range texts {
+		d, ok := s.aggTypeOf(t)
+		if !ok {
+			return nil, false
+		}
+		out[i] = d
+	}
+	return out, true
+}
+
+// poly reports a polymorphic pseudo-type.
+func (t defType) poly() bool { return t.b.pseudo }
+
+// sameDefType reports two definition types the same type: a pseudo-type by its spelling, a
+// concrete type by its value type.
+func sameDefType(a, b defType) bool {
+	if a.poly() || b.poly() {
+		return a.sp == b.sp
+	}
+	return resolvedTypeEqual(a.rt(), b.rt())
+}
+
+// anyPoly reports a polymorphic type among ts.
+func anyPoly(ts []defType) bool {
+	for _, t := range ts {
+		if t.poly() {
+			return true
+		}
+	}
+	return false
+}
+
+// defSlots is ts as signature slots (a pseudo-type's polymorphic slot, a concrete type's exact one).
+func defSlots(ts []defType) []hostSlot {
+	out := make([]hostSlot, len(ts))
+	for i, t := range ts {
+		out[i] = t.b.slot()
+	}
+	return out
+}
+
 // defTypesOf binds stored spellings (ok=false when one does not resolve).
 func (s *snapshot) defTypesOf(texts []string) ([]defType, bool) {
 	out := make([]defType, len(texts))
@@ -364,6 +419,7 @@ func (s *snapshot) defFunction(r *hostRegistry, name string, ts []defType) (int,
 		plain = plain && ok
 		sigs[i] = sig
 	}
+	poly := anyPoly(ts)
 	for i := range r.functions {
 		f := &r.functions[i]
 		if f.name != name {
@@ -372,6 +428,16 @@ func (s *snapshot) defFunction(r *hostRegistry, name string, ts []defType) (int,
 		if f.def == nil {
 			if plain && !f.generic() && sameSig(f.argTypes, sigs) {
 				return i, true
+			}
+			// A polymorphic signature names a preloaded generic function by its slots' spellings.
+			if poly && f.generic() && len(f.slots) == len(ts) {
+				match := true
+				for j, sl := range f.slots {
+					match = match && sl.name() == ts[j].b.slot().name()
+				}
+				if match {
+					return i, true
+				}
 			}
 			continue
 		}
@@ -398,6 +464,28 @@ func (s *snapshot) functionResult(fn *hostFuncEntry) (resolvedType, string) {
 		}
 	}
 	return fn.result.resolved(), fn.result.CanonicalName()
+}
+
+// functionResultSpelling is function fn's declared result as a type spelling: a definition's stored
+// one, a preloaded generic function's rule (a pseudo-type or a type), a preloaded function's type.
+func (s *snapshot) functionResultSpelling(fn *hostFuncEntry) string {
+	if fn.def != nil {
+		return fn.def.Result
+	}
+	if fn.generic() && (fn.rule.kind == resultPoly || fn.rule.kind == resultFixed) {
+		return aggRuleName(fn.rule)
+	}
+	return fn.result.CanonicalName()
+}
+
+// functionReturns reports function fn returning type t: by spelling for a polymorphic t or result,
+// else by value type.
+func (s *snapshot) functionReturns(fn *hostFuncEntry, t defType) bool {
+	if t.poly() {
+		return s.functionResultSpelling(fn) == t.sp
+	}
+	rt, _ := s.functionResult(fn)
+	return resolvedTypeEqual(rt, t.rt())
 }
 
 // functionArgTypes is function fn's argument types as its kernel receives them.
@@ -596,9 +684,14 @@ func aggFunctionCost(fn *hostFuncEntry) int64 {
 // bindAggregate is the registry entry of aggregate d over r's functions; ok=false when its types or
 // functions are not all available.
 func (s *snapshot) bindAggregate(r *hostRegistry, d *aggDef) (hostAggEntry, bool) {
-	args, ok := s.defTypesOf(d.Args)
+	args, ok := s.aggTypesOf(d.Args)
 	if !ok {
 		return hostAggEntry{}, false
+	}
+	if st, ok := s.aggTypeOf(d.SType); !ok {
+		return hostAggEntry{}, false
+	} else if anyPoly(args) || st.poly() {
+		return s.bindGenericAggregate(r, d, args, st)
 	}
 	e, ok := s.bindAggImpl(r, d, args, d.SFunc, "", d.SType, d.FinalFunc, d.InitCond)
 	if !ok {
@@ -651,6 +744,7 @@ func (s *snapshot) bindAggImpl(r *hostRegistry, d *aggDef, args []defType, sfunc
 	e := hostAggEntry{
 		name: d.Name, state: sigOrNone(state), result: sigOrNone(state), cost: aggFunctionCost(sfn), def: d,
 		step: wrap(call), stepStrict: sfn.strict, finalStrict: true, volatility: sfn.volatility,
+		keepsInputs: sfn.keepsInputs,
 	}
 	if inv != "" {
 		ifn, icall, ok := step(inv)
@@ -697,6 +791,124 @@ func (s *snapshot) bindAggImpl(r *hostRegistry, d *aggDef, args []defType, sfunc
 		e.initial, e.hasInitial = v, true
 	}
 	return e, true
+}
+
+// bindGenericAggregate binds a polymorphic aggregate d (builtin-registration.md §3.4 item 3): its
+// argument slots and its state and result rules make the synthetic entries a call binds through, as a
+// polymorphic host aggregate's do (bindCall), and sqlBind builds the call's step, final and initial
+// state over the bound types. A polymorphic aggregate has no moving implementation.
+func (s *snapshot) bindGenericAggregate(r *hostRegistry, d *aggDef, args []defType, state defType) (hostAggEntry, bool) {
+	if d.MSFunc != "" {
+		return hostAggEntry{}, false
+	}
+	slots := defSlots(args)
+	b := &EnvironmentBuilder{types: r.types}
+	rule := func(t defType) (hostResultRule, bool) {
+		if !t.poly() {
+			return hostResultRule{kind: resultFixed, fixed: t.b.slot()}, true
+		}
+		rr, err := b.parseHostResult(d.Name, t.sp, slots)
+		return rr, err == nil
+	}
+	stRule, ok := rule(state)
+	if !ok {
+		return hostAggEntry{}, false
+	}
+	sf, ok := s.defFunction(r, d.SFunc, append([]defType{state}, args...))
+	if !ok {
+		return hostAggEntry{}, false
+	}
+	sfn := r.function(sf)
+	if !s.functionReturns(sfn, state) || aggFunctionUsable(sfn) != "" {
+		return hostAggEntry{}, false
+	}
+	resRule, ff, finalStrict, vol := stRule, -1, true, sfn.volatility
+	if d.FinalFunc != "" {
+		if ff, ok = s.defFunction(r, d.FinalFunc, []defType{state}); !ok {
+			return hostAggEntry{}, false
+		}
+		ffn := r.function(ff)
+		if aggFunctionUsable(ffn) != "" {
+			return hostAggEntry{}, false
+		}
+		res, ok := s.aggTypeOf(s.functionResultSpelling(ffn))
+		if !ok {
+			return hostAggEntry{}, false
+		}
+		if resRule, ok = rule(res); !ok {
+			return hostAggEntry{}, false
+		}
+		finalStrict, vol = ffn.strict, max(vol, ffn.volatility)
+	}
+	argTypes := make([]hostSigType, len(slots))
+	for i, sl := range slots {
+		argTypes[i] = noSig
+		if sl.concreteScalar() {
+			argTypes[i] = sl.sig
+		}
+	}
+	e := hostAggEntry{
+		name: d.Name, argTypes: argTypes, state: noSig, result: noSig, cost: aggFunctionCost(sfn), def: d,
+		stepStrict: sfn.strict, finalStrict: finalStrict, volatility: vol, keepsInputs: sfn.keepsInputs,
+		hasInitial: d.InitCond != nil, combine: d.CombineFunc,
+		gen:      &hostFuncEntry{name: d.Name, argTypes: argTypes, result: noSig, slots: slots, rule: resRule},
+		genState: &hostFuncEntry{name: d.Name, argTypes: argTypes, result: noSig, slots: slots, rule: stRule},
+	}
+	env := s.env
+	e.sqlBind = func(c *hostAggEntry, ctys []resolvedType, st, result resolvedType) error {
+		call := aggFunctionCall(env, r, sf, false, append([]resolvedType{st}, ctys...), st)
+		c.step = func(ctx *HostContext, state Value, a []Value) (Value, error) {
+			vals := make([]Value, 0, 1+len(a))
+			vals = append(vals, state)
+			return call(ctx, append(vals, a...))
+		}
+		if ff >= 0 {
+			fcall := aggFunctionCall(env, r, ff, true, []resolvedType{st}, result)
+			c.final = func(ctx *HostContext, state Value) (Value, error) { return fcall(ctx, []Value{state}) }
+		}
+		if d.InitCond != nil {
+			// PostgreSQL reads a polymorphic state's initial condition at run time, as the bound type.
+			v, err := parseResolvedText(st, *d.InitCond)
+			if err != nil {
+				return err
+			}
+			c.initial = v
+		}
+		return nil
+	}
+	return e, true
+}
+
+// parseResolvedText reads text as a value of type t (an initial condition read at a call): a scalar,
+// host or enum type, or an array of one; 0A000 for another type.
+func parseResolvedText(t resolvedType, text string) (Value, error) {
+	if sig, ok := sigOfResolved(t); ok {
+		return parseSigText(sig, text)
+	}
+	if ct, ok := plainColType(t); ok {
+		return coerceArrayElementText(text, ct, &inputZone{zone: zoneRef{Fixed: true}})
+	}
+	return Value{}, newError(FeatureNotSupported, "an initial condition of type "+rtName(t)+" is not supported")
+}
+
+// plainColType is t as a column type when t is a scalar, host or enum type, or an array of one.
+func plainColType(t resolvedType) (colType, bool) {
+	switch {
+	case t.kind == rtArray && t.elem != nil:
+		e, ok := plainColType(*t.elem)
+		if !ok || e.Elem != nil {
+			return colType{}, false
+		}
+		return colType{Elem: &e}, true
+	case t.kind == rtHost:
+		return colType{Host: t.host}, true
+	case t.kind == rtEnum:
+		return colType{Enum: t.enum}, true
+	}
+	if st, ok := resolvedToScalar(t); ok {
+		return colType{Scalar: st}, true
+	}
+	return colType{}, false
 }
 
 // bindAggregates appends the database's aggregates.

@@ -32,6 +32,8 @@ type engineKernelRow struct {
 	// resultByteCost its weight.
 	resultByteUnit string
 	resultByteCost int64
+	// keepsInputs: as an aggregate's transition, the state retains the row's arguments.
+	keepsInputs bool
 }
 
 // engineKernelRows is every engine kernel, in kernels.toml order.
@@ -49,6 +51,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int16_sub",
@@ -63,6 +66,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int16_mul",
@@ -77,6 +81,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int16_div",
@@ -91,6 +96,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int16_mod",
@@ -105,6 +111,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int16_neg",
@@ -119,6 +126,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int16_abs",
@@ -133,6 +141,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int32_add",
@@ -147,6 +156,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int32_sub",
@@ -161,6 +171,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int32_mul",
@@ -175,6 +186,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int32_div",
@@ -189,6 +201,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int32_mod",
@@ -203,6 +216,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int32_neg",
@@ -217,6 +231,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int32_abs",
@@ -231,6 +246,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int64_add",
@@ -245,6 +261,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int64_sub",
@@ -259,6 +276,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int64_mul",
@@ -273,6 +291,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int64_div",
@@ -287,6 +306,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int64_mod",
@@ -301,6 +321,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int64_neg",
@@ -315,6 +336,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "int64_abs",
@@ -329,6 +351,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "text_lower",
@@ -343,6 +366,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "text_upper",
@@ -357,6 +381,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "text_length",
@@ -371,6 +396,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "text_concat",
@@ -385,6 +411,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
+		keepsInputs:       true,
 	},
 	{
 		name:              "text_btrim",
@@ -399,6 +426,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "text_ltrim",
@@ -413,6 +441,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "text_rtrim",
@@ -427,6 +456,7 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 	{
 		name:              "text_substr",
@@ -441,5 +471,6 @@ var engineKernelRows = [...]engineKernelRow{
 		cost:              1,
 		resultByteUnit:    "",
 		resultByteCost:    0,
+		keepsInputs:       false,
 	},
 }

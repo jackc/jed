@@ -800,6 +800,9 @@ var supportedCapabilities = []string{
 	// Host aggregate extras (builtin-registration.md §3.4 item 3).
 	"host.aggregate_extras",
 	"ddl.create_aggregate_extras",
+	// Polymorphic CREATE AGGREGATE and the transition kernel's keeps-inputs fact (§3.4 item 3).
+	"ddl.create_aggregate_polymorphic",
+	"ddl.create_aggregate_keeps_inputs",
 	"host.comparison_casts",
 	"host.typmods",
 	// Host lane kernels (extensibility.md §4.2.1 "Lane kernels").

@@ -594,7 +594,7 @@ end
 
 # (22) the engine-kernel catalog (kernels.toml).
 KERNEL_FIELDS = %w[name args result volatility strict traps preserves_equality errors cost builtin].freeze
-KERNEL_OPTIONAL = %w[result_byte_cost].freeze
+KERNEL_OPTIONAL = %w[result_byte_cost keeps_inputs].freeze
 
 # The value range an integer layout class holds: a two's-complement integer of its body width.
 def class_range(cls)
@@ -662,6 +662,9 @@ def check_kernels(operators, scalars, error_codes)
     end
     fail!("kernel #{id}: preserves_equality requires traps = false") if k["preserves_equality"] && k["traps"]
     fail!("kernel #{id}: cost #{k['cost'].inspect} is not a schedule.toml unit") unless units.include?(k["cost"])
+    if k.key?("keeps_inputs") && ![true, false].include?(k["keeps_inputs"])
+      fail!("kernel #{id}: keeps_inputs must be a boolean")
+    end
     if k.key?("result_byte_cost") && !units.include?(k["result_byte_cost"])
       fail!("kernel #{id}: result_byte_cost #{k['result_byte_cost'].inspect} is not a schedule.toml unit")
     end

@@ -4249,7 +4249,10 @@ PostgreSQL knows but jed does not build is `0A000` (`JOIN`, `HASHES`, `MERGES`; 
 and `initcond1` are accepted as PostgreSQL accepts them. `COMBINEFUNC` and the moving-aggregate
 attributes (`MSFUNC`, `MINVFUNC`, `MSTYPE`, `MFINALFUNC`, `MINITCOND`) and the `*` argument list
 are built (builtin-registration.md §3.4 item 3, format v78; corpus
-`ddl/create_aggregate_extras_jed.test`). `CREATE OR REPLACE AGGREGATE`, the old syntax (`CREATE
+`ddl/create_aggregate_extras_jed.test`). An aggregate's argument types, `STYPE` and its final
+function's result may be polymorphic pseudo-types (not `"any"`), bound per call, with PostgreSQL's
+`42P13` checks (builtin-registration.md §3.4 item 3; `ddl/create_aggregate_polymorphic_jed.test`);
+an operator's and a cast's types stay concrete. `CREATE OR REPLACE AGGREGATE`, the old syntax (`CREATE
 AGGREGATE name (BASETYPE = …)`), `VARIADIC` arguments, and `ORDER BY` in the argument list (an
 ordered-set aggregate) are `0A000`. `DROP AGGREGATE` requires its argument list
 (`42601`), and `DROP OPERATOR` its operand list (`42601`, with PostgreSQL's hint to write `NONE` for a

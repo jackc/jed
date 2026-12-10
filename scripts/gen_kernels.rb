@@ -85,6 +85,7 @@ def kernels
       cost: unit.(k.fetch("cost")),
       byte_unit: k["result_byte_cost"] || "",
       byte_cost: k["result_byte_cost"] ? unit.(k["result_byte_cost"]) : 0,
+      keeps_inputs: k.fetch("keeps_inputs", false),
     }
   end
 end
@@ -124,6 +125,7 @@ def go_file
       "\t\tcost:              #{k[:cost]},",
       "\t\tresultByteUnit:    \"#{k[:byte_unit]}\",",
       "\t\tresultByteCost:    #{k[:byte_cost]},",
+      "\t\tkeepsInputs:       #{k[:keeps_inputs]},",
       "\t},",
     ].join("\n")
   end.join("\n")
@@ -158,6 +160,8 @@ def go_file
     	// resultByteCost its weight.
     	resultByteUnit string
     	resultByteCost int64
+    	// keepsInputs: as an aggregate's transition, the state retains the row's arguments.
+    	keepsInputs bool
     }
 
     // engineKernelRows is every engine kernel, in kernels.toml order.
@@ -199,6 +203,7 @@ def rust_file
       "        cost: #{k[:cost]},",
       "        result_byte_unit: \"#{k[:byte_unit]}\",",
       "        result_byte_cost: #{k[:byte_cost]},",
+      "        keeps_inputs: #{k[:keeps_inputs]},",
       "    },",
     ]
     lines.join("\n")
@@ -236,6 +241,8 @@ def rust_file
         /// The unit charged per payload byte of the result ("" when none), and its weight.
         pub result_byte_unit: &'static str,
         pub result_byte_cost: i64,
+        /// As an aggregate's transition, the state retains the row's arguments.
+        pub keeps_inputs: bool,
     }
 
     /// Every engine kernel, in kernels.toml order.
@@ -272,6 +279,7 @@ def ts_file
       "    cost: #{k[:cost]},",
       "    resultByteUnit: \"#{k[:byte_unit]}\",",
       "    resultByteCost: #{k[:byte_cost]},",
+      "    keepsInputs: #{k[:keeps_inputs]},",
       "  },",
     ]
     lines.join("\n")
@@ -306,6 +314,8 @@ def ts_file
       // The unit charged per payload byte of the result ("" when none), and its weight.
       readonly resultByteUnit: string;
       readonly resultByteCost: number;
+      // As an aggregate's transition, the state retains the row's arguments.
+      readonly keepsInputs: boolean;
     }
 
     // Every engine kernel, in kernels.toml order.

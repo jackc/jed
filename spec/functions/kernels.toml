@@ -46,6 +46,12 @@ schema_version = 1
 #                 arguments are evaluated.
 # result_byte_cost  OPTIONAL: a unit charged per payload byte of the result once it is built,
 #                 unless every argument is a constant (a growth kernel, ../design/cost.md §8.1).
+# keeps_inputs    OPTIONAL (default false): true declares that, as an aggregate's transition
+#                 function (CREATE AGGREGATE … SFUNC), the state it returns retains the row's
+#                 arguments, so the aggregate charges each added row's arguments to query memory as
+#                 array_agg's retained inputs are (../design/memory.md §6.3,
+#                 ../design/builtin-registration.md §3.4 item 3). No SQL spelling: a definition's
+#                 facts are its kernel's (D12 sub-question c).
 # builtin         the built-in signatures (catalog.toml rows) this kernel implements, each
 #                 { name, args } with args the built-in argument types (scalar ids) at which the
 #                 row runs this kernel. verify.rb checks each: a catalog row of that name and
@@ -396,6 +402,7 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 result_byte_cost = "scalar_byte"
+keeps_inputs = true
 builtin = [{ name = "concat", args = ["text", "text"] }]
 
 # text_btrim: btrim(text): the text without its leading and trailing spaces.

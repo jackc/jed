@@ -2529,7 +2529,17 @@ reason = "jed: the grammar parses no prefix form of + and the other arithmetic a
 [[override]]
 file = "ddl/create_operator_jed.test"
 sql = "CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = anyelement, RIGHTARG = i64)"
-reason = "jed: an operator's, aggregate's or cast's types are CREATE FUNCTION's concrete signature types (built-in and host scalars, a domain, an enum, a composite, a table's row type, arrays of these); a polymorphic pseudo-type is 0A000, as no polymorphic definition is resolved. PostgreSQL looks the function up and reports 42883. builtin-registration.md D12 item 7."
+reason = "jed: an operator's or cast's types are CREATE FUNCTION's concrete signature types (built-in and host scalars, a domain, an enum, a composite, a table's row type, arrays of these); a polymorphic pseudo-type is 0A000, as no polymorphic operator or cast is resolved (an aggregate's may be polymorphic, builtin-registration.md §3.4 item 3). PostgreSQL looks the function up and reports 42883. builtin-registration.md D12 item 7."
+
+[[override]]
+file = "ddl/create_aggregate_polymorphic_jed.test"
+sql = "CREATE AGGREGATE pm(anycompatible) (SFUNC = my_append, STYPE = anycompatiblearray, MSFUNC = my_append, MINVFUNC = my_append, MSTYPE = anycompatiblearray)"
+reason = "jed: a polymorphic aggregate has no moving-aggregate implementation (0A000), as a polymorphic host aggregate's WithMoving is refused: the moving state would bind per call too, and no case needs it yet (builtin-registration.md §3.4 item 3). PostgreSQL creates it."
+
+[[override]]
+file = "ddl/create_aggregate_polymorphic_jed.test"
+sql = "CREATE AGGREGATE bad(\"any\") (SFUNC = my_append, STYPE = anycompatiblearray)"
+reason = "jed: \"any\" is no aggregate type (0A000; builtin-registration.md §3.4 item 3): it binds nothing for the state or the functions' lookup. PostgreSQL rejects this one as 42P13 (cannot determine transition data type: \"any\" determines no anycompatiblearray)."
 
 [[override]]
 file = "ddl/create_operator_jed.test"

@@ -233,6 +233,9 @@ type hostAggEntry struct {
 	// gen and genState are a generic aggregate's signature as a function's (slots and the result,
 	// or the state, as the rule), nil for a concrete one (resolveAggregateSignature).
 	gen, genState *hostFuncEntry
+	// sqlBind builds a polymorphic CREATE AGGREGATE's step, final and initial state over a call's
+	// bound argument, state and result types (bindCall); nil otherwise.
+	sqlBind func(c *hostAggEntry, ctys []resolvedType, state, result resolvedType) error
 	// info and coll are a call's types and input collation (a per-call copy, resolveHostAggregate);
 	// nil on the registered entry.
 	info *hostCallInfo
@@ -549,6 +552,14 @@ func (h *hostAggEntry) bindCall(reg *hostRegistry, ctys []resolvedType, result r
 	}
 	c := *h
 	c.argRTs, c.resultRT, c.stateRT = ctys, &result, &state
+	if c.sqlBind != nil {
+		// A polymorphic CREATE AGGREGATE: its functions' calls and its initial state over the bound
+		// types.
+		if err := c.sqlBind(&c, ctys, state, result); err != nil {
+			return nil, err
+		}
+		return &c, nil
+	}
 	if c.hasInitial {
 		v, _, ok, err := checkValueOf(c.initial, state)
 		if err != nil || !ok {

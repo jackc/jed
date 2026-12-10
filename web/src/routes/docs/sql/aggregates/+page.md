@@ -48,6 +48,21 @@ SELECT g, s1(x), s2(x) FROM t GROUP BY g;
 - The argument and state types may be built-in or application (host) types, the database's own
   enums, composite types, domains and table row types, or arrays of these. A domain state's
   `INITCOND` must satisfy the domain's constraints (`23514`).
+- A transition function whose kernel keeps its inputs (the state it returns holds the row's
+  arguments, as `||` on text does) charges each added row's arguments to the query's memory
+  limit, as `array_agg` does. The fact is the kernel's; there is no attribute to spell it.
+
+### Polymorphic aggregates
+
+The argument types, the state type and the final function's result may be PostgreSQL's polymorphic
+types (`anyelement`, `anyarray`, `anycompatible`, `anycompatiblearray`, `anyrange`, `anyenum`), with
+functions defined over the same types. Each call binds them from its arguments, as in PostgreSQL:
+`CREATE AGGREGATE collect(anycompatible) (SFUNC = append, STYPE = anycompatiblearray)` over a
+polymorphic `append` gives `text[]` over text and `i64[]` over `i64`. A polymorphic state or result
+needs a polymorphic argument that determines it (`42P13`, *cannot determine transition data type*),
+and a polymorphic state's `INITCOND` is read at each call as the bound type, so a malformed one
+fails there (`22P02`). `"any"` is not an aggregate type, and a polymorphic aggregate has no moving
+implementation (`0A000`; PostgreSQL allows one).
 
 An aggregate works wherever a built-in one does: `GROUP BY`, `HAVING`, `FILTER (WHERE …)`
 and `ORDER BY` inside the call, and `OVER` as a window aggregate. Each row charges the transition

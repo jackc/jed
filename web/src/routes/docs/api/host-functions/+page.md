@@ -306,7 +306,9 @@ The Go core also offers PostgreSQL's other aggregate options (Rust and TypeScrip
 - **Volatility** (`WithVolatility`): a `stable` aggregate's step and final can read the call's input
   collation, the session time zone and the transaction clock through their context.
 - **Keeps its inputs** (`KeepsInputs()`): an aggregate whose state holds every row it is given, as
-  `array_agg`'s does, is charged for them against the query memory limit.
+  `array_agg`'s does, is charged for them against the query memory limit. A function or kernel a
+  SQL `CREATE AGGREGATE` may use as its transition declares the same with `WithKeepsInputs(true)`
+  (Go; on `HostFunction` or `Kernel`), so the SQL aggregate is charged alike.
 - **A moving implementation** (`WithMoving(stateType, step, inverse)`, with `WithMovingInitial` and
   `WithMovingFinal`): over a window frame whose start moves (`ROWS BETWEEN 2 PRECEDING AND CURRENT
   ROW`), jed removes each row leaving the frame with the inverse instead of folding the frame again,
