@@ -1589,7 +1589,57 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      `RegisterAggregate` naming those kernels, which retires 6a's bootstrap exception. A row's
      types then resolve to registered entries rather than `scalarType` tokens (§8 item 9 (a)),
      which lets §3.6 item 5 retire the non-role `scalarType` members. The two step 5b bootstrap
-     exceptions (family binding, inline value form) are revisited here.
+     exceptions (family binding, inline value form) are revisited here. Each sub-step below lands
+     alone, Go first with Rust and TypeScript following, and changes no corpus result, cost,
+     `EXPLAIN`, estimate, error or format; each that touches resolution or evaluation is measured
+     against the resolve and execution benchmarks, base and after alternating.
+     1. **Row kernels (data).** kernels.toml names the engine arm of every catalog row no resolver
+        hook types, kind by kind: (a) the scalar function rows, (b) the operator rows (arithmetic,
+        comparison, logical, null tests, `||`, containment), (c) the aggregate, set-returning and
+        window rows. A kernel's `builtin` list names the rows it implements, by exact argument
+        types (`abs(i16)` is `int16_abs`) or as a whole row by its argument families (`sqrt(float)`
+        is `float_sqrt`); verify.rb checks that every such row's argument-type tuples are each
+        implemented by exactly one kernel whose contract and facts are the row's. Each core binds a
+        row by its kernel, so the hand-written name switches that chose a row's arm
+        (`scalarFuncID`, the operator node choice, `aggregatePlan`) retire into the kernel binders.
+        A new row kernel is **not yet offered** to a host (kernels.toml `host = false`, as an
+        unoffered codec is, §3.6 item 1): some read state a host registration's path does not set
+        up (a sequence function's view dependency, a regular expression's resolve-time compile), and
+        a row kernel is offered once item 3 routes its row through the public path, where the corpus
+        exercises that path for it.
+     2. **The registry at catalog scale.** The host registry's functions, operators and aggregates
+        are indexed by name and symbol (today a lookup scans every registration), and the reserved
+        tier's registrations become registry entries built once per process and shared by every
+        environment, as the built-in types' entries are (§3.6 item 2), so registering about 500
+        rows costs neither environment construction nor a per-call scan. No resolution change.
+     3. **Rows through the public path.** registerCatalogRows becomes generated `RegisterFunction`,
+        `RegisterOperator` and `RegisterAggregate` calls naming the row kernels, under the reserved
+        component — retiring §5 item 4 — and a built-in call resolves through the host signature
+        matcher (family slots, result rules, D9's unknown-argument rule, the coercion pass, the
+        bare-string-literal retry) instead of the catalog path. A kernel contract slot meets a
+        family slot when it admits every member. A cross-check over every row proves the two paths
+        choose the same row with the same argument conversions and errors before the catalog path
+        is deleted (5a's verify.rb check 25 already proves the unknown-argument rules equal).
+        Operators keep their grammar precedence (§5 item 2) and D8's closed comparisons: a
+        comparison row is a registration a host cannot add to, not a host operator.
+     4. **Class A hooks retire**, name by name, each name's rows registering as signatures with
+        steps 3a–3c's features and keeping every error, unknown-argument outcome and implicit-cast
+        node its resolver gives: first the family and `promoted` names (`resolve_div`,
+        `resolve_gcd_lcm`, `resolve_mod`, `resolve_width_bucket`), then `resolve_lower_upper`,
+        `resolve_enum_support`, the array and range hooks, `resolve_jsonb_set`,
+        `resolve_json_object`, `resolve_jsonpath`, `resolve_make_datetime` without
+        `make_timestamptz`, `resolve_variadic_any` without the json builders, `resolve_regexp` (a
+        prepare hook), and in `FROM` `resolve_regexp_set`, `resolve_json_each`,
+        `resolve_json_elements` and `resolve_jsonpath_set`. A conversion that would change an
+        observable keeps its hook and is listed here. The class B hooks stay, each retiring with
+        the capability §7 step 6b's inventory names.
+     5. **Non-role `scalarType` members retire** (§3.6 item 5), one type at a time once no row
+        names it as a token: `uuid` and `bytea` first (their `bytes(n)` and `varbytes` carrier jobs
+        move to the class), then `json`, `jsonb`, `jsonpath`, `date`, `time`, `timestamp`,
+        `timestamptz` and `interval`, the json and datetime paths benched as each moves.
+     6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
+        whether a type's family binding and inline value form can become registration fields a
+        host type may set, or stay the built-ins' with a stated reason.
 7. **Persistence** (§3.7 items 1–2, §3.4 item 7, §3.6 item 4): the format changes, each with its
    format bump.
 
