@@ -250,7 +250,7 @@ try {
                     ? `import assert from "node:assert/strict";
 import { createMemoryDatabase, EngineError, engineKernels } from "jed-ts";
 const add = engineKernels().find((k) => k.name === "int64_add");
-assert.deepEqual([add.args[0].classes, add.args[0].types, add.cost], [["int64"], ["i64"], 1n]);
+assert.deepEqual([add.args[0].classes, add.args[0].types, add.cost], [["int16", "int32", "int64"], ["i16", "i32", "i64"], 1n]);
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
   await db.execute("CREATE TABLE line (id i32 PRIMARY KEY, item text, price money, tax money)");
