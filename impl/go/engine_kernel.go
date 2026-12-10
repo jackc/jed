@@ -30,6 +30,10 @@ type EngineKernelSlot struct {
 	Classes []string
 	// Types are the built-in types the slot admits, by canonical name ("i64", "text").
 	Types []string
+	// Polymorphic is the pseudo-type the slot names ("anyelement", "any"), "" for none: a
+	// registration's slot meets it by naming the same pseudo-type, and the call binds it (an
+	// aggregate kernel's, such as any_min's).
+	Polymorphic string
 }
 
 // EngineKernelInfo describes one engine kernel, as [EngineKernels] lists it: the name a host
@@ -55,9 +59,13 @@ type EngineKernelInfo struct {
 	// retains the row's arguments (charged to query memory per added row).
 	KeepsInputs bool
 	// Cost is the units the kernel charges to the statement's cost meter per call, before its
-	// arguments; ResultByteCost the units per byte of a result it builds (0 when none).
+	// arguments; ResultByteCost the units per byte of a result it builds (0 when none). An aggregate
+	// kernel's Cost is charged per row it folds.
 	Cost           int64
 	ResultByteCost int64
+	// Aggregate reports an aggregate kernel: the whole aggregate, named by
+	// [NewEngineKernelAggregate] rather than by a function.
+	Aggregate bool
 }
 
 // EngineKernels returns every engine kernel a host function may name, in a fixed order. The names,
@@ -77,7 +85,7 @@ func EngineKernels() []EngineKernelInfo {
 		out = append(out, EngineKernelInfo{
 			Name: k.name, Args: args, Result: k.result.info(), Volatility: k.volatility, Strict: k.strict,
 			Traps: k.traps, Errors: append([]string(nil), k.errors...), PreservesEquality: k.preservesEquality, KeepsInputs: k.keepsInputs,
-			Cost: k.cost, ResultByteCost: k.resultByteCost,
+			Cost: k.cost, ResultByteCost: k.resultByteCost, Aggregate: k.aggregate,
 		})
 	}
 	return out
@@ -88,7 +96,7 @@ func (s engineKernelSlot) info() EngineKernelSlot {
 	for i, c := range s.classes {
 		classes[i] = layoutClasses[c].name
 	}
-	return EngineKernelSlot{Classes: classes, Types: append([]string(nil), s.builtins...)}
+	return EngineKernelSlot{Classes: classes, Types: append([]string(nil), s.builtins...), Polymorphic: s.polymorphic}
 }
 
 // describe is the slot's contract for a message: "a type of class int64", "text".
@@ -99,6 +107,9 @@ func (s engineKernelSlot) describe() string {
 	}
 	if len(s.classes) == 0 {
 		parts = append(parts, s.builtins...)
+	}
+	if s.polymorphic != "" {
+		parts = append(parts, s.polymorphic)
 	}
 	return strings.Join(parts, " or ")
 }
@@ -861,6 +872,9 @@ func resolveEngineKernel(f *HostFunction, entry *hostFuncEntry) error {
 	}
 	fail := func(format string, args ...any) error {
 		return newError(InvalidParameterValue, fmt.Sprintf("host function %s: engine kernel %s ", f.name, k.name)+fmt.Sprintf(format, args...))
+	}
+	if k.aggregate {
+		return fail("is an aggregate kernel; an aggregate names it (NewEngineKernelAggregate)")
 	}
 	if len(entry.argTypes) != len(k.args) {
 		return fail("takes %d arguments, not %d", len(k.args), len(entry.argTypes))

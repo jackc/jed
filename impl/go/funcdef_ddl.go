@@ -100,7 +100,7 @@ func (db *engine) executeCreateFunction(cf *createFunction) (outcome, error) {
 	}
 	k := lookupKernel(base, cf.Kernel)
 	if k.engine == nil && k.host == nil {
-		if ek, ok := engineKernelNamed(cf.Kernel); ok && kernelComponent(cf.Kernel) == "" {
+		if ek, ok := engineKernelNamed(cf.Kernel); ok && !ek.host && kernelComponent(cf.Kernel) == "" {
 			return outcome{}, ek.notOffered("function " + d.Name)
 		}
 		if kernelComponent(cf.Kernel) == "" {

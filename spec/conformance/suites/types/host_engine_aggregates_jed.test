@@ -1,0 +1,180 @@
+# Host aggregates naming engine aggregate kernels (spec/design/builtin-registration.md §8 item 12
+# (a), §7 step 6c item 3; extensibility.md §4.2.5), through the `layouts` test extension's seven
+# registrations: ksum (int64_sum over ord64), kspread (integer_var_pop over ord64),
+# kcount(*) (star_count), kcount("any") (any_count), kmin (any_min over anyelement),
+# kgather (any_array_agg, anyelement → anyarray) and kglue (text_string_agg). A call runs the
+# engine's accumulator, as the built-in aggregate the kernel implements does: each query below is
+# paired with the built-in spelling over the i64 column holding the same integers, and the two
+# return the same rows. An ord64 folds as its int64 carrier, so ksum and kspread return the
+# built-in's decimal; kmin over ord64 returns ord64 (the kernel's result is its argument's
+# type). jed-only (the extension has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.types, host.aggregates, host.engine_aggregates, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.group_by, query.aggregates, query.aggregate_distinct, query.aggregate_filter, query.aggregate_order_by, query.window, query.window_aggregate, resource.cost_metering, types.i32, types.i64, types.text
+# load-extension: layouts
+
+statement ok
+CREATE TABLE ka (id i32 PRIMARY KEY, g i32, a ord64, x i64, s text)
+
+statement ok
+INSERT INTO ka VALUES
+  (1, 1, '#7', 7, 'b'),
+  (2, 1, '#9223372036854775807', 9223372036854775807, 'a'),
+  (3, 2, NULL, NULL, NULL),
+  (4, 2, '#-3', -3, 'c'),
+  (5, 2, '#-3', -3, 'a')
+
+# ---- grouped: the accumulator's result, NULL handling and overflow-free decimal sum -------------
+
+query ITTIIT nosort
+SELECT g, ksum(a), kspread(a), kcount(*), kcount(a), kmin(a) FROM ka GROUP BY g ORDER BY g
+----
+1
+9223372036854775814
+21267647932558653929567424817066410000
+2
+2
+#7
+2
+-6
+0
+3
+2
+#-3
+
+query ITTIIT nosort
+SELECT g, sum(x), var_pop(x), count(*), count(x), min(x) FROM ka GROUP BY g ORDER BY g
+----
+1
+9223372036854775814
+21267647932558653929567424817066410000
+2
+2
+7
+2
+-6
+0
+3
+2
+-3
+
+# ---- polymorphic: array_agg's anyarray and string_agg, with ORDER BY, DISTINCT and FILTER -------
+
+query TTT nosort
+SELECT kgather(x ORDER BY id), kgather(DISTINCT a ORDER BY a), kglue(s, ',' ORDER BY s) FROM ka
+----
+{7,9223372036854775807,NULL,-3,-3}
+{#-3,#7,#9223372036854775807,NULL}
+a,a,b,c
+
+query TT nosort
+SELECT array_agg(x ORDER BY id), string_agg(s, ',' ORDER BY s) FROM ka
+----
+{7,9223372036854775807,NULL,-3,-3}
+a,a,b,c
+
+query IIT nosort
+SELECT kcount(DISTINCT a), kcount(*) FILTER (WHERE g = 2), kmin(s) FILTER (WHERE id > 1) FROM ka
+----
+3
+3
+a
+
+query IIT nosort
+SELECT count(DISTINCT x), count(*) FILTER (WHERE g = 2), min(s) FILTER (WHERE id > 1) FROM ka
+----
+3
+3
+a
+
+# ---- window: the same kernels as window aggregates -----------------------------------------------
+
+query ITIT nosort
+SELECT id, ksum(a) OVER (ORDER BY id), kcount(*) OVER (PARTITION BY g), kmin(a) OVER (PARTITION BY g) FROM ka ORDER BY id
+----
+1
+7
+2
+#7
+2
+9223372036854775814
+2
+#7
+3
+9223372036854775814
+3
+#-3
+4
+9223372036854775811
+3
+#-3
+5
+9223372036854775808
+3
+#-3
+
+query ITIT nosort
+SELECT id, sum(x) OVER (ORDER BY id), count(*) OVER (PARTITION BY g), min(x) OVER (PARTITION BY g) FROM ka ORDER BY id
+----
+1
+7
+2
+7
+2
+9223372036854775814
+2
+7
+3
+9223372036854775814
+3
+-3
+4
+9223372036854775811
+3
+-3
+5
+9223372036854775808
+3
+-3
+
+# ---- cost: the built-in's (the same accumulator, charged per row folded) -------------------------
+
+# cost: 29
+query TI nosort
+SELECT ksum(a), kcount(*) FROM ka
+----
+9223372036854775808
+5
+
+# cost: 29
+query TI nosort
+SELECT sum(x), count(*) FROM ka
+----
+9223372036854775808
+5
+
+# cost: 21
+query T nosort
+SELECT kgather(x) OVER (PARTITION BY g ORDER BY id) FROM ka ORDER BY id
+----
+{7}
+{7,9223372036854775807}
+{NULL}
+{NULL,-3}
+{NULL,-3,-3}
+
+# cost: 21
+query T nosort
+SELECT array_agg(x) OVER (PARTITION BY g ORDER BY id) FROM ka ORDER BY id
+----
+{7}
+{7,9223372036854775807}
+{NULL}
+{NULL,-3}
+{NULL,-3,-3}
+
+# ---- errors: min over a type with no order is the built-in's 42883 -------------------------------
+
+statement error 42883
+SELECT kmin(j) FROM (SELECT '{}'::json AS j) s
+
+statement error 42883
+SELECT min(j) FROM (SELECT '{}'::json AS j) s

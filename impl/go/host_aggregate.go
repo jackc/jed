@@ -90,6 +90,12 @@ type HostAggregate struct {
 	numDirect    int
 	hypothetical bool
 	osFinal      HostOrderedSetFinal
+	// engineKernel names the engine aggregate kernel that computes the aggregate
+	// (NewEngineKernelAggregate), "" for a callback aggregate; declared marks the facts a With
+	// method declared (declCost, declStrict, declVolatility, declKeepsInputs), which a kernel's
+	// registration must leave undeclared or restate.
+	engineKernel string
+	declared     uint8
 }
 
 // hostMovingAgg is a host aggregate's moving-aggregate implementation (PostgreSQL's MSFUNC,
@@ -169,7 +175,10 @@ func (a *HostAggregate) OrderDependent() *HostAggregate { a.orderDependent = tru
 
 // WithCost sets the cost charged to the statement's execution-cost meter for each row passed to the
 // step (default 1) and returns a. A negative cost fails at registration with SQLSTATE 22023.
-func (a *HostAggregate) WithCost(c int64) *HostAggregate { a.cost = c; return a }
+func (a *HostAggregate) WithCost(c int64) *HostAggregate {
+	a.cost, a.declared = c, a.declared|declCost
+	return a
+}
 
 // WithComponentID sets the aggregate's component identity, a stable string naming its
 // implementation independently of its SQL name, and returns a. It is recorded only: an aggregate is
@@ -185,7 +194,10 @@ func (a *HostAggregate) WithComponentID(id string) *HostAggregate { a.componentI
 // result. Under DISTINCT a non-strict aggregate folds one NULL argument, as array_agg does. The
 // declaration covers the moving-aggregate implementation too (PostgreSQL requires its forward and
 // inverse functions' strictness to match).
-func (a *HostAggregate) WithStrict(strict bool) *HostAggregate { a.nonStrict = !strict; return a }
+func (a *HostAggregate) WithStrict(strict bool) *HostAggregate {
+	a.nonStrict, a.declared = !strict, a.declared|declStrict
+	return a
+}
 
 // WithVolatility sets the session inputs the aggregate's step and final functions may read through
 // their [HostContext] (default VolatilityImmutable: none) and returns a. A stable aggregate reads
@@ -194,14 +206,20 @@ func (a *HostAggregate) WithStrict(strict bool) *HostAggregate { a.nonStrict = !
 // evaluated at plan time, so the volatility only gates what its functions read — except that an
 // aggregate whose arguments call a volatile function never uses its moving-aggregate
 // implementation.
-func (a *HostAggregate) WithVolatility(v Volatility) *HostAggregate { a.volatility = v; return a }
+func (a *HostAggregate) WithVolatility(v Volatility) *HostAggregate {
+	a.volatility, a.declared = v, a.declared|declVolatility
+	return a
+}
 
 // KeepsInputs declares that the aggregate's state retains its inputs (a collection, as array_agg
 // and string_agg keep theirs) and returns a. Each row stepped into a group then reserves its
 // arguments' size against the statement's query-memory limit, as array_agg's value does, until the
 // group is finalized or, in a moving window frame, the row leaves the frame (memory.md §6.3). An
 // aggregate whose state stays small declares nothing.
-func (a *HostAggregate) KeepsInputs() *HostAggregate { a.keepsInputs = true; return a }
+func (a *HostAggregate) KeepsInputs() *HostAggregate {
+	a.keepsInputs, a.declared = true, a.declared|declKeepsInputs
+	return a
+}
 
 // WithMoving declares the aggregate's moving-aggregate implementation and returns a: PostgreSQL's
 // MSTYPE, MSFUNC and MINVFUNC. A window aggregate over a frame whose start is not UNBOUNDED
@@ -301,6 +319,10 @@ type hostAggEntry struct {
 	numDirect    int
 	hypothetical bool
 	osFinal      HostOrderedSetFinal
+	// ekernel is the engine aggregate kernel computing the aggregate (NewEngineKernelAggregate), nil
+	// for a callback one; eagg is it as a call binds it (its accumulator plan and result).
+	ekernel *engineKernelRow
+	eagg    aggregateKernel
 }
 
 // aggregatedTypes is the aggregate's aggregated arguments' signature types: every argument's, or an
@@ -388,6 +410,9 @@ func (b *EnvironmentBuilder) resolveHostAggregate(a *HostAggregate) (hostAggEntr
 	}
 	if err := checkComponentID("host aggregate", a.name, a.componentID); err != nil {
 		return hostAggEntry{}, err
+	}
+	if a.engineKernel != "" {
+		return b.resolveEngineAggregate(a)
 	}
 	if a.volatility < VolatilityImmutable || a.volatility > VolatilityVolatile {
 		return refuse(fmt.Sprintf("unknown volatility %d", int(a.volatility)))

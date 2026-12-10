@@ -86,7 +86,7 @@ func TestEngineKernelsEnumeration(t *testing.T) {
 		k := offered[i]
 		if info.Name != k.name || len(info.Args) != len(k.args) || info.Volatility != k.volatility ||
 			info.Strict != k.strict || info.Traps != k.traps || info.PreservesEquality != k.preservesEquality || info.KeepsInputs != k.keepsInputs ||
-			info.Cost != k.cost || info.ResultByteCost != k.resultByteCost || !slices.Equal(info.Errors, k.errors) {
+			info.Cost != k.cost || info.ResultByteCost != k.resultByteCost || !slices.Equal(info.Errors, k.errors) || info.Aggregate != k.aggregate {
 			t.Fatalf("kernel %d: listed %+v, catalog %+v", i, info, *k)
 		}
 		for j, s := range append(slices.Clone(info.Args), info.Result) {
@@ -94,7 +94,7 @@ func TestEngineKernelsEnumeration(t *testing.T) {
 			if j < len(k.args) {
 				want = k.args[j]
 			}
-			if len(s.Classes) != len(want.classes) || !slices.Equal(s.Types, want.builtins) {
+			if len(s.Classes) != len(want.classes) || !slices.Equal(s.Types, want.builtins) || s.Polymorphic != want.polymorphic {
 				t.Fatalf("%s slot %d: listed %+v, catalog %+v", k.name, j, s, want)
 			}
 			for c, name := range s.Classes {
@@ -117,6 +117,9 @@ func TestEngineKernelsEnumeration(t *testing.T) {
 	upper := byName["text_upper"]
 	if len(upper.Args[0].Classes) != 0 || !slices.Equal(upper.Args[0].Types, []string{"text"}) || upper.Traps || !upper.PreservesEquality {
 		t.Fatalf("text_upper: %+v", upper)
+	}
+	if min := byName["any_min"]; !min.Aggregate || min.Args[0].Polymorphic != "anyelement" || min.Result.Polymorphic != "anyelement" || min.Strict {
+		t.Fatalf("any_min: %+v", min)
 	}
 	if byName["text_concat"].ResultByteCost != costs.ScalarByte {
 		t.Fatalf("text_concat: %+v", byName["text_concat"])

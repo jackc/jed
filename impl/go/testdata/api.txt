@@ -278,6 +278,7 @@ field EngineError.Message string
 field EngineError.Position int32
 field EngineError.State SQLState
 field EngineError.TableName string
+field EngineKernelInfo.Aggregate bool
 field EngineKernelInfo.Args []EngineKernelSlot
 field EngineKernelInfo.Cost int64
 field EngineKernelInfo.Errors []string
@@ -290,6 +291,7 @@ field EngineKernelInfo.Strict bool
 field EngineKernelInfo.Traps bool
 field EngineKernelInfo.Volatility Volatility
 field EngineKernelSlot.Classes []string
+field EngineKernelSlot.Polymorphic string
 field EngineKernelSlot.Types []string
 field HostColumn.Name string
 field HostColumn.Type string
@@ -437,6 +439,7 @@ func KeyCredential([32]byte) *Credential
 func MapRows[T any](*Rows, func(*Rows) (T, error)) iter.Seq2[T, error]
 func NewAdvancingClock(int64, int64) *AdvancingClock
 func NewBatchKernel(string, []KernelSlot, KernelSlot, HostBatchKernel) *Kernel
+func NewEngineKernelAggregate(string, []string, string, string) *HostAggregate
 func NewEngineKernelCast(string, string, string, CastContext) *HostCast
 func NewEngineKernelFunction(string, []string, string, string) *HostFunction
 func NewEnvironment() *Environment

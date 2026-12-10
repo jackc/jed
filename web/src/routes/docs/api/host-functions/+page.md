@@ -376,6 +376,16 @@ it must match: declaring a different fact fails with `22023`, whether it is weak
 the kernel charges the built-in's (also `22023`). Bind an operator to the function as to any host
 function.
 
+An **aggregate** can name one of jed's aggregate kernels the same way (Go only so far:
+`NewEngineKernelAggregate("total", []string{"money"}, "decimal", "int64_sum")`). The aggregate then
+runs the built-in's accumulator: `total(m)` sums `money` exactly as `sum(i64)` does, with the same
+cost, `DISTINCT`, `FILTER`, `ORDER BY` and window forms. The aggregate kernels are the built-in
+aggregates' (`star_count`, `any_count`, `int64_sum`, `integer_avg`, `float_var_pop`, `any_min`,
+`any_array_agg`, `text_string_agg`, …; `EngineKernels()` marks them `Aggregate`). A slot either
+names a type the kernel's slot accepts or the kernel's own pseudo-type (`anyelement` for `any_min`,
+whose result is the argument's type). An aggregate naming a kernel declares no step, initial
+state, final function or cost (`22023`), and may not return a host type (`0A000`).
+
 <CodeTabs topic="host-engine-kernels" />
 
 <span id="generic-signatures"></span>

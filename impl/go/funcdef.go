@@ -352,7 +352,9 @@ type funcKernel struct {
 // registration), a qualified one a host's (RegisterKernel).
 func lookupKernel(reg *hostRegistry, name string) funcKernel {
 	if kernelComponent(name) == "" {
-		if k, ok := engineKernelNamed(name); ok && k.host {
+		// An aggregate kernel is no function's (PostgreSQL has no internal function of an
+		// aggregate's name): a definition naming one finds no function.
+		if k, ok := engineKernelNamed(name); ok && k.host && !k.aggregate {
 			return funcKernel{engine: k}
 		}
 		return funcKernel{}

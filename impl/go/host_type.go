@@ -2164,6 +2164,9 @@ func (b *EnvironmentBuilder) kernelCastFunction(name string, src, dst hostSigTyp
 	fail := func(format string, args ...any) error {
 		return newError(InvalidParameterValue, fmt.Sprintf("cast from type %s to type %s: engine kernel %s ", src.CanonicalName(), dst.CanonicalName(), k.name)+fmt.Sprintf(format, args...))
 	}
+	if k.aggregate {
+		return 0, fail("is an aggregate kernel")
+	}
 	if len(k.args) != 1 {
 		return 0, fail("takes %d arguments, not 1", len(k.args))
 	}

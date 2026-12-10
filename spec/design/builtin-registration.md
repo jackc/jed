@@ -22,7 +22,9 @@
 > change; the set-returning rows are all hooked) is built (2026-12-10), and item 1 (c) for the
 > aggregate rows and the hand-resolved aggregates (one aggregate kernel per row or PostgreSQL
 > aggregate over the engine's state, §8 item 12 (a); no format change) is built (2026-12-10); item 2 (the host registry indexed by name and symbol, no format
-> change) is built in Go (2026-12-10; Rust and TypeScript following).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> change) is built in Go (2026-12-10; Rust and TypeScript following); item 3's engine aggregate
+> registrations (`NewEngineKernelAggregate`, the plain aggregate kernels offered, no format change)
+> are built in Go (2026-12-10; Rust and TypeScript following), the rest of item 3 not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1734,6 +1736,40 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         is deleted (5a's verify.rb check 25 already proves the unknown-argument rules equal).
         Operators keep their grammar precedence (§5 item 2) and D8's closed comparisons: a
         comparison row is a registration a host cannot add to, not a host operator.
+        *Engine aggregate registrations built in Go (2026-12-10; Rust and TypeScript following);
+        the rest of item 3 not built.* §8 item 12 (a)'s registration is public:
+        `NewEngineKernelAggregate(name, args, result, kernel)` is a host aggregate whose
+        implementation is an aggregate kernel. Its slots must meet the kernel's contract — a type a
+        slot admits (an integer class's host type folds as its carrier), or exactly the pseudo-type
+        a polymorphic slot names (`anyelement`, `"any"`), the call deciding the result as the
+        built-in's does (`any_array_agg`'s `anyarray`) — its facts are the kernel's (a declared
+        fact must restate it; a declared cost, initial state, final, moving or ordered-set part is
+        `22023`), and a host result type is `0A000` (the accumulator returns the class's carrier,
+        which no retag binds yet; a kernel whose result slot names a class, `int16_bit_and`).
+        Unknown, unoffered and non-aggregate kernels are `42883`, `0A000` and `22023` as for
+        `NewEngineKernelFunction`; a function, a kernel cast or a `LANGUAGE internal` definition
+        naming an aggregate kernel is refused (`22023`, `42883`: PostgreSQL has no internal
+        function of an aggregate's name). A call binds the kernel's accumulator, as the built-in
+        aggregate's call does — grouped, `DISTINCT`, `FILTER`, `ORDER BY` and as a window
+        aggregate, with the built-in's cost and errors (`min` over a type with no order is
+        `42883`) and no lane-attempt barrier, since no host code runs. The 56 plain aggregate
+        kernels are offered (`host = true`); the 15 hand-resolved aggregates' are not (verify.rb
+        holds it): their calls are typed by name (two independently typed arguments, a key's
+        uniqueness, direct arguments), which no registration's signature states yet. No aggregate
+        kernel needs resolve-time state. The scalar row kernels stay unoffered until their rows
+        register through this path; when they are offered, the sequence kernels
+        (`sequence_nextval`, `sequence_setval`, …: a call resolves its sequence) and
+        `text_substring_regex` / `text_substring_similar` (a compiled pattern) stay unoffered, since
+        they need resolve-time state no registration supplies.
+        Exercised by the `layouts` extension's `ksum`, `kspread`, `kcount`, `kmin`, `kgather` and
+        `kglue` (`types/host_engine_aggregates_jed.test`, capability
+        `host.engine_aggregates`). **Not built, stopped for a decision:** the SQL spelling
+        `CREATE AGGREGATE f(t) (KERNEL = 'k')` persists a new aggregate-entry form (format.md's
+        aggregate entry has no kernel field, and a flag bit naming one changes the format), which
+        this step's "no format change" excludes. **Not built:** the generated `RegisterFunction` /
+        `RegisterOperator` / `RegisterAggregate` calls for the catalog rows (with item 2's shared
+        reserved entries), the every-row cross-check of the two resolution paths, and the switch to
+        the host matcher and deletion of the catalog path.
      4. **Class A hooks retire**, name by name, each name's rows registering as signatures with
         steps 3a–3c's features and keeping every error, unknown-argument outcome and implicit-cast
         node its resolver gives: first the family and `promoted` names (`resolve_div`,

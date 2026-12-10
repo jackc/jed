@@ -34,8 +34,9 @@ schema_version = 1
 #                   polymorphic = "<pseudo-type>"   (any, anyelement, anyarray, anycompatible,
 #                       anycompatiblearray, anyrange, anyenum — PostgreSQL's, as a host signature
 #                       spells them, extensibility.md §4.2.6) — the kernel runs over every type the
-#                       slot binds; the call's resolution binds it. Only an unoffered (host = false)
-#                       kernel takes one today (§7 step 6c item 1 (b)).
+#                       slot binds; the call's resolution binds it. A registration's slot meets
+#                       it by naming the same pseudo-type; only an aggregate kernel (any_min,
+#                       any_array_agg, …) takes one and is offered today (§7 step 6c item 3).
 #                 A registration's argument and result types must each meet their slot, and its
 #                 arity the kernel's (22023 at registration otherwise, naming the kernel and slot).
 # volatility      immutable | stable | volatile — PostgreSQL's provolatile.
@@ -96,8 +97,12 @@ schema_version = 1
 #                 prokind = 'a': the whole aggregate, which folds a group's rows into one value,
 #                 never called as a scalar. Its state is the engine's and no part of the contract
 #                 (builtin-registration.md §8 item 12 (a)): binding it gives the accumulator the
-#                 engine runs. Only an unoffered (host = false) kernel is one today (§7 step 6c
-#                 item 1 (c)); a registration naming one comes with item 3.
+#                 engine runs. A registration names one with NewEngineKernelAggregate (§7 step 6c
+#                 item 3, extensibility.md §4.2.5), every one offered but the hand-resolved
+#                 aggregates' kernels (the ordered-set ones below and any_json_object_agg, …):
+#                 their calls are typed by the aggregate resolver by name (two arguments of
+#                 independent types, a key's uniqueness), which no registration's signature states
+#                 yet (host = false; verify.rb enforces it).
 # direct_args     OPTIONAL, only on an aggregate kernel: makes it an ORDERED-SET aggregate,
 #                 PostgreSQL's aggkind = 'o' and aggnumdirectargs: its first direct_args slots are
 #                 the direct arguments, evaluated once per group, the rest the WITHIN GROUP
@@ -5360,7 +5365,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "count_star", families = [] }]
 
 # any_count: count(value): the number of non-NULL values.
@@ -5375,7 +5379,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "count", families = ["any"] }]
 
 # int16_sum: sum(i16): the sum, accumulated and returned as i64; 22003 past its range.
@@ -5390,7 +5393,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "sum", args = ["i16"] }]
 
 # int32_sum: sum(i32): the sum, accumulated and returned as i64; 22003 past its range.
@@ -5405,7 +5407,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "sum", args = ["i32"] }]
 
 # int64_sum: sum(i64): the sum, accumulated and returned as decimal; 22003 past the decimal cap.
@@ -5420,7 +5421,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "sum", args = ["i64"] }]
 
 # decimal_sum: sum(decimal): the sum; 22003 past the decimal cap.
@@ -5435,7 +5435,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "sum", families = ["decimal"] }]
 
 # float32_sum: sum(f32): the canonical-order fold (float.md §7), an f32; 22003 when it overflows.
@@ -5450,7 +5449,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "sum", args = ["f32"] }]
 
 # float64_sum: sum(f64): the canonical-order fold (float.md §7), an f64; 22003 when it overflows.
@@ -5465,7 +5463,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "sum", args = ["f64"] }]
 
 # integer_avg: avg(integer): the decimal sum over the count, an exact decimal division.
@@ -5480,7 +5477,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "avg", families = ["integer"] }]
 
 # decimal_avg: avg(decimal): the sum over the count, an exact decimal division.
@@ -5495,7 +5491,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "avg", families = ["decimal"] }]
 
 # float32_avg: avg(f32): the canonical-order sum over the count, rounded once to f32.
@@ -5510,7 +5505,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "avg", args = ["f32"] }]
 
 # float64_avg: avg(f64): the canonical-order sum over the count, an f64.
@@ -5525,7 +5519,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "avg", args = ["f64"] }]
 
 # any_min: min(value): the least non-NULL value by the type's order.
@@ -5540,7 +5533,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "min", families = ["any"] }]
 
 # any_max: max(value): the greatest non-NULL value by the type's order.
@@ -5555,7 +5547,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "max", families = ["any"] }]
 
 # boolean_bool_and: bool_and(boolean), every(boolean): TRUE iff every non-NULL input is TRUE.
@@ -5570,7 +5561,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "bool_and", families = ["boolean"] }, { name = "every", families = ["boolean"] }]
 
 # boolean_bool_or: bool_or(boolean): TRUE iff some non-NULL input is TRUE.
@@ -5585,7 +5575,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "bool_or", families = ["boolean"] }]
 
 # int16_bit_and: bit_and(i16): the bitwise AND of the non-NULL inputs.
@@ -5600,7 +5589,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "bit_and", args = ["i16"] }]
 
 # int32_bit_and: bit_and(i32): the bitwise AND of the non-NULL inputs.
@@ -5615,7 +5603,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "bit_and", args = ["i32"] }]
 
 # int64_bit_and: bit_and(i64): the bitwise AND of the non-NULL inputs.
@@ -5630,7 +5617,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "bit_and", args = ["i64"] }]
 
 # int16_bit_or: bit_or(i16): the bitwise OR of the non-NULL inputs.
@@ -5645,7 +5631,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "bit_or", args = ["i16"] }]
 
 # int32_bit_or: bit_or(i32): the bitwise OR of the non-NULL inputs.
@@ -5660,7 +5645,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "bit_or", args = ["i32"] }]
 
 # int64_bit_or: bit_or(i64): the bitwise OR of the non-NULL inputs.
@@ -5675,7 +5659,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "bit_or", args = ["i64"] }]
 
 # int16_bit_xor: bit_xor(i16): the bitwise XOR of the non-NULL inputs.
@@ -5690,7 +5673,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "bit_xor", args = ["i16"] }]
 
 # int32_bit_xor: bit_xor(i32): the bitwise XOR of the non-NULL inputs.
@@ -5705,7 +5687,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "bit_xor", args = ["i32"] }]
 
 # int64_bit_xor: bit_xor(i64): the bitwise XOR of the non-NULL inputs.
@@ -5720,7 +5701,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "bit_xor", args = ["i64"] }]
 
 # text_string_agg: string_agg(text, text): the non-NULL values joined, each after the first preceded by its row's delimiter.
@@ -5735,7 +5715,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "string_agg", families = ["text", "text"] }]
 
 # bytea_string_agg: string_agg(bytea, bytea): the non-NULL values joined, each after the first preceded by its row's delimiter.
@@ -5750,7 +5729,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "string_agg", families = ["bytea", "bytea"] }]
 
 # integer_var_pop: var_pop(integer): the population variance, exact over the decimal sums of x and x².
@@ -5765,7 +5743,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "var_pop", families = ["integer"] }]
 
 # decimal_var_pop: var_pop(decimal): the population variance, exact over the decimal sums of x and x².
@@ -5780,7 +5757,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "var_pop", families = ["decimal"] }]
 
 # float_var_pop: var_pop(float): the population variance, PostgreSQL's float8 algorithm, an f64.
@@ -5795,7 +5771,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "var_pop", families = ["float"] }]
 
 # integer_var_samp: var_samp(integer), variance(integer): the sample variance, exact over the decimal sums of x and x².
@@ -5810,7 +5785,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "var_samp", families = ["integer"] }, { name = "variance", families = ["integer"] }]
 
 # decimal_var_samp: var_samp(decimal), variance(decimal): the sample variance, exact over the decimal sums of x and x².
@@ -5825,7 +5799,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "var_samp", families = ["decimal"] }, { name = "variance", families = ["decimal"] }]
 
 # float_var_samp: var_samp(float), variance(float): the sample variance, PostgreSQL's float8 algorithm, an f64.
@@ -5840,7 +5813,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "var_samp", families = ["float"] }, { name = "variance", families = ["float"] }]
 
 # integer_stddev_pop: stddev_pop(integer): the population standard deviation, exact over the decimal sums of x and x².
@@ -5855,7 +5827,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "stddev_pop", families = ["integer"] }]
 
 # decimal_stddev_pop: stddev_pop(decimal): the population standard deviation, exact over the decimal sums of x and x².
@@ -5870,7 +5841,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "stddev_pop", families = ["decimal"] }]
 
 # float_stddev_pop: stddev_pop(float): the population standard deviation, PostgreSQL's float8 algorithm, an f64.
@@ -5885,7 +5855,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "stddev_pop", families = ["float"] }]
 
 # integer_stddev_samp: stddev_samp(integer), stddev(integer): the sample standard deviation, exact over the decimal sums of x and x².
@@ -5900,7 +5869,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "stddev_samp", families = ["integer"] }, { name = "stddev", families = ["integer"] }]
 
 # decimal_stddev_samp: stddev_samp(decimal), stddev(decimal): the sample standard deviation, exact over the decimal sums of x and x².
@@ -5915,7 +5883,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "stddev_samp", families = ["decimal"] }, { name = "stddev", families = ["decimal"] }]
 
 # float_stddev_samp: stddev_samp(float), stddev(float): the sample standard deviation, PostgreSQL's float8 algorithm, an f64.
@@ -5930,7 +5897,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "stddev_samp", families = ["float"] }, { name = "stddev", families = ["float"] }]
 
 # numeric_covar_pop: covar_pop(Y, X): the population covariance, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
@@ -5945,7 +5911,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "covar_pop", families = ["numeric", "numeric"] }]
 
 # numeric_covar_samp: covar_samp(Y, X): the sample covariance, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
@@ -5960,7 +5925,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "covar_samp", families = ["numeric", "numeric"] }]
 
 # numeric_corr: corr(Y, X): the correlation coefficient, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
@@ -5975,7 +5939,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "corr", families = ["numeric", "numeric"] }]
 
 # numeric_regr_count: regr_count(Y, X): the number of pairs with neither argument NULL.
@@ -5990,7 +5953,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "regr_count", families = ["numeric", "numeric"] }]
 
 # numeric_regr_avgx: regr_avgx(Y, X): the average of X, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
@@ -6005,7 +5967,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "regr_avgx", families = ["numeric", "numeric"] }]
 
 # numeric_regr_avgy: regr_avgy(Y, X): the average of Y, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
@@ -6020,7 +5981,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "regr_avgy", families = ["numeric", "numeric"] }]
 
 # numeric_regr_sxx: regr_sxx(Y, X): the sum of squares of X's deviations, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
@@ -6035,7 +5995,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "regr_sxx", families = ["numeric", "numeric"] }]
 
 # numeric_regr_syy: regr_syy(Y, X): the sum of squares of Y's deviations, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
@@ -6050,7 +6009,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "regr_syy", families = ["numeric", "numeric"] }]
 
 # numeric_regr_sxy: regr_sxy(Y, X): the sum of products of the deviations, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
@@ -6065,7 +6023,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "regr_sxy", families = ["numeric", "numeric"] }]
 
 # numeric_regr_slope: regr_slope(Y, X): the least-squares line's slope, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
@@ -6080,7 +6037,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "regr_slope", families = ["numeric", "numeric"] }]
 
 # numeric_regr_intercept: regr_intercept(Y, X): the least-squares line's intercept, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
@@ -6095,7 +6051,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "regr_intercept", families = ["numeric", "numeric"] }]
 
 # numeric_regr_r2: regr_r2(Y, X): the square of the correlation coefficient, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
@@ -6110,7 +6065,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "regr_r2", families = ["numeric", "numeric"] }]
 
 # any_array_agg: array_agg(value): the inputs, NULLs included, as an array (stacked one dimension deeper over an array input).
@@ -6125,7 +6079,6 @@ traps = true
 preserves_equality = false
 errors = ["22004", "2202E", "42725", "54000"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "array_agg", families = ["any"] }]
 
 # any_jsonb_agg: jsonb_agg(value): the inputs' jsonb images, NULL as JSON null, as a jsonb array.
@@ -6140,7 +6093,6 @@ traps = true
 preserves_equality = false
 errors = ["0A000"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "jsonb_agg", families = ["any"] }]
 
 # any_json_agg: json_agg(value): the inputs' json images, NULL as JSON null, as a json array.
@@ -6155,7 +6107,6 @@ traps = true
 preserves_equality = false
 errors = ["0A000"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "json_agg", families = ["any"] }]
 
 # any_jsonb_agg_strict: jsonb_agg_strict(value): jsonb_agg skipping NULL inputs.
@@ -6170,7 +6121,6 @@ traps = true
 preserves_equality = false
 errors = ["0A000"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "jsonb_agg_strict", families = ["any"] }]
 
 # any_json_agg_strict: json_agg_strict(value): json_agg skipping NULL inputs.
@@ -6185,7 +6135,6 @@ traps = true
 preserves_equality = false
 errors = ["0A000"]
 cost = "aggregate_accumulate"
-host = false
 builtin = [{ name = "json_agg_strict", families = ["any"] }]
 
 # --- the hand-resolved aggregates (builtin-registration.md §7 step 6c item 1 (c)) ---------------

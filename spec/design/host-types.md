@@ -1312,6 +1312,20 @@ no declared fact except where the table says so (each takes its kernel's facts):
 | `clip(text)` → `text` | `text_btrim` | |
 | `ord_plus_restated(ord64, ord64)` → `ord64` | `int64_add` | restates the kernel's facts: immutable, traps, strict, no equality preservation (a registration may restate a fact, never change it) |
 
+Then seven **engine-kernel aggregates** ([builtin-registration.md](builtin-registration.md) §8 item
+12 (a); corpus `types/host_engine_aggregates_jed.test`), `NewEngineKernelAggregate` registrations in
+this order, each with the extension's component id and its kernel's facts:
+
+| Aggregate | Engine kernel |
+|---|---|
+| `ksum(ord64)` → `decimal` | `int64_sum` |
+| `kspread(ord64)` → `decimal` | `integer_var_pop` |
+| `kcount(*)` → `i64` | `star_count` |
+| `kcount("any")` → `i64` | `any_count` |
+| `kmin(anyelement)` → `anyelement` | `any_min` |
+| `kgather(anyelement)` → `anyarray` | `any_array_agg` |
+| `kglue(text, text)` → `text` | `text_string_agg` |
+
 Then four operators over them, in this order: `+ (ord64, ord64)` → `ord_plus` (its own commutator),
 `- (ord64, ord64)` → `ord_minus`, `/ (ord64, ord64)` → `ord_quot`, and `+ (ord16, ord16)` →
 `ord16_plus` (its own commutator).

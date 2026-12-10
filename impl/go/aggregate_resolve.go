@@ -135,7 +135,9 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		if operand, argNodes, result, host, err = resolveHostAggregate(s, fc, sub, params, nil, nil); err != nil {
 			return nil, resolvedType{}, err
 		}
-		plan = planHostAgg
+		if plan, result, host, jsonTypes, err = hostAggregatePlan(host, result); err != nil {
+			return nil, resolvedType{}, err
+		}
 	} else if fc.Star {
 		// Only COUNT has a star overload (aggregates.md §5); SUM(*) is sum() with no argument, 42883.
 		if !reservedOf(s).aggregateHasStar(name) {
@@ -154,7 +156,9 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		if operand, argNodes, result, host, err = resolveHostAggregate(s, fc, sub, params, nil, nil); err != nil {
 			return nil, resolvedType{}, err
 		}
-		plan = planHostAgg
+		if plan, result, host, jsonTypes, err = hostAggregatePlan(host, result); err != nil {
+			return nil, resolvedType{}, err
+		}
 	} else if len(fc.Args) >= 2 {
 		// A multi-argument aggregate (string_agg — aggregates.md §23): its arguments travel as one Row
 		// operand, which the fold splits back out.
@@ -180,7 +184,9 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 			}
 		}
 		if desc == nil {
-			plan = planHostAgg
+			if plan, result, host, jsonTypes, err = hostAggregatePlan(host, result); err != nil {
+				return nil, resolvedType{}, err
+			}
 		} else {
 			plan, result = desc.kernelAt(tys[0]).bind(tys[0])
 			operand, argNodes = &rExpr{kind: reRow, sargs: args}, args
@@ -214,7 +220,14 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		if desc == nil && hostRegistryOf(s).isAggregate(name) {
 			// No built-in overload: a host aggregate of the built-in name (sum over a host type).
 			if operand, argNodes, result, host, err = resolveHostAggregate(s, fc, sub, params, []*rExpr{r}, []resolvedType{t}); err == nil {
-				return collectAggSpec(s, fc, ag, params, aggSpec{plan: planHostAgg, operand: operand, distinct: fc.Distinct, host: host}, argNodes, result)
+				if plan, result, host, jsonTypes, err = hostAggregatePlan(host, result); err != nil {
+					return nil, resolvedType{}, err
+				}
+				collation, err := minmaxCollation(s, plan, fc.Args, result)
+				if err != nil {
+					return nil, resolvedType{}, err
+				}
+				return collectAggSpec(s, fc, ag, params, aggSpec{plan: plan, operand: operand, distinct: fc.Distinct, collation: collation, jsonTypes: jsonTypes, host: host}, argNodes, result)
 			} else if !isUndefinedFunction(err) {
 				return nil, resolvedType{}, err
 			}
@@ -389,8 +402,11 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 			}
 		}
 	}
-	// The host code runs per row: a discarded lane attempt cannot take it back (cost.md §6.1).
-	params.attemptUnsafe = true
+	// The host code runs per row: a discarded lane attempt cannot take it back (cost.md §6.1). An
+	// engine kernel's accumulator is the built-in's, which runs none.
+	if h.ekernel == nil {
+		params.attemptUnsafe = true
+	}
 	var operand *rExpr
 	switch {
 	case len(rargs) == 1:
@@ -1105,7 +1121,10 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
-			wagg, result, aggHost = planHostAgg, rt, h
+			var perr error
+			if wagg, result, aggHost, aggJSONTypes, perr = hostAggregatePlan(h, rt); perr != nil {
+				return nil, resolvedType{}, perr
+			}
 		} else if fc.Star {
 			// Only COUNT has a star overload; SUM(*) OVER () is sum() with no argument, 42883.
 			if !reservedOf(s).aggregateHasStar(name) {
@@ -1119,7 +1138,10 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
-			wagg, result, aggHost = planHostAgg, rt, h
+			var perr error
+			if wagg, result, aggHost, aggJSONTypes, perr = hostAggregatePlan(h, rt); perr != nil {
+				return nil, resolvedType{}, perr
+			}
 			if operand != nil {
 				wargs = append(wargs, operand)
 			}
@@ -1132,7 +1154,10 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 			if desc == nil {
 				operand, _, rt, h, err := resolveHostAggregate(s, fc, sub, params, args, tys)
 				if err == nil {
-					wagg, result, aggHost = planHostAgg, rt, h
+					var perr error
+					if wagg, result, aggHost, aggJSONTypes, perr = hostAggregatePlan(h, rt); perr != nil {
+						return nil, resolvedType{}, perr
+					}
 					wargs = append(wargs, operand)
 				} else {
 					if !isUndefinedFunction(err) {
@@ -1170,7 +1195,10 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 				// A host aggregate of the built-in name (extensibility.md §4.2.3).
 				operand, _, rt, h, err := resolveHostAggregate(s, fc, sub, params, []*rExpr{r}, []resolvedType{t})
 				if err == nil {
-					wagg, result, aggHost = planHostAgg, rt, h
+					var perr error
+					if wagg, result, aggHost, aggJSONTypes, perr = hostAggregatePlan(h, rt); perr != nil {
+						return nil, resolvedType{}, perr
+					}
 					wargs = append(wargs, operand)
 				} else if !isUndefinedFunction(err) {
 					return nil, resolvedType{}, err

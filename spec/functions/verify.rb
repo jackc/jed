@@ -1097,7 +1097,11 @@ def check_kernels(operators, windows, aggregates, scalars, error_codes)
     end
     fail!("kernel #{id}: a kernel is a window or an aggregate kernel, not both") if k.fetch("window", false) && k.fetch("aggregate", false)
     if k.fetch("aggregate", false)
-      fail!("kernel #{id}: an aggregate kernel is not offered to a registration yet (host = false)") unless k["host"] == false
+      # A hand-resolved aggregate's kernel ({ name } alone: an ordered-set, hypothetical-set or
+      # object aggregate) is typed by its resolver, so it is not offered yet.
+      if k["builtin"].any? { |b| !b.key?("args") && !b.key?("families") } && k["host"] != false
+        fail!("kernel #{id}: a hand-resolved aggregate's kernel is not offered to a registration yet (host = false)")
+      end
       check_aggregate_shape(k)
       fail!("kernel #{id}: an aggregate kernel takes no builtin_cast") if k.key?("builtin_cast")
       fail!("kernel #{id}: only a window kernel declares frame_sensitive") if k.key?("frame_sensitive")

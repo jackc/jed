@@ -246,23 +246,7 @@ func (t *reservedTier) attachWindowKernel(k *engineKernelRow) {
 // argument families, one by types to the row of its name whose families admit them (verify.rb check
 // 28 holds that every argument type tuple of every row has exactly one).
 func (t *reservedTier) attachAggregateKernel(k *engineKernelRow) {
-	plan, ok := aggregateKernelPlans[k.name]
-	if !ok {
-		panic("BUG: aggregate kernel " + k.name + " has no accumulator plan")
-	}
-	ak := aggregateKernel{kernel: k, plan: plan, resultPoly: k.result.polymorphic}
-	if ak.resultPoly == "" {
-		name, array := strings.CutSuffix(k.result.builtins[0], "[]")
-		st, ok := scalarTypeFromName(name)
-		if !ok {
-			panic("BUG: aggregate kernel " + k.name + " returns unknown type " + k.result.builtins[0])
-		}
-		ak.result = resolvedTypeOf(st)
-		if array {
-			elem := ak.result
-			ak.result = resolvedType{kind: rtArray, elem: &elem}
-		}
-	}
+	ak := newAggregateKernel(k)
 	for _, b := range k.builtin {
 		if !b.families && len(b.types) == 0 {
 			// A hand-resolved aggregate's kernel ({ name } alone): matched by its slots at the call.
@@ -301,6 +285,22 @@ func (t *reservedTier) attachAggregateKernel(k *engineKernelRow) {
 			}
 		}
 	}
+}
+
+// kernelSlotTypeNamed is the type a kernels.toml slot of kernel names by name: a scalar id, or an array
+// of one ("f64[]").
+func kernelSlotTypeNamed(kernel, name string) resolvedType {
+	elemName, array := strings.CutSuffix(name, "[]")
+	st, ok := scalarTypeFromName(elemName)
+	if !ok {
+		panic("BUG: kernels.toml " + kernel + " names unknown type " + name)
+	}
+	t := resolvedTypeOf(st)
+	if array {
+		elem := t
+		t = resolvedType{kind: rtArray, elem: &elem}
+	}
+	return t
 }
 
 // kernelAt is the aggregate kernel of row a at argument type t (its first argument's; every row

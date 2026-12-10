@@ -772,6 +772,22 @@ func engineKernelFunctions() []kernelFunction {
 	}
 }
 
+// engineKernelAggregates are the aggregates naming engine aggregate kernels
+// (builtin-registration.md §8 item 12 (a); host-types.md §11.1): the built-in sum, var_pop,
+// count(*), count, min, array_agg and string_agg's kernels over ord64 and the polymorphic
+// pseudo-types.
+func engineKernelAggregates() []kernelFunction {
+	return []kernelFunction{
+		{name: "ksum", args: []string{"ord64"}, result: "decimal", kernel: "int64_sum"},
+		{name: "kspread", args: []string{"ord64"}, result: "decimal", kernel: "integer_var_pop"},
+		{name: "kcount", args: nil, result: "i64", kernel: "star_count"},
+		{name: "kcount", args: []string{"any"}, result: "i64", kernel: "any_count"},
+		{name: "kmin", args: []string{"anyelement"}, result: "anyelement", kernel: "any_min"},
+		{name: "kgather", args: []string{"anyelement"}, result: "anyarray", kernel: "any_array_agg"},
+		{name: "kglue", args: []string{"text", "text"}, result: "text", kernel: "text_string_agg"},
+	}
+}
+
 // componentOf is a function's component identity: the extension's, its name and its argument types.
 func componentOf(name string, args []string) string {
 	return ComponentID + "/" + name + "(" + strings.Join(args, ",") + ")"
@@ -783,7 +799,7 @@ func componentOf(name string, args []string) string {
 // `ord64 <-> ord64`,
 // `ord64 ^ ord64`, `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six
 // lane-kernel functions, the six aggregates, the seven context functions, the twelve
-// engine-kernel functions with their four operators, the thirteen generic-signature functions
+// engine-kernel functions, the seven engine-kernel aggregates, the four operators, the thirteen generic-signature functions
 // (signatureFunctions), the nine call-notation functions (notationFunctions) and the five typed
 // functions (typedFunctions) to b, then the kernels, prefix operators, aggregate extras, set
 // functions and set kernels, the eleven window functions (windowFunctions) and three window kernels
@@ -906,6 +922,12 @@ func register(b *jed.EnvironmentBuilder) error {
 			hf.WithVolatility(jed.VolatilityImmutable).WithTraps(true).WithStrict(true).WithPreservesEquality(false)
 		}
 		if err := b.RegisterFunction(hf); err != nil {
+			return err
+		}
+	}
+	for _, a := range engineKernelAggregates() {
+		agg := jed.NewEngineKernelAggregate(a.name, a.args, a.result, a.kernel).WithComponentID(componentOf(a.name, a.args))
+		if err := b.RegisterAggregate(agg); err != nil {
 			return err
 		}
 	}
