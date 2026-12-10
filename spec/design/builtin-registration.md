@@ -1401,11 +1401,15 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    `RegisterType`, the role types first, each naming its type codec from kernels.toml's
    `[[codec]]` table; each built-in's entry is one process-wide object with its constant id; the
    empty component is reserved to that routine; a host type may name an offered codec. No corpus
-   result moved. **Not begun: §3.6 item 5**, which meets an ordering question (§8 item 9).
+   result moved. §3.6 item 5 moves to step 6 (§8 item 9).
+   Two bootstrap exceptions (§5) remain from 5b: a type's family binding and its inline value form
+   are a built-in's own fields, never a host's, since a family's catalog rows run the engine's code
+   over that family's inline values; step 6, which registers those rows, revisits both.
 6. **Functions and operators through the registry**: catalog.toml codegen emits `registerBuiltins`
    calls instead of resolver tables; resolution reads only the registry, tiered by component
    (D1); dedicated resolvers become resolver hooks (§3.1 item 7), then retire one by one as step
-   3's language covers them.
+   3's language covers them. Then §3.6 item 5: each non-role `scalarType` member retires in one
+   move once no catalog row names it as a type token (§8 item 9).
 7. **Persistence** (§3.7 items 1–2, §3.4 item 7, §3.6 item 4): the format changes, each with its
    format bump.
 
@@ -1467,4 +1471,5 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    replaces when the catalog rows register through the registry and resolve by entry; (b) follows
    from (a). Options: run item 5 after step 6 (recommended: each member then retires in one move,
    once nothing names it as a token), or widen the resolver's hint and result type to a type entry
-   now, ahead of step 6, and retire `uuid` and `bytea` first.
+   now, ahead of step 6, and retire `uuid` and `bytea` first. *Resolved 2026-12-09: item 5 runs
+   after step 6 (§7 step 6)* — an ordering choice with no observable consequence.
