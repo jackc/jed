@@ -27,6 +27,16 @@ func (db *engine) resolveSRF(name string, args []*exprNode, argNames []*string, 
 	// A host argument converts by a retry once the resolution as written declines it, into the
 	// family of the function's [[set_returning]] rows (host-types.md §5.2 "A resolver-routed
 	// function's argument"). The probe scope is the arguments' own, fresh per call.
+	// A set-returning host function or definition (host_srf.go): its own name, or, once the built-in
+	// resolver declines a call with 42883, a built-in set-returning name it overloads.
+	reg := db.hostRegistry()
+	hostSet := func() (*catTable, *srfPlan, error) {
+		argScope := &scope{rels: nil, parent: parent, catalog: db, allowSubquery: true, ctes: ctes, hints: scopeHints{lateralActive: true}}
+		return db.resolveHostSRF(name, args, argNames, alias, columnDefs, argScope, ptypes)
+	}
+	if reg.hasSetFunction(name) && !isSetReturningName(name) {
+		return hostSet()
+	}
 	probe := &scope{rels: nil, parent: parent, catalog: db, allowSubquery: true, ctes: ctes, hints: scopeHints{lateralActive: true}}
 	var tbl *catTable
 	var sp *srfPlan
@@ -46,6 +56,9 @@ func (db *engine) resolveSRF(name string, args []*exprNode, argNames []*string, 
 			return nil, resolvedType{}, err
 		}, &aggCtx{}, ptypes)
 	if err != nil {
+		if isUndefinedFunction(err) && reg.hasSetFunction(name) {
+			return hostSet()
+		}
 		return nil, nil, err
 	}
 	return tbl, sp, nil
@@ -1680,7 +1693,7 @@ func (db *engine) jedFunctionsRows(sp *srfPlan, m *costMeter) ([]storedRow, erro
 		}
 		m.Charge(costs.GeneratedRow)
 		out = append(out, storedRow{
-			TextValue(d.Name), TextValue(d.arguments()), TextValue(d.Result),
+			TextValue(d.Name), TextValue(d.arguments()), TextValue(d.returns()),
 			TextValue(d.Kernel), TextValue(d.createStatement()),
 		})
 	}

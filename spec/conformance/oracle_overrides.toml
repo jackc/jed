@@ -2662,3 +2662,35 @@ reason = "jed: a stored expression, view or other definition's default names a f
 file = "types/create_function_kernels_jed.test"
 sql = "ALTER TABLE users RENAME TO people"
 reason = "jed: a function definition's signature names a table's row type by the table's name (format.md *Function entry*), so renaming a table whose row type a definition names is 0A000. PostgreSQL's signature references the row type's oid, so the rename succeeds and the signature follows it. builtin-registration.md D12 item 7."
+
+# --- Set-returning functions (builtin-registration.md §3.4 item 1, step 4): a host set function and a
+# RETURNS SETOF / TABLE definition keep the built-in SRFs' FROM-only surface, and ROWS is an integer.
+[[override]]
+file = "types/host_set_returning_jed.test"
+sql = "SELECT series(1, 2)"
+reason = "jed: a SELECT-list set-returning function is deferred (functions.md §10, the generate_series/unnest precedent) — a host set function is not a scalar function, so it is 42883 undefined_function. PostgreSQL allows a SELECT-list SRF and returns the rows. A documented deferral; FROM series(...) is the supported form."
+
+[[override]]
+file = "types/host_set_returning_jed.test"
+sql = "SELECT * FROM series(1, 2) WITH ORDINALITY"
+reason = "jed: WITH ORDINALITY is deferred for every set-returning function (grammar.md §35), a host one included: 42601. PostgreSQL appends the ordinality column."
+
+[[override]]
+file = "types/host_set_returning_jed.test"
+sql = "SELECT 1 WHERE series(1, 2) = 1"
+reason = "jed: a set-returning function in an expression is 42883 (it resolves only as a FROM item, functions.md §10). PostgreSQL rejects a set-returning function in WHERE with 0A000 (set-returning functions are not allowed in WHERE)."
+
+[[override]]
+file = "types/create_function_set_jed.test"
+sql = "SELECT nums(1, 2)"
+reason = "jed: a SELECT-list set-returning function is deferred (functions.md §10), a RETURNS SETOF definition included: 42883 undefined_function. PostgreSQL allows a SELECT-list SRF and returns the rows."
+
+[[override]]
+file = "types/create_function_set_jed.test"
+sql = "CREATE FUNCTION bad(i64, i64) RETURNS SETOF i64 LANGUAGE internal AS 'jed.example/layouts.series' ROWS 2.5"
+reason = "jed: ROWS takes an integer, as COST does (grammar.md §62): 42601. PostgreSQL accepts a fractional row estimate (prorows is float4)."
+
+[[override]]
+file = "types/create_function_set_jed.test"
+sql = "CREATE FUNCTION bad(i64) RETURNS SETOF pr LANGUAGE internal AS 'jed.example/layouts.pairs'"
+reason = "jed: RETURNS SETOF a composite or table row type is 0A000 (declare the columns with RETURNS TABLE; builtin-registration.md §3.4 item 1). PostgreSQL expands the type's fields into the function's columns."

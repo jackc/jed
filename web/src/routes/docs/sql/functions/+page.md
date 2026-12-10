@@ -18,13 +18,14 @@ composite and domain types it creates.
 
 ```sql
 CREATE [OR REPLACE] FUNCTION name ( [ [VARIADIC] [argname] type [DEFAULT expr] [, …] ] )
-  RETURNS type
+  RETURNS { type | SETOF type | TABLE ( name type [, …] ) }
   LANGUAGE internal
   AS 'kernel'
   [IMMUTABLE | STABLE | VOLATILE]
   [STRICT | RETURNS NULL ON NULL INPUT | CALLED ON NULL INPUT]
   [[NOT] LEAKPROOF]
   [COST n]
+  [ROWS n]
 ```
 
 ```sql
@@ -63,8 +64,39 @@ searched after the built-ins, and change how a call resolves only by a strictly 
 the result type, the parameter names and the set of defaults (`42P13`). Without it, a second
 definition with the same argument types is `42723`. Other languages (`sql`, `c`, `plpgsql`), a
 SQL-standard body (`RETURN …`, `BEGIN ATOMIC`), `DO`, `LOAD` and `CREATE EXTENSION` are syntax errors
-(`42601`); `SETOF` and `TABLE` results, `OUT` parameters and `SECURITY`, `SET`, `PARALLEL`, `ROWS` and
-`SUPPORT` clauses are `0A000`.
+(`42601`); `OUT` parameters and `SECURITY`, `SET`, `PARALLEL` and `SUPPORT` clauses are `0A000`.
+
+<span id="set-returning"></span>
+
+### Set-returning functions
+
+`RETURNS SETOF type` and `RETURNS TABLE (name type, …)` define a function that returns rows, used
+as a table in `FROM`, over a set-returning kernel the application registered
+([Host functions](../../api/host-functions/#set-returning)):
+
+```sql
+CREATE FUNCTION nums(a i64, b i64) RETURNS SETOF i64 LANGUAGE internal AS 'myapp.series';
+CREATE FUNCTION labelled(i64) RETURNS TABLE(n i64, label text) LANGUAGE internal AS 'myapp.pairs';
+CREATE FUNCTION recs(i64) RETURNS SETOF record LANGUAGE internal AS 'myapp.rows';
+
+SELECT * FROM nums(1, 3);                         -- 1, 2, 3
+SELECT t.id, l.label FROM t, labelled(t.n) AS l;  -- implicitly LATERAL
+SELECT * FROM recs(2) AS r(a i64, b text);        -- SETOF record: the call declares its columns
+```
+
+A `SETOF type` function's column is named by the table alias or the function; a `TABLE` function's
+by its declared names. `SETOF record` needs a column definition list at the call, and any other
+function refuses one (`42601`). As for `generate_series`, a set-returning function is not called in
+the select list (`42883`) or under `WITH ORDINALITY` (`42601`). The kernel must return a set, and of
+these columns (`22023`): a `TABLE`'s names and types are the kernel's, and a scalar kernel never
+binds a set function nor the reverse. `ROWS n` is the row estimate `EXPLAIN` shows; it is the
+kernel's (default 1000), so a restated one must match (`22023`), and it is `22023` below 1 or on a
+function that returns no set. It takes an integer, where PostgreSQL also accepts a fraction. A
+`TABLE` column named twice is `42P13`. `RETURNS SETOF` of a composite or table type, which
+PostgreSQL expands into the type's fields, is `0A000`: list the columns with `RETURNS TABLE`. `OR
+REPLACE` keeps the set and its columns (`42P13`). A function name has one kind: a set-returning and
+a scalar function never share one (`42723`). `jed_functions` lists the result as `SETOF i64` or
+`TABLE(n i64, label text)`.
 
 <span id="drop-alter-function"></span>
 

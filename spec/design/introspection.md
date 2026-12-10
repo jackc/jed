@@ -593,7 +593,7 @@ Its columns are rows of `jed_columns` with their **stored** types — no body is
 jed_functions(
   name        text NOT NULL,  -- the function's name
   arguments   text NOT NULL,  -- the parameter list as CREATE FUNCTION writes it: [VARIADIC] [name] type [DEFAULT expr], …
-  result      text NOT NULL,  -- the result type's spelling
+  result      text NOT NULL,  -- the result as RETURNS writes it: a type's spelling, SETOF type, or TABLE(name type, …)
   kernel      text NOT NULL,  -- the bound kernel's name (int64_add, myapp.status_label)
   definition  text NOT NULL   -- a CREATE FUNCTION … LANGUAGE internal statement that recreates it
 )
@@ -606,8 +606,9 @@ definition lives in the main database). Preloaded functions (built-ins and a hos
 are not rows: they are the environment's, not the database's. A type is its stored spelling and a
 `DEFAULT` its stored text (rendered as a `CHECK` expression's is), so `definition` is accepted by
 `CREATE FUNCTION` and recreates the definition; it restates no fact, since a definition's facts are its
-kernel's. A dump writes the `definition` of each row after the types it names. Corpus:
-`suites/ddl/create_function_jed.test`.
+kernel's (a set-returning definition's `ROWS` too). A dump writes the `definition` of each row after
+the types it names. Corpus: `suites/ddl/create_function_jed.test`,
+`suites/types/create_function_set_jed.test`.
 
 ## 5.7 `jed_operators` (operator definitions) — implemented
 

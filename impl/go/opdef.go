@@ -422,7 +422,7 @@ func (s *snapshot) defFunction(r *hostRegistry, name string, ts []defType) (int,
 	poly := anyPoly(ts)
 	for i := range r.functions {
 		f := &r.functions[i]
-		if f.name != name {
+		if f.name != name || f.set != nil {
 			continue
 		}
 		if f.def == nil {

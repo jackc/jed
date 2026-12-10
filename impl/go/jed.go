@@ -828,6 +828,9 @@ var supportedCapabilities = []string{
 	// Typed kernels, prepare hooks and VARIADIC "any" (builtin-registration.md §3.2 items 3–4, §3.1
 	// item 4, extensibility.md §4.2.8).
 	"host.typed_kernels",
+	// Host set-returning functions and CREATE FUNCTION … RETURNS SETOF / TABLE
+	// (builtin-registration.md §3.4 item 1, extensibility.md §4.2.9).
+	"host.set_returning",
 	// CREATE / DROP / ALTER FUNCTION … LANGUAGE internal over named kernels (builtin-registration.md
 	// D12, step D12a).
 	"ddl.create_function",

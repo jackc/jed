@@ -5,13 +5,15 @@
 > and adds steps D12a and D12b after 3c; D12a (the kernel registry, `CREATE` / `DROP` / `ALTER
 > FUNCTION … LANGUAGE internal`, format v76) and D12b (`CREATE` / `DROP OPERATOR`, `AGGREGATE` and
 > `CAST`, format v77) are built (2026-12-09); step 4's §3.4 items 2 and 3 (prefix operators;
-> aggregate extras, format v78) are built (2026-12-09).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> aggregate extras, format v78) are built (2026-12-09); item 1 (host set-returning functions and
+> `RETURNS SETOF` / `RETURNS TABLE` definitions, format v79) is built in the Go core (2026-12-09),
+> Rust and TypeScript following.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
 > registration, size-scaled cost), step 2b (the engine-kernel catalog), step 3a (family,
 > polymorphic and container slots, result rules), step 3b (named parameters, defaults, `VARIADIC`,
-> literals into container slots), step 3c (typed kernels, prepare hooks, `VARIADIC "any"`) and step 4's item 8 (generic operator lexing, D11) are built;
+> literals into container slots), step 3c (typed kernels, prepare hooks, `VARIADIC "any"`) and step 4's items 8 (generic operator lexing, D11) and 1 (set-returning functions, Go) are built;
 > nothing else is. The contract docs describe what the
 > cores do today; §7's steps change them, each in the same change as its code.
 >
@@ -410,8 +412,9 @@ so.
 5. **Estimator facts.** A selectivity class for an operator (the estimator.md §4 classes: `match`,
    `matching`, `opaque`), a cardinality estimate for a set-returning function, and the declared
    cost counted in the estimate and in conjunct order (estimator.md §2's rule that the estimate
-   follows the runtime schedule). S each. *Built 2026-12-09 (step 1b)*, except the set-returning
-   function's cardinality, which waits for host set-returning functions (§3.4 item 1, step 4): a
+   follows the runtime schedule). S each. *Built 2026-12-09 (step 1b)*; the set-returning
+   function's cardinality is built with host set-returning functions (§3.4 item 1, step 4: the
+   declared `ROWS`, extensibility.md §4.2.9). As built in 1b: a
    built-in operator's class is its catalog row's `selectivity` field (`like`, `ilike`, `~`, `~*`
    are `match`; the estimator's other built-in classes stay keyed by its access paths); a host
    operator declares one (Go `HostOperator.WithSelectivity`, default opaque) and the estimator
@@ -453,7 +456,24 @@ so.
 
 1. **Set-returning functions** in `FROM`: a streaming row producer (no full materialization,
    CLAUDE.md §9), declared output columns and their naming source, `empty_on_null`, the
-   column-definition-list contract, a per-row cost and a cardinality estimate. L.
+   column-definition-list contract, a per-row cost and a cardinality estimate. L. **Built
+   2026-12-09 in the Go core** (Rust and TypeScript following; extensibility.md §4.2.9): a
+   `HostSetKernel` returns a `HostRows` stream pulled one row at a time and closed once; the output
+   is `SETOF t`, `TABLE(name t, …)` or `SETOF record` with PostgreSQL's naming and its two
+   column-definition-list errors (`42601`); a strict call with a `NULL` argument returns no rows
+   without a call; each row charges `generated_row` plus the declared cost, cancellation is checked
+   before each row, and a buffered call's rows are charged to the query's memory; the cardinality
+   is the declared `ROWS` (default 1000). It runs where the built-in set-returning functions run —
+   `FROM`, implicitly `LATERAL`, with a column alias list — and, like them, not in the select list
+   (`42883`), under `WITH ORDINALITY` or in `ROWS FROM` (`42601`): those are gaps of the built-ins
+   too (functions.md §10), to be closed for both together. Named set kernels (`NewSetKernel`) and
+   `CREATE FUNCTION … RETURNS SETOF t | RETURNS TABLE(…) [ROWS n]` bind them under D12 (format v79,
+   a function entry's returns byte). `OUT` parameters stay `0A000` (`RETURNS TABLE` declares the
+   same columns), as does `RETURNS SETOF` of a composite or table row type (PostgreSQL expands it
+   into the type's fields; declare them with `RETURNS TABLE`). jed's own set-returning functions
+   (`generate_series`, `unnest`, …) are not yet registrations; that is step 6. Corpus
+   `types/host_set_returning_jed.test`, `types/create_function_set_jed.test`; capability
+   `host.set_returning`.
 2. **Prefix operators** (unary `-`, PostgreSQL's `~inet`). With item 8 a prefix operator may be any
    symbol. S–M. *Built (step 4, Go; [extensibility.md §4.2.2](extensibility.md)):*
    `NewHostPrefixOperator(symbol, function, operand)` registers through `RegisterOperator` under
@@ -1027,8 +1047,8 @@ weakens the first and third.
      - **Missing kernels.** A definition whose kernel is absent, or registered at another version,
        loads; its calls are `XX002` at execution (never at `CREATE` time, nor at open).
      - **Not built here.** Temporary (`pg_temp`) definitions; `SET SCHEMA` (`0A000`); a
-       definition's `SECURITY`, `SET`, `PARALLEL`, `ROWS`, `SUPPORT`, `WINDOW`, `SETOF`/`TABLE`
-       results and `OUT` parameters (`0A000`).
+       definition's `SECURITY`, `SET`, `PARALLEL`, `SUPPORT` and `WINDOW` options and `OUT`
+       parameters (`0A000`). `ROWS` and `SETOF` / `TABLE` results came with step 4's item 1 (§3.4).
    - **D12b**: `CREATE OPERATOR`, `CREATE AGGREGATE` and `CREATE CAST`. *Built 2026-12-09*: corpus `ddl/create_operator_jed.test`,
      `ddl/create_operator_facts_jed.test`, `ddl/create_operator_tx_jed.test`,
      `ddl/create_aggregate_jed.test`, `ddl/create_aggregate_host_jed.test` and
@@ -1254,6 +1274,10 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    Items 2 (prefix operators) and 3 (aggregate extras, format v78) are **built** (2026-12-09);
    their `layouts` additions are listed in
    extensibility.md §4.2.2 and §4.2.3.
+   Item 1, set-returning functions, is **built in the Go core** (2026-12-09; Rust and TypeScript
+   following): host set functions, named set kernels and `RETURNS SETOF` / `RETURNS TABLE`
+   definitions with `ROWS` (format v79), as §3.4 item 1 describes; corpus
+   `types/host_set_returning_jed.test` and `types/create_function_set_jed.test`.
 5. **Casts and types** (§3.5, with item 5's cast ownership; §3.6 items 1–3 and 5): the role list
    in `scalars.toml` (D6); preloaded types and casts through `RegisterType` and `RegisterCast` naming engine kernels, role
    types first; one registry seeded by `registerBuiltins`; the non-role `scalarType` members

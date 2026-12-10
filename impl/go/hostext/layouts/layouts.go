@@ -927,7 +927,20 @@ func Register(b *jed.EnvironmentBuilder) error {
 	if err := registerPrefix(b); err != nil {
 		return err
 	}
-	return registerAggregateExtras(b)
+	if err := registerAggregateExtras(b); err != nil {
+		return err
+	}
+	for _, f := range setFunctions() {
+		if err := b.RegisterFunction(f); err != nil {
+			return err
+		}
+	}
+	for _, k := range setKernels() {
+		if err := b.RegisterKernel(k); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // registerAggregateExtras registers the aggregate extras (builtin-registration.md §3.4 item 3),

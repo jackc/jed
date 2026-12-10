@@ -3010,7 +3010,9 @@ sibling, so an arg sees only `$N`/outer, as before.)
 
 **Deferred narrowings** (each the relevant error, relaxable later, and shared by both SRFs): the
 **SELECT-list** SRF position (`SELECT generate_series(1, 5)` / `SELECT unnest(…)` — an SRF is not a
-scalar function, `42883`), **`WITH ORDINALITY`**, and `generate_series`'s timestamp variant. The
+scalar function, `42883`), **`WITH ORDINALITY`**, and `generate_series`'s timestamp variant. A host
+set-returning function or a `RETURNS SETOF` / `TABLE` definition (extensibility.md §4.2.9) is a `FROM`
+item under the same rules and narrowings, with a column-definition list for one returning `record`. The
 `generate_series` integer and numeric forms and their PostgreSQL edge cases (NULL arg → zero rows,
 step zero → `22023`, overflow → clean stop), and `unnest`'s element-expansion semantics,
 are spec'd in [functions.md](functions.md) §10 and [array-functions.md §9](array-functions.md).
@@ -4199,9 +4201,9 @@ the storage, and the privileges are specified in [materialized-views.md](materia
 
 ```
 CREATE [OR REPLACE] FUNCTION name ( [ [VARIADIC] [argname] type [DEFAULT expr] [, …] ] )
-  RETURNS type LANGUAGE internal AS 'kernel'
+  RETURNS { type | SETOF type | TABLE ( name type [, …] ) } LANGUAGE internal AS 'kernel'
   [IMMUTABLE | STABLE | VOLATILE] [STRICT | RETURNS NULL ON NULL INPUT | CALLED ON NULL INPUT]
-  [[NOT] LEAKPROOF] [COST n]
+  [[NOT] LEAKPROOF] [COST n] [ROWS n]
 DROP FUNCTION [IF EXISTS] name [( [type, …] )] [, …] [CASCADE | RESTRICT]
 ALTER FUNCTION name [( [type, …] )] RENAME TO new_name
 ```
@@ -4213,9 +4215,14 @@ ALTER FUNCTION name [( [type, …] )] RENAME TO new_name
 (`double precision`, `character varying`); the parser takes a first word as a name only when a type
 follows it. `LANGUAGE` naming anything but `internal`, a SQL-standard body (`RETURN`, `BEGIN ATOMIC`)
 and `DO` are `42601`; a missing `LANGUAGE` or `AS`, and `AS` with two items (`'lib', 'symbol'`), are
-`42P13`, PostgreSQL's codes. `RETURNS SETOF` / `TABLE`, `OUT` / `INOUT` parameters and the clauses
-`SECURITY`, `SET`, `PARALLEL`, `ROWS`, `SUPPORT`, `WINDOW` and `TRANSFORM` are recognized and refused
-with `0A000`. In `DROP FUNCTION` and `ALTER FUNCTION` the argument list is optional (the name must then
+`42P13`, PostgreSQL's codes. `RETURNS SETOF type` (`record` included) and `RETURNS TABLE (name type,
+…)` declare a set-returning definition, called in `FROM` (§35; builtin-registration.md §3.4 item 1):
+`TABLE` is recognized only before `(`, a column is a name and a type (`42601` otherwise), and a name
+given twice is `42P13`. `ROWS n` is its row estimate, an integer as `COST`'s is (`42601` for another
+literal, where PostgreSQL accepts a fraction); below 1, or on a definition that returns no set, it is
+`22023`, PostgreSQL's checks. `OUT` / `INOUT` parameters and the clauses `SECURITY`, `SET`,
+`PARALLEL`, `SUPPORT`, `WINDOW` and `TRANSFORM` are recognized and refused with `0A000`. In `DROP
+FUNCTION` and `ALTER FUNCTION` the argument list is optional (the name must then
 have one definition, `42725`); a type in it may carry a parameter name and `VARIADIC`, which are
 ignored, as in PostgreSQL. `ALTER FUNCTION … SET SCHEMA` and every other action are `0A000`. None of
 `FUNCTION`, `LANGUAGE`, `LEAKPROOF`, `VARIADIC`, `IMMUTABLE`, `STABLE`, `VOLATILE`, `STRICT` or

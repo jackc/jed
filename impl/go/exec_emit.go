@@ -327,7 +327,12 @@ func (em emitter) drainEager(db *engine, plan *selectPlan, outer []storedRow, pa
 				projectEnv = &pe
 			}
 		}
-		out := make([][]Value, 0, em.end)
+		// A streamed set-returning call's window is unbounded without a LIMIT (no size hint).
+		capHint := em.end
+		if capHint == math.MaxInt64 {
+			capHint = 0
+		}
+		out := make([][]Value, 0, capHint)
 		for i := int64(0); i < em.end; i++ {
 			var row storedRow
 			var ok bool
@@ -482,6 +487,11 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below runs
 	// over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
 	fast := !plan.whereContradiction()
+	// A set-returning host call alone in FROM streams (host_srf.go): its kernel is pulled only as far
+	// as the WHERE, OFFSET and LIMIT need.
+	if fast && hostSetStreamEligible(plan) {
+		return db.execHostSetStream(plan, env, meter)
+	}
 	// Vectorized single-table aggregate (batch.go, the PAX/vectorization program's executor track): a
 	// SUM/COUNT/MIN/MAX/AVG with no DISTINCT / FILTER / window, either whole-table or grouped by a
 	// single integer column or expression (with any HAVING), folds columnar / int64-bucketed instead

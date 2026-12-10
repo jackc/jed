@@ -589,7 +589,7 @@ func (db *engine) executeCreateCast(cc *createCast) error {
 	} else {
 		var ids []int
 		for i := range reg.functions {
-			if reg.functions[i].name == cc.Function {
+			if reg.functions[i].name == cc.Function && reg.functions[i].set == nil {
 				ids = append(ids, i)
 			}
 		}

@@ -209,7 +209,8 @@ func foldAdmitted(db *engine, e *rExpr) bool {
 		// A host function, host operator or registered host cast whose function is declared
 		// immutable (planner.md §3.7, layout-classes.md §4).
 		reg := foldHostRegistry(db)
-		return reg != nil && e.hostEntry(reg).volatility == VolatilityImmutable
+		// A set-returning function's call is a row source, never a value (host_srf.go).
+		return reg != nil && e.hostEntry(reg).volatility == VolatilityImmutable && e.hostEntry(reg).set == nil
 	case reCompositeCast:
 		return hostIOCast(e)
 	case reHostTypmod:

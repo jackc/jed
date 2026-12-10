@@ -155,6 +155,10 @@
 #   gist_multicol — a multi-column GiST index (room, during) bounds `room = c AND during && Q` (every
 #              key column constrained); `room + 0 = c AND during && Q` full-scans, and a lone
 #              `during && Q` must still find NULL-room rows. Same rows.
+#   host_srf_stream — a lone host set-returning function (extensibility.md §4.2.9) streams its rows
+#              through WHERE / OFFSET / LIMIT, asking the kernel for no row past the window; the same
+#              query with `ORDER BY` (the kernel's own order) buffers every row first. The layouts
+#              extension's series(a, b) and pairs(n); both forms must return the by-construction rows.
 #   gist_host — a GiST index over the HOST type inet (inet_ops, host-types.md §7) bounds `addr OP Q`
 #              for << <<= >> >>= &&, and the commuted `Q OP' addr` through OP''s declared commutator;
 #              `Q OP' (addr + 0)` full-scans. Mixed IPv4/IPv6
@@ -737,6 +741,8 @@ GIST_MULTICOL_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_index ddl.gist_
                        dml.insert_multi_row dml.update dml.delete query.select query.order_by
                        query.where_eq query.logical_connectives expr.arithmetic types.i32 types.range
                        func.range_constructors func.range_operators].freeze
+HOST_SRF_STREAM_REQ = %w[host.types host.set_returning query.select query.where_eq query.order_by
+                         query.limit query.offset expr.arithmetic types.i64 types.text].freeze
 GIST_HOST_REQ = %w[host.types host.operators host.gist_opclass ddl.create_table ddl.primary_key
                    ddl.gist_index query.gist_scan dml.insert dml.insert_multi_row query.select
                    query.order_by types.i32].freeze
@@ -4204,6 +4210,49 @@ def gen_gist(seed)
   gpair.call("@> a mid singleton {3}=[3,4)", 3, 4)
   gpair.call("@> a small span [2,5)", 2, 5)
   gpair.call("@> a high span [50,60) (likely absent)", 50, 60)
+
+  out.join("\n") + "\n"
+end
+
+# --- scenario: a streamed host set-returning function vs the buffered one (extensibility.md §4.2.9) --
+def gen_host_srf_stream(seed)
+  rng = Random.new(seed)
+  lo = rng.rand(1..20)
+  hi = lo + rng.rand(30..80)
+  m = rng.rand(2..5)
+  r = rng.rand(0..m - 1)
+  vals = (lo..hi).select { |s| s % m == r }
+  n = rng.rand(3..12)
+  k = rng.rand(0..n)
+  pairs = (k + 1..n).map { |i| [i.to_s, "##{i}"] }
+
+  out = header(seed, HOST_SRF_STREAM_REQ, "host set-returning function (streamed window vs buffered ORDER BY)")
+  out.insert(-2, "# load-extension: layouts")
+  windows = lambda do |size|
+    a = rng.rand(0..size + 1)
+    b = rng.rand(0..size + 1)
+    [["", 0, nil], ["LIMIT #{a}", 0, a], ["LIMIT #{a} OFFSET #{b}", b, a], ["OFFSET #{b}", b, nil],
+     ["LIMIT #{size + 2}", 0, size + 2]]
+  end
+  windows.call(vals.size).each do |clause, off, lim|
+    exp = vals.drop(off)
+    exp = exp.first(lim) if lim
+    exp = exp.map(&:to_s)
+    sql = "SELECT s FROM series(#{lo}, #{hi}) AS s WHERE s % #{m} = #{r}"
+    out << "# streamed: #{clause.empty? ? 'the whole set' : clause}"
+    q(out, "I", "#{sql} #{clause}".strip, exp)
+    out << "# buffered (ORDER BY the kernel's order) — MUST match"
+    q(out, "I", "#{sql} ORDER BY s #{clause}".strip, exp)
+  end
+  windows.call(pairs.size).each do |clause, off, lim|
+    exp = pairs.drop(off)
+    exp = exp.first(lim) if lim
+    sql = "SELECT n, label FROM pairs(#{n}) WHERE n > #{k}"
+    out << "# streamed: #{clause.empty? ? 'the whole set' : clause}"
+    q(out, "IT", "#{sql} #{clause}".strip, exp.flatten)
+    out << "# buffered (ORDER BY the kernel's order) — MUST match"
+    q(out, "IT", "#{sql} ORDER BY n #{clause}".strip, exp.flatten)
+  end
 
   out.join("\n") + "\n"
 end
@@ -7942,6 +7991,7 @@ SCENARIOS = {
   "gist_partial" => method(:gen_gist_partial),
   "gist_multicol" => method(:gen_gist_multicol),
   "gist_host" => method(:gen_gist_host),
+  "host_srf_stream" => method(:gen_host_srf_stream),
   "host_key" => method(:gen_host_key),
   "host_span" => method(:gen_host_span),
   "exclude_btree" => method(:gen_exclude_btree),

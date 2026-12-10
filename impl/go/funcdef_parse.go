@@ -9,9 +9,9 @@ import (
 // The function-definition statements (builtin-registration.md D12, step D12a; grammar.md §60):
 //
 //	CREATE [OR REPLACE] FUNCTION name ( [ [argmode] [argname] type [ {DEFAULT | =} expr ] [, …] ] )
-//	    RETURNS type LANGUAGE internal AS 'kernel'
+//	    RETURNS { type | SETOF type | TABLE ( name type [, …] ) } LANGUAGE internal AS 'kernel'
 //	    [IMMUTABLE | STABLE | VOLATILE] [STRICT | CALLED ON NULL INPUT | RETURNS NULL ON NULL INPUT]
-//	    [[NOT] LEAKPROOF] [COST n]
+//	    [[NOT] LEAKPROOF] [COST n] [ROWS n]
 //	DROP FUNCTION [IF EXISTS] name [ ( [ [argmode] [argname] type [, …] ] ) ] [, …] [CASCADE | RESTRICT]
 //	ALTER FUNCTION name [ ( … ) ] RENAME TO new_name
 
@@ -34,6 +34,10 @@ type createFunction struct {
 	Result      string
 	ResultArray bool
 	ResultPos   srcPos
+	// Set is RETURNS SETOF type or RETURNS TABLE (…), whose columns Columns holds (nil otherwise;
+	// each a name and a type).
+	Set     bool
+	Columns []funcParamDecl
 	// Kernel is the AS string ("" when absent); HasLanguage whether LANGUAGE internal was given.
 	Kernel      string
 	HasKernel   bool
@@ -43,6 +47,7 @@ type createFunction struct {
 	Strict     *bool
 	Leakproof  *bool
 	Cost       *int64
+	Rows       *int64
 }
 
 // funcRef names a function: a name alone, or a name and its argument types.
@@ -177,7 +182,7 @@ func (p *parser) parseFuncParams(withDefault bool) ([]funcParamDecl, error) {
 
 // parseCreateFunction parses CREATE [OR REPLACE] FUNCTION. Every LANGUAGE but internal is 42601
 // (functions.md §13's tripwire), as is a SQL-standard body; options PostgreSQL has that jed does not
-// (SECURITY, SET, PARALLEL, ROWS, SUPPORT, WINDOW, TRANSFORM) are 0A000; an option given twice or
+// (SECURITY, SET, PARALLEL, SUPPORT, WINDOW, TRANSFORM) are 0A000; an option given twice or
 // contradicting another is 42601.
 func (p *parser) parseCreateFunction() (*createFunction, error) {
 	p.advance() // CREATE
@@ -231,10 +236,26 @@ func (p *parser) parseCreateFunction() (*createFunction, error) {
 			hasReturns = true
 			switch p.peekKeyword() {
 			case "setof":
-				return nil, unsupported("RETURNS SETOF")
+				p.advance()
+				cf.Set = true
 			case "table":
-				if p.peekKeywordAt(1) == "" {
-					return nil, unsupported("RETURNS TABLE")
+				if p.peek().Kind == tokWord && p.pos+1 < len(p.tokens) && p.tokens[p.pos+1].Kind == tokLParen {
+					// RETURNS TABLE ( name type [, …] ): a set of rows of the named columns.
+					p.advance()
+					cols, err := p.parseFuncParams(false)
+					if err != nil {
+						return nil, err
+					}
+					for _, c := range cols {
+						if c.Name == "" || c.Variadic {
+							return nil, newError(SyntaxError, "a RETURNS TABLE column is a name and a type")
+						}
+					}
+					if len(cols) == 0 {
+						return nil, newError(SyntaxError, "RETURNS TABLE needs at least one column")
+					}
+					cf.Set, cf.Columns = true, cols
+					continue
 				}
 			}
 			cf.ResultPos = p.here()
@@ -328,10 +349,30 @@ func (p *parser) parseCreateFunction() (*createFunction, error) {
 			}
 			c := int64(t.Int)
 			cf.Cost = &c
+		case "rows":
+			// ROWS n: a set-returning function's row estimate, an integer as COST's is.
+			p.advance()
+			neg := false
+			if p.peek().Kind == tokMinus {
+				p.advance()
+				neg = true
+			}
+			t := p.advance()
+			if t.Kind != tokInt {
+				return nil, newError(SyntaxError, "ROWS takes an integer")
+			}
+			if cf.Rows != nil {
+				return nil, redundant()
+			}
+			r := int64(t.Int)
+			if neg {
+				r = -r
+			}
+			cf.Rows = &r
 		case "return", "begin":
 			// A SQL-standard body is LANGUAGE sql's (functions.md §13).
 			return nil, newError(SyntaxError, "a SQL function body is not supported: only LANGUAGE internal is")
-		case "security", "external", "set", "parallel", "rows", "support", "window", "transform":
+		case "security", "external", "set", "parallel", "support", "window", "transform":
 			return nil, unsupported(strings.ToUpper(kw))
 		default:
 			return nil, newError(SyntaxError, fmt.Sprintf("syntax error at or near %q", kw))

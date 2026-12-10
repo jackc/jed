@@ -597,6 +597,22 @@ same machinery. Their single resolved argument is the regexp call node itself: i
 match and charges `regexp_match`'s cost, and the producer emits one `generated_row` per match
 (`text[]`) or per split piece (`text`).
 
+**Host set-returning functions** ([extensibility.md §4.2.9](extensibility.md); builtin-registration.md
+§3.4 item 1) use the same machinery from the registry: a set function a host registers, or a
+`RETURNS SETOF` / `RETURNS TABLE` definition over a named set kernel, is a `FROM` item resolved
+after the built-in set-returning rows (a host function may overload a built-in SRF's name), implicitly
+`LATERAL`, with the same alias rules. Its columns come from its declaration — `SETOF t` names its one
+column by the alias or the function (`column_source = "function"`), `TABLE(a t, …)` by the declared
+names (a one-column `TABLE` keeps its name under an alias, `"out_param"`), `SETOF record` by the
+call's column-definition list. Its rows come from the kernel's stream rather than a generator, each
+charging `generated_row` plus the function's declared cost; a strict call with a `NULL` argument is
+`empty_on_null`. Its estimate is the declared `ROWS` (default `default_srf_rows`). A query whose only
+relation is the call, with no join, aggregate, window, `ORDER BY` or `DISTINCT`, pulls the stream
+lazily through `WHERE`, `OFFSET` and `LIMIT` — the streaming short-circuit, with its NoREC relation
+(`host_srf_stream`, conformance.md §8); every other plan buffers the rows as for a built-in SRF.
+Like the built-ins, a host set function is not called in the select list (`42883`) or under `WITH
+ORDINALITY` (`42601`).
+
 **Output column names (PostgreSQL's `chooseScalarFunctionAlias`).** A one-column SRF's column is
 named by catalog data, the same in every core: `column` is the name with no table alias, and
 `column_source` says where it comes from. `"out_param"` means the function declares a named OUT

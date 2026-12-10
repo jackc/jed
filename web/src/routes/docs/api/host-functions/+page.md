@@ -478,6 +478,38 @@ by name is the opt-in. See [Functions](../../sql/functions/) for the DDL. Rust r
 
 <CodeTabs topic="host-named-kernels" />
 
+<span id="set-returning"></span>
+
+## Set-returning functions
+
+A host function can return a **set of rows** and be used as a table in `FROM`, as PostgreSQL's
+`RETURNS SETOF` and `RETURNS TABLE` functions are. Its kernel returns a **row stream**
+(`HostRows`): jed calls `Next` for one row at a time, only as far as the query needs, and `Close`
+exactly once when it is done — so a `LIMIT`, or a reader that stops early, stops the work, and the
+kernel never has to build its whole result. A nil stream is an empty set.
+
+- `NewHostSetFunction(name, args, "t", k)` returns `SETOF t`: one column, named by the table alias
+  or the function. `t` may be polymorphic (`anyelement`), decided by the call.
+- `NewHostTableFunction(name, args, []HostColumn{{Name: "a", Type: "t"}, …}, k)` returns
+  `TABLE(a t, …)`: the named columns, in order.
+- A result of `"record"` lets each call declare its columns:
+  `FROM f(1) AS r(a i64, b text)`. The kernel reads them from `ctx.ResultType()`.
+
+A set function is called only in `FROM` — implicitly `LATERAL`, so `FROM t, f(t.x)` calls it once
+per row of `t` — and takes a column alias list (`AS r(x, y)`). Like jed's own `generate_series`, it
+is not called in the select list (`42883`) or under `WITH ORDINALITY` (`42601`). A strict function
+with a `NULL` argument returns no rows without calling the kernel.
+
+Each row charges the function's declared **cost** (`WithCost`, default 1) on top of jed's own
+per-row charge, and the statement can be cancelled between rows. `WithRows(n)` declares how many
+rows a call usually returns (PostgreSQL's `ROWS`, default 1000), the planner's estimate shown by
+`EXPLAIN`. A row of the wrong width or with a value of the wrong type is an error (`22000`).
+`NewSetKernel` registers a set-returning [named kernel](#named-kernels), which SQL binds with
+`CREATE FUNCTION … RETURNS SETOF t` or `RETURNS TABLE (…)` and an optional `ROWS n`. Set-returning
+functions are in the Go core so far; Rust and TypeScript follow.
+
+<CodeTabs topic="host-set-functions" />
+
 ## Resolution: built-ins win
 
 A host name — or a host **overload** of a built-in name over a *new* argument signature — resolves
@@ -521,8 +553,9 @@ A function whose result type is `text` carries its arguments' collation, as a bu
 Registration itself rejects these mistakes up front: a **negative cost** or an **empty
 `component_id`** (the empty identity is reserved for jed's own functions) is `22023`, an **unknown
 type name** is `42704` (Go and TypeScript name argument types by string), and a **second function
-with an identical `(name, arg-types)` signature**, or a name that is an aggregate's, a window
-function's or a set-returning function's (`count`, `rank`, `generate_series`), is `42723`.
+with an identical `(name, arg-types)` signature**, or a name that is an aggregate's or a window
+function's (`count`, `rank`), is `42723`; so is a scalar function under a set-returning function's
+name (`generate_series`) or the reverse.
 
 ## Backing an index
 

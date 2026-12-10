@@ -421,6 +421,12 @@ the plan contract; the chosen plan still returns identical rows.
   §10) the bounds and step are taken at the largest of their scales: when every unscaled integer
   fits `i64`, the integer rule applies to those unscaled values (`generate_series(1, 3, 0.5)` → 5);
   otherwise `default_srf_rows` (no big-decimal division at plan time).
+- A host set-returning function or set definition ([extensibility.md](extensibility.md) §4.2.9): its
+  declared `ROWS` (`default_srf_rows` unless declared), each row counting `generated_row` plus the
+  function's declared cost as `operator_eval` work. A lone call that streams under a `LIMIT` (no
+  join, aggregate, window, `ORDER BY` or `DISTINCT`) estimates only the rows the window pulls:
+  `OFFSET + LIMIT`, raised through a `WHERE`'s selectivity to the input rows it needs as a streaming
+  scan's cap is, and at most `ROWS`.
 - Built-in catalog relations: the exact count of matching resident catalog entries in the visible
   database/attachment snapshot; they require no storage leaf reads.
 - Derived table / scalar subquery / CTE body: its recursively estimated output.

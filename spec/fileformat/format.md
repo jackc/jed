@@ -17,12 +17,23 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 78)
+## Version scope (`format_version` 79)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **79** — **set-returning function definitions**
+([../design/builtin-registration.md](../design/builtin-registration.md) §3.4 item 1; step 4).
+`CREATE FUNCTION … RETURNS SETOF t | RETURNS TABLE (…)` definitions are stored: a *Function entry*
+(group 11) gains a `u8` **returns** byte after its `result` field — `0` `RETURNS type`, `1` `RETURNS
+SETOF type` (the `result` field the type a set is of, `record` for `SETOF record`), `2` `RETURNS TABLE`
+(the `result` field empty, then `u16` column count and each column's name and type spelling). No
+other byte changes: a file with no definition is byte-identical to v78 apart from the version byte
+and the meta CRC; a file with one differs by the returns byte of each entry. The new
+`set_function_table` golden pins the three forms. A set definition's row estimate (`ROWS`) is its
+kernel's, not stored. Readers accept only the exact current version.
 
 `format_version` **78** — **aggregate extras** ([../design/builtin-registration.md](../design/builtin-registration.md)
 §3.4 item 3). The *Aggregate entry* gains three optional parts behind new `flags` bits: bit 1 the
@@ -1942,7 +1953,7 @@ type: no host type can stand in for it. A range element (`i32`, `i64`, `decimal`
 once per entry, per file: a type means the same in every file of a handle, and each attached file
 resolves its own directory (§13.8 item 8).
 
-### Function entry (group `11`, v76)
+### Function entry (group `11`, v76; returns byte v79)
 
 One entry per function definition (`CREATE FUNCTION … LANGUAGE internal`,
 [../design/builtin-registration.md](../design/builtin-registration.md) D12). The key's name is the
@@ -1958,7 +1969,10 @@ sort together. The body:
 | &nbsp;&nbsp;`param_name` | `u16` length ‖ UTF-8, non-empty — **only when bit 1 is set** |
 | &nbsp;&nbsp;`type` | `u16` length ‖ UTF-8: the parameter's type spelling |
 | &nbsp;&nbsp;`default` | `u16` length ‖ UTF-8: the `DEFAULT` expression's text, rendered as a `CHECK` expression's is (*Check-expression text*) — **only when bit 2 is set** |
-| `result` | `u16` length ‖ UTF-8: the result type's spelling |
+| `result` | `u16` length ‖ UTF-8: the result type's spelling — for `RETURNS SETOF`, the type the set is of (`record` for `SETOF record`); **empty** for `RETURNS TABLE` |
+| `returns` | `u8` (v79): `0` `RETURNS type`, `1` `RETURNS SETOF type`, `2` `RETURNS TABLE`; another value `XX001`. `0` and `1` need a non-empty `result`, `2` an empty one (`XX001`) |
+| &nbsp;&nbsp;`column_count` | `u16`, at least 1 (`XX001`) — **only when `returns` is 2** |
+| &nbsp;&nbsp;per column: `name`, `type` | `u16` length ‖ UTF-8 each: the column's name (non-empty, `XX001`) and type spelling — **only when `returns` is 2** |
 | `kernel` | `u16` length ‖ UTF-8: the bound kernel's name (`int64_add`, `myapp.status_label`) |
 | `kernel_version` | `u32`: the kernel's version when the definition was created (jed's engine kernels are 0) |
 
@@ -1969,7 +1983,8 @@ recomputes the key from the body and rejects a mismatch (`XX001`), as it does a 
 type of the file or the environment, trailing bytes, or a body that ends early. A definition's kernel
 is **not** checked at load: an entry whose kernel the opening environment lacks, or registers at a
 different version, loads, and only a call of the function fails (`XX002`). The function's facts
-(volatility, strictness, leakproofness, cost) are the kernel's and are not stored.
+(volatility, strictness, leakproofness, cost, a set-returning kernel's row estimate) are the kernel's
+and are not stored.
 
 **Worked example.** `CREATE FUNCTION my_add(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'` is
 the key `0B 6D 79 5F 61 64 64 28 69 36 34 2C 69 36 34 29 00 01` (group 11, `my_add(i64,i64)`) and the
@@ -1981,7 +1996,24 @@ body
 00 00 03 69 36 34              flags 0, type "i64"
 00 00 03 69 36 34              flags 0, type "i64"
 00 03 69 36 34                 result "i64"
+00                             returns 0 (RETURNS i64)
 00 09 69 6E 74 36 34 5F 61 64 64   kernel "int64_add"
+00 00 00 00                    kernel_version 0
+```
+
+`CREATE FUNCTION labelled(i64) RETURNS TABLE(n i64, label text) LANGUAGE internal AS
+'jed.test/k.pairs'` (v79) has the body
+
+```
+00 08 6C 61 62 65 6C 6C 65 64  name "labelled"
+00 01                          param_count 1
+00 00 03 69 36 34              flags 0, type "i64"
+00 00                          result "" (RETURNS TABLE)
+02                             returns 2
+00 02                          column_count 2
+00 01 6E 00 03 69 36 34        column "n" i64
+00 05 6C 61 62 65 6C 00 04 74 65 78 74   column "label" text
+00 10 6A 65 64 2E … 72 73      kernel "jed.test/k.pairs"
 00 00 00 00                    kernel_version 0
 ```
 

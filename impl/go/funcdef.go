@@ -33,7 +33,13 @@ type funcParam struct {
 type funcDef struct {
 	Name   string
 	Params []funcParam
+	// Result is the result type's stored spelling: the type, or the type a set is of (SETOF t,
+	// "record" for SETOF record); "" for RETURNS TABLE, whose Columns hold the row.
 	Result string
+	// Set marks a set-returning definition (RETURNS SETOF t or TABLE(…), host_srf.go); Columns are
+	// a RETURNS TABLE definition's columns, each a name and a type's stored spelling.
+	Set     bool
+	Columns []funcParam
 	// Kernel is the kernel's name: "int64_add" for one of jed's, "myapp.status_label" for a host's.
 	Kernel string
 	// Version is the kernel's version when the definition was created (D5): a host kernel registered
@@ -86,10 +92,38 @@ func (d *funcDef) arguments() string {
 	return strings.Join(parts, ", ")
 }
 
+// returns is the result as CREATE FUNCTION writes it after RETURNS: the type, SETOF the type, or
+// TABLE(name type, …).
+func (d *funcDef) returns() string {
+	switch {
+	case d.Columns != nil:
+		parts := make([]string, len(d.Columns))
+		for i, c := range d.Columns {
+			parts[i] = c.Name + " " + c.Type
+		}
+		return "TABLE(" + strings.Join(parts, ", ") + ")"
+	case d.Set:
+		return "SETOF " + d.Result
+	}
+	return d.Result
+}
+
+// returnType is PostgreSQL's prorettype of the definition, which OR REPLACE keeps: the result type
+// (the type a set is of), a one-column TABLE's column type, or "record" for a wider TABLE.
+func (d *funcDef) returnType() string {
+	switch {
+	case len(d.Columns) == 1:
+		return d.Columns[0].Type
+	case d.Columns != nil:
+		return "record"
+	}
+	return d.Result
+}
+
 // createStatement is a CREATE FUNCTION statement that recreates the definition (jed_functions'
 // definition column, introspection.md §5.6).
 func (d *funcDef) createStatement() string {
-	return "CREATE FUNCTION " + d.Name + "(" + d.arguments() + ") RETURNS " + d.Result +
+	return "CREATE FUNCTION " + d.Name + "(" + d.arguments() + ") RETURNS " + d.returns() +
 		" LANGUAGE internal AS '" + strings.ReplaceAll(d.Kernel, "'", "''") + "'"
 }
 
@@ -158,6 +192,12 @@ type funcBoundType struct {
 	table string
 	// dt is the concrete type's declaration (a domain's base), for reading a value of it from text.
 	dt dataType
+	// set marks a set-returning definition's result (host_srf.go): of the type above (SETOF t), of
+	// record (SETOF record; record), or of the named columns (RETURNS TABLE; columns, colNames).
+	set      bool
+	record   bool
+	columns  []funcBoundType
+	colNames []string
 }
 
 // class is the layout class of a concrete scalar or host type.
@@ -330,6 +370,14 @@ func (k funcKernel) checkContract(name string, args []funcBoundType, result func
 	fail := func(format string, a ...any) error {
 		return newError(InvalidParameterValue, fmt.Sprintf("function %s: kernel %s ", name, kname)+fmt.Sprintf(format, a...))
 	}
+	// A set-returning definition binds a set-returning kernel, and only it (host_srf.go).
+	kset := k.host != nil && k.host.setKernel != nil
+	if result.set != kset {
+		if kset {
+			return fail("returns a set: the definition is RETURNS SETOF or RETURNS TABLE")
+		}
+		return fail("does not return a set")
+	}
 	if k.engine != nil {
 		if len(args) != len(k.engine.args) {
 			return fail("takes %d arguments, not %d", len(k.engine.args), len(args))
@@ -360,8 +408,56 @@ func (k funcKernel) checkContract(name string, args []funcBoundType, result func
 			return fail("does not accept %s as argument %d (it takes %s)", t.text, i+1, k.host.args[i].describe())
 		}
 	}
+	if result.set {
+		return k.checkSetResult(result, fail)
+	}
 	if !k.host.result.admits(result) {
 		return fail("does not return %s (it returns %s)", result.text, k.host.result.describe())
+	}
+	return nil
+}
+
+// checkSetResult checks a set-returning definition's output against its kernel's: SETOF t a type the
+// kernel's result admits, SETOF record a record kernel, TABLE(…) a composite kernel result with
+// exactly those column names and types.
+func (k funcKernel) checkSetResult(result funcBoundType, fail func(string, ...any) error) error {
+	h := k.host
+	kernelSays := func() string {
+		if h.setRecord {
+			return "SETOF record"
+		}
+		if h.result.kind == kernelSlotComposite {
+			parts := make([]string, len(h.result.fields))
+			for i, f := range h.result.fields {
+				parts[i] = f.name + " " + f.slot.name()
+			}
+			return "TABLE(" + strings.Join(parts, ", ") + ")"
+		}
+		return "SETOF " + h.result.describe()
+	}
+	switch result.setForm() {
+	case hostSetRecord:
+		if h.setRecord {
+			return nil
+		}
+		return fail("does not return SETOF record (it returns %s)", kernelSays())
+	case hostSetTable:
+		ok := !h.setRecord && h.result.kind == kernelSlotComposite && len(h.result.fields) == len(result.columns)
+		for i := 0; ok && i < len(result.columns); i++ {
+			c := result.columns[i]
+			ok = !c.pseudo && h.result.fields[i].name == result.colNames[i] && resolvedTypeEqual(c.rt, slotType(h.result.fields[i].slot))
+		}
+		if !ok {
+			parts := make([]string, len(result.columns))
+			for i, c := range result.columns {
+				parts[i] = result.colNames[i] + " " + c.text
+			}
+			return fail("does not return TABLE(%s) (it returns %s)", strings.Join(parts, ", "), kernelSays())
+		}
+		return nil
+	}
+	if h.setRecord || h.result.kind == kernelSlotComposite || !h.result.admits(result) {
+		return fail("does not return SETOF %s (it returns %s)", result.text, kernelSays())
 	}
 	return nil
 }
@@ -376,8 +472,44 @@ func (s *snapshot) boundSignature(d *funcDef) ([]funcBoundType, funcBoundType, e
 		}
 		args[i] = t
 	}
+	if d.Columns != nil {
+		res := funcBoundType{set: true}
+		for _, c := range d.Columns {
+			t, err := s.funcType(c.Type)
+			if err != nil {
+				return nil, funcBoundType{}, err
+			}
+			res.columns = append(res.columns, t)
+			res.colNames = append(res.colNames, c.Name)
+		}
+		return args, res, nil
+	}
+	if d.Set && d.Result == "record" {
+		return args, funcBoundType{text: "record", set: true, record: true}, nil
+	}
 	res, err := s.funcType(d.Result)
+	res.set = d.Set
 	return args, res, err
+}
+
+// setForm is a set-returning result's output shape.
+func (t funcBoundType) setForm() hostSetForm {
+	switch {
+	case t.columns != nil:
+		return hostSetTable
+	case t.record:
+		return hostSetRecord
+	}
+	return hostSetOf
+}
+
+// row is a RETURNS TABLE result's columns as an anonymous composite.
+func (t funcBoundType) row() *resolvedType {
+	comp := &compositeRType{fields: make([]compositeRField, len(t.columns))}
+	for i, c := range t.columns {
+		comp.fields[i] = compositeRField{name: t.colNames[i], ty: c.rt}
+	}
+	return &resolvedType{kind: rtComposite, comp: comp}
 }
 
 // funcEntryOf builds the host registry entry of definition d over its bound types and kernel k
@@ -391,7 +523,10 @@ func funcEntryOf(reg *hostRegistry, d *funcDef, args []funcBoundType, result fun
 		generic = generic || !slots[i].concreteScalar()
 	}
 	var rule hostResultRule
-	if result.pseudo {
+	if result.set && result.setForm() != hostSetOf {
+		// No one result type (host_srf.go).
+		rule = hostResultRule{kind: resultFixed, fixed: hostSlot{kind: slotExact, sig: noSig}}
+	} else if result.pseudo {
 		b := &EnvironmentBuilder{types: reg.types}
 		r, err := b.parseHostResult(d.Name, result.text, slots)
 		if err != nil {
@@ -403,6 +538,12 @@ func funcEntryOf(reg *hostRegistry, d *funcDef, args []funcBoundType, result fun
 	}
 	generic = generic || rule.kind != resultFixed || !rule.fixed.concreteScalar()
 	entry := hostFuncEntry{name: d.Name, def: d}
+	if result.set {
+		entry.set = &hostSetInfo{form: result.setForm(), rows: defaultSRFRows}
+		if entry.set.form == hostSetTable {
+			entry.set.row = result.row()
+		}
+	}
 	entry.argTypes = make([]hostSigType, len(slots))
 	for i, sl := range slots {
 		if sl.concreteScalar() {
@@ -426,6 +567,12 @@ func funcEntryOf(reg *hostRegistry, d *funcDef, args []funcBoundType, result fun
 		entry.kernel = func(*HostContext, []Value) (Value, error) {
 			return Value{}, newError(CollationVersionMismatch, msg)
 		}
+		if entry.set != nil {
+			entry.kernel = nil
+			entry.set.kernel = func(*HostContext, []Value) (HostRows, error) {
+				return nil, newError(CollationVersionMismatch, msg)
+			}
+		}
 	case k.engine != nil:
 		if generic {
 			return hostFuncEntry{}, newError(InvalidParameterValue, "function "+d.Name+": an engine kernel takes concrete scalar argument and result types")
@@ -439,6 +586,9 @@ func funcEntryOf(reg *hostRegistry, d *funcDef, args []funcBoundType, result fun
 		entry.keepsInputs = h.keepsInputs
 		entry.perByte, entry.prepare = h.perByte, h.prepare
 		entry.kernel, entry.batchKernel, entry.laneKernel = h.kernel, h.batchKernel, h.laneKernel
+		if entry.set != nil {
+			entry.set.kernel, entry.set.rows = h.setKernel, h.rows
+		}
 		comp := h.component
 		entry.componentID, entry.semanticVersion = &comp, h.version
 		if h.laneKernel != nil {

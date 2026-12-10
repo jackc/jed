@@ -154,7 +154,7 @@ func (b *EnvironmentBuilder) RegisterFunction(f *HostFunction) error {
 	if err != nil {
 		return err
 	}
-	if err := b.checkNameKind("host function", entry.name, funcKindScalar); err != nil {
+	if err := b.checkNameKind("host function", entry.name, entry.funcKind()); err != nil {
 		return err
 	}
 	for i := range b.functions {

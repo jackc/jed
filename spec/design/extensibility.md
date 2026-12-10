@@ -1373,6 +1373,82 @@ Exercised by the `layouts` extension's typed functions (`types/host_typed_kernel
 `describe(anyelement)`, `zero_of(anyelement)`, `any_type("any")`, `join_any(text, VARIADIC "any")`
 and `matches(text, text)` with its prepare hook.
 
+### 4.2.9 Set-returning functions ([builtin-registration.md](builtin-registration.md) §3.4 item 1; step 4, built 2026-12-09 in the Go core, Rust and TypeScript following)
+
+A host function may return a **set of rows**, PostgreSQL's `RETURNS SETOF` / `RETURNS TABLE`. Its
+kernel (Go `HostSetKernel func(ctx, args) (HostRows, error)`) receives the call's context and
+arguments as a scalar kernel does and returns a **row stream** (`HostRows`: `Next(ctx) (row, ok,
+err)` and `Close()`; `HostRowsFunc` adapts a function). The engine pulls one row at a time and only
+as far as the query needs, so a kernel never materializes its result (CLAUDE.md §9); `Close` is
+called exactly once — exhausted, stopped early by a `LIMIT` or a consumer that stops reading, or
+failed — and `Next` never after it. A nil stream is an empty set.
+
+**Output forms.**
+
+| Registration | PostgreSQL | Columns |
+|---|---|---|
+| `NewHostSetFunction(name, args, "t", k)` | `RETURNS SETOF t` | one column of `t` (a polymorphic result is the call's binding, §4.2.6), named by the table alias, else the function |
+| `NewHostTableFunction(name, args, []HostColumn{{"a","t"},…}, k)` | `RETURNS TABLE(a t, …)` | the named columns, each one concrete type; a one-column `TABLE` keeps its column's name under a table alias, as PostgreSQL's does |
+| `NewHostSetFunction(name, args, "record", k)` | `RETURNS SETOF record` | the call's column definition list, `FROM f(…) AS r(a i64, b text)`, which the kernel reads from `ctx.ResultType()` (a composite of the declared columns) |
+
+A `TABLE` column list that is empty or repeats or omits a name is `42P13`, an unknown column type
+`42704`, a family or polymorphic column type `0A000`. A row is checked against the columns as a
+scalar result is (§4.2.6): the wrong number of values is `22000` (*host function f returned a row
+of n values; its result has m columns*), a value of another type `22000`, an integer outside its
+column's width `22003`.
+
+**Where it runs.** Exactly where jed's built-in set-returning functions run (functions.md §10):
+in `FROM`, implicitly `LATERAL` (its arguments may read earlier `FROM` items), alone or joined, with
+a column alias list renaming a prefix of the columns (`42P10` beyond them). A column definition
+list on a function that does not return `record`, or none on one that does, is `42601` with
+PostgreSQL's messages. A select-list call is `42883` and `WITH ORDINALITY` / `ROWS FROM` are
+`42601`, as for a built-in set-returning function (functions.md §10 ledgers the select-list
+divergence). A set function is never a scalar call: it resolves only as a `FROM` item, and a call
+in an expression finds no function (`42883`). A view may read one; it is not foldable and never
+appears in a stored expression.
+
+**One kind per name** (D10): a set function and a scalar function never share a name (`42723` at
+registration). A set function may overload a built-in set-returning function's name and is called
+when the built-in rows take no match, as a scalar host function overloading a dedicated resolver
+is (builtin-registration.md §7 step 0). Among a name's set functions, resolution is a scalar
+call's: exact signature, argument coercion, the bare-literal retry, named notation and defaults
+(§4.2.6, §4.2.7).
+
+**Semantics.**
+
+- **Strictness** (`empty_on_null`): a strict set function with a `NULL` argument returns no rows
+  without a kernel call, as PostgreSQL's does; a non-strict one (`WithStrict(false)`) receives the
+  `NULL`.
+- **Cost.** Opening the call charges its arguments' evaluation, its size-scaled cost (§4.2.4) and
+  its prepare hook's charge (§4.2.8). **Each row** then charges `generated_row` plus the declared
+  cost (`WithCost`, default 1) — PostgreSQL's `COST` of a set-returning function is per row — guarded
+  as it is charged, and every emitted row its step as any row source's does. A kernel's own
+  `Charge` counts too.
+- **Cancellation** is checked before each `Next`, so a statement cancelled while a stream runs stops
+  at the next row with `57014`.
+- **Streaming.** A query whose only relation is the call, with no join, aggregate, window, `ORDER
+  BY` or `DISTINCT`, pulls the stream lazily through its `WHERE`, `OFFSET` and `LIMIT`: under `LIMIT
+  n` the kernel is asked for no row past the window. Any other plan buffers the call's rows as it
+  buffers a built-in set-returning function's, each row admitted to the query's memory account
+  (memory.md §5.1, `54P05`).
+- **Estimate.** The planner's cardinality for the call is its declared row estimate (`WithRows(n)`,
+  PostgreSQL's `ROWS`, default 1000 — `default_srf_rows`, estimator.md §7.2), shown by `EXPLAIN`;
+  each estimated row counts `generated_row` and the declared cost. A streamed call under a `LIMIT`
+  estimates the rows the window pulls. `WithRows` below 1, or on a function that returns no set, is
+  `22023` at registration.
+
+**Named kernels and SQL definitions** (D12). `NewSetKernel(name, args, result, k)` registers a named
+set-returning kernel (`WithRows` as above). Its result is a type (`SETOF t`), a `KernelComposite`
+(`RETURNS TABLE` with those column names and types) or `KernelType("record")` (`SETOF record`; a
+scalar kernel's `record` result is `42P13`). `CREATE FUNCTION … RETURNS SETOF t | RETURNS TABLE(…)
+[ROWS n] LANGUAGE internal AS 'kernel'` binds one (grammar.md §62): a scalar kernel never binds a
+set definition nor the reverse, and the output must be the kernel's (`22023`); a restated `ROWS`
+must equal the kernel's (`22023`).
+
+Exercised by the `layouts` extension's set functions and kernels (`types/host_set_returning_jed.test`,
+`types/create_function_set_jed.test`): `series`, `pairs`, `squares`, `rows_of`, `nullable_series`,
+`repeat_elem`, `split_on` (a prepare hook) and `bad_rows`.
+
 ### 4.3 Host-defined core (scalar) types — reasonable; climb the §3 ladder, the host picks how high
 
 The hard case: the host supplies text/bin/compare/key directly; jed derives nothing. Host scalar

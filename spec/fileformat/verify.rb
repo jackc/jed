@@ -28,7 +28,11 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 78 # v78: aggregate extras — an aggregate entry's arg_count may be 0 (name(*), keyed name()),
+VERSION = 79 # v79: set-returning function definitions — a function entry (group 11) gains a u8 returns
+# byte after its result field: 0 RETURNS type, 1 RETURNS SETOF type (the result field may be record),
+# 2 RETURNS TABLE (the result field empty, then u16 column_count ‖ per column u16 name ‖ u16 type);
+# no other byte changes (format.md *Function entry*; ../design/builtin-registration.md §3.4 item 1).
+# v78: aggregate extras — an aggregate entry's arg_count may be 0 (name(*), keyed name()),
 # and its flags byte gains bit 1 (moving implementation: u16 msfunc ‖ u16 minvfunc ‖ u16 mstype ‖ u16
 # mfinalfunc, after the INITCOND), bit 2 (u32 minitcond, after them; only with bit 1) and bit 3 (u16
 # combinefunc, last); a reader refuses an unknown bit, bit 2 without bit 1, and an empty msfunc,
@@ -665,8 +669,10 @@ def domain_map(types) = (types || []).select { |t| t[:domain] }.to_h { |t| [t[:n
 # `add:` inserts later labels as ALTER TYPE … ADD VALUE does: [label, :before|:after|nil, neighbor].
 # A function definition (v76) and one of its parameters: name nil for an unnamed parameter, default
 # the DEFAULT's persisted text.
-def fdef(name, params, result, kernel, version: 0) =
-  { name: name, params: params, result: result, kernel: kernel, version: version }
+# `returns:` (v79) is nil for RETURNS type, :setof for RETURNS SETOF result, or RETURNS TABLE's columns
+# as [name, type] pairs (result then "").
+def fdef(name, params, result, kernel, version: 0, returns: nil) =
+  { name: name, params: params, result: result, kernel: kernel, version: version, returns: returns }
 def fparam(name, type, variadic: false, default: nil) =
   { name: name, type: type, variadic: variadic, default: default }
 
@@ -1435,6 +1441,22 @@ OPERATOR_TABLE = {
               adef("s3", ["i64"], "add8", "i64", moving: ["add8", "sub8", "i64", "neg8"], minitcond: "0",
                     combinefunc: "add8"),
               cdef("json", "i64", "json_len", context: 1)],
+  tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("n", "i64")], rows: [[1, 2]] }]
+}.freeze
+
+# Set-returning function definitions (v79, format.md *Function entry*, ../design/builtin-registration.md
+# §3.4 item 1): RETURNS SETOF a type, RETURNS TABLE of two columns and RETURNS SETOF record. The cores
+# build this, in an environment registering the set-returning kernels jed.test/k.series(i64, i64)
+# SETOF i64, jed.test/k.pairs(i64) TABLE(n i64, label text) and jed.test/k.recs(i64) SETOF record, via
+#   CREATE FUNCTION nums(a i64, b i64) RETURNS SETOF i64 LANGUAGE internal AS 'jed.test/k.series'
+#   CREATE FUNCTION labelled(i64) RETURNS TABLE(n i64, label text) LANGUAGE internal AS 'jed.test/k.pairs'
+#   CREATE FUNCTION recs(i64) RETURNS SETOF record LANGUAGE internal AS 'jed.test/k.recs'
+#   CREATE TABLE t (id i32 PRIMARY KEY, n i64)
+#   INSERT (1, 2)
+SET_FUNCTION_TABLE = {
+  functions: [fdef("labelled", [fparam(nil, "i64")], "", "jed.test/k.pairs", returns: [%w[n i64], %w[label text]]),
+              fdef("nums", [fparam("a", "i64"), fparam("b", "i64")], "i64", "jed.test/k.series", returns: :setof),
+              fdef("recs", [fparam(nil, "i64")], "record", "jed.test/k.recs", returns: :setof)],
   tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("n", "i64")], rows: [[1, 2]] }]
 }.freeze
 
@@ -3742,6 +3764,8 @@ FIXTURES = ([
     functions: FUNCTION_TABLE[:functions] },
   { file: "operator_table.jed", page_size: 256, tables: OPERATOR_TABLE[:tables],
     functions: OPERATOR_TABLE[:functions] },
+  { file: "set_function_table.jed", page_size: 256, tables: SET_FUNCTION_TABLE[:tables],
+    functions: SET_FUNCTION_TABLE[:functions] },
   { file: "array_typmod_table.jed", page_size: 256, types: ARRAY_TYPMOD_TABLE[:types],
     tables: ARRAY_TYPMOD_TABLE[:tables] },
   { file: "bpchar_table.jed", page_size: 256, types: BPCHAR_TABLE[:types], tables: BPCHAR_TABLE[:tables] },
@@ -4625,7 +4649,15 @@ def function_entry_body(f)
     out << str.(p[:type])
     out << str.(p[:default]) if p[:default]
   end
-  out << str.(f[:result]) << str.(f[:kernel]) << u32(f[:version])
+  out << str.(f[:result])
+  case f[:returns]
+  when nil then out << [0].pack("C")
+  when :setof then out << [1].pack("C")
+  else
+    out << [2].pack("C") << u16(f[:returns].size)
+    f[:returns].each { |n, t| out << str.(n) << str.(t) }
+  end
+  out << str.(f[:kernel]) << u32(f[:version])
 end
 
 # Decode a function entry (inverse of function_entry_body), validating it as a reader must: no unknown
@@ -4650,7 +4682,33 @@ def decode_function_entry(key_name, buf)
     type = str.()
     { name: pname, type: type, variadic: flags & 1 != 0, default: flags & 4 != 0 ? str.() : nil }
   end
-  f = { name: name, params: params, result: str.(), kernel: str.() }
+  f = { name: name, params: params, result: str.() }
+  rb, pos = take(buf, pos, 1)
+  case rb.getbyte(0)
+  when 0
+    raise "a function entry has no result type" if f[:result].empty?
+
+    f[:returns] = nil
+  when 1
+    raise "a function entry has no result type" if f[:result].empty?
+
+    f[:returns] = :setof
+  when 2
+    raise "a RETURNS TABLE function entry names a result type" unless f[:result].empty?
+
+    nb, pos = take(buf, pos, 2)
+    raise "a RETURNS TABLE function entry has no column" if nb.unpack1("n").zero?
+
+    f[:returns] = Array.new(nb.unpack1("n")) do
+      cname = str.()
+      raise "a RETURNS TABLE column's name is empty" if cname.empty?
+
+      [cname, str.()]
+    end
+  else
+    raise "a function entry's returns byte is unknown"
+  end
+  f[:kernel] = str.()
   vb, pos = take(buf, pos, 4)
   f[:version] = vb.unpack1("N")
   raise "trailing bytes in a function entry" unless pos == buf.bytesize

@@ -163,8 +163,9 @@ func TestFunctionKernelMissingOnReopen(t *testing.T) {
 }
 
 // myAddEntry is the my_add(i64,i64) function entry body in function_table.jed (format.md *Function
-// entry*): name, two unnamed i64 parameters (flags 0), result i64, kernel int64_add, version 0.
-var myAddEntry = []byte("\x00\x06my_add\x00\x02\x00\x00\x03i64\x00\x00\x03i64\x00\x03i64\x00\x09int64_add\x00\x00\x00\x00")
+// entry*): name, two unnamed i64 parameters (flags 0), result i64, returns byte 0, kernel int64_add,
+// version 0.
+var myAddEntry = []byte("\x00\x06my_add\x00\x02\x00\x00\x03i64\x00\x00\x03i64\x00\x03i64\x00\x00\x09int64_add\x00\x00\x00\x00")
 
 // A corrupt function entry is XX001 at load: unknown flag bits, a body that ends early, a key that is
 // not the definition's, or a type no catalog names.

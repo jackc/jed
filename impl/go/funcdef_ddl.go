@@ -23,8 +23,13 @@ func (db *engine) executeCreateFunction(cf *createFunction) (outcome, error) {
 		return outcome{}, newError(InsufficientPrivilege,
 			"permission denied: binding host kernel "+cf.Kernel+" is not permitted in this session")
 	}
-	// One kind per name (D10): a built-in or preloaded aggregate, window or set-returning name.
-	if k := builtinFuncKind(cf.Name); k != funcKindNone && k != funcKindScalar {
+	// One kind per name (D10): a built-in or preloaded aggregate, window, or set-returning name for a
+	// scalar definition (a scalar name for a set-returning one).
+	want := funcKindScalar
+	if cf.Set {
+		want = funcKindSetReturning
+	}
+	if k := builtinFuncKind(cf.Name); k != funcKindNone && k != want {
 		return outcome{}, newError(DuplicateFunction, "function "+cf.Name+": a built-in "+k.describe()+" has this name")
 	}
 	if base.isAggregate(cf.Name) {
@@ -42,14 +47,25 @@ func (db *engine) executeCreateFunction(cf *createFunction) (outcome, error) {
 		}
 		d.Params = append(d.Params, funcParam{Name: p.Name, Type: t, Variadic: p.Variadic, Default: p.Default})
 	}
-	res, err := snap.funcTypeSpelling(cf.Result, cf.ResultArray)
-	if err != nil {
-		return outcome{}, positionError(err, cf.ResultPos)
+	if err := db.defineResult(cf, d); err != nil {
+		return outcome{}, err
 	}
-	d.Result = res
 	args, result, err := snap.boundSignature(d)
 	if err != nil {
 		return outcome{}, err
+	}
+	if err := db.checkDefinitionKind(d, want); err != nil {
+		return outcome{}, err
+	}
+	// ROWS (PostgreSQL's compute_function_attributes, then CreateFunction): positive, and only on a
+	// set-returning definition (22023).
+	if cf.Rows != nil {
+		if *cf.Rows < 1 {
+			return outcome{}, newError(InvalidParameterValue, "ROWS must be positive")
+		}
+		if !d.Set {
+			return outcome{}, newError(InvalidParameterValue, "ROWS is not applicable when function does not return a set")
+		}
 	}
 	// The signature's uniqueness, or OR REPLACE's rules, before the kernel, as PostgreSQL's
 	// ProcedureCreate runs before the language's validator.
@@ -153,6 +169,79 @@ func checkRestatedFacts(cf *createFunction, k funcKernel) error {
 	if cf.Cost != nil && *cf.Cost != cost {
 		return mismatch("cost", "COST "+funcCostText(cost), "COST "+funcCostText(*cf.Cost))
 	}
+	if cf.Rows != nil && k.host != nil && *cf.Rows != k.host.rows {
+		return mismatch("row estimate", "ROWS "+funcCostText(k.host.rows), "ROWS "+funcCostText(*cf.Rows))
+	}
+	return nil
+}
+
+// defineResult sets definition d's result from CREATE FUNCTION's RETURNS: a type, SETOF a type
+// (record included), or TABLE(name type, …), whose names are distinct (42P13). A set of a composite
+// or table row type, which PostgreSQL expands into its fields, and a TABLE column of a pseudo-type
+// are 0A000.
+func (db *engine) defineResult(cf *createFunction, d *funcDef) error {
+	snap := db.readSnap()
+	d.Set = cf.Set
+	if cf.Columns != nil {
+		d.Columns = []funcParam{}
+		for i, c := range cf.Columns {
+			for _, p := range cf.Columns[:i] {
+				if p.Name == c.Name {
+					return positionError(newError(InvalidFunctionDefinition, fmt.Sprintf("parameter name %q used more than once", c.Name)), c.TypePos)
+				}
+			}
+			t, err := snap.funcTypeSpelling(c.TypeName, c.Array)
+			if err != nil {
+				return positionError(err, c.TypePos)
+			}
+			if bt, err := snap.funcType(t); err == nil && bt.pseudo {
+				return positionError(newError(FeatureNotSupported, "a RETURNS TABLE column of type "+t+" is not supported"), c.TypePos)
+			}
+			d.Columns = append(d.Columns, funcParam{Name: c.Name, Type: t})
+		}
+		return nil
+	}
+	if cf.Set && cf.Result == "record" && !cf.ResultArray {
+		d.Result = "record"
+		return nil
+	}
+	res, err := snap.funcTypeSpelling(cf.Result, cf.ResultArray)
+	if err != nil {
+		return positionError(err, cf.ResultPos)
+	}
+	d.Result = res
+	if cf.Set {
+		if bt, err := snap.funcType(res); err == nil && !bt.pseudo && bt.rt.kind == rtComposite {
+			return positionError(newError(FeatureNotSupported, "RETURNS SETOF "+res+" is not supported: declare its columns with RETURNS TABLE"), cf.ResultPos)
+		}
+	}
+	return nil
+}
+
+// checkDefinitionKind applies D10 among a name's registrations: a set-returning definition beside a
+// preloaded or defined scalar function of its name, or the reverse, is 42723 (the definition it
+// replaces aside).
+func (db *engine) checkDefinitionKind(d *funcDef, want funcKind) error {
+	base := db.session.env.hosts
+	if base != nil {
+		for i := range base.functions[:base.fileBase] {
+			if f := &base.functions[i]; f.name == d.Name && f.funcKind() != want {
+				return newError(DuplicateFunction, "function "+d.Name+": a host "+f.funcKind().describe()+" has this name")
+			}
+		}
+	}
+	for _, o := range db.readSnap().functionsNamed(d.Name) {
+		if o.key() == d.key() {
+			continue
+		}
+		if o.Set != d.Set {
+			k := funcKindScalar
+			if o.Set {
+				k = funcKindSetReturning
+			}
+			return newError(DuplicateFunction, "function "+d.Name+": a "+k.describe()+" has this name")
+		}
+	}
 	return nil
 }
 
@@ -235,8 +324,14 @@ func resolveFuncDefault(s *scope, fn *hostFuncEntry, p int, def *defaultDef, par
 // checkReplaceable applies OR REPLACE's rules (PostgreSQL's ProcedureCreate): the result type, the
 // input parameters' names and their defaults stay (42P13).
 func checkReplaceable(old, d *funcDef) error {
-	if old.Result != d.Result {
+	if old.Set != d.Set || old.returnType() != d.returnType() {
 		return newError(InvalidFunctionDefinition, "cannot change return type of existing function").
+			withHint("Use DROP FUNCTION " + old.display() + " first.")
+	}
+	if old.returnType() == "record" && old.returns() != d.returns() {
+		// A row type of two or more columns keeps its names and types (PostgreSQL's equalRowTypes).
+		return newError(InvalidFunctionDefinition, "cannot change return type of existing function").
+			withDetail("Row type defined by OUT parameters is different.").
 			withHint("Use DROP FUNCTION " + old.display() + " first.")
 	}
 	for i, p := range old.Params {
@@ -517,6 +612,9 @@ func (s *snapshot) functionsNamingType(name string) []*funcDef {
 		for _, p := range d.Params {
 			hit = hit || names(p.Type)
 		}
+		for _, c := range d.Columns {
+			hit = hit || names(c.Type)
+		}
 		if hit {
 			out = append(out, d)
 		}
@@ -669,7 +767,11 @@ func (db *engine) executeAlterFunction(af *alterFunction) (outcome, error) {
 	if err := checkReservedName("function", af.NewName); err != nil {
 		return outcome{}, err
 	}
-	if k := builtinFuncKind(af.NewName); k != funcKindNone && k != funcKindScalar {
+	want := funcKindScalar
+	if d.Set {
+		want = funcKindSetReturning
+	}
+	if k := builtinFuncKind(af.NewName); k != funcKindNone && k != want {
 		return outcome{}, newError(DuplicateFunction, "function "+af.NewName+": a built-in "+k.describe()+" has this name")
 	}
 	if db.readSnap().aggregateNamed(af.NewName) || db.session.env.hosts.isAggregate(af.NewName) {
@@ -679,6 +781,9 @@ func (db *engine) executeAlterFunction(af *alterFunction) (outcome, error) {
 	nd.Name = af.NewName
 	if db.readSnap().functions[nd.key()] != nil {
 		return outcome{}, newError(DuplicateFunction, "function "+nd.display()+" already exists")
+	}
+	if err := db.checkDefinitionKind(&nd, want); err != nil {
+		return outcome{}, err
 	}
 	if uses := db.funcUses(d, nil); len(uses) > 0 {
 		return outcome{}, newError(FeatureNotSupported,

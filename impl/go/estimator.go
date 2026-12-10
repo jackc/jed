@@ -2288,6 +2288,28 @@ func (db *engine) capStreamingScanEstimate(plan *estimatedPlan, sp *selectPlan, 
 	plan.nodes[0] = plan.root
 }
 
+// capHostSetEstimate caps a streamed set-returning host call's estimate at the rows its LIMIT window
+// pulls: its generated rows and their declared cost.
+func capHostSetEstimate(plan *estimatedPlan, sp *selectPlan, cap int64) {
+	if len(plan.nodes) == 0 {
+		return
+	}
+	cap = clampEstimate(cap)
+	rows := plan.root.units[estimatorUnitGeneratedRow]
+	if cap >= rows {
+		return
+	}
+	delta := rows - cap
+	plan.root.rows = cap
+	plan.root.units[estimatorUnitGeneratedRow] = cap
+	reduction := satEstimateMul(delta, sp.rels[0].srf.args[0].hostCost)
+	if reduction > plan.root.units[estimatorUnitOperatorEval] {
+		reduction = plan.root.units[estimatorUnitOperatorEval]
+	}
+	plan.root.units[estimatorUnitOperatorEval] -= reduction
+	plan.nodes[0] = plan.root
+}
+
 func scanCandidateForBound(bound *scanBound, residual *rExpr) scanCandidate {
 	kind, name := scanCandidateFull, ""
 	switch {
@@ -2713,6 +2735,17 @@ func (db *engine) estimateRelationProduced(sp *selectPlan, index int, ctx *estim
 			return leafEstimatedPlan(e)
 		}
 		return leafEstimatedPlan(body.root)
+	case rel.srf != nil && rel.srf.kind == srfHost:
+		// A set-returning host call (host_srf.go): its declared ROWS, each row one generated_row and
+		// the function's declared cost (counted as operator_eval, as a host call's cost is), its
+		// arguments once.
+		call := rel.srf.args[0]
+		rows := rel.srf.hostRows
+		e := planEstimate{rows: rows, logicalRows: rows}
+		addPlanUnit(&e, estimatorUnitGeneratedRow, rows)
+		addPlanUnit(&e, estimatorUnitOperatorEval, satEstimateAdd(sumExprNodes(call.sargs), satEstimateMul(rows, call.hostCost)))
+		db.addExpressionListSubqueries(&e, call.sargs, 1, ctx)
+		return leafEstimatedPlan(e)
 	case rel.srf != nil:
 		rows := defaultSRFRows
 		if rel.srf.kind == srfGenerateSeries {
@@ -3072,6 +3105,18 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 			cap = requiredEstimateInput(db.estimatePredicateSelectivityWithStatistics(sp, sp.filter), target, plan.root.rows, plan.root.logicalRows)
 		}
 		db.capStreamingScanEstimate(&plan, sp, cap)
+	}
+	if sp.limit != nil && hostSetStreamEligible(sp) && !sp.whereContradiction() {
+		// A streamed set-returning host call stops pulling at the LIMIT window (host_srf.go).
+		target := *sp.limit
+		if sp.offset != nil {
+			target = satEstimateAdd(target, *sp.offset)
+		}
+		cap := target
+		if sp.filter != nil {
+			cap = requiredEstimateInput(db.estimatePredicateSelectivityWithStatistics(sp, sp.filter), target, plan.root.rows, plan.root.logicalRows)
+		}
+		capHostSetEstimate(&plan, sp, cap)
 	}
 
 	if filter := sp.postJoinFilter(); filter != nil {

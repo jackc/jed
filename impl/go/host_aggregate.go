@@ -633,7 +633,7 @@ func (b *EnvironmentBuilder) nameKind(name string) (funcKind, bool) {
 	}
 	for i := range b.functions {
 		if b.functions[i].name == name {
-			return funcKindScalar, false
+			return b.functions[i].funcKind(), false
 		}
 	}
 	return funcKindNone, false

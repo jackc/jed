@@ -1696,6 +1696,15 @@ but charges no `row_produced`. Worked examples (all asserted in the corpus):
   (`page_read` + 3 `storage_row_read`) **+ 3 `generated_row`** (the series is materialized once,
   like any join operand) + 9 `row_produced` for the product.
 
+**A host set-returning function** ([extensibility.md](extensibility.md) §4.2.9) charges the same
+unit plus its **declared cost per row** (PostgreSQL's `COST` of a set-returning function is per
+row): opening the call charges its arguments, its size-scaled cost and its prepare hook's charge;
+each row its kernel returns then charges `generated_row` + the declared cost, guarded, after a
+cancellation check before the kernel is asked for it. A lone call with no blocking operator streams,
+so under `LIMIT` the rows past the window are never generated or charged: `SELECT * FROM series(1,
+10^15) LIMIT 3` over the `layouts` extension's `series` (cost 2) costs 3 × (1 + 2) + 3
+`row_produced` = **12** (`types/host_set_returning_jed.test`).
+
 **The catalog relations ride the same unit** ([introspection.md](introspection.md) §5, slices I1 –
 I3): `jed_tables` / `jed_columns` / `jed_indexes` / `jed_constraints` / `jed_sequences` /
 `jed_types` / `jed_type_fields` are computed relations — rows

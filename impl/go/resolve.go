@@ -140,6 +140,10 @@ type scope struct {
 	// keyed by its AST node (host-types.md §5.2): each argument is probed at most once per scope, so
 	// nested calls resolve in quadratic, not exponential, time.
 	hostProbes map[*exprNode]hostProbe
+	// srfRow is the row type of the set-returning host call being resolved as a FROM-clause row
+	// source (host_srf.go): a TABLE function's columns or a record function's column-definition list,
+	// which the call's context describes as its result. Read only for a set function's own node.
+	srfRow *resolvedType
 	// hostOperandSteps memoizes, per built-in operator AST node resolved against this scope, whether
 	// its operands as written declined and extensibility.md §4.2.2's step 3 then resolved it
 	// (hostOperandStep), so a later resolution takes that path directly.

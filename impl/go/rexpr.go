@@ -1969,6 +1969,11 @@ const (
 	// relation produced by the recursive default-plan expansion. `args` is `[ctx]`; the resolved column
 	// tree is the srfPlan's `jsonTable` field.
 	srfJsonTable
+	// srfHost is a set-returning host function or function definition (host_srf.go,
+	// extensibility.md §4.2.9) — its kernel's rows, pulled one at a time. `args` is the single
+	// reHostFunc call node (never evaluated as a value); hostCols are its columns' types and hostRows
+	// its declared row estimate.
+	srfHost
 	// srfJedTables is the jed_tables catalog relation (spec/design/introspection.md §5): a read-only
 	// COMPUTED relation — one row per user table of the qualified database, derived at execution from
 	// its pinned catalog snapshot. Not a function (it is resolved as a table name), but it rides the
@@ -2042,6 +2047,10 @@ type srfPlan struct {
 	// srfJedColumns — introspection.md §5): "main" (also the unqualified default), "temp", or a
 	// exact attachment name. "" for every other kind.
 	introspectScope string
+	// hostCols are a srfHost relation's column types (each row is checked against them), hostRows its
+	// declared row estimate (HostFunction.WithRows, ROWS n).
+	hostCols []resolvedType
+	hostRows int64
 }
 
 // jtPlan is a resolved JSON_TABLE plan (T1, json-table.md §3) — the compiled root path + the column

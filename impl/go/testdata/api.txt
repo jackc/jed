@@ -287,6 +287,8 @@ field EngineKernelInfo.Traps bool
 field EngineKernelInfo.Volatility Volatility
 field EngineKernelSlot.Classes []string
 field EngineKernelSlot.Types []string
+field HostColumn.Name string
+field HostColumn.Type string
 field HostGistOpclass.Consistent func(bound []byte, symbol string, query Value) bool
 field HostGistOpclass.LeafKey func(body []byte) []byte
 field HostGistOpclass.Name string
@@ -443,11 +445,14 @@ func NewHostLaneAggregate(string, []string, string, string, HostAggregateLaneSte
 func NewHostLaneFunction(string, []string, string, HostLaneKernel) *HostFunction
 func NewHostOperator(string, string, string, string) *HostOperator
 func NewHostPrefixOperator(string, string, string) *HostOperator
+func NewHostSetFunction(string, []string, string, HostSetKernel) *HostFunction
+func NewHostTableFunction(string, []string, []HostColumn, HostSetKernel) *HostFunction
 func NewHostType(string, string, HostTypeInput, HostTypeOutput) *HostType
 func NewKernel(string, []KernelSlot, KernelSlot, HostKernel) *Kernel
 func NewLaneKernel(string, []KernelSlot, KernelSlot, HostLaneKernel) *Kernel
 func NewManualClock(int64) *ManualClock
 func NewSeededRandom(uint64) *SeededRandom
+func NewSetKernel(string, []KernelSlot, KernelSlot, HostSetKernel) *Kernel
 func NullValue() Value
 func OSRandomSource() RandomSource
 func Open(string, OpenOptions) (*Database, error)
@@ -466,6 +471,8 @@ func TimestamptzValue(int64) Value
 func UUIDValue([]byte) Value
 func WallClock() ClockSource
 imethod ClockSource.NowMicros() int64
+imethod HostRows.Close()
+imethod HostRows.Next(*HostContext) ([]Value, bool, error)
 imethod Queryer.Exec(context.Context, string, ...any) (Result, error)
 imethod Queryer.ExecPrepared(context.Context, *PreparedStatement, ...any) (Result, error)
 imethod Queryer.Query(context.Context, string, ...any) (*Rows, error)
@@ -559,6 +566,7 @@ method (*HostFunction) WithKeepsInputs(bool) *HostFunction
 method (*HostFunction) WithParamNames(...string) *HostFunction
 method (*HostFunction) WithPrepare(HostPrepare) *HostFunction
 method (*HostFunction) WithPreservesEquality(bool) *HostFunction
+method (*HostFunction) WithRows(int64) *HostFunction
 method (*HostFunction) WithSemanticVersion(uint32) *HostFunction
 method (*HostFunction) WithSizeCost(int64) *HostFunction
 method (*HostFunction) WithStrict(bool) *HostFunction
@@ -583,6 +591,7 @@ method (*Kernel) WithCost(int64) *Kernel
 method (*Kernel) WithKeepsInputs(bool) *Kernel
 method (*Kernel) WithPrepare(HostPrepare) *Kernel
 method (*Kernel) WithPreservesEquality(bool) *Kernel
+method (*Kernel) WithRows(int64) *Kernel
 method (*Kernel) WithSizeCost(int64) *Kernel
 method (*Kernel) WithStrict(bool) *Kernel
 method (*Kernel) WithTraps(bool) *Kernel
@@ -695,6 +704,8 @@ method (Decimal) Cmp(Decimal) int
 method (Decimal) IsZero() bool
 method (Decimal) String() string
 method (HostClass) String() string
+method (HostRowsFunc) Close()
+method (HostRowsFunc) Next(*HostContext) ([]Value, bool, error)
 method (IntegrityReport) OK() bool
 method (Null[T]) JedValue() (Value, error)
 method (PrivilegeSet) Contains(Privilege) bool
@@ -755,6 +766,7 @@ type HostBoolInput func(string) (bool, error)
 type HostBoolOutput func(bool) string
 type HostClass struct
 type HostClassRule func(int32) HostClass
+type HostColumn struct
 type HostContext struct
 type HostFunction struct
 type HostGistOpclass struct
@@ -767,6 +779,9 @@ type HostKernel func(*HostContext, []Value) (Value, error)
 type HostLaneKernel func(*HostContext, []Lane, *LaneOut) error
 type HostOperator struct
 type HostPrepare func(*HostContext) (any, error)
+type HostRows interface
+type HostRowsFunc func(*HostContext) ([]Value, bool, error)
+type HostSetKernel func(*HostContext, []Value) (HostRows, error)
 type HostType struct
 type HostTypeInput func(string) ([]byte, error)
 type HostTypeKey func([]byte) []byte

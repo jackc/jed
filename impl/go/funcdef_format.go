@@ -1,8 +1,8 @@
 package jed
 
-// The function entry (spec/fileformat/format.md *Function entry*, format v76): a function definition
-// (funcdef.go) is a catalog tree entry of group 11, keyed by name(identity) — its name and its
-// argument types' stored spellings, comma-separated — whose body holds the definition.
+// The function entry (spec/fileformat/format.md *Function entry*, format v76, v79): a function
+// definition (funcdef.go) is a catalog tree entry of group 11, keyed by name(identity) — its name and
+// its argument types' stored spellings, comma-separated — whose body holds the definition.
 
 // catGroupFunction is the group of the function entries (format v76).
 const catGroupFunction byte = 11
@@ -14,8 +14,16 @@ const (
 	funcParamHasDefault = 1 << 2
 )
 
+// The returns byte of a function entry (v79): what the result field names.
+const (
+	funcReturnsValue = 0 // RETURNS type
+	funcReturnsSetOf = 1 // RETURNS SETOF type (the result field may be "record")
+	funcReturnsTable = 2 // RETURNS TABLE (…): the result field is empty, the columns follow
+)
+
 // funcEntryBody is a function entry's body: the name, the parameter count, each parameter (a flags
 // byte, its name when named, its type, its DEFAULT text when it has one), the result type, the
+// returns byte (v79) and, for RETURNS TABLE, the column count and each column's name and type, the
 // kernel's name and the kernel's version.
 func funcEntryBody(d *funcDef) []byte {
 	out := appendString(nil, d.Name)
@@ -41,6 +49,19 @@ func funcEntryBody(d *funcDef) []byte {
 		}
 	}
 	out = appendString(out, d.Result)
+	switch {
+	case d.Columns != nil:
+		out = append(out, funcReturnsTable)
+		out = appendU16(out, uint16(len(d.Columns)))
+		for _, c := range d.Columns {
+			out = appendString(out, c.Name)
+			out = appendString(out, c.Type)
+		}
+	case d.Set:
+		out = append(out, funcReturnsSetOf)
+	default:
+		out = append(out, funcReturnsValue)
+	}
 	out = appendString(out, d.Kernel)
 	return appendU32(out, d.Version)
 }
@@ -96,6 +117,48 @@ func decodeFuncEntry(key string, body []byte) (*funcDef, error) {
 	}
 	if d.Result, err = readString(body, &pos); err != nil {
 		return nil, err
+	}
+	returns, err := readU8(body, &pos)
+	if err != nil {
+		return nil, err
+	}
+	switch returns {
+	case funcReturnsValue:
+		if d.Result == "" {
+			return bad("a function entry has no result type")
+		}
+	case funcReturnsSetOf:
+		if d.Result == "" {
+			return bad("a function entry has no result type")
+		}
+		d.Set = true
+	case funcReturnsTable:
+		if d.Result != "" {
+			return bad("a RETURNS TABLE function entry names a result type")
+		}
+		nc, err := readU16(body, &pos)
+		if err != nil {
+			return nil, err
+		}
+		if nc == 0 {
+			return bad("a RETURNS TABLE function entry has no column")
+		}
+		d.Set, d.Columns = true, []funcParam{}
+		for range int(nc) {
+			var c funcParam
+			if c.Name, err = readString(body, &pos); err != nil {
+				return nil, err
+			}
+			if c.Type, err = readString(body, &pos); err != nil {
+				return nil, err
+			}
+			if c.Name == "" {
+				return bad("a RETURNS TABLE column's name is empty")
+			}
+			d.Columns = append(d.Columns, c)
+		}
+	default:
+		return bad("a function entry's returns byte is unknown")
 	}
 	if d.Kernel, err = readString(body, &pos); err != nil {
 		return nil, err

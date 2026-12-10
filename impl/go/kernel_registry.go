@@ -108,6 +108,11 @@ type Kernel struct {
 	batchKernel       HostBatchKernel
 	laneKernel        HostLaneKernel
 	prepare           HostPrepare
+	// setKernel is a set-returning kernel's row producer (NewSetKernel), rows its row estimate
+	// (WithRows; rowsDeclared when set).
+	setKernel    HostSetKernel
+	rows         int64
+	rowsDeclared bool
 }
 
 // NewKernel returns a kernel named name — component-qualified, "myapp.status_label" — whose contract
@@ -129,6 +134,20 @@ func NewBatchKernel(name string, args []KernelSlot, result KernelSlot, fn HostBa
 func NewLaneKernel(name string, args []KernelSlot, result KernelSlot, fn HostLaneKernel) *Kernel {
 	return &Kernel{name: name, args: append([]KernelSlot{}, args...), result: result, volatility: VolatilityVolatile, strict: true, traps: true, cost: 1, laneKernel: fn}
 }
+
+// NewSetKernel is like [NewKernel] for a set-returning kernel, as [NewHostSetFunction] is for a host
+// function: fn starts each call's row stream ([HostSetKernel]). Its result is what a definition naming
+// it returns a set of — KernelType(t) for RETURNS SETOF t, KernelComposite(fields…) for RETURNS
+// TABLE(…) with exactly those column names and types, or KernelType("record") for RETURNS SETOF
+// record. Its cost is charged per row, and its row estimate (ROWS) starts at 1000 ([Kernel.WithRows]).
+func NewSetKernel(name string, args []KernelSlot, result KernelSlot, fn HostSetKernel) *Kernel {
+	return &Kernel{name: name, args: append([]KernelSlot{}, args...), result: result, volatility: VolatilityVolatile, strict: true, traps: true, cost: 1, setKernel: fn, rows: defaultSRFRows}
+}
+
+// WithRows sets a set-returning kernel's row estimate, PostgreSQL's ROWS (default 1000), and returns
+// k: a definition naming the kernel takes it, and may restate it. It must be positive, and only a set
+// kernel declares it (SQLSTATE 22023 at registration).
+func (k *Kernel) WithRows(n int64) *Kernel { k.rows, k.rowsDeclared = n, true; return k }
 
 // WithVolatility sets the kernel's volatility (default VolatilityVolatile) and returns k.
 func (k *Kernel) WithVolatility(v Volatility) *Kernel { k.volatility = v; return k }
@@ -205,6 +224,11 @@ type kernelEntry struct {
 	batchKernel       HostBatchKernel
 	laneKernel        HostLaneKernel
 	prepare           HostPrepare
+	// setKernel, rows and setRecord are a set-returning kernel's (NewSetKernel): its row producer,
+	// its row estimate, and whether it returns SETOF record (result is then unset).
+	setKernel HostSetKernel
+	rows      int64
+	setRecord bool
 }
 
 // kernelComponent splits a kernel name into its component and local name: "myapp.status_label" is
@@ -237,8 +261,14 @@ func (b *EnvironmentBuilder) RegisterKernel(k *Kernel) error {
 	if k.cost < 0 || k.perByte < 0 {
 		return fail("cost must be non-negative")
 	}
-	if k.kernel == nil && k.batchKernel == nil && k.laneKernel == nil {
+	if k.kernel == nil && k.batchKernel == nil && k.laneKernel == nil && k.setKernel == nil {
 		return fail("no kernel")
+	}
+	if k.setKernel == nil && k.rowsDeclared {
+		return fail("ROWS is not applicable when kernel does not return a set")
+	}
+	if k.setKernel != nil && k.rows < 1 {
+		return fail("ROWS must be positive")
 	}
 	for _, e := range b.kernels {
 		if e.name == k.name {
@@ -249,6 +279,7 @@ func (b *EnvironmentBuilder) RegisterKernel(k *Kernel) error {
 		name: k.name, component: k.name[:i], version: k.version, volatility: k.volatility, strict: k.strict,
 		traps: k.traps, preservesEquality: k.preservesEquality, keepsInputs: k.keepsInputs, cost: k.cost, perByte: k.perByte,
 		kernel: k.kernel, batchKernel: k.batchKernel, laneKernel: k.laneKernel, prepare: k.prepare,
+		setKernel: k.setKernel, rows: k.rows,
 	}
 	e.args = make([]kernelContractSlot, len(k.args))
 	var slots []hostSlot
@@ -261,6 +292,15 @@ func (b *EnvironmentBuilder) RegisterKernel(k *Kernel) error {
 		if cs.kind == kernelSlotType {
 			slots = append(slots, cs.slot)
 		}
+	}
+	if k.setKernel != nil && k.result.kind == kernelSlotType && k.result.spelling == "record" {
+		// SETOF record: a call's column-definition list gives the row (host_srf.go).
+		e.setRecord = true
+		b.kernels = append(b.kernels, e)
+		return nil
+	}
+	if k.setKernel == nil && k.result.kind == kernelSlotType && k.result.spelling == "record" {
+		return newError(InvalidFunctionDefinition, "kernel "+k.name+": only a set-returning kernel returns record")
 	}
 	res, err := b.resolveKernelSlot(k.name, k.result)
 	if err != nil {

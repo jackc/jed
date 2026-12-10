@@ -236,6 +236,14 @@ type HostFunction struct {
 	variadic   bool
 	// prepare is the prepare hook (WithPrepare), or nil.
 	prepare HostPrepare
+	// setKernel is a set-returning function's row-producer kernel (NewHostSetFunction,
+	// NewHostTableFunction; host_srf.go), nil for a scalar function. setColumns are a TABLE
+	// function's declared columns (nil for SETOF t); rows is the declared row estimate (WithRows,
+	// rowsDeclared when set).
+	setKernel    HostSetKernel
+	setColumns   []HostColumn
+	rows         int64
+	rowsDeclared bool
 }
 
 // NewHostFunction returns a host function named name that takes arguments of argTypes, returns
@@ -524,6 +532,9 @@ type hostFuncEntry struct {
 	// unavailable says why a definition's kernel cannot run (not registered, another version): its
 	// kernel then fails every call with XX002 (builtin-registration.md D12 item 3).
 	unavailable string
+	// set is a set-returning function's row producer and declared output (host_srf.go), nil for a
+	// scalar function: a set function is called only as a FROM-clause row source, never as a value.
+	set *hostSetInfo
 }
 
 // batchable reports whether the executor may prefetch this function's results in a batch ahead of the
@@ -1191,6 +1202,7 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 			f.varElem = remapSlot(f.varElem, sig)
 		}
 		f.rebindDefaults()
+		f.set = remapSetInfo(f.set, sig)
 		f.static = f.staticCallInfo()
 		r.functions[i] = f
 	}
@@ -1251,7 +1263,7 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 	// The signature: concrete scalar types, or a generic one (host_signature.go) with family,
 	// polymorphic or container slots or a result rule.
 	var sigEntry hostFuncEntry
-	if err := b.resolveGenericSignature(f, &sigEntry); err != nil {
+	if err := b.resolveGenericSignature(setSignatureFunction(f), &sigEntry); err != nil {
 		return hostFuncEntry{}, err
 	}
 	argTypes, result := sigEntry.argTypes, sigEntry.result
@@ -1296,6 +1308,10 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 	if err := resolveCallNotation(f, &entry); err != nil {
 		return hostFuncEntry{}, err
 	}
+	// A set-returning function's output (host_srf.go).
+	if err := b.resolveHostSet(f, &entry); err != nil {
+		return hostFuncEntry{}, err
+	}
 	return entry, nil
 }
 
@@ -1306,7 +1322,21 @@ func (r *hostRegistry) hasFunction(name string) bool {
 		return false
 	}
 	for i := range r.functions {
-		if r.functions[i].name == name {
+		if r.functions[i].name == name && r.functions[i].set == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// hasSetFunction reports whether a registered set-returning host function has this name (a
+// FROM-clause row source, host_srf.go). nil-safe.
+func (r *hostRegistry) hasSetFunction(name string) bool {
+	if r == nil {
+		return false
+	}
+	for i := range r.functions {
+		if r.functions[i].name == name && r.functions[i].set != nil {
 			return true
 		}
 	}
@@ -1320,7 +1350,7 @@ func (r *hostRegistry) resolveHost(name string, argTypes []hostSigType) (int, bo
 		return 0, false
 	}
 	for i := range r.functions {
-		if r.functions[i].name == name && sameSig(r.functions[i].argTypes, argTypes) {
+		if r.functions[i].name == name && r.functions[i].set == nil && sameSig(r.functions[i].argTypes, argTypes) {
 			return i, true
 		}
 	}
@@ -1336,7 +1366,7 @@ func (r *hostRegistry) takesCall(name string, n int) bool {
 		return false
 	}
 	for i := range r.functions {
-		if r.functions[i].name == name && r.functions[i].takesArgCount(n) {
+		if r.functions[i].name == name && r.functions[i].set == nil && r.functions[i].takesArgCount(n) {
 			return true
 		}
 	}
@@ -1351,7 +1381,7 @@ func (r *hostRegistry) functionResultCollatable(name string, arity int) bool {
 		return false
 	}
 	for i := range r.functions {
-		if f := &r.functions[i]; f.name == name && f.takesArgCount(arity) && f.resultMayCollate() {
+		if f := &r.functions[i]; f.name == name && f.set == nil && f.takesArgCount(arity) && f.resultMayCollate() {
 			return true
 		}
 	}
