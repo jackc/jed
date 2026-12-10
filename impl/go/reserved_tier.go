@@ -43,6 +43,11 @@ type reservedTier struct {
 	setReturningNamed map[string][]*setReturningDesc
 	// names holds each registered name's per-name facts.
 	names map[string]reservedName
+	// scalarHooks and setHooks hold the resolver hook each name is registered with, for a call in an
+	// expression and in FROM (builtin-registration.md §7 step 6b, registerResolverHooks).
+	// Each maps a name to its hook.
+	scalarHooks map[string]resolverHookID
+	setHooks    map[string]resolverHookID
 }
 
 // reservedName is what the reserved tier registers under one name.
@@ -128,6 +133,7 @@ func groupRows[T any](rows []*T, key func(*T) (string, bool)) map[string][]*T {
 var builtinTier = sync.OnceValue(func() *reservedTier {
 	t := &reservedTier{names: map[string]reservedName{}}
 	registerCatalogRows(t)
+	registerResolverHooks(t)
 	t.index()
 	return t
 })

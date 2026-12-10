@@ -14,7 +14,9 @@
 > (2026-12-09); retiring the non-role `scalarType` members (§3.6 item 5) moves after step 6 (§7);
 > step 6a (the catalog rows as the registry's reserved tier, no format change) is built
 > (2026-12-09), with D1's host-component order decided as an extension-level identity (§8 item
-> 10) and built (2026-12-10).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> 10) and built (2026-12-10); step 6b (every dedicated resolver's names registered with a
+> provisional resolver hook, no format change) is built in Go (2026-12-10; Rust and TypeScript
+> following), the hooks retiring in 6c (§8 item 11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -287,7 +289,11 @@ so.
    each retires when the signature language covers it, so a host that names one accepts that it may
    go away. A callback resolver hook is not offered: it would let a host replace typing rules
    per call, which the declared signature is there to prevent. It exists so step 6 (§7) can move
-   every name into the registry before the signature language is complete. M.
+   every name into the registry before the signature language is complete. M. *Built (step 6b, Go):*
+   kernels.toml's `[[resolver_hook]]` table, 28 hooks over every name a dedicated resolver types
+   (§7 step 6b's inventory). A host does not yet name one: each hook binds jed's own evaluation
+   node, so a host registration naming it would only alias the built-in, and nothing has needed
+   that; it waits for a use.
 
 ### 3.2 Kernels
 
@@ -1342,6 +1348,11 @@ preloaded tier (item 4).
    evaluation arm is the engine code its name and slots select, which no public registration can
    name until kernels.toml names every row's arm (6c). The row is still a registration that every
    reader reaches through the registry. Only its registration call and its kernel binding differ.
+5. **Names registered with a resolver hook** (step 6b, each until it retires). A name the
+   signature language does not yet state for a catalog row (§7 step 6b's inventory) is registered
+   with a provisional resolver hook (§3.1 item 7), an engine kernel that types the call itself. The
+   registry owns the call; the hook's typing rules are the dedicated resolver's, which no host
+   registration can name or reproduce until the signature language covers it (§8 item 11).
 
 ## 6. Determinism, cost and safety
 
@@ -1483,6 +1494,71 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      as plain signatures. The two differences step 3c left to this step (a bad constant regular
      expression raises at resolve, a bare literal in an `"any"` slot) are settled per name as each
      moves.
+     *Built in Go 2026-12-10 (Rust and TypeScript following); no format change.* kernels.toml gains
+     a `[[resolver_hook]]` table of 28 hooks — 20 for a call in an expression, 8 for a
+     set-returning call in `FROM` — each naming the reserved component's function names it is
+     registered with (the range-constructor hook serves every range type's name and alias, read from
+     ranges.toml) and what retires it. Codegen emits the rows (`resolverHookRows`); building the
+     reserved tier registers each name to its hook, and resolution asks the statement's registry for
+     the call's hook in place of the dedicated resolvers' name chain (`resolveFuncCallByName`) and
+     name switch (`resolveSRF`). The binding of a hook name to the resolver it runs is hand-written,
+     as a kernel's binding is, and checked at start-up in both directions. verify.rb check 27 holds
+     the table: every VARIADIC or polymorphic catalog row, every `[[set_returning]]` row and every
+     `hand_resolved_functions` name has a hook, except the names below. A hook keeps its resolver's
+     prologue (named notation `42883`, `*` `42601`, a column-definition list `42601`) and may decline
+     an arity it does not take (`div`, `gcd`, `lcm`, `mod`, `width_bucket`), which leaves the call to
+     the generic catalog path as before; the hand-routed host-argument retry (§3.8 item 1) is
+     unchanged. A hook runs by a switch on its id, a direct call, so its arguments escape no further
+     than before. No corpus result, cost, `EXPLAIN`, estimate or error moved. Planning a statement of
+     34 hooked calls, planning seven hooked set-returning functions and executing hooked calls over
+     2000 rows each changed by under 1.5% with identical allocations (Go micro-benchmarks
+     `BenchmarkPlanResolverHookCalls`, `BenchmarkPlanResolverHookSRF`,
+     `BenchmarkExecResolverHookCalls`, base and after alternating).
+
+     **Not hooked.** The grammar forms `merge_action()` and `GROUPING(…)` (§3.1 item 6, §5 item 2);
+     `generate_subscripts` and `string_to_table`, names reserved for set-returning functions no core
+     resolves yet (functions.md §10); and the aggregates the aggregate resolver types by name — the
+     ordered-set `mode`, `percentile_cont`, `percentile_disc`, the hypothetical-set `rank`,
+     `dense_rank`, `percent_rank`, `cume_dist` and the object aggregates `json[b]_object_agg[_unique]`
+     — whose kind the registry already answers (D10) and whose typing step 4's host aggregates state
+     (§3.4 items 3 and 4), so they move with the aggregate rows in 6c. The operator resolvers (`||`,
+     the JSON, range, regex and containment operators) type catalog operator rows, not names.
+
+     **Inventory.** Each hook's class: **A**, the signature language of steps 3a–3c states its
+     names' function as a host registration; **B**, it needs a capability that language lacks.
+     - **A:** `resolve_variadic_any`'s `concat`, `concat_ws`, `format`, `num_nulls`, `num_nonnulls`
+       (`VARIADIC "any"`, typed kernels); `resolve_make_datetime`'s `make_date`, `make_time`,
+       `make_timestamp` (named parameters); `resolve_lower_upper`; `resolve_jsonb_set`;
+       `resolve_json_object`; `resolve_jsonpath` (named parameters, constant defaults, a jsonpath
+       literal adapting as a value); `resolve_enum_support` (`anyenum`, typed kernels);
+       `resolve_array_text`; `resolve_array`; `resolve_range`; `resolve_range_constructor`;
+       `resolve_regexp` (prepare hooks); `resolve_div`, `resolve_gcd_lcm`, `resolve_width_bucket`,
+       `resolve_mod` (family and fixed slots, a `promoted` result); and in `FROM`
+       `resolve_regexp_set`, `resolve_json_each`, `resolve_json_elements` and `resolve_jsonpath_set`
+       (§3.4 item 1's set functions with 3b's and 3c's features).
+     - **B, argument-sensitive volatility and dependency classes (§3.3 item 9):** the json builders
+       of `resolve_variadic_any` and `resolve_json_image`'s `to_json`, `to_jsonb`, `array_to_json`,
+       `row_to_json` (not immutable over a `timestamptz`, index-dependencies.md); `make_timestamptz`;
+       `resolve_timezone` and `resolve_date_trunc` (an index records the zone argument); and
+       `generate_series`'s `timestamptz` forms. `json_scalar` is also the `JSON_SCALAR(expr)` grammar
+       form.
+     - **B, a default on a family slot** (step 3b refuses one, `0A000`): `resolve_make_interval`.
+       PostgreSQL types its parameters `int4` and the built-in row the integer family; exact `i32`
+       slots would turn an `i64` argument into `42883`.
+     - **B, a set function's cardinality computed from its constant arguments** (a declared `ROWS`
+       is a constant): `resolve_generate_series`.
+     - **B, a set function returning a composite's fields** (`SETOF anyelement` over a composite is
+       `0A000` for a host, §3.4 item 1) **or typed by its column-definition list:**
+       `resolve_json_populate`, `resolve_unnest`, `resolve_json_to_record`.
+
+     **No hook retired — stopped for a decision (§8 item 11).** Steps 3a–3c state the class A
+     functions as *host* registrations, which the host signature matcher resolves (call forms,
+     generic binding, `VARIADIC "any"`, typed kernels, prepare hooks). A catalog row is not one: it
+     is registered by §5 item 4's internal call and resolved by the catalog path, which matches
+     family slots exactly and then runs the coercion pass, and knows none of those features — the
+     dedicated resolvers exist for exactly them. Retiring a class A hook therefore needs the catalog
+     rows resolved by the signature matcher, which the design places in 6c (rows registered through
+     `RegisterFunction` naming kernels) and 6b's text assumes earlier.
    - **6c, rows name kernels; types by entry.** kernels.toml grows to name each catalog row's arm,
      and `registerBuiltins` registers the rows through `RegisterFunction`, `RegisterOperator` and
      `RegisterAggregate` naming those kernels, which retires 6a's bootstrap exception. A row's
@@ -1580,3 +1656,28 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     test extensions each register under one component, so `dflt(1)` and `rung(a, a)` stay `42725`.
     Introspection shows no component: `jed_functions` and its kin list only a database's
     definitions, never the environment's preloaded registrations (introspection.md §5.6).
+11. **How a class A resolver hook retires** (found building step 6b, open). Step 6b registered every
+    dedicated resolver's names with a provisional hook (§7 step 6b) and found that none can retire
+    yet, though steps 3a–3c state about two thirds of their functions: those steps built the
+    signature language for *host* registrations, resolved by the host signature matcher, while a
+    catalog row is registered by §5 item 4's internal call and resolved by the catalog path (family
+    slots matched exactly, then the coercion pass), which has no polymorphic binding, call forms,
+    `VARIADIC "any"`, typed kernels or prepare hooks. Options:
+    - (a) **Resolve the catalog rows by the signature matcher now.** The reserved tier builds a
+      signature entry from each converted row (`arg_families` as 3a's slots, `arg_names`,
+      `arg_defaults` and `variadic` as 3b's, its result rule) and the host matcher resolves it in
+      the reserved tier with the host registrations; the chosen entry binds the row's evaluation
+      node through an internal per-row binder (§5 item 4's exception, extended). Each hook then
+      retires name by name, provided the matcher reproduces every error, unknown-argument outcome
+      and implicit-cast node its resolver gives, or the corpus moves. The binders are temporary:
+      6c replaces them with named kernels.
+    - (b) **Retire the class A hooks in 6c.** When the rows register through `RegisterFunction`
+      naming kernels, they resolve by the host matcher anyway, so each name moves once, with its
+      kernel, and 6b ends with the registry owning every call (as built).
+    - (c) **Register each name as a host-style function with a callback kernel** — not
+      recommended: every such call would pay the callback path per row, which D3 keeps built-ins
+      off.
+
+    Recommended: (b), since (a)'s binders and its parity work are what 6c does with kernels, and the
+    class B hooks need §3.3 item 9 or the set-function capabilities first in either case. The
+    maintainer decides; 6b stops here.

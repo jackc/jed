@@ -472,7 +472,11 @@ generic path. They type an unknown argument as PostgreSQL does:
   `text[]`.
 
 The other dedicated resolvers (`make_interval`/`make_timestamp`/`make_date`, the regex, JSON-image,
-and VARIADIC functions, aggregates) keep their own argument typing.
+and VARIADIC functions, aggregates) keep their own argument typing. Each name a dedicated resolver
+types is registered with a provisional **resolver hook** (kernels.toml `[[resolver_hook]]`,
+[builtin-registration.md §7](builtin-registration.md) step 6b; Go, with Rust and TypeScript
+following), which the registry returns for the name; the hook runs the resolver, so the typing rules
+above are unchanged.
 
 **A parameter an earlier occurrence typed.** A `$N` is unknown-typed only until an occurrence fixes
 its type. Resolution meets a statement's occurrences in a fixed order (below). Once one has typed
@@ -535,8 +539,10 @@ fixed output `column` name with its `column_source`, and `null = "empty_on_null"
 `set_of_promoted` ("a row set of one column at the promoted integer type of the args" —
 `generate_series`) and `set_of_element` ("a row set of one column at the element type bound from
 the `anyarray` argument" — `unnest`, the polymorphic SRF, [array-functions.md §9](array-functions.md)).
-Like the aggregate dispatch, the resolve path is hand-written per core (dispatched by name —
-`generate_series` and `unnest` branches); the catalog row is the shared registry data
+Like the aggregate dispatch, the resolve path is hand-written per core (dispatched by the resolver
+hook the name is registered with — `resolve_generate_series`, `resolve_unnest`; kernels.toml
+`[[resolver_hook]]`, [builtin-registration.md §7](builtin-registration.md) step 6b, in Go; by name
+in Rust and TypeScript until they take that step); the catalog row is the shared registry data
 (CLAUDE.md §5). The set-returning functions resolved by hand with no row of their own
 (`json[b]_to_recordset`, `json[b]_populate_recordset`, `jsonb_path_query_tz`, …) are listed in
 catalog.toml's `hand_resolved_set_returning`; with the `[[set_returning]]` names they are every

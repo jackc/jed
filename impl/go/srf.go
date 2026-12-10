@@ -75,90 +75,13 @@ func (db *engine) resolveSRFAsWritten(name string, args []*exprNode, argNames []
 	// PostgreSQL's p_lateral_active set, so a hint never suggests LATERAL from here (error-fields.md
 	// §11.8).
 	argScope := &scope{rels: nil, parent: parent, catalog: db, allowSubquery: true, ctes: ctes, hints: scopeHints{lateralActive: true}}
-	lname := name
-	// Named notation (`name => value`) is accepted only by jsonb_path_query[_tz], whose parameters
-	// PostgreSQL names; it is the only table function here with optional arguments.
-	pathQuery := lname == "jsonb_path_query" || lname == "jsonb_path_query_tz"
-	if !pathQuery {
-		if err := rejectNamed(name, argNames); err != nil {
-			return nil, nil, err
-		}
+	// A name a resolver hook is registered with (builtin-registration.md §7 step 6b) is typed by the
+	// hook; the registry answers which hook owns the call.
+	if hook := db.hostRegistry().reservedTier().setHook(name); hook != hookNone {
+		return runSetHook(hook, db, name, args, argNames, alias, columnDefs, argScope, ptypes)
 	}
-	// Record-returning functions (R1, json-table.md §2): json[b]_to_record → one record row,
-	// json[b]_to_recordset → setof record. They take their column shape from the C0 col-def list
-	// `AS t(col type, …)`. Dispatched first, before the col-def-list guard below.
-	switch lname {
-	case "json_to_record", "jsonb_to_record", "json_to_recordset", "jsonb_to_recordset":
-		jsonb := strings.HasPrefix(lname, "jsonb")
-		set := strings.HasSuffix(lname, "set")
-		return db.resolveJSONRecord(lname, jsonb, set, args, alias, columnDefs, argScope, ptypes)
-	// json[b]_populate_record(set) (R2, json-table.md §2): like json[b]_to_record(set) but the
-	// column shape comes from the COMPOSITE TYPE of the (typically NULL) first argument.
-	case "json_populate_record", "jsonb_populate_record", "json_populate_recordset", "jsonb_populate_recordset":
-		jsonb := strings.HasPrefix(lname, "jsonb")
-		set := strings.HasSuffix(lname, "set")
-		return db.resolveJSONPopulate(lname, jsonb, set, args, alias, argScope, ptypes)
-	}
-	// unnest takes a column-definition list exactly when its array's element is an anonymous record
-	// (composite.md §13), so it resolves its argument before applying the guard below.
-	if name == "unnest" {
-		return db.resolveUnnest(args, alias, columnDefs, argScope, ptypes)
-	}
-	// A column-definition list is valid ONLY on a record-returning function (PG).
-	if columnDefs != nil {
-		return nil, nil, newError(SyntaxError,
-			"a column definition list is only allowed for a record-returning function, not "+name)
-	}
-	switch {
-	case name == "generate_series":
-		return db.resolveGenerateSeries(args, alias, argScope, ptypes)
-	case name == "regexp_matches", name == "regexp_split_to_table":
-		return db.resolveRegexSRF(name, args, alias, argScope, ptypes)
-	}
-	// json/jsonb two-column SRFs (B3, json-sql-functions.md §3): json[b]_each → (key text, value
-	// json[b]), json[b]_each_text → (key text, value text). The json variants return each member's
-	// verbatim sub-text (json.md §4). Built on the C0 multi-column synthetic table.
-	switch lname {
-	case "jsonb_each":
-		return db.resolveJSONEach(lname, srfJsonbEach, scalarT(scalarJsonb), true, args, alias, argScope, ptypes)
-	case "jsonb_each_text":
-		return db.resolveJSONEach(lname, srfJsonbEachText, scalarT(scalarText), true, args, alias, argScope, ptypes)
-	case "json_each":
-		return db.resolveJSONEach(lname, srfJsonEach, scalarT(scalarJson), false, args, alias, argScope, ptypes)
-	case "json_each_text":
-		return db.resolveJSONEach(lname, srfJsonEachText, scalarT(scalarText), false, args, alias, argScope, ptypes)
-	}
-	// json/jsonb single-column SRFs (B2, json-sql-functions.md §3). The json `array_elements`
-	// variants return each element's verbatim sub-text (json.md §4).
-	switch lname {
-	case "jsonb_array_elements":
-		return db.resolveJSONSrf(lname, srfJsonbArrayElements, scalarT(scalarJsonb), true, args, alias, argScope, ptypes)
-	case "jsonb_array_elements_text":
-		return db.resolveJSONSrf(lname, srfJsonbArrayElementsText, scalarT(scalarText), true, args, alias, argScope, ptypes)
-	case "jsonb_object_keys":
-		return db.resolveJSONSrf(lname, srfJsonbObjectKeys, scalarT(scalarText), true, args, alias, argScope, ptypes)
-	case "json_object_keys":
-		return db.resolveJSONSrf(lname, srfJsonObjectKeys, scalarT(scalarText), false, args, alias, argScope, ptypes)
-	case "json_array_elements":
-		return db.resolveJSONSrf(lname, srfJsonArrayElements, scalarT(scalarJson), false, args, alias, argScope, ptypes)
-	case "json_array_elements_text":
-		return db.resolveJSONSrf(lname, srfJsonArrayElementsText, scalarT(scalarText), false, args, alias, argScope, ptypes)
-	}
-	// jsonb_path_query(target jsonb, path jsonpath [, vars jsonb [, silent boolean]]) (P2, jsonpath.md
-	// §5.2): one `jsonb` row per item of the path's evaluation sequence over the context document. A
-	// bare string literal adapts (the ctx to jsonb, the path to a compiled jsonpath). STRICT in the
-	// args; a NULL argument → zero rows at exec. jsonb_path_query_tz is PostgreSQL's STABLE twin
-	// (jsonpath.md §5.1); it reads no time zone, since jed has no datetime items (§3.1).
-	if pathQuery {
-		forbidden := &aggCtx{}
-		rargs, err := resolveJsonpathArgs(argScope, lname, args, argNames, forbidden, ptypes)
-		if err != nil {
-			return nil, nil, err
-		}
-		if lname == "jsonb_path_query_tz" {
-			ptypes.nonimmutable = true
-		}
-		return db.srfTable(lname, alias, scalarT(scalarJsonb)), &srfPlan{kind: srfJsonbPathQuery, args: rargs}, nil
+	if err := noNamedNoColumnDefinitions(name, argNames, columnDefs); err != nil {
+		return nil, nil, err
 	}
 	return nil, nil, newError(UndefinedFunction, "function does not exist: "+name).hinted(hintFunctionNoMatch)
 }

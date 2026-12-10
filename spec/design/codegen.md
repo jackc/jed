@@ -151,7 +151,14 @@ eval *logic* they dispatch to stays hand-written (§2).
   [builtin-registration.md §3.6](builtin-registration.md) item 1): each codec's name, its type, that
   type's class and `bytes(n)` width (derived from `scalars.toml`), its typmod packing, session input
   and host flag; verify.rb check 26 holds one codec per type, and binding a codec to its input and
-  output is hand-written per core.
+  output is hand-written per core. They also carry the provisional **resolver hooks**
+  (`[[resolver_hook]]`, `resolverHookRows`; [builtin-registration.md §7](builtin-registration.md)
+  step 6b): each hook's name, call position (an expression or `FROM`), the reserved component's
+  function names registered with it and whether it serves the range constructors. verify.rb check
+  27 holds that every name the generic catalog path cannot resolve has one; the reserved tier
+  registers the names from the rows, and binding a hook name to the resolver it runs is hand-written
+  per core, checked at start-up. Go only so far; the Rust and TypeScript generators emit the table
+  when those cores take step 6b.
 - **Scalar types — remaining.** Extend the generator to the scalar set, replacing its hand-mirror
   (§1 option 2). Harder than errors: `scalars.toml` is ragged (integer-only / decimal-only /
   text-only fields) and `ScalarType`'s variant identity is threaded through the codec/comparator,

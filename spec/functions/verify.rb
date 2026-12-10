@@ -99,6 +99,16 @@
 #      none | length | decimal | precision | interval; host is a boolean and true only on a codec
 #      whose class a host may claim (layout_classes.toml host), with typmod "none" and no session
 #      input.
+#  27. kernels.toml's resolver hooks (builtin-registration.md §3.1 item 7, §7 step 6b): names are
+#      unique among hooks, kernels and codecs and spelled resolve_<…>; call is scalar | from; each
+#      hook's functions are sorted and unique, and no name has two hooks of one call position. A
+#      scalar hook's names are catalog function rows' or hand_resolved_functions names; a FROM
+#      hook's are [[set_returning]] rows' or hand-resolved set-returning names (with the
+#      hand_resolved_functions FROM-only ones). Every name the generic catalog path cannot resolve has
+#      one: every VARIADIC row, every row with a polymorphic slot and every hand_resolved_functions
+#      name that is not an aggregate, a window function, a grammar form (grouping, merge_action) or
+#      reserved with no resolver (generate_subscripts, string_to_table) has a scalar or FROM hook,
+#      and every [[set_returning]] row a FROM hook.
 #
 # Exit 0 = catalog is internally coherent and cross-references resolve; nonzero =
 # the offending problem.
@@ -537,12 +547,15 @@ def main
   # (26) the type codecs
   codecs = check_codecs(scalars, kernels)
 
+  # (27) the resolver hooks
+  hooks = check_resolver_hooks(catalog, operators, set_returning, kernels, codecs)
+
   # (23)–(25) the role types and D9's one algorithm against the tables it derives from
   check_roles(compare, scalars)
   pairs = check_derived_comparison(compare, scalars, casts)
   sets = check_unknown_rule(operators, scalars, coercions)
 
-  puts "OK: #{operators.length} operators, #{aggregates.length} aggregates, #{set_returning.length} set-returning, #{windows.length} window, #{coercions.length} argument coercions, #{kernels.length} engine kernels, #{codecs.length} type codecs, #{pairs} type pairs and #{sets} unknown-argument candidate sets cross-checked — catalog coherent"
+  puts "OK: #{operators.length} operators, #{aggregates.length} aggregates, #{set_returning.length} set-returning, #{windows.length} window, #{coercions.length} argument coercions, #{kernels.length} engine kernels, #{codecs.length} type codecs, #{hooks.length} resolver hooks, #{pairs} type pairs and #{sets} unknown-argument candidate sets cross-checked — catalog coherent"
 end
 
 # The literal sources of the [[arg_coercion]] table and the family each belongs to (its default
@@ -849,6 +862,77 @@ def check_unknown_rule(operators, scalars, coercions)
     end
   end
   seen.length
+end
+
+# (27) the resolver hooks (kernels.toml [[resolver_hook]], builtin-registration.md §3.1 item 7, §7
+# step 6b).
+HOOK_FIELDS = %w[name call functions retires].freeze
+HOOK_OPTIONAL = %w[range_constructors].freeze
+HOOK_CALLS = %w[scalar from].to_set
+# hand_resolved_functions names with no hook: the grammar forms (§3.1 item 6), the names reserved
+# for a set-returning function no core resolves yet (functions.md §10), and the aggregates and
+# window functions, which keep the aggregate and window resolvers.
+HOOKLESS_GRAMMAR = %w[grouping merge_action].to_set
+HOOKLESS_RESERVED = %w[generate_subscripts string_to_table].to_set
+HOOKLESS_AGGREGATES = %w[cume_dist dense_rank mode percent_rank percentile_cont percentile_disc rank].to_set
+
+def check_resolver_hooks(catalog, operators, set_returning, kernels, codecs)
+  hooks = TomlRB.load_file(File.join(FUNC_DIR, "kernels.toml"))["resolver_hook"] || []
+  fail!("kernels.toml: no [[resolver_hook]] entries") if hooks.empty?
+  taken = (kernels.map { |k| k["name"] } + codecs.map { |c| c["name"] }).to_set
+  names = hooks.map { |h| h["name"] }
+  dup = names.tally.select { |_, n| n > 1 }.keys
+  fail!("kernels.toml: duplicate resolver hook name #{dup.join(', ')}") unless dup.empty?
+  hand = catalog["hand_resolved_functions"].to_set
+  hand_sets = catalog["hand_resolved_set_returning"].to_set
+  fn_rows = operators.select { |o| o["kind"] == "function" }
+  fn_names = fn_rows.map { |o| o["name"] }.to_set
+  srf_names = set_returning.map { |s| s["name"] }.to_set
+  hooked = { "scalar" => {}, "from" => {} }
+  hooks.each do |h|
+    id = h["name"] || "(unnamed)"
+    HOOK_FIELDS.each { |f| fail!("resolver hook #{id}: missing field `#{f}`") unless h.key?(f) }
+    extra = h.keys - HOOK_FIELDS - HOOK_OPTIONAL
+    fail!("resolver hook #{id}: unknown field(s) #{extra.join(', ')}") unless extra.empty?
+    fail!("resolver hook #{id}: name must be resolve_<snake_case>") unless id.match?(/\Aresolve(_[a-z0-9]+)+\z/)
+    fail!("resolver hook #{id}: name is a kernel's or codec's too") if taken.include?(id)
+    fail!("resolver hook #{id}: call must be scalar | from") unless HOOK_CALLS.include?(h["call"])
+    fns = h["functions"]
+    fail!("resolver hook #{id}: functions must be a sorted, unique array") unless fns.is_a?(Array) && fns == fns.uniq.sort
+    rc = h.fetch("range_constructors", false)
+    fail!("resolver hook #{id}: range_constructors must be a boolean") unless [true, false].include?(rc)
+    fail!("resolver hook #{id}: range_constructors only on a scalar hook") if rc && h["call"] != "scalar"
+    fail!("resolver hook #{id}: no functions") if fns.empty? && !rc
+    fail!("resolver hook #{id}: retires must be a non-empty string") unless h["retires"].is_a?(String) && !h["retires"].empty?
+    fns.each do |n|
+      known = if h["call"] == "scalar"
+                fn_names.include?(n) || hand.include?(n)
+              else
+                srf_names.include?(n) || hand.include?(n)
+              end
+      fail!("resolver hook #{id}: #{n} is not a built-in function of its call position") unless known
+      other = hooked[h["call"]][n]
+      fail!("resolver hook #{id}: #{n} already has resolver hook #{other}") if other
+      hooked[h["call"]][n] = id
+    end
+  end
+  # Every name the generic catalog path cannot resolve has a hook.
+  fn_rows.each do |o|
+    poly = o["arg_families"].any? { |f| POLYMORPHIC_FAMILIES.include?(f) }
+    next unless o["variadic"] || poly
+    next if hooked["scalar"][o["name"]]
+    fail!("catalog.toml: function #{o['name']} (#{o['variadic'] ? 'VARIADIC' : 'a polymorphic slot'}) has no scalar resolver hook")
+  end
+  srf_names.each do |n|
+    fail!("catalog.toml: set-returning function #{n} has no FROM resolver hook") unless hooked["from"][n]
+  end
+  hand.each do |n|
+    next if HOOKLESS_GRAMMAR.include?(n) || HOOKLESS_RESERVED.include?(n) || HOOKLESS_AGGREGATES.include?(n)
+    next if hooked["scalar"][n] || hooked["from"][n]
+    fail!("catalog.toml: hand-resolved function #{n} has no resolver hook")
+  end
+  (HOOKLESS_RESERVED - hand_sets).each { |n| fail!("verify.rb: #{n} is not a hand-resolved set-returning name") }
+  hooks
 end
 
 # (26) the type codecs (kernels.toml [[codec]], builtin-registration.md §3.6 item 1).

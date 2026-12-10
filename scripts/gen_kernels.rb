@@ -115,6 +115,24 @@ def codecs
   end
 end
 
+# The resolver hooks (kernels.toml [[resolver_hook]], builtin-registration.md §3.1 item 7, §7 step
+# 6b): each hook's name, its call position and the function names registered with it. Go only until
+# the Rust and TypeScript cores take step 6b.
+HOOK_CALLS = %w[scalar from].freeze
+
+def resolver_hooks
+  @resolver_hooks ||= TomlRB.load_file(KERNELS).fetch("resolver_hook", []).map do |h|
+    HOOK_CALLS.include?(h.fetch("call")) or
+      fail!("#{KERNELS}: resolver hook #{h['name']}: unknown call #{h['call'].inspect}")
+    {
+      name: h.fetch("name"),
+      from: h.fetch("call") == "from",
+      functions: h.fetch("functions"),
+      range_constructors: h.fetch("range_constructors", false),
+    }
+  end
+end
+
 HEADER = <<~TXT
   Engine kernels (spec/functions/kernels.toml), CLAUDE.md §5's codegen middle path: each kernel's
   public name, contract (a slot's layout classes and the built-in types it admits) and declared
@@ -138,6 +156,13 @@ def go_codec_rows
   codecs.map do |c|
     "\t{name: \"#{c[:name]}\", builtin: \"#{c[:type]}\", class: layout#{pascal(c[:class])}, param: #{c[:param]}, " \
       "typmod: \"#{c[:typmod]}\", sessionInput: #{c[:session_input]}, host: #{c[:host]}},"
+  end.join("\n")
+end
+
+def go_hook_rows
+  resolver_hooks.map do |h|
+    "\t{name: \"#{h[:name]}\", from: #{h[:from]}, functions: []string{#{str_list(h[:functions])}}, " \
+      "rangeConstructors: #{h[:range_constructors]}},"
   end.join("\n")
 end
 
@@ -218,6 +243,22 @@ def go_file
     // engineCodecRows is every type codec, in kernels.toml order.
     var engineCodecRows = [...]engineCodecRow{
     #{go_codec_rows}
+    }
+
+    // resolverHookRow is one provisional resolver hook (kernels.toml [[resolver_hook]]): its name,
+    // whether it types a set-returning call in FROM (else a call in an expression), the function
+    // names registered with it, and whether it also serves the range constructors (every range
+    // type's name and alias).
+    type resolverHookRow struct {
+    	name              string
+    	from              bool
+    	functions         []string
+    	rangeConstructors bool
+    }
+
+    // resolverHookRows is every resolver hook, in kernels.toml order.
+    var resolverHookRows = [...]resolverHookRow{
+    #{go_hook_rows}
     }
   GO
 end

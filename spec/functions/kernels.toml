@@ -694,3 +694,201 @@ name = "jsonpath_io"
 type = "jsonpath"
 typmod = "none"
 host = false
+
+# --- resolver hooks ----------------------------------------------------------------------------
+# A RESOLVER HOOK is the engine kernel that types a call itself — it receives the call's arguments,
+# resolves them and returns the call's node and result type, or declines it
+# (builtin-registration.md §3.1 item 7, §7 step 6b). It is the escape hatch for a built-in name the
+# signature language (§3.1, steps 3a–3c) does not yet state: registerBuiltins registers each name
+# below under the reserved component with its hook, in place of a dedicated resolver's place in the
+# dispatch chain, so the registry alone answers what owns a call. Every resolver hook is
+# PROVISIONAL: it retires once the signature language states its names and their catalog rows
+# register as plain signatures, so its name, unlike a [[kernel]]'s, is not a compatibility promise.
+# No host registration names a hook (a callback hook is not offered, §3.1 item 7).
+#
+# Two grammar forms that look like calls are not hooks: merge_action() and GROUPING(…) read the
+# query around them (§3.1 item 6, §5 item 2). The ordered-set, hypothetical-set and object-building
+# aggregates keep the aggregate resolver (§7 step 6b's inventory).
+#
+# name                the hook's name, resolve_<what it types>. Unique among hooks, kernels and
+#                     codecs.
+# call                "scalar" (a call in an expression) or "from" (a set-returning call in FROM).
+# functions           the reserved component's function names registered with the hook, sorted;
+#                     a name has at most one hook of each call position. verify.rb checks each is a
+#                     catalog.toml function row's name, [[set_returning]] row's name or
+#                     hand_resolved_functions name, and that every name the generic catalog path
+#                     cannot resolve has a hook: every VARIADIC row and every row with a polymorphic
+#                     slot (call = "scalar"), every [[set_returning]] row (call = "from").
+# range_constructors  OPTIONAL (default false): the hook also serves every range type's name and
+#                     alias (../types/ranges.toml) — the range constructors.
+# retires             what retires the hook: the signature-language capability its names need
+#                     (builtin-registration.md §7 step 6b's inventory).
+
+[[resolver_hook]]
+name = "resolve_variadic_any"
+call = "scalar"
+functions = ["concat", "concat_ws", "format", "json_build_array", "json_build_object", "jsonb_build_array", "jsonb_build_object", "num_nonnulls", "num_nulls"]
+retires = "catalog rows resolved as signatures (VARIADIC \"any\" and typed kernels, step 3c); the json builders also need argument-sensitive volatility (§3.3 item 9)"
+
+[[resolver_hook]]
+name = "resolve_make_interval"
+call = "scalar"
+functions = ["make_interval"]
+retires = "catalog rows resolved as signatures, with a default on a family slot (step 3b refuses one, 0A000)"
+
+[[resolver_hook]]
+name = "resolve_make_datetime"
+call = "scalar"
+functions = ["make_date", "make_time", "make_timestamp", "make_timestamptz"]
+retires = "catalog rows resolved as signatures (named parameters, step 3b); make_timestamptz's zone argument also needs dependency classes (§3.3 item 9)"
+
+[[resolver_hook]]
+name = "resolve_lower_upper"
+call = "scalar"
+functions = ["lower", "upper"]
+retires = "catalog rows resolved as signatures (an anyrange slot beside the text overload, step 3a)"
+
+[[resolver_hook]]
+name = "resolve_timezone"
+call = "scalar"
+functions = ["timezone"]
+retires = "dependency classes (§3.3 item 9: the zone argument's index dependency) and catalog rows resolved as signatures"
+
+[[resolver_hook]]
+name = "resolve_date_trunc"
+call = "scalar"
+functions = ["date_trunc"]
+retires = "dependency classes (§3.3 item 9: the zone argument's index dependency) and catalog rows resolved as signatures"
+
+[[resolver_hook]]
+name = "resolve_jsonb_set"
+call = "scalar"
+functions = ["jsonb_insert", "jsonb_set", "jsonb_set_lax"]
+retires = "catalog rows resolved as signatures (named parameters, constant defaults, a text[] slot adapting a literal, step 3b)"
+
+[[resolver_hook]]
+name = "resolve_json_image"
+call = "scalar"
+functions = ["array_to_json", "json_scalar", "row_to_json", "to_json", "to_jsonb"]
+retires = "catalog rows resolved as signatures (typed kernels, step 3c) and argument-sensitive volatility (§3.3 item 9: a timestamptz in the argument's type)"
+
+[[resolver_hook]]
+name = "resolve_json_object"
+call = "scalar"
+functions = ["json_object", "jsonb_object"]
+retires = "catalog rows resolved as signatures (text[] slots adapting a literal, step 3b)"
+
+[[resolver_hook]]
+name = "resolve_jsonpath"
+call = "scalar"
+functions = ["jsonb_path_exists", "jsonb_path_exists_tz", "jsonb_path_match", "jsonb_path_match_tz", "jsonb_path_query_array", "jsonb_path_query_array_tz", "jsonb_path_query_first", "jsonb_path_query_first_tz"]
+retires = "catalog rows resolved as signatures (named parameters, constant defaults, step 3b; a jsonpath literal adapts as a value)"
+
+[[resolver_hook]]
+name = "resolve_enum_support"
+call = "scalar"
+functions = ["enum_first", "enum_last", "enum_range"]
+retires = "catalog rows resolved as signatures (anyenum slots, step 3a; typed kernels reading an enum's labels, step 3c)"
+
+[[resolver_hook]]
+name = "resolve_array_text"
+call = "scalar"
+functions = ["array_to_string", "string_to_array"]
+retires = "catalog rows resolved as signatures (an anyarray slot, a fixed text[] result, step 3a)"
+
+[[resolver_hook]]
+name = "resolve_array"
+call = "scalar"
+functions = ["array_append", "array_cat", "array_dims", "array_length", "array_lower", "array_ndims", "array_position", "array_positions", "array_prepend", "array_remove", "array_replace", "array_upper", "cardinality"]
+retires = "catalog rows resolved as signatures (anyarray, anyelement and anycompatible slots, step 3a)"
+
+[[resolver_hook]]
+name = "resolve_range"
+call = "scalar"
+functions = ["isempty", "lower_inc", "lower_inf", "range_merge", "upper_inc", "upper_inf"]
+retires = "catalog rows resolved as signatures (anyrange slots, step 3a)"
+
+[[resolver_hook]]
+name = "resolve_range_constructor"
+call = "scalar"
+functions = []
+range_constructors = true
+retires = "catalog rows resolved as signatures (a fixed range result over family bound slots, step 3a)"
+
+[[resolver_hook]]
+name = "resolve_regexp"
+call = "scalar"
+functions = ["regexp_count", "regexp_instr", "regexp_like", "regexp_match", "regexp_replace", "regexp_split_to_array", "regexp_substr"]
+retires = "catalog rows resolved as signatures (a prepare hook compiling a constant pattern, step 3c)"
+
+[[resolver_hook]]
+name = "resolve_div"
+call = "scalar"
+functions = ["div"]
+retires = "catalog rows resolved as signatures (fixed numeric slots, step 3a); the row needs an identity apart from the / operator's internal name div"
+
+[[resolver_hook]]
+name = "resolve_gcd_lcm"
+call = "scalar"
+functions = ["gcd", "lcm"]
+retires = "catalog rows resolved as signatures (family slots, a promoted result, step 3a)"
+
+[[resolver_hook]]
+name = "resolve_width_bucket"
+call = "scalar"
+functions = ["width_bucket"]
+retires = "catalog rows resolved as signatures (fixed slots and an anycompatiblearray slot, step 3a)"
+
+[[resolver_hook]]
+name = "resolve_mod"
+call = "scalar"
+functions = ["mod"]
+retires = "catalog rows resolved as signatures (the % operator's rows as a function, a promoted result, step 3a)"
+
+[[resolver_hook]]
+name = "resolve_json_to_record"
+call = "from"
+functions = ["json_to_record", "json_to_recordset", "jsonb_to_record", "jsonb_to_recordset"]
+retires = "a set kernel typed by its column-definition list (SETOF record's columns as the kernel's result types)"
+
+[[resolver_hook]]
+name = "resolve_json_populate"
+call = "from"
+functions = ["json_populate_record", "json_populate_recordset", "jsonb_populate_record", "jsonb_populate_recordset"]
+retires = "a set function returning SETOF anyelement over a composite, expanded into its fields (0A000 for a host, §3.4 item 1)"
+
+[[resolver_hook]]
+name = "resolve_unnest"
+call = "from"
+functions = ["unnest"]
+retires = "a set function returning SETOF anyelement over a composite element, expanded into its fields, and a column-definition list for an anonymous record element (§3.4 item 1)"
+
+[[resolver_hook]]
+name = "resolve_generate_series"
+call = "from"
+functions = ["generate_series"]
+retires = "a cardinality computed from constant arguments (a declared ROWS is a constant, §3.4 item 1) and dependency classes (§3.3 item 9) for the timestamptz forms"
+
+[[resolver_hook]]
+name = "resolve_regexp_set"
+call = "from"
+functions = ["regexp_matches", "regexp_split_to_table"]
+retires = "catalog rows resolved as set-returning signatures (a prepare hook compiling a constant pattern, step 3c)"
+
+[[resolver_hook]]
+name = "resolve_json_each"
+call = "from"
+functions = ["json_each", "json_each_text", "jsonb_each", "jsonb_each_text"]
+retires = "catalog rows resolved as set-returning signatures (RETURNS TABLE, a literal adapting to json or jsonb)"
+
+[[resolver_hook]]
+name = "resolve_json_elements"
+call = "from"
+functions = ["json_array_elements", "json_array_elements_text", "json_object_keys", "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_object_keys"]
+retires = "catalog rows resolved as set-returning signatures (SETOF a fixed type, a literal adapting to json or jsonb)"
+
+[[resolver_hook]]
+name = "resolve_jsonpath_set"
+call = "from"
+functions = ["jsonb_path_query", "jsonb_path_query_tz"]
+retires = "catalog rows resolved as set-returning signatures (named parameters, constant defaults, step 3b)"
