@@ -23,7 +23,7 @@ pub(crate) fn signature_slots(f: &HostFunction) -> Cow<'_, [GenSlot]> {
 }
 
 /// The type a concrete (exact or container) slot names, over the host registry being built.
-fn slot_type(hosts: &HostTypeRegistry, sl: &GenSlot) -> ResolvedType {
+pub(crate) fn slot_type(hosts: &HostTypeRegistry, sl: &GenSlot) -> ResolvedType {
     match &sl.ctype {
         Some(t) => t.clone(),
         None => hosts_resolved(hosts, &sl.sig),
@@ -289,11 +289,24 @@ pub(crate) fn call_forms<'a>(
     names: Option<&[Option<String>]>,
     variadic_kw: bool,
 ) -> Vec<HostCallForm<'a>> {
+    call_forms_of(reg, name, nargs, names, variadic_kw, FuncKind::Scalar)
+}
+
+/// [`call_forms`] over the functions of the name of one kind (builtin-registration.md D10): the
+/// scalar ones, the set-returning ones (host_srf.rs) or the window functions (host_window.rs).
+pub(crate) fn call_forms_of<'a>(
+    reg: &'a ExtensionRegistry,
+    name: &str,
+    nargs: usize,
+    names: Option<&[Option<String>]>,
+    variadic_kw: bool,
+    kind: FuncKind,
+) -> Vec<HostCallForm<'a>> {
     let named = named_call(names);
     let mut out: Vec<HostCallForm<'a>> = Vec::new();
     for id in 0..reg.function_count() {
         let f = reg.function(id);
-        if f.name != name {
+        if f.name != name || f.func_kind() != kind {
             continue;
         }
         if let Some(mut form) = call_form(f, id, nargs, names, named, variadic_kw) {

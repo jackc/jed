@@ -1373,7 +1373,7 @@ Exercised by the `layouts` extension's typed functions (`types/host_typed_kernel
 `describe(anyelement)`, `zero_of(anyelement)`, `any_type("any")`, `join_any(text, VARIADIC "any")`
 and `matches(text, text)` with its prepare hook.
 
-### 4.2.9 Set-returning functions ([builtin-registration.md](builtin-registration.md) §3.4 item 1; step 4, built 2026-12-09 in the Go core, Rust and TypeScript following)
+### 4.2.9 Set-returning functions ([builtin-registration.md](builtin-registration.md) §3.4 item 1; step 4, built 2026-12-09)
 
 A host function may return a **set of rows**, PostgreSQL's `RETURNS SETOF` / `RETURNS TABLE`. Its
 kernel (Go `HostSetKernel func(ctx, args) (HostRows, error)`) receives the call's context and
@@ -1449,7 +1449,7 @@ Exercised by the `layouts` extension's set functions and kernels (`types/host_se
 `types/create_function_set_jed.test`): `series`, `pairs`, `squares`, `rows_of`, `nullable_series`,
 `repeat_elem`, `split_on` (a prepare hook) and `bad_rows`.
 
-### 4.2.10 Window functions ([builtin-registration.md](builtin-registration.md) §3.4 item 5; step 4, built 2026-12-09 in the Go core, Rust and TypeScript following)
+### 4.2.10 Window functions ([builtin-registration.md](builtin-registration.md) §3.4 item 5; step 4, built 2026-12-09)
 
 A host function may be a **window function**, PostgreSQL's `CREATE FUNCTION … WINDOW`. Its kernel
 (Go `HostWindowKernel func(ctx *HostContext, w *HostWindow) (Value, error)`,

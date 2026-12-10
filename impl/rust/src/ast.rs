@@ -612,6 +612,12 @@ pub struct CreateFunction {
     pub result: String,
     pub result_array: bool,
     pub result_pos: SrcPos,
+    /// `RETURNS SETOF type` or `RETURNS TABLE (…)`, whose columns `columns` holds (`None`
+    /// otherwise; each a name and a type).
+    pub set: bool,
+    pub columns: Option<Vec<FuncParamDecl>>,
+    /// The `WINDOW` option: a window function, bound to a window kernel.
+    pub window: bool,
     /// The `AS` string: the kernel's name.
     pub kernel: String,
     /// The restated facts (`None`: omitted, the kernel's).
@@ -619,6 +625,8 @@ pub struct CreateFunction {
     pub strict: Option<bool>,
     pub leakproof: Option<bool>,
     pub cost: Option<i64>,
+    /// `ROWS n`: a set-returning function's row estimate.
+    pub rows: Option<i64>,
 }
 
 /// A function named by `DROP FUNCTION` / `ALTER FUNCTION`: a name alone, or a name and its

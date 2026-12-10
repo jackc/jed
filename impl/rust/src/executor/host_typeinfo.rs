@@ -47,7 +47,7 @@ pub struct TypeInfo<'a> {
 
 /// A [`TypeInfo`]'s description, built from a resolved type when the call is resolved (or the
 /// function registered), never per call.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct TypeDesc {
     kind: TypeKind,
     name: String,

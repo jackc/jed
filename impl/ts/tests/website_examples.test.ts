@@ -89,6 +89,22 @@ const cases: Record<string, Example> = {
   "host-aggregate-extras": {
     output: ["1 5 1 4", "2 5 1 4", "3 7 1 4", "4 8 1 4", "host aggregate extras verified"],
   },
+  "host-set-functions": {
+    output: [
+      "1 1 hello",
+      "1 2 set",
+      "1 3 world",
+      "2 1 two",
+      "2 2 words",
+      "1000000000",
+      "999999999",
+      "999999998",
+      "host set functions verified",
+    ],
+  },
+  "host-window-functions": {
+    output: ["1 NULL 0", "2 10 4", "3 14 3", "4 NULL 0", "5 7 2", "host window functions verified"],
+  },
   "host-types": { output: ["host types verified"] },
   "host-type-classes": { output: ["host type classes verified"] },
   "host-type-keys": { output: ["host type keys verified"] },
@@ -377,7 +393,40 @@ try {
   await db.close();
 }
 `
-                                    : 'await import("./example.ts");\n';
+                                    : topic === "host-set-functions"
+                                      ? `import assert from "node:assert/strict";
+import { createMemoryDatabase } from "jed-ts";
+const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
+try {
+  await db.execute("CREATE TABLE notes (id i64 PRIMARY KEY, body text)");
+  await db.execute("INSERT INTO notes VALUES (1, 'hello set world'), (2, 'two words')");
+  const words = await db.all("SELECT n.id, w.pos, w.word FROM notes AS n, words(n.body) AS w ORDER BY n.id, w.pos");
+  for (const r of words) console.log(\`\${r.id} \${r.pos} \${r.word}\`);
+  assert.equal(words.length, 5);
+  const counted = await db.all("SELECT * FROM countdown(1000000000) LIMIT 3");
+  for (const r of counted) console.log(\`\${r.countdown}\`);
+  assert.deepEqual(counted.map((r) => r.countdown), [1000000000n, 999999999n, 999999998n]);
+  console.log("host set functions verified");
+} finally {
+  await db.close();
+}
+`
+                                      : topic === "host-window-functions"
+                                        ? `import assert from "node:assert/strict";
+import { createMemoryDatabase } from "jed-ts";
+const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
+try {
+  await db.execute("CREATE TABLE readings (id i64 PRIMARY KEY, sensor text, v i64)");
+  await db.execute("INSERT INTO readings VALUES (1, 'a', 10), (2, 'a', 14), (3, 'a', 11), (4, 'b', 7), (5, 'b', 9)");
+  const rows = await db.all("SELECT id, prev(v) OVER w AS p, spread(v) OVER (w ROWS 1 PRECEDING) AS s FROM readings WINDOW w AS (PARTITION BY sensor ORDER BY id) ORDER BY id");
+  for (const r of rows) console.log(\`\${r.id} \${r.p ?? "NULL"} \${r.s}\`);
+  assert.deepEqual(rows.map((r) => r.s), [0n, 4n, 3n, 0n, 2n]);
+  console.log("host window functions verified");
+} finally {
+  await db.close();
+}
+`
+                                        : 'await import("./example.ts");\n';
       writeFileSync(join(directory, "run.mjs"), launcher);
       // A leaked execution worker keeps the child alive and fails the timeout.
       const { stdout } = await run(process.execPath, ["run.mjs"], {

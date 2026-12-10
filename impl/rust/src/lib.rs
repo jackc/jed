@@ -137,6 +137,8 @@ pub use executor::{
 // The host kernel call context (spec/design/extensibility.md §4.2.4): every host kernel's first
 // parameter, and the call's resolved types it describes (§4.2.8).
 pub use executor::{HostContext, TypeInfo, TypeKind};
+// Set-returning host functions (extensibility.md §4.2.9) and window functions (§4.2.10).
+pub use executor::{HostColumn, HostRows, HostWindow, WindowSeek};
 // The environment (spec/design/environment.md) — every input from outside the engine except storage:
 // loaded Unicode and time-zone data, host functions, and the random and clock sources. A host builds
 // one and hands it to `create_memory`/`create`/`open` via `MemoryOptions`/`OpenOptions`.
@@ -144,8 +146,8 @@ pub use environment::{Environment, EnvironmentBuilder};
 // Host extensibility (spec/design/extensibility.md §4.2) — the host registers scalar functions on an
 // `EnvironmentBuilder`.
 pub use extension::{
-    HostBatchKernel, HostFunction, HostKernel, HostLaneKernel, HostPrepare, Lane, LaneError,
-    LaneOut, PreparedState, Volatility,
+    HostBatchKernel, HostFunction, HostKernel, HostLaneKernel, HostPrepare, HostSetKernel,
+    HostWindowKernel, Lane, LaneError, LaneOut, PreparedState, Volatility,
 };
 // The kernel registry: named kernels SQL binds with CREATE FUNCTION … LANGUAGE internal
 // (builtin-registration.md D12).
@@ -1118,6 +1120,12 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // Typed kernels, prepare hooks and VARIADIC "any" (builtin-registration.md §3.2 items 3–4, §3.1
     // item 4, extensibility.md §4.2.8).
     "host.typed_kernels",
+    // Host set-returning functions and CREATE FUNCTION … RETURNS SETOF / TABLE
+    // (builtin-registration.md §3.4 item 1, extensibility.md §4.2.9).
+    "host.set_returning",
+    // Host window functions and CREATE FUNCTION … WINDOW (builtin-registration.md §3.4 item 5,
+    // extensibility.md §4.2.10).
+    "host.window_functions",
     // CREATE / DROP / ALTER FUNCTION … LANGUAGE internal over named kernels (builtin-registration.md
     // D12, step D12a).
     "ddl.create_function",

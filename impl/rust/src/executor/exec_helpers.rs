@@ -550,6 +550,16 @@ pub(crate) enum BufState {
         /// The projection's read-ahead window (extensibility.md §4.2.1), if a call in it is eligible.
         ahead: Option<ReadAhead>,
     },
+    /// A streamed set-returning host call's lazy output (host_srf.rs): each `next_row` pulls the
+    /// call's next row through the WHERE and past the OFFSET, charges `row_produced`, and projects
+    /// it; `remaining` is what the LIMIT still admits.
+    HostSet {
+        stream: Box<HostSetStream>,
+        remaining: usize,
+        emitted: usize,
+        /// The projection's read-ahead window (extensibility.md §4.2.1), if a call in it is eligible.
+        ahead: Option<ReadAhead>,
+    },
     /// The columnar projection fast path's lazy state (packed-leaf.md §11 Tracks A2–A4): the pre-gathered
     /// dense lanes of the surviving records + the projection's column indices, windowed to `[idx, end)`.
     /// Each emission gathers output row `j` from the lanes and charges `row_produced` — an early exit
@@ -626,6 +636,16 @@ impl crate::cursor::RowStream for BufferedScan {
                 Emitter::Sorted { sorted, remaining } => BufState::Sorted {
                     sorted,
                     remaining,
+                    ahead: ReadAhead::for_site(
+                        None,
+                        &self.plan.projections,
+                        self.engine.host_registry(),
+                    ),
+                },
+                Emitter::HostSet { stream, remaining } => BufState::HostSet {
+                    stream,
+                    remaining,
+                    emitted: 0,
                     ahead: ReadAhead::for_site(
                         None,
                         &self.plan.projections,
@@ -792,6 +812,74 @@ impl crate::cursor::RowStream for BufferedScan {
                 let mut out = Vec::with_capacity(self.plan.projections.len());
                 for p in &self.plan.projections {
                     out.push(p.eval(row, &env, &mut self.meter)?);
+                }
+                Ok(Some(out))
+            }
+            BufState::HostSet {
+                stream,
+                remaining,
+                emitted,
+                ahead,
+            } => {
+                let base = EvalEnv {
+                    exec: &self.engine,
+                    params: &self.params,
+                    outer: &[],
+                    rng: &self.rng,
+                    ctes: CteCtx::empty(),
+                    host_batch: None,
+                };
+                let plan: &SelectPlan = &self.plan;
+                let meter = &mut self.meter;
+                let pulled;
+                let next = if *emitted >= *remaining {
+                    None
+                } else {
+                    match ahead {
+                        Some(ra) => {
+                            let cap = read_ahead_cap(
+                                meter,
+                                COSTS.row_produced,
+                                Some(window_left(*remaining, *emitted)),
+                            );
+                            ra.next_owned(|| cap, || stream.next(plan, &base, meter))?
+                                .map(|i| {
+                                    let ra: &ReadAhead = ra;
+                                    (&ra.rows[i], Some((ra, i)))
+                                })
+                        }
+                        None => match stream.next(plan, &base, meter)? {
+                            Some(r) => {
+                                pulled = r;
+                                Some((&pulled, None))
+                            }
+                            None => None,
+                        },
+                    }
+                };
+                let Some((row, at)) = next else {
+                    // Exhausted, or the LIMIT is filled: the stream is closed.
+                    stream.close(&self.engine, plan);
+                    return Ok(None);
+                };
+                *emitted += 1;
+                meter.checkpoint()?; // enforce the cost ceiling / cancellation per produced row
+                meter.charge(COSTS.row_produced);
+                let env = match at {
+                    Some((ra, i)) => {
+                        if let Some(b) = &ra.project {
+                            ra.set_row(b, i, &base, meter);
+                        }
+                        EvalEnv {
+                            host_batch: ra.project.as_ref(),
+                            ..base
+                        }
+                    }
+                    None => base,
+                };
+                let mut out = Vec::with_capacity(plan.projections.len());
+                for p in &plan.projections {
+                    out.push(p.eval(row, &env, meter)?);
                 }
                 Ok(Some(out))
             }

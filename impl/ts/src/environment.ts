@@ -15,6 +15,7 @@
 // maps, never a collation table, zone, or function entry. A derived builder may only ADD (bundles,
 // functions — first-wins, as in any builder) and REPLACE sources; nothing can be removed (§10).
 
+import { remapSetInfo } from "./host_srf.ts";
 import {
   type Collation,
   loadBundle,
@@ -104,13 +105,15 @@ function freezeHosts(
       if (remap.size === 0) return f;
       const argTypes = f.argTypes.map((t) => remapSig(t, remap));
       const slots = f.slots === null ? null : f.slots.map((sl) => remapSlot(sl, remap));
-      return f.withSigs(
+      const e = f.withSigs(
         argTypes,
         remapSig(f.result, remap),
         slots,
         f.rule === null ? null : remapRule(f.rule, remap),
         remapNotation(f.notation, signatureSlots({ slots, argTypes }), remap),
       );
+      e.set = remapSetInfo(f.set, remap);
+      return e;
     }),
     aggregates: aggregates.map((a) => a.remapped(remap)),
     hosts: copied,
@@ -411,7 +414,7 @@ export class EnvironmentBuilder {
   registerAggregate(spec: HostAggregateSpec): this {
     const entry = newHostAggregate(
       this.contents.aggregates,
-      this.contents.functions.map((f) => f.name),
+      this.contents.functions,
       this.contents.hosts.types,
       spec,
     );

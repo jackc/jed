@@ -3,9 +3,9 @@
 //!
 //! ```text
 //! CREATE [OR REPLACE] FUNCTION name ( [ [argmode] [argname] type [ {DEFAULT | =} expr ] [, …] ] )
-//!     RETURNS type LANGUAGE internal AS 'kernel'
+//!     RETURNS { type | SETOF type | TABLE ( name type [, …] ) } LANGUAGE internal AS 'kernel'
 //!     [IMMUTABLE | STABLE | VOLATILE] [STRICT | CALLED ON NULL INPUT | RETURNS NULL ON NULL INPUT]
-//!     [[NOT] LEAKPROOF] [COST n]
+//!     [[NOT] LEAKPROOF] [COST n] [ROWS n] [WINDOW]
 //! DROP FUNCTION [IF EXISTS] name [ ( [ [argmode] [argname] type [, …] ] ) ] [, …] [CASCADE | RESTRICT]
 //! ALTER FUNCTION name [ ( … ) ] RENAME TO new_name
 //! ```
@@ -140,7 +140,7 @@ impl Parser {
 
     /// `CREATE [OR REPLACE] FUNCTION`. Every LANGUAGE but internal is 42601 (functions.md §13's
     /// tripwire), as is a SQL-standard body; options PostgreSQL has that jed does not (SECURITY,
-    /// SET, PARALLEL, ROWS, SUPPORT, WINDOW, TRANSFORM) are 0A000; an option given twice or
+    /// SET, PARALLEL, SUPPORT, TRANSFORM) are 0A000; an option given twice or
     /// contradicting another is 42601.
     pub(super) fn parse_create_function(&mut self) -> Result<CreateFunction> {
         self.bump(); // CREATE
@@ -160,11 +160,15 @@ impl Parser {
             result: String::new(),
             result_array: false,
             result_pos: SrcPos::NONE,
+            set: false,
+            columns: None,
+            window: false,
             kernel: String::new(),
             volatility: None,
             strict: None,
             leakproof: None,
             cost: None,
+            rows: None,
         };
         let redundant = || syntax("conflicting or redundant options");
         let unsupported = |what: &str| {
@@ -198,9 +202,23 @@ impl Parser {
                     self.bump();
                     has_returns = true;
                     match self.peek_keyword() {
-                        Some("setof") => return Err(unsupported("RETURNS SETOF")),
-                        Some("table") if self.peek_keyword_at(1).is_none() => {
-                            return Err(unsupported("RETURNS TABLE"));
+                        Some("setof") => {
+                            self.bump();
+                            cf.set = true;
+                        }
+                        Some("table") if matches!(self.peek_at(1), Token::LParen) => {
+                            // RETURNS TABLE ( name type [, …] ): a set of rows of the named columns.
+                            self.bump();
+                            let cols = self.parse_func_params(false)?;
+                            if cols.iter().any(|c| c.name.is_empty() || c.variadic) {
+                                return Err(syntax("a RETURNS TABLE column is a name and a type"));
+                            }
+                            if cols.is_empty() {
+                                return Err(syntax("RETURNS TABLE needs at least one column"));
+                            }
+                            cf.set = true;
+                            cf.columns = Some(cols);
+                            continue;
                         }
                         _ => {}
                     }
@@ -291,14 +309,37 @@ impl Parser {
                     }
                     cf.cost = Some(c);
                 }
+                "rows" => {
+                    // ROWS n: a set-returning function's row estimate, an integer as COST's is.
+                    self.bump();
+                    let neg = matches!(self.peek(), Token::Minus);
+                    if neg {
+                        self.bump();
+                    }
+                    let r = match self.advance() {
+                        Token::Int(n) => n as i64,
+                        _ => return Err(syntax("ROWS takes an integer")),
+                    };
+                    if cf.rows.is_some() {
+                        return Err(redundant());
+                    }
+                    cf.rows = Some(if neg { -r } else { r });
+                }
+                "window" => {
+                    // WINDOW: a window function (PostgreSQL's prokind 'w').
+                    self.bump();
+                    if cf.window {
+                        return Err(redundant());
+                    }
+                    cf.window = true;
+                }
                 "return" | "begin" => {
                     // A SQL-standard body is LANGUAGE sql's (functions.md §13).
                     return Err(syntax(
                         "a SQL function body is not supported: only LANGUAGE internal is",
                     ));
                 }
-                "security" | "external" | "set" | "parallel" | "rows" | "support" | "window"
-                | "transform" => {
+                "security" | "external" | "set" | "parallel" | "support" | "transform" => {
                     return Err(unsupported(&kw.to_ascii_uppercase()));
                 }
                 _ => return Err(syntax(format!("syntax error at or near {kw:?}"))),

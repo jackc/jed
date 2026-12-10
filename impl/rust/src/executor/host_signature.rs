@@ -380,7 +380,7 @@ pub(crate) fn parse_host_result(
 }
 
 /// A declared type's name, for a registration message.
-fn declared_name(d: &DeclaredType) -> String {
+pub(crate) fn declared_name(d: &DeclaredType) -> String {
     match d {
         DeclaredType::Scalar(s) => s.canonical_name().to_string(),
         DeclaredType::Named(n) => n.clone(),

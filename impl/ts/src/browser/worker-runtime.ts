@@ -27,6 +27,8 @@ export type { HostContext } from "../host_context.ts";
 export { TypeInfo } from "../host_typeinfo.ts";
 export type { TypeKind } from "../host_typeinfo.ts";
 export type { HostPrepare } from "../host_prepare.ts";
+export type { HostColumn, HostRows, HostSetKernel } from "../host_srf.ts";
+export type { HostWindow, HostWindowKernel, WindowSeek } from "../host_window.ts";
 export { HostLaneError } from "../host_lane.ts";
 export type { FixedLane, HostLaneKernel, Lane, LaneOut, VarLane } from "../host_lane.ts";
 export type {

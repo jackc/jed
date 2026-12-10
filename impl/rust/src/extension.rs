@@ -358,6 +358,29 @@ pub type HostLaneKernel = Box<
         + Sync,
 >;
 
+/// A set-returning host function's kernel ([`HostFunction::set_returning`]; extensibility.md
+/// §4.2.9): it starts one call — receiving the call's context and arguments as a [`HostKernel`] does
+/// — and returns the stream of the call's rows ([`HostRows`](crate::HostRows)), or `None` for an
+/// empty set. The context reads as a scalar function's ([`HostContext::result_type`] describes a
+/// TABLE function's columns or a record function's column-definition list), and charges the
+/// statement's meter. The stream's `next` receives a context of the same call.
+pub type HostSetKernel = Box<
+    dyn Fn(&mut HostContext<'_>, &[Value]) -> Result<Option<Box<dyn crate::executor::HostRows>>>
+        + Send
+        + Sync,
+>;
+
+/// A host window function's kernel ([`HostFunction::window`]; extensibility.md §4.2.10): it
+/// computes the function's value for the current row of a partition. The engine calls it once per
+/// row, partition by partition, each partition's rows in the window's order (its ORDER BY, then the
+/// primary key). The [`HostWindow`](crate::HostWindow) reads the partition — the arguments' values
+/// at other rows, the peer groups and, for a function declared frame-sensitive, the current row's
+/// frame — and gives the call's context ([`HostWindow::context`](crate::HostWindow::context)). The
+/// result is checked against the function's result type as a scalar function's is. Neither may be
+/// kept after the call.
+pub type HostWindowKernel =
+    Box<dyn Fn(&mut crate::executor::HostWindow<'_, '_>) -> Result<Value> + Send + Sync>;
+
 /// The state a prepare hook returns ([`HostFunction::prepare`]), which every kernel call of the
 /// prepared call reads through [`HostContext::prepared`] (downcast to its type).
 pub type PreparedState = Box<dyn std::any::Any + Send + Sync>;
@@ -466,6 +489,22 @@ pub struct HostFunction {
     /// A definition's host result type's entry, which a call node carrying the entry checks its
     /// kernel's result against (a preloaded function's is the registry's `result_entries`).
     pub(crate) def_result_entry: Option<crate::host_type::HostEntry>,
+    /// A set-returning function's declared output (executor/host_srf.rs), `None` for any other: a
+    /// set function is called only as a FROM-clause row source, never as a value. Its kernel is a
+    /// [`Kernel::Set`]. Filled at registration from `set_columns`, `rows` and `rows_declared`, a
+    /// TABLE function's declared columns ([`table_returning`](Self::table_returning)) and its row
+    /// estimate ([`rows`](Self::rows)).
+    pub(crate) set: Option<Box<crate::executor::HostSetInfo>>,
+    pub(crate) set_columns: Option<Vec<crate::executor::HostColumn>>,
+    pub(crate) rows: i64,
+    pub(crate) rows_declared: bool,
+    /// A window function's declared frame sensitivity (executor/host_window.rs), `None` for any
+    /// other: a window function is called only with OVER, never as a value. Its kernel is a
+    /// [`Kernel::Window`]. `frame_sensitive` / `frame_declared` are the builder's
+    /// ([`frame_sensitive`](Self::frame_sensitive)).
+    pub(crate) window: Option<crate::executor::HostWindowInfo>,
+    pub(crate) frame_sensitive: bool,
+    pub(crate) frame_declared: bool,
 }
 
 /// A row kernel's code, shared by every function bound to it (a registered kernel serves each
@@ -486,6 +525,15 @@ pub(crate) type LaneCode = std::sync::Arc<
         + Send
         + Sync,
 >;
+/// A set-returning kernel's code (executor/host_srf.rs), shared as [`RowCode`] is.
+pub(crate) type SetCode = std::sync::Arc<
+    dyn Fn(&mut HostContext<'_>, &[Value]) -> Result<Option<Box<dyn crate::executor::HostRows>>>
+        + Send
+        + Sync,
+>;
+/// A window kernel's code (executor/host_window.rs), shared as [`RowCode`] is.
+pub(crate) type WindowCode =
+    std::sync::Arc<dyn Fn(&mut crate::executor::HostWindow<'_, '_>) -> Result<Value> + Send + Sync>;
 /// A prepare hook's code, shared as [`RowCode`] is.
 pub(crate) type PrepareCode =
     std::sync::Arc<dyn Fn(&mut HostContext<'_>) -> Result<Option<PreparedState>> + Send + Sync>;
@@ -499,6 +547,12 @@ pub(crate) enum Kernel {
     /// The name of an engine kernel ([`HostFunction::engine_kernel`]); never called through the
     /// callback path.
     Engine(String),
+    /// A set-returning function's row-stream kernel ([`HostFunction::set_returning`]); called only
+    /// as a FROM-clause row source (executor/host_srf.rs).
+    Set(SetCode),
+    /// A window function's kernel ([`HostFunction::window`]); called only by the window stage
+    /// (executor/host_window.rs).
+    Window(WindowCode),
 }
 
 impl Kernel {
@@ -509,6 +563,8 @@ impl Kernel {
             Kernel::Batch(k) => Kernel::Batch(std::sync::Arc::clone(k)),
             Kernel::Lane(k) => Kernel::Lane(std::sync::Arc::clone(k)),
             Kernel::Engine(n) => Kernel::Engine(n.clone()),
+            Kernel::Set(k) => Kernel::Set(std::sync::Arc::clone(k)),
+            Kernel::Window(k) => Kernel::Window(std::sync::Arc::clone(k)),
         }
     }
 }
@@ -698,6 +754,126 @@ impl HostFunction {
             default_exprs: Vec::new(),
             unavailable: None,
             def_result_entry: None,
+            set: None,
+            set_columns: None,
+            rows: crate::estimator_constants::DEFAULT_SRF_ROWS,
+            rows_declared: false,
+            window: None,
+            frame_sensitive: false,
+            frame_declared: false,
+        }
+    }
+
+    /// A **set-returning** host function, PostgreSQL's `RETURNS SETOF result` (extensibility.md
+    /// §4.2.9): a call is a FROM-clause row source of one column of type `result`, whose rows
+    /// `kernel` streams ([`HostRows`](crate::HostRows)). The column is named by the table alias,
+    /// else the function name. `result` may be a polymorphic pseudo-type, decided by the call as for
+    /// [`new`](Self::new), or `"record"`: the call then declares its columns with a
+    /// column-definition list, `FROM f(…) AS t(a int, b text)`, and each row holds one value per
+    /// declared column (the kernel reads them from [`HostContext::result_type`]).
+    ///
+    /// It starts as [`new`](Self::new) does — volatile, strict, cost 1 — and with a row estimate
+    /// of 1000 ([`rows`](Self::rows)). The cost is charged for every row the stream returns,
+    /// besides the `generated_row` every set-returning function charges per row. A set-returning
+    /// function is called only in FROM: a call in an expression fails with SQLSTATE `42883`, as a
+    /// built-in set-returning function's does.
+    pub fn set_returning<A: Into<DeclaredType>>(
+        name: impl Into<String>,
+        arg_types: Vec<A>,
+        result: impl Into<DeclaredType>,
+        kernel: HostSetKernel,
+    ) -> Self {
+        HostFunction::with_kernel(
+            name,
+            arg_types,
+            result.into(),
+            Kernel::Set(std::sync::Arc::from(kernel)),
+        )
+    }
+
+    /// A set-returning host function with named output columns, PostgreSQL's `RETURNS TABLE(name
+    /// type, …)`: each row holds one value per column, in order. A one-column function's column
+    /// keeps its name under a table alias, as in PostgreSQL. A column's type is one concrete type
+    /// (no family or polymorphic pseudo-type). Duplicate or empty column names fail registration
+    /// with SQLSTATE `42P13`. Otherwise it is [`set_returning`](Self::set_returning).
+    pub fn table_returning<A: Into<DeclaredType>>(
+        name: impl Into<String>,
+        arg_types: Vec<A>,
+        columns: Vec<crate::executor::HostColumn>,
+        kernel: HostSetKernel,
+    ) -> Self {
+        let mut f = HostFunction::set_returning(name, arg_types, "record", kernel);
+        f.set_columns = Some(columns);
+        f
+    }
+
+    /// Declare a set-returning function's row estimate, PostgreSQL's `ROWS n` (default 1000): the
+    /// number of rows the planner assumes a call returns. It must be positive (SQLSTATE `22023` at
+    /// registration); declaring it on a function that does not return a set fails with `22023`.
+    pub fn rows(mut self, n: i64) -> Self {
+        self.rows = n;
+        self.rows_declared = true;
+        self
+    }
+
+    /// A host **window** function, PostgreSQL's `CREATE FUNCTION … WINDOW` (extensibility.md
+    /// §4.2.10): a call `f(args) OVER (…)` computes each row's value with `kernel`, which reads the
+    /// arguments through its [`HostWindow`](crate::HostWindow). It is called only with OVER: without
+    /// one it fails with SQLSTATE `42809`, as a built-in window function does. It starts as
+    /// [`new`](Self::new) does — volatile, cost 1 — and not frame-sensitive
+    /// ([`frame_sensitive`](Self::frame_sensitive)). Its strictness is recorded but has no effect,
+    /// as in PostgreSQL. The cost is charged per row. Named parameters, defaults and VARIADIC work
+    /// as for a scalar function; a prepare hook or a size-scaled cost fails registration with
+    /// SQLSTATE `0A000`.
+    pub fn window<A: Into<DeclaredType>>(
+        name: impl Into<String>,
+        arg_types: Vec<A>,
+        result: impl Into<DeclaredType>,
+        kernel: HostWindowKernel,
+    ) -> Self {
+        HostFunction::with_kernel(
+            name,
+            arg_types,
+            result.into(),
+            Kernel::Window(std::sync::Arc::from(kernel)),
+        )
+    }
+
+    /// Declare whether a window function's value depends on the current row's frame (default
+    /// `false`). Only a frame-sensitive function reads its frame
+    /// ([`HostWindow::arg_in_frame`](crate::HostWindow::arg_in_frame),
+    /// [`HostWindow::frame_bounds`](crate::HostWindow::frame_bounds); SQLSTATE `0A000` otherwise);
+    /// for any other the frame clause is ignored, as PostgreSQL's `row_number` ignores it. Declaring
+    /// it on a function that is not a window function fails registration with SQLSTATE `22023`.
+    pub fn frame_sensitive(mut self, sensitive: bool) -> Self {
+        self.frame_sensitive = sensitive;
+        self.frame_declared = true;
+        self
+    }
+
+    /// The error of a set-returning or window function reached as a value (resolution never binds
+    /// one there; a defense).
+    fn not_a_value(&self) -> EngineError {
+        EngineError::new(
+            SqlState::UndefinedFunction,
+            format!("function {} is not a scalar function", self.name),
+        )
+    }
+
+    /// Whether the function is a scalar function: neither set-returning nor a window function
+    /// (builtin-registration.md D10's kinds).
+    pub(crate) fn scalar(&self) -> bool {
+        self.set.is_none() && self.window.is_none()
+    }
+
+    /// The one-kind-per-name kind of the function (builtin-registration.md D10).
+    pub(crate) fn func_kind(&self) -> crate::executor::FuncKind {
+        if self.set.is_some() {
+            crate::executor::FuncKind::SetReturning
+        } else if self.window.is_some() {
+            crate::executor::FuncKind::Window
+        } else {
+            crate::executor::FuncKind::Scalar
         }
     }
 
@@ -922,6 +1098,7 @@ impl HostFunction {
                 out
             }
             Kernel::Engine(_) => unreachable!("an engine kernel's call binds to its built-in node"),
+            Kernel::Set(_) | Kernel::Window(_) => Err(self.not_a_value()),
         }
     }
 
@@ -975,6 +1152,7 @@ impl HostFunction {
                 Ok(())
             })(),
             Kernel::Engine(_) => unreachable!("an engine kernel's call binds to its built-in node"),
+            Kernel::Set(_) | Kernel::Window(_) => Err(self.not_a_value()),
         };
         if res.is_ok()
             && let Some(failed) = ctx.unreported()
@@ -1535,7 +1713,7 @@ impl LaneScratch {
 /// (`to_builder`) shares the registered functions by reference rather than copying them.
 #[derive(Clone, Default)]
 pub(crate) struct ExtensionRegistry {
-    functions: Vec<std::sync::Arc<HostFunction>>,
+    pub(crate) functions: Vec<std::sync::Arc<HostFunction>>,
     /// The registered entry of each function's host result type, by function id (`None` for a
     /// built-in result), so binding a kernel's host result looks nothing up (extensibility.md
     /// §4.2.1 "The call path's floor"). Rebound whenever an entry is replaced.
@@ -1590,11 +1768,14 @@ impl ExtensionRegistry {
             Kernel::Engine(_) => Some("an engine kernel"),
             _ => None,
         };
+        // A TABLE or record set function has no one result type: its arguments resolve against a
+        // placeholder result, which `resolve_host_set` then clears (executor/host_srf.rs).
+        let declared_result = crate::executor::set_signature_result(&f);
         let (arg_types, result, generic) = crate::executor::resolve_host_signature(
             &self.hosts,
             &f.name,
             &f.declared_args,
-            &f.declared_result,
+            &declared_result,
             fixed_kernel,
         )?;
         f.generic = generic;
@@ -1620,9 +1801,13 @@ impl ExtensionRegistry {
         }
         // The call notation: names, defaults and VARIADIC (extensibility.md §4.2.7).
         crate::executor::resolve_call_notation(&self.hosts, &mut f)?;
+        // A set-returning function's output (executor/host_srf.rs) and a window function's facts
+        // (executor/host_window.rs).
+        crate::executor::resolve_host_set(&self.hosts, &mut f)?;
+        crate::executor::resolve_host_window(&mut f)?;
         // One kind per name (builtin-registration.md D10): whether a call is an aggregate, window
         // or set-returning function is decided from its name alone (extensibility.md §4.2.3).
-        self.check_name_kind("host function", &f.name, crate::executor::FuncKind::Scalar)?;
+        self.check_name_kind("host function", &f.name, f.func_kind())?;
         let slots = crate::executor::signature_slot_names(&f);
         if self
             .functions
@@ -1644,7 +1829,8 @@ impl ExtensionRegistry {
                 .iter()
                 .map(|t| crate::executor::hosts_resolved(&self.hosts, t))
                 .collect();
-            let result = crate::executor::hosts_resolved(&self.hosts, &f.result);
+            let result = crate::executor::set_static_result(&f)
+                .unwrap_or_else(|| crate::executor::hosts_resolved(&self.hosts, &f.result));
             f.static_types = Some(std::sync::Arc::new(crate::executor::HostCallTypes::of(
                 &args, &result,
             )));
@@ -1731,7 +1917,31 @@ impl ExtensionRegistry {
     /// Whether any registered host function has this (exact) name — the resolve-time routing
     /// gate (a host-only name is still routed to scalar-function resolution).
     pub(crate) fn has_function(&self, name: &str) -> bool {
-        self.functions.iter().any(|f| f.name == name)
+        self.functions.iter().any(|f| f.name == name && f.scalar())
+    }
+
+    /// Whether a registered set-returning host function has this name (a FROM-clause row source,
+    /// executor/host_srf.rs).
+    pub(crate) fn has_set_function(&self, name: &str) -> bool {
+        self.functions
+            .iter()
+            .any(|f| f.name == name && f.set.is_some())
+    }
+
+    /// Whether a registered host window function has this name (called only with OVER,
+    /// executor/host_window.rs).
+    pub(crate) fn has_window_function(&self, name: &str) -> bool {
+        self.functions
+            .iter()
+            .any(|f| f.name == name && f.window.is_some())
+    }
+
+    /// The kind of the first registered function of this name (builtin-registration.md D10).
+    pub(crate) fn function_kind(&self, name: &str) -> Option<crate::executor::FuncKind> {
+        self.functions
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| f.func_kind())
     }
 
     /// Resolve `(name, arg_types)` to a host-function **id** (a stable index into this frozen
@@ -1740,7 +1950,7 @@ impl ExtensionRegistry {
     pub(crate) fn resolve(&self, name: &str, arg_tys: &[SigType]) -> Option<usize> {
         self.functions
             .iter()
-            .position(|f| f.name == name && f.signature_matches(arg_tys))
+            .position(|f| f.name == name && f.scalar() && f.signature_matches(arg_tys))
     }
 
     /// Whether a registered function of this name may take a call of `n` arguments: its parameter
@@ -1749,7 +1959,7 @@ impl ExtensionRegistry {
     pub(crate) fn takes_call(&self, name: &str, n: usize) -> bool {
         self.functions
             .iter()
-            .any(|f| f.name == name && f.takes_arg_count(n))
+            .any(|f| f.name == name && f.scalar() && f.takes_arg_count(n))
     }
 
     /// The number of registered functions (ids are `0..len`).
@@ -1760,7 +1970,9 @@ impl ExtensionRegistry {
     /// Whether a variadic host function of this name exists, which the VARIADIC keyword may call
     /// (extensibility.md §4.2.7).
     pub(crate) fn has_variadic(&self, name: &str) -> bool {
-        self.functions.iter().any(|f| f.name == name && f.variadic)
+        self.functions
+            .iter()
+            .any(|f| f.name == name && f.scalar() && f.variadic)
     }
 
     /// The registered function at `id` (an index returned by [`resolve`](Self::resolve); stable for
@@ -1773,7 +1985,10 @@ impl ExtensionRegistry {
     /// §1 "Function results": its call carries its arguments' collation).
     pub(crate) fn function_result_collatable(&self, name: &str, arity: usize) -> bool {
         self.functions.iter().any(|f| {
-            f.name == name && f.takes_arg_count(arity) && crate::executor::result_may_collate(f)
+            f.name == name
+                && f.scalar()
+                && f.takes_arg_count(arity)
+                && crate::executor::result_may_collate(f)
         })
     }
 
@@ -1893,6 +2108,7 @@ impl ExtensionRegistry {
         // A cast binds a concrete function only (extensibility.md §4.2.6).
         let Some(func) = self.functions.iter().position(|f| {
             f.name == function
+                && f.scalar()
                 && f.generic.is_none()
                 && f.signature_matches(std::slice::from_ref(&src))
                 && f.result == dst
@@ -1986,11 +2202,9 @@ impl ExtensionRegistry {
         let l = self.hosts.sig_type(&o.left)?;
         let r = self.hosts.sig_type(&o.right)?;
         let sig = [l.clone(), r.clone()];
-        let Some(func) = self
-            .functions
-            .iter()
-            .position(|f| f.name == o.function && f.generic.is_none() && f.signature_matches(&sig))
-        else {
+        let Some(func) = self.functions.iter().position(|f| {
+            f.name == o.function && f.scalar() && f.generic.is_none() && f.signature_matches(&sig)
+        }) else {
             return Err(EngineError::new(
                 SqlState::UndefinedFunction,
                 format!(
@@ -2111,11 +2325,9 @@ impl ExtensionRegistry {
         }
         let r = self.hosts.sig_type(&o.right)?;
         let sig = [r.clone()];
-        let Some(func) = self
-            .functions
-            .iter()
-            .position(|f| f.name == o.function && f.generic.is_none() && f.signature_matches(&sig))
-        else {
+        let Some(func) = self.functions.iter().position(|f| {
+            f.name == o.function && f.scalar() && f.generic.is_none() && f.signature_matches(&sig)
+        }) else {
             return Err(EngineError::new(
                 SqlState::UndefinedFunction,
                 format!(

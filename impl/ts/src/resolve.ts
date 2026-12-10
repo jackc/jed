@@ -1,3 +1,4 @@
+import { windowRequiresOver } from "./host_window.ts";
 import { cancellationCheckpoint } from "./cancel.ts";
 import { float32FromText } from "./float_input.ts";
 import { codePointCount } from "./memsize.ts";
@@ -1893,15 +1894,23 @@ function resolveFuncCallExpr(
     }
     return resolveWindowCall(
       scope,
-      { name: e.name, args: e.args, star: e.star, over: e.over, filter: e.filter },
+      {
+        name: e.name,
+        args: e.args,
+        star: e.star,
+        over: e.over,
+        filter: e.filter,
+        argNames: e.argNames,
+        variadic: e.variadic,
+      },
       ag,
       params,
     );
   }
   // A window-only function (row_number/…) used WITHOUT OVER is 42809 (PG's wrong_object_type,
   // not the windowing_error 42P20 it uses for a window in WHERE — window.md §7, oracle-verified).
-  if (isWindowOnlyName(e.name)) {
-    throw engineError("wrong_object_type", `window function ${e.name} requires an OVER clause`);
+  if (isWindowOnlyName(e.name) || (hostRegistryOf(scope)?.hasWindowFunction(e.name) ?? false)) {
+    throw windowRequiresOver(e.name);
   }
   const r = resolveFuncCall(scope, e, ag, params);
   // A host call's input collation (HostContext.collation), from its arguments as written.

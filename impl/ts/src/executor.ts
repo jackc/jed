@@ -236,6 +236,7 @@ import {
   exprNamesType,
   UDT_DETAIL,
   insertTargetedError,
+  isSetReturningName,
   rejectGeneratedStructure,
 } from "./generated.ts";
 import type { ManifestEntry } from "./commit_manifest.ts";
@@ -321,6 +322,7 @@ import {
   emptyPlanEstimate,
   estimateCandidate,
   estimateSelectivity,
+  clampEstimate,
   fractionSelectivity,
   leafEstimatedPlan,
   notSelectivity,
@@ -496,10 +498,14 @@ import {
   funcArguments,
   funcCreateStatement,
   funcDefKey,
+  funcDefKind,
   funcDisplay,
   funcEntryOf,
   funcKey,
   funcRegistry,
+  funcReturns,
+  funcReturnType,
+  funcType,
   funcTypeSpelling,
   functionsNamed,
   functionsNamingType,
@@ -512,7 +518,12 @@ import {
   tableRowTypeFunctions,
 } from "./funcdef.ts";
 import { kernelComponent } from "./kernel_registry.ts";
-import { builtinFuncKind, describeFuncKind, type HostAggEntry } from "./host_aggregate.ts";
+import {
+  builtinFuncKind,
+  describeFuncKind,
+  type FuncKind,
+  type HostAggEntry,
+} from "./host_aggregate.ts";
 import {
   adoptHostSlot,
   alterHostGate,
@@ -538,6 +549,7 @@ import {
   polymorphicFamily,
   resolveFuncCallWithHosts,
   resolveHandRoutedCall,
+  resolveHostFunctionCall,
   resolveHostOnlyCall,
   setReturningFamilies,
   sigColType,
@@ -552,8 +564,16 @@ import {
   formIndexes,
   formSigs,
   type HostCallForm,
+  checkNamedCall,
   namedCall,
+  namedCallNoMatch,
 } from "./host_call_form.ts";
+import {
+  HostSetStream,
+  hostSetRowsSteps,
+  openHostSetSteps,
+} from "./host_srf.ts";
+import { windowRequiresOver } from "./host_window.ts";
 import {
   type HostCastEntry,
   type HostGistEntry,
@@ -657,6 +677,7 @@ import {
   type DefSet,
   type DefType,
   defFunction,
+  defFunctionWhere,
   definitionsNamingType,
   definitionsUsing,
   defRTs,
@@ -1935,6 +1956,9 @@ function checkRestatedFacts(cf: CreateFunction, k: FuncKernel): void {
   if (cf.cost !== null && cf.cost !== f.cost) {
     throw mismatch("cost", `COST ${f.cost}`, `COST ${cf.cost}`);
   }
+  if (cf.rows !== null && k.host !== null && cf.rows !== k.host.rows) {
+    throw mismatch("row estimate", `ROWS ${k.host.rows}`, `ROWS ${cf.rows}`);
+  }
 }
 
 // checkFuncParams checks a parameter list as PostgreSQL does (42P13): a VARIADIC parameter is the
@@ -1964,7 +1988,20 @@ function checkReplaceable(old: FuncDef, d: FuncDef): void {
     engineError("invalid_function_definition", msg).hinted(
       `Use DROP FUNCTION ${funcDisplay(old)} first.`,
     );
-  if (old.result !== d.result) throw fail("cannot change return type of existing function");
+  if (old.window !== d.window) {
+    throw engineError("wrong_object_type", "cannot change routine kind").withDetail(
+      `${JSON.stringify(old.name)} ${old.window ? "is a window function." : "is a function."}`,
+    );
+  }
+  if (old.set !== d.set || funcReturnType(old) !== funcReturnType(d)) {
+    throw fail("cannot change return type of existing function");
+  }
+  if (funcReturnType(old) === "record" && funcReturns(old) !== funcReturns(d)) {
+    // A row type of two or more columns keeps its names and types (PostgreSQL's equalRowTypes).
+    throw engineError("invalid_function_definition", "cannot change return type of existing function")
+      .withDetail("Row type defined by OUT parameters is different.")
+      .hinted(`Use DROP FUNCTION ${funcDisplay(old)} first.`);
+  }
   old.params.forEach((p, i) => {
     if (p.name !== "" && p.name !== d.params[i]!.name) {
       throw fail(`cannot change name of input parameter ${JSON.stringify(p.name)}`);
@@ -6399,6 +6436,25 @@ export class Engine {
       }
       return leafEstimatedPlan(clonePlanEstimate(body.root));
     }
+    if (rel.srf !== undefined && rel.srf.kind === "host") {
+      // A set-returning host call (host_srf.ts): its declared ROWS, each row one generated_row and
+      // the function's declared cost (counted as operator_eval, as a host call's cost is), its
+      // arguments once.
+      const call = rel.srf.args[0] as Extract<RExpr, { kind: "hostFunc" }>;
+      const rows = rel.srf.hostRows!;
+      const estimate = emptyPlanEstimate(rows);
+      addPlanUnit(estimate, UNIT_GENERATED_ROW, rows);
+      addPlanUnit(
+        estimate,
+        UNIT_OPERATOR_EVAL,
+        saturatingEstimateAdd(
+          this.estimateSumExprNodes(call.args),
+          saturatingEstimateMultiply(rows, call.cost),
+        ),
+      );
+      this.addExpressionListSubqueries(estimate, call.args, 1n, ctx);
+      return leafEstimatedPlan(estimate);
+    }
     if (rel.srf !== undefined) {
       const rows = rel.srf.kind.startsWith("jed_")
         ? this.estimateCatalogRows(rel.srf)
@@ -6807,6 +6863,20 @@ export class Engine {
             );
       this.capStreamingScanEstimate(plan, sp, cap);
     }
+    if (sp.limit !== null && hostSetStreamEligible(sp) && !whereContradiction(sp)) {
+      // A streamed set-returning host call stops pulling at the LIMIT window (host_srf.ts).
+      const target = saturatingEstimateAdd(sp.limit, sp.offset ?? 0n);
+      const cap =
+        sp.filter === null
+          ? target
+          : this.requiredEstimateInput(
+              this.estimatePredicateSelectivityWithStatistics(sp, sp.filter),
+              target,
+              plan.root.rows,
+              plan.root.logicalRows,
+            );
+      capHostSetEstimate(plan, sp, cap);
+    }
     const filter = postJoinFilter(sp);
     if (filter !== null) {
       const inputRows = plan.root.rows;
@@ -6891,7 +6961,7 @@ export class Engine {
     if (sp.hasWindow) {
       const local = Array<bigint>(ESTIMATOR_UNIT_COUNT).fill(0n);
       let nodes = this.estimateSumExprNodes(sp.windowKeys);
-      for (const spec of sp.windowSpecs)
+      for (const spec of sp.windowSpecs) {
         nodes = saturatingEstimateAdd(
           nodes,
           saturatingEstimateAdd(
@@ -6899,6 +6969,15 @@ export class Engine {
             estimatorOperatorNodes(spec.filter ?? null),
           ),
         );
+        if (spec.host !== undefined) {
+          // A host window function charges its declared cost per row, counted as operator_eval as a
+          // host call's cost is (host_window.ts).
+          nodes = saturatingEstimateAdd(
+            nodes,
+            (spec.host as Extract<RExpr, { kind: "hostFunc" }>).cost,
+          );
+        }
+      }
       local[UNIT_OPERATOR_EVAL] = saturatingEstimateMultiply(nodes, plan.root.rows);
       local[UNIT_WINDOW_RESULT] = saturatingEstimateMultiply(
         plan.root.rows,
@@ -14146,9 +14225,20 @@ export class Engine {
         `permission denied: binding host kernel ${cf.kernel} is not permitted in this session`,
       );
     }
-    // One kind per name (D10): a built-in or preloaded aggregate, window or set-returning name.
+    // One kind per name (D10): a built-in or preloaded aggregate, window, or set-returning name for
+    // a scalar definition (a scalar name for a set-returning one).
+    let want: FuncKind = "scalar";
+    if (cf.window && cf.set) {
+      // PostgreSQL accepts the definition and fails its every call (42P13); no kernel could return a
+      // set of rows per window row, so jed refuses it here.
+      throw engineError("invalid_function_definition", "window functions cannot return sets");
+    } else if (cf.set) {
+      want = "setReturning";
+    } else if (cf.window) {
+      want = "window";
+    }
     const kind = builtinFuncKind(cf.name);
-    if (kind !== "none" && kind !== "scalar") {
+    if (kind !== "none" && kind !== want) {
       throw engineError(
         "duplicate_function",
         `function ${cf.name}: a built-in ${describeFuncKind(kind)} has this name`,
@@ -14161,13 +14251,34 @@ export class Engine {
       throw engineError("duplicate_function", `function ${cf.name}: an aggregate has this name`);
     }
     const snap = this.readSnap();
-    const d: FuncDef = { name: cf.name, params: [], result: "", kernel: "", version: 0 };
+    const d: FuncDef = {
+      name: cf.name,
+      params: [],
+      result: "",
+      set: false,
+      columns: null,
+      window: cf.window,
+      kernel: "",
+      version: 0,
+    };
     for (const p of cf.params) {
       const t = atPosition(p.typeLoc, () => funcTypeSpelling(snap, p.typeName, p.array));
       d.params.push({ name: p.name, type: t, variadic: p.variadic, default: p.default });
     }
-    d.result = atPosition(cf.resultLoc, () => funcTypeSpelling(snap, cf.result, cf.resultArray));
+    this.defineResult(cf, d);
     const { args, result } = boundSignature(snap, d);
+    this.checkDefinitionKind(d, want);
+    // ROWS (PostgreSQL's compute_function_attributes, then CreateFunction): positive, and only on a
+    // set-returning definition (22023).
+    if (cf.rows !== null) {
+      if (cf.rows < 1n) throw engineError("invalid_parameter_value", "ROWS must be positive");
+      if (!d.set) {
+        throw engineError(
+          "invalid_parameter_value",
+          "ROWS is not applicable when function does not return a set",
+        );
+      }
+    }
     // The signature's uniqueness, or OR REPLACE's rules, before the kernel, as PostgreSQL's
     // ProcedureCreate runs before the language's validator.
     const old = snap.functions.get(funcKey(d));
@@ -14196,7 +14307,7 @@ export class Engine {
     }
     d.kernel = cf.kernel;
     d.version = kernelVersion(k);
-    const bad = checkContract(k, d.name, args, result);
+    const bad = checkContract(k, d.name, args, result, d.window);
     if (bad !== null) throw bad;
     checkRestatedFacts(cf, k);
     const reg = this.hostRegistry();
@@ -14219,6 +14330,98 @@ export class Engine {
     });
     this.working().putFunction(d);
     return done;
+  }
+
+  // defineResult sets definition d's result from CREATE FUNCTION's RETURNS: a type, SETOF a type
+  // (record included), or TABLE(name type, …), whose names are distinct (42P13). A set of a
+  // composite or table row type, which PostgreSQL expands into its fields, and a TABLE column of a
+  // pseudo-type are 0A000.
+  private defineResult(cf: CreateFunction, d: FuncDef): void {
+    const snap = this.readSnap();
+    d.set = cf.set;
+    if (cf.columns !== null) {
+      d.columns = [];
+      cf.columns.forEach((c, i) => {
+        if (cf.columns!.slice(0, i).some((p) => p.name === c.name)) {
+          throw positionedAt(
+            engineError(
+              "invalid_function_definition",
+              `parameter name ${JSON.stringify(c.name)} used more than once`,
+            ),
+            c.typeLoc,
+          );
+        }
+        const t = atPosition(c.typeLoc, () => funcTypeSpelling(snap, c.typeName, c.array));
+        let pseudo = false;
+        try {
+          pseudo = funcType(snap, t).pseudo;
+        } catch {
+          pseudo = false;
+        }
+        if (pseudo) {
+          throw positionedAt(
+            engineError(
+              "feature_not_supported",
+              `a RETURNS TABLE column of type ${t} is not supported`,
+            ),
+            c.typeLoc,
+          );
+        }
+        d.columns!.push({ name: c.name, type: t, variadic: false, default: null });
+      });
+      return;
+    }
+    if (cf.set && cf.result === "record" && !cf.resultArray) {
+      d.result = "record";
+      return;
+    }
+    const res = atPosition(cf.resultLoc, () => funcTypeSpelling(snap, cf.result, cf.resultArray));
+    d.result = res;
+    if (cf.set) {
+      let composite = false;
+      try {
+        const bt = funcType(snap, res);
+        composite = !bt.pseudo && bt.rt.kind === "composite";
+      } catch {
+        composite = false;
+      }
+      if (composite) {
+        throw positionedAt(
+          engineError(
+            "feature_not_supported",
+            `RETURNS SETOF ${res} is not supported: declare its columns with RETURNS TABLE`,
+          ),
+          cf.resultLoc,
+        );
+      }
+    }
+  }
+
+  // checkDefinitionKind applies D10 among a name's registrations: a set-returning definition beside
+  // a preloaded or defined scalar function of its name, or the reverse, is 42723 (the definition it
+  // replaces aside).
+  private checkDefinitionKind(d: FuncDef, want: FuncKind): void {
+    const base = this.session.environment.hostFunctions();
+    if (base !== null) {
+      for (const f of base.entries().slice(0, base.fileBase)) {
+        if (f.name === d.name && f.funcKind() !== want) {
+          throw engineError(
+            "duplicate_function",
+            `function ${d.name}: a host ${describeFuncKind(f.funcKind())} has this name`,
+          );
+        }
+      }
+    }
+    for (const o of functionsNamed(this.readSnap(), d.name)) {
+      if (funcKey(o) === funcKey(d)) continue;
+      const k = funcDefKind(o);
+      if (k !== want) {
+        throw engineError(
+          "duplicate_function",
+          `function ${d.name}: a ${describeFuncKind(k)} has this name`,
+        );
+      }
+    }
   }
 
   // checkFuncDefault validates parameter i's DEFAULT (D12 item 2): the structural rules of a column
@@ -14546,7 +14749,7 @@ export class Engine {
       let bad: EngineError | null;
       try {
         const { args, result } = boundSignature(snap, d);
-        bad = checkContract(k, d.kernel, args, result);
+        bad = checkContract(k, d.kernel, args, result, d.window);
       } catch (e) {
         bad = e as EngineError;
       }
@@ -14586,8 +14789,9 @@ export class Engine {
   private executeAlterFunction(af: AlterFunction): Outcome {
     const d = this.resolveFuncRef(af.func);
     checkReservedName("function", af.newName);
+    const want = funcDefKind(d);
     const kind = builtinFuncKind(af.newName);
-    if (kind !== "none" && kind !== "scalar") {
+    if (kind !== "none" && kind !== want) {
       throw engineError(
         "duplicate_function",
         `function ${af.newName}: a built-in ${describeFuncKind(kind)} has this name`,
@@ -14603,6 +14807,7 @@ export class Engine {
     if (this.readSnap().functions.has(funcKey(nd))) {
       throw engineError("duplicate_function", `function ${funcDisplay(nd)} already exists`);
     }
+    this.checkDefinitionKind(nd, want);
     const uses = this.funcUses(d, []);
     if (uses.length > 0) {
       throw engineError(
@@ -14632,7 +14837,7 @@ export class Engine {
       out.push([
         textValue(d.name),
         textValue(funcArguments(d)),
-        textValue(d.result),
+        textValue(funcReturns(d)),
         textValue(d.kernel),
         textValue(funcCreateStatement(d)),
       ]);
@@ -15262,13 +15467,17 @@ export class Engine {
       const t = declaredDefType(snap, "a cast function", cc.funcArgs[0]!);
       const id = defFunction(reg, cc.func, [t]);
       if (id === null) {
+        // A window function of the signature is not a normal function (PostgreSQL's 42P17).
+        if (defFunctionWhere(reg, cc.func, [t], (f) => f.window !== null) !== null) {
+          throw engineError("invalid_object_definition", "cast function must be a normal function");
+        }
         throw engineError("undefined_function", `function ${cc.func}(${t.sp}) does not exist`);
       }
       fn = id;
     } else {
       const ids: number[] = [];
       (reg?.entries() ?? []).forEach((f, i) => {
-        if (f.name === cc.func) ids.push(i);
+        if (f.name === cc.func && f.scalar()) ids.push(i);
       });
       if (ids.length === 0) {
         throw engineError(
@@ -28274,31 +28483,154 @@ export class Engine {
     ctes: CteBinding[],
     ptypes: ParamTypes,
   ): { table: Table; srf: SrfPlan } {
+    // A set-returning host function or definition (host_srf.ts): its own name, or, once the built-in
+    // resolver declines a call with 42883, a built-in set-returning name it overloads.
+    const reg = this.hostRegistry();
+    const hostSet = (): { table: Table; srf: SrfPlan } => {
+      const argScope = new Scope([], this, parent, true, ctes);
+      argScope.hints = { unseen: [], onClause: false, lateralActive: true };
+      return this.resolveHostSRF(name, args, argNames, alias, columnDefs, argScope, ptypes);
+    };
+    const hasSet = reg?.hasSetFunction(name) ?? false;
+    if (hasSet && !isSetReturningName(name)) return hostSet();
+    // A host window function is called only with OVER (PostgreSQL's 42809 in FROM too).
+    if ((reg?.hasWindowFunction(name) ?? false) && !isSetReturningName(name)) {
+      throw windowRequiresOver(name);
+    }
     // A host argument converts by a retry once the resolution as written declines it, into the
     // family of the function's [[set_returning]] rows (host-types.md §5.2 "A resolver-routed
     // function's argument"). The probe scope is the arguments' own, fresh per call.
     const probe = new Scope([], this, parent, true, ctes);
     probe.hints = { unseen: [], onClause: false, lateralActive: true };
     const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
-    return hostOperandStep(
-      probe,
-      null,
+    try {
+      return hostOperandStep(
+        probe,
+        null,
+        args,
+        setReturningFamilies(name),
+        (ops) =>
+          this.resolveSRFAsWritten(
+            name,
+            ops ?? args,
+            argNames,
+            alias,
+            columnDefs,
+            parent,
+            ctes,
+            ptypes,
+          ),
+        forbidden,
+        ptypes,
+      );
+    } catch (err) {
+      if (hasSet && isUndefinedFunction(err)) return hostSet();
+      throw err;
+    }
+  }
+
+  // resolveHostSRF resolves a FROM-clause call of a set-returning host function or function
+  // definition (functions.md §10, extensibility.md §4.2.9): the call matches the set functions of
+  // its name as a scalar call matches the scalar ones (exact signature, argument coercion, the
+  // bare-literal retry, named notation and defaults), and its relation is built from the chosen
+  // function's output — SETOF t one column named by the alias or the function, TABLE(…) its named
+  // columns (a one-column TABLE's column keeps its name under an alias), record the call's
+  // column-definition list. A column-definition list on any other function, or none on a record
+  // function, is 42601.
+  private resolveHostSRF(
+    name: string,
+    args: Expr[],
+    argNames: (string | null)[],
+    alias: string | null,
+    columnDefs: TypeFieldDef[] | null,
+    argScope: Scope,
+    ptypes: ParamTypes,
+  ): { table: Table; srf: SrfPlan } {
+    const reg = this.hostRegistry();
+    const fc: FuncCallArgs = {
+      name,
       args,
-      setReturningFamilies(name),
-      (ops) =>
-        this.resolveSRFAsWritten(
-          name,
-          ops ?? args,
-          argNames,
-          alias,
-          columnDefs,
-          parent,
-          ctes,
-          ptypes,
-        ),
-      forbidden,
-      ptypes,
-    );
+      argNames,
+      star: false,
+      distinct: false,
+      variadic: false,
+    };
+    checkNamedCall(fc);
+    // A column-definition list is the record call's row type, which its context describes.
+    let defCols: Column[] = [];
+    if (columnDefs !== null) {
+      checkColdefNames(columnDefs);
+      const fields: { name: string; type: ResolvedType }[] = [];
+      for (const d of columnDefs) {
+        const ty = this.resolveColdefType(d);
+        defCols.push(syntheticColumn(d.name, ty));
+        fields.push({ name: d.name, type: resolvedTypeOfCol(ty, this) });
+      }
+      argScope.srfRow = { kind: "composite", name: null, fields };
+    }
+    const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
+    const r = resolveHostFunctionCall(argScope, fc, forbidden, ptypes, "setReturning");
+    if (r === null) {
+      if (namedCall(argNames)) throw namedCallNoMatch(reg, fc);
+      throw noFuncOverload(name);
+    }
+    const node = r.node as Extract<RExpr, { kind: "hostFunc" }>;
+    const fn = node.fn;
+    const set = fn.set!;
+    const notRecord = (): Error =>
+      engineError(
+        "syntax_error",
+        'a column definition list is only allowed for functions returning "record"',
+      );
+    let table: Table;
+    let cols: ResolvedType[];
+    switch (set.form) {
+      case "of": {
+        if (columnDefs !== null) throw notRecord();
+        table = srfTable(name, alias, typeFromResolved(r.type));
+        // The column carries the call's input collation as an implicit one, as a built-in
+        // set-returning function's does (collation.md §1).
+        if (rtCollatable(r.type)) {
+          setSyntheticCollation(table.columns[0]!, combineDerivs(argScope, args));
+        }
+        cols = [r.type];
+        break;
+      }
+      case "table": {
+        if (columnDefs !== null) throw notRecord();
+        const fields = (set.row as Extract<ResolvedType, { kind: "composite" }>).fields;
+        const sc: [string, Type][] = fields.map((f) => [f.name, typeFromResolved(f.type)]);
+        cols = fields.map((f) => f.type);
+        if (sc.length === 1) {
+          // PostgreSQL's one-column TABLE: an OUT parameter's name, kept under an alias, and a
+          // scalar function's relation (its label is a whole-row reference to the column).
+          table = srfTable(name, null, sc[0]![1]);
+          table.columns[0]!.name = sc[0]![0];
+        } else {
+          table = srfTableCols(name, alias, sc);
+        }
+        break;
+      }
+      case "record": {
+        if (columnDefs === null) {
+          throw engineError(
+            "syntax_error",
+            'a column definition list is required for functions returning "record"',
+          );
+        }
+        table = srfTableCols(alias ?? name, null, []);
+        table.columns = defCols;
+        defCols = [];
+        cols = (argScope.srfRow as Extract<ResolvedType, { kind: "composite" }>).fields.map(
+          (f) => f.type,
+        );
+        break;
+      }
+    }
+    return {
+      table,
+      srf: { kind: "host", args: [node], hostCols: cols, hostRows: set.rows },
+    };
   }
 
   // resolveSRFAsWritten is resolveSRF over the arguments as given.
@@ -31672,6 +32004,8 @@ export class Engine {
         return yield* this.unnestRowsSteps(srf, env, meter, mask);
       case "unnest_record":
         return yield* this.unnestRecordRowsSteps(srf, env, meter, mask);
+      case "host":
+        return yield* hostSetRowsSteps(srf.args[0]!, srf.hostCols!, env, meter, mask);
       case "generate_series":
         return yield* this.generateSeriesRowsSteps(srf, env, meter, mask);
       case "jsonb_array_elements":
@@ -34321,6 +34655,9 @@ export class Engine {
     // A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below runs
     // over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
     const fast = !whereContradiction(plan);
+    // A set-returning host call alone in FROM streams (host_srf.ts): its kernel is pulled only as far
+    // as the WHERE, OFFSET and LIMIT need.
+    if (fast && hostSetStreamEligible(plan)) return yield* this.execHostSetStreamSteps(plan, env, meter);
     const streamed = yield* this.execSelectFastSteps(plan, env, meter, params, fast);
     if (streamed !== null) return streamed;
 
@@ -34362,6 +34699,40 @@ export class Engine {
       materialized,
       relWork,
     );
+  }
+
+  // execHostSetStream starts the call and returns an emitter that pulls its rows lazily
+  // (streaming.md §4): each pulled row is filtered and, past the OFFSET, emitted — charged
+  // row_produced and projected by the emitter's drive — so a LIMIT, or a Query consumer that stops,
+  // never asks the kernel for a row it does not use. Under full drain the rows and the cost are the
+  // buffered path's (materializeSrfRows), which a join or sort over the call takes.
+  private *execHostSetStreamSteps(plan: SelectPlan, env: EvalEnv, meter: Meter): Steps<Emitter> {
+    const start = meter.accrued;
+    const srf = plan.rels[0]!.srf!;
+    const run = yield* openHostSetSteps(srf.args[0]!, srf.hostCols!, env, meter);
+    const stream = new HostSetStream(
+      run,
+      plan.filter,
+      env,
+      meter,
+      plan.offset ?? 0n,
+      meter.accrued - start,
+      (genWork, filterWork) => {
+        if (this.explainActualProfile == null) return;
+        const root = selectActualRootNode(plan);
+        const node = selectActualRelNode(plan.rels[0]!);
+        if (root !== node) this.recordExplainActual(node, genWork);
+        if (plan.filter !== null && root !== "Filter") {
+          this.recordExplainActualParent("Filter", genWork + filterWork);
+        }
+      },
+    );
+    const limit = plan.limit;
+    const end =
+      limit === null || limit > BigInt(Number.MAX_SAFE_INTEGER)
+        ? Number.MAX_SAFE_INTEGER
+        : Number(limit);
+    return sortedEmitter(stream, end);
   }
 
   // execSelectFast runs a SELECT through the first fast path that takes it, or returns null for the
@@ -48528,6 +48899,10 @@ export type SrfKind =
   // unnest(record[]) AS u(c type, …) — one row per anonymous-record element, its fields spread over
   // the column-definition list's columns (recordCols; composite.md §13).
   | "unnest_record"
+  // A set-returning host function or function definition (host_srf.ts, extensibility.md §4.2.9) —
+  // its kernel's rows, pulled one at a time. `args` is the single hostFunc call node (never
+  // evaluated as a value); hostCols are its columns' types and hostRows its declared row estimate.
+  | "host"
   | "jsonb_array_elements"
   | "jsonb_array_elements_text"
   | "jsonb_object_keys"
@@ -48609,6 +48984,10 @@ export type SrfPlan = {
   // introspection.md §5): "main" (also the unqualified default), "temp", or an exact
   // attachment name. Absent for every other kind.
   introspectScope?: string;
+  // hostCols are a `host` relation's column types (each row is checked against them), hostRows its
+  // declared row estimate (HostFunctionSpec.rows, ROWS n).
+  hostCols?: ResolvedType[];
+  hostRows?: bigint;
 };
 
 // catalogRelKind classifies a relation name as a built-in catalog relation (introspection.md §5):
@@ -49025,6 +49404,23 @@ export function applySrfColumnAliases(
     );
   }
   for (let i = 0; i < aliases.length; i++) table.columns[i]!.name = aliases[i]!;
+}
+
+// syntheticColumn is a computed relation's plain column: a name and a type, nothing else.
+function syntheticColumn(name: string, type: Type): Column {
+  return {
+    name,
+    type,
+    decimal: null,
+    varcharLen: null,
+    temporal: null,
+    primaryKey: false,
+    notNull: false,
+    default: null,
+    defaultExpr: null,
+    identity: null,
+    collation: null,
+  };
 }
 
 // srfTableCols builds a MULTI-COLUMN synthetic table for a set-returning function (C0,
@@ -49857,6 +50253,44 @@ function pushedFilterDetail(sp: SelectPlan, i: number, detail: string, verbose: 
   return detail === "" ? part : `${detail}; ${part}`;
 }
 
+// capHostSetEstimate caps a streamed set-returning host call's estimate at the rows its LIMIT window
+// pulls: its generated rows and their declared cost.
+function capHostSetEstimate(plan: EstimatedPlan, sp: SelectPlan, requested: bigint): void {
+  if (plan.nodes.length === 0) return;
+  const cap = clampEstimate(requested);
+  const rows = plan.root.units[UNIT_GENERATED_ROW]!;
+  if (cap >= rows) return;
+  const delta = rows - cap;
+  plan.root.rows = cap;
+  plan.root.units[UNIT_GENERATED_ROW] = cap;
+  const call = sp.rels[0]!.srf!.args[0] as Extract<RExpr, { kind: "hostFunc" }>;
+  let reduction = saturatingEstimateMultiply(delta, call.cost);
+  if (reduction > plan.root.units[UNIT_OPERATOR_EVAL]!) {
+    reduction = plan.root.units[UNIT_OPERATOR_EVAL]!;
+  }
+  plan.root.units[UNIT_OPERATOR_EVAL] = plan.root.units[UNIT_OPERATOR_EVAL]! - reduction;
+  plan.nodes[0] = plan.root;
+}
+
+// hostSetStreamEligible reports a plan that streams its set-returning host call
+// (execHostSetStream): one relation, the call, and nothing that needs all its rows — no join,
+// aggregate, window, ORDER BY or DISTINCT. A LIMIT then stops pulling the kernel once it is filled.
+function hostSetStreamEligible(plan: SelectPlan): boolean {
+  return (
+    plan.rels.length === 1 &&
+    plan.rels[0]!.srf !== null &&
+    plan.rels[0]!.srf !== undefined &&
+    plan.rels[0]!.srf.kind === "host" &&
+    plan.joins.length === 0 &&
+    !plan.isAgg &&
+    !plan.hasWindow &&
+    plan.order.length === 0 &&
+    plan.orderExprs.length === 0 &&
+    !plan.distinct &&
+    plan.distinctOn === 0
+  );
+}
+
 function selectActualRootNode(sp: SelectPlan): string {
   if (sp.limit !== null || sp.offset !== null) return "Limit";
   if (sp.distinctOn > 0) return "Distinct";
@@ -50618,6 +51052,10 @@ export type WindowSpec = {
   aggCollation?: Collation | null;
   // A host window aggregate's entry (aggPlan "hostAgg" — see AggSpec.host).
   aggHost?: HostAggEntry;
+  // A host window function's call node (plan "hostWindow", host_window.ts): its function, argument
+  // types, input collation and call types. Its arguments are args, in parameter order (the node's
+  // own args are cleared).
+  host?: RExpr;
 };
 
 // ResolvedFrame is a resolved window frame (spec/design/window.md §6): ROWS physical offsets,
@@ -50671,7 +51109,10 @@ export type WindowPlan =
   | "lastValue"
   // NTH_VALUE(v, n) — the value of the frame's n-th row, NULL if the frame has < n rows (S4).
   // args[0] is the value, args[1] the position; frame-sensitive.
-  | "nthValue";
+  | "nthValue"
+  // A host window function (builtin-registration.md §3.4 item 5, host_window.ts): its kernel
+  // computes each row's value through a window accessor; WindowSpec.host is the call.
+  | "hostWindow";
 
 // Acc is a running aggregate accumulator (one per AggSpec), folded per input row then finalized.
 // For float SUM/AVG the finite inputs fold into `floatTotal` in scan order (a STREAMING running total —
@@ -54069,13 +54510,66 @@ export function isWindowOnlyName(name: string): boolean {
 // (spec/design/window.md §5.1). Valid only in a window query's projection (ag.window set);
 // anywhere else (WHERE / JOIN ON / HAVING / an aggregate query) it is 42P20. The call collects
 // into a WindowSpec and resolves to the synthetic slot base + windowIndex. S0: only row_number().
+//
+// A host window function (host_window.ts) is resolved by its name's window functions. One that
+// overloads a built-in window function's name is reached when the built-in declines the call (42883
+// or 42804), the built-in deciding first as jed's registrations precede a host's (D1); its error
+// stands when no host window function takes the call either.
 export function resolveWindowCall(
   scope: Scope,
-  e: { name: string; args: Expr[]; star: boolean; over: WindowDef; filter?: Expr | null },
+  e: WindowCallArgs,
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
+  if (!(hostRegistryOf(scope)?.hasWindowFunction(e.name) ?? false)) {
+    return resolveWindowCallWith(scope, e, ag, params, false);
+  }
+  if (!isWindowOnlyName(e.name)) return resolveWindowCallWith(scope, e, ag, params, true);
+  const mark = aggMark(ag);
+  try {
+    return resolveWindowCallWith(scope, e, ag, params, false);
+  } catch (err) {
+    if (
+      !(
+        isUndefinedFunction(err) ||
+        (err instanceof EngineError && err.state === "datatype_mismatch")
+      )
+    ) {
+      throw err;
+    }
+    aggRewind(ag, mark);
+    try {
+      return resolveWindowCallWith(scope, e, ag, params, true);
+    } catch (herr) {
+      if (isUndefinedFunction(herr)) throw err;
+      throw herr;
+    }
+  }
+}
+
+// WindowCallArgs is a window-function call as resolveWindowCall reads it.
+export type WindowCallArgs = {
+  name: string;
+  args: Expr[];
+  star: boolean;
+  over: WindowDef;
+  filter?: Expr | null;
+  argNames?: (string | null)[];
+  variadic?: boolean;
+};
+
+// resolveWindowCallWith is resolveWindowCall over jed's window functions and aggregates, or with
+// host over the host window functions of the name.
+function resolveWindowCallWith(
+  scope: Scope,
+  e: WindowCallArgs,
+  ag: AggCtx,
+  params: ParamTypes,
+  host: boolean,
+): { node: RExpr; type: ResolvedType } {
   const lname = e.name;
+  // A host window function's call node (WindowSpec.host).
+  let hostCall: RExpr | undefined;
   // The plan + result type from the function name. S0: only row_number(); an aggregate name with
   // OVER (a window aggregate) is deferred to S3; any other name is 42883.
   let plan: WindowPlan;
@@ -54115,7 +54609,29 @@ export function resolveWindowCall(
         groupingSpecs: ag.groupingSpecs,
       }
     : { collecting: false, groupKeys: [], specs: [] };
-  if (lname in noArgI64) {
+  if (host) {
+    // A host window function (host_window.ts): its arguments, in parameter order, are the spec's;
+    // the call node keeps the function, the arguments' types and the input collation.
+    const fc: FuncCallArgs = {
+      name: lname,
+      args: e.star ? [] : e.args,
+      argNames: e.star ? [] : (e.argNames ?? []),
+      star: false,
+      distinct: false,
+      variadic: e.variadic ?? false,
+    };
+    const r = resolveHostFunctionCall(scope, fc, sub, params, "window");
+    if (r === null) {
+      if (namedCall(fc.argNames)) throw namedCallNoMatch(hostRegistryOf(scope), fc);
+      throw noFuncOverload(lname);
+    }
+    const node = r.node as Extract<RExpr, { kind: "hostFunc" }>;
+    plan = "hostWindow";
+    result = r.type;
+    hostCall = node;
+    wargs.push(...node.args);
+    node.args = [];
+  } else if (lname in noArgI64) {
     if (e.star || e.args.length !== 0) {
       throw engineError("undefined_function", `${lname} takes no arguments`).hinted(
         FUNCTION_NO_MATCH,
@@ -54428,7 +54944,11 @@ export function resolveWindowCall(
     throw engineError("windowing_error", "window functions are not allowed here");
   }
   const slot = ag.window.base + ag.window.windowSpecs.length;
-  ag.window.windowSpecs.push({ plan, partition, order, args: wargs, frame });
+  ag.window.windowSpecs.push(
+    hostCall === undefined
+      ? { plan, partition, order, args: wargs, frame }
+      : { plan, partition, order, args: wargs, frame, host: hostCall },
+  );
   return { node: { kind: "column", index: slot }, type: result };
 }
 

@@ -2705,9 +2705,9 @@ class Parser {
   // ---- function definitions (builtin-registration.md D12, step D12a; grammar.md §62) ----------
   //
   //   CREATE [OR REPLACE] FUNCTION name ( [ [argmode] [argname] type [ {DEFAULT | =} expr ] [, …] ] )
-  //       RETURNS type LANGUAGE internal AS 'kernel'
+  //       RETURNS { type | SETOF type | TABLE ( name type [, …] ) } LANGUAGE internal AS 'kernel'
   //       [IMMUTABLE | STABLE | VOLATILE] [STRICT | CALLED ON NULL INPUT | RETURNS NULL ON NULL INPUT]
-  //       [[NOT] LEAKPROOF] [COST n]
+  //       [[NOT] LEAKPROOF] [COST n] [ROWS n] [WINDOW]
   //   DROP FUNCTION [IF EXISTS] name [ ( [ [argmode] [argname] type [, …] ] ) ] [, …] [CASCADE | RESTRICT]
   //   ALTER FUNCTION name [ ( … ) ] RENAME TO new_name
 
@@ -2795,8 +2795,8 @@ class Parser {
 
   // parseCreateFunction parses CREATE [OR REPLACE] FUNCTION. Every LANGUAGE but internal is 42601
   // (functions.md §13's tripwire), as is a SQL-standard body; options PostgreSQL has that jed does
-  // not (SECURITY, SET, PARALLEL, ROWS, SUPPORT, WINDOW, TRANSFORM) are 0A000; an option given twice
-  // or contradicting another is 42601.
+  // not (SECURITY, SET, PARALLEL, SUPPORT, TRANSFORM) are 0A000; an option given twice or
+  // contradicting another is 42601.
   private parseCreateFunction(): Statement {
     this.advance(); // CREATE
     const cf: CreateFunction = {
@@ -2806,11 +2806,15 @@ class Parser {
       params: [],
       result: "",
       resultArray: false,
+      set: false,
+      columns: null,
+      window: false,
       kernel: "",
       volatility: null,
       strict: null,
       leakproof: null,
       cost: null,
+      rows: null,
     };
     if (this.peekKeyword() === "or") {
       this.advance();
@@ -2844,8 +2848,29 @@ class Parser {
           this.advance();
           hasReturns = true;
           const next = this.peekKeyword();
-          if (next === "setof") throw unsupported("RETURNS SETOF");
-          if (next === "table" && this.peekKeywordAt(1) === "") throw unsupported("RETURNS TABLE");
+          if (next === "setof") {
+            this.advance();
+            cf.set = true;
+          } else if (
+            next === "table" &&
+            this.peek().kind === "word" &&
+            this.tokens[this.pos + 1]?.kind === "lparen"
+          ) {
+            // RETURNS TABLE ( name type [, …] ): a set of rows of the named columns.
+            this.advance();
+            const cols = this.parseFuncParams(false);
+            for (const c of cols) {
+              if (c.name === "" || c.variadic) {
+                throw engineError("syntax_error", "a RETURNS TABLE column is a name and a type");
+              }
+            }
+            if (cols.length === 0) {
+              throw engineError("syntax_error", "RETURNS TABLE needs at least one column");
+            }
+            cf.set = true;
+            cf.columns = cols;
+            continue;
+          }
           cf.resultLoc = this.here();
           let { baseType } = this.parseTypeModFor(this.expectTypeName());
           if (baseType === "character varying") baseType = "varchar";
@@ -2922,6 +2947,27 @@ class Parser {
           cf.cost = BigInt.asIntN(64, t.int!);
           break;
         }
+        case "rows": {
+          // ROWS n: a set-returning function's row estimate, an integer as COST's is.
+          this.advance();
+          let neg = false;
+          if (this.peek().kind === "minus") {
+            this.advance();
+            neg = true;
+          }
+          const t = this.advance();
+          if (t.kind !== "int") throw engineError("syntax_error", "ROWS takes an integer");
+          if (cf.rows !== null) throw redundant();
+          const r = BigInt.asIntN(64, t.int!);
+          cf.rows = neg ? BigInt.asIntN(64, -r) : r;
+          break;
+        }
+        case "window":
+          // WINDOW: a window function (PostgreSQL's prokind 'w').
+          this.advance();
+          if (cf.window) throw redundant();
+          cf.window = true;
+          break;
         case "return":
         case "begin":
           // A SQL-standard body is LANGUAGE sql's (functions.md §13).
@@ -2933,9 +2979,7 @@ class Parser {
         case "external":
         case "set":
         case "parallel":
-        case "rows":
         case "support":
-        case "window":
         case "transform":
           throw unsupported(kw.toUpperCase());
         default:

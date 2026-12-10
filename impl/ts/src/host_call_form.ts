@@ -9,6 +9,8 @@
 // (finishHostCall): the defaults as constants, the spread arguments collected into an array.
 // Mirrors impl/go/host_call_form.go.
 
+import type { FuncKind } from "./host_aggregate.ts";
+import { noteSetResult } from "./host_srf.ts";
 import type { Expr } from "./ast.ts";
 import { engineError, type EngineError } from "./errors.ts";
 import {
@@ -241,13 +243,14 @@ export function namedCall(names: readonly (string | null)[]): boolean {
 // when every name is one of its parameters not filled by a positional argument and every parameter
 // left unfilled has a default. Two forms whose call-order slots are the same are one ambiguous form,
 // except that a function taking the arguments as declared masks a variadic one's spread (PostgreSQL
-// prefers the non-variadic). null-safe.
+// prefers the non-variadic). kind picks the functions of one kind (D10). null-safe.
 export function callForms(
   reg: HostFunctions | null,
   name: string,
   nargs: number,
   names: readonly (string | null)[] | null,
   variadicKw: boolean,
+  kind: FuncKind = "scalar",
 ): HostCallForm[] {
   const out: HostCallForm[] = [];
   if (reg === null) return out;
@@ -255,7 +258,9 @@ export function callForms(
   const fns = reg.entries();
   for (let id = 0; id < fns.length; id++) {
     const fn = fns[id]!;
-    if (fn.name !== name) continue;
+    // The functions of the call's kind (D10): scalar for a value, set-returning for a FROM-clause
+    // row source (host_srf.ts), window for a call with OVER (host_window.ts).
+    if (fn.name !== name || fn.funcKind() !== kind) continue;
     const form = callForm(fn, id, nargs, names, named, variadicKw);
     if (form === null) continue;
     form.file = reg.isFileTier(id);
@@ -468,6 +473,7 @@ export function finishHostCall(
     info.variadic = true;
     r.node.info = info;
   }
+  noteSetResult(scope, r.node);
   completeHostCall(scope, params, r.node, args);
   return r;
 }

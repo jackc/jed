@@ -36,7 +36,15 @@ pub(crate) struct FuncParam {
 pub(crate) struct FuncDef {
     pub(crate) name: String,
     pub(crate) params: Vec<FuncParam>,
+    /// The result type's stored spelling: the type, or the type a set is of (SETOF t, `record` for
+    /// SETOF record); `""` for RETURNS TABLE, whose `columns` hold the row.
     pub(crate) result: String,
+    /// A set-returning definition (RETURNS SETOF t or TABLE(…), host_srf.rs); `columns` are a
+    /// RETURNS TABLE definition's columns, each a name and a type's stored spelling.
+    pub(crate) set: bool,
+    pub(crate) columns: Option<Vec<FuncParam>>,
+    /// A window function (CREATE FUNCTION … WINDOW, host_window.rs), bound to a window kernel.
+    pub(crate) window: bool,
     /// The kernel's name: `int64_add` for one of jed's, `myapp.status_label` for a host's.
     pub(crate) kernel: String,
     /// The kernel's version when the definition was created (D5): a host kernel registered at
@@ -89,14 +97,52 @@ impl FuncDef {
         parts.join(", ")
     }
 
+    /// The result as CREATE FUNCTION writes it after RETURNS: the type, SETOF the type, or
+    /// TABLE(name type, …).
+    pub(crate) fn returns(&self) -> String {
+        match &self.columns {
+            Some(cols) => {
+                let parts: Vec<String> = cols
+                    .iter()
+                    .map(|c| format!("{} {}", c.name, c.ty))
+                    .collect();
+                format!("TABLE({})", parts.join(", "))
+            }
+            None if self.set => format!("SETOF {}", self.result),
+            None => self.result.clone(),
+        }
+    }
+
+    /// PostgreSQL's prorettype of the definition, which OR REPLACE keeps: the result type (the type
+    /// a set is of), a one-column TABLE's column type, or `record` for a wider TABLE.
+    pub(crate) fn return_type(&self) -> &str {
+        match &self.columns {
+            Some(cols) if cols.len() == 1 => &cols[0].ty,
+            Some(_) => "record",
+            None => &self.result,
+        }
+    }
+
+    /// The definition's kind (D10): set-returning, a window function, or scalar.
+    pub(crate) fn kind(&self) -> FuncKind {
+        if self.set {
+            FuncKind::SetReturning
+        } else if self.window {
+            FuncKind::Window
+        } else {
+            FuncKind::Scalar
+        }
+    }
+
     /// A CREATE FUNCTION statement that recreates the definition (jed_functions' definition
     /// column, introspection.md §5.6).
     pub(crate) fn create_statement(&self) -> String {
         format!(
-            "CREATE FUNCTION {}({}) RETURNS {} LANGUAGE internal AS '{}'",
+            "CREATE FUNCTION {}({}) RETURNS {} LANGUAGE internal{} AS '{}'",
             self.name,
             self.arguments(),
-            self.result,
+            self.returns(),
+            if self.window { " WINDOW" } else { "" },
             self.kernel.replace('\'', "''")
         )
     }
@@ -159,7 +205,11 @@ impl Snapshot {
         let names = |t: &str| cut_array_suffix(t).0 == name;
         self.functions
             .values()
-            .filter(|d| names(&d.result) || d.params.iter().any(|p| names(&p.ty)))
+            .filter(|d| {
+                names(&d.result)
+                    || d.params.iter().any(|p| names(&p.ty))
+                    || d.columns.iter().flatten().any(|c| names(&c.ty))
+            })
             .collect()
     }
 
@@ -236,6 +286,9 @@ impl Snapshot {
             domain_array: false,
             table: None,
             dt: None,
+            set: false,
+            record: false,
+            columns: None,
         };
         if let Some(k) = polymorphic_slot_kind(text) {
             out.pseudo = Some(k);
@@ -281,7 +334,22 @@ impl Snapshot {
         for p in &d.params {
             args.push(self.func_type(&p.ty)?);
         }
-        let res = self.func_type(&d.result)?;
+        if let Some(cols) = &d.columns {
+            let mut res = FuncBoundType::set_of("");
+            let mut bound = Vec::with_capacity(cols.len());
+            for c in cols {
+                bound.push((c.name.clone(), self.func_type(&c.ty)?));
+            }
+            res.columns = Some(bound);
+            return Ok((args, res));
+        }
+        if d.set && d.result == "record" {
+            let mut res = FuncBoundType::set_of("record");
+            res.record = true;
+            return Ok((args, res));
+        }
+        let mut res = self.func_type(&d.result)?;
+        res.set = d.set;
         Ok((args, res))
     }
 
@@ -303,7 +371,7 @@ impl Snapshot {
                 d.version,
                 k.version()
             )),
-            k if k.check_contract(&d.name, &args, &result).is_err() => Some(format!(
+            k if k.check_contract(&d.name, &args, &result, d.window).is_err() => Some(format!(
                 "the registered kernel {} no longer accepts its signature",
                 d.kernel
             )),
@@ -408,9 +476,54 @@ pub(crate) struct FuncBoundType {
     pub(crate) table: Option<String>,
     /// The declared type (a domain's base, an array's element type wrapped), for a concrete type.
     pub(crate) dt: Option<Type>,
+    /// A set-returning definition's result (host_srf.rs): of the type above (SETOF t), of record
+    /// (SETOF record; `record`), or of the named columns (RETURNS TABLE; `columns`).
+    pub(crate) set: bool,
+    pub(crate) record: bool,
+    pub(crate) columns: Option<Vec<(String, FuncBoundType)>>,
 }
 
 impl FuncBoundType {
+    /// A set-returning result with no one type (SETOF record, RETURNS TABLE), spelled `text`.
+    fn set_of(text: &str) -> FuncBoundType {
+        FuncBoundType {
+            text: text.to_string(),
+            pseudo: None,
+            rt: ResolvedType::Null,
+            domain: None,
+            domain_array: false,
+            table: None,
+            dt: None,
+            set: true,
+            record: false,
+            columns: None,
+        }
+    }
+
+    /// A set-returning result's output shape.
+    pub(crate) fn set_form(&self) -> HostSetForm {
+        if self.columns.is_some() {
+            HostSetForm::Table
+        } else if self.record {
+            HostSetForm::Record
+        } else {
+            HostSetForm::SetOf
+        }
+    }
+
+    /// A RETURNS TABLE result's columns as an anonymous composite.
+    pub(crate) fn row(&self) -> ResolvedType {
+        ResolvedType::Composite(Box::new(CompositeRType {
+            name: None,
+            fields: self
+                .columns
+                .iter()
+                .flatten()
+                .map(|(n, c)| (n.clone(), c.rt.clone()))
+                .collect(),
+        }))
+    }
+
     /// The layout class of a concrete scalar or host type.
     fn class(&self) -> Option<LayoutClass> {
         if self.pseudo.is_some() {
@@ -612,6 +725,7 @@ impl FuncKernel {
         name: &str,
         args: &[FuncBoundType],
         result: &FuncBoundType,
+        window: bool,
     ) -> Result<()> {
         let kname = self.name().to_string();
         let fail = |detail: String| {
@@ -620,6 +734,26 @@ impl FuncKernel {
                 format!("function {name}: kernel {kname} {detail}"),
             )
         };
+        let (kset, kwin) = match self {
+            FuncKernel::Host(h) => (h.is_set(), h.is_window()),
+            _ => (false, false),
+        };
+        // A set-returning definition binds a set-returning kernel, and only it (host_srf.rs).
+        if result.set != kset {
+            return Err(fail(if kset {
+                "returns a set: the definition is RETURNS SETOF or RETURNS TABLE".to_string()
+            } else {
+                "does not return a set".to_string()
+            }));
+        }
+        // A window definition binds a window kernel, and only it (host_window.rs).
+        if window != kwin {
+            return Err(fail(if kwin {
+                "is a window kernel: the definition is WINDOW".to_string()
+            } else {
+                "is not a window kernel".to_string()
+            }));
+        }
         match self {
             FuncKernel::Engine(k) => {
                 if args.len() != k.args.len() {
@@ -677,6 +811,9 @@ impl FuncKernel {
                         )));
                     }
                 }
+                if result.set {
+                    return check_set_result(hosts, h, result, &fail);
+                }
                 if !h.result.admits(hosts, result) {
                     return Err(fail(format!(
                         "does not return {} (it returns {})",
@@ -696,11 +833,84 @@ impl FuncKernel {
         name: &str,
         args: &[FuncBoundType],
         result: &FuncBoundType,
+        window: bool,
     ) -> Result<()> {
         // Host contract types were resolved against the environment's registry at registration;
         // the definition's bound types carry their entries, compared by name.
         let empty = crate::host_type::HostTypeRegistry::default();
-        self.check_contract_in(&empty, name, args, result)
+        self.check_contract_in(&empty, name, args, result, window)
+    }
+}
+
+/// Check a set-returning definition's output against its kernel's: SETOF t a type the kernel's
+/// result admits, SETOF record a record kernel, TABLE(…) a composite kernel result with exactly
+/// those column names and types.
+fn check_set_result(
+    hosts: &crate::host_type::HostTypeRegistry,
+    h: &KernelEntry,
+    result: &FuncBoundType,
+    fail: &dyn Fn(String) -> EngineError,
+) -> Result<()> {
+    let composite = h.result.kind == KernelSlotKind::Composite;
+    let kernel_says = || {
+        if h.set_record {
+            return "SETOF record".to_string();
+        }
+        if composite {
+            let parts: Vec<String> = h
+                .result
+                .fields
+                .iter()
+                .map(|(n, sl)| format!("{n} {}", sl.name()))
+                .collect();
+            return format!("TABLE({})", parts.join(", "));
+        }
+        format!("SETOF {}", h.result.describe())
+    };
+    match result.set_form() {
+        HostSetForm::Record => {
+            if h.set_record {
+                return Ok(());
+            }
+            Err(fail(format!(
+                "does not return SETOF record (it returns {})",
+                kernel_says()
+            )))
+        }
+        HostSetForm::Table => {
+            let cols = result.columns.as_deref().unwrap_or(&[]);
+            let ok = !h.set_record
+                && composite
+                && h.result.fields.len() == cols.len()
+                && cols
+                    .iter()
+                    .zip(&h.result.fields)
+                    .all(|((n, c), (fname, fslot))| {
+                        c.pseudo.is_none() && fname == n && c.rt == contract_type(hosts, fslot)
+                    });
+            if ok {
+                return Ok(());
+            }
+            let parts: Vec<String> = cols
+                .iter()
+                .map(|(n, c)| format!("{n} {}", c.text))
+                .collect();
+            Err(fail(format!(
+                "does not return TABLE({}) (it returns {})",
+                parts.join(", "),
+                kernel_says()
+            )))
+        }
+        HostSetForm::SetOf => {
+            if h.set_record || composite || !h.result.admits(hosts, result) {
+                return Err(fail(format!(
+                    "does not return SETOF {} (it returns {})",
+                    result.text,
+                    kernel_says()
+                )));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -717,7 +927,10 @@ pub(crate) fn func_entry_of(
 ) -> Result<HostFunction> {
     let slots: Vec<GenSlot> = args.iter().map(FuncBoundType::slot).collect();
     let mut generic = slots.iter().any(|s| !s.concrete_scalar());
-    let rule = if result.pseudo.is_some() {
+    let rule = if result.set && result.set_form() != HostSetForm::SetOf {
+        // No one result type (host_srf.rs).
+        GenResultRule::Fixed(GenSlot::exact(no_sig()))
+    } else if result.pseudo.is_some() {
         parse_host_result(
             &reg.hosts,
             &d.name,
@@ -746,12 +959,15 @@ pub(crate) fn func_entry_of(
     let code = match (&reason, k) {
         (Some(why), _) => {
             let msg = format!("function {} cannot be called: {why}", d.display());
-            Code::Row(Arc::new(move |_ctx, _args| {
-                Err(EngineError::new(
-                    SqlState::CollationVersionMismatch,
-                    msg.clone(),
-                ))
-            }))
+            let unavailable =
+                move || EngineError::new(SqlState::CollationVersionMismatch, msg.clone());
+            if result.set {
+                Code::Set(Arc::new(move |_ctx, _args| Err(unavailable())))
+            } else if d.window {
+                Code::Window(Arc::new(move |_w| Err(unavailable())))
+            } else {
+                Code::Row(Arc::new(move |_ctx, _args| Err(unavailable())))
+            }
         }
         (None, FuncKernel::Engine(row)) => Code::Engine(row.name.to_string()),
         (None, FuncKernel::Host(h)) => h.code.share(),
@@ -760,6 +976,19 @@ pub(crate) fn func_entry_of(
     let mut f = HostFunction::for_definition(&d.name, code);
     f.arg_types = arg_types;
     f.result = result_sig;
+    if result.set {
+        let form = result.set_form();
+        f.set = Some(Box::new(HostSetInfo {
+            form,
+            rows: crate::estimator_constants::DEFAULT_SRF_ROWS,
+            row: (form == HostSetForm::Table).then(|| result.row()),
+        }));
+    }
+    if d.window {
+        f.window = Some(HostWindowInfo {
+            frame_sensitive: false,
+        });
+    }
     if generic {
         f.generic = Some(Box::new(GenericSig {
             slots: slots.clone(),
@@ -805,6 +1034,12 @@ pub(crate) fn func_entry_of(
             f.prepare = h.prepare.clone();
             f.component_id = Some(h.component.clone());
             f.semantic_version = h.version;
+            if let Some(set) = &mut f.set {
+                set.rows = h.rows;
+            }
+            if let Some(w) = &mut f.window {
+                w.frame_sensitive = h.frame_sensitive;
+            }
             if matches!(h.code, Code::Lane(_)) {
                 if generic {
                     return Err(EngineError::new(
@@ -843,7 +1078,7 @@ pub(crate) fn func_entry_of(
             .iter()
             .map(|t| hosts_resolved(&reg.hosts, t))
             .collect();
-        let res = hosts_resolved(&reg.hosts, &f.result);
+        let res = set_static_result(&f).unwrap_or_else(|| hosts_resolved(&reg.hosts, &f.result));
         f.static_types = Some(Arc::new(HostCallTypes::of(&args, &res)));
     }
     f.def_result_entry = reg.result_entry(&f.result);
@@ -980,7 +1215,7 @@ impl Engine {
             out.push(vec![
                 Value::Text(d.name.clone()),
                 Value::Text(d.arguments()),
-                Value::Text(d.result.clone()),
+                Value::Text(d.returns()),
                 Value::Text(d.kernel.clone()),
                 Value::Text(d.create_statement()),
             ]);

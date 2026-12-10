@@ -256,7 +256,15 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // gains bit1 has_moving (msfunc, minvfunc, mstype, mfinalfunc strings after the initial condition),
 // bit2 has_minitcond (u32 text, needs bit1) and bit3 has_combinefunc (a string, last)
 // (spec/fileformat/format.md v78; builtin-registration.md §3.4 item 3).
-pub(crate) const FORMAT_VERSION: u16 = 78;
+// v79: set-returning function definitions — a function entry (group 11) gains a u8 returns byte
+// after its result field — 0 RETURNS type, 1 RETURNS SETOF type (the result field may be record), 2
+// RETURNS TABLE (the result field empty, then u16 column_count ‖ per column u16 name ‖ u16 type) —
+// before its kernel; no other byte changes (spec/fileformat/format.md v79; builtin-registration.md
+// §3.4 item 1).
+// v80: window function definitions — the function entry's returns byte takes 3, RETURNS type
+// WINDOW (the result field non-empty); no other byte changes (spec/fileformat/format.md v80;
+// builtin-registration.md §3.4 item 5).
+pub(crate) const FORMAT_VERSION: u16 = 80;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -10756,9 +10764,18 @@ const FUNC_PARAM_VARIADIC: u8 = 1 << 0;
 const FUNC_PARAM_NAMED: u8 = 1 << 1;
 const FUNC_PARAM_HAS_DEFAULT: u8 = 1 << 2;
 
-/// A function entry's body (format.md *Function entry*, v76): the name, the parameter count, each
-/// parameter (a flags byte, its name when named, its type, its DEFAULT text when it has one), the
-/// result type, the kernel's name and the kernel's version.
+/// The returns byte of a function entry (format.md *Function entry*, v79, v80): what the result
+/// field names — RETURNS type, RETURNS SETOF type (the result may be `record`), RETURNS TABLE (the
+/// result empty, the columns follow) or RETURNS type WINDOW.
+const FUNC_RETURNS_VALUE: u8 = 0;
+const FUNC_RETURNS_SETOF: u8 = 1;
+const FUNC_RETURNS_TABLE: u8 = 2;
+const FUNC_RETURNS_WINDOW: u8 = 3;
+
+/// A function entry's body (format.md *Function entry*, v76, v79, v80): the name, the parameter
+/// count, each parameter (a flags byte, its name when named, its type, its DEFAULT text when it has
+/// one), the result type, the returns byte and, for RETURNS TABLE, the column count and each
+/// column's name and type, the kernel's name and the kernel's version.
 pub(crate) fn func_entry_body(d: &crate::executor::FuncDef) -> Vec<u8> {
     let mut out = Vec::new();
     push_string(&mut out, &d.name);
@@ -10784,6 +10801,19 @@ pub(crate) fn func_entry_body(d: &crate::executor::FuncDef) -> Vec<u8> {
         }
     }
     push_string(&mut out, &d.result);
+    match &d.columns {
+        Some(cols) => {
+            out.push(FUNC_RETURNS_TABLE);
+            out.extend_from_slice(&(cols.len() as u16).to_be_bytes());
+            for c in cols {
+                push_string(&mut out, &c.name);
+                push_string(&mut out, &c.ty);
+            }
+        }
+        None if d.set => out.push(FUNC_RETURNS_SETOF),
+        None if d.window => out.push(FUNC_RETURNS_WINDOW),
+        None => out.push(FUNC_RETURNS_VALUE),
+    }
     push_string(&mut out, &d.kernel);
     out.extend_from_slice(&d.version.to_be_bytes());
     out
@@ -10825,6 +10855,46 @@ pub(crate) fn decode_func_entry(key: &str, body: &[u8]) -> Result<crate::executo
         });
     }
     let result = read_string(body, &mut pos)?;
+    let returns = read_u8(body, &mut pos)?;
+    let (set, window, columns) = match returns {
+        FUNC_RETURNS_VALUE | FUNC_RETURNS_SETOF | FUNC_RETURNS_WINDOW => {
+            if result.is_empty() {
+                return Err(corrupt("a function entry has no result type"));
+            }
+            (
+                returns == FUNC_RETURNS_SETOF,
+                returns == FUNC_RETURNS_WINDOW,
+                None,
+            )
+        }
+        FUNC_RETURNS_TABLE => {
+            if !result.is_empty() {
+                return Err(corrupt(
+                    "a RETURNS TABLE function entry names a result type",
+                ));
+            }
+            let nc = read_u16(body, &mut pos)?;
+            if nc == 0 {
+                return Err(corrupt("a RETURNS TABLE function entry has no column"));
+            }
+            let mut cols = Vec::with_capacity(nc as usize);
+            for _ in 0..nc {
+                let cname = read_string(body, &mut pos)?;
+                let ty = read_string(body, &mut pos)?;
+                if cname.is_empty() {
+                    return Err(corrupt("a RETURNS TABLE column's name is empty"));
+                }
+                cols.push(crate::executor::FuncParam {
+                    name: cname,
+                    ty,
+                    variadic: false,
+                    default: None,
+                });
+            }
+            (true, false, Some(cols))
+        }
+        _ => return Err(corrupt("a function entry's returns byte is unknown")),
+    };
     let kernel = read_string(body, &mut pos)?;
     let version = read_u32(body, &mut pos)?;
     if pos != body.len() {
@@ -10836,6 +10906,9 @@ pub(crate) fn decode_func_entry(key: &str, body: &[u8]) -> Result<crate::executo
         name,
         params,
         result,
+        set,
+        columns,
+        window,
         kernel,
         version,
     };

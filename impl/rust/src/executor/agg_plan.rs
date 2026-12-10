@@ -208,6 +208,10 @@ pub(crate) struct WindowSpec {
     pub(crate) agg_json_tys: Vec<ResolvedType>,
     /// A host window aggregate's resolved call (see [`AggSpec::host`]).
     pub(crate) agg_host: Option<std::sync::Arc<crate::host_aggregate::HostAggCall>>,
+    /// A host window function's call node (`plan` is [`WindowPlan::HostWindow`], host_window.rs):
+    /// its function, argument types, input collation and call types. Its arguments are `args`, in
+    /// parameter order (the node's own are cleared).
+    pub(crate) host: Option<Box<RExpr>>,
 }
 
 /// A resolved window frame (spec/design/window.md §6). `ROWS` physical offsets, `GROUPS` peer-group
@@ -263,6 +267,9 @@ pub(crate) enum WindowPlan {
     /// `NTH_VALUE(v, n)` — the value of the frame's n-th row, NULL if the frame has < n rows (S4).
     /// `args[0]` is the value, `args[1]` the position; frame-sensitive.
     NthValue,
+    /// A host window function (builtin-registration.md §3.4 item 5, host_window.rs): its kernel
+    /// computes each row's value through a window accessor; `WindowSpec::host` is the call.
+    HostWindow,
 }
 
 /// Which statistic a one-argument statistical aggregate finalizes (aggregates.md §23).

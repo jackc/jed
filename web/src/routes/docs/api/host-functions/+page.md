@@ -505,8 +505,8 @@ per-row charge, and the statement can be cancelled between rows. `WithRows(n)` d
 rows a call usually returns (PostgreSQL's `ROWS`, default 1000), the planner's estimate shown by
 `EXPLAIN`. A row of the wrong width or with a value of the wrong type is an error (`22000`).
 `NewSetKernel` registers a set-returning [named kernel](#named-kernels), which SQL binds with
-`CREATE FUNCTION … RETURNS SETOF t` or `RETURNS TABLE (…)` and an optional `ROWS n`. Set-returning
-functions are in the Go core so far; Rust and TypeScript follow.
+`CREATE FUNCTION … RETURNS SETOF t` or `RETURNS TABLE (…)` and an optional `ROWS n` (Rust
+`HostFunction::set_returning` / `Kernel::set_returning`, TypeScript `setKernel`).
 
 <CodeTabs topic="host-set-functions" />
 
@@ -538,8 +538,8 @@ kernel. Each row charges the declared **cost** on top of jed's per-row window ch
 argument value the kernel reads one frame step; the values it reads are kept for the rest of the
 partition and count toward the query's memory limit. A prepare hook or size-scaled cost on a
 window function is `0A000`. `NewWindowKernel` registers a window [named kernel](#named-kernels),
-which SQL binds with `CREATE FUNCTION … WINDOW`. Window functions are in the Go core so far; Rust
-and TypeScript follow.
+which SQL binds with `CREATE FUNCTION … WINDOW` (Rust `HostFunction::window` / `Kernel::window`,
+TypeScript `windowKernel`).
 
 <CodeTabs topic="host-window-functions" />
 

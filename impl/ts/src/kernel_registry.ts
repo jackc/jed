@@ -14,6 +14,8 @@ import { scalarLayout } from "./layout.ts";
 import type { HostBatchKernel, HostKernel, Volatility } from "./extension.ts";
 import type { HostLaneKernel } from "./host_lane.ts";
 import type { HostPrepare } from "./host_prepare.ts";
+import { DEFAULT_SRF_ROWS, type HostSetKernel } from "./host_srf.ts";
+import { checkWindowKernel, type HostWindowKernel } from "./host_window.ts";
 import {
   type HostSlot,
   type HostSlotKind,
@@ -117,6 +119,24 @@ export interface KernelSpec {
   sizeCost?: bigint;
   // A prepare hook, as HostFunctionSpec.prepare.
   prepare?: HostPrepare;
+  // A SET-RETURNING kernel's code (host_srf.ts), in place of kernel, batchKernel or laneKernel, as
+  // HostFunctionSpec.setKernel is for a host function. Its result is what a definition naming it
+  // returns a set of — kernelType(t) for RETURNS SETOF t, kernelComposite(fields…) for RETURNS
+  // TABLE(…) with exactly those column names and types, or kernelType("record") for RETURNS SETOF
+  // record. Its cost is charged per row.
+  setKernel?: HostSetKernel;
+  // A set-returning kernel's row estimate, PostgreSQL's ROWS (default 1000n): a definition naming
+  // the kernel takes it, and may restate it. It must be positive, and only a set kernel declares it
+  // (SQLSTATE 22023 at registration).
+  rows?: bigint;
+  // A WINDOW kernel's code (host_window.ts), in place of the other kernels, as
+  // HostFunctionSpec.windowKernel is for a host function: CREATE FUNCTION f(…) RETURNS t WINDOW
+  // LANGUAGE internal AS 'name' binds it, and a definition without WINDOW does not (SQLSTATE 22023),
+  // nor does WINDOW bind any other kernel.
+  windowKernel?: HostWindowKernel;
+  // Whether a window kernel's value depends on the current row's frame (default false), as
+  // HostFunctionSpec.frameSensitive. It has no SQL spelling: a definition's facts are its kernel's.
+  frameSensitive?: boolean;
   // The kernel's semantic version (default 0, an unsigned 32-bit integer). A function definition
   // records the version of the kernel it names; a database opened where the kernel is registered at
   // another version cannot call the function (SQLSTATE XX002) until it is re-created.
@@ -155,6 +175,14 @@ export type KernelEntry = {
   readonly batchKernel: HostBatchKernel | null;
   readonly laneKernel: HostLaneKernel | null;
   readonly prepare: HostPrepare | null;
+  // setKernel, rows and setRecord are a set-returning kernel's (host_srf.ts): its row producer, its
+  // row estimate, and whether it returns SETOF record (result is then a placeholder).
+  readonly setKernel: HostSetKernel | null;
+  readonly rows: bigint;
+  readonly setRecord: boolean;
+  // windowKernel and frameSensitive are a window kernel's (host_window.ts).
+  readonly windowKernel: HostWindowKernel | null;
+  readonly frameSensitive: boolean;
 };
 
 // noneSlot is the placeholder slot of a shape contract (one singleton, compared by identity), made on
@@ -194,9 +222,21 @@ export function newKernelEntry(
   const n =
     (k.kernel !== undefined ? 1 : 0) +
     (k.batchKernel !== undefined ? 1 : 0) +
-    (k.laneKernel !== undefined ? 1 : 0);
+    (k.laneKernel !== undefined ? 1 : 0) +
+    (k.setKernel !== undefined ? 1 : 0) +
+    (k.windowKernel !== undefined ? 1 : 0);
   if (n === 0) throw fail("no kernel");
-  if (n > 1) throw fail("exactly one of kernel, batchKernel or laneKernel must be given");
+  if (n > 1) {
+    throw fail(
+      "exactly one of kernel, batchKernel, laneKernel, setKernel or windowKernel must be given",
+    );
+  }
+  checkWindowKernel(k);
+  if (k.setKernel === undefined && k.rows !== undefined) {
+    throw fail("ROWS is not applicable when kernel does not return a set");
+  }
+  const rows = k.rows ?? DEFAULT_SRF_ROWS;
+  if (k.setKernel !== undefined && rows < 1n) throw fail("ROWS must be positive");
   const version = k.version ?? 0;
   if (!Number.isInteger(version) || version < 0 || version > 0xffffffff) {
     throw fail("version must be an unsigned 32-bit integer");
@@ -213,18 +253,7 @@ export function newKernelEntry(
     args.push(cs);
     if (cs.kind === "type") slots.push(cs.slot);
   }
-  const result = resolveKernelSlot(types, k.name, k.result);
-  if (result.kind === "type" && result.slot.kind === "any") {
-    throw engineError(
-      "invalid_function_definition",
-      `kernel ${k.name}: "any" is not a result type`,
-    );
-  }
-  if (result.kind === "type" && slotPolymorphic(result.slot)) {
-    // A polymorphic result reads its type from a polymorphic argument, as PostgreSQL requires.
-    parseHostResult(types, k.name, slotName(result.slot), slots);
-  }
-  return {
+  const entry = (result: KernelContractSlot, setRecord: boolean): KernelEntry => ({
     name: k.name,
     component: k.name.slice(0, i),
     version,
@@ -241,7 +270,34 @@ export function newKernelEntry(
     batchKernel: k.batchKernel ?? null,
     laneKernel: k.laneKernel ?? null,
     prepare: k.prepare ?? null,
-  };
+    setKernel: k.setKernel ?? null,
+    rows,
+    setRecord,
+    windowKernel: k.windowKernel ?? null,
+    frameSensitive: k.frameSensitive ?? false,
+  });
+  if (k.result.kind === "type" && k.result.spelling === "record") {
+    if (k.setKernel === undefined) {
+      throw engineError(
+        "invalid_function_definition",
+        `kernel ${k.name}: only a set-returning kernel returns record`,
+      );
+    }
+    // SETOF record: a call's column-definition list gives the row (host_srf.ts).
+    return entry({ kind: "type", slot: noneSlot(), cls: null, labels: [], fields: [] }, true);
+  }
+  const result = resolveKernelSlot(types, k.name, k.result);
+  if (result.kind === "type" && result.slot.kind === "any") {
+    throw engineError(
+      "invalid_function_definition",
+      `kernel ${k.name}: "any" is not a result type`,
+    );
+  }
+  if (result.kind === "type" && slotPolymorphic(result.slot)) {
+    // A polymorphic result reads its type from a polymorphic argument, as PostgreSQL requires.
+    parseHostResult(types, k.name, slotName(result.slot), slots);
+  }
+  return entry(result, false);
 }
 
 // resolveKernelSlot resolves one contract slot's type names against the builder (42704 unknown).
@@ -343,6 +399,12 @@ export type FuncBoundType = {
   // dt is the concrete type's declaration (a domain's base), for reading a value of it from text
   // (builtin-registration.md D12b); absent for a pseudo-type.
   dt?: Type;
+  // set marks a set-returning definition's result (host_srf.ts): of the type above (SETOF t), of
+  // record (SETOF record; record), or of the named columns (RETURNS TABLE; columns, colNames).
+  set?: boolean;
+  record?: boolean;
+  columns?: FuncBoundType[];
+  colNames?: string[];
 };
 
 // describeContractSlot is the slot's contract for a message.

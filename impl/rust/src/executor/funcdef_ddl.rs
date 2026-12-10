@@ -115,6 +115,16 @@ fn check_restated_facts(cf: &CreateFunction, k: &FuncKernel) -> Result<()> {
             format!("COST {c}"),
         ));
     }
+    if let Some(r) = cf.rows
+        && let FuncKernel::Host(h) = k
+        && r != h.rows
+    {
+        return Err(mismatch(
+            "row estimate",
+            format!("ROWS {}", h.rows),
+            format!("ROWS {r}"),
+        ));
+    }
     Ok(())
 }
 
@@ -153,10 +163,29 @@ fn check_replaceable(old: &FuncDef, d: &FuncDef) -> Result<()> {
     let hint = format!("Use DROP FUNCTION {} first.", old.display());
     let invalid =
         |msg: String| EngineError::new(SqlState::InvalidFunctionDefinition, msg).hinted(&hint);
-    if old.result != d.result {
+    if old.window != d.window {
+        let detail = if old.window {
+            "is a window function."
+        } else {
+            "is a function."
+        };
+        return Err(
+            EngineError::new(SqlState::WrongObjectType, "cannot change routine kind")
+                .with_detail(Some(format!("\"{}\" {detail}", old.name))),
+        );
+    }
+    if old.set != d.set || old.return_type() != d.return_type() {
         return Err(invalid(
             "cannot change return type of existing function".to_string(),
         ));
+    }
+    if old.return_type() == "record" && old.returns() != d.returns() {
+        // A row type of two or more columns keeps its names and types (PostgreSQL's equalRowTypes).
+        return Err(
+            invalid("cannot change return type of existing function".to_string()).with_detail(
+                Some("Row type defined by OUT parameters is different.".to_string()),
+            ),
+        );
     }
     for (i, p) in old.params.iter().enumerate() {
         if !p.name.is_empty() && p.name != d.params[i].name {
@@ -175,10 +204,10 @@ fn check_replaceable(old: &FuncDef, d: &FuncDef) -> Result<()> {
     Ok(())
 }
 
-/// The 42723 of a name a built-in aggregate, window or set-returning function holds (D10).
-fn check_builtin_kind(name: &str) -> Result<()> {
+/// The 42723 of a name a built-in function of another kind than `want` holds (D10).
+fn check_builtin_kind(name: &str, want: FuncKind) -> Result<()> {
     if let Some(k) = builtin_func_kind(name)
-        && k != FuncKind::Scalar
+        && k != want
     {
         return Err(EngineError::new(
             SqlState::DuplicateFunction,
@@ -188,7 +217,98 @@ fn check_builtin_kind(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Set definition `d`'s result from CREATE FUNCTION's RETURNS: a type, SETOF a type (record
+/// included), or TABLE(name type, …), whose names are distinct (42P13). A set of a composite or
+/// table row type, which PostgreSQL expands into its fields, and a TABLE column of a pseudo-type are
+/// 0A000.
+fn define_result(snap: &Snapshot, cf: &CreateFunction, d: &mut FuncDef) -> Result<()> {
+    d.set = cf.set;
+    if let Some(cols) = &cf.columns {
+        let mut out = Vec::with_capacity(cols.len());
+        for (i, c) in cols.iter().enumerate() {
+            if cols[..i].iter().any(|p| p.name == c.name) {
+                return Err(EngineError::new(
+                    SqlState::InvalidFunctionDefinition,
+                    format!("parameter name \"{}\" used more than once", c.name),
+                )
+                .with_position(c.type_pos.0));
+            }
+            let t = snap
+                .func_type_spelling(&c.type_name, c.array)
+                .map_err(|e| e.with_position(c.type_pos.0))?;
+            if snap.func_type(&t).is_ok_and(|bt| bt.pseudo.is_some()) {
+                return Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    format!("a RETURNS TABLE column of type {t} is not supported"),
+                )
+                .with_position(c.type_pos.0));
+            }
+            out.push(FuncParam {
+                name: c.name.clone(),
+                ty: t,
+                variadic: false,
+                default: None,
+            });
+        }
+        d.columns = Some(out);
+        return Ok(());
+    }
+    if cf.set && cf.result == "record" && !cf.result_array {
+        d.result = "record".to_string();
+        return Ok(());
+    }
+    let res = snap
+        .func_type_spelling(&cf.result, cf.result_array)
+        .map_err(|e| e.with_position(cf.result_pos.0))?;
+    if cf.set
+        && snap
+            .func_type(&res)
+            .is_ok_and(|bt| bt.pseudo.is_none() && matches!(bt.rt, ResolvedType::Composite(_)))
+    {
+        return Err(EngineError::new(
+            SqlState::FeatureNotSupported,
+            format!("RETURNS SETOF {res} is not supported: declare its columns with RETURNS TABLE"),
+        )
+        .with_position(cf.result_pos.0));
+    }
+    d.result = res;
+    Ok(())
+}
+
 impl Engine {
+    /// Apply D10 among a name's registrations: a set-returning definition beside a preloaded or
+    /// defined scalar function of its name, or the reverse, is 42723 (the definition it replaces
+    /// aside).
+    fn check_definition_kind(&self, d: &FuncDef, want: FuncKind) -> Result<()> {
+        let base = self.session.env.functions();
+        for f in &base.functions[..base.file_base] {
+            if f.name == d.name && f.func_kind() != want {
+                return Err(EngineError::new(
+                    SqlState::DuplicateFunction,
+                    format!(
+                        "function {}: a host {} has this name",
+                        d.name,
+                        f.func_kind().describe()
+                    ),
+                ));
+            }
+        }
+        let key = d.key();
+        for o in self.read_snap().functions_named(&d.name) {
+            if o.key() == key {
+                continue;
+            }
+            let k = o.kind();
+            if k != want {
+                return Err(EngineError::new(
+                    SqlState::DuplicateFunction,
+                    format!("function {}: a {} has this name", d.name, k.describe()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Run CREATE [OR REPLACE] FUNCTION.
     pub(crate) fn execute_create_function(&mut self, cf: CreateFunction) -> Result<Outcome> {
         check_reserved_name("function", &cf.name)?;
@@ -202,8 +322,22 @@ impl Engine {
                 ),
             ));
         }
-        // One kind per name (D10): a built-in or preloaded aggregate, window or set-returning name.
-        check_builtin_kind(&cf.name)?;
+        // One kind per name (D10): a built-in or preloaded aggregate, window, or set-returning name
+        // for a scalar definition (a scalar name for a set-returning one).
+        let want = match (cf.window, cf.set) {
+            // PostgreSQL accepts the definition and fails its every call (42P13); no kernel could
+            // return a set of rows per window row, so jed refuses it here.
+            (true, true) => {
+                return Err(EngineError::new(
+                    SqlState::InvalidFunctionDefinition,
+                    "window functions cannot return sets",
+                ));
+            }
+            (false, true) => FuncKind::SetReturning,
+            (true, false) => FuncKind::Window,
+            (false, false) => FuncKind::Scalar,
+        };
+        check_builtin_kind(&cf.name, want)?;
         if base.is_aggregate(&cf.name) {
             return Err(EngineError::new(
                 SqlState::DuplicateFunction,
@@ -221,6 +355,9 @@ impl Engine {
             name: cf.name.clone(),
             params: Vec::with_capacity(cf.params.len()),
             result: String::new(),
+            set: false,
+            columns: None,
+            window: cf.window,
             kernel: String::new(),
             version: 0,
         };
@@ -235,10 +372,25 @@ impl Engine {
                 default: p.default.clone(),
             });
         }
-        d.result = snap
-            .func_type_spelling(&cf.result, cf.result_array)
-            .map_err(|e| e.with_position(cf.result_pos.0))?;
+        define_result(snap, &cf, &mut d)?;
         let (args, result) = snap.bound_signature(&d)?;
+        self.check_definition_kind(&d, want)?;
+        // ROWS (PostgreSQL's compute_function_attributes, then CreateFunction): positive, and only
+        // on a set-returning definition (22023).
+        if let Some(r) = cf.rows {
+            if r < 1 {
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    "ROWS must be positive",
+                ));
+            }
+            if !d.set {
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    "ROWS is not applicable when function does not return a set",
+                ));
+            }
+        }
         // The signature's uniqueness, or OR REPLACE's rules, before the kernel, as PostgreSQL's
         // ProcedureCreate runs before the language's validator.
         if let Some(old) = snap.function_def(&d.key()) {
@@ -276,7 +428,7 @@ impl Engine {
         }
         d.kernel = cf.kernel.clone();
         d.version = k.version();
-        k.check_contract(&d.name, &args, &result)?;
+        k.check_contract(&d.name, &args, &result, d.window)?;
         check_restated_facts(&cf, &k)?;
         let d = Arc::new(d);
         let entry = func_entry_of(&base, &d, &args, &result, &k, None)?;
@@ -747,7 +899,9 @@ impl Engine {
                 continue;
             }
             let ok = match snap.bound_signature(d) {
-                Ok((args, result)) => k.check_contract(&d.kernel, &args, &result).is_ok(),
+                Ok((args, result)) => k
+                    .check_contract(&d.kernel, &args, &result, d.window)
+                    .is_ok(),
                 Err(_) => false,
             };
             if !ok {
@@ -805,7 +959,8 @@ impl Engine {
     pub(crate) fn execute_alter_function(&mut self, af: AlterFunction) -> Result<Outcome> {
         let d = self.resolve_func_ref(&af.func)?;
         check_reserved_name("function", &af.new_name)?;
-        check_builtin_kind(&af.new_name)?;
+        let want = d.kind();
+        check_builtin_kind(&af.new_name, want)?;
         if self.read_snap().aggregate_named(&af.new_name)
             || self.session.env.functions().is_aggregate(&af.new_name)
         {
@@ -822,6 +977,7 @@ impl Engine {
                 format!("function {} already exists", nd.display()),
             ));
         }
+        self.check_definition_kind(&nd, want)?;
         let uses = self.func_uses(&d, &[]);
         if let Some(u) = uses.first() {
             return Err(EngineError::new(

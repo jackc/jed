@@ -379,6 +379,16 @@ export function defFunction(
   name: string,
   ts: readonly DefType[],
 ): number | null {
+  return defFunctionWhere(reg, name, ts, (f) => f.scalar());
+}
+
+// defFunctionWhere is defFunction over the functions keep admits: the scalar ones, or another kind.
+export function defFunctionWhere(
+  reg: HostFunctions | null,
+  name: string,
+  ts: readonly DefType[],
+  keep: (f: HostFuncEntry) => boolean,
+): number | null {
   if (reg === null) return null;
   const sigs = ts.map(defTypeSig);
   const plain = sigs.every((s) => s !== null);
@@ -386,7 +396,7 @@ export function defFunction(
   const fns = reg.entries();
   for (let i = 0; i < fns.length; i++) {
     const f = fns[i]!;
-    if (f.name !== name) continue;
+    if (f.name !== name || !keep(f)) continue;
     if (f.def === null) {
       if (plain && !f.generic() && sameSig(f.argTypes, sigs as HostSig[])) return i;
       // A polymorphic signature names a preloaded generic function by its slots' spellings.

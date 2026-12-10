@@ -7508,21 +7508,20 @@ fn resolve_node(
                     scope,
                     name,
                     args,
+                    arg_names.as_deref().map(Vec::as_slice),
                     *star,
+                    *variadic,
                     wd,
                     filter.as_deref(),
                     agg,
                     params,
                 );
             }
-            // A window-only function (row_number/…) used WITHOUT OVER is 42809 (PG's
-            // wrong_object_type, not the windowing_error 42P20 it uses for a window in WHERE —
-            // window.md §7, oracle-verified).
-            if is_window_only_name(name) {
-                return Err(EngineError::new(
-                    SqlState::WrongObjectType,
-                    format!("window function {} requires an OVER clause", name),
-                ));
+            // A window-only function (row_number/…) or a host window function used WITHOUT OVER is
+            // 42809 (PG's wrong_object_type, not the windowing_error 42P20 it uses for a window in
+            // WHERE — window.md §7, oracle-verified).
+            if is_window_only_name(name) || host_registry(scope).has_window_function(name) {
+                return Err(window_requires_over(name));
             }
             let names = arg_names.as_deref().map(Vec::as_slice);
             let (mut r, t) = resolve_func_call(

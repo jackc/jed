@@ -307,7 +307,7 @@ impl<'a> HostContext<'a> {
 
     /// Record `e` as the call's failure and return it. A failure in a speculative call abandons it
     /// too: replay then calls the kernel row by row, and the error surfaces at its own row.
-    fn fail(&mut self, e: EngineError) -> EngineError {
+    pub(crate) fn fail(&mut self, e: EngineError) -> EngineError {
         if self.speculative {
             self.abandoned = true;
         }

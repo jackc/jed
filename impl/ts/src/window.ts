@@ -43,6 +43,7 @@ import {
   bindHostSession,
 } from "./executor.ts";
 import { COSTS } from "./costs.ts";
+import { runHostWindow } from "./host_window.ts";
 import { chargeHashKeys, chargeSortKey, chargeSortKeys } from "./key_meter.ts";
 import { KeyMap, type RowKey } from "./keyset.ts";
 import { entryBytes, rowBytes, sortKeyBytes, valueBytes } from "./memsize.ts";
@@ -119,9 +120,9 @@ export class FrameCtx {
   private readonly ordered: number[];
   private readonly rows: Row[];
   private readonly order: OrderSlot[];
-  private readonly peerStart: number[];
-  private readonly peerEnd: number[];
-  private readonly groupOf: number[];
+  readonly peerStart: number[];
+  readonly peerEnd: number[];
+  readonly groupOf: number[];
   private readonly groupSpans: Array<[number, number]>;
 
   constructor(
@@ -885,6 +886,11 @@ export function* applyWindowStageSteps(
           }
           break;
         }
+        case "hostWindow":
+          // A host window function (host_window.ts): its kernel, once per row, reads the partition
+          // through its window accessor.
+          runHostWindow(spec, rows, ordered, collKeys, results, env, meter);
+          break;
         // Frame-sensitive value pickers (S4, window.md §4): first/last/nth row of the frame.
         case "firstValue":
         case "lastValue":

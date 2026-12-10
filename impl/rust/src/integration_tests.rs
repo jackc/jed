@@ -165,12 +165,16 @@ mod host_prefix_operator;
 mod host_registration;
 #[path = "../tests/host_signature.rs"]
 mod host_signature;
+#[path = "../tests/host_srf.rs"]
+mod host_srf;
 #[path = "../tests/host_step0.rs"]
 mod host_step0;
 #[path = "../tests/host_typed_kernel.rs"]
 mod host_typed_kernel;
 #[path = "../tests/host_types.rs"]
 mod host_types;
+#[path = "../tests/host_window.rs"]
+mod host_window;
 #[path = "../tests/identity.rs"]
 mod identity;
 #[path = "../tests/incremental.rs"]

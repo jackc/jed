@@ -357,7 +357,10 @@ export function resolveGenericSignature(
 
 // remapResolved returns t with every host type entry replaced through remap (freezeHosts' remap): a
 // copy when t holds a remapped host type, t itself otherwise.
-function remapResolved(t: ResolvedType, remap: Map<HostTypeEntry, HostTypeEntry>): ResolvedType {
+export function remapResolved(
+  t: ResolvedType,
+  remap: Map<HostTypeEntry, HostTypeEntry>,
+): ResolvedType {
   switch (t.kind) {
     case "host": {
       const h = remap.get(t.t);

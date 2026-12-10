@@ -3543,8 +3543,50 @@ pub(crate) fn is_window_only_name(name: &str) -> bool {
 /// Valid only in a window query's projection (`AggCtx::Window`); anywhere else (WHERE / JOIN ON /
 /// HAVING / an aggregate query) it is 42P20. The call collects into a `WindowSpec` and resolves to
 /// the synthetic slot `base + window_index`. S0: only `row_number()`.
+/// The name and VARIADIC keyword of a host window call (`resolve_window_spec`'s `host`).
+type HostWindowCallNotation<'a> = (Option<&'a [Option<String>]>, bool);
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_window_call(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    arg_names: Option<&[Option<String>]>,
+    star: bool,
+    variadic: bool,
+    wd: &WindowDef,
+    filter: Option<&Expr>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    // A host window function (host_window.rs) is resolved by its name's window functions. One that
+    // overloads a built-in window function's name is reached when the built-in declines the call
+    // (42883 or 42804), the built-in deciding first as jed's registrations precede a host's (D1); its
+    // error stands when no host window function takes the call either.
+    let host = Some((arg_names, variadic));
+    if !host_registry(scope).has_window_function(name) {
+        return resolve_window_call_with(scope, name, args, star, wd, filter, agg, params, None);
+    }
+    if !is_window_only_name(name) {
+        return resolve_window_call_with(scope, name, args, star, wd, filter, agg, params, host);
+    }
+    let mark = agg.mark();
+    let err = match resolve_window_call_with(scope, name, args, star, wd, filter, agg, params, None)
+    {
+        Err(e) if is_undefined_function(&e) || e.state == SqlState::DatatypeMismatch => e,
+        r => return r,
+    };
+    agg.rewind(mark);
+    match resolve_window_call_with(scope, name, args, star, wd, filter, agg, params, host) {
+        Err(h) if is_undefined_function(&h) => Err(err),
+        r => r,
+    }
+}
+
+/// [`resolve_window_call`] over jed's window functions and aggregates, or with `host` over the host
+/// window functions of the name. The context's collections are restored whether it succeeds or not.
+#[allow(clippy::too_many_arguments)]
+fn resolve_window_call_with(
     scope: &Scope,
     name: &str,
     args: &[Expr],
@@ -3553,16 +3595,8 @@ pub(crate) fn resolve_window_call(
     filter: Option<&Expr>,
     agg: &mut AggCtx,
     params: &mut ParamTypes,
+    host: Option<HostWindowCallNotation>,
 ) -> Result<(RExpr, ResolvedType)> {
-    let lname = name.to_string();
-    // Validate the context and build the sub-context window ARGUMENTS *and keys* resolve in
-    // (spec/design/window.md §5.1). In a grouped query (`GroupedWindow`) they resolve against the
-    // grouped row — a nested aggregate collects into the query's SHARED `agg_specs` and a bare column
-    // must be a grouping key (else 42803) — so we resolve them under a `Collect` borrowing those
-    // specs; a nested window is then 42P20 (a `Collect` cannot collect a window). In a plain window
-    // query they resolve under `Forbidden` (no aggregate/window nesting). A non-column PARTITION BY /
-    // ORDER BY key is materialized into the query-global `window_keys` (taken out here, restored at the
-    // end). The window result's slot + the spec push happen at the end, once the def is resolved.
     let (mut sub, mut window_keys): (AggCtx, Vec<RExpr>) = match agg {
         AggCtx::GroupedWindow {
             group_keys,
@@ -3588,6 +3622,77 @@ pub(crate) fn resolve_window_call(
             ));
         }
     };
+    let resolved = resolve_window_spec(
+        scope,
+        name,
+        args,
+        star,
+        wd,
+        filter,
+        &mut sub,
+        &mut window_keys,
+        params,
+        host,
+    );
+    // Restore the borrowed `agg_specs` (any aggregate nested in an argument or a window key was
+    // collected into `sub`) and the materialized `window_keys`, then append the spec and resolve the
+    // result slot (the PLACEHOLDER `WINDOW_RESULT_BASE + w`, rebased to its real slot after the row
+    // layout is final — window.md §5.1).
+    match agg {
+        AggCtx::GroupedWindow {
+            agg_specs,
+            grouping_specs,
+            window_specs,
+            window_keys: wk,
+            ..
+        } => {
+            if let AggCtx::Collect {
+                specs,
+                grouping_specs: gs,
+                ..
+            } = sub
+            {
+                *agg_specs = specs;
+                *grouping_specs = gs;
+            }
+            *wk = window_keys;
+            let (spec, result) = resolved?;
+            let slot = WINDOW_RESULT_BASE + window_specs.len();
+            window_specs.push(spec);
+            Ok((RExpr::Column(slot), result))
+        }
+        AggCtx::Window {
+            specs,
+            window_keys: wk,
+            ..
+        } => {
+            *wk = window_keys;
+            let (spec, result) = resolved?;
+            let slot = WINDOW_RESULT_BASE + specs.len();
+            specs.push(spec);
+            Ok((RExpr::Column(slot), result))
+        }
+        // The entry match already rejected every other context with 42P20.
+        _ => unreachable!("resolve_window_call entry validated the context"),
+    }
+}
+
+/// [`resolve_window_call_with`]'s spec: the plan and arguments from the function name, the
+/// window definition, and the FILTER, resolved in `sub` with keys materialized into `window_keys`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_window_spec(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    star: bool,
+    wd: &WindowDef,
+    filter: Option<&Expr>,
+    sub: &mut AggCtx,
+    window_keys: &mut Vec<RExpr>,
+    params: &mut ParamTypes,
+    host: Option<HostWindowCallNotation>,
+) -> Result<(WindowSpec, ResolvedType)> {
+    let lname = name.to_string();
     // The plan + result type from the function name. S0: only row_number(); an aggregate name with
     // OVER (a window aggregate) is deferred to S3; any other name is 42883.
     // The frame-insensitive no-argument ranking functions (S0/S1): row_number/rank/dense_rank → i64.
@@ -3608,7 +3713,21 @@ pub(crate) fn resolve_window_call(
     let mut agg_collation = None;
     let mut agg_json_tys = Vec::new();
     let mut agg_host = None;
-    let (plan, result) = if let Some(p) = no_arg_i64 {
+    let mut host_call = None;
+    let (plan, result) = if let Some((arg_names, variadic)) = host {
+        // A host window function (host_window.rs): its arguments, in parameter order, are the
+        // spec's; the call node keeps the function, the arguments' types and the input collation.
+        let Some((mut r, t)) =
+            resolve_host_window_call(scope, name, args, arg_names, star, variadic, sub, params)?
+        else {
+            return Err(host_window_no_match(scope, name, arg_names));
+        };
+        if let RExpr::HostFunc { args: a, .. } = &mut r {
+            wargs = std::mem::take(a);
+        }
+        host_call = Some(Box::new(r));
+        (WindowPlan::HostWindow, t)
+    } else if let Some(p) = no_arg_i64 {
         if star || !args.is_empty() {
             return Err(EngineError::new(
                 SqlState::UndefinedFunction,
@@ -3636,7 +3755,7 @@ pub(crate) fn resolve_window_call(
             )
             .hinted(error_hint::FUNCTION_NO_MATCH));
         }
-        let (anode, aty) = resolve(scope, &args[0], None, &mut sub, params)?;
+        let (anode, aty) = resolve(scope, &args[0], None, sub, params)?;
         if !matches!(aty, ResolvedType::Int(_) | ResolvedType::Null) {
             return Err(type_error("argument of ntile must be integer")
                 .hinted(error_hint::FUNCTION_NO_MATCH));
@@ -3654,14 +3773,14 @@ pub(crate) fn resolve_window_call(
             )
             .hinted(error_hint::FUNCTION_NO_MATCH));
         }
-        let (vnode, vty) = resolve(scope, &args[0], None, &mut sub, params)?;
+        let (vnode, vty) = resolve(scope, &args[0], None, sub, params)?;
         let hint = match &vty {
             ResolvedType::Int(s) | ResolvedType::Float(s) => Some(*s),
             _ => None,
         };
         wargs.push(vnode);
         if args.len() >= 2 {
-            let (onode, oty) = resolve(scope, &args[1], None, &mut sub, params)?;
+            let (onode, oty) = resolve(scope, &args[1], None, sub, params)?;
             if !matches!(oty, ResolvedType::Int(_) | ResolvedType::Null) {
                 return Err(type_error(format!("offset of {lname} must be integer"))
                     .hinted(error_hint::FUNCTION_NO_MATCH));
@@ -3669,7 +3788,7 @@ pub(crate) fn resolve_window_call(
             wargs.push(onode);
         }
         if args.len() == 3 {
-            let (dnode, dty) = resolve(scope, &args[2], hint, &mut sub, params)?;
+            let (dnode, dty) = resolve(scope, &args[2], hint, sub, params)?;
             if dty != ResolvedType::Null && dty != vty {
                 return Err(
                     type_error(format!("default of {lname} must match the value type"))
@@ -3696,7 +3815,7 @@ pub(crate) fn resolve_window_call(
         {
             // A host aggregate of no arguments (name(*)).
             let (_, result, call) =
-                resolve_host_aggregate(scope, &lname, args, true, false, &mut sub, params)?;
+                resolve_host_aggregate(scope, &lname, args, true, false, sub, params)?;
             agg_host = Some(call);
             (AggPlan::Host, result)
         } else if star {
@@ -3711,28 +3830,26 @@ pub(crate) fn resolve_window_call(
             // A host aggregate's name alone (extensibility.md §4.2.3): recomputed from the frame's
             // start whenever it moves, as min/max are, unless it has a moving implementation.
             let (operand, result, call) =
-                resolve_host_aggregate(scope, &lname, args, false, false, &mut sub, params)?;
+                resolve_host_aggregate(scope, &lname, args, false, false, sub, params)?;
             wargs.extend(operand);
             agg_host = Some(call);
             (AggPlan::Host, result)
         } else if args.len() >= 2 {
             // A multi-argument aggregate's arguments travel as one Row operand (aggregates.md §23).
             let (mut rargs, mut tys, mut desc) =
-                resolve_agg_args(scope, &lname, args, &mut sub, params)?;
+                resolve_agg_args(scope, &lname, args, sub, params)?;
             // The host aggregates of the name, then the built-in overloads over host arguments
             // converted (host-types.md §5.2).
             let host_found = if desc.is_some() {
                 None
             } else {
-                match host_aggregate_over(
-                    scope, &lname, args, false, &mut sub, params, &mut rargs, &tys,
-                ) {
+                match host_aggregate_over(scope, &lname, args, false, sub, params, &mut rargs, &tys)
+                {
                     Ok(found) => Some(found),
                     Err(err) if !is_undefined_function(&err) => return Err(err),
                     Err(err) => {
-                        let Some((cargs, ctys, cdesc)) = converted_agg_args(
-                            scope, &lname, args, &mut rargs, &tys, &mut sub, params,
-                        )?
+                        let Some((cargs, ctys, cdesc)) =
+                            converted_agg_args(scope, &lname, args, &mut rargs, &tys, sub, params)?
                         else {
                             return Err(err);
                         };
@@ -3755,7 +3872,7 @@ pub(crate) fn resolve_window_call(
                 }
             }
         } else {
-            let (mut r, mut t) = resolve(scope, expect_arg(args)?, None, &mut sub, params)?;
+            let (mut r, mut t) = resolve(scope, expect_arg(args)?, None, sub, params)?;
             let mut desc = lookup_aggregate_overload(&lname, &t);
             let mut host_err = None;
             let mut host_found = None;
@@ -3767,7 +3884,7 @@ pub(crate) fn resolve_window_call(
                     &lname,
                     args,
                     false,
-                    &mut sub,
+                    sub,
                     params,
                     &mut rargs,
                     std::slice::from_ref(&t),
@@ -3830,14 +3947,14 @@ pub(crate) fn resolve_window_call(
             )
             .hinted(error_hint::FUNCTION_NO_MATCH));
         }
-        let (vnode, vty) = resolve(scope, &args[0], None, &mut sub, params)?;
+        let (vnode, vty) = resolve(scope, &args[0], None, sub, params)?;
         wargs.push(vnode);
         let plan = if lname == "first_value" {
             WindowPlan::FirstValue
         } else if lname == "last_value" {
             WindowPlan::LastValue
         } else {
-            let (nnode, nty) = resolve(scope, &args[1], None, &mut sub, params)?;
+            let (nnode, nty) = resolve(scope, &args[1], None, sub, params)?;
             if !matches!(nty, ResolvedType::Int(_) | ResolvedType::Null) {
                 return Err(type_error("position of nth_value must be integer")
                     .hinted(error_hint::FUNCTION_NO_MATCH));
@@ -3866,8 +3983,7 @@ pub(crate) fn resolve_window_call(
     // and an aggregate → an agg slot, else 42803; or plain Forbidden, columns → real input slots); a
     // non-column key materializes into `window_keys` at a `WINDOW_KEY_BASE + k` placeholder. window.md
     // §5.1.
-    let (partition, order, frame) =
-        resolve_window_def(scope, wd, &mut sub, &mut window_keys, params)?;
+    let (partition, order, frame) = resolve_window_def(scope, wd, sub, window_keys, params)?;
     // FILTER (WHERE cond) on a window aggregate (aggregates.md §20): a per-frame-row boolean over the
     // INPUT row, resolved with aggregates forbidden (a nested aggregate is 42803, a non-boolean 42804)
     // — exactly the non-window FILTER rule (§11). The window stage folds only the frame rows it keeps.
@@ -3908,46 +4024,9 @@ pub(crate) fn resolve_window_call(
         agg_collation,
         agg_json_tys,
         agg_host,
+        host: host_call,
     };
-    // Append the spec and resolve the result slot (the PLACEHOLDER `WINDOW_RESULT_BASE + w`, rebased to
-    // its real slot after the row layout is final — window.md §5.1). Restore the borrowed `agg_specs`
-    // (any aggregate nested in an argument or a window key was collected into `sub`) and the
-    // materialized `window_keys`.
-    match agg {
-        AggCtx::GroupedWindow {
-            agg_specs,
-            grouping_specs,
-            window_specs,
-            window_keys: wk,
-            ..
-        } => {
-            if let AggCtx::Collect {
-                specs,
-                grouping_specs: gs,
-                ..
-            } = sub
-            {
-                *agg_specs = specs;
-                *grouping_specs = gs;
-            }
-            *wk = window_keys;
-            let slot = WINDOW_RESULT_BASE + window_specs.len();
-            window_specs.push(spec);
-            Ok((RExpr::Column(slot), result))
-        }
-        AggCtx::Window {
-            specs,
-            window_keys: wk,
-            ..
-        } => {
-            *wk = window_keys;
-            let slot = WINDOW_RESULT_BASE + specs.len();
-            specs.push(spec);
-            Ok((RExpr::Column(slot), result))
-        }
-        // The entry match already rejected every other context with 42P20.
-        _ => unreachable!("resolve_window_call entry validated the context"),
-    }
+    Ok((spec, result))
 }
 
 /// Resolve the PARTITION BY and within-partition ORDER BY (→ sort keys) of an `OVER (...)` clause.

@@ -9,8 +9,8 @@
 use crate::error::{EngineError, Result, SqlState};
 use crate::executor::{GenSlot, GenSlotKind};
 use crate::extension::{
-    ExtensionRegistry, HostBatchKernel, HostKernel, HostLaneKernel, HostPrepare, Kernel as Code,
-    PrepareCode, Volatility,
+    ExtensionRegistry, HostBatchKernel, HostKernel, HostLaneKernel, HostPrepare, HostSetKernel,
+    HostWindowKernel, Kernel as Code, PrepareCode, Volatility,
 };
 use crate::host_type::DeclaredType;
 use crate::layout_gen::{LAYOUT_CLASSES, LayoutClass};
@@ -137,6 +137,13 @@ pub struct Kernel {
     per_byte: i64,
     code: Code,
     prepare: Option<PrepareCode>,
+    /// A set-returning kernel's row estimate ([`rows`](Self::rows); `rows_declared` when set).
+    rows: i64,
+    rows_declared: bool,
+    /// A window kernel's declared frame sensitivity ([`frame_sensitive`](Self::frame_sensitive);
+    /// `frame_declared` when set).
+    frame_sensitive: bool,
+    frame_declared: bool,
 }
 
 impl Kernel {
@@ -155,7 +162,58 @@ impl Kernel {
             per_byte: 0,
             code,
             prepare: None,
+            rows: crate::estimator_constants::DEFAULT_SRF_ROWS,
+            rows_declared: false,
+            frame_sensitive: false,
+            frame_declared: false,
         }
+    }
+
+    /// Like [`Kernel::new`] for a set-returning kernel, as
+    /// [`HostFunction::set_returning`](crate::HostFunction::set_returning) is for a host function:
+    /// `kernel` starts each call's row stream. Its result is what a definition naming it returns a
+    /// set of — [`KernelSlot::of_type`]`(t)` for `RETURNS SETOF t`,
+    /// [`KernelSlot::composite`]`(fields)` for `RETURNS TABLE(…)` with exactly those column names
+    /// and types, or `KernelSlot::of_type("record")` for `RETURNS SETOF record`. Its cost is charged
+    /// per row, and its row estimate (`ROWS`) starts at 1000 ([`rows`](Self::rows)).
+    pub fn set_returning(
+        name: impl Into<String>,
+        args: Vec<KernelSlot>,
+        result: KernelSlot,
+        kernel: HostSetKernel,
+    ) -> Self {
+        Kernel::with_code(name.into(), args, result, Code::Set(Arc::from(kernel)))
+    }
+
+    /// Like [`Kernel::new`] for a window kernel, as
+    /// [`HostFunction::window`](crate::HostFunction::window) is for a host function: `CREATE
+    /// FUNCTION f(…) RETURNS t WINDOW LANGUAGE internal AS 'name'` binds it, and a definition
+    /// without WINDOW does not (SQLSTATE `22023`), nor does WINDOW bind any other kernel.
+    pub fn window(
+        name: impl Into<String>,
+        args: Vec<KernelSlot>,
+        result: KernelSlot,
+        kernel: HostWindowKernel,
+    ) -> Self {
+        Kernel::with_code(name.into(), args, result, Code::Window(Arc::from(kernel)))
+    }
+
+    /// Set a set-returning kernel's row estimate, PostgreSQL's `ROWS` (default 1000): a definition
+    /// naming the kernel takes it, and may restate it. It must be positive, and only a set kernel
+    /// declares it (SQLSTATE `22023` at registration).
+    pub fn rows(mut self, n: i64) -> Self {
+        self.rows = n;
+        self.rows_declared = true;
+        self
+    }
+
+    /// Declare whether a window kernel's value depends on the current row's frame (default
+    /// `false`), as [`HostFunction::frame_sensitive`](crate::HostFunction::frame_sensitive). It has
+    /// no SQL spelling: a definition's facts are its kernel's.
+    pub fn frame_sensitive(mut self, sensitive: bool) -> Self {
+        self.frame_sensitive = sensitive;
+        self.frame_declared = true;
+        self
     }
 
     /// A kernel named `name` — component-qualified, `"myapp.status_label"` — whose contract takes
@@ -290,6 +348,24 @@ pub(crate) struct KernelEntry {
     pub(crate) per_byte: i64,
     pub(crate) code: Code,
     pub(crate) prepare: Option<PrepareCode>,
+    /// A set-returning kernel's row estimate, and whether it returns SETOF record (its `result` is
+    /// then unset; executor/host_srf.rs).
+    pub(crate) rows: i64,
+    pub(crate) set_record: bool,
+    /// A window kernel's frame sensitivity (executor/host_window.rs).
+    pub(crate) frame_sensitive: bool,
+}
+
+impl KernelEntry {
+    /// Whether the kernel is set-returning.
+    pub(crate) fn is_set(&self) -> bool {
+        matches!(self.code, Code::Set(_))
+    }
+
+    /// Whether the kernel is a window kernel.
+    pub(crate) fn is_window(&self) -> bool {
+        matches!(self.code, Code::Window(_))
+    }
 }
 
 /// The component of a kernel name: `"myapp.status_label"` is component `"myapp"`. An unqualified
@@ -333,6 +409,22 @@ impl ExtensionRegistry {
         if k.cost < 0 || k.per_byte < 0 {
             return Err(fail("cost must be non-negative"));
         }
+        crate::executor::check_window_kernel(
+            &k.name,
+            matches!(k.code, Code::Window(_)),
+            k.frame_declared,
+            k.prepare.is_some(),
+            k.per_byte,
+        )?;
+        let set = matches!(k.code, Code::Set(_));
+        if !set && k.rows_declared {
+            return Err(fail(
+                "ROWS is not applicable when kernel does not return a set",
+            ));
+        }
+        if set && k.rows < 1 {
+            return Err(fail("ROWS must be positive"));
+        }
         if self.kernels.iter().any(|e| e.name == k.name) {
             return Err(EngineError::new(
                 SqlState::DuplicateObject,
@@ -348,14 +440,35 @@ impl ExtensionRegistry {
             }
             args.push(cs);
         }
-        let result = self.resolve_kernel_slot(&k.name, &k.result)?;
-        if result.kind == KernelSlotKind::Type && result.slot.kind == GenSlotKind::Any {
+        let record = k.result.kind == KernelSlotKind::Type && k.result.spelling == "record";
+        if record && !set {
+            return Err(EngineError::new(
+                SqlState::InvalidFunctionDefinition,
+                format!(
+                    "kernel {}: only a set-returning kernel returns record",
+                    k.name
+                ),
+            ));
+        }
+        // SETOF record: a call's column-definition list gives the row (executor/host_srf.rs).
+        let result = if record {
+            ContractSlot {
+                kind: KernelSlotKind::Type,
+                slot: GenSlot::of_kind(GenSlotKind::Any),
+                class: LayoutClass::Int64,
+                labels: Vec::new(),
+                fields: Vec::new(),
+            }
+        } else {
+            self.resolve_kernel_slot(&k.name, &k.result)?
+        };
+        if !record && result.kind == KernelSlotKind::Type && result.slot.kind == GenSlotKind::Any {
             return Err(EngineError::new(
                 SqlState::InvalidFunctionDefinition,
                 format!("kernel {}: \"any\" is not a result type", k.name),
             ));
         }
-        if result.kind == KernelSlotKind::Type && result.slot.polymorphic() {
+        if !record && result.kind == KernelSlotKind::Type && result.slot.polymorphic() {
             // A polymorphic result reads its type from a polymorphic argument, as PostgreSQL
             // requires.
             crate::executor::parse_host_result(
@@ -381,6 +494,9 @@ impl ExtensionRegistry {
             per_byte: k.per_byte,
             code: k.code,
             prepare: k.prepare,
+            rows: k.rows,
+            set_record: record,
+            frame_sensitive: k.frame_sensitive,
         }));
         Ok(())
     }

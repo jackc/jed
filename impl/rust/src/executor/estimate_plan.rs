@@ -125,6 +125,29 @@ fn estimate_expression_owner(
     }
 }
 
+/// Cap a streamed set-returning host call's estimate at the rows its LIMIT window pulls: its
+/// generated rows and their declared cost.
+fn cap_host_set_estimate(plan: &mut EstimatedPlan, sp: &SelectPlan, cap: i64) {
+    if plan.nodes.is_empty() {
+        return;
+    }
+    let cap = cap.clamp(0, MAX_ESTIMATE);
+    let rows = plan.root.units[UNIT_GENERATED_ROW];
+    if cap >= rows {
+        return;
+    }
+    let delta = rows - cap;
+    plan.root.rows = cap;
+    plan.root.units[UNIT_GENERATED_ROW] = cap;
+    let cost = match sp.rels[0].srf.as_ref().map(|s| &s.args[0]) {
+        Some(RExpr::HostFunc { cost, .. }) => *cost,
+        _ => 0,
+    };
+    let reduction = sat_mul(delta, cost).min(plan.root.units[UNIT_OPERATOR_EVAL]);
+    plan.root.units[UNIT_OPERATOR_EVAL] -= reduction;
+    plan.nodes[0] = plan.root.clone();
+}
+
 impl Engine {
     fn cap_streaming_scan_estimate(
         &self,
@@ -703,6 +726,25 @@ impl Engine {
             }
             return EstimatedPlan::leaf(body.root.clone());
         }
+        if let Some(srf) = &rel.srf
+            && let Some(host) = &srf.host
+        {
+            // A set-returning host call (host_srf.rs): its declared ROWS, each row one generated_row
+            // and the function's declared cost (counted as operator_eval, as a host call's cost
+            // is), its arguments once.
+            let RExpr::HostFunc { args, cost, .. } = &srf.args[0] else {
+                unreachable!("a host set-returning relation's argument is its call node")
+            };
+            let rows = host.rows;
+            let mut estimate = PlanEstimate::empty(rows);
+            estimate.add_unit(UNIT_GENERATED_ROW, rows);
+            estimate.add_unit(
+                UNIT_OPERATOR_EVAL,
+                sat_add(sum_expr_nodes(args), sat_mul(rows, *cost)),
+            );
+            self.add_expression_list_subqueries(&mut estimate, args, 1, ctx);
+            return EstimatedPlan::leaf(estimate);
+        }
         if let Some(srf) = &rel.srf {
             let rows = match srf.kind {
                 SrfKind::GenerateSeries => Self::estimate_generate_series_rows(srf),
@@ -1195,6 +1237,22 @@ impl Engine {
             });
             self.cap_streaming_scan_estimate(&mut plan, sp, cap);
         }
+        if let Some(limit) = sp.limit
+            && host_set_stream_eligible(sp)
+            && !sp.where_contradiction()
+        {
+            // A streamed set-returning host call stops pulling at the LIMIT window (host_srf.rs).
+            let target = sat_add(limit, sp.offset.unwrap_or(0));
+            let cap = sp.filter.get().map_or(target, |filter| {
+                required_estimate_input(
+                    &self.estimate_predicate_selectivity_with_statistics(sp, Some(filter)),
+                    target,
+                    plan.root.rows,
+                    plan.root.logical_rows,
+                )
+            });
+            cap_host_set_estimate(&mut plan, sp, cap);
+        }
 
         if let Some(filter) = sp.post_join_filter() {
             let input_rows = plan.root.rows;
@@ -1313,6 +1371,11 @@ impl Engine {
             for spec in &sp.window_specs {
                 nodes = sat_add(nodes, sum_expr_nodes(&spec.args));
                 nodes = sat_add(nodes, estimator_operator_nodes(spec.filter.as_ref()));
+                if let Some(RExpr::HostFunc { cost, .. }) = spec.host.as_deref() {
+                    // A host window function charges its declared cost per row, counted as
+                    // operator_eval as a host call's cost is (host_window.rs).
+                    nodes = sat_add(nodes, *cost);
+                }
             }
             let mut local = [0; ESTIMATOR_UNIT_COUNT];
             local[UNIT_OPERATOR_EVAL] = sat_mul(nodes, rows);

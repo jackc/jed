@@ -789,7 +789,7 @@ function resolveAggregateSignature(
 // function, or an ordered-set aggregate) has the name.
 export function newHostAggregate(
   existing: readonly HostAggEntry[],
-  functionNames: readonly string[],
+  functions: readonly KindedFunction[],
   types: readonly HostTypeEntry[],
   spec: HostAggregateSpec,
 ): HostAggEntry {
@@ -799,7 +799,7 @@ export function newHostAggregate(
     spec.name,
     "aggregate",
     existing.map((a) => a.name),
-    functionNames,
+    functions,
   );
   for (const a of existing) {
     if (a.name === entry.name && sameAggSig(a, entry)) {
@@ -1066,14 +1066,19 @@ export function builtinFuncKind(name: string): FuncKind {
 function nameKind(
   name: string,
   hostAggregateNames: readonly string[],
-  hostFunctionNames: readonly string[],
+  hostFunctions: readonly KindedFunction[],
 ): { kind: FuncKind; builtin: boolean } {
   const k = builtinFuncKind(name);
   if (k !== "none") return { kind: k, builtin: true };
   if (hostAggregateNames.includes(name)) return { kind: "aggregate", builtin: false };
-  if (hostFunctionNames.includes(name)) return { kind: "scalar", builtin: false };
+  const f = hostFunctions.find((g) => g.name === name);
+  if (f !== undefined) return { kind: f.funcKind(), builtin: false };
   return { kind: "none", builtin: false };
 }
+
+// KindedFunction is a registered host function as the one-kind-per-name rule reads it: its name
+// and its kind (HostFuncEntry).
+export type KindedFunction = { readonly name: string; funcKind(): FuncKind };
 
 // checkNameKind is the one-kind-per-name rule at registration (builtin-registration.md D10): what (a
 // "host function" or a "host aggregate") registers a name of kind want, 42723 when a built-in or an
@@ -1083,9 +1088,9 @@ export function checkNameKind(
   name: string,
   want: FuncKind,
   hostAggregateNames: readonly string[],
-  hostFunctionNames: readonly string[],
+  hostFunctions: readonly KindedFunction[],
 ): void {
-  const { kind, builtin } = nameKind(name, hostAggregateNames, hostFunctionNames);
+  const { kind, builtin } = nameKind(name, hostAggregateNames, hostFunctions);
   if (kind === "none" || kind === want) return;
   const origin = builtin ? "a built-in " : "a host ";
   throw engineError(

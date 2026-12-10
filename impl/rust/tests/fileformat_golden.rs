@@ -1989,9 +1989,10 @@ fn function_table_db() -> Session {
 }
 
 /// The `my_add(i64,i64)` function entry body in `function_table.jed` (format.md *Function entry*):
-/// name, two unnamed i64 parameters (flags 0), result i64, kernel int64_add, version 0.
+/// name, two unnamed i64 parameters (flags 0), result i64, returns byte 0, kernel int64_add,
+/// version 0.
 const MY_ADD_ENTRY: &[u8] =
-    b"\x00\x06my_add\x00\x02\x00\x00\x03i64\x00\x00\x03i64\x00\x03i64\x00\x09int64_add\x00\x00\x00\x00";
+    b"\x00\x06my_add\x00\x02\x00\x00\x03i64\x00\x00\x03i64\x00\x03i64\x00\x00\x09int64_add\x00\x00\x00\x00";
 
 /// A corrupt function entry is `XX001` at load: unknown flag bits, a body that ends early, a key
 /// that is not the definition's, or a type no catalog names.
@@ -3160,6 +3161,8 @@ fn write_matches_goldens() {
         ("domain_table.jed", domain_table_db),
         ("function_table.jed", function_table_db),
         ("operator_table.jed", operator_table_db),
+        ("set_function_table.jed", set_function_table_db),
+        ("window_function_table.jed", window_function_table_db),
         ("array_typmod_table.jed", array_typmod_table_db),
         ("bpchar_table.jed", bpchar_table_db),
         ("time_table.jed", time_table_db),
@@ -3290,6 +3293,8 @@ fn read_goldens_reproduces_rows() {
         ("composite_type_table.jed", composite_type_table_db, "t"),
         ("function_table.jed", function_table_db, "t"),
         ("operator_table.jed", operator_table_db, "t"),
+        ("set_function_table.jed", set_function_table_db, "t"),
+        ("window_function_table.jed", window_function_table_db, "t"),
         ("temporal_typmod_table.jed", temporal_typmod_table_db, "t"),
         ("temporal_typmod_table.jed", temporal_typmod_table_db, "u"),
         ("temporal_typmod_table.jed", temporal_typmod_table_db, "v"),
@@ -4696,4 +4701,339 @@ fn unused_type_directory_entry_is_rejected() {
             );
         }
     }
+}
+
+// ---- set-returning and window function definitions (format v79–v80) ---------------------------------
+
+/// The unicode and time-zone bundles of [`golden_env`] on a fresh builder.
+fn bundles_builder() -> jed::EnvironmentBuilder {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../spec/collation/fixtures/unicode.jucd");
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    jed::Environment::builder()
+        .load_unicode_data(&bytes)
+        .expect("load unicode.jucd")
+        .load_time_zone_data(include_bytes!("../../../spec/tz/fixtures/tzdata.jtz"))
+        .expect("load tzdata.jtz")
+}
+
+/// A row stream of `n` rows, row `i` (1-based) given by `row`.
+fn counted_rows(
+    n: i64,
+    row: impl Fn(i64) -> Vec<Value> + Send + 'static,
+) -> Option<Box<dyn jed::HostRows>> {
+    let mut i = 0;
+    Some(Box::new(move |_ctx: &mut jed::HostContext<'_>| {
+        if i >= n {
+            return Ok(None);
+        }
+        i += 1;
+        Ok(Some(row(i)))
+    }))
+}
+
+fn int_of(v: &Value) -> i64 {
+    match v {
+        Value::Int(n) => *n,
+        _ => 0,
+    }
+}
+
+/// [`golden_env`]'s bundles plus the set-returning kernels `set_function_table.jed`'s definitions
+/// bind: `jed.test/k.series(i64, i64) SETOF i64` (its first argument … its second),
+/// `jed.test/k.pairs(i64) TABLE(n i64, label text)` and `jed.test/k.recs(i64) SETOF record` (the
+/// integer row number in every column).
+fn set_golden_env() -> jed::Environment {
+    static ENV: std::sync::OnceLock<jed::Environment> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        let t = jed::KernelSlot::of_type;
+        let kernels = vec![
+            jed::Kernel::set_returning(
+                "jed.test/k.series",
+                vec![t("i64"), t("i64")],
+                t("i64"),
+                Box::new(|_ctx, a| {
+                    let (lo, hi) = (int_of(&a[0]), int_of(&a[1]));
+                    Ok(counted_rows(hi - lo + 1, move |i| {
+                        vec![Value::Int(lo + i - 1)]
+                    }))
+                }),
+            ),
+            jed::Kernel::set_returning(
+                "jed.test/k.pairs",
+                vec![t("i64")],
+                jed::KernelSlot::composite(vec![
+                    jed::KernelField::new("n", "i64"),
+                    jed::KernelField::new("label", "text"),
+                ]),
+                Box::new(|_ctx, a| {
+                    Ok(counted_rows(int_of(&a[0]), |i| {
+                        vec![Value::Int(i), Value::Text("#".to_string())]
+                    }))
+                }),
+            ),
+            jed::Kernel::set_returning(
+                "jed.test/k.recs",
+                vec![t("i64")],
+                t("record"),
+                Box::new(|ctx, a| {
+                    let width = ctx.result_type().num_fields();
+                    Ok(counted_rows(int_of(&a[0]), move |i| {
+                        vec![Value::Int(i); width]
+                    }))
+                }),
+            ),
+        ];
+        let mut b = bundles_builder();
+        for k in kernels {
+            b = b
+                .register_kernel(k.volatility(jed::Volatility::Immutable))
+                .expect("register a set kernel");
+        }
+        b.build()
+    })
+    .clone()
+}
+
+/// Set-returning function definitions (format v79, a function entry's returns byte,
+/// spec/fileformat/format.md *Function entry*): RETURNS SETOF i64, RETURNS TABLE of two columns and
+/// RETURNS SETOF record.
+fn set_function_table_db() -> Session {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: set_golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(
+        &mut db,
+        "CREATE FUNCTION nums(a i64, b i64) RETURNS SETOF i64 LANGUAGE internal AS 'jed.test/k.series'",
+    );
+    run(
+        &mut db,
+        "CREATE FUNCTION labelled(i64) RETURNS TABLE(n i64, label text) LANGUAGE internal AS 'jed.test/k.pairs'",
+    );
+    run(
+        &mut db,
+        "CREATE FUNCTION recs(i64) RETURNS SETOF record LANGUAGE internal AS 'jed.test/k.recs'",
+    );
+    run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, n i64)");
+    run(&mut db, "INSERT INTO t VALUES (1, 2)");
+    db
+}
+
+/// The `labelled(i64)` function entry body in `set_function_table.jed` (format.md *Function
+/// entry*): name, one unnamed i64 parameter, an empty result, returns byte 2 and the columns n i64
+/// and label text, kernel jed.test/k.pairs, version 0.
+const LABELLED_ENTRY: &[u8] = b"\x00\x08labelled\x00\x01\x00\x00\x03i64\x00\x00\x02\x00\x02\x00\x01n\x00\x03i64\x00\x05label\x00\x04text\x00\x10jed.test/k.pairs\x00\x00\x00\x00";
+
+/// `image` with `patch` applied at `entry`'s offset and its page's checksum refreshed.
+fn patched_entry(name: &str, entry: &[u8], patch: &[(usize, u8)]) -> Vec<u8> {
+    let mut image = fixture(name);
+    let at = image
+        .windows(entry.len())
+        .position(|bytes| bytes == entry)
+        .unwrap_or_else(|| panic!("locate the entry in {name}"));
+    for &(offset, byte) in patch {
+        image[at + offset] = byte;
+    }
+    let page_start = at / GOLDEN_PAGE_SIZE as usize * GOLDEN_PAGE_SIZE as usize;
+    refresh_test_page_crc(&mut image, page_start);
+    image
+}
+
+/// The rows of `sql`, each value rendered.
+fn rendered_rows(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
+    query_rows(db, sql)
+        .iter()
+        .map(|r| r.iter().map(Value::render).collect())
+        .collect()
+}
+
+fn golden_err_code(db: &mut Session, sql: &str) -> String {
+    match db.query_outcome(sql, &[]) {
+        Ok(_) => panic!("{sql:?}: want an error"),
+        Err(e) => e.code().to_string(),
+    }
+}
+
+/// A corrupt set function entry is `XX001` at load: an unknown returns byte, a TABLE entry naming a
+/// result type or with no column, a column with an empty name. The unpatched file calls its
+/// definitions.
+#[test]
+fn set_function_entry_corruption_is_rejected() {
+    // Offsets in LABELLED_ENTRY: the returns byte at 20, the column count at 21–22, the first
+    // column's name length at 23–24.
+    for (what, patch) in [
+        ("an unknown returns byte", (20, 4)),
+        ("a value entry with no result type", (20, 0)),
+        ("a TABLE entry with no column", (22, 0)),
+        ("a TABLE column with an empty name", (24, 0)),
+    ] {
+        let image = patched_entry("set_function_table.jed", LABELLED_ENTRY, &[patch]);
+        match Database::from_image(&image, set_golden_env()) {
+            Ok(_) => panic!("{what}: must be rejected"),
+            Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
+        }
+    }
+    let image = patched_entry("set_function_table.jed", LABELLED_ENTRY, &[]);
+    let mut db = Database::from_image(&image, set_golden_env())
+        .unwrap_or_else(|e| panic!("unpatched set_function_table.jed: {}", e.message))
+        .session(SessionOptions::default());
+    assert_eq!(
+        rendered_rows(
+            &mut db,
+            "SELECT (SELECT sum(x) FROM nums(1, 4) AS x), (SELECT string_agg(label, ',') FROM labelled(2)), (SELECT sum(a + b) FROM recs(3) AS r(a i64, b i64))"
+        ),
+        vec![vec!["10", "#,#", "12"]]
+    );
+}
+
+/// A file opens without a set definition's kernel; a call of it is `XX002` when it runs, and the
+/// definition can be dropped.
+#[test]
+fn set_function_kernel_missing_on_reopen() {
+    let mut db = Database::from_image(&fixture("set_function_table.jed"), golden_env())
+        .unwrap_or_else(|e| panic!("the file must open: {}", e.message))
+        .session(SessionOptions::default());
+    for sql in [
+        "SELECT * FROM nums(1, 2)",
+        "SELECT * FROM labelled(1)",
+        "SELECT * FROM recs(1) AS r(a i64)",
+    ] {
+        assert_eq!(golden_err_code(&mut db, sql), "XX002", "{sql}");
+    }
+    run(&mut db, "DROP FUNCTION labelled");
+    assert_eq!(
+        golden_err_code(&mut db, "SELECT * FROM labelled(1)"),
+        "42883",
+        "after DROP"
+    );
+}
+
+/// [`golden_env`]'s bundles plus the window kernels `window_function_table.jed`'s definitions bind:
+/// `jed.test/k.rn() → i64` (the position + 1) and `jed.test/k.lag(anyelement, i64) → anyelement`
+/// (the value the second argument's rows before).
+fn window_golden_env() -> jed::Environment {
+    static ENV: std::sync::OnceLock<jed::Environment> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        let t = jed::KernelSlot::of_type;
+        let kernels = vec![
+            jed::Kernel::window(
+                "jed.test/k.rn",
+                Vec::new(),
+                t("i64"),
+                Box::new(|w| Ok(Value::Int(w.current_position() + 1))),
+            ),
+            jed::Kernel::window(
+                "jed.test/k.lag",
+                vec![t("anyelement"), t("i64")],
+                t("anyelement"),
+                Box::new(|w| {
+                    let n = int_of(&w.arg_current(1)?);
+                    Ok(w.arg_in_partition(0, -n, jed::WindowSeek::Current)?
+                        .unwrap_or(Value::Null))
+                }),
+            ),
+        ];
+        let mut b = bundles_builder();
+        for k in kernels {
+            b = b
+                .register_kernel(k.volatility(jed::Volatility::Immutable))
+                .expect("register a window kernel");
+        }
+        b.build()
+    })
+    .clone()
+}
+
+/// Window function definitions (format v80, a function entry's returns byte 3,
+/// spec/fileformat/format.md *Function entry*).
+fn window_function_table_db() -> Session {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: window_golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(
+        &mut db,
+        "CREATE FUNCTION rn() RETURNS i64 WINDOW LANGUAGE internal AS 'jed.test/k.rn'",
+    );
+    run(
+        &mut db,
+        "CREATE FUNCTION prev(v anyelement, n i64 DEFAULT 1) RETURNS anyelement WINDOW LANGUAGE internal AS 'jed.test/k.lag'",
+    );
+    run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, n i64)");
+    run(&mut db, "INSERT INTO t VALUES (1, 2)");
+    db
+}
+
+/// The `rn()` function entry body in `window_function_table.jed` (format.md *Function entry*): name,
+/// no parameter, result i64, returns byte 3, kernel jed.test/k.rn, version 0.
+const RN_ENTRY: &[u8] = b"\x00\x02rn\x00\x00\x00\x03i64\x03\x00\x0djed.test/k.rn\x00\x00\x00\x00";
+
+/// A corrupt window function entry is `XX001` at load: an unknown returns byte. The unpatched file
+/// reads its definitions back and calls them.
+#[test]
+fn window_function_entry_corruption_is_rejected() {
+    // The returns byte is at offset 11 of RN_ENTRY.
+    let image = patched_entry("window_function_table.jed", RN_ENTRY, &[(11, 4)]);
+    match Database::from_image(&image, window_golden_env()) {
+        Ok(_) => panic!("an unknown returns byte must be rejected"),
+        Err(error) => assert_eq!(error.code(), "XX001", "{}", error.message),
+    }
+    let image = patched_entry("window_function_table.jed", RN_ENTRY, &[]);
+    let mut db = Database::from_image(&image, window_golden_env())
+        .unwrap_or_else(|e| panic!("unpatched window_function_table.jed: {}", e.message))
+        .session(SessionOptions::default());
+    run(&mut db, "INSERT INTO t VALUES (2, 5), (3, 7)");
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT id, rn() OVER (ORDER BY id), prev(n) OVER (ORDER BY id), prev(n, 2) OVER (ORDER BY id) FROM t ORDER BY id"
+        ),
+        vec![
+            vec![Value::Int(1), Value::Int(1), Value::Null, Value::Null],
+            vec![Value::Int(2), Value::Int(2), Value::Int(2), Value::Null],
+            vec![Value::Int(3), Value::Int(3), Value::Int(5), Value::Int(2)],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT definition FROM jed_functions WHERE name = 'rn'"
+        ),
+        vec![vec![Value::Text(
+            "CREATE FUNCTION rn() RETURNS i64 LANGUAGE internal WINDOW AS 'jed.test/k.rn'"
+                .to_string()
+        )]]
+    );
+}
+
+/// A file opens without a window definition's kernel; a call of it is `XX002` when it runs, a call
+/// without OVER is still `42809`, and the definition can be dropped.
+#[test]
+fn window_function_kernel_missing_on_reopen() {
+    let mut db = Database::from_image(&fixture("window_function_table.jed"), golden_env())
+        .unwrap_or_else(|e| panic!("the file must open: {}", e.message))
+        .session(SessionOptions::default());
+    assert_eq!(
+        golden_err_code(&mut db, "SELECT rn() OVER () FROM t"),
+        "XX002",
+        "call"
+    );
+    assert_eq!(
+        golden_err_code(&mut db, "SELECT rn() FROM t"),
+        "42809",
+        "no OVER"
+    );
+    run(&mut db, "DROP FUNCTION rn");
+    assert_eq!(
+        golden_err_code(&mut db, "SELECT rn() OVER () FROM t"),
+        "42883",
+        "after DROP"
+    );
 }

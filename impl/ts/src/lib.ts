@@ -1151,6 +1151,12 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // Typed kernels, prepare hooks and VARIADIC "any" (builtin-registration.md §3.2 items 3–4, §3.1
   // item 4, extensibility.md §4.2.8).
   "host.typed_kernels",
+  // Host set-returning functions and CREATE FUNCTION … RETURNS SETOF / TABLE
+  // (builtin-registration.md §3.4 item 1, extensibility.md §4.2.9).
+  "host.set_returning",
+  // Host window functions and CREATE FUNCTION … WINDOW (builtin-registration.md §3.4 item 5,
+  // extensibility.md §4.2.10).
+  "host.window_functions",
   // CREATE / DROP / ALTER FUNCTION … LANGUAGE internal over named kernels (builtin-registration.md
   // D12, step D12a).
   "ddl.create_function",
@@ -1300,6 +1306,12 @@ export type { HostContext } from "./host_context.ts";
 export { TypeInfo } from "./host_typeinfo.ts";
 export type { TypeKind } from "./host_typeinfo.ts";
 export type { HostPrepare } from "./host_prepare.ts";
+// Set-returning functions (extensibility.md §4.2.9): HostFunctionSpec.setKernel's row stream and a
+// RETURNS TABLE function's columns.
+export type { HostColumn, HostRows, HostSetKernel } from "./host_srf.ts";
+// Window functions (extensibility.md §4.2.10): HostFunctionSpec.windowKernel and its partition
+// accessor.
+export type { HostWindow, HostWindowKernel, WindowSeek } from "./host_window.ts";
 // Lane kernels (extensibility.md §4.2.1 "Lane kernels"): a host function over typed columns.
 export { HostLaneError } from "./host_lane.ts";
 export type { FixedLane, HostLaneKernel, Lane, LaneOut, VarLane } from "./host_lane.ts";

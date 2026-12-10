@@ -939,11 +939,19 @@ export type CreateFunction = {
   result: string;
   resultArray: boolean;
   resultLoc?: SrcLoc;
+  // set is RETURNS SETOF type or RETURNS TABLE (…), whose columns columns holds (null otherwise;
+  // each a name and a type).
+  set: boolean;
+  columns: FuncParamDecl[] | null;
+  // window is the WINDOW option: a window function, bound to a window kernel (host_window.ts).
+  window: boolean;
   kernel: string;
   volatility: "immutable" | "stable" | "volatile" | null;
   strict: boolean | null;
   leakproof: boolean | null;
   cost: bigint | null;
+  // rows is ROWS n: a set-returning function's row estimate, an integer as COST's is.
+  rows: bigint | null;
 };
 
 // FuncRef names a function: a name alone (hasArgs false), or a name and its argument types.

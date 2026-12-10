@@ -12,7 +12,9 @@ import { Engine, Environment, execute } from "../src/tooling.ts";
 import { catStatsBody } from "../src/catalog_tree.ts";
 import { crc32Ieee, loadEngine, statisticsColumnEntries, toImage } from "../src/format.ts";
 import { scalarT } from "../src/types.ts";
-import { boolValue, intValue, render, type Value } from "../src/value.ts";
+import type { HostRows, HostSetKernel } from "../src/host_srf.ts";
+import { kernelComposite, kernelType } from "../src/kernel_registry.ts";
+import { boolValue, intValue, nullValue, render, textValue, type Value } from "../src/value.ts";
 import { specPath } from "./tomlmini.ts";
 import { bytesEqual, fillerBytesHex, fillerText } from "./util.ts";
 
@@ -1323,6 +1325,114 @@ function operatorTableDB(): Engine {
   return db;
 }
 
+// countedKernel streams n rows of row(i) for i in 1 … n, n its first argument.
+function countedKernel(row: (i: bigint) => Value[]): HostSetKernel {
+  return (_ctx, a) => countedRows(a[0]!.kind === "int" ? a[0]!.int : 0n, row);
+}
+
+function countedRows(n: bigint, row: (i: bigint) => Value[]): HostRows {
+  let i = 0n;
+  return {
+    next: () => {
+      if (i >= n) return null;
+      i++;
+      return row(i);
+    },
+  };
+}
+
+// SET_GOLDEN_ENV is GOLDEN_ENV's bundles plus the set-returning kernels set_function_table.jed's
+// definitions bind: jed.test/k.series(i64, i64) SETOF i64 (its first argument … its second),
+// jed.test/k.pairs(i64) TABLE(n i64, label text) and jed.test/k.recs(i64) SETOF record (the integer
+// row number in every column).
+const SET_GOLDEN_ENV = GOLDEN_ENV.toBuilder()
+  .registerKernel({
+    name: "jed.test/k.series",
+    args: [kernelType("i64"), kernelType("i64")],
+    result: kernelType("i64"),
+    setKernel: (_ctx, a) => {
+      const lo = a[0]!.kind === "int" ? a[0]!.int : 0n;
+      const hi = a[1]!.kind === "int" ? a[1]!.int : 0n;
+      return countedRows(hi - lo + 1n, (i) => [intValue(lo + i - 1n)]);
+    },
+    volatility: "immutable",
+  })
+  .registerKernel({
+    name: "jed.test/k.pairs",
+    args: [kernelType("i64")],
+    result: kernelComposite({ name: "n", type: "i64" }, { name: "label", type: "text" }),
+    setKernel: countedKernel((i) => [intValue(i), textValue("#")]),
+    volatility: "immutable",
+  })
+  .registerKernel({
+    name: "jed.test/k.recs",
+    args: [kernelType("i64")],
+    result: kernelType("record"),
+    setKernel: (ctx, a) => {
+      const width = ctx.resultType().numFields();
+      return countedKernel((i) => Array.from({ length: width }, () => intValue(i)))(ctx, a);
+    },
+    volatility: "immutable",
+  })
+  .build();
+
+// setFunctionTableDB exercises set-returning function definitions (format v79, a function entry's
+// returns byte, spec/fileformat/format.md *Function entry*): RETURNS SETOF i64, RETURNS TABLE of two
+// columns and RETURNS SETOF record.
+function setFunctionTableDB(): Engine {
+  const db = goldenDb(SET_GOLDEN_ENV);
+  run(
+    db,
+    "CREATE FUNCTION nums(a i64, b i64) RETURNS SETOF i64 LANGUAGE internal AS 'jed.test/k.series'",
+  );
+  run(
+    db,
+    "CREATE FUNCTION labelled(i64) RETURNS TABLE(n i64, label text) LANGUAGE internal AS 'jed.test/k.pairs'",
+  );
+  run(db, "CREATE FUNCTION recs(i64) RETURNS SETOF record LANGUAGE internal AS 'jed.test/k.recs'");
+  run(db, "CREATE TABLE t (id i32 PRIMARY KEY, n i64)");
+  run(db, "INSERT INTO t VALUES (1, 2)");
+  return db;
+}
+
+// WINDOW_GOLDEN_ENV is GOLDEN_ENV's bundles plus the window kernels window_function_table.jed's
+// definitions bind: jed.test/k.rn() → i64 (the position + 1) and jed.test/k.lag(anyelement, i64) →
+// anyelement (the value the second argument's rows before).
+const WINDOW_GOLDEN_ENV = GOLDEN_ENV.toBuilder()
+  .registerKernel({
+    name: "jed.test/k.rn",
+    args: [],
+    result: kernelType("i64"),
+    windowKernel: (_ctx, w) => intValue(BigInt(w.currentPosition() + 1)),
+    volatility: "immutable",
+  })
+  .registerKernel({
+    name: "jed.test/k.lag",
+    args: [kernelType("anyelement"), kernelType("i64")],
+    result: kernelType("anyelement"),
+    windowKernel: (_ctx, w) => {
+      const off = w.argCurrent(1);
+      const n = off.kind === "int" ? off.int : 0n;
+      return w.argInPartition(0, -Number(n), "current") ?? nullValue();
+    },
+    volatility: "immutable",
+  })
+  .build();
+
+// windowFunctionTableDB exercises window function definitions (format v80, a function entry's
+// returns byte 3, spec/fileformat/format.md *Function entry*).
+function windowFunctionTableDB(): Engine {
+  const db = goldenDb(WINDOW_GOLDEN_ENV);
+  run(db, "CREATE FUNCTION rn() RETURNS i64 WINDOW LANGUAGE internal AS 'jed.test/k.rn'");
+  run(
+    db,
+    "CREATE FUNCTION prev(v anyelement, n i64 DEFAULT 1) RETURNS anyelement WINDOW LANGUAGE internal AS 'jed.test/k.lag'",
+  );
+  run(db, "CREATE TABLE t (id i32 PRIMARY KEY, n i64)");
+  run(db, "INSERT INTO t VALUES (1, 2)");
+  return db;
+}
+
 // bpcharTableDB: v60 bpchar (spec/design/bpchar.md §8): a char(4) PRIMARY KEY (the key strips the
 // padding, the row keeps it), a char(3) column, an unbounded bpchar, a char(2)[] and a composite with
 // a char(3) field. Must match spec/fileformat/verify.rb's BPCHAR_TABLE.
@@ -1711,6 +1821,8 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "domain_table.jed", build: domainTableDB },
     { name: "function_table.jed", build: functionTableDB },
     { name: "operator_table.jed", build: operatorTableDB },
+    { name: "set_function_table.jed", build: setFunctionTableDB },
+    { name: "window_function_table.jed", build: windowFunctionTableDB },
     { name: "array_typmod_table.jed", build: arrayTypmodTableDB },
     { name: "bpchar_table.jed", build: bpcharTableDB },
     { name: "time_table.jed", build: timeTableDB },
@@ -1823,6 +1935,8 @@ test("read goldens reproduces rows", () => {
     { name: "view_table.jed", build: viewTableDB, table: "t" },
     { name: "function_table.jed", build: functionTableDB, table: "t" },
     { name: "operator_table.jed", build: operatorTableDB, table: "t" },
+    { name: "set_function_table.jed", build: setFunctionTableDB, table: "t" },
+    { name: "window_function_table.jed", build: windowFunctionTableDB, table: "t" },
     { name: "time_table.jed", build: timeTableDB, table: "t" },
     { name: "time_table.jed", build: timeTableDB, table: "v" },
     { name: "matview_table.jed", build: matviewTableDB, table: "mv" },
@@ -2365,10 +2479,10 @@ test("domain entry corruption is rejected", () => {
 });
 
 // The my_add(i64,i64) function entry body in function_table.jed (format.md *Function entry*): name,
-// two unnamed i64 parameters (flags 0), result i64, kernel int64_add, version 0.
+// two unnamed i64 parameters (flags 0), result i64, returns byte 0, kernel int64_add, version 0.
 const MY_ADD_ENTRY = Uint8Array.from(
   ascii(
-    "\x00\x06my_add\x00\x02\x00\x00\x03i64\x00\x00\x03i64\x00\x03i64\x00\x09int64_add\x00\x00\x00\x00",
+    "\x00\x06my_add\x00\x02\x00\x00\x03i64\x00\x00\x03i64\x00\x03i64\x00\x00\x09int64_add\x00\x00\x00\x00",
   ),
 );
 
@@ -2401,6 +2515,131 @@ test("function entry corruption is rejected", () => {
   const e = loadEngine(patchedFunctionImage([]), GOLDEN_ENV);
   const got = rows(e, "SELECT my_add(1, 2), dbl(2), shout()").map((r) => r.map(render).join("|"));
   assert.deepEqual(got, ["3|3|XY"]);
+});
+
+// The labelled(i64) function entry body in set_function_table.jed (format.md *Function entry*):
+// name, one unnamed i64 parameter, an empty result, returns byte 2 and the columns n i64 and label
+// text, kernel jed.test/k.pairs, version 0.
+const LABELLED_ENTRY = Uint8Array.from(
+  ascii(
+    "\x00\x08labelled\x00\x01\x00\x00\x03i64\x00\x00\x02\x00\x02\x00\x01n\x00\x03i64\x00\x05label\x00\x04text\x00\x10jed.test/k.pairs\x00\x00\x00\x00",
+  ),
+);
+
+// The rn() function entry body in window_function_table.jed (format.md *Function entry*): name, no
+// parameter, result i64, returns byte 3, kernel jed.test/k.rn, version 0.
+const RN_ENTRY = Uint8Array.from(
+  ascii("\x00\x02rn\x00\x00\x00\x03i64\x03\x00\x0djed.test/k.rn\x00\x00\x00\x00"),
+);
+
+// name's image with `patch` applied to entry's bytes, the page checksum refreshed.
+function patchedEntryImage(name: string, entry: Uint8Array, patch: [number, number][]): Uint8Array {
+  const image = fixture(name);
+  const at = findBytes(image, entry);
+  for (const [offset, byte] of patch) image[at + offset] = byte;
+  refreshPageCrc(image, at);
+  return image;
+}
+
+// A corrupt set function entry is XX001 at load: an unknown returns byte, a TABLE entry naming a
+// result type or with no column, a column with an empty name. Offsets in LABELLED_ENTRY: the returns
+// byte at 20, the column count at 21–22, the first column's name length at 23–24.
+test("set function entry corruption is rejected", () => {
+  const cases: [string, [number, number][]][] = [
+    ["an unknown returns byte", [[20, 4]]],
+    ["a value entry with no result type", [[20, 0]]],
+    ["a TABLE entry with no column", [[22, 0]]],
+    ["a TABLE column with an empty name", [[24, 0]]],
+  ];
+  for (const [what, patch] of cases) {
+    assert.throws(
+      () =>
+        loadEngine(
+          patchedEntryImage("set_function_table.jed", LABELLED_ENTRY, patch),
+          SET_GOLDEN_ENV,
+        ),
+      (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
+      what,
+    );
+  }
+  const e = loadEngine(
+    patchedEntryImage("set_function_table.jed", LABELLED_ENTRY, []),
+    SET_GOLDEN_ENV,
+  );
+  const got = rows(
+    e,
+    "SELECT (SELECT sum(x) FROM nums(1, 4) AS x), (SELECT string_agg(label, ',') FROM labelled(2)), (SELECT sum(a + b) FROM recs(3) AS r(a i64, b i64))",
+  ).map((r) => r.map(render).join("|"));
+  assert.deepEqual(got, ["10|#,#|12"]);
+});
+
+// A file opens without a set definition's kernel; a call of it is XX002 when it runs, and the
+// definition can be dropped.
+test("a set function's kernel missing on reopen", () => {
+  const e = loadEngine(fixture("set_function_table.jed"), GOLDEN_ENV);
+  for (const sql of [
+    "SELECT * FROM nums(1, 2)",
+    "SELECT * FROM labelled(1)",
+    "SELECT * FROM recs(1) AS r(a i64)",
+  ]) {
+    assert.throws(
+      () => rows(e, sql),
+      (err: unknown) => err instanceof Error && err.message.startsWith("XX002"),
+      sql,
+    );
+  }
+  run(e, "DROP FUNCTION labelled");
+  assert.throws(
+    () => rows(e, "SELECT * FROM labelled(1)"),
+    (err: unknown) => err instanceof Error && err.message.startsWith("42883"),
+  );
+});
+
+// A corrupt window function entry is XX001 at load: an unknown returns byte (offset 11 of RN_ENTRY).
+// The unpatched file reads its definitions back and calls them.
+test("window function entry corruption is rejected", () => {
+  assert.throws(
+    () =>
+      loadEngine(
+        patchedEntryImage("window_function_table.jed", RN_ENTRY, [[11, 4]]),
+        WINDOW_GOLDEN_ENV,
+      ),
+    (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
+  );
+  const e = loadEngine(
+    patchedEntryImage("window_function_table.jed", RN_ENTRY, []),
+    WINDOW_GOLDEN_ENV,
+  );
+  run(e, "INSERT INTO t VALUES (2, 5), (3, 7)");
+  const got = rows(
+    e,
+    "SELECT id, rn() OVER (ORDER BY id), prev(n) OVER (ORDER BY id), prev(n, 2) OVER (ORDER BY id) FROM t ORDER BY id",
+  ).map((r) => r.map(render).join("|"));
+  assert.deepEqual(got, ["1|1|NULL|NULL", "2|2|2|NULL", "3|3|5|2"]);
+  const def = rows(e, "SELECT definition FROM jed_functions WHERE name = 'rn'").map((r) =>
+    render(r[0]!),
+  );
+  assert.deepEqual(def, [
+    "CREATE FUNCTION rn() RETURNS i64 LANGUAGE internal WINDOW AS 'jed.test/k.rn'",
+  ]);
+});
+
+// A file opens without a window definition's kernel; a call of it is XX002 when it runs, a call
+// without OVER is still 42809, and the definition can be dropped.
+test("a window function's kernel missing on reopen", () => {
+  const e = loadEngine(fixture("window_function_table.jed"), GOLDEN_ENV);
+  const code = (sql: string): string => {
+    try {
+      rows(e, sql);
+    } catch (err) {
+      return err instanceof Error ? err.message.slice(0, 5) : String(err);
+    }
+    return "";
+  };
+  assert.equal(code("SELECT rn() OVER () FROM t"), "XX002");
+  assert.equal(code("SELECT rn() FROM t"), "42809");
+  run(e, "DROP FUNCTION rn");
+  assert.equal(code("SELECT rn() OVER () FROM t"), "42883");
 });
 
 // The entries' bodies in operator_table.jed (format.md *Operator entry*, *Aggregate entry*, *Cast

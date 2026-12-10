@@ -5,10 +5,9 @@
 > and adds steps D12a and D12b after 3c; D12a (the kernel registry, `CREATE` / `DROP` / `ALTER
 > FUNCTION … LANGUAGE internal`, format v76) and D12b (`CREATE` / `DROP OPERATOR`, `AGGREGATE` and
 > `CAST`, format v77) are built (2026-12-09); step 4's §3.4 items 2 and 3 (prefix operators;
-> aggregate extras, format v78) are built (2026-12-09); items 1 and 5 (host set-returning
-> functions and `RETURNS SETOF` / `RETURNS TABLE` definitions, format v79; host window functions
-> and `WINDOW` definitions, format v80) are built in the Go core (2026-12-09), Rust and TypeScript
-> following.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> aggregate extras, format v78) and items 1 and 5 (host set-returning functions and `RETURNS
+> SETOF` / `RETURNS TABLE` definitions, format v79; host window functions and `WINDOW`
+> definitions, format v80) are built (2026-12-09).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -459,7 +458,7 @@ so.
 1. **Set-returning functions** in `FROM`: a streaming row producer (no full materialization,
    CLAUDE.md §9), declared output columns and their naming source, `empty_on_null`, the
    column-definition-list contract, a per-row cost and a cardinality estimate. L. **Built
-   2026-12-09 in the Go core** (Rust and TypeScript following; extensibility.md §4.2.9): a
+   2026-12-09** (extensibility.md §4.2.9): a
    `HostSetKernel` returns a `HostRows` stream pulled one row at a time and closed once; the output
    is `SETOF t`, `TABLE(name t, …)` or `SETOF record` with PostgreSQL's naming and its two
    column-definition-list errors (`42601`); a strict call with a `NULL` argument returns no rows
@@ -1004,7 +1003,7 @@ weakens the first and third.
      to know its bound types.
    - **D12a**: the kernel registry; `CREATE`, `DROP` and `ALTER FUNCTION … LANGUAGE internal`;
      definitions and their dependencies in the file (a format change); the envelope
-     capability. *Built 2026-12-09 in the Go core* (Rust and TypeScript following): corpus
+     capability. *Built 2026-12-09*: corpus
      `ddl/create_function_jed.test`, `ddl/create_function_tx_jed.test` and
      `types/create_function_kernels_jed.test`, capability `ddl.create_function`, format v76
      (catalog group 11, format.md *Function entry*). As built:
@@ -1289,12 +1288,10 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    Items 2 (prefix operators) and 3 (aggregate extras, format v78) are **built** (2026-12-09);
    their `layouts` additions are listed in
    extensibility.md §4.2.2 and §4.2.3.
-   Item 1, set-returning functions, is **built in the Go core** (2026-12-09; Rust and TypeScript
-   following): host set functions, named set kernels and `RETURNS SETOF` / `RETURNS TABLE`
+   Item 1, set-returning functions, is **built** (2026-12-09): host set functions, named set kernels and `RETURNS SETOF` / `RETURNS TABLE`
    definitions with `ROWS` (format v79), as §3.4 item 1 describes; corpus
    `types/host_set_returning_jed.test` and `types/create_function_set_jed.test`.
-   Item 5, window functions, is **built in the Go core** (2026-12-09; Rust and TypeScript
-   following): host window functions, named window kernels and `CREATE FUNCTION … WINDOW`
+   Item 5, window functions, is **built** (2026-12-09): host window functions, named window kernels and `CREATE FUNCTION … WINDOW`
    definitions (format v80), as §3.4 item 5 describes; corpus `types/host_window_jed.test`,
    `types/create_function_window_jed.test` and `resource/query_memory_host_window_jed.test`.
 5. **Casts and types** (§3.5, with item 5's cast ownership; §3.6 items 1–3 and 5): the role list

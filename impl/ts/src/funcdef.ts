@@ -10,8 +10,8 @@ import type { DefaultDef, Expr } from "./ast.ts";
 import type { Table } from "./catalog.ts";
 import { type EngineError, engineError } from "./errors.ts";
 import type { Environment } from "./environment.ts";
-import type { RExpr } from "./executor.ts";
-import { estimatorExpressionChildren } from "./executor.ts";
+import type { ResolvedType, RExpr } from "./executor.ts";
+import { estimatorExpressionChildren, resolvedTypeEqual } from "./executor.ts";
 import {
   type HostBatchKernel,
   HostFuncEntry,
@@ -27,8 +27,11 @@ import {
   kregOf,
   slotAdmits,
 } from "./engine_kernel.ts";
-import { resolveCallNotation } from "./host_call_form.ts";
+import type { FuncKind } from "./host_aggregate.ts";
+import { resolveCallNotation, slotType } from "./host_call_form.ts";
 import { type HostLaneKernel, resolveLaneForms } from "./host_lane.ts";
+import { DEFAULT_SRF_ROWS, type HostSetForm, type HostSetInfo, noResultRule } from "./host_srf.ts";
+import type { HostWindowInfo } from "./host_window.ts";
 import { sigOfResolved } from "./host_resolve.ts";
 import {
   concreteScalar,
@@ -37,6 +40,7 @@ import {
   NO_SIG,
   parseHostResult,
   polymorphicSlotKind,
+  slotName,
 } from "./host_signature.ts";
 import type { HostSig } from "./host_type.ts";
 import {
@@ -82,7 +86,16 @@ export type FuncParam = {
 export type FuncDef = {
   name: string;
   params: FuncParam[];
+  // result is the result type's stored spelling: the type, or the type a set is of (SETOF t,
+  // "record" for SETOF record); "" for RETURNS TABLE, whose columns hold the row.
   result: string;
+  // set marks a set-returning definition (RETURNS SETOF t or TABLE(…), host_srf.ts); columns are a
+  // RETURNS TABLE definition's columns, each a name and a type's stored spelling (null otherwise).
+  set: boolean;
+  columns: FuncParam[] | null;
+  // window marks a window function (CREATE FUNCTION … WINDOW, host_window.ts), bound to a window
+  // kernel.
+  window: boolean;
   // kernel is the kernel's name: "int64_add" for one of jed's, "myapp.status_label" for a host's.
   kernel: string;
   // version is the kernel's version when the definition was created (D5): a host kernel registered
@@ -123,12 +136,34 @@ export function funcArguments(d: FuncDef): string {
     .join(", ");
 }
 
+// funcReturns is the result as CREATE FUNCTION writes it after RETURNS: the type, SETOF the type,
+// or TABLE(name type, …).
+export function funcReturns(d: FuncDef): string {
+  if (d.columns !== null) return `TABLE(${d.columns.map((c) => `${c.name} ${c.type}`).join(", ")})`;
+  if (d.set) return `SETOF ${d.result}`;
+  return d.result;
+}
+
+// funcReturnType is PostgreSQL's prorettype of the definition, which OR REPLACE keeps: the result
+// type (the type a set is of), a one-column TABLE's column type, or "record" for a wider TABLE.
+export function funcReturnType(d: FuncDef): string {
+  if (d.columns !== null) return d.columns.length === 1 ? d.columns[0]!.type : "record";
+  return d.result;
+}
+
+// funcDefKind is the definition's kind (D10): set-returning, a window function, or scalar.
+export function funcDefKind(d: FuncDef): FuncKind {
+  if (d.set) return "setReturning";
+  if (d.window) return "window";
+  return "scalar";
+}
+
 // funcCreateStatement is a CREATE FUNCTION statement that recreates the definition (jed_functions'
 // definition column, introspection.md §5.6).
 export function funcCreateStatement(d: FuncDef): string {
   return (
-    `CREATE FUNCTION ${d.name}(${funcArguments(d)}) RETURNS ${d.result}` +
-    ` LANGUAGE internal AS '${d.kernel.replaceAll("'", "''")}'`
+    `CREATE FUNCTION ${d.name}(${funcArguments(d)}) RETURNS ${funcReturns(d)}` +
+    ` LANGUAGE internal${d.window ? " WINDOW" : ""} AS '${d.kernel.replaceAll("'", "''")}'`
   );
 }
 
@@ -147,7 +182,12 @@ export function functionsNamingType(snap: Snapshot, name: string): FuncDef[] {
   const names = (t: string): boolean => cutArraySuffix(t)[0] === name;
   return snap
     .functionsSorted()
-    .filter((d) => names(d.result) || d.params.some((p) => names(p.type)));
+    .filter(
+      (d) =>
+        names(d.result) ||
+        d.params.some((p) => names(p.type)) ||
+        (d.columns ?? []).some((c) => names(c.type)),
+    );
 }
 
 // tableRowTypeFunctions is the definitions naming table name's row type: those naming the name,
@@ -267,7 +307,55 @@ export function boundSignature(
   d: FuncDef,
 ): { args: FuncBoundType[]; result: FuncBoundType } {
   const args = d.params.map((p) => funcType(snap, p.type));
-  return { args, result: funcType(snap, d.result) };
+  if (d.columns !== null) {
+    const columns = d.columns.map((c) => funcType(snap, c.type));
+    const result: FuncBoundType = {
+      text: "",
+      pseudo: false,
+      poly: null,
+      rt: { kind: "null" },
+      domain: "",
+      domainArray: false,
+      table: "",
+      set: true,
+      columns,
+      colNames: d.columns.map((c) => c.name),
+    };
+    return { args, result };
+  }
+  if (d.set && d.result === "record") {
+    const result: FuncBoundType = {
+      text: "record",
+      pseudo: false,
+      poly: null,
+      rt: { kind: "null" },
+      domain: "",
+      domainArray: false,
+      table: "",
+      set: true,
+      record: true,
+    };
+    return { args, result };
+  }
+  const result = funcType(snap, d.result);
+  result.set = d.set;
+  return { args, result };
+}
+
+// boundSetForm is a set-returning result's output shape.
+export function boundSetForm(t: FuncBoundType): HostSetForm {
+  if (t.columns !== undefined) return "table";
+  if (t.record === true) return "record";
+  return "of";
+}
+
+// boundRow is a RETURNS TABLE result's columns as an anonymous composite.
+export function boundRow(t: FuncBoundType): ResolvedType {
+  return {
+    kind: "composite",
+    name: null,
+    fields: t.columns!.map((c, i) => ({ name: t.colNames![i]!, type: c.rt })),
+  };
 }
 
 // ---- binding a definition to its kernel ---------------------------------------------------------
@@ -320,16 +408,31 @@ export function kernelFacts(k: FuncKernel): KernelFacts {
 }
 
 // checkContract checks a definition's bound types against the kernel's contract: the 22023 it
-// fails with, or null.
+// fails with, or null. window is the definition's WINDOW.
 export function checkContract(
   k: FuncKernel,
   name: string,
   args: readonly FuncBoundType[],
   result: FuncBoundType,
+  window: boolean,
 ): EngineError | null {
   const kname = k.engine !== null ? k.engine.name : k.host!.name;
   const fail = (msg: string): EngineError =>
     engineError("invalid_parameter_value", `function ${name}: kernel ${kname} ${msg}`);
+  // A set-returning definition binds a set-returning kernel, and only it (host_srf.ts).
+  const kset = k.host !== null && k.host.setKernel !== null;
+  if ((result.set === true) !== kset) {
+    return fail(
+      kset
+        ? "returns a set: the definition is RETURNS SETOF or RETURNS TABLE"
+        : "does not return a set",
+    );
+  }
+  // A window definition binds a window kernel, and only it (host_window.ts).
+  const kwin = k.host !== null && k.host.windowKernel !== null;
+  if (window !== kwin) {
+    return fail(kwin ? "is a window kernel: the definition is WINDOW" : "is not a window kernel");
+  }
   if (k.engine !== null) {
     const e = k.engine;
     if (args.length !== e.args.length) {
@@ -361,8 +464,52 @@ export function checkContract(
       );
     }
   }
+  if (result.set === true) return checkSetResult(h, result, fail);
   if (!contractAdmits(h.result, result)) {
     return fail(`does not return ${result.text} (it returns ${describeContractSlot(h.result)})`);
+  }
+  return null;
+}
+
+// checkSetResult checks a set-returning definition's output against its kernel's: SETOF t a type
+// the kernel's result admits, SETOF record a record kernel, TABLE(…) a composite kernel result with
+// exactly those column names and types.
+function checkSetResult(
+  h: KernelEntry,
+  result: FuncBoundType,
+  fail: (msg: string) => EngineError,
+): EngineError | null {
+  const kernelSays = (): string => {
+    if (h.setRecord) return "SETOF record";
+    if (h.result.kind === "composite") {
+      return `TABLE(${h.result.fields.map((f) => `${f.name} ${slotName(f.slot)}`).join(", ")})`;
+    }
+    return `SETOF ${describeContractSlot(h.result)}`;
+  };
+  switch (boundSetForm(result)) {
+    case "record":
+      if (h.setRecord) return null;
+      return fail(`does not return SETOF record (it returns ${kernelSays()})`);
+    case "table": {
+      const cols = result.columns!;
+      let ok =
+        !h.setRecord && h.result.kind === "composite" && h.result.fields.length === cols.length;
+      for (let i = 0; ok && i < cols.length; i++) {
+        const c = cols[i]!;
+        ok =
+          !c.pseudo &&
+          h.result.fields[i]!.name === result.colNames![i] &&
+          resolvedTypeEqual(c.rt, slotType(h.result.fields[i]!.slot));
+      }
+      if (!ok) {
+        const parts = cols.map((c, i) => `${result.colNames![i]} ${c.text}`);
+        return fail(`does not return TABLE(${parts.join(", ")}) (it returns ${kernelSays()})`);
+      }
+      return null;
+    }
+  }
+  if (h.setRecord || h.result.kind === "composite" || !contractAdmits(h.result, result)) {
+    return fail(`does not return SETOF ${result.text} (it returns ${kernelSays()})`);
   }
   return null;
 }
@@ -381,9 +528,13 @@ export function funcEntryOf(
   const types = reg?.types ?? [];
   const slots = boundSlots(args);
   let generic = slots.some((sl) => !concreteScalar(sl));
-  const rule: HostResultRule = result.pseudo
-    ? parseHostResult(types, d.name, result.text, slots)
-    : { kind: "fixed", fixed: boundSlot(result) };
+  const setForm = result.set === true ? boundSetForm(result) : null;
+  const rule: HostResultRule =
+    setForm !== null && setForm !== "of"
+      ? noResultRule() // No one result type (host_srf.ts).
+      : result.pseudo
+        ? parseHostResult(types, d.name, result.text, slots)
+        : { kind: "fixed", fixed: boundSlot(result) };
   generic ||= rule.kind !== "fixed" || !concreteScalar(rule.fixed);
   const argTypes = slots.map((sl) => (concreteScalar(sl) ? sl.sig : NO_SIG));
   const res = rule.kind === "fixed" && concreteScalar(rule.fixed) ? rule.fixed.sig : NO_SIG;
@@ -394,6 +545,18 @@ export function funcEntryOf(
   let laneForms: ReturnType<typeof resolveLaneForms> | null = null;
   let kfacts: EngineKernelFacts | null = null;
   let cost = 1n;
+  const set: HostSetInfo | null =
+    setForm === null
+      ? null
+      : {
+          kernel: () => null,
+          form: setForm,
+          rows: DEFAULT_SRF_ROWS,
+          row: setForm === "table" ? boundRow(result) : null,
+        };
+  const window: HostWindowInfo | null = d.window
+    ? { kernel: () => nullValue(), frameSensitive: false }
+    : null;
   if (reason !== null) {
     spec.volatility = "volatile";
     spec.traps = true;
@@ -402,6 +565,18 @@ export function funcEntryOf(
     kernel = () => {
       throw engineError("collation_version_mismatch", msg);
     };
+    if (set !== null) {
+      kernel = null;
+      set.kernel = () => {
+        throw engineError("collation_version_mismatch", msg);
+      };
+    }
+    if (window !== null) {
+      kernel = null;
+      window.kernel = () => {
+        throw engineError("collation_version_mismatch", msg);
+      };
+    }
   } else if (k.engine !== null) {
     if (generic) {
       throw engineError(
@@ -434,6 +609,14 @@ export function funcEntryOf(
     kernel = h.kernel;
     batchKernel = h.batchKernel;
     laneKernel = h.laneKernel;
+    if (set !== null && h.setKernel !== null) {
+      set.kernel = h.setKernel;
+      set.rows = h.rows;
+    }
+    if (window !== null && h.windowKernel !== null) {
+      window.kernel = h.windowKernel;
+      window.frameSensitive = h.frameSensitive;
+    }
     if (laneKernel !== null) {
       if (generic) {
         throw engineError(
@@ -473,6 +656,8 @@ export function funcEntryOf(
   entry.def = d;
   entry.defaultExprs = first < 0 ? null : defaultExprs;
   entry.unavailable = reason;
+  entry.set = set;
+  entry.window = window;
   return entry;
 }
 
@@ -496,7 +681,7 @@ export function bindFuncDef(
     reason = `kernel ${d.kernel} is not registered`;
   } else if (kernelVersion(k) !== d.version) {
     reason = `the database was written with kernel ${d.kernel} version ${d.version}, but version ${kernelVersion(k)} is registered`;
-  } else if (checkContract(k, d.name, sig.args, sig.result) !== null) {
+  } else if (checkContract(k, d.name, sig.args, sig.result, d.window) !== null) {
     reason = `the registered kernel ${d.kernel} no longer accepts its signature`;
   }
   try {

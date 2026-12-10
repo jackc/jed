@@ -84,6 +84,8 @@ impl Engine {
         // catalog relation, else empty — introspection.md §5).
         let mut srf_meta: Vec<Option<(usize, Vec<RExpr>, SrfKind, Option<Box<JtPlan>>, String)>> =
             Vec::with_capacity(from_items.len());
+        // A set-returning host call's columns and row estimate, by its synthetic relation's index.
+        let mut host_srfs: Vec<(usize, Box<HostSrf>)> = Vec::new();
         // Per FROM item: the planned body of a DERIVED TABLE (grammar.md §42), else `None`.
         let mut derived_plans: Vec<Option<QueryPlan>> = Vec::with_capacity(from_items.len());
         // Per FROM item: true when `derived_plans` holds only the body's SHAPE (planner.md §3.2),
@@ -382,7 +384,7 @@ impl Engine {
                         // prefix scope (a sibling column then correlates); at i==0 against `parent` (the
                         // enclosing query / params — functions.md §10), or inside a fenced parenthesized join
                         // its lateral view (§15).
-                        let (mut table, rargs, kind) = if lateral_eligible {
+                        let (mut table, rargs, kind, host) = if lateral_eligible {
                             let prefix = build_prefix_scope(
                                 &finalized,
                                 &synthetic,
@@ -450,6 +452,9 @@ impl Engine {
                         );
                         synthetic.push(table);
                         let si = synthetic.len() - 1;
+                        if let Some(h) = host {
+                            host_srfs.push((si, h));
+                        }
                         srf_meta.push(Some((si, rargs, kind, None, String::new())));
                         derived_meta.push(None);
                         derived_plans.push(None);
@@ -2070,12 +2075,17 @@ impl Engine {
                             } else {
                                 Vec::new()
                             };
+                            let host = host_srfs
+                                .iter()
+                                .position(|(at, _)| *at == si)
+                                .map(|k| host_srfs.swap_remove(k).1);
                             SrfPlan {
                                 kind,
                                 args,
                                 record_cols,
                                 json_table,
                                 introspect_scope,
+                                host,
                             }
                         })
                     })

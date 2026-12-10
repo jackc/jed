@@ -2250,6 +2250,7 @@ impl Engine {
                     SrfKind::UnnestRecord => {
                         return self.unnest_record_rows(srf, &env, meter, mask);
                     }
+                    SrfKind::Host => return self.host_set_rows(srf, &env, meter, mask),
                     SrfKind::JsonbArrayElements
                     | SrfKind::JsonbArrayElementsText
                     | SrfKind::JsonbObjectKeys
@@ -2699,6 +2700,24 @@ impl Engine {
                     }
                     sorted.release(); // the emission completed (memory.md §6.4)
                     out
+                }
+                // A streamed set-returning host call (host_srf.rs): pull its rows through the WHERE and
+                // past the OFFSET, charging `row_produced` + the projection per emitted row.
+                Emitter::HostSet {
+                    mut stream,
+                    remaining,
+                } => {
+                    let env = EvalEnv {
+                        exec: self,
+                        params,
+                        outer,
+                        rng: &stmt_rng,
+                        ctes,
+                        host_batch: None,
+                    };
+                    let out = self.drain_host_set(&mut stream, remaining, plan, &env, &mut meter);
+                    stream.close(self, plan);
+                    out?
                 }
                 // The general blocking buffer: window it, charging `row_produced` per emitted row (and,
                 // in `Project` mode, the projection list) — exactly the eager emission these branches ran

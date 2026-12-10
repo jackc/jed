@@ -2,6 +2,7 @@
 // (spec/design/extensibility.md §4.2.2), the host casts (host-types.md §5) and the unavailable-type
 // gates (§9) — mirrors impl/go/host_resolve.go.
 
+import type { FuncKind } from "./host_aggregate.ts";
 import type { HostInputColl } from "./host_context.ts";
 import type { AlterTable, BinaryOp, Expr } from "./ast.ts";
 import {
@@ -905,17 +906,22 @@ export function resolveFuncCallWithHosts(
 // gives them (named arguments, defaults, VARIADIC; extensibility.md §4.2.7). It serves a name a
 // dedicated resolver owns once that resolver declines the call (resolveFuncCall), and a call only a
 // host function can take (named notation or the VARIADIC keyword where no built-in row takes it).
-// null when none matches, and for `*`.
+// null when none matches, and for `*`. kind picks the functions of one kind (D10): the scalar ones
+// for a value, the set-returning ones for a FROM-clause row source (host_srf.ts), the window ones for
+// a call with OVER (host_window.ts), whose arguments resolve in its window context ag.
 export function resolveHostFunctionCall(
   scope: Scope,
   e: FuncCallArgs,
   ag: AggCtx,
   params: ParamTypes,
+  kind: FuncKind = "scalar",
 ): { node: RExpr; type: ResolvedType } | null {
   if (e.star) return null;
   checkNamedCall(e);
   const reg = hostRegistryOf(scope);
-  const forms = callForms(reg, e.name, e.args.length, e.argNames, e.variadic);
+  // A set-returning call is a FROM-clause row source, which takes no VARIADIC keyword.
+  const variadicKw = kind === "setReturning" ? false : e.variadic;
+  const forms = callForms(reg, e.name, e.args.length, e.argNames, variadicKw, kind);
   if (forms.length === 0) return null;
   const rargs: RExpr[] = [];
   const tys: ResolvedType[] = [];

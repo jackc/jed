@@ -354,8 +354,9 @@ fn fold_admitted(engine: &Engine, e: &RExpr) -> bool {
     // A host function, host operator or registered host cast whose function is declared immutable
     // (planner.md §3.7, layout-classes.md §4), and a host type's I/O casts.
     if let RExpr::HostFunc { .. } = e {
-        return e.host_entry(engine.host_registry()).volatility
-            == crate::extension::Volatility::Immutable;
+        // A set-returning or window function's call is never a value (host_srf.rs, host_window.rs).
+        let f = e.host_entry(engine.host_registry());
+        return f.volatility == crate::extension::Volatility::Immutable && f.scalar();
     }
     if matches!(e, RExpr::CompositeCast { .. }) {
         return host_io_cast(e);

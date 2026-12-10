@@ -780,10 +780,7 @@ impl crate::extension::ExtensionRegistry {
         if self.is_aggregate(name) {
             return Some((FuncKind::Aggregate, false));
         }
-        if self.has_function(name) {
-            return Some((FuncKind::Scalar, false));
-        }
-        None
+        self.function_kind(name).map(|k| (k, false))
     }
 
     /// The one-kind-per-name rule at registration (builtin-registration.md D10): `what` (a "host

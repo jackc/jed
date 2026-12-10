@@ -33,6 +33,7 @@ use crate::{
     HostTypeHandle, Kernel, KernelField, KernelSlot, Lane, LaneError, LaneOut, PreparedState,
     Result, Selectivity, SqlState, TypeInfo, TypeKind, Value, Volatility,
 };
+use crate::{HostColumn, HostRows, HostSetKernel, HostWindow, HostWindowKernel, WindowSeek};
 
 /// The component identity recorded for every type and function.
 pub const COMPONENT_ID: &str = "jed.example/layouts";
@@ -770,7 +771,10 @@ fn component_of(name: &str, args: &[&str]) -> String {
 /// ord_heavy (declared cost 25), the six lane-kernel functions, the six aggregates, the seven
 /// context functions, the twelve engine-kernel functions with their four operators, the thirteen
 /// generic-signature functions ([`signature_functions`]), the nine call-notation functions
-/// ([`notation_functions`]) and the five typed functions ([`typed_functions`]) to `b`.
+/// ([`notation_functions`]) and the five typed functions ([`typed_functions`]) to `b`, then the
+/// kernels, prefix operators, aggregate extras, set functions ([`set_functions`]) and set kernels
+/// ([`set_kernels`]), and last the eleven window functions ([`window_functions`]) and three window
+/// kernels ([`window_kernels`]).
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
         ("ord16", HostIntClass::Int16),
@@ -1195,7 +1199,20 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         b = b.register_kernel(k)?;
     }
     b = register_prefix(b, prefix_ord64, prefix_hex8)?;
-    register_aggregate_extras(b)
+    b = register_aggregate_extras(b)?;
+    for f in set_functions() {
+        b = b.register_function(f)?;
+    }
+    for k in set_kernels() {
+        b = b.register_kernel(k)?;
+    }
+    for f in window_functions() {
+        b = b.register_function(f)?;
+    }
+    for k in window_kernels() {
+        b = b.register_kernel(k)?;
+    }
+    Ok(b)
 }
 
 /// Register the prefix operators (builtin-registration.md §3.4 item 2), after the kernels, in this
@@ -2003,5 +2020,485 @@ fn signature_functions() -> Vec<Function> {
                 )))
             }),
         ),
+    ]
+}
+
+/// A row stream of `n` rows, row `i` (1-based) given by `row`, one per `next`.
+fn counted<F>(n: i64, mut row: F) -> Option<Box<dyn HostRows>>
+where
+    F: FnMut(&mut HostContext<'_>, i64) -> Vec<Value> + Send + 'static,
+{
+    let mut i = 0i64;
+    Some(Box::new(move |ctx: &mut HostContext<'_>| {
+        if i >= n {
+            return Ok(None);
+        }
+        i += 1;
+        Ok(Some(row(ctx, i)))
+    }))
+}
+
+/// Row `i` of `rows_of` for the call's declared columns (`ctx.result_type()`): column `j` is
+/// 10·i + j for an integer column, `r<i>c<j>` for text, whether `i` is even for boolean, NULL
+/// otherwise.
+fn record_row(ctx: &HostContext<'_>, i: i64) -> Vec<Value> {
+    let rt = ctx.result_type();
+    (0..rt.num_fields())
+        .map(|j| match rt.field_type(j).name() {
+            "i16" | "i32" | "i64" => Value::Int(10 * i + j as i64),
+            "text" => Value::Text(format!("r{i}c{j}")),
+            "boolean" => Value::Bool(i % 2 == 0),
+            _ => Value::Null,
+        })
+        .collect()
+}
+
+/// `split_on`'s separator: an empty one is `22023`.
+fn split_sep(sep: &str) -> Result<String> {
+    if sep.is_empty() {
+        return Err(EngineError::new(
+            SqlState::InvalidParameterValue,
+            "split_on: the separator is empty",
+        ));
+    }
+    Ok(sep.to_string())
+}
+
+/// A text argument's text (`""` for another value).
+fn text_of(v: &Value) -> &str {
+    match v {
+        Value::Text(s) => s.as_str(),
+        _ => "",
+    }
+}
+
+/// The set-returning host functions (builtin-registration.md §3.4 item 1; extensibility.md
+/// §4.2.9), registered after [`kernels`] in this order, all immutable with their component
+/// identities:
+///
+/// - `series(i64, i64) → SETOF i64`, cost 2: start … stop, ascending (none when start > stop), the
+///   default row estimate (1000);
+/// - `pairs(i64) → TABLE(n i64, label text)`, ROWS 5: (i, '#i') for i in 1 … n;
+/// - `squares(i32) → TABLE(sq i64)`: i·i for i in 1 … n;
+/// - `rows_of(i64) → SETOF record`: n rows of [`record_row`], so a call declares its columns;
+/// - `nullable_series(i64) → SETOF text`, non-strict: 'v1' … 'vn', or one row 'null' for a NULL
+///   argument;
+/// - `repeat_elem(anyelement, i64) → SETOF anyelement`, non-strict: its first argument n times (no
+///   rows for a NULL count);
+/// - `split_on(text, text) → SETOF text`: the first argument's pieces between occurrences of the
+///   separator. A prepare hook takes a constant separator once, charging 5 units; an empty
+///   separator is 22023 (from the hook for a constant one, else at the call);
+/// - `bad_rows(i64) → SETOF i32`: argument 1 gives a row of two values (22000), 2 the value 2^40
+///   (22003), 3 a text value (22000), 4 the row 1 and then fails with 22012, anything else no rows.
+fn set_functions() -> Vec<HostFunction> {
+    let f = |name: &'static str, args: &[&'static str], result: &'static str, k: HostSetKernel| {
+        HostFunction::set_returning(name, args.to_vec(), result, k)
+            .volatility(Volatility::Immutable)
+            .component_id(component_of(name, args))
+    };
+    let table =
+        |name: &'static str, args: &[&'static str], cols: Vec<HostColumn>, k: HostSetKernel| {
+            HostFunction::table_returning(name, args.to_vec(), cols, k)
+                .volatility(Volatility::Immutable)
+                .component_id(component_of(name, args))
+        };
+    vec![
+        f(
+            "series",
+            &["i64", "i64"],
+            "i64",
+            Box::new(|_ctx, a| {
+                let (start, stop) = (int_arg(&a[0]), int_arg(&a[1]));
+                Ok(counted(
+                    stop.wrapping_sub(start).wrapping_add(1),
+                    move |_, i| vec![Value::Int(start.wrapping_add(i - 1))],
+                ))
+            }),
+        )
+        .cost(2),
+        table(
+            "pairs",
+            &["i64"],
+            vec![
+                HostColumn::new("n", "i64"),
+                HostColumn::new("label", "text"),
+            ],
+            Box::new(|_ctx, a| {
+                Ok(counted(int_arg(&a[0]), |_, i| {
+                    vec![Value::Int(i), Value::Text(format!("#{i}"))]
+                }))
+            }),
+        )
+        .rows(5),
+        table(
+            "squares",
+            &["i32"],
+            vec![HostColumn::new("sq", "i64")],
+            Box::new(|_ctx, a| Ok(counted(int_arg(&a[0]), |_, i| vec![Value::Int(i * i)]))),
+        ),
+        f(
+            "rows_of",
+            &["i64"],
+            "record",
+            Box::new(|_ctx, a| Ok(counted(int_arg(&a[0]), |ctx, i| record_row(ctx, i)))),
+        ),
+        f(
+            "nullable_series",
+            &["i64"],
+            "text",
+            Box::new(|_ctx, a| {
+                if matches!(a[0], Value::Null) {
+                    return Ok(counted(1, |_, _| vec![Value::Text("null".to_string())]));
+                }
+                Ok(counted(int_arg(&a[0]), |_, i| {
+                    vec![Value::Text(format!("v{i}"))]
+                }))
+            }),
+        )
+        .strict(false),
+        f(
+            "repeat_elem",
+            &["anyelement", "i64"],
+            "anyelement",
+            Box::new(|_ctx, a| {
+                if matches!(a[1], Value::Null) {
+                    return Ok(None);
+                }
+                let v = a[0].clone();
+                Ok(counted(int_arg(&a[1]), move |_, _| vec![v.clone()]))
+            }),
+        )
+        .strict(false),
+        f(
+            "split_on",
+            &["text", "text"],
+            "text",
+            Box::new(|ctx, a| {
+                let sep = match ctx.prepared().and_then(|p| p.downcast_ref::<String>()) {
+                    Some(sep) => sep.clone(),
+                    None => split_sep(text_of(&a[1]))?,
+                };
+                let parts: Vec<String> = text_of(&a[0])
+                    .split(sep.as_str())
+                    .map(str::to_string)
+                    .collect();
+                Ok(counted(parts.len() as i64, move |_, i| {
+                    vec![Value::Text(parts[(i - 1) as usize].clone())]
+                }))
+            }),
+        )
+        .prepare(Box::new(|ctx| {
+            let sep = match ctx.const_arg(1) {
+                None | Some(Value::Null) => return Ok(None),
+                Some(v) => text_of(v).to_string(),
+            };
+            ctx.charge(5)?;
+            Ok(Some(Box::new(split_sep(&sep)?) as PreparedState))
+        })),
+        f(
+            "bad_rows",
+            &["i64"],
+            "i32",
+            Box::new(|_ctx, a| {
+                Ok(match int_arg(&a[0]) {
+                    1 => counted(1, |_, _| vec![Value::Int(1), Value::Int(2)]),
+                    2 => counted(1, |_, _| vec![Value::Int(1 << 40)]),
+                    3 => counted(1, |_, _| vec![Value::Text("x".to_string())]),
+                    4 => {
+                        let mut i = 0;
+                        Some(Box::new(move |_ctx: &mut HostContext<'_>| {
+                            i += 1;
+                            if i == 1 {
+                                return Ok(Some(vec![Value::Int(1)]));
+                            }
+                            Err(EngineError::new(
+                                SqlState::DivisionByZero,
+                                "bad_rows: division by zero",
+                            ))
+                        }) as Box<dyn HostRows>)
+                    }
+                    _ => None,
+                })
+            }),
+        ),
+    ]
+}
+
+/// The named set-returning kernels (builtin-registration.md §3.4 item 1, D12), registered after
+/// [`set_functions`] in this order, all immutable:
+///
+/// - `series(i64, i64) → SETOF i64`, cost 2, ROWS 10: series's rows;
+/// - `pairs(i64) → TABLE(n i64, label text)`: pairs's rows;
+/// - `rows_of(i64) → SETOF record`: rows_of's rows.
+fn set_kernels() -> Vec<Kernel> {
+    let t = KernelSlot::of_type;
+    let name = |n: &str| format!("{KERNEL_PREFIX}{n}");
+    vec![
+        Kernel::set_returning(
+            name("series"),
+            vec![t("i64"), t("i64")],
+            t("i64"),
+            Box::new(|_ctx, a| {
+                let (start, stop) = (int_arg(&a[0]), int_arg(&a[1]));
+                Ok(counted(
+                    stop.wrapping_sub(start).wrapping_add(1),
+                    move |_, i| vec![Value::Int(start.wrapping_add(i - 1))],
+                ))
+            }),
+        )
+        .volatility(Volatility::Immutable)
+        .cost(2)
+        .rows(10),
+        Kernel::set_returning(
+            name("pairs"),
+            vec![t("i64")],
+            KernelSlot::composite(vec![
+                KernelField::new("n", "i64"),
+                KernelField::new("label", "text"),
+            ]),
+            Box::new(|_ctx, a| {
+                Ok(counted(int_arg(&a[0]), |_, i| {
+                    vec![Value::Int(i), Value::Text(format!("#{i}"))]
+                }))
+            }),
+        )
+        .volatility(Volatility::Immutable),
+        Kernel::set_returning(
+            name("rows_of"),
+            vec![t("i64")],
+            t("record"),
+            Box::new(|_ctx, a| Ok(counted(int_arg(&a[0]), |ctx, i| record_row(ctx, i)))),
+        )
+        .volatility(Volatility::Immutable),
+    ]
+}
+
+/// `win_dense_rank`'s partition state: the current peer group's start and its rank.
+struct DenseState {
+    group: i64,
+    rank: i64,
+}
+
+/// `win_lag`'s and the `lag` kernel's value: the first argument `offset` rows before the current
+/// one, NULL outside the partition or for a NULL offset.
+fn lag_value(w: &mut HostWindow<'_, '_>) -> Result<Value> {
+    let off = w.arg_current(1)?;
+    if matches!(off, Value::Null) {
+        return Ok(Value::Null);
+    }
+    Ok(
+        w.arg_in_partition(0, int_arg(&off).wrapping_neg(), WindowSeek::Current)?
+            .unwrap_or(Value::Null),
+    )
+}
+
+/// The host window functions (builtin-registration.md §3.4 item 5; extensibility.md §4.2.10),
+/// registered after [`set_kernels`] in this order, all immutable with their component identities,
+/// not frame-sensitive unless stated:
+///
+/// - `win_row_number() → i64`: the current position + 1 (row_number);
+/// - `win_rank() → i64`, cost 3: the current row's peer group's first position + 1 (rank);
+/// - `win_dense_rank() → i64`: the number of peer groups through the current row's, kept as
+///   partition state (dense_rank);
+/// - `win_lag(value anyelement, offset i64 DEFAULT 1) → anyelement`: value at the current
+///   position − offset, NULL outside the partition or for a NULL offset (lag);
+/// - `win_pos() → text`: `<position>/<partition row count>`;
+/// - `win_tail(anyelement) → anyelement`: the value at the partition's last row;
+/// - `frame_sum(i64) → i64`, frame-sensitive, cost 2: the sum of the frame's non-NULL values read
+///   from its head, NULL for none (22003 past i64);
+/// - `frame_last(anyelement) → anyelement`, frame-sensitive: the value at the frame's tail
+///   (last_value);
+/// - `frame_bounds() → text`, frame-sensitive: `<start>..<end>`, the frame's bounds before EXCLUDE;
+/// - `frame_peek() → i64`: reads its frame bounds without declaring frame sensitivity (0A000);
+/// - `bad_window(i64) → i32`, frame-sensitive: by its argument at the current row — 1 the value
+///   2^40 (22003), 2 a text value (22000), 3 a read of argument 5 (22023), 4 a frame read seeking
+///   the current row (22023), 5 `rows_are_peers(−1, 0)` (22023), 6 its own 22012 at the
+///   partition's second row (the first gives 1), 7 a read of argument 5 whose error it ignores,
+///   returning 1 (22023 still), anything else the argument.
+fn window_functions() -> Vec<HostFunction> {
+    let f =
+        |name: &'static str, args: &[&'static str], result: &'static str, k: HostWindowKernel| {
+            HostFunction::window(name, args.to_vec(), result, k)
+                .volatility(Volatility::Immutable)
+                .component_id(component_of(name, args))
+        };
+    vec![
+        f(
+            "win_row_number",
+            &[],
+            "i64",
+            Box::new(|w| Ok(Value::Int(w.current_position() + 1))),
+        ),
+        f(
+            "win_rank",
+            &[],
+            "i64",
+            Box::new(|w| Ok(Value::Int(w.peer_group().0 + 1))),
+        )
+        .cost(3),
+        f(
+            "win_dense_rank",
+            &[],
+            "i64",
+            Box::new(|w| {
+                let (start, _) = w.peer_group();
+                if w.partition_state().is_none() {
+                    w.set_partition_state(Box::new(DenseState { group: -1, rank: 0 }));
+                }
+                let st = w
+                    .partition_state()
+                    .and_then(|s| s.downcast_mut::<DenseState>())
+                    .expect("win_dense_rank's state");
+                if st.group != start {
+                    st.group = start;
+                    st.rank += 1;
+                }
+                Ok(Value::Int(st.rank))
+            }),
+        ),
+        f(
+            "win_lag",
+            &["anyelement", "i64"],
+            "anyelement",
+            Box::new(lag_value),
+        )
+        .param_names(&["value", "offset"])
+        .defaults(vec![Value::Int(1)]),
+        f(
+            "win_pos",
+            &[],
+            "text",
+            Box::new(|w| {
+                Ok(Value::Text(format!(
+                    "{}/{}",
+                    w.current_position(),
+                    w.partition_row_count()
+                )))
+            }),
+        ),
+        f(
+            "win_tail",
+            &["anyelement"],
+            "anyelement",
+            Box::new(|w| {
+                Ok(w.arg_in_partition(0, 0, WindowSeek::Tail)?
+                    .unwrap_or(Value::Null))
+            }),
+        ),
+        f("frame_sum", &["i64"], "i64", Box::new(frame_sum))
+            .frame_sensitive(true)
+            .cost(2),
+        f(
+            "frame_last",
+            &["anyelement"],
+            "anyelement",
+            Box::new(|w| {
+                Ok(w.arg_in_frame(0, 0, WindowSeek::Tail)?
+                    .unwrap_or(Value::Null))
+            }),
+        )
+        .frame_sensitive(true),
+        f(
+            "frame_bounds",
+            &[],
+            "text",
+            Box::new(|w| {
+                let (start, end) = w.frame_bounds()?;
+                Ok(Value::Text(format!("{start}..{end}")))
+            }),
+        )
+        .frame_sensitive(true),
+        f(
+            "frame_peek",
+            &[],
+            "i64",
+            Box::new(|w| Ok(Value::Int(w.frame_bounds()?.0))),
+        ),
+        f(
+            "bad_window",
+            &["i64"],
+            "i32",
+            Box::new(|w| {
+                let a = w.arg_current(0)?;
+                match int_arg(&a) {
+                    1 => Ok(Value::Int(1 << 40)),
+                    2 => Ok(Value::Text("x".to_string())),
+                    3 => w.arg_current(5).map(|_| Value::Null),
+                    4 => w
+                        .arg_in_frame(0, 0, WindowSeek::Current)
+                        .map(|_| Value::Null),
+                    5 => w.rows_are_peers(-1, 0).map(|_| Value::Null),
+                    6 if w.current_position() == 1 => Err(EngineError::new(
+                        SqlState::DivisionByZero,
+                        "bad_window: division by zero",
+                    )),
+                    6 => Ok(Value::Int(1)),
+                    7 => {
+                        let _ = w.arg_current(5);
+                        Ok(Value::Int(1))
+                    }
+                    _ => Ok(a),
+                }
+            }),
+        )
+        .frame_sensitive(true),
+    ]
+}
+
+/// `frame_sum`: the sum of the frame's non-NULL i64 values, read from the frame's head; NULL when
+/// it has none.
+fn frame_sum(w: &mut HostWindow<'_, '_>) -> Result<Value> {
+    let mut sum = 0i64;
+    let mut seen = false;
+    let mut i = 0i64;
+    while let Some(v) = w.arg_in_frame(0, i, WindowSeek::Head)? {
+        i += 1;
+        if matches!(v, Value::Null) {
+            continue;
+        }
+        sum = sum.checked_add(int_arg(&v)).ok_or_else(|| {
+            EngineError::new(
+                SqlState::NumericValueOutOfRange,
+                "frame_sum: bigint out of range",
+            )
+        })?;
+        seen = true;
+    }
+    Ok(if seen { Value::Int(sum) } else { Value::Null })
+}
+
+/// The named window kernels (builtin-registration.md §3.4 item 5, D12), registered after
+/// [`window_functions`] in this order, all immutable:
+///
+/// - `row_number() → i64`: win_row_number's value;
+/// - `frame_sum(i64) → i64`, frame-sensitive, cost 2: frame_sum's value;
+/// - `lag(anyelement, i64) → anyelement`: win_lag's value.
+fn window_kernels() -> Vec<Kernel> {
+    let t = KernelSlot::of_type;
+    let name = |n: &str| format!("{KERNEL_PREFIX}{n}");
+    vec![
+        Kernel::window(
+            name("row_number"),
+            Vec::new(),
+            t("i64"),
+            Box::new(|w| Ok(Value::Int(w.current_position() + 1))),
+        )
+        .volatility(Volatility::Immutable),
+        Kernel::window(
+            name("frame_sum"),
+            vec![t("i64")],
+            t("i64"),
+            Box::new(frame_sum),
+        )
+        .volatility(Volatility::Immutable)
+        .frame_sensitive(true)
+        .cost(2),
+        Kernel::window(
+            name("lag"),
+            vec![t("anyelement"), t("i64")],
+            t("anyelement"),
+            Box::new(lag_value),
+        )
+        .volatility(Volatility::Immutable),
     ]
 }

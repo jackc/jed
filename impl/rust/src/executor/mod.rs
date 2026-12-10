@@ -168,6 +168,18 @@ pub use host_context::HostContext;
 pub(crate) use host_context::{AggSession, HostInputColl};
 mod host_prepare;
 pub(crate) use host_prepare::*;
+mod host_srf;
+pub use host_srf::{HostColumn, HostRows};
+pub(crate) use host_srf::{
+    HostSetForm, HostSetInfo, HostSetStream, HostSrf, HostSrfResolved, host_set_stream_eligible,
+    resolve_host_set, set_signature_result, set_static_result, window_left,
+};
+mod host_window;
+pub use host_window::{HostWindow, WindowSeek};
+pub(crate) use host_window::{
+    HostWindowInfo, check_window_kernel, host_window_no_match, resolve_host_window,
+    resolve_host_window_call, run_host_window, window_requires_over,
+};
 mod host_typeinfo;
 pub(crate) use host_typeinfo::{HostCallInfo, HostCallTypes, HostCallView, HostPrepared};
 pub use host_typeinfo::{TypeInfo, TypeKind};
@@ -357,6 +369,14 @@ pub(crate) enum Emitter {
     /// the same units at the same sites — §6).
     Sorted {
         sorted: crate::spill::SortedRows,
+        remaining: usize,
+    },
+    /// A set-returning host call alone in FROM, streamed (executor/host_srf.rs): each emission pulls
+    /// the call's next row through the WHERE and past the OFFSET, charges `row_produced` and projects
+    /// it, so a LIMIT or a caller's early exit never asks the kernel for a row it does not use.
+    /// `remaining` is the LIMIT (`usize::MAX` without one).
+    HostSet {
+        stream: Box<HostSetStream>,
         remaining: usize,
     },
     /// The columnar projection fast path (`project_columnar`, packed-leaf.md §11 Tracks A2–A4). `cols`

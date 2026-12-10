@@ -30,6 +30,8 @@ import type { EnvironmentBuilder } from "../environment.ts";
 import { EngineError } from "../errors.ts";
 import type { HostBatchKernel, HostFunctionSpec, HostKernel, Volatility } from "../extension.ts";
 import type { HostContext } from "../host_context.ts";
+import type { HostColumn, HostRows, HostSetKernel } from "../host_srf.ts";
+import type { HostWindow, HostWindowKernel } from "../host_window.ts";
 import {
   type KernelSpec,
   kernelComposite,
@@ -1126,7 +1128,9 @@ function componentOf(name: string, args: string[]): string {
 // aggregates, the seven context functions, the twelve engine-kernel functions with their four
 // operators, the thirteen generic-signature functions (signatureFunctions), the nine call-notation
 // functions (notationFunctions), the five typed functions (typedFunctions) and the eight named
-// kernels (kernels) to b.
+// kernels (kernels) to b, then the prefix operators, aggregate extras, set functions and set
+// kernels, and last the eleven window functions (windowFunctions) and three window kernels
+// (windowKernels).
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [
@@ -1346,6 +1350,10 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const k of kernels()) b.registerKernel(k);
   registerPrefix(b);
   registerAggregateExtras(b);
+  for (const f of setFunctions()) b.registerFunction(f);
+  for (const k of setKernels()) b.registerKernel(k);
+  for (const f of windowFunctions()) b.registerFunction(f);
+  for (const k of windowKernels()) b.registerKernel(k);
   return b;
 }
 
@@ -1667,6 +1675,401 @@ function kernels(): KernelSpec[] {
       volatility: "immutable",
       traps: false,
       version: 2,
+    },
+  ];
+}
+
+// counted streams the rows row(1) … row(n), one per next.
+function counted(n: bigint, row: (i: bigint) => Value[]): HostRows {
+  let i = 0n;
+  return {
+    next: () => {
+      if (i >= n) return null;
+      i++;
+      return row(i);
+    },
+  };
+}
+
+// recordRow is row i of rows_of for the call's declared columns (ctx.resultType()): column j is
+// 10·i + j for an integer column, "r<i>c<j>" for text, whether i is even for boolean, NULL otherwise.
+function recordRow(ctx: HostContext, i: bigint): Value[] {
+  const rt = ctx.resultType();
+  const out: Value[] = [];
+  for (let j = 0; j < rt.numFields(); j++) {
+    switch (rt.fieldType(j).name()) {
+      case "i16":
+      case "i32":
+      case "i64":
+        out.push(intValue(10n * i + BigInt(j)));
+        break;
+      case "text":
+        out.push(textValue(`r${i}c${j}`));
+        break;
+      case "boolean":
+        out.push(boolValue(i % 2n === 0n));
+        break;
+      default:
+        out.push(nullValue());
+    }
+  }
+  return out;
+}
+
+// setFunctions are the set-returning host functions (builtin-registration.md §3.4 item 1;
+// extensibility.md §4.2.9), registered after kernels() in this order, all immutable with their
+// component identities:
+//
+//   - series(i64, i64) → SETOF i64, cost 2: start … stop, ascending (none when start > stop), the
+//     default row estimate (1000);
+//   - pairs(i64) → TABLE(n i64, label text), ROWS 5: (i, '#i') for i in 1 … n;
+//   - squares(i32) → TABLE(sq i64): i·i for i in 1 … n;
+//   - rows_of(i64) → SETOF record: n rows of recordRow, so a call declares its columns;
+//   - nullable_series(i64) → SETOF text, non-strict: 'v1' … 'vn', or one row 'null' for a NULL
+//     argument;
+//   - repeat_elem(anyelement, i64) → SETOF anyelement, non-strict: its first argument n times (no
+//     rows for a NULL count);
+//   - split_on(text, text) → SETOF text: the first argument's pieces between occurrences of the
+//     separator. A prepare hook takes a constant separator once, charging 5 units; an empty separator
+//     is 22023 (from the hook for a constant one, else at the call);
+//   - bad_rows(i64) → SETOF i32: argument 1 gives a row of two values (22000), 2 the value 2^40
+//     (22003), 3 a text value (22000), 4 the row 1 and then fails with 22012, anything else no rows.
+function setFunctions(): HostFunctionSpec[] {
+  const fn = (
+    name: string,
+    args: string[],
+    result: string,
+    setKernel: HostSetKernel,
+  ): HostFunctionSpec => ({
+    name,
+    argTypes: args,
+    result,
+    setKernel,
+    volatility: "immutable",
+    componentId: componentOf(name, args),
+  });
+  const table = (
+    name: string,
+    args: string[],
+    columns: HostColumn[],
+    setKernel: HostSetKernel,
+  ): HostFunctionSpec => ({
+    name,
+    argTypes: args,
+    result: "record",
+    columns,
+    setKernel,
+    volatility: "immutable",
+    componentId: componentOf(name, args),
+  });
+  const text = (v: Value): string => (v.kind === "text" ? v.text : "");
+  const splitSep = (sep: string): string => {
+    if (sep === "") {
+      throw new EngineError("invalid_parameter_value", "split_on: the separator is empty");
+    }
+    return sep;
+  };
+  return [
+    {
+      ...fn("series", ["i64", "i64"], "i64", (_ctx, a) => {
+        const start = intArg(a[0]!);
+        const stop = intArg(a[1]!);
+        return counted(stop - start + 1n, (i) => [intValue(start + i - 1n)]);
+      }),
+      cost: 2n,
+    },
+    {
+      ...table(
+        "pairs",
+        ["i64"],
+        [
+          { name: "n", type: "i64" },
+          { name: "label", type: "text" },
+        ],
+        (_ctx, a) => counted(intArg(a[0]!), (i) => [intValue(i), textValue(`#${i}`)]),
+      ),
+      rows: 5n,
+    },
+    table("squares", ["i32"], [{ name: "sq", type: "i64" }], (_ctx, a) =>
+      counted(intArg(a[0]!), (i) => [intValue(i * i)]),
+    ),
+    fn("rows_of", ["i64"], "record", (ctx, a) => counted(intArg(a[0]!), (i) => recordRow(ctx, i))),
+    {
+      ...fn("nullable_series", ["i64"], "text", (_ctx, a) => {
+        if (a[0]!.kind === "null") return counted(1n, () => [textValue("null")]);
+        return counted(intArg(a[0]!), (i) => [textValue(`v${i}`)]);
+      }),
+      strict: false,
+    },
+    {
+      ...fn("repeat_elem", ["anyelement", "i64"], "anyelement", (_ctx, a) => {
+        if (a[1]!.kind === "null") return null;
+        return counted(intArg(a[1]!), () => [a[0]!]);
+      }),
+      strict: false,
+    },
+    {
+      ...fn("split_on", ["text", "text"], "text", (ctx, a) => {
+        let sep = ctx.prepared() as string | undefined;
+        if (typeof sep !== "string") sep = splitSep(text(a[1]!));
+        const parts = text(a[0]!).split(sep);
+        return counted(BigInt(parts.length), (i) => [textValue(parts[Number(i) - 1]!)]);
+      }),
+      prepare: (ctx) => {
+        const sep = ctx.constArg(1);
+        if (sep === undefined || sep.kind === "null") return undefined;
+        ctx.charge(5n);
+        return splitSep(text(sep));
+      },
+    },
+    fn("bad_rows", ["i64"], "i32", (_ctx, a) => {
+      switch (intArg(a[0]!)) {
+        case 1n:
+          return counted(1n, () => [intValue(1n), intValue(2n)]);
+        case 2n:
+          return counted(1n, () => [intValue(1n << 40n)]);
+        case 3n:
+          return counted(1n, () => [textValue("x")]);
+        case 4n: {
+          let i = 0;
+          return {
+            next: () => {
+              i++;
+              if (i === 1) return [intValue(1n)];
+              throw new EngineError("division_by_zero", "bad_rows: division by zero");
+            },
+          };
+        }
+      }
+      return null;
+    }),
+  ];
+}
+
+// setKernels are the named set-returning kernels (builtin-registration.md §3.4 item 1, D12),
+// registered after setFunctions() in this order, all immutable:
+//
+//   - series(i64, i64) → SETOF i64, cost 2, ROWS 10: series's rows;
+//   - pairs(i64) → TABLE(n i64, label text): pairs's rows;
+//   - rows_of(i64) → SETOF record: rows_of's rows.
+function setKernels(): KernelSpec[] {
+  const t = kernelType;
+  const name = (n: string): string => LAYOUTS_KERNEL_PREFIX + n;
+  return [
+    {
+      name: name("series"),
+      args: [t("i64"), t("i64")],
+      result: t("i64"),
+      setKernel: (_ctx, a) => {
+        const start = intArg(a[0]!);
+        const stop = intArg(a[1]!);
+        return counted(stop - start + 1n, (i) => [intValue(start + i - 1n)]);
+      },
+      volatility: "immutable",
+      cost: 2n,
+      rows: 10n,
+    },
+    {
+      name: name("pairs"),
+      args: [t("i64")],
+      result: kernelComposite({ name: "n", type: "i64" }, { name: "label", type: "text" }),
+      setKernel: (_ctx, a) => counted(intArg(a[0]!), (i) => [intValue(i), textValue(`#${i}`)]),
+      volatility: "immutable",
+    },
+    {
+      name: name("rows_of"),
+      args: [t("i64")],
+      result: t("record"),
+      setKernel: (ctx, a) => counted(intArg(a[0]!), (i) => recordRow(ctx, i)),
+      volatility: "immutable",
+    },
+  ];
+}
+
+// windowFunctions are the host window functions (builtin-registration.md §3.4 item 5;
+// extensibility.md §4.2.10), registered after setKernels() in this order, all immutable with their
+// component identities, not frame-sensitive unless stated:
+//
+//   - win_row_number() → i64: the current position + 1 (row_number);
+//   - win_rank() → i64, cost 3: the current row's peer group's first position + 1 (rank);
+//   - win_dense_rank() → i64: the number of peer groups through the current row's, kept as partition
+//     state (dense_rank);
+//   - win_lag(value anyelement, offset i64 DEFAULT 1) → anyelement: value at the current position −
+//     offset, NULL outside the partition or for a NULL offset (lag);
+//   - win_pos() → text: '<position>/<partition row count>';
+//   - win_tail(anyelement) → anyelement: the value at the partition's last row;
+//   - frame_sum(i64) → i64, frame-sensitive, cost 2: the sum of the frame's non-NULL values read
+//     from its head, NULL for none (22003 past i64);
+//   - frame_last(anyelement) → anyelement, frame-sensitive: the value at the frame's tail (last_value);
+//   - frame_bounds() → text, frame-sensitive: '<start>..<end>', the frame's bounds before EXCLUDE;
+//   - frame_peek() → i64: reads its frame bounds without declaring frame sensitivity (0A000);
+//   - bad_window(i64) → i32, frame-sensitive: by its argument at the current row — 1 the value 2^40
+//     (22003), 2 a text value (22000), 3 a read of argument 5 (22023), 4 a frame read seeking the
+//     current row (22023), 5 rowsArePeers(−1, 0) (22023), 6 its own 22012 at the partition's second
+//     row (the first gives 1), 7 a read of argument 5 whose error it ignores, returning 1 (22023
+//     still), anything else the argument.
+function windowFunctions(): HostFunctionSpec[] {
+  const fn = (
+    name: string,
+    args: string[],
+    result: string,
+    windowKernel: HostWindowKernel,
+  ): HostFunctionSpec => ({
+    name,
+    argTypes: args,
+    result,
+    windowKernel,
+    volatility: "immutable",
+    componentId: componentOf(name, args),
+  });
+  type DenseState = { group: number; rank: bigint };
+  return [
+    fn("win_row_number", [], "i64", (_ctx, w) => intValue(BigInt(w.currentPosition() + 1))),
+    {
+      ...fn("win_rank", [], "i64", (_ctx, w) => intValue(BigInt(w.peerGroup()[0] + 1))),
+      cost: 3n,
+    },
+    fn("win_dense_rank", [], "i64", (_ctx, w) => {
+      const start = w.peerGroup()[0];
+      let st = w.partitionState() as DenseState | undefined;
+      if (st === undefined) {
+        st = { group: -1, rank: 0n };
+        w.setPartitionState(st);
+      }
+      if (st.group !== start) {
+        st.group = start;
+        st.rank++;
+      }
+      return intValue(st.rank);
+    }),
+    {
+      ...fn("win_lag", ["anyelement", "i64"], "anyelement", lagKernel),
+      paramNames: ["value", "offset"],
+      defaults: [intValue(1n)],
+    },
+    fn("win_pos", [], "text", (_ctx, w) =>
+      textValue(`${w.currentPosition()}/${w.partitionRowCount()}`),
+    ),
+    fn(
+      "win_tail",
+      ["anyelement"],
+      "anyelement",
+      (_ctx, w) => w.argInPartition(0, 0, "tail") ?? nullValue(),
+    ),
+    { ...fn("frame_sum", ["i64"], "i64", frameSum), frameSensitive: true, cost: 2n },
+    {
+      ...fn(
+        "frame_last",
+        ["anyelement"],
+        "anyelement",
+        (_ctx, w) => w.argInFrame(0, 0, "tail") ?? nullValue(),
+      ),
+      frameSensitive: true,
+    },
+    {
+      ...fn("frame_bounds", [], "text", (_ctx, w) => {
+        const [start, end] = w.frameBounds();
+        return textValue(`${start}..${end}`);
+      }),
+      frameSensitive: true,
+    },
+    fn("frame_peek", [], "i64", (_ctx, w) => intValue(BigInt(w.frameBounds()[0]))),
+    {
+      ...fn("bad_window", ["i64"], "i32", (_ctx, w) => {
+        const a = w.argCurrent(0);
+        switch (intArg(a)) {
+          case 1n:
+            return intValue(1n << 40n);
+          case 2n:
+            return textValue("x");
+          case 3n:
+            w.argCurrent(5);
+            return nullValue();
+          case 4n:
+            w.argInFrame(0, 0, "current");
+            return nullValue();
+          case 5n:
+            w.rowsArePeers(-1, 0);
+            return nullValue();
+          case 6n:
+            if (w.currentPosition() === 1) {
+              throw new EngineError("division_by_zero", "bad_window: division by zero");
+            }
+            return intValue(1n);
+          case 7n:
+            try {
+              w.argCurrent(5);
+            } catch {
+              // ignored: the call fails with the accessor's error all the same
+            }
+            return intValue(1n);
+        }
+        return a;
+      }),
+      frameSensitive: true,
+    },
+  ];
+}
+
+// lagKernel is win_lag's and the lag kernel's value: the first argument at the current position
+// minus the second, NULL outside the partition or for a NULL offset.
+function lagKernel(_ctx: HostContext, w: HostWindow): Value {
+  const off = w.argCurrent(1);
+  if (off.kind === "null") return nullValue();
+  return w.argInPartition(0, -Number(intArg(off)), "current") ?? nullValue();
+}
+
+// frameSum sums the frame's non-NULL i64 values, read from the frame's head; NULL when it has none.
+function frameSum(_ctx: HostContext, w: HostWindow): Value {
+  const I64_MAX = (1n << 63n) - 1n;
+  const I64_MIN = -(1n << 63n);
+  let sum = 0n;
+  let seen = false;
+  for (let i = 0; ; i++) {
+    const v = w.argInFrame(0, i, "head");
+    if (v === null) break;
+    if (v.kind === "null") continue;
+    sum += intArg(v);
+    if (sum > I64_MAX || sum < I64_MIN) {
+      throw new EngineError("numeric_value_out_of_range", "frame_sum: bigint out of range");
+    }
+    seen = true;
+  }
+  return seen ? intValue(sum) : nullValue();
+}
+
+// windowKernels are the named window kernels (builtin-registration.md §3.4 item 5, D12), registered
+// after windowFunctions() in this order, all immutable:
+//
+//   - row_number() → i64: win_row_number's value;
+//   - frame_sum(i64) → i64, frame-sensitive, cost 2: frame_sum's value;
+//   - lag(anyelement, i64) → anyelement: win_lag's value.
+function windowKernels(): KernelSpec[] {
+  const t = kernelType;
+  const name = (n: string): string => LAYOUTS_KERNEL_PREFIX + n;
+  return [
+    {
+      name: name("row_number"),
+      args: [],
+      result: t("i64"),
+      windowKernel: (_ctx, w) => intValue(BigInt(w.currentPosition() + 1)),
+      volatility: "immutable",
+    },
+    {
+      name: name("frame_sum"),
+      args: [t("i64")],
+      result: t("i64"),
+      windowKernel: frameSum,
+      volatility: "immutable",
+      frameSensitive: true,
+      cost: 2n,
+    },
+    {
+      name: name("lag"),
+      args: [t("anyelement"), t("i64")],
+      result: t("anyelement"),
+      windowKernel: lagKernel,
+      volatility: "immutable",
     },
   ];
 }

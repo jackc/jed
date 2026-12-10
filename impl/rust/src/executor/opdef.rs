@@ -477,12 +477,24 @@ impl Snapshot {
         name: &str,
         ts: &[DefType],
     ) -> Option<usize> {
+        self.def_function_where(r, name, ts, HostFunction::scalar)
+    }
+
+    /// [`def_function`](Self::def_function) over the functions `keep` admits: the scalar ones, or
+    /// another kind.
+    pub(crate) fn def_function_where(
+        &self,
+        r: &ExtensionRegistry,
+        name: &str,
+        ts: &[DefType],
+        keep: fn(&HostFunction) -> bool,
+    ) -> Option<usize> {
         let sigs: Vec<Option<SigType>> = ts.iter().map(DefType::sig).collect();
         let plain = sigs.iter().all(Option::is_some);
         let poly = any_poly(ts);
         for i in 0..r.function_count() {
             let f = r.function(i);
-            if f.name != name {
+            if f.name != name || !keep(f) {
                 continue;
             }
             match &f.def {

@@ -33,7 +33,21 @@
 import { type EngineError, engineError } from "./errors.ts";
 import { HostContext, sizeCharge } from "./host_context.ts";
 import type { Meter } from "./cost.ts";
-import { checkComponentId, checkNameKind, type HostAggEntry } from "./host_aggregate.ts";
+import {
+  checkComponentId,
+  checkNameKind,
+  type FuncKind,
+  type HostAggEntry,
+} from "./host_aggregate.ts";
+import {
+  type HostColumn,
+  type HostSetInfo,
+  type HostSetKernel,
+  noResultRule,
+  resolveHostSet,
+  setSignatureResult,
+} from "./host_srf.ts";
+import { type HostWindowInfo, type HostWindowKernel, resolveHostWindow } from "./host_window.ts";
 import { type CastEntry, CastIndex, lookupPreloadedCast } from "./cast_registry.ts";
 import { isTextLike, type ScalarType, type Type } from "./types.ts";
 import { Decimal } from "./decimal.ts";
@@ -82,6 +96,7 @@ import { type ResolvedType, resolvedTypeEqual } from "./executor.ts";
 import {
   type HostResultRule,
   type HostSlot,
+  NO_SIG,
   resolveGenericSignature,
   resultMayCollate,
   sameSignature,
@@ -271,6 +286,41 @@ export interface HostFunctionSpec {
   // PostgreSQL. A function naming an engine kernel cannot have a prepare hook (22023), nor can one
   // that backs a registered cast (0A000).
   prepare?: HostPrepare;
+  // A SET-RETURNING function's kernel (host_srf.ts; extensibility.md §4.2.9), in place of kernel,
+  // batchKernel, laneKernel or engineKernel: PostgreSQL's RETURNS SETOF result. A call is a
+  // FROM-clause row source of one column of type result, whose rows the kernel's stream returns; the
+  // column is named by the table alias, else the function name. result may be a polymorphic
+  // pseudo-type, decided by the call as for a scalar function, or "record": the call then declares
+  // its columns with a column-definition list, FROM f(…) AS t(a int, b text), and each row holds one
+  // value per declared column. The function starts as a scalar one does — volatile, strict, cost 1
+  // — and with a row estimate of 1000 (rows). The cost is charged for every row the stream returns,
+  // besides the generated_row every set-returning function charges per row. A set-returning function
+  // is called only in FROM: a call in an expression fails with SQLSTATE 42883, as a built-in
+  // set-returning function's does.
+  setKernel?: HostSetKernel;
+  // A set-returning function's named output columns, PostgreSQL's RETURNS TABLE(name type, …) (the
+  // result is then not read; "record" by convention): each row holds one value per column, in
+  // order. A one-column function's column keeps its name under a table alias, as in PostgreSQL. A
+  // column's type is one concrete type (no family or polymorphic pseudo-type, 0A000); an empty,
+  // missing or repeated column name fails registration with SQLSTATE 42P13.
+  columns?: HostColumn[];
+  // A set-returning function's row estimate, PostgreSQL's ROWS n (default 1000n): the number of rows
+  // the planner assumes a call returns. It must be positive (SQLSTATE 22023 at registration);
+  // declaring it on a function that does not return a set fails with 22023.
+  rows?: bigint;
+  // A WINDOW function's kernel (host_window.ts; extensibility.md §4.2.10), in place of the other
+  // kernels: PostgreSQL's CREATE FUNCTION … WINDOW. A call f(args) OVER (…) computes each row's value
+  // with it, reading the arguments through its HostWindow. It is called only with OVER: without one
+  // it fails with SQLSTATE 42809, as a built-in window function does. It starts as a scalar function
+  // does — volatile, cost 1 (charged per row) — and not frame-sensitive. Its strictness is recorded
+  // but has no effect, as in PostgreSQL. Named parameters, defaults and VARIADIC work as for a scalar
+  // function; a prepare hook or a size-scaled cost fails registration with SQLSTATE 0A000.
+  windowKernel?: HostWindowKernel;
+  // Whether a window function's value depends on the current row's frame (default false). Only a
+  // frame-sensitive function reads its frame (HostWindow.argInFrame, frameBounds; SQLSTATE 0A000
+  // otherwise); for any other the frame clause is ignored, as PostgreSQL's row_number ignores it.
+  // Declaring it on a function that is not a window function fails registration with SQLSTATE 22023.
+  frameSensitive?: boolean;
 }
 
 // CallNotation is a registered function's call notation (builtin-registration.md §3.1 item 4,
@@ -365,6 +415,24 @@ export class HostFuncEntry {
   // unavailable says why a definition's kernel cannot run (not registered, another version): its
   // kernel then fails every call with XX002 (builtin-registration.md D12 item 3).
   unavailable: string | null = null;
+  // set is a set-returning function's row producer and declared output (host_srf.ts), null for a
+  // scalar function: a set function is called only as a FROM-clause row source, never as a value.
+  set: HostSetInfo | null = null;
+  // window is a window function's kernel and frame sensitivity (host_window.ts), null for any other
+  // function: a window function is called only with OVER, never as a value.
+  window: HostWindowInfo | null = null;
+
+  // scalar reports a scalar function: neither set-returning nor a window function (D10's kinds).
+  scalar(): boolean {
+    return this.set === null && this.window === null;
+  }
+
+  // funcKind is the one-kind-per-name kind of the entry (builtin-registration.md D10).
+  funcKind(): FuncKind {
+    if (this.set !== null) return "setReturning";
+    if (this.window !== null) return "window";
+    return "scalar";
+  }
 
   // withSigs is this entry with its signature types re-pointed (freezing / thawing a registry's host
   // type entries), or (host_call_form.ts) with its slots and result rule in a call's order.
@@ -393,6 +461,8 @@ export class HostFuncEntry {
     e.def = this.def;
     e.defaultExprs = this.defaultExprs;
     e.unavailable = this.unavailable;
+    e.set = this.set;
+    e.window = this.window;
     return e;
   }
 
@@ -790,23 +860,27 @@ export function newHostFunction(
     (kernel !== null ? 1 : 0) +
       (batchKernel !== null ? 1 : 0) +
       (laneKernel !== null ? 1 : 0) +
+      (spec.setKernel !== undefined ? 1 : 0) +
+      (spec.windowKernel !== undefined ? 1 : 0) +
       (namesKernel ? 1 : 0) !==
     1
   )
     throw engineError(
       "invalid_parameter_value",
-      `host function ${name}: exactly one of kernel, batchKernel, laneKernel or engineKernel must be given`,
+      `host function ${name}: exactly one of kernel, batchKernel, laneKernel, setKernel, windowKernel or engineKernel must be given`,
     );
   // The signature: concrete scalar types, or a generic one (host_signature.ts) with family,
-  // polymorphic or container slots or a result rule.
+  // polymorphic or container slots or a result rule. A TABLE or record function's arguments resolve
+  // against a placeholder result (host_srf.ts).
   const sig = resolveGenericSignature(
     types,
     name,
     spec.argTypes,
-    spec.result,
+    setSignatureResult(spec),
     laneKernel !== null ? "lane" : namesKernel ? "engine" : null,
   );
-  const { argTypes, result } = sig;
+  const { argTypes } = sig;
+  let result = sig.result;
   const laneForms = laneKernel === null ? null : resolveLaneForms(name, argTypes, result);
   const kfacts = namesKernel ? resolveEngineKernel(spec, argTypes, result) : null;
   if (namesKernel && spec.prepare !== undefined) {
@@ -817,22 +891,28 @@ export function newHostFunction(
   }
   // The call notation (extensibility.md §4.2.7), checked as CREATE FUNCTION checks it.
   const notation = resolveCallNotation(spec, { slots: sig.slots, argTypes, rule: sig.rule });
+  // A set-returning function's output (host_srf.ts): a TABLE or record function has no one result
+  // type, so the placeholder result is cleared.
+  const set = resolveHostSet(types, spec);
+  let rule = sig.rule;
+  if (set !== null && set.form !== "of") {
+    result = NO_SIG;
+    if (sig.slots !== null) rule = noResultRule();
+  }
+  // A window function's kernel (host_window.ts).
+  const window = resolveHostWindow(spec);
+  const kind: FuncKind = set !== null ? "setReturning" : window !== null ? "window" : "scalar";
   // One kind per name (builtin-registration.md D10): no host function under a built-in or host
-  // aggregate's, a window function's or a set-returning function's name.
-  checkNameKind(
-    "host function",
-    name,
-    "scalar",
-    aggregateNames,
-    existing.map((g) => g.name),
-  );
+  // name of another kind — an aggregate's, a window function's, a set-returning function's or a
+  // scalar function's.
+  checkNameKind("host function", name, kind, aggregateNames, existing);
   for (const g of existing)
     if (g.name === name && sameSignature(g, { slots: sig.slots, argTypes }))
       throw engineError(
         "duplicate_function",
         `host function ${name} already registered with this signature`,
       );
-  return new HostFuncEntry(
+  const entry = new HostFuncEntry(
     name,
     spec,
     argTypes,
@@ -844,9 +924,12 @@ export function newHostFunction(
     laneForms,
     kfacts,
     sig.slots,
-    sig.rule,
+    rule,
     notation,
   );
+  entry.set = set;
+  entry.window = window;
+  return entry;
 }
 
 // sigCollatable reports a signature type that carries a collation (text or bpchar, collation.md §1);
@@ -913,7 +996,7 @@ export class HostFunctions {
   // collation).
   functionResultCollatable(name: string, arity: number): boolean {
     return this.functions.some(
-      (f) => f.name === name && f.takesArgCount(arity) && resultMayCollate(f),
+      (f) => f.name === name && f.scalar() && f.takesArgCount(arity) && resultMayCollate(f),
     );
   }
 
@@ -1097,13 +1180,27 @@ export class HostFunctions {
 
   // Whether any registered host function has this (exact) name — the resolve-time routing gate.
   hasFunction(name: string): boolean {
-    return this.functions.some((f) => f.name === name);
+    return this.functions.some((f) => f.name === name && f.scalar());
   }
 
-  // Resolve (name, arg types) to a host-function id (a stable index) by exact signature.
+  // hasSetFunction reports whether a registered set-returning host function has this name (a
+  // FROM-clause row source, host_srf.ts).
+  hasSetFunction(name: string): boolean {
+    return this.functions.some((f) => f.name === name && f.set !== null);
+  }
+
+  // hasWindowFunction reports whether a registered host window function has this name (called only
+  // with OVER, host_window.ts).
+  hasWindowFunction(name: string): boolean {
+    return this.functions.some((f) => f.name === name && f.window !== null);
+  }
+
+  // Resolve (name, arg types) to a host-function id (a stable index) by exact scalar signature.
   // null ⇒ no host overload (the caller falls through to 42883).
   resolveHost(name: string, argTypes: HostSig[]): number | null {
-    const i = this.functions.findIndex((f) => f.name === name && sameSig(f.argTypes, argTypes));
+    const i = this.functions.findIndex(
+      (f) => f.name === name && f.scalar() && sameSig(f.argTypes, argTypes),
+    );
     return i < 0 ? null : i;
   }
 
@@ -1112,12 +1209,13 @@ export class HostFunctions {
   // (extensibility.md §4.2.7) — a host candidate of the argument-coercion pass
   // (spec/design/arg-coercion.md §4.2).
   takesCall(name: string, n: number): boolean {
-    return this.functions.some((f) => f.name === name && f.takesArgCount(n));
+    return this.functions.some((f) => f.name === name && f.scalar() && f.takesArgCount(n));
   }
 
-  // hasVariadic reports a variadic host function of name, which the VARIADIC keyword may call.
+  // hasVariadic reports a variadic scalar host function of name, which the VARIADIC keyword may
+  // call.
   hasVariadic(name: string): boolean {
-    return this.functions.some((f) => f.name === name && f.variadic);
+    return this.functions.some((f) => f.name === name && f.scalar() && f.variadic);
   }
 
   // kernel is the kernel registered under name, or null.

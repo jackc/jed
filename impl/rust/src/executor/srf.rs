@@ -25,10 +25,10 @@ impl Engine {
         parent: Option<&Scope<'a>>,
         ctes: &'a [&'a CteBinding],
         ptypes: &mut ParamTypes,
-    ) -> Result<(Box<Table>, Vec<RExpr>, SrfKind)> {
+    ) -> Result<HostSrfResolved> {
         // The args see only params/outer — never sibling FROM tables (non-LATERAL); CTE bindings
         // are inherited so an arg subquery can reference a CTE (cte.md §2).
-        let arg_scope = Scope {
+        let arg_scope = || Scope {
             rels: Vec::new(),
             parent,
             catalog: self,
@@ -54,12 +54,34 @@ impl Engine {
                 ..Default::default()
             },
         };
+        // A set-returning host function or definition (host_srf.rs): its own name, or, once the
+        // built-in resolver declines a call with 42883, a built-in set-returning name it overloads.
+        let reg = self.host_registry();
+        let host_set = |ptypes: &mut ParamTypes| {
+            self.resolve_host_srf(
+                name,
+                args,
+                arg_names,
+                alias,
+                column_defs,
+                &arg_scope(),
+                ptypes,
+            )
+        };
+        if reg.has_set_function(name) && !is_set_returning_name(name) {
+            return host_set(ptypes);
+        }
+        // A host window function is called only with OVER (PostgreSQL's 42809 in FROM too).
+        if reg.has_window_function(name) && !is_set_returning_name(name) {
+            return Err(window_requires_over(name));
+        }
+        let arg_scope = arg_scope();
         // A host argument converts by a retry once the resolution as written declines it, into the
         // family of the function's [[set_returning]] rows (host-types.md §5.2 "A resolver-routed
         // function's argument"). The arguments' scope is fresh per call, so is its memo.
         let operands: Vec<&Expr> = args.iter().collect();
         let out = std::cell::RefCell::new(None);
-        host_operand_step(
+        let stepped = host_operand_step(
             &arg_scope,
             OperandStepForm::Call(name.to_string()),
             &operands,
@@ -79,8 +101,15 @@ impl Engine {
             },
             &mut AggCtx::Forbidden,
             ptypes,
-        )?;
-        Ok(out.into_inner().expect("a resolved set-returning function"))
+        );
+        if let Err(e) = stepped {
+            if is_undefined_function(&e) && reg.has_set_function(name) {
+                return host_set(ptypes);
+            }
+            return Err(e);
+        }
+        let (table, rargs, kind) = out.into_inner().expect("a resolved set-returning function");
+        Ok((table, rargs, kind, None))
     }
 
     /// [`Engine::resolve_srf`] over the arguments as given, resolved in `arg_scope`.
@@ -1095,7 +1124,7 @@ impl Engine {
     /// The type of one column-definition-list entry of `unnest(record[])`: a scalar (its type
     /// modifier dropped), a range, a named composite, or an array of a scalar or composite. An unknown
     /// name is `42704`.
-    fn resolve_coldef_type(&self, d: &TypeFieldDef) -> Result<Type> {
+    pub(crate) fn resolve_coldef_type(&self, d: &TypeFieldDef) -> Result<Type> {
         let undefined = |n: &str| {
             EngineError::new(
                 SqlState::UndefinedObject,
@@ -2184,7 +2213,7 @@ fn json_verbatim_srf_rows(kind: SrfKind, text: &str, meter: &mut Meter) -> Resul
 
 /// Reject a duplicate name in a FROM-clause column-definition list — `42701`, PostgreSQL's
 /// "column name … specified more than once" (json-table.md §1, composite.md §13).
-fn check_coldef_names(defs: &[TypeFieldDef]) -> Result<()> {
+pub(crate) fn check_coldef_names(defs: &[TypeFieldDef]) -> Result<()> {
     for (i, d) in defs.iter().enumerate() {
         if defs[..i].iter().any(|p| p.name == d.name) {
             return Err(EngineError::new(

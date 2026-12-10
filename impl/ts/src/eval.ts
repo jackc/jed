@@ -2399,8 +2399,9 @@ function finishHostCall(
   return hostCallResult(e, hf, hf.callFrame(frame, e.argTypes));
 }
 
-// hostCallResult checks a kernel's result for this row.
-function hostCallResult(e: Of<"hostFunc">, hf: HostFuncEntry, out: Value): Value {
+// hostCallResult checks a kernel's result for this row (a host window function's too,
+// host_window.ts).
+export function hostCallResult(e: Of<"hostFunc">, hf: HostFuncEntry, out: Value): Value {
   // A generic function's result is checked against the type its call's binding decided
   // (extensibility.md §4.2.6), its integer widths included.
   if (e.res !== undefined) return checkGenericResult(hf, out, e.res);

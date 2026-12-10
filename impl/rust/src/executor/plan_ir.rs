@@ -335,6 +335,10 @@ pub(crate) enum SrfKind {
     /// the recursive default-plan expansion. `args` is `[ctx]`; the resolved column tree is the
     /// SrfPlan's `json_table` field.
     JsonTable,
+    /// A set-returning host function or function definition (host_srf.rs, extensibility.md
+    /// §4.2.9) — its kernel's rows, pulled one at a time. `args` is the single `HostFunc` call node
+    /// (never evaluated as a value); the plan's `host` holds its columns' types and row estimate.
+    Host,
     /// The `jed_tables` catalog relation (spec/design/introspection.md §5): a read-only COMPUTED
     /// relation — one row per user table of the qualified database, derived at execution from its
     /// pinned catalog snapshot. Not a function (it is resolved as a table name), but it rides the
@@ -469,6 +473,9 @@ pub(crate) struct SrfPlan {
     /// introspection.md §5): `"main"` (also the unqualified default), `"temp"`, or an exact
     /// attachment name. Empty for every other kind.
     pub(crate) introspect_scope: String,
+    /// A `Host` relation's column types (each row is checked against them) and its declared row
+    /// estimate (`HostFunction::rows`, ROWS n). `None` for every other kind.
+    pub(crate) host: Option<Box<HostSrf>>,
 }
 
 /// One join in a SELECT plan: its kind and resolved ON predicate (`None` for CROSS). The right

@@ -2382,11 +2382,13 @@ type FnSig = {
   ekernel?: object | null;
   slots?: readonly object[] | null;
   prepare?: unknown;
+  scalar?: () => boolean;
 };
 
-// concreteFn reports a function a cast or operator may bind: one of concrete scalar types.
+// concreteFn reports a function a cast or operator may bind: a scalar one (neither set-returning nor
+// a window function) of concrete scalar types.
 function concreteFn(f: FnSig): boolean {
-  return (f.slots ?? null) === null;
+  return (f.slots ?? null) === null && (f.scalar === undefined || f.scalar());
 }
 
 // registerHostCast adds a cast (host-types.md §5.2). A cast between two built-in types is accepted for

@@ -74,7 +74,7 @@ export function scaleEstimateCeil(n: bigint, fraction: EstimatorFraction): bigin
   return saturatingEstimateAdd(whole, tail);
 }
 
-function clampEstimate(value: bigint): bigint {
+export function clampEstimate(value: bigint): bigint {
   if (value < 0n) return 0n;
   return value > MAX_ESTIMATE ? MAX_ESTIMATE : value;
 }

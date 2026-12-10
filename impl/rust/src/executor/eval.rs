@@ -4192,15 +4192,27 @@ fn eval_host_func(
         }
     };
     m.poll()?;
+    check_host_out(reg, hf, id, generic, out)
+}
+
+/// Check host call `id`'s kernel result `out`, of function `hf` (`generic` the call's binding, if
+/// generic). It defends jed's own strict type system against a misbehaving host kernel (CLAUDE.md
+/// §13 — the host owns its consequences, but a wrong-typed value must never reach jed's codecs /
+/// comparators): the returned value must be NULL or match the declared result type, and a host
+/// value is bound to the declared type's entry.
+#[inline(never)]
+pub(crate) fn check_host_out(
+    reg: &crate::extension::ExtensionRegistry,
+    hf: &crate::extension::HostFunction,
+    id: usize,
+    generic: Option<&GenericCall>,
+    out: Value,
+) -> Result<Value> {
     if let Some(g) = generic {
         // A generic function's result is checked against the type its call's binding decided
         // (extensibility.md §4.2.6), its integer widths included.
         return check_generic_result(hf, out, &g.result);
     }
-    // Defend jed's own strict type system against a misbehaving host kernel (CLAUDE.md §13 — the
-    // host owns its consequences, but a wrong-typed value must never reach jed's codecs /
-    // comparators): the returned value must be NULL or match the declared result type, and a host
-    // value is bound to the declared type's entry.
     let out = if hf.def.is_some() {
         crate::extension::ExtensionRegistry::checked_def_result(hf, out)?
     } else {

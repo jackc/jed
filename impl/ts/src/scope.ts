@@ -345,6 +345,10 @@ export class Scope {
   // The flat slot merge_action() reads: set only on a MERGE's RETURNING scope
   // (spec/design/merge.md §7). Elsewhere the function is 42601.
   mergeAction: number | null = null;
+  // srfRow is the row type of the set-returning host call being resolved as a FROM-clause row source
+  // (host_srf.ts): a record function's column-definition list, which the call's context describes as
+  // its result. Read only for a set function's own node.
+  srfRow: ResolvedType | null = null;
   // groupKeys marks this scope as GROUPED for the subqueries planned under it: the flat input indices
   // of its grouping keys in group-row slot order (the planner's master list, functionally dependent
   // columns included — aggregates.md §4). Set only while a collecting AggCtx plans a subquery

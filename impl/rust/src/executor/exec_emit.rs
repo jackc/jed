@@ -560,6 +560,11 @@ impl Engine {
         // runs over an empty FROM (materialize_rel reads nothing), so aggregates still see their
         // empty input.
         let fast = !plan.where_contradiction();
+        // A set-returning host call alone in FROM streams (host_srf.rs): its kernel is pulled only as
+        // far as the WHERE, OFFSET and LIMIT need.
+        if fast && host_set_stream_eligible(plan) {
+            return self.exec_host_set_stream(plan, &env, meter);
+        }
 
         // Vectorized single-table aggregate (batch, the PAX/vectorization program's executor track): a
         // SUM/COUNT/MIN/MAX/AVG with no DISTINCT / FILTER / window, either whole-table or grouped by a

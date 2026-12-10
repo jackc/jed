@@ -187,6 +187,12 @@ export class HostContext {
     return "host kernel";
   }
 
+  // failWith is fail for the engine's own accessors on the call (a window function's HostWindow):
+  // err fails the call even when the kernel catches it (engine-internal).
+  failWith(err: unknown): never {
+    return this.fail(err);
+  }
+
   // fail records err as the call's failure and throws it. A failure in a speculative call abandons
   // it too: replay then calls the kernel row by row, and the error surfaces at its own row.
   private fail(err: unknown): never {

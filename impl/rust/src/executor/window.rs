@@ -120,14 +120,14 @@ pub(crate) fn range_v_vs_bound(
 /// One partition's peer-group structure (window.md §3/§6), shared across every row's frame lookup.
 /// Peers are rows equal on the window ORDER BY keys; `peer_start`/`peer_end` bracket each row's peer
 /// group, `group_of` is its peer-group ordinal, and `group_spans` lists every group's `[start, end)`.
-struct FrameCtx<'a> {
+pub(crate) struct FrameCtx<'a> {
     ordered: &'a [usize],
     rows: &'a [Row],
     order: &'a [SortKey],
     np: usize,
-    peer_start: Vec<usize>,
-    peer_end: Vec<usize>,
-    group_of: Vec<usize>,
+    pub(crate) peer_start: Vec<usize>,
+    pub(crate) peer_end: Vec<usize>,
+    pub(crate) group_of: Vec<usize>,
     group_spans: Vec<(usize, usize)>,
 }
 
@@ -600,6 +600,11 @@ pub(crate) fn apply_window_stage(
         let mut results: Vec<Value> = vec![Value::Null; n];
         for ordered in sorted_partitions.iter().cloned() {
             match spec.plan {
+                // A host window function (host_window.rs): its kernel, once per row, reads the
+                // partition through its window accessor.
+                WindowPlan::HostWindow => {
+                    run_host_window(spec, rows, &ordered, &coll_keys, &mut results, env, meter)?;
+                }
                 WindowPlan::RowNumber => {
                     for (pos, &ri) in ordered.iter().enumerate() {
                         meter.checkpoint()?; // enforce the cost ceiling per result (CLAUDE.md §13)

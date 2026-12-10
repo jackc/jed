@@ -962,6 +962,19 @@ impl Engine {
                 let t = snap.declared_def_type("a cast function", &fa[0])?;
                 let Some(id) = snap.def_function(reg, &cc.function, std::slice::from_ref(&t))
                 else {
+                    // A window function of the signature is not a normal function (PostgreSQL's
+                    // 42P17).
+                    if snap
+                        .def_function_where(reg, &cc.function, std::slice::from_ref(&t), |f| {
+                            f.window.is_some()
+                        })
+                        .is_some()
+                    {
+                        return Err(EngineError::new(
+                            SqlState::InvalidObjectDefinition,
+                            "cast function must be a normal function",
+                        ));
+                    }
                     return Err(EngineError::new(
                         SqlState::UndefinedFunction,
                         format!("function {}({}) does not exist", cc.function, t.sp),
@@ -971,7 +984,7 @@ impl Engine {
             }
             None => {
                 let ids: Vec<usize> = (0..reg.function_count())
-                    .filter(|&i| reg.function(i).name == cc.function)
+                    .filter(|&i| reg.function(i).name == cc.function && reg.function(i).scalar())
                     .collect();
                 match ids.len() {
                     0 => {

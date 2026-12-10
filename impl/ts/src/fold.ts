@@ -281,7 +281,8 @@ function foldAdmitted(e: RExpr): boolean {
     case "hostFunc": {
       // A host function, host operator or registered host cast whose function is declared
       // immutable (planner.md §3.7, layout-classes.md §4).
-      return e.fn.volatility === "immutable";
+      // A set-returning or window function's call is never a value (host_srf.ts, host_window.ts).
+      return e.fn.volatility === "immutable" && e.fn.scalar();
     }
     case "compositeCast":
       return hostIOCast(e);
