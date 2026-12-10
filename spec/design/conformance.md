@@ -188,9 +188,11 @@ Conventions, fixed here so every implementation renders identically:
 
 - **`# load-extension: <name>` — declared per file.** Registers an example host extension
   ([host-types.md §11](host-types.md)) on the file's environment, found by the same pre-scan as
-  `# load-collation:`; at its own position it does nothing. The only name is `inet` (each core's
-  inet/cidr extension). A file that loads one requires `host.types`, so a core without host types
-  skips it cleanly. Coverage: `suites/types/host_inet*.test`, `suites/query/host_inet_gist*.test`.
+  `# load-collation:`; at its own position it does nothing. The names are `inet` (each core's
+  inet/cidr extension), `layouts` (§11.1) and `tiers` (§11.2, two components for D1's order). A
+  file that loads one requires `host.types`, so a core without host types skips it cleanly.
+  Coverage: `suites/types/host_inet*.test`, `suites/query/host_inet_gist*.test`, the
+  `suites/types/host_*_jed.test` files.
 
 - **`# upgrade-collations:` action** — a file-level `# upgrade-collations:` comment that runs the
   **COLLATION UPGRADE migration** (`db.upgrade_collations()`) on the running database mid-file — the

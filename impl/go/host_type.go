@@ -367,9 +367,13 @@ const (
 type hostTypeEntry struct {
 	name        string
 	componentID string
-	version     uint32
-	input       HostTypeInput
-	output      HostTypeOutput
+	// component is the extension-level component that registered the type, which owns its casts
+	// and GiST opclass (builtin-registration.md D1 item 5, component_order.go); distinct from
+	// componentID, the type's persisted identity.
+	component string
+	version   uint32
+	input     HostTypeInput
+	output    HostTypeOutput
 	// classCode and width are the layout class as its descriptor byte (host-types.md §8; 0 is
 	// varbytes, so an entry built without one is varbytes) and, for bytes, its width. A placeholder
 	// carries the class its descriptor records, so the bytes stay readable (§8).
@@ -847,7 +851,7 @@ var (
 // clone copies an entry's registration (not its interned id).
 func (e *hostTypeEntry) clone() *hostTypeEntry {
 	return &hostTypeEntry{
-		name: e.name, componentID: e.componentID, version: e.version, input: e.input,
+		name: e.name, componentID: e.componentID, component: e.component, version: e.version, input: e.input,
 		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, kind: e.kind, key: e.key, intInput: e.intInput, intOutput: e.intOutput,
 		boolInput: e.boolInput, boolOutput: e.boolOutput, floatInput: e.floatInput, floatOutput: e.floatOutput,
 		stringInput: e.stringInput, stringOutput: e.stringOutput, jsonbInput: e.jsonbInput, jsonbOutput: e.jsonbOutput,
@@ -1803,6 +1807,9 @@ type hostOperatorEntry struct {
 	prefix bool
 	// def is the database's operator definition this entry binds (opdef.go), nil for a preloaded one.
 	def *operDef
+	// component is the extension-level component the operator was registered in, its D1 tier
+	// (component_order.go).
+	component string
 }
 
 // isHostTypeName reports whether name is a valid host type name: a lowercase identifier of at most
@@ -1924,23 +1931,27 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 		b.types = append(b.types, t.interned)
 		return nil
 	}
-	b.types = append(b.types, t.newEntry(kind, width))
+	e := t.newEntry(kind, width)
+	e.component = b.noteComponent()
+	b.types = append(b.types, e)
 	return nil
 }
 
 // RegisterGistOpclass gives the registered host type typeName a GiST operator class — its default
 // one for USING gist (spec/design/host-types.md §7). Each listed operator must already be
 // registered with RegisterOperator, with typeName on the left. It fails with SQLSTATE 42704 for an
-// unknown type, 42710 when the type already has an opclass, 42602 for an empty name, 22023 for a
-// missing Union or Consistent, and 42883 for an operator that is not registered.
+// unknown type, 42501 for a type another component (or jed) registered, 42710 when the type
+// already has an opclass, 42602 for an empty name, 22023 for a missing Union or Consistent, and
+// 42883 for an operator that is not registered.
 func (b *EnvironmentBuilder) RegisterGistOpclass(typeName string, op *HostGistOpclass) error {
 	e := b.hostType(typeName)
 	if e == nil {
 		return newError(UndefinedObject, fmt.Sprintf("type %q does not exist", typeName))
 	}
-	if e.preloaded() {
-		// jed's own types are the reserved component's (builtin-registration.md D1's ownership, as
-		// a cast's): a host gives an opclass only to a type it registered.
+	if !b.ownsType(e) {
+		// A type is its registering component's (builtin-registration.md D1 item 5's ownership, as
+		// a cast's; jed's own types are the reserved component's): a component gives an opclass
+		// only to a type it registered.
 		return newError(InsufficientPrivilege, fmt.Sprintf("must be owner of type %s", typeName))
 	}
 	if e.gist != nil {
@@ -1963,6 +1974,7 @@ func (b *EnvironmentBuilder) RegisterGistOpclass(typeName string, op *HostGistOp
 	// The builder owns its entries; Build copies them, so an Environment built earlier never sees
 	// this change.
 	e.gist = g
+	b.noteComponent()
 	return nil
 }
 
@@ -2061,9 +2073,9 @@ func (c *HostCast) WithCost(cost int) *HostCast {
 // RegisterCast adds cast c (spec/design/host-types.md §5.2). A cast is registered by the component
 // that owns its source or its target type (builtin-registration.md D1): one of them must be a host
 // type this builder registered, so a cast between two built-in types is refused, explicit ones
-// included. A registered cast to or from text replaces the type's I/O cast of that pair (§5.1). It
+// included, as is one over a type another component registered ([EnvironmentBuilder.Component]). A registered cast to or from text replaces the type's I/O cast of that pair (§5.1). It
 // fails, checked in this order, with SQLSTATE 42704 for an unknown type, 42501 when neither type is
-// a host type this builder registered, 42P17 when the types are the same, 22023 for a coercion cost
+// a host type the current component registered, 42P17 when the types are the same, 22023 for a coercion cost
 // declared on a cast that is not implicit or one below 1, 42883 when no such function (or engine
 // kernel) exists, 22023 when the kernel's contract does not admit the types, 0A000 when the function
 // has a prepare hook, and 42710 when the pair already has a registered cast.
@@ -2120,14 +2132,20 @@ func (b *EnvironmentBuilder) RegisterCast(c *HostCast) error {
 		}
 	}
 	b.casts = append(b.casts, hostCastEntry{source: src, target: dst, fn: fn, context: c.context, cost: c.cost})
+	b.noteComponent()
 	return nil
 }
 
-// ownsSig reports whether t is a host type this builder registered: the types a cast registered on
-// it may convert from or to (builtin-registration.md D1's ownership; a builder's registrations are
-// one component's until component tiers are built).
+// ownsSig reports whether t is a host type the current component registered: the types a cast
+// registered in it may convert from or to (builtin-registration.md D1 item 5's ownership, by the
+// extension-level component of EnvironmentBuilder.Component).
 func (b *EnvironmentBuilder) ownsSig(t hostSigType) bool {
-	return t.host != nil && !t.host.preloaded() && b.hostType(t.host.name) == t.host
+	return t.host != nil && b.ownsType(t.host)
+}
+
+// ownsType reports whether host type e was registered by the current component (D1 item 5).
+func (b *EnvironmentBuilder) ownsType(e *hostTypeEntry) bool {
+	return !e.preloaded() && b.hostType(e.name) == e && e.component == b.scope
 }
 
 // kernelCastFunction appends the function entry backing a cast computed directly by engine kernel
@@ -2152,7 +2170,7 @@ func (b *EnvironmentBuilder) kernelCastFunction(name string, src, dst hostSigTyp
 	if !k.result.admits(dst) {
 		return 0, fail("does not return %s (it returns %s)", dst.CanonicalName(), k.result.describe())
 	}
-	entry := hostFuncEntry{argTypes: []hostSigType{src}, result: dst, castKernel: true}
+	entry := hostFuncEntry{argTypes: []hostSigType{src}, result: dst, castKernel: true, component: b.scope}
 	entry.volatility, entry.traps, entry.preservesEquality, entry.strict = k.volatility, k.traps, k.preservesEquality, k.strict
 	entry.cost = k.cost
 	entry.ekernel = k
@@ -2336,6 +2354,7 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 	if neg >= 0 {
 		b.operators[neg].negator = symbol
 	}
+	entry.component = b.noteComponent()
 	b.operators = append(b.operators, entry)
 	return nil
 }
@@ -2439,6 +2458,7 @@ func (b *EnvironmentBuilder) registerPrefixOperator(o *HostOperator) error {
 	if neg >= 0 {
 		b.operators[neg].negator = symbol
 	}
+	entry.component = b.noteComponent()
 	b.operators = append(b.operators, entry)
 	return nil
 }

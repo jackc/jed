@@ -1151,7 +1151,10 @@ matches) — necessary for all five operators, so it is sound; the recheck makes
 A second extension, `layouts` (Go `impl/go/hostext/layouts`, Rust `jed::hostext::layouts`, TS
 `impl/ts/src/hostext/layouts.ts`, component `jed.example/layouts`), registers one type of each
 class §2.1 adds, so the corpus can exercise every class's bytes, keys and plans. It has no
-PostgreSQL counterpart; its corpus files are jed-only and cross-core-checked.
+PostgreSQL counterpart; its corpus files are jed-only and cross-core-checked. Everything it
+registers is in the one extension-level component `jed.example/layouts`
+([builtin-registration.md](builtin-registration.md) D1), so its overloads rank together and a tie
+among them is `42725`; `inet` registers likewise under `jed.example/inet`.
 
 | Type | Class | Text form |
 |---|---|---|
@@ -1348,6 +1351,35 @@ extension's component id (`componentOf(name, argument types)`):
 | `first_of(anycompatiblearray)` → `anycompatible` | `VARIADIC` | the first element; NULL for an empty array |
 | `one_or_many(i64)` → `text` | — | `one` |
 | `one_or_many(i64[])` → `text` | `VARIADIC` | `many ` and the element count |
+
+### 11.2 The test extension: `tiers`
+
+A third extension, `tiers` (Go `impl/go/hostext/tiers`, Rust `jed::hostext::tiers`, TS
+`impl/ts/src/hostext/tiers.ts`), exercises component order ([builtin-registration.md](builtin-registration.md)
+D1, §8 item 10; corpus `types/host_component_order_jed.test`, capability `host.component_order`). It
+registers two extension-level components, `jed.example/tiers-early` and then
+`jed.example/tiers-late`, which overload the same names. It registers no types and sets no
+function component identity. Every function is a row kernel, immutable, **non-strict** (so a NULL
+argument still shows which overload ran) and of cost 1, returning a fixed `text` tag whatever its
+arguments.
+
+| Component | Function | Tag |
+|---|---|---|
+| `jed.example/tiers-early` | `tier_pick(i64)` | `early i64` |
+| | `tier_exact(i64)` | `early i64` |
+| | `tier_amb(i32)` | `early i32` |
+| | `tier_amb(i64)` | `early i64` |
+| | `tier_tie(i32, i64)` | `early i32,i64` |
+| | `tier_lr(i32, i64)` | `early i32,i64` |
+| | operator `<~> (i32, i64)` via `tier_lr` | |
+| `jed.example/tiers-late` | `tier_pick(text)` | `late text` |
+| | `tier_exact(i32)` | `late i32` |
+| | `tier_amb(text)` | `late text` |
+| | `tier_tie(i64, i32)` | `late i64,i32` |
+| | `tier_rl(i64, i32)` | `late i64,i32` |
+| | operator `<~> (i64, i32)` via `tier_rl` | |
+
+Each component's registrations are made in the order listed.
 
 ## 12. Follow-ons
 

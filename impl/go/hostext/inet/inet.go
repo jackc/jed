@@ -30,8 +30,10 @@ var (
 )
 
 // Register adds the inet and cidr types, their functions, casts, operators and the inet_ops GiST
-// operator class to b.
-func Register(b *jed.EnvironmentBuilder) error {
+// operator class to b, under the one component ComponentID (EnvironmentBuilder.Component).
+func Register(b *jed.EnvironmentBuilder) error { return b.Component(ComponentID, register) }
+
+func register(b *jed.EnvironmentBuilder) error {
 	for _, t := range []*jed.HostType{inetType, cidrType} {
 		if err := b.RegisterType(t); err != nil {
 			return err

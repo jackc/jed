@@ -147,19 +147,21 @@ type hostCallForm struct {
 	// ambiguous marks a form standing for two functions whose forms the call cannot tell apart
 	// (PostgreSQL's oid-0 candidate): selecting it is 42725.
 	ambiguous bool
-	// file marks a form of a database's function definition (D1's file tier, funcdef.go).
-	file bool
+	// tier is the form's function's tier (D1, component_order.go): its component's rank, or
+	// fileTierRank for a database's function definition (funcdef.go).
+	tier int
 }
 
 // identity reports a form that passes the call's arguments to the parameters as written.
 func (c *hostCallForm) identity() bool { return c.params == nil && c.nvargs == 0 && c.ndargs == 0 }
 
-// plainForms are the forms of host functions matched by position alone (a host operator's).
-func plainForms(reg *hostRegistry, ids []int) []hostCallForm {
-	out := make([]hostCallForm, len(ids))
-	for k, id := range ids {
-		fn := reg.function(id)
-		out[k] = hostCallForm{id: id, argTypes: fn.argTypes}
+// operatorForms are the forms of host operators ops, their functions matched by position alone,
+// each of its operator's tier (D1: the operator's own component, not its function's).
+func operatorForms(reg *hostRegistry, ops []*hostOperatorEntry) []hostCallForm {
+	out := make([]hostCallForm, len(ops))
+	for k, o := range ops {
+		fn := reg.function(o.fn)
+		out[k] = hostCallForm{id: o.fn, argTypes: fn.argTypes, tier: reg.operatorTier(o)}
 		if fn.generic() {
 			out[k].gen = fn
 		}
@@ -227,7 +229,7 @@ func (r *hostRegistry) callFormsOf(name string, nargs int, names []*string, vari
 		if !ok {
 			continue
 		}
-		form.file = r.isFileTier(id)
+		form.tier = r.functionTier(id)
 		out = addCallForm(out, form)
 	}
 	return out
@@ -383,9 +385,11 @@ func addCallForm(forms []hostCallForm, form hostCallForm) []hostCallForm {
 			continue
 		}
 		switch {
-		case form.file && !forms[k].file:
-			// a database's definition is masked by a preloaded form it cannot be told apart from
-			// (builtin-registration.md D1, D12 item 4)
+		case form.tier > forms[k].tier:
+			// a later component's form (a database's definition included) is masked by an earlier
+			// one's it cannot be told apart from (builtin-registration.md D1, D12 item 4)
+		case form.tier < forms[k].tier:
+			forms[k] = form
 		case form.nvargs > 0 && forms[k].nvargs == 0:
 			// the earlier non-variadic form masks the spread
 		case form.nvargs == 0 && forms[k].nvargs > 0:

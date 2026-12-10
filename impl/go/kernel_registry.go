@@ -308,6 +308,7 @@ func (b *EnvironmentBuilder) RegisterKernel(k *Kernel) error {
 		// SETOF record: a call's column-definition list gives the row (host_srf.go).
 		e.setRecord = true
 		b.kernels = append(b.kernels, e)
+		b.noteComponent()
 		return nil
 	}
 	if k.setKernel == nil && k.result.kind == kernelSlotType && k.result.spelling == "record" {
@@ -328,6 +329,7 @@ func (b *EnvironmentBuilder) RegisterKernel(k *Kernel) error {
 	}
 	e.result = res
 	b.kernels = append(b.kernels, e)
+	b.noteComponent()
 	return nil
 }
 

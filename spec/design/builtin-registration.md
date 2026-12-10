@@ -14,7 +14,7 @@
 > (2026-12-09); retiring the non-role `scalarType` members (§3.6 item 5) moves after step 6 (§7);
 > step 6a (the catalog rows as the registry's reserved tier, no format change) is built
 > (2026-12-09), with D1's host-component order decided as an extension-level identity (§8 item
-> 10) and being built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> 10) and built in Go (2026-12-10; Rust and TypeScript following).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -748,7 +748,11 @@ grew out of §8 item 6, was decided later the same day, with its sub-questions s
   turn `length($1)` into a `42725` tie.
   1. **Components.** Each component is a tier, placed by its first registration. `registerBuiltins`
      registers the reserved component first (D5); a host's registrations without a component id
-     form the host's default component.
+     form the host's default component. A component is an **extension-level identity**, not a
+     function's own component identity (§8 item 10): the host names it with a builder scope (Go
+     `b.Component("com.example/geo", func(b *EnvironmentBuilder) error { … })`), and every
+     registration made inside it (types, kernels, functions, aggregates, operators, casts, GiST
+     opclasses) belongs to it.
   2. **Scoring.** Candidates of every component are scored together by D9's algorithm and the
      cheapest wins; an exact match is cost 0, so a host's exact `sqrt(i32)` still beats
      `sqrt(decimal)` for an `i32` argument, as today. A tie goes to the earliest component; a tie
@@ -766,6 +770,33 @@ grew out of §8 item 6, was decided later the same day, with its sub-questions s
   6. **The guarantee.** A later component never changes how a statement resolves under the earlier
      ones, except by a strictly cheaper match, as today; it protects one host extension from another
      registered after it as it protects the built-ins.
+  7. **As built** (Go 2026-12-10; Rust and TypeScript following; no format change; corpus
+     `types/host_component_order_jed.test` over the `tiers` test extension, host-types.md §11.2,
+     capability `host.component_order`):
+     - **The scope.** `Component(name, register)` runs `register` with the builder's registrations
+       in component `name` and returns its error. An empty name is `22023` (the reserved
+       component's, D5). A nested call scopes its own registrations and restores the outer
+       component; a component entered again keeps the place of its first registration, and a scope
+       that registers nothing is not placed. `ToBuilder` keeps every component's place. Every
+       registration kind places its component, so an extension's types registered first place it.
+       A kernel's component-qualified name (D12) and a function's or type's component identity
+       (extensibility.md §7) are independent of it; neither is checked against the scope.
+     - **Ranking.** The tiers are the reserved component, then the host components in placement
+       order, then the database's definitions (D12 item 4). The argument-coercion pass scores the
+       candidates of every tier together and keeps the cheapest; among several, the earliest
+       tier's, and a tie left within that tier is `42725` (item 2). The unknown-argument pass runs
+       tier by tier, the first tier with a candidate deciding (item 3). Call-form masking (§3.1
+       item 4) prefers the earlier tier's form when two forms of different tiers cannot be told
+       apart. Functions, set-returning and window functions, aggregates and operators are ranked
+       alike; an **operator's** tier is the component that registered the operator, not its
+       function's.
+     - **Bare string literals.** A bare string literal is `text` first (functions.md §9.1), so a
+       later component's `f(text)` takes `f('5')` from an earlier `f(i64)` as an exact match, as a
+       host `f(text)` does beside a built-in `f(integer)`; only `NULL` and an untyped `$N` reach the
+       unknown-argument pass.
+     - **Ownership** (item 5): a cast or a GiST opclass over a host type is registered in the
+       component that registered the type (`42501` otherwise, before the duplicate check), so one
+       extension cannot add a cast over another's type.
   Rejected: PostgreSQL's best match with no tiers (a host overload can capture or break existing
   calls, persisted views and `CHECK`s included; PostgreSQL protects only identical signatures, by
   searching `pg_catalog` first), and ordering single registrations (fails the `f(text)` capture
@@ -1540,7 +1571,12 @@ cost unless it says so. Benchmarks per layout-classes' bar.
 
     *Decided 2026-12-09: (b)*, an extension-level identity, so an extension's own overloads stay
     ambiguous (`42725`) as in PostgreSQL, and the function's identity keeps its one job (index
-    dependencies). An unscoped registration falls into the host's default component. A Go build of the ranking, keyed by the existing identity, is parked on
-    branch `worktree-agent-a38348a7836a5a709-d1-component-tiers`. It covers the coercion tie, the
-    unknown-argument pass, call-form masking and aggregates, with unit tests, and it changes only
-    which key the ranking uses.
+    dependencies). An unscoped registration falls into the host's default component. *Built in Go
+    2026-12-10* (Rust and TypeScript following) as D1 item 7 describes. The form is the builder
+    scope, `b.Component(name, func(b) error { … })`, chosen over a field on every registration: an
+    extension names its component once rather than on each of its registrations, a registration
+    cannot be left out of its extension's component by omission, and every core has the idiom (a
+    Rust closure over `&mut EnvironmentBuilder`, a TypeScript callback). The `layouts` and `inet`
+    test extensions each register under one component, so `dflt(1)` and `rung(a, a)` stay `42725`.
+    Introspection shows no component: `jed_functions` and its kin list only a database's
+    definitions, never the environment's preloaded registrations (introspection.md §5.6).

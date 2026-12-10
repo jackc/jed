@@ -496,9 +496,12 @@ type hostFuncEntry struct {
 	// componentID ⇒ the function may NOT back a persisted index expression (42P17 at CREATE INDEX).
 	componentID     *string
 	semanticVersion uint32
-	kernel          HostKernel      // the single-row kernel, or nil
-	batchKernel     HostBatchKernel // the batch kernel, or nil
-	laneKernel      HostLaneKernel  // the lane kernel, or nil
+	// component is the extension-level component the function was registered in, its D1 tier
+	// (EnvironmentBuilder.Component, component_order.go); distinct from componentID.
+	component   string
+	kernel      HostKernel      // the single-row kernel, or nil
+	batchKernel HostBatchKernel // the batch kernel, or nil
+	laneKernel  HostLaneKernel  // the lane kernel, or nil
 	// ekernel is the engine kernel the function names (NewEngineKernelFunction), or nil: its calls
 	// bind to the built-in node that runs it (engineKernelCallNode), never to a callback path.
 	ekernel *engineKernelRow
@@ -1174,6 +1177,12 @@ type hostRegistry struct {
 	// (snapshot.hostRegistry): ids below it are the environment's preloaded functions, ids from it
 	// the file's definitions (funcdef.go). len(functions) on the environment's own registry.
 	fileBase int
+	// aggFileBase is fileBase for the aggregates: ids from it are the database's (opdef.go).
+	aggFileBase int
+	// componentOrder is the host components in the order of their first registrations, and
+	// componentRank each one's place in it: the tiers of D1 (component_order.go).
+	componentOrder []string
+	componentRank  map[string]int
 }
 
 // hostPlaceholders is the placeholder cache of a hostRegistry, under mu.
@@ -1187,6 +1196,7 @@ type hostPlaceholders struct {
 // to the copies, so later builder changes never reach a built Environment.
 func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 	r := &hostRegistry{typesByName: make(map[string]*hostTypeEntry, len(b.types)), ph: &hostPlaceholders{}, reserved: b.reserved}
+	r.indexComponents(b.componentOrder)
 	remap := make(map[*hostTypeEntry]*hostTypeEntry, len(b.types))
 	for _, e := range b.types {
 		if e.preloaded() {
@@ -1265,6 +1275,7 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 		}
 		r.aggregates[i] = a
 	}
+	r.aggFileBase = len(r.aggregates)
 	return r
 }
 
@@ -1275,6 +1286,7 @@ func (b *EnvironmentBuilder) thawHosts(r *hostRegistry) {
 	frozen := &EnvironmentBuilder{types: types, functions: r.functions[:r.fileBase], casts: r.casts, operators: r.operators, aggregates: r.aggregates, kernels: r.kernels}
 	copied := frozen.freezeHosts()
 	b.reserved = r.reserved
+	b.componentOrder = append([]string(nil), r.componentOrder...)
 	b.types = append(append([]*hostTypeEntry(nil), copied.builtins...), copied.types...)
 	b.functions, b.casts, b.operators = copied.functions, copied.casts, copied.operators
 	b.aggregates, b.kernels = copied.aggregates, copied.kernels

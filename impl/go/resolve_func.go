@@ -4519,21 +4519,12 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 // host-types.md §6.2) picks one (42725 otherwise). The selected
 // function's unknown arguments then adopt their slots' types. ok=false when no host function matches.
 func resolveHostLiteralCall(s *scope, fc *funcCallExpr, forms []hostCallForm, rargs []*rExpr, tys []resolvedType, literals []bool, op bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
-	k, gen, ok, err := matchHostLiteral(s, fc, formIndexes(forms), formSigs(forms), formGens(forms), rargs, tys, literals, op, ag, params, formFileTier(hostRegistryOf(s), forms))
+	k, gen, ok, err := matchHostLiteral(s, fc, formIndexes(forms), formSigs(forms), formGens(forms), rargs, tys, literals, op, ag, params, formTiers(forms))
 	if err != nil || !ok {
 		return nil, resolvedType{}, false, err
 	}
 	r, t, err := finishHostCall(s, fc, &forms[k], rargs, gen, op, params)
 	return r, t, err == nil, err
-}
-
-// formFileTier reports, by form index, the forms of a database's function definitions (D1's file
-// tier); nil when the registry has none.
-func formFileTier(reg *hostRegistry, forms []hostCallForm) func(int) bool {
-	if reg == nil || reg.fileBase == len(reg.functions) {
-		return nil
-	}
-	return func(k int) bool { return reg.isFileTier(forms[k].id) }
 }
 
 // hostSigsOf reads the declared argument types of host candidate id — a host function's or a host
@@ -4574,26 +4565,31 @@ func callArgs(fc *funcCallExpr, srcs []argSource, tys []resolvedType) []callArg 
 // matchHostLiteral is resolveHostLiteralCall's matching over candidates whose argument types sigOf
 // reads (and generic functions genOf reads): the chosen candidate, its unknown arguments adopted into
 // rargs, and for a generic one its per-call types. ok=false when none matches.
-func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf, genOf hostGenericOf, rargs []*rExpr, tys []resolvedType, literals []bool, op bool, ag *aggCtx, params *paramTypes, fileTier func(int) bool) (int, *genericCall, bool, error) {
-	if fileTier != nil {
-		// The preloaded tier decides a call with unknown arguments alone, 42725 included; a
-		// database's definitions are tried only when it has no candidate (builtin-registration.md
-		// D1 item 3, D12 item 4).
-		var pre, file []int
+func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf, genOf hostGenericOf, rargs []*rExpr, tys []resolvedType, literals []bool, op bool, ag *aggCtx, params *paramTypes, tierOf func(int) int) (int, *genericCall, bool, error) {
+	if tierOf != nil {
+		// The earliest component with a candidate decides a call with unknown arguments alone,
+		// 42725 included; a later one, a database's definitions last, is tried only when every
+		// earlier one has none (builtin-registration.md D1 item 3, D12 item 4).
+		tiers := make([]int, 0, len(cands))
 		for _, id := range cands {
-			if fileTier(id) {
-				file = append(file, id)
-			} else {
-				pre = append(pre, id)
+			if t := tierOf(id); !slices.Contains(tiers, t) {
+				tiers = append(tiers, t)
 			}
 		}
-		if len(pre) > 0 && len(file) > 0 {
-			k, g, ok, err := matchHostLiteral(s, fc, pre, sigOf, genOf, rargs, tys, literals, op, ag, params, nil)
+		slices.Sort(tiers)
+		for _, t := range tiers {
+			var in []int
+			for _, id := range cands {
+				if tierOf(id) == t {
+					in = append(in, id)
+				}
+			}
+			k, g, ok, err := matchHostLiteral(s, fc, in, sigOf, genOf, rargs, tys, literals, op, ag, params, nil)
 			if err != nil || ok {
 				return k, g, ok, err
 			}
-			cands = file
 		}
+		return 0, nil, false, nil
 	}
 	name := fc.Name
 	reg := hostRegistryOf(s)
@@ -4966,7 +4962,7 @@ func scoreHost(reg *hostRegistry, id int, argTypes []hostSigType, srcs []argSour
 // candidates alone it is a host operator's pass (op, extensibility.md §4.2.2) or that of a call only
 // host functions can take. ok=false when no candidate admits the call.
 func resolveCoercedCallWith(s *scope, fc *funcCallExpr, forms []hostCallForm, builtins, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
-	chosen, ctys, ok, err := matchCoerced(s, fc, formIndexes(forms), formSigs(forms), formGens(forms), builtins, op, rargs, tys, ag, params, formFileTier(hostRegistryOf(s), forms))
+	chosen, ctys, ok, err := matchCoerced(s, fc, formIndexes(forms), formSigs(forms), formGens(forms), builtins, op, rargs, tys, ag, params, formTiers(forms))
 	if err != nil || !ok {
 		return nil, resolvedType{}, false, err
 	}
@@ -4983,7 +4979,7 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, forms []hostCallForm, bu
 // reads, bound by bindGeneric): the chosen candidate and the argument types after its coercions, rargs
 // rewritten for them (a re-resolved literal, a cast node, an unknown argument adopting its host slot).
 // ok=false when no candidate admits the call.
-func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, genOf hostGenericOf, builtins, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes, fileTier func(int) bool) (coercedCandidate, []resolvedType, bool, error) {
+func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, genOf hostGenericOf, builtins, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes, tierOf func(int) int) (coercedCandidate, []resolvedType, bool, error) {
 	name := fc.Name
 	srcs := make([]argSource, len(fc.Args))
 	for i, a := range fc.Args {
@@ -5041,16 +5037,11 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 			}
 		}
 		kept = builtins
-	} else if fileTier != nil && slices.ContainsFunc(kept, func(c coercedCandidate) bool { return !fileTier(c.host) }) {
-		// A tie between a preloaded function and a database's definition goes to the preloaded
-		// one: a definition changes resolution only by a strictly cheaper match (D1, D12 item 4).
-		pre := kept[:0]
-		for _, c := range kept {
-			if !fileTier(c.host) {
-				pre = append(pre, c)
-			}
-		}
-		kept = pre
+	} else if tierOf != nil {
+		// A tie between components goes to the earliest: a later component, a database's
+		// definitions included, changes resolution only by a strictly cheaper match (D1 item 2,
+		// D12 item 4).
+		kept = earliestTier(kept, func(c coercedCandidate) int { return tierOf(c.host) })
 	}
 	unknown := make([]bool, len(srcs))
 	for i, src := range srcs {

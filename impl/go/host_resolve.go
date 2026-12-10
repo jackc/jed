@@ -252,14 +252,15 @@ func resolveHostOperator(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx, pa
 // resolveHostOperatorCall is resolveHostOperator before the call's input collation is recorded.
 func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
 	reg := hostRegistryOf(s)
-	var ids []int
-	for _, o := range reg.operatorsFor(sym) {
-		ids = append(ids, o.fn)
-	}
-	if len(ids) == 0 {
+	ops := reg.operatorsFor(sym)
+	if len(ops) == 0 {
 		return nil, resolvedType{}, false, nil
 	}
-	forms := plainForms(reg, ids)
+	var ids []int
+	for _, o := range ops {
+		ids = append(ids, o.fn)
+	}
+	forms := operatorForms(reg, ops)
 	fc := &funcCallExpr{Name: sym, Args: []*exprNode{&lhs, &rhs}}
 	rargs := make([]*rExpr, 2)
 	tys := make([]resolvedType, 2)
@@ -323,11 +324,12 @@ func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx
 // (PostgreSQL's oper_select_candidate over the prefix candidates). ok=false when none applies.
 func resolveHostPrefixOperator(s *scope, sym string, operand exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
 	reg := hostRegistryOf(s)
+	ops := reg.prefixOperatorsFor(sym)
 	var ids []int
-	for _, o := range reg.prefixOperatorsFor(sym) {
+	for _, o := range ops {
 		ids = append(ids, o.fn)
 	}
-	forms := plainForms(reg, ids)
+	forms := operatorForms(reg, ops)
 	fc := &funcCallExpr{Name: sym, Args: []*exprNode{&operand}}
 	r0, t0, err := resolveArg(s, operand, nil, ag, params)
 	if err != nil {

@@ -67,9 +67,15 @@ type EnvironmentBuilder struct {
 	// reserved is the reserved component's function and operator tier (reserved_tier.go), which
 	// registerBuiltins registers.
 	reserved *reservedTier
-	random   RandomSource
-	clock    ClockSource
-	keySeed  *uint64
+	// componentOrder is the host components in the order of their first registrations
+	// (builtin-registration.md D1, component_order.go).
+	componentOrder []string
+	// scope is the component the builder's registrations belong to: the innermost Component call's
+	// name, or defaultComponent outside every one (component_order.go).
+	scope   string
+	random  RandomSource
+	clock   ClockSource
+	keySeed *uint64
 	// seeding is set while registerBuiltins registers jed's own types, the only registrations the
 	// reserved empty component admits (builtin-registration.md §3.6 item 3).
 	seeding bool
@@ -171,6 +177,7 @@ func (b *EnvironmentBuilder) RegisterFunction(f *HostFunction) error {
 			return newError(DuplicateFunction, "host function "+f.name+" already registered with this signature")
 		}
 	}
+	entry.component = b.noteComponent()
 	b.functions = append(b.functions, entry)
 	return nil
 }

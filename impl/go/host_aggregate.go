@@ -256,6 +256,9 @@ type hostAggEntry struct {
 	orderDependent bool
 	cost           int64
 	componentID    *string
+	// component is the extension-level component the aggregate was registered in, its D1 tier
+	// (component_order.go).
+	component string
 	// def is the database's aggregate definition this entry binds (opdef.go), nil for a preloaded
 	// one: its step and final call the functions the definition names.
 	def *aggDef
@@ -369,6 +372,7 @@ func (b *EnvironmentBuilder) RegisterAggregate(a *HostAggregate) error {
 			return newError(DuplicateFunction, "host aggregate "+a.name+" already registered with this signature")
 		}
 	}
+	entry.component = b.noteComponent()
 	b.aggregates = append(b.aggregates, entry)
 	return nil
 }

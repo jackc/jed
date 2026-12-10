@@ -535,6 +535,7 @@ method (*Environment) LoadedCollations() []CollationInfo
 method (*Environment) LoadedTimeZones() []TimeZoneInfo
 method (*Environment) ToBuilder() *EnvironmentBuilder
 method (*EnvironmentBuilder) Build() *Environment
+method (*EnvironmentBuilder) Component(string, func(*EnvironmentBuilder) error) error
 method (*EnvironmentBuilder) LoadTimeZoneData([]byte) error
 method (*EnvironmentBuilder) LoadUnicodeData([]byte) error
 method (*EnvironmentBuilder) RegisterAggregate(*HostAggregate) error

@@ -23,8 +23,10 @@ On the same environment builder, a host also registers:
 - **Casts** between its types and other types, as implicit, assignment or explicit casts, each
   computed by a registered host function or directly by one of jed's integer conversion kernels
   (`int16_to_int64`, …). Every host type also casts to and from `text` through its output and
-  input. One of the two types must be the host's own: a cast between two built-in types is
-  `42501`, so jed's own types convert the same way in every application. An implicit cast declares
+  input. One of the two types must be registered by the same component as the cast
+  ([component order](../host-functions/#extensions-component-order)): a cast between two built-in
+  types, or over another extension's type, is `42501`, so jed's own types convert the same way in
+  every application. An implicit cast declares
   a **coercion cost** (default 10): when a call could reach two overloads through implicit casts,
   the cheaper conversion wins, so a widening chain declared at 1 per step resolves to the nearer
   type instead of being ambiguous. Registering a pair that already has a cast is `42710`.

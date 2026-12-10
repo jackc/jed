@@ -787,8 +787,12 @@ func componentOf(name string, args []string) string {
 // (signatureFunctions), the nine call-notation functions (notationFunctions) and the five typed
 // functions (typedFunctions) to b, then the kernels, prefix operators, aggregate extras, set
 // functions and set kernels, the eleven window functions (windowFunctions) and three window kernels
-// (windowKernels), and last the ordered-set aggregates and their kernel (registerOrderedSet).
-func Register(b *jed.EnvironmentBuilder) error {
+// (windowKernels), and last the ordered-set aggregates and their kernel (registerOrderedSet), all
+// under the one component ComponentID (EnvironmentBuilder.Component), so the overloads among them
+// are ranked together, ambiguous on a tie (builtin-registration.md D1).
+func Register(b *jed.EnvironmentBuilder) error { return b.Component(ComponentID, register) }
+
+func register(b *jed.EnvironmentBuilder) error {
 	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, wide16, wide32, wide64, isodate, rawbytes} {
 		if err := b.RegisterType(t); err != nil {
 			return err

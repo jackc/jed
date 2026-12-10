@@ -1838,6 +1838,15 @@ that bear on sound reopen are what a `HostFunction` carries and what an index de
 Both are what the index dependency list (§8.1) stores and what the reopen check (§11) compares
 against. Host *types* (§4.3, later) extend this to the full tuple in the persisted type catalog (§6).
 
+**The component identity is not the extension's component.** Resolution order between extensions
+([builtin-registration.md](builtin-registration.md) D1, §8 item 10, decided 2026-12-09, built in Go
+2026-12-10) ranks registrations by an **extension-level component**, a second identity a host names
+with a builder scope (Go `b.Component("com.example/geo", func(b *EnvironmentBuilder) error { … })`;
+registrations outside every scope form the host's default component). The `component_id` above keeps
+its one job, naming one implementation for a persisted dependency; it plays no part in resolution,
+and the extension's component is never written to the file. A host may use one string for both
+(the test extensions use `jed.example/layouts` and `jed.example/inet`), but nothing relates them.
+
 ### 7.1 Host functions in table definitions — `DEFAULT` and `CHECK` (designed, §14 step 4b)
 
 > **Status: landed (all three cores, `format_version` 35).** This closes the §14 step-4 deferral.

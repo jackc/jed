@@ -594,8 +594,8 @@ use. jed picks the host function (or built-in) whose arguments need the cheapest
 
 So a host `discount(i64, i64)` also takes `i32` columns, and a host `scale_by(numeric)` takes
 `scale_by(3)`. Your kernel always receives values of the types it declared: jed converts the
-arguments first. A built-in wins a tie, two host functions that tie are `42725`, and a call no
-conversion can reach is `42883`, exactly as an unknown built-in.
+arguments first. A built-in wins a tie, two host functions of one component (below) that tie are
+`42725`, and a call no conversion can reach is `42883`, exactly as an unknown built-in.
 
 A bare `NULL` or an untyped `$1` fits any parameter and takes its declared type: with `discount(i64,
 i64)` registered, `discount($1, 10)` binds `$1` as an `i64` and `discount(NULL, 10)` is `NULL`. When
@@ -618,6 +618,34 @@ with an identical `(name, arg-types)` signature**, or a name that is an aggregat
 function's (`count`, `rank`), is `42723`; so is a scalar function under a set-returning function's
 name (`generate_series`) or the reverse. A host window function may take a built-in window
 function's name (`row_number(i64)`), as a set function may take a set-returning one's.
+
+## Extensions: component order
+
+When an environment combines several extensions, register each one inside its own **component** so a
+later extension cannot change how calls of an earlier one resolve. In Go (Rust and TypeScript
+following):
+
+```go
+b := jed.NewEnvironmentBuilder()
+err := b.Component("com.example/geo", func(b *jed.EnvironmentBuilder) error {
+	// types, kernels, functions, aggregates, operators and casts of the extension
+	return b.RegisterFunction(jed.NewHostFunction("distance", []string{"i64", "i64"}, "i64", k))
+})
+```
+
+Components rank in the order of their first registrations, after jed's built-ins; whatever you
+register outside every `Component` call is your default component, ranked the same way, and the
+functions a database defines with `CREATE FUNCTION` come last. Every component's candidates are
+scored together, so an exact match in a later extension still beats one an earlier extension reaches
+only by a conversion. But a tie between extensions goes to the earlier one (within one extension it
+stays `42725`, as in PostgreSQL), and a call with a bare `NULL` or untyped `$1` is decided by the
+first extension that has a candidate: a later `f(text)` never takes `f(NULL)` from an earlier
+`f(i64)`. A bare string literal is `text` first, so `f('5')` is an exact match of a later `f(text)`.
+
+A component also owns its types: a cast or GiST operator class over a host type is registered in the
+component that registered the type (`42501` otherwise). An empty component name is `22023`. The
+component is not the function's `component_id` (below): that names one implementation for a stored
+index or `CHECK`, while the component groups an extension's registrations for resolution.
 
 ## Backing an index
 
