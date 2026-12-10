@@ -811,7 +811,7 @@ column as an extra argument).
 
 | Part | PostgreSQL | Meaning |
 |---|---|---|
-| name and argument types | `name(arg, …)`, `name(*)` | argument types as a host function's (fixed or polymorphic; not a family or `"any"` slot, `22023`); none declares an aggregate called `name(*)` |
+| name and argument types | `name(arg, …)`, `name(*)` | argument types as a host function's: fixed, a family (`family:integer`, every member at no cost; Go so far, Rust and TypeScript `22023` until ported), polymorphic or `"any"`; none declares an aggregate called `name(*)` |
 | state type | `STYPE` | any type a host function may take or return, or a polymorphic pseudo-type bound by the arguments (`42P13` when none binds it, PostgreSQL's "cannot determine transition data type"); the state is a SQL value of it |
 | initial state | `INITCOND` | a non-NULL value of the state type, or none (a NULL state) |
 | step | `SFUNC` | `(state, row) → state`; for a strict aggregate a row's arguments are never NULL |

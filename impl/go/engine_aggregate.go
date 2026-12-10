@@ -71,10 +71,19 @@ func engineAggregateFail(subject string, k *engineKernelRow, format string, args
 }
 
 // engineAggregateSlotMeets reports whether an aggregate's argument or result slot meets a kernel
-// slot: a concrete type the kernel's slot admits, or exactly the pseudo-type its slot names.
+// slot: a concrete type the kernel's slot admits, a family slot whose every member it admits, or
+// exactly the pseudo-type its slot names.
 func engineAggregateSlotMeets(sl hostSlot, ks engineKernelSlot) bool {
 	if sl.polymorphic() || ks.polymorphic != "" {
 		return sl.polymorphic() && sl.name() == ks.polymorphic
+	}
+	if sl.kind == slotFamily {
+		for _, t := range slotSigTypes(sl) {
+			if !ks.admits(t) {
+				return false
+			}
+		}
+		return true
 	}
 	return sl.concreteScalar() && ks.admits(sl.sig)
 }

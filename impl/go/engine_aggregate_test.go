@@ -167,6 +167,50 @@ func TestEngineKernelAggregateBitsOverHostType(t *testing.T) {
 	}
 }
 
+// A host aggregate's argument may be a family slot (extensibility.md §4.2.5): it takes every member
+// at no cost and any type that converts into the family implicitly; an engine kernel's contract
+// slot must admit every member. A callback aggregate may take a family or an "any" slot.
+func TestHostAggregateFamilySlot(t *testing.T) {
+	t.Parallel()
+	b := kernelTypesBuilder(t)
+	for _, a := range []*HostAggregate{
+		NewEngineKernelAggregate("mean", []string{"family:integer"}, "decimal", "integer_avg"),
+		NewHostAggregate("countish", []string{"family:float"}, "i64", "i64", func(ctx *HostContext, state Value, args []Value) (Value, error) {
+			return IntValue(state.num + 1), nil
+		}).WithInitial(IntValue(0)),
+		NewHostAggregate("countany", []string{"any"}, "i64", "i64", func(ctx *HostContext, state Value, args []Value) (Value, error) {
+			return IntValue(state.num + 1), nil
+		}).WithInitial(IntValue(0)),
+	} {
+		if err := b.RegisterAggregate(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantCode(t, b.RegisterAggregate(NewEngineKernelAggregate("bad", []string{"family:float"}, "decimal", "integer_avg")), "22023")
+	db, err := CreateMemory(MemoryOptions{Environment: b.Build()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	for _, sql := range []string{
+		"CREATE TABLE t (a i16, b i32, c i64, f f32, d f64)",
+		"INSERT INTO t VALUES (1, 10, 100, 1.5, 2.5), (2, 20, 200, NULL, 3.5), (NULL, NULL, NULL, 2.5, NULL)",
+	} {
+		if _, err := db.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := fmt.Sprint(queryRows(t, db, "SELECT mean(a), mean(b), mean(c), countish(f), countish(d), countany(a), countany(f) FROM t"))
+	want := fmt.Sprint(queryRows(t, db, "SELECT avg(a), avg(b), avg(c), count(f), count(d), count(a), count(f) FROM t"))
+	if got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+	if code := codeOf(db, "SELECT mean(f) FROM t"); code != "42883" {
+		t.Errorf("mean(f32): %q, want 42883", code)
+	}
+}
+
 // CREATE AGGREGATE … (KERNEL = 'k') checks what NewEngineKernelAggregate checks, with its codes and
 // its messages, the aggregate named "aggregate a" where the registration's is "host aggregate a"
 // (the corpus, ddl/create_aggregate_kernel_jed.test, matches codes only).

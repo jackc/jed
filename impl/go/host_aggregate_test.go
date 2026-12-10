@@ -62,7 +62,6 @@ func TestHostAggregateRegistrationErrors(t *testing.T) {
 		{"negative cost", NewHostAggregate("a", []string{"i64"}, "i64", "i64", step).WithCost(-1), "22023"},
 		{"no args, strict, no initial", NewHostAggregate("a", nil, "i64", "i64", step), "22023"},
 		{"unknown volatility", NewHostAggregate("a", []string{"i64"}, "i64", "i64", step).WithVolatility(Volatility(9)), "22023"},
-		{"family argument", NewHostAggregate("a", []string{"family:integer"}, "i64", "i64", step).WithInitial(IntValue(0)), "22023"},
 		{"polymorphic result, no polymorphic argument", NewHostAggregate("a", []string{"i64"}, "i64", "anyelement", step).WithFinal(final), "42P13"},
 		{"polymorphic state, no polymorphic argument", NewHostAggregate("a", []string{"i64"}, "anyarray", "i64", step).WithFinal(final), "42P13"},
 		{"moving without an inverse", NewHostAggregate("a", []string{"i64"}, "i64", "i64", step).WithMoving("i64", step, nil), "22023"},

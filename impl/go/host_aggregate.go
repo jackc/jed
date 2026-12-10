@@ -542,7 +542,8 @@ func sameAggSig(a, b *hostAggEntry) bool {
 }
 
 // resolveAggregateSignature reads a host aggregate's argument types as a host function's slots
-// (extensibility.md §4.2.6): gen and genState are nil when every argument, the state and the result
+// (extensibility.md §4.2.6) — a concrete, family (family:integer, every member at no cost),
+// polymorphic or "any" slot: gen and genState are nil when every argument, the state and the result
 // are concrete types, else the synthetic function entries whose result rules give the result and
 // the state type a call binds (42P13 when no polymorphic argument determines one).
 func (b *EnvironmentBuilder) resolveAggregateSignature(a *HostAggregate) (gen, genState *hostFuncEntry, err error) {
@@ -552,9 +553,6 @@ func (b *EnvironmentBuilder) resolveAggregateSignature(a *HostAggregate) (gen, g
 		sl, err := b.parseHostSlot(n)
 		if err != nil {
 			return nil, nil, newError(UndefinedObject, "host aggregate "+a.name+": unknown argument type "+n)
-		}
-		if sl.kind != slotExact && !sl.polymorphic() {
-			return nil, nil, newError(InvalidParameterValue, "host aggregate "+a.name+": a family or \"any\" argument type is not supported")
 		}
 		slots[i] = sl
 		generic = generic || !sl.concreteScalar()

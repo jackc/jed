@@ -30,7 +30,8 @@
 > the host matcher with the catalog function path deleted, the scalar function kernels offered;
 > no format change) are built (2026-12-10); its operator registrations, the operator matcher and
 > the every-row operator cross-check are built in Go (2026-12-10), the switch stopped on §8 item 18;
-> the aggregate registrations are not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> host aggregates take family slots (Go); the aggregate registrations are not built (§8 item 15
+> stopped).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1900,6 +1901,14 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         `binaryOpKernel` / `polyKernel` / `operatorKernel`), joining host operators into the
         matcher's candidates (they are still tried after the reserved ones, D1), and offering the
         operator kernels.
+        *Host aggregates take family slots, Go (2026-12-10).* A host aggregate's argument may be a
+        family (`family:integer`), as a host function's may: every member at no cost, a type that
+        converts into the family at its coercion cost; an aggregate naming an engine kernel meets the
+        kernel's slot when the kernel admits every member (`integer_avg` over `family:integer`).
+        **Not built:** the reserved aggregate registrations (`sum`, `avg`, `bit_*` per type;
+        `count`, `min`, `max`, `array_agg`, the JSON aggregates over `"any"` / `anyelement`), their
+        cross-check and switch — stopped on §8 item 15, whose decided `(f64, f64)` would reject
+        the integer and `decimal` statistics calls the corpus makes.
      4. **Class A hooks retire**, name by name, each name's rows registering as signatures with
         steps 3a–3c's features and keeping every error, unknown-argument outcome and implicit-cast
         node its resolver gives: first the family and `promoted` names (`resolve_div`,
@@ -2168,6 +2177,25 @@ cost unless it says so. Benchmarks per layout-classes' bar.
 
     *Decided 2026-12-10: (c).* Each registers `(f64, f64)`; results stay PostgreSQL's, and any
     moved `EXPLAIN` or cost line is updated and oracle-checked.
+
+    *Stopped before building (2026-12-10).* (c) rests on an implicit integer/decimal → `f64` cast,
+    which PostgreSQL has and jed does not (arg-coercion.md §3: an integer or `decimal` reaches `f64` only
+    explicitly; the implicit casts are integer widening, integer → `decimal`, `f32 → f64` and
+    `bpchar ↔ text`). Registered `(f64, f64)` only, every integer and `decimal` call in the corpus
+    (`aggregates/corr.test`, `covar_pop.test`, `covar_samp.test`, `regr_slope.test`: `corr(y, x)`
+    over `i32`, `corr(dy, dx)` over `decimal`, the mixed pairs) becomes `42883`. Options:
+    - (c1) **Make integer and `decimal` → `f64` implicit**, as PostgreSQL's `int4 → float8` and
+      `numeric → float8` are — a wide change (every call site with an `f64` slot gains candidates,
+      which may make some calls `42725` or pick other overloads), its own decision in arg-coercion.md.
+    - (c2) **(a) or (b) after all**: keep today's results with a `family:numeric` slot or the 396
+      per-pair registrations.
+    - (c3) **(f64, f64) plus one engine rule** admitting an integer or `decimal` argument to these
+      11 names only.
+
+    Recommended: (b), a `family:numeric` signature family (the integer, decimal and float members,
+    the kernel converting to `f64` itself, as today), now that host aggregates take family slots
+    (§7 step 6c item 3) — no new implicit cast and no per-name rule; (c1) is worth deciding on its
+    own merits later.
 16. **`f64 → f32` under assignment** (found after item 14). Item 14 made `f32col * 0.5` an `f64`
     (`float48mul`), so `UPDATE t SET f = f * 0.5` on an `f32` column became `42804`: jed kept
     `f64 → f32` explicit-only (a ledgered divergence), where PostgreSQL's `float84` is an
