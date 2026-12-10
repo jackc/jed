@@ -67,6 +67,9 @@ type aggregateDesc struct {
 	Result      string
 	Null        string
 	Errors      []string
+	// kernels are the aggregate kernels that implement the row (kernels.toml builtin), attached
+	// when the reserved tier is built (reserved_tier.go).
+	kernels []aggregateKernel
 }
 
 // SetReturningDesc is one set-returning function's metadata, mirroring a [[set_returning]]

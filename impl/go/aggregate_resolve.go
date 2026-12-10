@@ -138,7 +138,7 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		if !reservedOf(s).aggregateHasStar(name) {
 			return nil, resolvedType{}, noZeroArgFunction(name)
 		}
-		plan, operand, result = planCountStar, nil, resolvedType{kind: rtInt, intTy: scalarInt64}
+		plan, result = reservedOf(s).starAggregate(name).kernelAt(resolvedType{}).bind(resolvedType{})
 	} else if !reservedOf(s).isAggregateName(name) {
 		// A host aggregate's name alone (extensibility.md §4.2.3). As for a built-in, an argument may
 		// not contain a window function (window.md §7).
@@ -179,7 +179,7 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		if desc == nil {
 			plan = planHostAgg
 		} else {
-			plan, result = aggregatePlan(name, desc.Result, tys[0])
+			plan, result = desc.kernelAt(tys[0]).bind(tys[0])
 			operand, argNodes = &rExpr{kind: reRow, sargs: args}, args
 		}
 		if fc.Distinct && host == nil {
@@ -230,7 +230,7 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		if err := checkPolymorphicAggOperand(desc, t); err != nil {
 			return nil, resolvedType{}, err
 		}
-		plan, result = aggregatePlan(name, desc.Result, t)
+		plan, result = desc.kernelAt(t).bind(t)
 		// MIN/MAX need an order: a non-comparable type has none (json, jsonpath, a host type
 		// registered not comparable — layout-classes.md §13.3), PostgreSQL's missing overload.
 		if (plan == planMin || plan == planMax) && !t.equatable() {
@@ -1124,8 +1124,7 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 			if !reservedOf(s).aggregateHasStar(name) {
 				return nil, resolvedType{}, noZeroArgFunction(name)
 			}
-			wagg = planCountStar
-			result = resolvedType{kind: rtInt, intTy: scalarInt64}
+			wagg, result = reservedOf(s).starAggregate(name).kernelAt(resolvedType{}).bind(resolvedType{})
 		} else if !reservedOf(s).isAggregateName(name) {
 			// A host aggregate's name alone (extensibility.md §4.2.3): recomputed from the frame's
 			// start whenever it moves, as min/max are, unless it has a moving implementation.
@@ -1163,7 +1162,7 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 				}
 			}
 			if desc != nil {
-				wagg, result = aggregatePlan(name, desc.Result, tys[0])
+				wagg, result = desc.kernelAt(tys[0]).bind(tys[0])
 				wargs = append(wargs, &rExpr{kind: reRow, sargs: args})
 			}
 		} else {
@@ -1206,7 +1205,7 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 				if err := checkPolymorphicAggOperand(desc, t); err != nil {
 					return nil, resolvedType{}, err
 				}
-				wagg, result = aggregatePlan(name, desc.Result, t)
+				wagg, result = desc.kernelAt(t).bind(t)
 				// MIN/MAX over a non-comparable type, as in the plain aggregate (layout-classes.md §13.3).
 				if (wagg == planMin || wagg == planMax) && !t.equatable() {
 					return nil, resolvedType{}, noAggOverload(name)

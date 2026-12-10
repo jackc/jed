@@ -90,6 +90,7 @@ def kernels
       host: k.fetch("host", true),
       window: k.fetch("window", false),
       frame_sensitive: k.fetch("frame_sensitive", false),
+      aggregate: k.fetch("aggregate", false),
       # The catalog rows the kernel implements: { name, args } (exact types) or { name, families }
       # (a whole row by its argument families); exactly one of args / families is non-nil.
       builtin: k.fetch("builtin").map { |b| { name: b.fetch("name"), args: b["args"], families: b["families"] } },
@@ -197,6 +198,7 @@ def go_file
       "\t\tkeepsInputs:       #{k[:keeps_inputs]},",
       "\t\thost:              #{k[:host]},",
       *(k[:window] ? ["\t\twindow:            true,", "\t\tframeSensitive:    #{k[:frame_sensitive]},"] : []),
+      *(k[:aggregate] ? ["\t\taggregate:         true,"] : []),
       "\t\tbuiltin:           []engineKernelBuiltin{#{k[:builtin].map { |b| go_builtin(b) }.join(', ')}},",
       "\t},",
     ].join("\n")
@@ -244,6 +246,9 @@ def go_file
     	// stage; frameSensitive whether its value depends on the current row's frame.
     	window         bool
     	frameSensitive bool
+    	// aggregate: an aggregate kernel (kernels.toml aggregate), the whole aggregate over a state
+    	// the engine keeps; binding it gives the accumulator.
+    	aggregate bool
     	// builtin is the catalog rows the kernel implements, in kernels.toml order.
     	builtin []engineKernelBuiltin
     }
@@ -389,6 +394,7 @@ def rust_file
       "        host: #{k[:host]},",
       "        window: #{k[:window]},",
       "        frame_sensitive: #{k[:frame_sensitive]},",
+      "        aggregate: #{k[:aggregate]},",
       rust_builtin(k[:builtin]),
       "    },",
     ]
@@ -440,6 +446,10 @@ def rust_file
         pub window: bool,
         #[allow(dead_code)] // read once the core binds the window rows by kernel (6c item 1 (c))
         pub frame_sensitive: bool,
+        /// An aggregate kernel (kernels.toml `aggregate`): the whole aggregate over a state the
+        /// engine keeps; binding it gives the accumulator.
+        #[allow(dead_code)] // read once the core binds the aggregate rows by kernel (6c item 1 (c))
+        pub aggregate: bool,
         /// The catalog rows the kernel implements, in kernels.toml order.
         pub builtin: &'static [EngineKernelBuiltin],
     }
@@ -571,6 +581,7 @@ def ts_file
       "    keepsInputs: #{k[:keeps_inputs]},",
       "    host: #{k[:host]},",
       *(k[:window] ? ["    window: true,", "    frameSensitive: #{k[:frame_sensitive]},"] : []),
+      *(k[:aggregate] ? ["    aggregate: true,"] : []),
       ts_builtin(k[:builtin]),
       "  },",
     ]
@@ -618,6 +629,9 @@ def ts_file
       // and whether its value depends on the current row's frame; absent on any other kernel.
       readonly window?: boolean;
       readonly frameSensitive?: boolean;
+      // An aggregate kernel (kernels.toml aggregate), the whole aggregate over a state the engine
+      // keeps; absent on any other kernel.
+      readonly aggregate?: boolean;
       // The catalog rows the kernel implements, in kernels.toml order.
       readonly builtin: readonly EngineKernelBuiltin[];
     }

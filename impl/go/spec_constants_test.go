@@ -696,7 +696,7 @@ func TestRegistryCoversCatalog(t *testing.T) {
 		if found == nil {
 			t.Fatalf("aggregate %s expr overload not found for its family", a.Surface)
 		}
-		_, _ = aggregatePlan(surface, found.Result, pt) // panics if (surface,result) unhandled
+		_, _ = found.kernelAt(pt).bind(pt) // panics if the row has no kernel at its family's probe type
 	}
 }
 

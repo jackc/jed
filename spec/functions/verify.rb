@@ -115,8 +115,10 @@
 #      hooked names) has each tuple of its families' member types implemented by exactly one
 #      kernel's `builtin` entry, and every [[window]] row each of its call forms by exactly one window
 #      kernel's (window = true; its facts the row's errors and frame_sensitive, immutable, cost
-#      window_result). The [[set_returning]] rows are all hooked (27); the aggregate rows name no
-#      kernel yet (builtin-registration.md §8 item 12).
+#      window_result), and every [[aggregate]] row each of its argument type tuples by exactly one
+#      aggregate kernel's (aggregate = true, builtin-registration.md §8 item 12 (a); its facts the
+#      row's errors, non-strict, cost aggregate_accumulate). The [[set_returning]] rows are all
+#      hooked (27).
 #
 # Exit 0 = catalog is internally coherent and cross-references resolve; nonzero =
 # the offending problem.
@@ -550,7 +552,7 @@ def main
   coercions = check_arg_coercion(compare, scalars, casts)
 
   # (22) the engine-kernel catalog and its cross-check against the built-in rows
-  kernels = check_kernels(operators, windows, scalars, error_codes)
+  kernels = check_kernels(operators, windows, aggregates, scalars, error_codes)
 
   # (26) the type codecs
   codecs = check_codecs(scalars, kernels)
@@ -558,8 +560,9 @@ def main
   # (27) the resolver hooks
   hooks = check_resolver_hooks(catalog, operators, set_returning, kernels, codecs)
 
-  # (28) every operator row, scalar function row no hook types and window row has its kernels
-  row_kernels = check_row_kernels(operators, windows, scalars["type"] || [], kernels, hooks, ranges["range"] || [])
+  # (28) every operator row, scalar function row no hook types, aggregate row and window row has its
+  # kernels
+  row_kernels = check_row_kernels(operators, windows, aggregates, scalars["type"] || [], kernels, hooks, ranges["range"] || [])
 
   # (23)–(25) the role types and D9's one algorithm against the tables it derives from
   check_roles(compare, scalars)
@@ -984,7 +987,7 @@ end
 
 # (22) the engine-kernel catalog (kernels.toml).
 KERNEL_FIELDS = %w[name args result volatility strict traps preserves_equality errors cost builtin].freeze
-KERNEL_OPTIONAL = %w[result_byte_cost keeps_inputs builtin_cast host window frame_sensitive].freeze
+KERNEL_OPTIONAL = %w[result_byte_cost keeps_inputs builtin_cast host window frame_sensitive aggregate].freeze
 
 # The value range an integer layout class holds: a two's-complement integer of its body width.
 def class_range(cls)
@@ -1029,7 +1032,7 @@ def check_kernel_slot(id, what, slot, scalar_ids, class_by_id)
   end
 end
 
-def check_kernels(operators, windows, scalars, error_codes)
+def check_kernels(operators, windows, aggregates, scalars, error_codes)
   doc = TomlRB.load_file(File.join(FUNC_DIR, "kernels.toml"))
   fail!("kernels.toml: schema_version must be 1") unless doc["schema_version"] == 1
   kernels = doc["kernel"] || []
@@ -1072,8 +1075,16 @@ def check_kernels(operators, windows, scalars, error_codes)
       fail!("kernel #{id}: result_byte_cost #{k['result_byte_cost'].inspect} is not a schedule.toml unit")
     end
     fail!("kernel #{id}: builtin must be an array") unless k["builtin"].is_a?(Array)
-    if k.key?("window")
-      fail!("kernel #{id}: window must be a boolean") unless [true, false].include?(k["window"])
+    %w[window aggregate].each do |f|
+      fail!("kernel #{id}: #{f} must be a boolean") if k.key?(f) && ![true, false].include?(k[f])
+    end
+    fail!("kernel #{id}: a kernel is a window or an aggregate kernel, not both") if k.fetch("window", false) && k.fetch("aggregate", false)
+    if k.fetch("aggregate", false)
+      fail!("kernel #{id}: an aggregate kernel is not offered to a registration yet (host = false)") unless k["host"] == false
+      fail!("kernel #{id}: an aggregate kernel takes no builtin_cast") if k.key?("builtin_cast")
+      fail!("kernel #{id}: only a window kernel declares frame_sensitive") if k.key?("frame_sensitive")
+      k["builtin"].each { |b| check_aggregate_builtin(k, b, aggregates, scalar_by_id, class_by_id) }
+      next
     end
     if k.fetch("window", false)
       fail!("kernel #{id}: a window kernel needs a boolean frame_sensitive") unless [true, false].include?(k["frame_sensitive"])
@@ -1233,15 +1244,117 @@ def check_window_builtin(k, b, windows, scalar_by_id, class_by_id)
   end
 end
 
+# The argument type tuples an aggregate kernel's `builtin` entry names: its args, or every tuple of
+# its families' members, the "numeric" pseudo-family standing for the integer, decimal and float
+# members and "any" for itself; count(*) is the empty tuple.
+def aggregate_tuples(b, scalar_by_id)
+  return [b["args"]] if b.key?("args")
+
+  members = family_members(scalar_by_id)
+  lists = b["families"].map do |f|
+    case f
+    when "any" then ["any"]
+    when "numeric" then %w[integer decimal float].flat_map { |m| members.fetch(m) }
+    else members.fetch(f, [])
+    end
+  end
+  lists.empty? ? [[]] : lists[0].product(*lists[1..])
+end
+
+# The [[aggregate]] row an aggregate kernel's `builtin` entry names (by the row's name: count_star
+# is count(*)): the row of that name whose arg_families are the entry's families, or the one whose
+# families admit its args.
+def aggregate_builtin_row(k, b, aggregates, scalar_by_id)
+  id = k["name"]
+  ok = b.is_a?(Hash) && (b.keys.sort == %w[args name] || b.keys.sort == %w[families name])
+  fail!("kernel #{id}: builtin #{b.inspect} needs exactly name and args, or name and families") unless ok
+  list = b["args"] || b["families"]
+  sig = "#{b['name']}(#{list.join(', ')})"
+  fail!("kernel #{id}: builtin #{sig}: arity #{list.length} != the kernel's #{k['args'].length}") unless list.length == k["args"].length
+  rows = aggregates.select { |a| a["name"] == b["name"] }
+  rows = if b.key?("families")
+           rows.select { |a| a.fetch("arg_families", []) == list }
+         else
+           list.each { |t| fail!("kernel #{id}: builtin #{sig}: unknown type #{t.inspect}") unless scalar_by_id.key?(t) }
+           rows.select do |a|
+             fams = a.fetch("arg_families", [])
+             fams.length == list.length && fams.zip(list).all? do |f, t|
+               fam = scalar_by_id[t]["family"]
+               f == "any" || f == fam || (f == "numeric" && %w[integer decimal float].include?(fam))
+             end
+           end
+         end
+  fail!("kernel #{id}: builtin #{sig}: no [[aggregate]] row of that name #{b.key?('args') ? 'admits those types' : 'has those families'}") if rows.empty?
+  fail!("kernel #{id}: builtin #{sig}: more than one [[aggregate]] row admits those types") if rows.length > 1
+  [rows.first, sig]
+end
+
+# The result type of aggregate row `row` at argument tuple `args`, as a kernel slot spells it: the
+# row's scalar result, sum_widen's i64 (over i16, i32) or decimal (over i64), same_as_input's
+# argument type (anyelement over "any"), array_of_input's anyarray.
+def aggregate_result(row, args)
+  case row["result"]
+  when "sum_widen" then args.first == "i64" ? "decimal" : "i64"
+  when "same_as_input" then args.first == "any" ? "anyelement" : args.first
+  when "array_of_input" then "anyarray"
+  else row["result"]
+  end
+end
+
+# One `builtin` entry of aggregate kernel k against the [[aggregate]] row it names: at each of its
+# argument type tuples the types and the row's result meet the kernel's contract — the "any" family
+# meets an any or anyelement slot, and anyelement where the result is the argument's type or its
+# array — and the row's facts are the kernel's (its errors; non-strict, as PostgreSQL's pg_proc
+# declares every aggregate; cost aggregate_accumulate).
+def check_aggregate_builtin(k, b, aggregates, scalar_by_id, class_by_id)
+  id = k["name"]
+  row, sig = aggregate_builtin_row(k, b, aggregates, scalar_by_id)
+  derived = %w[same_as_input array_of_input].include?(row["result"])
+  aggregate_tuples(b, scalar_by_id).each do |args|
+    args.each_with_index do |t, i|
+      slot = k["args"][i]
+      ok = if t == "any"
+             derived ? slot["polymorphic"] == "anyelement" : %w[any anyelement].include?(slot["polymorphic"])
+           else
+             slot_admits?(slot, t, scalar_by_id, class_by_id)
+           end
+      fail!("kernel #{id}: builtin #{sig}: argument #{i + 1} (#{t}) does not meet the kernel's contract") unless ok
+    end
+    result = aggregate_result(row, args)
+    fail!("kernel #{id}: builtin #{sig}: result #{result} does not meet the kernel's contract") unless slot_admits?(k["result"], result, scalar_by_id, class_by_id)
+  end
+  facts = { "errors" => row["errors"].sort, "strict" => false, "cost" => "aggregate_accumulate" }
+  facts.each do |f, v|
+    fail!("kernel #{id}: builtin #{sig}: #{f} #{k[f].inspect} differs from the aggregate row's #{v.inspect}") unless k[f] == v
+  end
+end
+
 # (28) the row kernels (builtin-registration.md §7 step 6c item 1 (a)–(c)): every catalog operator
 # row, and every scalar function row no resolver hook types, has each of its argument type tuples
 # (builtin_tuples: the promoted ones for a promoting row, the families themselves for a polymorphic
 # one) implemented by exactly one kernel's `builtin` entry, and every [[window]] row each of its call
-# forms (window_forms) by exactly one window kernel's. The [[set_returning]] rows are all typed by
-# FROM resolver hooks (check 27). The aggregate rows name no kernel yet (§8 item 12). Returns the
-# number of rows covered.
-def check_row_kernels(operators, windows, scalars, kernels, hooks, ranges)
+# forms (window_forms) by exactly one window kernel's, and every [[aggregate]] row each of its
+# argument type tuples (aggregate_tuples) by exactly one aggregate kernel's (§8 item 12 (a)). The
+# [[set_returning]] rows are all typed by FROM resolver hooks (check 27). Returns the number of rows
+# covered.
+def check_row_kernels(operators, windows, aggregates, scalars, kernels, hooks, ranges)
   scalar_by_id = scalars.to_h { |t| [t["id"], t] }
+  agg_covered = Hash.new { |h, key| h[key] = [] }
+  kernels.select { |k| k.fetch("aggregate", false) }.each do |k|
+    k["builtin"].each do |b|
+      row, = aggregate_builtin_row(k, b, aggregates, scalar_by_id)
+      aggregate_tuples(b, scalar_by_id).each { |args| agg_covered[[row.object_id, args]] << k["name"] }
+    end
+  end
+  aggregates.each do |a|
+    fams = a.fetch("arg_families", [])
+    sig = "#{a['name']}(#{fams.join(', ')})"
+    aggregate_tuples({ "families" => fams }, scalar_by_id).each do |args|
+      ks = agg_covered[[a.object_id, args]]
+      fail!("catalog.toml: aggregate #{sig} has no kernel at (#{args.join(', ')}) (kernels.toml builtin)") if ks.empty?
+      fail!("catalog.toml: aggregate #{sig} has more than one kernel at (#{args.join(', ')}): #{ks.join(', ')}") if ks.length > 1
+    end
+  end
   window_covered = Hash.new { |h, key| h[key] = [] }
   kernels.select { |k| k.fetch("window", false) }.each do |k|
     k["builtin"].each { |b| window_covered[[b["name"], b["families"]]] << k["name"] }
@@ -1254,7 +1367,7 @@ def check_row_kernels(operators, windows, scalars, kernels, hooks, ranges)
       fail!("catalog.toml: window #{sig} has more than one kernel: #{ks.join(', ')}") if ks.length > 1
     end
   end
-  kernels = kernels.reject { |k| k.fetch("window", false) }
+  kernels = kernels.reject { |k| k.fetch("window", false) || k.fetch("aggregate", false) }
   hooked = hooks.select { |h| h["call"] == "scalar" }.flat_map { |h| h["functions"] }.to_set
   if hooks.any? { |h| h.fetch("range_constructors", false) }
     ranges.each { |r| hooked << r["id"]; Array(r["aliases"]).each { |a| hooked << a } }
@@ -1281,7 +1394,7 @@ def check_row_kernels(operators, windows, scalars, kernels, hooks, ranges)
       fail!("catalog.toml: #{what} #{sig} has more than one kernel at (#{args.join(', ')}): #{ks.join(', ')}") if ks.length > 1
     end
   end
-  rows.length + windows.length
+  rows.length + windows.length + aggregates.length
 end
 
 main

@@ -170,3 +170,27 @@ func BenchmarkExecAggregateCalls(b *testing.B) {
 	benchBuiltinQuery(b, 2000, "SELECT id % 10, count(*), sum(x), avg(d), min(s), max(f), string_agg(s, ',') "+
 		"FROM t GROUP BY id % 10")
 }
+
+// planAggregateWindowSQL calls a spread of catalog aggregates as window functions, so planning it is
+// dominated by window-aggregate resolution (each binds its row's aggregate kernel,
+// builtin-registration.md §7 step 6c item 1 (c)).
+const planAggregateWindowSQL = `SELECT count(*) OVER w, count(x) OVER w, sum(x) OVER w, sum(id) OVER w,
+	sum(f) OVER w, avg(d) OVER w, min(s) OVER w, max(ts) OVER w, bool_or(x > 0) OVER w, bit_and(x) OVER w,
+	string_agg(s, ',') OVER w, var_samp(d) OVER w, covar_pop(f, x) OVER w, array_agg(id) OVER w
+FROM t WHERE id = 1 WINDOW w AS (ORDER BY x)`
+
+func BenchmarkPlanAggregateWindowCalls(b *testing.B) {
+	benchBuiltinQuery(b, 1, planAggregateWindowSQL)
+}
+
+func BenchmarkExecStatAggregateCalls(b *testing.B) {
+	benchBuiltinQuery(b, 2000, "SELECT id % 10, var_pop(x), stddev(f), corr(f, x), bit_xor(x), "+
+		"bool_and(x > 0), array_agg(id), jsonb_agg(s) FROM t GROUP BY id % 10")
+}
+
+// BenchmarkExecSRFCalls executes set-returning functions in FROM over 2000 generated rows, folded by
+// aggregates.
+func BenchmarkExecSRFCalls(b *testing.B) {
+	benchBuiltinQuery(b, 1, "SELECT count(*), sum(g), max(u) FROM t, generate_series(1, 2000) AS g, "+
+		"unnest(ARRAY[1, 2]) AS u")
+}

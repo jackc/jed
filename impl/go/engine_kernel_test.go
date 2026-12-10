@@ -33,7 +33,7 @@ func kernelTypesBuilder(t *testing.T) *EnvironmentBuilder {
 }
 
 // The hand-written binders bind exactly the kernels the shared catalog lists: a window kernel by its
-// window plan, every other kernel by a node binder.
+// window plan, an aggregate kernel by its accumulator plan, every other kernel by a node binder.
 func TestEngineKernelBindersMatchCatalog(t *testing.T) {
 	t.Parallel()
 	var catalog, bound []string
@@ -41,14 +41,24 @@ func TestEngineKernelBindersMatchCatalog(t *testing.T) {
 		catalog = append(catalog, k.name)
 		_, node := engineKernelBinders[k.name]
 		_, window := windowKernelPlans[k.name]
-		if node == window || window != k.window {
-			t.Errorf("kernel %s: node binder %v, window plan %v, window kernel %v", k.name, node, window, k.window)
+		_, agg := aggregateKernelPlans[k.name]
+		n := 0
+		for _, b := range []bool{node, window, agg} {
+			if b {
+				n++
+			}
+		}
+		if n != 1 || window != k.window || agg != k.aggregate {
+			t.Errorf("kernel %s: node binder %v, window plan %v, accumulator plan %v, window kernel %v, aggregate kernel %v", k.name, node, window, agg, k.window, k.aggregate)
 		}
 	}
 	for name := range engineKernelBinders {
 		bound = append(bound, name)
 	}
 	for name := range windowKernelPlans {
+		bound = append(bound, name)
+	}
+	for name := range aggregateKernelPlans {
 		bound = append(bound, name)
 	}
 	slices.Sort(catalog)
@@ -503,6 +513,71 @@ func TestWindowRowKernels(t *testing.T) {
 		plan, res := tier.windowRows(c.name)[0].kernelAt(c.arity).bind(text)
 		if plan != c.plan || !resolvedTypeEqual(res, c.res) {
 			t.Errorf("%s/%d: plan %d result %s, want %d %s", c.name, c.arity, plan, rtName(res), c.plan, rtName(c.res))
+		}
+	}
+}
+
+// Every catalog aggregate row binds an aggregate kernel at each of its argument types
+// (builtin-registration.md §7 step 6c item 1 (c), §8 item 12 (a)), which gives the accumulator plan
+// and the result type: a widening sum's per width, a float row's per width, a polymorphic row's from
+// its argument.
+func TestAggregateRowKernels(t *testing.T) {
+	t.Parallel()
+	tier := builtinTier()
+	for _, a := range tier.aggregates {
+		if len(a.kernels) == 0 {
+			t.Errorf("aggregate %s %v: no kernel", a.Name, a.ArgFamilies)
+		}
+		for _, k := range a.kernels {
+			if !k.kernel.aggregate {
+				t.Errorf("aggregate %s: kernel %s is not an aggregate kernel", a.Name, k.kernel.name)
+			}
+		}
+	}
+	row := func(name string, fams ...string) *aggregateDesc {
+		for _, a := range tier.aggregates {
+			if a.Name == name && slices.Equal(a.ArgFamilies, fams) {
+				return a
+			}
+		}
+		t.Fatalf("no aggregate row %s %v", name, fams)
+		return nil
+	}
+	i16, i32, i64 := resolvedTypeOf(scalarInt16), resolvedTypeOf(scalarInt32), resolvedTypeOf(scalarInt64)
+	dec, f32, f64 := resolvedType{kind: rtDecimal}, resolvedType{kind: rtFloat32}, resolvedType{kind: rtFloat64}
+	text := resolvedType{kind: rtText}
+	textArr := resolvedType{kind: rtArray, elem: &text}
+	cases := []struct {
+		row  *aggregateDesc
+		arg  resolvedType
+		plan aggPlan
+		res  resolvedType
+	}{
+		{row("count_star"), resolvedType{}, planCountStar, i64},
+		{row("count", "any"), text, planCount, i64},
+		{row("sum", "integer"), i16, planSumInt, i64},
+		{row("sum", "integer"), i32, planSumInt, i64},
+		{row("sum", "integer"), i64, planSumDecimal, dec},
+		{row("sum", "float"), f32, planSumFloat32, f32},
+		{row("sum", "float"), f64, planSumFloat64, f64},
+		{row("avg", "integer"), i16, planAvg, dec},
+		{row("avg", "float"), f32, planAvgFloat32, f32},
+		{row("min", "any"), text, planMin, text},
+		{row("every", "boolean"), resolvedType{kind: rtBool}, planBoolAnd, resolvedType{kind: rtBool}},
+		{row("bit_xor", "integer"), i32, planBitXor, i32},
+		{row("string_agg", "bytea", "bytea"), byteaRT, planStringAgg, byteaRT},
+		{row("variance", "decimal"), dec, planVarSamp, dec},
+		{row("stddev", "float"), f32, planStddevSampFloat, f64},
+		{row("regr_count", "numeric", "numeric"), i32, planRegrCount, i64},
+		{row("corr", "numeric", "numeric"), dec, planCorr, f64},
+		{row("array_agg", "any"), text, planArrayAgg, textArr},
+		{row("array_agg", "any"), textArr, planArrayAggArray, textArr},
+		{row("json_agg_strict", "any"), text, planJsonAggStrict, resolvedType{kind: rtJson}},
+	}
+	for _, c := range cases {
+		plan, res := c.row.kernelAt(c.arg).bind(c.arg)
+		if plan != c.plan || !resolvedTypeEqual(res, c.res) {
+			t.Errorf("%s %v at %s: plan %d result %s, want %d %s", c.row.Name, c.row.ArgFamilies, rtName(c.arg), plan, rtName(res), c.plan, rtName(c.res))
 		}
 	}
 }

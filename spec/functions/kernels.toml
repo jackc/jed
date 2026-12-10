@@ -69,8 +69,15 @@ schema_version = 1
 #                 preserves_equality, strict ⇔ null = "propagates", errors, cost), and each
 #                 argument type tuple and the row's result type meet the kernel's contract; and
 #                 that every catalog operator row, every scalar function row no resolver hook
-#                 types and every window row has each of its type tuples implemented by exactly
-#                 one kernel (check 28). A window kernel's entry names a [[window]] row and one of
+#                 types, every aggregate row and every window row has each of its type tuples
+#                 implemented by exactly one kernel (check 28). An aggregate kernel's entry names an
+#                 [[aggregate]] row by its name (count_star is count(*)): by exact argument types
+#                 or by its arg_families, the "numeric" pseudo-family standing for its integer,
+#                 decimal and float members and "any" for itself, met by an any or anyelement
+#                 slot (anyelement, with an anyelement or anyarray result, where the row's result
+#                 is same_as_input or array_of_input); sum_widen is i64 over i16 and i32 and
+#                 decimal over i64. Its facts are checked against the aggregate row (errors;
+#                 non-strict, cost aggregate_accumulate). A window kernel's entry names a [[window]] row and one of
 #                 its call forms by families: the row's arg_families with its args shape's other
 #                 arguments (an integer offset, position or default), so { name = "lag", families =
 #                 ["any", "integer"] } is lag(value, offset); a row's "any" value family and
@@ -85,6 +92,12 @@ schema_version = 1
 #                 1 (c)).
 # frame_sensitive OPTIONAL, only on a window kernel (required there): whether its value depends on
 #                 the current row's frame (a host window kernel's WithFrameSensitive).
+# aggregate       OPTIONAL (default false): true makes the kernel an aggregate kernel, PostgreSQL's
+#                 prokind = 'a': the whole aggregate, which folds a group's rows into one value,
+#                 never called as a scalar. Its state is the engine's and no part of the contract
+#                 (builtin-registration.md §8 item 12 (a)): binding it gives the accumulator the
+#                 engine runs. Only an unoffered (host = false) kernel is one today (§7 step 6c
+#                 item 1 (c)); a registration naming one comes with item 3.
 # host            OPTIONAL (default true): false withholds the kernel from a registration — it is
 #                 not listed (EngineKernels), and a host function, a cast or a CREATE FUNCTION
 #                 naming it is 0A000 — while its rows still bind it. A row kernel is offered once
@@ -5301,6 +5314,860 @@ errors = ["22016"]
 cost = "window_result"
 host = false
 builtin = [{ name = "nth_value", families = ["any", "integer"] }]
+
+# --- the aggregate rows (builtin-registration.md §7 step 6c item 1 (c), §8 item 12) ----------
+# The engine arm of every catalog.toml [[aggregate]] row: an aggregate kernel (aggregate = true,
+# PostgreSQL's prokind = 'a') is the whole aggregate, its accumulator's state the engine's own and
+# no part of the contract (§8 item 12 (a)), as a window kernel's partition state is not. Its slots
+# are the aggregated arguments and the result; its facts are PostgreSQL's pg_proc row for the
+# aggregate (non-strict: an aggregate's NULL handling is its row's null = "aggregate" discipline;
+# volatility its provolatile) and its row's errors, and it charges aggregate_accumulate per input
+# row folded. A row whose result differs by argument type (sum's widening, a float row's width)
+# has a kernel per type, as PostgreSQL's pg_aggregate has one transition per type; a row over
+# "any" takes PostgreSQL's pseudo-type ("any" for count, anyelement where the result or the
+# accumulation reads the type). Each core binds a row by its kernel, which gives the accumulator
+# plan and the result type, replacing the hand-written choice of the plan by name; execution is
+# the engine's own accumulators (D3). None is offered to a host yet (host = false).
+
+# star_count: count(*): the number of rows in the group.
+[[kernel]]
+name = "star_count"
+aggregate = true
+args = []
+result = { types = ["i64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "count_star", families = [] }]
+
+# any_count: count(value): the number of non-NULL values.
+[[kernel]]
+name = "any_count"
+aggregate = true
+args = [{ polymorphic = "any" }]
+result = { types = ["i64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "count", families = ["any"] }]
+
+# int16_sum: sum(i16): the sum, accumulated and returned as i64; 22003 past its range.
+[[kernel]]
+name = "int16_sum"
+aggregate = true
+args = [{ classes = ["int16"] }]
+result = { types = ["i64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "sum", args = ["i16"] }]
+
+# int32_sum: sum(i32): the sum, accumulated and returned as i64; 22003 past its range.
+[[kernel]]
+name = "int32_sum"
+aggregate = true
+args = [{ classes = ["int32"] }]
+result = { types = ["i64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "sum", args = ["i32"] }]
+
+# int64_sum: sum(i64): the sum, accumulated and returned as decimal; 22003 past the decimal cap.
+[[kernel]]
+name = "int64_sum"
+aggregate = true
+args = [{ classes = ["int64"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "sum", args = ["i64"] }]
+
+# decimal_sum: sum(decimal): the sum; 22003 past the decimal cap.
+[[kernel]]
+name = "decimal_sum"
+aggregate = true
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "sum", families = ["decimal"] }]
+
+# float32_sum: sum(f32): the canonical-order fold (float.md §7), an f32; 22003 when it overflows.
+[[kernel]]
+name = "float32_sum"
+aggregate = true
+args = [{ types = ["f32"] }]
+result = { types = ["f32"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "sum", args = ["f32"] }]
+
+# float64_sum: sum(f64): the canonical-order fold (float.md §7), an f64; 22003 when it overflows.
+[[kernel]]
+name = "float64_sum"
+aggregate = true
+args = [{ types = ["f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "sum", args = ["f64"] }]
+
+# integer_avg: avg(integer): the decimal sum over the count, an exact decimal division.
+[[kernel]]
+name = "integer_avg"
+aggregate = true
+args = [{ classes = ["int16", "int32", "int64"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "avg", families = ["integer"] }]
+
+# decimal_avg: avg(decimal): the sum over the count, an exact decimal division.
+[[kernel]]
+name = "decimal_avg"
+aggregate = true
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "avg", families = ["decimal"] }]
+
+# float32_avg: avg(f32): the canonical-order sum over the count, rounded once to f32.
+[[kernel]]
+name = "float32_avg"
+aggregate = true
+args = [{ types = ["f32"] }]
+result = { types = ["f32"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "avg", args = ["f32"] }]
+
+# float64_avg: avg(f64): the canonical-order sum over the count, an f64.
+[[kernel]]
+name = "float64_avg"
+aggregate = true
+args = [{ types = ["f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "avg", args = ["f64"] }]
+
+# any_min: min(value): the least non-NULL value by the type's order.
+[[kernel]]
+name = "any_min"
+aggregate = true
+args = [{ polymorphic = "anyelement" }]
+result = { polymorphic = "anyelement" }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "min", families = ["any"] }]
+
+# any_max: max(value): the greatest non-NULL value by the type's order.
+[[kernel]]
+name = "any_max"
+aggregate = true
+args = [{ polymorphic = "anyelement" }]
+result = { polymorphic = "anyelement" }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "max", families = ["any"] }]
+
+# boolean_bool_and: bool_and(boolean), every(boolean): TRUE iff every non-NULL input is TRUE.
+[[kernel]]
+name = "boolean_bool_and"
+aggregate = true
+args = [{ types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "bool_and", families = ["boolean"] }, { name = "every", families = ["boolean"] }]
+
+# boolean_bool_or: bool_or(boolean): TRUE iff some non-NULL input is TRUE.
+[[kernel]]
+name = "boolean_bool_or"
+aggregate = true
+args = [{ types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "bool_or", families = ["boolean"] }]
+
+# int16_bit_and: bit_and(i16): the bitwise AND of the non-NULL inputs.
+[[kernel]]
+name = "int16_bit_and"
+aggregate = true
+args = [{ classes = ["int16"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "bit_and", args = ["i16"] }]
+
+# int32_bit_and: bit_and(i32): the bitwise AND of the non-NULL inputs.
+[[kernel]]
+name = "int32_bit_and"
+aggregate = true
+args = [{ classes = ["int32"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "bit_and", args = ["i32"] }]
+
+# int64_bit_and: bit_and(i64): the bitwise AND of the non-NULL inputs.
+[[kernel]]
+name = "int64_bit_and"
+aggregate = true
+args = [{ classes = ["int64"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "bit_and", args = ["i64"] }]
+
+# int16_bit_or: bit_or(i16): the bitwise OR of the non-NULL inputs.
+[[kernel]]
+name = "int16_bit_or"
+aggregate = true
+args = [{ classes = ["int16"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "bit_or", args = ["i16"] }]
+
+# int32_bit_or: bit_or(i32): the bitwise OR of the non-NULL inputs.
+[[kernel]]
+name = "int32_bit_or"
+aggregate = true
+args = [{ classes = ["int32"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "bit_or", args = ["i32"] }]
+
+# int64_bit_or: bit_or(i64): the bitwise OR of the non-NULL inputs.
+[[kernel]]
+name = "int64_bit_or"
+aggregate = true
+args = [{ classes = ["int64"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "bit_or", args = ["i64"] }]
+
+# int16_bit_xor: bit_xor(i16): the bitwise XOR of the non-NULL inputs.
+[[kernel]]
+name = "int16_bit_xor"
+aggregate = true
+args = [{ classes = ["int16"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "bit_xor", args = ["i16"] }]
+
+# int32_bit_xor: bit_xor(i32): the bitwise XOR of the non-NULL inputs.
+[[kernel]]
+name = "int32_bit_xor"
+aggregate = true
+args = [{ classes = ["int32"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "bit_xor", args = ["i32"] }]
+
+# int64_bit_xor: bit_xor(i64): the bitwise XOR of the non-NULL inputs.
+[[kernel]]
+name = "int64_bit_xor"
+aggregate = true
+args = [{ classes = ["int64"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "bit_xor", args = ["i64"] }]
+
+# text_string_agg: string_agg(text, text): the non-NULL values joined, each after the first preceded by its row's delimiter.
+[[kernel]]
+name = "text_string_agg"
+aggregate = true
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "string_agg", families = ["text", "text"] }]
+
+# bytea_string_agg: string_agg(bytea, bytea): the non-NULL values joined, each after the first preceded by its row's delimiter.
+[[kernel]]
+name = "bytea_string_agg"
+aggregate = true
+args = [{ types = ["bytea"] }, { types = ["bytea"] }]
+result = { types = ["bytea"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "string_agg", families = ["bytea", "bytea"] }]
+
+# integer_var_pop: var_pop(integer): the population variance, exact over the decimal sums of x and x².
+[[kernel]]
+name = "integer_var_pop"
+aggregate = true
+args = [{ classes = ["int16", "int32", "int64"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "var_pop", families = ["integer"] }]
+
+# decimal_var_pop: var_pop(decimal): the population variance, exact over the decimal sums of x and x².
+[[kernel]]
+name = "decimal_var_pop"
+aggregate = true
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "var_pop", families = ["decimal"] }]
+
+# float_var_pop: var_pop(float): the population variance, PostgreSQL's float8 algorithm, an f64.
+[[kernel]]
+name = "float_var_pop"
+aggregate = true
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "var_pop", families = ["float"] }]
+
+# integer_var_samp: var_samp(integer), variance(integer): the sample variance, exact over the decimal sums of x and x².
+[[kernel]]
+name = "integer_var_samp"
+aggregate = true
+args = [{ classes = ["int16", "int32", "int64"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "var_samp", families = ["integer"] }, { name = "variance", families = ["integer"] }]
+
+# decimal_var_samp: var_samp(decimal), variance(decimal): the sample variance, exact over the decimal sums of x and x².
+[[kernel]]
+name = "decimal_var_samp"
+aggregate = true
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "var_samp", families = ["decimal"] }, { name = "variance", families = ["decimal"] }]
+
+# float_var_samp: var_samp(float), variance(float): the sample variance, PostgreSQL's float8 algorithm, an f64.
+[[kernel]]
+name = "float_var_samp"
+aggregate = true
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "var_samp", families = ["float"] }, { name = "variance", families = ["float"] }]
+
+# integer_stddev_pop: stddev_pop(integer): the population standard deviation, exact over the decimal sums of x and x².
+[[kernel]]
+name = "integer_stddev_pop"
+aggregate = true
+args = [{ classes = ["int16", "int32", "int64"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "stddev_pop", families = ["integer"] }]
+
+# decimal_stddev_pop: stddev_pop(decimal): the population standard deviation, exact over the decimal sums of x and x².
+[[kernel]]
+name = "decimal_stddev_pop"
+aggregate = true
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "stddev_pop", families = ["decimal"] }]
+
+# float_stddev_pop: stddev_pop(float): the population standard deviation, PostgreSQL's float8 algorithm, an f64.
+[[kernel]]
+name = "float_stddev_pop"
+aggregate = true
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "stddev_pop", families = ["float"] }]
+
+# integer_stddev_samp: stddev_samp(integer), stddev(integer): the sample standard deviation, exact over the decimal sums of x and x².
+[[kernel]]
+name = "integer_stddev_samp"
+aggregate = true
+args = [{ classes = ["int16", "int32", "int64"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "stddev_samp", families = ["integer"] }, { name = "stddev", families = ["integer"] }]
+
+# decimal_stddev_samp: stddev_samp(decimal), stddev(decimal): the sample standard deviation, exact over the decimal sums of x and x².
+[[kernel]]
+name = "decimal_stddev_samp"
+aggregate = true
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "stddev_samp", families = ["decimal"] }, { name = "stddev", families = ["decimal"] }]
+
+# float_stddev_samp: stddev_samp(float), stddev(float): the sample standard deviation, PostgreSQL's float8 algorithm, an f64.
+[[kernel]]
+name = "float_stddev_samp"
+aggregate = true
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "stddev_samp", families = ["float"] }, { name = "stddev", families = ["float"] }]
+
+# numeric_covar_pop: covar_pop(Y, X): the population covariance, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
+[[kernel]]
+name = "numeric_covar_pop"
+aggregate = true
+args = [{ types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }, { types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "covar_pop", families = ["numeric", "numeric"] }]
+
+# numeric_covar_samp: covar_samp(Y, X): the sample covariance, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
+[[kernel]]
+name = "numeric_covar_samp"
+aggregate = true
+args = [{ types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }, { types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "covar_samp", families = ["numeric", "numeric"] }]
+
+# numeric_corr: corr(Y, X): the correlation coefficient, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
+[[kernel]]
+name = "numeric_corr"
+aggregate = true
+args = [{ types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }, { types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "corr", families = ["numeric", "numeric"] }]
+
+# numeric_regr_count: regr_count(Y, X): the number of pairs with neither argument NULL.
+[[kernel]]
+name = "numeric_regr_count"
+aggregate = true
+args = [{ types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }, { types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }]
+result = { types = ["i64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "regr_count", families = ["numeric", "numeric"] }]
+
+# numeric_regr_avgx: regr_avgx(Y, X): the average of X, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
+[[kernel]]
+name = "numeric_regr_avgx"
+aggregate = true
+args = [{ types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }, { types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "regr_avgx", families = ["numeric", "numeric"] }]
+
+# numeric_regr_avgy: regr_avgy(Y, X): the average of Y, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
+[[kernel]]
+name = "numeric_regr_avgy"
+aggregate = true
+args = [{ types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }, { types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "regr_avgy", families = ["numeric", "numeric"] }]
+
+# numeric_regr_sxx: regr_sxx(Y, X): the sum of squares of X's deviations, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
+[[kernel]]
+name = "numeric_regr_sxx"
+aggregate = true
+args = [{ types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }, { types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "regr_sxx", families = ["numeric", "numeric"] }]
+
+# numeric_regr_syy: regr_syy(Y, X): the sum of squares of Y's deviations, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
+[[kernel]]
+name = "numeric_regr_syy"
+aggregate = true
+args = [{ types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }, { types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "regr_syy", families = ["numeric", "numeric"] }]
+
+# numeric_regr_sxy: regr_sxy(Y, X): the sum of products of the deviations, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
+[[kernel]]
+name = "numeric_regr_sxy"
+aggregate = true
+args = [{ types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }, { types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "regr_sxy", families = ["numeric", "numeric"] }]
+
+# numeric_regr_slope: regr_slope(Y, X): the least-squares line's slope, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
+[[kernel]]
+name = "numeric_regr_slope"
+aggregate = true
+args = [{ types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }, { types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "regr_slope", families = ["numeric", "numeric"] }]
+
+# numeric_regr_intercept: regr_intercept(Y, X): the least-squares line's intercept, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
+[[kernel]]
+name = "numeric_regr_intercept"
+aggregate = true
+args = [{ types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }, { types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "regr_intercept", families = ["numeric", "numeric"] }]
+
+# numeric_regr_r2: regr_r2(Y, X): the square of the correlation coefficient, over the pairs widened to f64 (PostgreSQL's float8_regr_accum).
+[[kernel]]
+name = "numeric_regr_r2"
+aggregate = true
+args = [{ types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }, { types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "regr_r2", families = ["numeric", "numeric"] }]
+
+# any_array_agg: array_agg(value): the inputs, NULLs included, as an array (stacked one dimension deeper over an array input).
+[[kernel]]
+name = "any_array_agg"
+aggregate = true
+args = [{ polymorphic = "anyelement" }]
+result = { polymorphic = "anyarray" }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22004", "2202E", "42725", "54000"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "array_agg", families = ["any"] }]
+
+# any_jsonb_agg: jsonb_agg(value): the inputs' jsonb images, NULL as JSON null, as a jsonb array.
+[[kernel]]
+name = "any_jsonb_agg"
+aggregate = true
+args = [{ polymorphic = "anyelement" }]
+result = { types = ["jsonb"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["0A000"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "jsonb_agg", families = ["any"] }]
+
+# any_json_agg: json_agg(value): the inputs' json images, NULL as JSON null, as a json array.
+[[kernel]]
+name = "any_json_agg"
+aggregate = true
+args = [{ polymorphic = "anyelement" }]
+result = { types = ["json"] }
+volatility = "stable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["0A000"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "json_agg", families = ["any"] }]
+
+# any_jsonb_agg_strict: jsonb_agg_strict(value): jsonb_agg skipping NULL inputs.
+[[kernel]]
+name = "any_jsonb_agg_strict"
+aggregate = true
+args = [{ polymorphic = "anyelement" }]
+result = { types = ["jsonb"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["0A000"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "jsonb_agg_strict", families = ["any"] }]
+
+# any_json_agg_strict: json_agg_strict(value): json_agg skipping NULL inputs.
+[[kernel]]
+name = "any_json_agg_strict"
+aggregate = true
+args = [{ polymorphic = "anyelement" }]
+result = { types = ["json"] }
+volatility = "stable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["0A000"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "json_agg_strict", families = ["any"] }]
 
 # --- type codecs -----------------------------------------------------------------------------
 # A CODEC is the engine kernel that supplies a scalar type's text input and output — PostgreSQL's

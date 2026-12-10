@@ -9,16 +9,6 @@ import "math"
 // Over float input they follow PostgreSQL's float8 transition (the Youngs-Cramer update of
 // float8_accum) and return f64.
 
-// momentSurfaces maps each one-argument statistical aggregate to its exact and float plans.
-var momentSurfaces = map[string][2]aggPlan{
-	"stddev_samp": {planStddevSamp, planStddevSampFloat},
-	"stddev":      {planStddevSamp, planStddevSampFloat},
-	"stddev_pop":  {planStddevPop, planStddevPopFloat},
-	"var_pop":     {planVarPop, planVarPopFloat},
-	"var_samp":    {planVarSamp, planVarSampFloat},
-	"variance":    {planVarSamp, planVarSampFloat},
-}
-
 // momentStat is what a statistical plan finalizes: a sample (N − 1) or population (N) statistic, and
 // a standard deviation or a variance.
 type momentStat struct{ sample, stddev bool }
@@ -165,21 +155,6 @@ const (
 	pairRegrIntercept
 	pairRegrR2
 )
-
-// pairSurfaces maps each two-argument statistical aggregate to its plan.
-var pairSurfaces = map[string]aggPlan{
-	"covar_pop":      planCovarPop,
-	"covar_samp":     planCovarSamp,
-	"corr":           planCorr,
-	"regr_avgx":      planRegrAvgx,
-	"regr_avgy":      planRegrAvgy,
-	"regr_sxx":       planRegrSxx,
-	"regr_syy":       planRegrSyy,
-	"regr_sxy":       planRegrSxy,
-	"regr_slope":     planRegrSlope,
-	"regr_intercept": planRegrIntercept,
-	"regr_r2":        planRegrR2,
-}
 
 // pairStats gives each two-argument plan its statistic.
 var pairStats = map[aggPlan]pairStat{

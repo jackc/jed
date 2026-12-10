@@ -177,6 +177,10 @@ func (t *reservedTier) attachRowKernels() {
 			t.attachWindowKernel(k)
 			continue
 		}
+		if k.aggregate {
+			t.attachAggregateKernel(k)
+			continue
+		}
 		bind := engineKernelBinders[k.name]
 		for _, b := range k.builtin {
 			for _, o := range t.byName[b.name] {
@@ -231,6 +235,74 @@ func (t *reservedTier) attachWindowKernel(k *engineKernelRow) {
 			}
 		}
 	}
+}
+
+// attachAggregateKernel attaches aggregate kernel k to the [[aggregate]] rows its builtin entries
+// name (aggregateDesc.kernels): an entry by families to the row of its name with exactly those
+// argument families, one by types to the row of its name whose families admit them (verify.rb check
+// 28 holds that every argument type tuple of every row has exactly one).
+func (t *reservedTier) attachAggregateKernel(k *engineKernelRow) {
+	plan, ok := aggregateKernelPlans[k.name]
+	if !ok {
+		panic("BUG: aggregate kernel " + k.name + " has no accumulator plan")
+	}
+	ak := aggregateKernel{kernel: k, plan: plan, resultPoly: k.result.polymorphic}
+	if ak.resultPoly == "" {
+		st, ok := scalarTypeFromName(k.result.builtins[0])
+		if !ok {
+			panic("BUG: aggregate kernel " + k.name + " returns unknown type " + k.result.builtins[0])
+		}
+		ak.result = resolvedTypeOf(st)
+	}
+	for _, b := range k.builtin {
+		var types []scalarType
+		if !b.families {
+			types = make([]scalarType, len(b.types))
+			for j, name := range b.types {
+				st, ok := scalarTypeFromName(name)
+				if !ok {
+					panic("BUG: kernels.toml " + k.name + " names unknown type " + name)
+				}
+				types[j] = st
+			}
+		}
+		for _, a := range t.aggregates {
+			if a.Name != b.name || len(a.ArgFamilies) != len(b.types) {
+				continue
+			}
+			if b.families && slices.Equal(a.ArgFamilies, b.types) {
+				a.kernels = append(a.kernels, ak)
+			} else if !b.families && familyMatches(a.ArgFamilies[0], resolvedTypeOf(types[0])) {
+				exact := ak
+				exact.types = types
+				a.kernels = append(a.kernels, exact)
+			}
+		}
+	}
+}
+
+// kernelAt is the aggregate kernel of row a at argument type t (its first argument's; every row
+// whose kernels name exact types has one argument): the row's whole-row kernel, or the one naming
+// t's type.
+func (a *aggregateDesc) kernelAt(t resolvedType) *aggregateKernel {
+	if len(a.kernels) == 1 && a.kernels[0].types == nil {
+		return &a.kernels[0]
+	}
+	var st scalarType
+	switch t.kind {
+	case rtInt:
+		st = t.intTy
+	case rtFloat32:
+		st = scalarFloat32
+	case rtFloat64:
+		st = scalarFloat64
+	}
+	for i := range a.kernels {
+		if k := &a.kernels[i]; k.types != nil && k.types[0] == st {
+			return k
+		}
+	}
+	panic("BUG: catalog aggregate " + a.Name + " has no kernel at " + rtName(t))
 }
 
 // kernelAt is the window kernel of row w's call form of arity args.

@@ -19,7 +19,9 @@
 > item 11); step 6c is planned (§7), and its item 1 (a) (the scalar function rows name engine
 > kernels, no format change) is built (2026-12-10), and item 1 (b) (the operator rows name engine
 > kernels, no format change) is built (2026-12-10); item 1 (c) for the window rows (no format
-> change; the set-returning rows are all hooked) is built (2026-12-10), and the aggregate rows' kernel is decided (§8 item 12) and being built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> change; the set-returning rows are all hooked) is built (2026-12-10), and item 1 (c) for the
+> aggregate rows (one aggregate kernel per row over the engine's state, §8 item 12 (a); no format
+> change) is built in Go (2026-12-10; Rust and TypeScript following).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1654,13 +1656,35 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         choice of the plan by name is gone, the arguments are still typed by the row's shape with
         the same errors, and the window stage is unchanged (D3). The `[[set_returning]]` rows are
         all typed by `FROM` resolver hooks (6b), so they name kernels when their hooks retire
-        (item 4). The aggregate rows name no kernel: an aggregate kernel's contract — whether it is
-        one kernel over a state the engine keeps, or PostgreSQL's transition and final functions
-        over a declared state type, which for most built-ins would be PostgreSQL's `internal` — is
-        not settled by this document or by the host aggregates' precedent, so `aggregatePlan`
-        stays until §8 item 12 is decided. No corpus entry moved; planning twenty window calls and
-        executing six over 2000 rows changed within noise (planning slightly faster, identical
-        allocations).
+        (item 4). The aggregate rows' kernel waited on a decision (§8 item 12). No corpus entry
+        moved; planning twenty window calls and executing six over 2000 rows changed within noise
+        (planning slightly faster, identical allocations).
+        *(c) built in Go for the aggregate rows (2026-12-10; Rust and TypeScript following), as §8
+        item 12 (a) decided.* 56 **aggregate kernels** (kernels.toml `aggregate = true`,
+        PostgreSQL's `prokind = 'a'`) name the arms of the 53 `[[aggregate]]` rows, each the whole
+        aggregate over a state the engine keeps outside the contract: its slots are the aggregated
+        arguments and the result, its facts PostgreSQL's `pg_proc` row for the aggregate
+        (non-strict, as every aggregate's is — a row's NULL handling is its `null = "aggregate"`
+        discipline — and its `provolatile`: `json_agg` and `json_agg_strict` stable, the rest
+        immutable) with the row's errors, and its cost `aggregate_accumulate`. A row names one
+        kernel, by its `arg_families`, except where its result differs by argument type, where it
+        has one per type as PostgreSQL has one aggregate per type: `sum(integer)` is `int16_sum`
+        and `int32_sum` (`i64`) and `int64_sum` (`decimal`), the float `sum` and `avg` rows
+        `float32_*` and `float64_*`, the `bit_*` rows one per width. A kernel may implement several
+        rows (`boolean_bool_and` is `bool_and` and `every`; `integer_var_samp` is `var_samp` and
+        `variance` over the integer family). The `"any"` family is PostgreSQL's pseudo-type:
+        `"any"` for `count`, `anyelement` where the result or the accumulation reads the type
+        (`min`, `max`, `array_agg` with an `anyarray` result, the JSON aggregates); count(*) is
+        `star_count` over no argument. Check 28 now also holds that every argument type tuple of
+        every aggregate row (the `numeric` pseudo-family's tuples its integer, decimal and float
+        members') has exactly one aggregate kernel, whose contract admits it and its result
+        (`sum_widen` is `i64` over `i16` and `i32`, `decimal` over `i64`). Each core binds an
+        aggregate call — in a grouped query or as a window aggregate — by the kernel of its row at
+        its argument's type, which gives the accumulator plan and the result type (a fixed one, the
+        argument's, or `array_agg`'s array of it, an array argument stacking one dimension deeper);
+        the hand-written choice of the plan by name and result code (`aggregatePlan`) is gone, the
+        overload selection, argument typing and errors are unchanged, and execution is the engine's
+        own accumulators (D3). No corpus entry moved.
      2. **The registry at catalog scale.** The host registry's functions, operators and aggregates
         are indexed by name and symbol (today a lookup scans every registration), and the reserved
         tier's registrations become registry entries built once per process and shared by every

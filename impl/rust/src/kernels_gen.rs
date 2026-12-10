@@ -47,6 +47,10 @@ pub struct EngineKernelRow {
     pub window: bool,
     #[allow(dead_code)] // read once the core binds the window rows by kernel (6c item 1 (c))
     pub frame_sensitive: bool,
+    /// An aggregate kernel (kernels.toml `aggregate`): the whole aggregate over a state the
+    /// engine keeps; binding it gives the accumulator.
+    #[allow(dead_code)] // read once the core binds the aggregate rows by kernel (6c item 1 (c))
+    pub aggregate: bool,
     /// The catalog rows the kernel implements, in kernels.toml order.
     pub builtin: &'static [EngineKernelBuiltin],
 }
@@ -95,6 +99,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["i16", "i16"],
@@ -133,6 +138,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["i16", "i16"],
@@ -171,6 +177,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "mul",
             types: &["i16", "i16"],
@@ -209,6 +216,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "div",
             types: &["i16", "i16"],
@@ -247,6 +255,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "mod",
             types: &["i16", "i16"],
@@ -278,6 +287,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "neg",
             types: &["i16"],
@@ -309,6 +319,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "abs",
             types: &["i16"],
@@ -347,6 +358,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["i32", "i32"],
@@ -385,6 +397,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["i32", "i32"],
@@ -423,6 +436,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "mul",
             types: &["i32", "i32"],
@@ -461,6 +475,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "div",
             types: &["i32", "i32"],
@@ -499,6 +514,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "mod",
             types: &["i32", "i32"],
@@ -530,6 +546,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "neg",
             types: &["i32"],
@@ -561,6 +578,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "abs",
             types: &["i32"],
@@ -599,6 +617,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["i64", "i64"],
@@ -637,6 +656,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["i64", "i64"],
@@ -675,6 +695,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "mul",
             types: &["i64", "i64"],
@@ -713,6 +734,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "div",
             types: &["i64", "i64"],
@@ -751,6 +773,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "mod",
             types: &["i64", "i64"],
@@ -782,6 +805,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "neg",
             types: &["i64"],
@@ -813,6 +837,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "abs",
             types: &["i64"],
@@ -844,6 +869,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[],
     },
     EngineKernelRow {
@@ -871,6 +897,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[],
     },
     EngineKernelRow {
@@ -898,6 +925,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[],
     },
     EngineKernelRow {
@@ -925,6 +953,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[],
     },
     EngineKernelRow {
@@ -952,6 +981,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[],
     },
     EngineKernelRow {
@@ -979,6 +1009,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[],
     },
     EngineKernelRow {
@@ -1006,6 +1037,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lower",
             types: &["text"],
@@ -1037,6 +1069,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "upper",
             types: &["text"],
@@ -1068,6 +1101,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[
             EngineKernelBuiltin {
                 name: "length",
@@ -1118,6 +1152,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "concat",
             types: &["text", "text"],
@@ -1149,6 +1184,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "btrim",
             types: &["text"],
@@ -1180,6 +1216,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ltrim",
             types: &["text"],
@@ -1211,6 +1248,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "rtrim",
             types: &["text"],
@@ -1254,6 +1292,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: true,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[
             EngineKernelBuiltin {
                 name: "substr",
@@ -1292,6 +1331,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "abs",
             types: &["decimal"],
@@ -1323,6 +1363,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "round",
             types: &["decimal"],
@@ -1361,6 +1402,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "round",
             types: &["decimal", "integer"],
@@ -1392,6 +1434,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[
             EngineKernelBuiltin {
                 name: "ceil",
@@ -1430,6 +1473,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "floor",
             types: &["decimal"],
@@ -1461,6 +1505,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "trunc",
             types: &["decimal"],
@@ -1499,6 +1544,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "trunc",
             types: &["decimal", "integer"],
@@ -1530,6 +1576,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sqrt",
             types: &["decimal"],
@@ -1561,6 +1608,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "exp",
             types: &["decimal"],
@@ -1592,6 +1640,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ln",
             types: &["decimal"],
@@ -1623,6 +1672,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "log",
             types: &["decimal"],
@@ -1654,6 +1704,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "log10",
             types: &["decimal"],
@@ -1692,6 +1743,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "log",
             types: &["decimal", "decimal"],
@@ -1730,6 +1782,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[
             EngineKernelBuiltin {
                 name: "power",
@@ -1768,6 +1821,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sign",
             types: &["decimal"],
@@ -1799,6 +1853,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "scale",
             types: &["decimal"],
@@ -1830,6 +1885,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "min_scale",
             types: &["decimal"],
@@ -1861,6 +1917,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "trim_scale",
             types: &["decimal"],
@@ -1892,6 +1949,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "factorial",
             types: &["integer"],
@@ -1923,6 +1981,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "abs",
             types: &["float"],
@@ -1954,6 +2013,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[
             EngineKernelBuiltin {
                 name: "ceil",
@@ -1992,6 +2052,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "floor",
             types: &["float"],
@@ -2023,6 +2084,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "trunc",
             types: &["float"],
@@ -2054,6 +2116,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "round",
             types: &["float"],
@@ -2085,6 +2148,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sqrt",
             types: &["float"],
@@ -2116,6 +2180,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "exp",
             types: &["float"],
@@ -2147,6 +2212,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ln",
             types: &["float"],
@@ -2178,6 +2244,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "log10",
             types: &["float"],
@@ -2209,6 +2276,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sin",
             types: &["float"],
@@ -2240,6 +2308,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "cos",
             types: &["float"],
@@ -2271,6 +2340,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "tan",
             types: &["float"],
@@ -2302,6 +2372,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "cbrt",
             types: &["float"],
@@ -2333,6 +2404,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "radians",
             types: &["float"],
@@ -2364,6 +2436,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "degrees",
             types: &["float"],
@@ -2395,6 +2468,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "asin",
             types: &["float"],
@@ -2426,6 +2500,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "acos",
             types: &["float"],
@@ -2457,6 +2532,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "atan",
             types: &["float"],
@@ -2488,6 +2564,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "cot",
             types: &["float"],
@@ -2519,6 +2596,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sinh",
             types: &["float"],
@@ -2550,6 +2628,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "cosh",
             types: &["float"],
@@ -2581,6 +2660,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "tanh",
             types: &["float"],
@@ -2612,6 +2692,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "asinh",
             types: &["float"],
@@ -2643,6 +2724,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "acosh",
             types: &["float"],
@@ -2674,6 +2756,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "atanh",
             types: &["float"],
@@ -2705,6 +2788,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sign",
             types: &["float"],
@@ -2743,6 +2827,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "round",
             types: &["float", "integer"],
@@ -2781,6 +2866,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[
             EngineKernelBuiltin {
                 name: "power",
@@ -2826,6 +2912,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "atan2",
             types: &["float", "float"],
@@ -2853,6 +2940,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "pi",
             types: &[],
@@ -2884,6 +2972,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "justify_hours",
             types: &["interval"],
@@ -2915,6 +3004,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "justify_days",
             types: &["interval"],
@@ -2946,6 +3036,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "justify_interval",
             types: &["interval"],
@@ -2984,6 +3075,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "age",
             types: &["timestamp", "timestamp"],
@@ -3022,6 +3114,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "age",
             types: &["timestamptz", "timestamptz"],
@@ -3053,6 +3146,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "age",
             types: &["timestamp"],
@@ -3084,6 +3178,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "age",
             types: &["timestamptz"],
@@ -3111,6 +3206,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "current_date",
             types: &[],
@@ -3138,6 +3234,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "localtime",
             types: &[],
@@ -3165,6 +3262,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "localtimestamp",
             types: &[],
@@ -3192,6 +3290,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "now",
             types: &[],
@@ -3219,6 +3318,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "clock_timestamp",
             types: &[],
@@ -3257,6 +3357,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "date_part",
             types: &["text", "date"],
@@ -3295,6 +3396,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "date_part",
             types: &["text", "timestamp"],
@@ -3333,6 +3435,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "date_part",
             types: &["text", "timestamptz"],
@@ -3371,6 +3474,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "date_part",
             types: &["text", "interval"],
@@ -3409,6 +3513,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "date_part",
             types: &["text", "time"],
@@ -3447,6 +3552,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "to_char",
             types: &["timestamp", "text"],
@@ -3485,6 +3591,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "to_char",
             types: &["timestamptz", "text"],
@@ -3523,6 +3630,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "to_char",
             types: &["interval", "text"],
@@ -3561,6 +3669,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[
             EngineKernelBuiltin {
                 name: "to_char",
@@ -3606,6 +3715,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "to_char",
             types: &["i64", "text"],
@@ -3644,6 +3754,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "to_char",
             types: &["decimal", "text"],
@@ -3682,6 +3793,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "to_char",
             types: &["f32", "text"],
@@ -3720,6 +3832,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "to_char",
             types: &["f64", "text"],
@@ -3758,6 +3871,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "to_timestamp",
             types: &["text", "text"],
@@ -3796,6 +3910,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "to_date",
             types: &["text", "text"],
@@ -3834,6 +3949,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "to_number",
             types: &["text", "text"],
@@ -3865,6 +3981,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "to_timestamp",
             types: &["float"],
@@ -3896,6 +4013,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "uuid_extract_version",
             types: &["uuid"],
@@ -3927,6 +4045,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "uuid_extract_timestamp",
             types: &["uuid"],
@@ -3954,6 +4073,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[
             EngineKernelBuiltin {
                 name: "uuidv4",
@@ -3988,6 +4108,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "uuidv7",
             types: &[],
@@ -4019,6 +4140,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "uuidv7",
             types: &["interval"],
@@ -4050,6 +4172,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "nextval",
             types: &["text"],
@@ -4081,6 +4204,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "currval",
             types: &["text"],
@@ -4119,6 +4243,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "setval",
             types: &["text", "integer"],
@@ -4162,6 +4287,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "setval",
             types: &["text", "integer", "boolean"],
@@ -4189,6 +4315,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lastval",
             types: &[],
@@ -4220,6 +4347,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "current_setting",
             types: &["text"],
@@ -4258,6 +4386,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "current_setting",
             types: &["text", "boolean"],
@@ -4289,6 +4418,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "length",
             types: &["bytea"],
@@ -4320,6 +4450,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[
             EngineKernelBuiltin {
                 name: "length",
@@ -4363,6 +4494,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "octet_length",
             types: &["text"],
@@ -4394,6 +4526,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "octet_length",
             types: &["bytea"],
@@ -4425,6 +4558,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "octet_length",
             types: &["bpchar"],
@@ -4456,6 +4590,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "bit_length",
             types: &["text"],
@@ -4487,6 +4622,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "bit_length",
             types: &["bytea"],
@@ -4525,6 +4661,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[
             EngineKernelBuiltin {
                 name: "substr",
@@ -4570,6 +4707,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[
             EngineKernelBuiltin {
                 name: "substr",
@@ -4620,6 +4758,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[
             EngineKernelBuiltin {
                 name: "substr",
@@ -4665,6 +4804,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "substring",
             types: &["text", "text"],
@@ -4708,6 +4848,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "substring",
             types: &["text", "text", "text"],
@@ -4751,6 +4892,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "overlay",
             types: &["text", "text", "integer"],
@@ -4799,6 +4941,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "overlay",
             types: &["text", "text", "integer", "integer"],
@@ -4842,6 +4985,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "overlay",
             types: &["bytea", "bytea", "integer"],
@@ -4890,6 +5034,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "overlay",
             types: &["bytea", "bytea", "integer", "integer"],
@@ -4928,6 +5073,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "left",
             types: &["text", "integer"],
@@ -4966,6 +5112,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "right",
             types: &["text", "integer"],
@@ -5004,6 +5151,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lpad",
             types: &["text", "integer"],
@@ -5047,6 +5195,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lpad",
             types: &["text", "integer", "text"],
@@ -5085,6 +5234,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "rpad",
             types: &["text", "integer"],
@@ -5128,6 +5278,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "rpad",
             types: &["text", "integer", "text"],
@@ -5166,6 +5317,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "btrim",
             types: &["text", "text"],
@@ -5204,6 +5356,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ltrim",
             types: &["text", "text"],
@@ -5242,6 +5395,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "rtrim",
             types: &["text", "text"],
@@ -5280,6 +5434,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "btrim",
             types: &["bytea", "bytea"],
@@ -5318,6 +5473,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ltrim",
             types: &["bytea", "bytea"],
@@ -5356,6 +5512,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "rtrim",
             types: &["bytea", "bytea"],
@@ -5399,6 +5556,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "replace",
             types: &["text", "text", "text"],
@@ -5442,6 +5600,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "translate",
             types: &["text", "text", "text"],
@@ -5480,6 +5639,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "repeat",
             types: &["text", "integer"],
@@ -5511,6 +5671,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "reverse",
             types: &["text"],
@@ -5549,6 +5710,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[
             EngineKernelBuiltin {
                 name: "strpos",
@@ -5594,6 +5756,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "position",
             types: &["bytea", "bytea"],
@@ -5637,6 +5800,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "split_part",
             types: &["text", "text", "integer"],
@@ -5675,6 +5839,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "starts_with",
             types: &["text", "text"],
@@ -5706,6 +5871,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ascii",
             types: &["text"],
@@ -5737,6 +5903,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "chr",
             types: &["integer"],
@@ -5768,6 +5935,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "initcap",
             types: &["text"],
@@ -5799,6 +5967,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "to_hex",
             types: &["integer"],
@@ -5837,6 +6006,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "encode",
             types: &["bytea", "text"],
@@ -5875,6 +6045,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "decode",
             types: &["text", "text"],
@@ -5913,6 +6084,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "get_byte",
             types: &["bytea", "integer"],
@@ -5956,6 +6128,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "set_byte",
             types: &["bytea", "integer", "integer"],
@@ -5994,6 +6167,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "get_bit",
             types: &["bytea", "integer"],
@@ -6037,6 +6211,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "set_bit",
             types: &["bytea", "integer", "integer"],
@@ -6068,6 +6243,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "md5",
             types: &["text"],
@@ -6099,6 +6275,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "md5",
             types: &["bytea"],
@@ -6130,6 +6307,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sha224",
             types: &["bytea"],
@@ -6161,6 +6339,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sha256",
             types: &["bytea"],
@@ -6192,6 +6371,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sha384",
             types: &["bytea"],
@@ -6223,6 +6403,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sha512",
             types: &["bytea"],
@@ -6254,6 +6435,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "quote_literal",
             types: &["text"],
@@ -6285,6 +6467,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "quote_ident",
             types: &["text"],
@@ -6316,6 +6499,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "quote_nullable",
             types: &["text"],
@@ -6354,6 +6538,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "like_escape",
             types: &["text", "text"],
@@ -6385,6 +6570,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "similar_to_escape",
             types: &["text"],
@@ -6423,6 +6609,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "similar_to_escape",
             types: &["text", "text"],
@@ -6454,6 +6641,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_typeof",
             types: &["jsonb"],
@@ -6485,6 +6673,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "json_typeof",
             types: &["json"],
@@ -6516,6 +6705,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_array_length",
             types: &["jsonb"],
@@ -6547,6 +6737,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "json_array_length",
             types: &["json"],
@@ -6578,6 +6769,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_strip_nulls",
             types: &["jsonb"],
@@ -6609,6 +6801,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "json_strip_nulls",
             types: &["json"],
@@ -6640,6 +6833,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_pretty",
             types: &["jsonb"],
@@ -6671,6 +6865,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "json_serialize",
             types: &["json"],
@@ -6702,6 +6897,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "json_serialize",
             types: &["jsonb"],
@@ -6740,6 +6936,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "and",
             types: &["boolean", "boolean"],
@@ -6778,6 +6975,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "or",
             types: &["boolean", "boolean"],
@@ -6809,6 +7007,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "not",
             types: &["boolean"],
@@ -6847,6 +7046,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["integer", "integer"],
@@ -6885,6 +7085,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["integer", "integer"],
@@ -6923,6 +7124,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["integer", "integer"],
@@ -6961,6 +7163,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["integer", "integer"],
@@ -6999,6 +7202,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["integer", "integer"],
@@ -7037,6 +7241,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["integer", "integer"],
@@ -7075,6 +7280,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["integer", "integer"],
@@ -7113,6 +7319,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["integer", "integer"],
@@ -7151,6 +7358,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["text", "text"],
@@ -7189,6 +7397,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["text", "text"],
@@ -7227,6 +7436,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["text", "text"],
@@ -7265,6 +7475,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["text", "text"],
@@ -7303,6 +7514,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["text", "text"],
@@ -7341,6 +7553,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["text", "text"],
@@ -7379,6 +7592,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["text", "text"],
@@ -7417,6 +7631,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["text", "text"],
@@ -7455,6 +7670,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["boolean", "boolean"],
@@ -7493,6 +7709,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["boolean", "boolean"],
@@ -7531,6 +7748,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["boolean", "boolean"],
@@ -7569,6 +7787,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["boolean", "boolean"],
@@ -7607,6 +7826,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["boolean", "boolean"],
@@ -7645,6 +7865,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["boolean", "boolean"],
@@ -7683,6 +7904,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["boolean", "boolean"],
@@ -7721,6 +7943,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["boolean", "boolean"],
@@ -7759,6 +7982,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["decimal", "decimal"],
@@ -7797,6 +8021,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["decimal", "decimal"],
@@ -7835,6 +8060,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["decimal", "decimal"],
@@ -7873,6 +8099,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["decimal", "decimal"],
@@ -7911,6 +8138,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["decimal", "decimal"],
@@ -7949,6 +8177,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["decimal", "decimal"],
@@ -7987,6 +8216,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["decimal", "decimal"],
@@ -8025,6 +8255,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["decimal", "decimal"],
@@ -8063,6 +8294,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["bytea", "bytea"],
@@ -8101,6 +8333,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["bytea", "bytea"],
@@ -8139,6 +8372,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["bytea", "bytea"],
@@ -8177,6 +8411,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["bytea", "bytea"],
@@ -8215,6 +8450,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["bytea", "bytea"],
@@ -8253,6 +8489,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["bytea", "bytea"],
@@ -8291,6 +8528,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["bytea", "bytea"],
@@ -8329,6 +8567,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["bytea", "bytea"],
@@ -8367,6 +8606,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["uuid", "uuid"],
@@ -8405,6 +8645,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["uuid", "uuid"],
@@ -8443,6 +8684,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["uuid", "uuid"],
@@ -8481,6 +8723,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["uuid", "uuid"],
@@ -8519,6 +8762,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["uuid", "uuid"],
@@ -8557,6 +8801,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["uuid", "uuid"],
@@ -8595,6 +8840,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["uuid", "uuid"],
@@ -8633,6 +8879,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["uuid", "uuid"],
@@ -8671,6 +8918,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["timestamp", "timestamp"],
@@ -8709,6 +8957,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["timestamp", "timestamp"],
@@ -8747,6 +8996,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["timestamp", "timestamp"],
@@ -8785,6 +9035,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["timestamp", "timestamp"],
@@ -8823,6 +9074,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["timestamp", "timestamp"],
@@ -8861,6 +9113,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["timestamp", "timestamp"],
@@ -8899,6 +9152,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["timestamp", "timestamp"],
@@ -8937,6 +9191,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["timestamp", "timestamp"],
@@ -8975,6 +9230,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["timestamptz", "timestamptz"],
@@ -9013,6 +9269,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["timestamptz", "timestamptz"],
@@ -9051,6 +9308,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["timestamptz", "timestamptz"],
@@ -9089,6 +9347,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["timestamptz", "timestamptz"],
@@ -9127,6 +9386,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["timestamptz", "timestamptz"],
@@ -9165,6 +9425,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["timestamptz", "timestamptz"],
@@ -9203,6 +9464,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["timestamptz", "timestamptz"],
@@ -9241,6 +9503,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["timestamptz", "timestamptz"],
@@ -9279,6 +9542,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["interval", "interval"],
@@ -9317,6 +9581,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["interval", "interval"],
@@ -9355,6 +9620,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["interval", "interval"],
@@ -9393,6 +9659,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["interval", "interval"],
@@ -9431,6 +9698,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["interval", "interval"],
@@ -9469,6 +9737,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["interval", "interval"],
@@ -9507,6 +9776,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["interval", "interval"],
@@ -9545,6 +9815,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["interval", "interval"],
@@ -9583,6 +9854,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["float", "float"],
@@ -9621,6 +9893,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["float", "float"],
@@ -9659,6 +9932,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["float", "float"],
@@ -9697,6 +9971,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["float", "float"],
@@ -9735,6 +10010,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["float", "float"],
@@ -9773,6 +10049,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["float", "float"],
@@ -9811,6 +10088,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["float", "float"],
@@ -9849,6 +10127,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["float", "float"],
@@ -9887,6 +10166,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "like",
             types: &["text", "text"],
@@ -9925,6 +10205,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ilike",
             types: &["text", "text"],
@@ -9963,6 +10244,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "regex_match",
             types: &["text", "text"],
@@ -10001,6 +10283,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "regex_imatch",
             types: &["text", "text"],
@@ -10032,6 +10315,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_null",
             types: &["any"],
@@ -10063,6 +10347,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "is_not_null",
             types: &["any"],
@@ -10101,6 +10386,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["decimal", "decimal"],
@@ -10139,6 +10425,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["decimal", "decimal"],
@@ -10177,6 +10464,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "mul",
             types: &["decimal", "decimal"],
@@ -10215,6 +10503,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "div",
             types: &["decimal", "decimal"],
@@ -10253,6 +10542,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "mod",
             types: &["decimal", "decimal"],
@@ -10284,6 +10574,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "neg",
             types: &["decimal"],
@@ -10322,6 +10613,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["float", "float"],
@@ -10360,6 +10652,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["float", "float"],
@@ -10398,6 +10691,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "mul",
             types: &["float", "float"],
@@ -10436,6 +10730,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "div",
             types: &["float", "float"],
@@ -10474,6 +10769,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "mod",
             types: &["float", "float"],
@@ -10505,6 +10801,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "neg",
             types: &["float"],
@@ -10543,6 +10840,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["interval", "interval"],
@@ -10581,6 +10879,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["interval", "interval"],
@@ -10612,6 +10911,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "neg",
             types: &["interval"],
@@ -10650,6 +10950,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["timestamp", "interval"],
@@ -10688,6 +10989,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["interval", "timestamp"],
@@ -10726,6 +11028,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["timestamp", "interval"],
@@ -10764,6 +11067,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["timestamptz", "interval"],
@@ -10802,6 +11106,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["interval", "timestamptz"],
@@ -10840,6 +11145,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["timestamptz", "interval"],
@@ -10878,6 +11184,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["timestamp", "timestamp"],
@@ -10916,6 +11223,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["timestamptz", "timestamptz"],
@@ -10954,6 +11262,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "mul",
             types: &["interval", "integer"],
@@ -10992,6 +11301,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "mul",
             types: &["integer", "interval"],
@@ -11030,6 +11340,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "mul",
             types: &["interval", "decimal"],
@@ -11068,6 +11379,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "mul",
             types: &["decimal", "interval"],
@@ -11106,6 +11418,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "div",
             types: &["interval", "integer"],
@@ -11144,6 +11457,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "div",
             types: &["interval", "decimal"],
@@ -11182,6 +11496,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["date", "integer"],
@@ -11220,6 +11535,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["integer", "date"],
@@ -11258,6 +11574,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["date", "integer"],
@@ -11296,6 +11613,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["date", "date"],
@@ -11334,6 +11652,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["date", "interval"],
@@ -11372,6 +11691,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["interval", "date"],
@@ -11410,6 +11730,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["date", "interval"],
@@ -11448,6 +11769,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["time", "time"],
@@ -11486,6 +11808,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["time", "interval"],
@@ -11524,6 +11847,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["interval", "time"],
@@ -11562,6 +11886,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["time", "interval"],
@@ -11600,6 +11925,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["date", "time"],
@@ -11638,6 +11964,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["time", "date"],
@@ -11676,6 +12003,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "range_union",
             types: &["anyrange", "anyrange"],
@@ -11714,6 +12042,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "range_difference",
             types: &["anyrange", "anyrange"],
@@ -11752,6 +12081,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "range_intersect",
             types: &["anyrange", "anyrange"],
@@ -11790,6 +12120,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "concat",
             types: &["bytea", "bytea"],
@@ -11828,6 +12159,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "concat",
             types: &["anycompatiblearray", "anycompatiblearray"],
@@ -11866,6 +12198,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "concat",
             types: &["anycompatiblearray", "anycompatible"],
@@ -11904,6 +12237,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "concat",
             types: &["anycompatible", "anycompatiblearray"],
@@ -11942,6 +12276,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "contains",
             types: &["anyarray", "anyarray"],
@@ -11980,6 +12315,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "contained_by",
             types: &["anyarray", "anyarray"],
@@ -12018,6 +12354,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "overlaps",
             types: &["anyarray", "anyarray"],
@@ -12056,6 +12393,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "contains",
             types: &["anyrange", "anyrange"],
@@ -12094,6 +12432,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "contains",
             types: &["anyrange", "anyelement"],
@@ -12132,6 +12471,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "contained_by",
             types: &["anyrange", "anyrange"],
@@ -12170,6 +12510,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "contained_by",
             types: &["anyelement", "anyrange"],
@@ -12208,6 +12549,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "overlaps",
             types: &["anyrange", "anyrange"],
@@ -12246,6 +12588,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "strictly_left",
             types: &["anyrange", "anyrange"],
@@ -12284,6 +12627,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "strictly_right",
             types: &["anyrange", "anyrange"],
@@ -12322,6 +12666,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "not_extend_right",
             types: &["anyrange", "anyrange"],
@@ -12360,6 +12705,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "not_extend_left",
             types: &["anyrange", "anyrange"],
@@ -12398,6 +12744,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: false,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "adjacent",
             types: &["anyrange", "anyrange"],
@@ -12425,6 +12772,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: true,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "row_number",
             types: &[],
@@ -12452,6 +12800,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: true,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "rank",
             types: &[],
@@ -12479,6 +12828,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: true,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "dense_rank",
             types: &[],
@@ -12506,6 +12856,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: true,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "percent_rank",
             types: &[],
@@ -12533,6 +12884,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: true,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "cume_dist",
             types: &[],
@@ -12564,6 +12916,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: true,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "ntile",
             types: &["integer"],
@@ -12595,6 +12948,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: true,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lag",
             types: &["any"],
@@ -12633,6 +12987,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: true,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lag",
             types: &["any", "integer"],
@@ -12676,6 +13031,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: true,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lag",
             types: &["any", "integer", "any"],
@@ -12707,6 +13063,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: true,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lead",
             types: &["any"],
@@ -12745,6 +13102,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: true,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lead",
             types: &["any", "integer"],
@@ -12788,6 +13146,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: true,
         frame_sensitive: false,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "lead",
             types: &["any", "integer", "any"],
@@ -12819,6 +13178,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: true,
         frame_sensitive: true,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "first_value",
             types: &["any"],
@@ -12850,6 +13210,7 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: true,
         frame_sensitive: true,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "last_value",
             types: &["any"],
@@ -12888,9 +13249,1945 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         host: false,
         window: true,
         frame_sensitive: true,
+        aggregate: false,
         builtin: &[EngineKernelBuiltin {
             name: "nth_value",
             types: &["any", "integer"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "star_count",
+        args: &[],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["i64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "count_star",
+            types: &[],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "any_count",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &[],
+            polymorphic: "any",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["i64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "count",
+            types: &["any"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "int16_sum",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int16],
+            builtins: &["i16"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["i64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "sum",
+            types: &["i16"],
+            families: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "int32_sum",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int32],
+            builtins: &["i32"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["i64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "sum",
+            types: &["i32"],
+            families: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "int64_sum",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int64],
+            builtins: &["i64"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "sum",
+            types: &["i64"],
+            families: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "decimal_sum",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "sum",
+            types: &["decimal"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "float32_sum",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["f32"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f32"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "sum",
+            types: &["f32"],
+            families: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "float64_sum",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "sum",
+            types: &["f64"],
+            families: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "integer_avg",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int16, LayoutClass::Int32, LayoutClass::Int64],
+            builtins: &["i16", "i32", "i64"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "avg",
+            types: &["integer"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "decimal_avg",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "avg",
+            types: &["decimal"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "float32_avg",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["f32"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f32"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "avg",
+            types: &["f32"],
+            families: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "float64_avg",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "avg",
+            types: &["f64"],
+            families: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "any_min",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &[],
+            polymorphic: "anyelement",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &[],
+            polymorphic: "anyelement",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "min",
+            types: &["any"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "any_max",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &[],
+            polymorphic: "anyelement",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &[],
+            polymorphic: "anyelement",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "max",
+            types: &["any"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "boolean_bool_and",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["boolean"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["boolean"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "bool_and",
+                types: &["boolean"],
+                families: true,
+            },
+            EngineKernelBuiltin {
+                name: "every",
+                types: &["boolean"],
+                families: true,
+            },
+        ],
+    },
+    EngineKernelRow {
+        name: "boolean_bool_or",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["boolean"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["boolean"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "bool_or",
+            types: &["boolean"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "int16_bit_and",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int16],
+            builtins: &["i16"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[LayoutClass::Int16],
+            builtins: &["i16"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "bit_and",
+            types: &["i16"],
+            families: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "int32_bit_and",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int32],
+            builtins: &["i32"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[LayoutClass::Int32],
+            builtins: &["i32"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "bit_and",
+            types: &["i32"],
+            families: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "int64_bit_and",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int64],
+            builtins: &["i64"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[LayoutClass::Int64],
+            builtins: &["i64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "bit_and",
+            types: &["i64"],
+            families: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "int16_bit_or",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int16],
+            builtins: &["i16"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[LayoutClass::Int16],
+            builtins: &["i16"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "bit_or",
+            types: &["i16"],
+            families: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "int32_bit_or",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int32],
+            builtins: &["i32"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[LayoutClass::Int32],
+            builtins: &["i32"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "bit_or",
+            types: &["i32"],
+            families: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "int64_bit_or",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int64],
+            builtins: &["i64"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[LayoutClass::Int64],
+            builtins: &["i64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "bit_or",
+            types: &["i64"],
+            families: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "int16_bit_xor",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int16],
+            builtins: &["i16"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[LayoutClass::Int16],
+            builtins: &["i16"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "bit_xor",
+            types: &["i16"],
+            families: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "int32_bit_xor",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int32],
+            builtins: &["i32"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[LayoutClass::Int32],
+            builtins: &["i32"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "bit_xor",
+            types: &["i32"],
+            families: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "int64_bit_xor",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int64],
+            builtins: &["i64"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[LayoutClass::Int64],
+            builtins: &["i64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "bit_xor",
+            types: &["i64"],
+            families: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "text_string_agg",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["text"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["text"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["text"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "string_agg",
+            types: &["text", "text"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "bytea_string_agg",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["bytea"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["bytea"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["bytea"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "string_agg",
+            types: &["bytea", "bytea"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "integer_var_pop",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int16, LayoutClass::Int32, LayoutClass::Int64],
+            builtins: &["i16", "i32", "i64"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "var_pop",
+            types: &["integer"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "decimal_var_pop",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "var_pop",
+            types: &["decimal"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "float_var_pop",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["f32", "f64"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "var_pop",
+            types: &["float"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "integer_var_samp",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int16, LayoutClass::Int32, LayoutClass::Int64],
+            builtins: &["i16", "i32", "i64"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "var_samp",
+                types: &["integer"],
+                families: true,
+            },
+            EngineKernelBuiltin {
+                name: "variance",
+                types: &["integer"],
+                families: true,
+            },
+        ],
+    },
+    EngineKernelRow {
+        name: "decimal_var_samp",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "var_samp",
+                types: &["decimal"],
+                families: true,
+            },
+            EngineKernelBuiltin {
+                name: "variance",
+                types: &["decimal"],
+                families: true,
+            },
+        ],
+    },
+    EngineKernelRow {
+        name: "float_var_samp",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["f32", "f64"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "var_samp",
+                types: &["float"],
+                families: true,
+            },
+            EngineKernelBuiltin {
+                name: "variance",
+                types: &["float"],
+                families: true,
+            },
+        ],
+    },
+    EngineKernelRow {
+        name: "integer_stddev_pop",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int16, LayoutClass::Int32, LayoutClass::Int64],
+            builtins: &["i16", "i32", "i64"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "stddev_pop",
+            types: &["integer"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "decimal_stddev_pop",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "stddev_pop",
+            types: &["decimal"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "float_stddev_pop",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["f32", "f64"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "stddev_pop",
+            types: &["float"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "integer_stddev_samp",
+        args: &[EngineKernelSlot {
+            classes: &[LayoutClass::Int16, LayoutClass::Int32, LayoutClass::Int64],
+            builtins: &["i16", "i32", "i64"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "stddev_samp",
+                types: &["integer"],
+                families: true,
+            },
+            EngineKernelBuiltin {
+                name: "stddev",
+                types: &["integer"],
+                families: true,
+            },
+        ],
+    },
+    EngineKernelRow {
+        name: "decimal_stddev_samp",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["decimal"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "stddev_samp",
+                types: &["decimal"],
+                families: true,
+            },
+            EngineKernelBuiltin {
+                name: "stddev",
+                types: &["decimal"],
+                families: true,
+            },
+        ],
+    },
+    EngineKernelRow {
+        name: "float_stddev_samp",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["f32", "f64"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "stddev_samp",
+                types: &["float"],
+                families: true,
+            },
+            EngineKernelBuiltin {
+                name: "stddev",
+                types: &["float"],
+                families: true,
+            },
+        ],
+    },
+    EngineKernelRow {
+        name: "numeric_covar_pop",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "covar_pop",
+            types: &["numeric", "numeric"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "numeric_covar_samp",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "covar_samp",
+            types: &["numeric", "numeric"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "numeric_corr",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "corr",
+            types: &["numeric", "numeric"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "numeric_regr_count",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["i64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &[],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "regr_count",
+            types: &["numeric", "numeric"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "numeric_regr_avgx",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "regr_avgx",
+            types: &["numeric", "numeric"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "numeric_regr_avgy",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "regr_avgy",
+            types: &["numeric", "numeric"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "numeric_regr_sxx",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "regr_sxx",
+            types: &["numeric", "numeric"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "numeric_regr_syy",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "regr_syy",
+            types: &["numeric", "numeric"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "numeric_regr_sxy",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "regr_sxy",
+            types: &["numeric", "numeric"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "numeric_regr_slope",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "regr_slope",
+            types: &["numeric", "numeric"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "numeric_regr_intercept",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "regr_intercept",
+            types: &["numeric", "numeric"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "numeric_regr_r2",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["i16", "i32", "i64", "decimal", "f32", "f64"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["f64"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22003"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "regr_r2",
+            types: &["numeric", "numeric"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "any_array_agg",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &[],
+            polymorphic: "anyelement",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &[],
+            polymorphic: "anyarray",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22004", "2202E", "42725", "54000"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "array_agg",
+            types: &["any"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "any_jsonb_agg",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &[],
+            polymorphic: "anyelement",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["jsonb"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["0A000"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "jsonb_agg",
+            types: &["any"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "any_json_agg",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &[],
+            polymorphic: "anyelement",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["json"],
+            polymorphic: "",
+        },
+        volatility: "stable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["0A000"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "json_agg",
+            types: &["any"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "any_jsonb_agg_strict",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &[],
+            polymorphic: "anyelement",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["jsonb"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["0A000"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "jsonb_agg_strict",
+            types: &["any"],
+            families: true,
+        }],
+    },
+    EngineKernelRow {
+        name: "any_json_agg_strict",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &[],
+            polymorphic: "anyelement",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["json"],
+            polymorphic: "",
+        },
+        volatility: "stable",
+        strict: false,
+        traps: true,
+        preserves_equality: false,
+        errors: &["0A000"],
+        cost_unit: "aggregate_accumulate",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: true,
+        builtin: &[EngineKernelBuiltin {
+            name: "json_agg_strict",
+            types: &["any"],
             families: true,
         }],
     },

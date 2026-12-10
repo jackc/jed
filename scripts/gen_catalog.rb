@@ -663,6 +663,9 @@ def go_file(ops, aggs, srfs, wins)
     \tResult      string
     \tNull        string
     \tErrors      []string
+    \t// kernels are the aggregate kernels that implement the row (kernels.toml builtin), attached
+    \t// when the reserved tier is built (reserved_tier.go).
+    \tkernels []aggregateKernel
     }
 
     // SetReturningDesc is one set-returning function's metadata, mirroring a [[set_returning]]

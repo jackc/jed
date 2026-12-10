@@ -26,7 +26,8 @@ import (
 // rows with Kind=="function", and Aggregates) through the lookups below, keyed by (name,
 // arg_families). A scalar function row's KERNEL is the engine kernel kernels.toml names for it (its
 // builtin entries, bound by name in engine_kernel.go, builtin-registration.md §7 step 6c item 1); an
-// aggregate's is still reached by id (aggPlan, aggregatePlan). The kernels are hand-written per core
+// aggregate row's is its aggregate kernel, bound to the accumulator plan it is folded by
+// (aggregateKernelPlans, §7 step 6c item 1 (c)). The kernels are hand-written per core
 // — §5 forbids codegenning them. TestRegistryCoversCatalog proves the bindings total over the
 // catalog.
 
@@ -3262,13 +3263,16 @@ func binaryOpSymbol(op binaryOp) string {
 
 // aggregateHasStar reports whether aggregate surface (exact) has a COUNT(*)-style star
 // overload — only COUNT does. The data-driven replacement for the special-cased star arm.
-func (t *reservedTier) aggregateHasStar(surface string) bool {
+func (t *reservedTier) aggregateHasStar(surface string) bool { return t.starAggregate(surface) != nil }
+
+// starAggregate is the star row (arg = "star", COUNT(*)) of aggregate surface (exact), or nil.
+func (t *reservedTier) starAggregate(surface string) *aggregateDesc {
 	for _, a := range t.aggregateRows(surface) {
 		if a.Arg == "star" {
-			return true
+			return a
 		}
 	}
-	return false
+	return nil
 }
 
 // lookupAggregateOverload returns the matched aggregate overload row for surface (exact)
@@ -3281,87 +3285,6 @@ func (rt *reservedTier) lookupAggregateOverload(surface string, t resolvedType) 
 		}
 	}
 	return nil
-}
-
-// aggregatePlan is the runtime plan + result type for an aggregate over operand type t, from the
-// matched overload's surface + catalog result code (the PG widening — aggregates.md §3). The plan
-// is the aggregate's kernel id (fold/finalize switch on it); selecting it from the registered
-// result code keeps the name gate + overload validation data-driven while the kernel stays
-// hand-written (§5). surface is the (folded) call name; result the matched row's code.
-func aggregatePlan(surface, result string, t resolvedType) (aggPlan, resolvedType) {
-	if surface == "regr_count" {
-		return planRegrCount, resolvedType{kind: rtInt, intTy: scalarInt64}
-	}
-	// The statistical aggregates: exact over integer/decimal (a decimal result), float over float.
-	if plan, ok := pairSurfaces[surface]; ok {
-		return plan, resolvedType{kind: rtFloat64}
-	}
-	if plans, ok := momentSurfaces[surface]; ok {
-		if result == "f64" {
-			return plans[1], resolvedType{kind: rtFloat64}
-		}
-		return plans[0], resolvedType{kind: rtDecimal}
-	}
-	switch {
-	case surface == "count":
-		return planCount, resolvedType{kind: rtInt, intTy: scalarInt64}
-	case surface == "sum" && result == "sum_widen":
-		// SUM(i16|i32) → i64; SUM(i64) → decimal (PG widening).
-		if t.kind == rtInt && t.intTy == scalarInt64 {
-			return planSumDecimal, resolvedType{kind: rtDecimal}
-		}
-		return planSumInt, resolvedType{kind: rtInt, intTy: scalarInt64}
-	case surface == "sum" && result == "decimal":
-		return planSumDecimal, resolvedType{kind: rtDecimal}
-	case surface == "sum" && result == "same_as_input":
-		// SUM/AVG over float stay the input width (the canonical-order fold — float.md §7).
-		if t.kind == rtFloat32 {
-			return planSumFloat32, resolvedType{kind: rtFloat32}
-		}
-		return planSumFloat64, resolvedType{kind: rtFloat64}
-	case surface == "avg" && result == "decimal":
-		return planAvg, resolvedType{kind: rtDecimal}
-	case surface == "avg" && result == "same_as_input":
-		if t.kind == rtFloat32 {
-			return planAvgFloat32, resolvedType{kind: rtFloat32}
-		}
-		return planAvgFloat64, resolvedType{kind: rtFloat64}
-	case surface == "min" && result == "same_as_input":
-		return planMin, t
-	case surface == "max" && result == "same_as_input":
-		return planMax, t
-	case (surface == "bool_and" || surface == "every") && result == "boolean":
-		return planBoolAnd, resolvedType{kind: rtBool}
-	case surface == "bool_or" && result == "boolean":
-		return planBoolOr, resolvedType{kind: rtBool}
-	case surface == "bit_and" && result == "same_as_input":
-		return planBitAnd, t
-	case surface == "bit_or" && result == "same_as_input":
-		return planBitOr, t
-	case surface == "bit_xor" && result == "same_as_input":
-		return planBitXor, t
-	case surface == "string_agg" && result == "text":
-		return planStringAgg, resolvedType{kind: rtText}
-	case surface == "string_agg" && result == "bytea":
-		return planStringAgg, byteaRT
-	case surface == "array_agg" && result == "array_of_input":
-		// An array input stacks into one more dimension of the same (dimension-agnostic) array type.
-		if t.kind == rtArray {
-			return planArrayAggArray, t
-		}
-		elem := t
-		return planArrayAgg, resolvedType{kind: rtArray, elem: &elem}
-	case surface == "jsonb_agg" && result == "jsonb":
-		return planJsonbAgg, resolvedType{kind: rtJsonb}
-	case surface == "json_agg" && result == "json":
-		return planJsonAgg, resolvedType{kind: rtJson}
-	case surface == "jsonb_agg_strict" && result == "jsonb":
-		return planJsonbAggStrict, resolvedType{kind: rtJsonb}
-	case surface == "json_agg_strict" && result == "json":
-		return planJsonAggStrict, resolvedType{kind: rtJson}
-	default:
-		panic("aggregatePlan: unhandled (" + surface + ", " + result + ")")
-	}
 }
 
 // resolveFuncCall resolves a function call: an aggregate (COUNT/SUM/MIN/MAX/AVG), a scalar

@@ -510,6 +510,101 @@ func (wk *windowKernel) bind(value resolvedType) (windowPlan, resolvedType) {
 	return wk.plan, wk.result
 }
 
+// aggregateKernelPlans binds each aggregate kernel (kernels.toml aggregate = true, the arms of the
+// catalog's [[aggregate]] rows, builtin-registration.md §7 step 6c item 1 (c), §8 item 12 (a)) to
+// the accumulator plan the aggregation and window stages fold it by. A test checks that these, the
+// window plans and engineKernelBinders together bind exactly the catalog's kernels.
+var aggregateKernelPlans = map[string]aggPlan{
+	"star_count":             planCountStar,
+	"any_count":              planCount,
+	"int16_sum":              planSumInt,
+	"int32_sum":              planSumInt,
+	"int64_sum":              planSumDecimal,
+	"decimal_sum":            planSumDecimal,
+	"float32_sum":            planSumFloat32,
+	"float64_sum":            planSumFloat64,
+	"integer_avg":            planAvg,
+	"decimal_avg":            planAvg,
+	"float32_avg":            planAvgFloat32,
+	"float64_avg":            planAvgFloat64,
+	"any_min":                planMin,
+	"any_max":                planMax,
+	"boolean_bool_and":       planBoolAnd,
+	"boolean_bool_or":        planBoolOr,
+	"int16_bit_and":          planBitAnd,
+	"int32_bit_and":          planBitAnd,
+	"int64_bit_and":          planBitAnd,
+	"int16_bit_or":           planBitOr,
+	"int32_bit_or":           planBitOr,
+	"int64_bit_or":           planBitOr,
+	"int16_bit_xor":          planBitXor,
+	"int32_bit_xor":          planBitXor,
+	"int64_bit_xor":          planBitXor,
+	"text_string_agg":        planStringAgg,
+	"bytea_string_agg":       planStringAgg,
+	"integer_var_pop":        planVarPop,
+	"decimal_var_pop":        planVarPop,
+	"float_var_pop":          planVarPopFloat,
+	"integer_var_samp":       planVarSamp,
+	"decimal_var_samp":       planVarSamp,
+	"float_var_samp":         planVarSampFloat,
+	"integer_stddev_pop":     planStddevPop,
+	"decimal_stddev_pop":     planStddevPop,
+	"float_stddev_pop":       planStddevPopFloat,
+	"integer_stddev_samp":    planStddevSamp,
+	"decimal_stddev_samp":    planStddevSamp,
+	"float_stddev_samp":      planStddevSampFloat,
+	"numeric_covar_pop":      planCovarPop,
+	"numeric_covar_samp":     planCovarSamp,
+	"numeric_corr":           planCorr,
+	"numeric_regr_count":     planRegrCount,
+	"numeric_regr_avgx":      planRegrAvgx,
+	"numeric_regr_avgy":      planRegrAvgy,
+	"numeric_regr_sxx":       planRegrSxx,
+	"numeric_regr_syy":       planRegrSyy,
+	"numeric_regr_sxy":       planRegrSxy,
+	"numeric_regr_slope":     planRegrSlope,
+	"numeric_regr_intercept": planRegrIntercept,
+	"numeric_regr_r2":        planRegrR2,
+	"any_array_agg":          planArrayAgg,
+	"any_jsonb_agg":          planJsonbAgg,
+	"any_json_agg":           planJsonAgg,
+	"any_jsonb_agg_strict":   planJsonbAggStrict,
+	"any_json_agg_strict":    planJsonAggStrict,
+}
+
+// aggregateKernel is the aggregate kernel implementing an [[aggregate]] row, whole or at the exact
+// argument types its builtin entry names (kernels.toml builtin; builtin-registration.md §7 step 6c
+// item 1 (c)): the accumulator plan it is folded by and, unless the kernel's result is polymorphic
+// (resultPoly, its pseudo-type), the result type it fixes. Its state is the engine's (§8 item 12 (a)).
+type aggregateKernel struct {
+	kernel     *engineKernelRow
+	types      []scalarType // nil for a whole-row kernel
+	plan       aggPlan
+	result     resolvedType
+	resultPoly string
+}
+
+// bind is the accumulator plan and result type of a call of the kernel whose (first) argument has
+// type t, as a registration naming the kernel would bind it: the engine's own accumulator, with no
+// callback. An anyelement result is t; an anyarray one (array_agg's) is the array of t, or t itself
+// over an array input, which the array form's accumulator stacks one dimension deeper (PostgreSQL's
+// array_agg(anyarray), arrays being dimension-agnostic, array.md).
+func (ak *aggregateKernel) bind(t resolvedType) (aggPlan, resolvedType) {
+	switch ak.resultPoly {
+	case "":
+		return ak.plan, ak.result
+	case "anyarray":
+		if t.kind == rtArray {
+			return planArrayAggArray, t
+		}
+		elem := t
+		return ak.plan, resolvedType{kind: rtArray, elem: &elem}
+	default:
+		return ak.plan, t
+	}
+}
+
 // kernelBinding is what a host registration naming an engine kernel adds to the built-in node it
 // binds to (rExpr.kreg).
 type kernelBinding struct {
