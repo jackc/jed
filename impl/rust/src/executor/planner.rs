@@ -86,6 +86,10 @@ impl Engine {
             Vec::with_capacity(from_items.len());
         // A set-returning host call's columns and row estimate, by its synthetic relation's index.
         let mut host_srfs: Vec<(usize, Box<HostSrf>)> = Vec::new();
+        // A record-returning SRF's columns before an alias list renamed them, by its synthetic
+        // relation's index: json[b]_populate_record(set) AS x(a, b) still maps the document's
+        // members to the composite's own field names.
+        let mut renamed_record_cols: Vec<(usize, Vec<Column>)> = Vec::new();
         // Per FROM item: the planned body of a DERIVED TABLE (grammar.md §42), else `None`.
         let mut derived_plans: Vec<Option<QueryPlan>> = Vec::with_capacity(from_items.len());
         // Per FROM item: true when `derived_plans` holds only the body's SHAPE (planner.md §3.2),
@@ -380,6 +384,12 @@ impl Engine {
                     })?;
                 } else if let Some(args) = &tref.args {
                     src = outline(|| -> Result<RelSrc> {
+                        // `name(*)` in FROM is never a table function (aggregates.md §5).
+                        if tref.star {
+                            let e =
+                                self.star_table_function(&tref.name, lateral_parent, ctes, ptypes);
+                            return Err(locate_srf_error(e, tref));
+                        }
                         // A table function (SRF) — implicitly lateral. At i>0 its args resolve against the
                         // prefix scope (a sibling column then correlates); at i==0 against `parent` (the
                         // enclosing query / params — functions.md §10), or inside a fenced parenthesized join
@@ -440,6 +450,9 @@ impl Engine {
                             )
                             .map_err(|e| locate_srf_error(e, tref))?
                         };
+                        let record_cols = (tref.column_aliases.is_some()
+                            && matches!(kind, SrfKind::JsonRecord { .. } | SrfKind::UnnestRecord))
+                        .then(|| table.columns.clone());
                         apply_srf_column_aliases(
                             &mut table,
                             tref.alias.as_deref().unwrap_or(&tref.name),
@@ -452,6 +465,9 @@ impl Engine {
                         );
                         synthetic.push(table);
                         let si = synthetic.len() - 1;
+                        if let Some(cols) = record_cols {
+                            renamed_record_cols.push((si, cols));
+                        }
                         if let Some(h) = host {
                             host_srfs.push((si, h));
                         }
@@ -2071,7 +2087,10 @@ impl Engine {
                                 kind,
                                 SrfKind::JsonRecord { .. } | SrfKind::UnnestRecord
                             ) {
-                                synthetic[si].columns.clone()
+                                match renamed_record_cols.iter().position(|(at, _)| *at == si) {
+                                    Some(k) => renamed_record_cols.swap_remove(k).1,
+                                    None => synthetic[si].columns.clone(),
+                                }
                             } else {
                                 Vec::new()
                             };

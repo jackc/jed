@@ -110,10 +110,34 @@ still emits (`COUNT` → `0`, the others → `NULL`), exactly the empty-table ca
 ## 5. Function-call syntax (see [grammar.md](grammar.md) §17 for the full rule)
 
 `function_call ::= identifier "(" "DISTINCT"? ( "*" | expr ) ")"`. Only the five aggregate names
-resolve; an unknown name is **`42883`**. `COUNT(*)` is the row counter (`*` is accepted only
-by `COUNT`). Aggregate names are **not reserved** — a one-token lookahead (bare identifier
-immediately followed by `(`) distinguishes `count(*)` the aggregate from `count` the column,
-byte-identically across cores.
+resolve; an unknown name is **`42883`**. `COUNT(*)` is the row counter. Aggregate names are **not
+reserved** — a one-token lookahead (bare identifier immediately followed by `(`) distinguishes
+`count(*)` the aggregate from `count` the column, byte-identically across cores.
+
+### `f(*)` — the star argument
+
+`*` stands for **no argument**, as in PostgreSQL (`ParseFuncOrColumn`), so `f(*)` is the call `f()`
+and takes only a function whose zero-argument form is an aggregate or a window function: `count(*)`
+(also with `FILTER` and `OVER`), a host or `CREATE AGGREGATE name(*)` aggregate
+([extensibility.md](extensibility.md) §4.2.3), a window function of no arguments (`row_number(*)
+OVER (…)`, `rank(*)`, a host one, §4.2.10), and an ordered-set aggregate with no direct argument
+(`mode(*) WITHIN GROUP (…)`). On any other name the zero-argument call decides
+(oracle-verified, [star_argument.test](../conformance/suites/expr/star_argument.test)):
+
+- **no zero-argument form** is **`42883`** (*"function f() does not exist"*): `sum(*)`, `lower(*)`,
+  `ntile(*) OVER ()`, `percentile_cont(*) WITHIN GROUP (…)`, an unknown name;
+- **a zero-argument function that is not an aggregate** is **`42809`** (*"f(*) specified, but f is
+  not an aggregate function"*): `now(*)`, `pi(*)`, `jsonb_build_object(*)`, a host scalar function
+  of no arguments;
+- **any other error of the zero-argument call stands**: a window function of no arguments without
+  `OVER` is `42809` (*"window function f requires an OVER clause"*).
+
+PostgreSQL looks the name up before it checks the modifiers, so this precedes them: `lower(*)
+FILTER (…)` and `lower(*) OVER ()` are `42883`, `now(*) FILTER (…)` and `now(*) OVER ()` `42809`.
+The same holds in `FROM`, where `name(*)` parses as a table function: `FROM generate_series(*)` is
+`42883`, `FROM now(*)` `42809`, and `FROM count(*)` the aggregate-in-`FROM` `42803`. `*` with another
+argument, and `DISTINCT *`, are `42601` (the grammar); `GROUPING(*)` is `42601` (§12, a grammar
+form in PostgreSQL).
 
 ### `DISTINCT` inside an aggregate (`COUNT(DISTINCT x)`)
 

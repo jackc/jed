@@ -134,9 +134,9 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		}
 		plan = planHostAgg
 	} else if fc.Star {
-		// Only COUNT has a star overload (aggregates.md §3); SUM(*) etc. is a syntax error.
+		// Only COUNT has a star overload (aggregates.md §5); SUM(*) is sum() with no argument, 42883.
 		if !reservedOf(s).aggregateHasStar(name) {
-			return nil, resolvedType{}, newError(SyntaxError, "* is only valid as the argument of COUNT")
+			return nil, resolvedType{}, noZeroArgFunction(name)
 		}
 		plan, operand, result = planCountStar, nil, resolvedType{kind: rtInt, intTy: scalarInt64}
 	} else if !reservedOf(s).isAggregateName(name) {
@@ -1089,6 +1089,16 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 		"percent_rank": planPercentRank,
 		"cume_dist":    planCumeDist,
 	}[name]
+	// `f(*)` calls a window function of no arguments (PostgreSQL); on a name that is neither a window
+	// function nor an aggregate it is the scalar call's error (starNotAggregate).
+	if fc.Star && !host && !isAggregateCall(name, hostRegistryOf(s)) {
+		if !reservedOf(s).isWindowOnlyName(name) {
+			return nil, resolvedType{}, starNotAggregate(s, name, params)
+		}
+		cp := *fc
+		cp.Star = false
+		fc = &cp
+	}
 	var wargs []*rExpr
 	switch {
 	case host:
@@ -1202,9 +1212,9 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 			}
 			wagg, result, aggHost = planHostAgg, rt, h
 		} else if fc.Star {
-			// Only COUNT has a star overload; SUM(*) OVER () etc. is a syntax error.
+			// Only COUNT has a star overload; SUM(*) OVER () is sum() with no argument, 42883.
 			if !reservedOf(s).aggregateHasStar(name) {
-				return nil, resolvedType{}, newError(SyntaxError, "* is only valid as the argument of COUNT")
+				return nil, resolvedType{}, noZeroArgFunction(name)
 			}
 			wagg = planCountStar
 			result = resolvedType{kind: rtInt, intTy: scalarInt64}
@@ -1308,9 +1318,6 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 		// Frame-sensitive value pickers (S4, window.md §4). first/last_value take one value
 		// expression (→ result type); nth_value takes the value + an integer position. Args
 		// resolved in a fresh Forbidden sub-context (no aggregate/window nesting).
-		if fc.Star {
-			return nil, resolvedType{}, newError(SyntaxError, "* is only valid as the argument of COUNT")
-		}
 		want := 1
 		if name == "nth_value" {
 			want = 2
@@ -2039,6 +2046,12 @@ func noAggOverload(fn string) error {
 // noFuncOverload is 42883 — a scalar function over argument types it has no overload for.
 func noFuncOverload(fn string) error {
 	return newError(UndefinedFunction, "no "+fn+" function for those argument types").hinted(hintFunctionNoMatch)
+}
+
+// noZeroArgFunction is the 42883 of `f(*)` — read as f() — where f has no zero-argument form
+// (PostgreSQL's "function f() does not exist", aggregates.md §5).
+func noZeroArgFunction(fn string) error {
+	return newError(UndefinedFunction, "function "+fn+"() does not exist").hinted(hintFunctionNoMatch)
 }
 
 // ambiguousFuncOverload is the 42725 raised when an unknown-typed argument leaves several overloads

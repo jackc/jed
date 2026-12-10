@@ -5,6 +5,55 @@
 use super::*;
 use crate::ast::{FrameBound, SavepointOp, WindowFrame};
 
+/// The error of `f(*)` where f is not an aggregate. PostgreSQL reads `*` as no argument, so the
+/// call is f(): when no zero-argument form of the name resolves it is 42883 ("function f() does
+/// not exist"); when one does, the `*` is 42809 ("f(*) specified, but f is not an aggregate
+/// function"); any other error of the zero-argument call stands (a window function without OVER is
+/// 42809).
+pub(crate) fn star_not_aggregate(
+    scope: &Scope,
+    name: &str,
+    params: &mut ParamTypes,
+) -> EngineError {
+    match resolve(
+        scope,
+        &bare_call(name, false),
+        None,
+        &mut AggCtx::Forbidden,
+        params,
+    ) {
+        Ok(_) => star_on_non_aggregate(name),
+        Err(e) if is_undefined_function(&e) => no_zero_arg_function(name),
+        Err(e) => e,
+    }
+}
+
+/// The 42809 of `f(*)` where f() resolves to a function that is not an aggregate.
+pub(crate) fn star_on_non_aggregate(name: &str) -> EngineError {
+    EngineError::new(
+        SqlState::WrongObjectType,
+        format!("{name}(*) specified, but {name} is not an aggregate function"),
+    )
+}
+
+/// The call `name()` (or `name(*)` with `star`), with no modifiers.
+pub(crate) fn bare_call(name: &str, star: bool) -> Expr {
+    Expr::FuncCall {
+        name: name.to_string(),
+        args: Vec::new(),
+        arg_names: None,
+        star,
+        distinct: false,
+        filter: None,
+        variadic: false,
+        over: None,
+        over_name: None,
+        within_group: None,
+        agg_order: None,
+        pos: SrcPos::NONE,
+    }
+}
+
 /// Resolve a function call: an aggregate (COUNT/SUM/MIN/MAX/AVG), a scalar function
 /// (abs/round/…, spec/design/functions.md §9), the named/defaulted `make_interval` (§11), or
 /// 42883 (undefined_function) for any other name. Aggregates and scalar functions share the call
@@ -27,6 +76,11 @@ pub(crate) fn resolve_func_call(
     let lname = name.to_string();
     // A host aggregate's name is an aggregate's here too (extensibility.md §4.2.3).
     let is_agg = is_aggregate_call(&lname, host_registry(scope));
+    // `f(*)` on a function that is not an aggregate is a call of f() (PostgreSQL; aggregates.md §5):
+    // 42883 or 42809 before any modifier check, as PostgreSQL looks the name up first.
+    if star && !is_agg {
+        return Err(star_not_aggregate(scope, &lname, params));
+    }
     // DISTINCT is an aggregate-only modifier: `abs(DISTINCT x)` is 42809 (PG's wrong_object_type,
     // "DISTINCT specified, but <fn> is not an aggregate function" — aggregates.md §5). Checked
     // before the per-kind dispatch so it covers every non-aggregate path (scalar, array, …).

@@ -5844,11 +5844,12 @@ func (p *parser) parseTableRef() (tableRef, error) {
 		dbQualifier = &q
 		name = tbl
 	}
-	// A `(` right after the name = a set-returning function call (no `*`/`DISTINCT`). An argument may
-	// be named (`name => value`, grammar.md §17); argNames is nil when every argument is positional.
+	// A `(` right after the name = a set-returning function call (no `DISTINCT`; `name(*)` parses, as
+	// PostgreSQL's does, and is the resolver's 42883 or 42809). An argument may be named
+	// (`name => value`, grammar.md §17); argNames is nil when every argument is positional.
 	var args []*exprNode
 	var argNames []*string
-	isFunc := false
+	isFunc, star := false, false
 	if p.peek().Kind == tokLParen {
 		if dbQualifier != nil {
 			return tableRef{}, newError(SyntaxError, "a database-qualified name cannot be a function call")
@@ -5857,7 +5858,11 @@ func (p *parser) parseTableRef() (tableRef, error) {
 		p.advance()
 		var names []*string
 		anyNamed := false
-		for {
+		if p.peek().Kind == tokStar && p.peekKindAt(1) == tokRParen {
+			p.advance()
+			star = true
+		}
+		for !star {
 			var argName *string
 			if isIdentKind(p.peek().Kind) && p.peekKindAt(1) == tokFatArrow {
 				nm, err := p.expectIdentifier()
@@ -5974,7 +5979,7 @@ func (p *parser) parseTableRef() (tableRef, error) {
 	}
 	// An SRF is implicitly lateral; Lateral records only whether the keyword was written.
 	return tableRef{
-		Name: name, DB: dbQualifier, Alias: alias, IsFunc: isFunc, Args: args, ArgNames: argNames, ColumnAliases: columnAliases, ColumnDefs: columnDefs, Lateral: lateral,
+		Name: name, DB: dbQualifier, Alias: alias, IsFunc: isFunc, Args: args, ArgNames: argNames, Star: star, ColumnAliases: columnAliases, ColumnDefs: columnDefs, Lateral: lateral,
 		NamePos: tokPos(namePos), AliasPos: aliasPos, ListOpen: listOpen, ListClose: listClose, Src: src,
 		Depth: nestDepth(p.depth),
 	}, nil

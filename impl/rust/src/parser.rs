@@ -5286,12 +5286,27 @@ impl Parser {
         } else {
             None
         };
-        // A `(` right after the name = a set-returning function call (no `*`/`DISTINCT` — those
-        // are aggregate/star forms, not an SRF argument list).
+        // A `(` right after the name = a set-returning function call (no `DISTINCT`; `name(*)`
+        // parses, as PostgreSQL's does, and is the resolver's 42883 or 42809).
         // An argument may be named (`name => value`, grammar.md §17); `arg_names` is `None` when
         // every argument is positional.
         let mut arg_names = None;
-        let args = if matches!(self.peek(), Token::LParen) {
+        let mut star = false;
+        let args = if matches!(self.peek(), Token::LParen)
+            && matches!(self.peek_at(1), Token::Star)
+            && matches!(self.peek_at(2), Token::RParen)
+        {
+            if db.is_some() {
+                return Err(syntax(
+                    "a database-qualified name cannot be a function call",
+                ));
+            }
+            self.bump(); // (
+            self.bump(); // *
+            self.bump(); // )
+            star = true;
+            Some(Vec::new())
+        } else if matches!(self.peek(), Token::LParen) {
             if db.is_some() {
                 return Err(syntax(
                     "a database-qualified name cannot be a function call",
@@ -5401,6 +5416,7 @@ impl Parser {
             alias,
             args,
             arg_names,
+            star,
             subquery: None,
             values: None,
             column_aliases,
@@ -5552,6 +5568,7 @@ impl Parser {
             alias,
             args: None,
             arg_names: None,
+            star: false,
             subquery,
             values,
             column_aliases,
@@ -5615,6 +5632,7 @@ impl Parser {
             alias,
             args: None,
             arg_names: None,
+            star: false,
             subquery: None,
             values: None,
             column_aliases: None,
@@ -9201,6 +9219,7 @@ fn group_outer_join_item(joins: &mut Vec<JoinClause>, seg: usize) {
             alias: None,
             args: None,
             arg_names: None,
+            star: false,
             subquery: Some(Box::new(body)),
             values: None,
             column_aliases: None,
@@ -9257,6 +9276,7 @@ fn values_query(
         alias: Some(VALUES_LABEL.to_string()),
         args: None,
         arg_names: None,
+        star: false,
         subquery: None,
         values: Some(rows),
         column_aliases: None,

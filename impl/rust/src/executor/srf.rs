@@ -5,6 +5,39 @@
 use super::*;
 
 impl Engine {
+    /// The error of a table function called `name(*)` (PostgreSQL's call of name() with no
+    /// arguments, aggregates.md §5): a set-returning name resolved with no arguments is 42883 when
+    /// that fails ("function name() does not exist") and 42809 when it resolves; any other name is
+    /// the expression call's error (42809 for a scalar function of no arguments, 42803 for an
+    /// aggregate).
+    pub(crate) fn star_table_function<'a>(
+        &'a self,
+        name: &str,
+        parent: Option<&Scope<'a>>,
+        ctes: &'a [&'a CteBinding],
+        ptypes: &mut ParamTypes,
+    ) -> EngineError {
+        let reg = self.host_registry();
+        if reg.reserved_tier().is_set_returning_name(name) || reg.has_set_function(name) {
+            return match self.resolve_srf(name, &[], None, None, None, parent, ctes, ptypes) {
+                Ok(_) => star_on_non_aggregate(name),
+                Err(e) if is_undefined_function(&e) => no_zero_arg_function(name),
+                Err(e) => e,
+            };
+        }
+        let call = bare_call(name, true);
+        match resolve(
+            &Scope::empty(self),
+            &call,
+            None,
+            &mut AggCtx::Forbidden,
+            ptypes,
+        ) {
+            Ok(_) => star_on_non_aggregate(name),
+            Err(e) => e,
+        }
+    }
+
     /// Resolve a FROM-clause set-returning function call into a **synthetic one-column relation**
     /// plus its resolved argument expressions and the [`SrfKind`] selecting its generator
     /// (spec/design/functions.md §10, array-functions.md §9). Two SRFs exist: `generate_series`

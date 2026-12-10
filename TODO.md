@@ -40,6 +40,13 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     rule 5 adds only under a `LIMIT`, is never a candidate, and the estimate of a streaming
     `DISTINCT ON` (like a streaming `DISTINCT`) does not model the early stop (planner.md §4,
     estimator.md §8.3).
+- [x] **`f(*)` and column-definition lists match PG.** → [aggregates.md §5](spec/design/aggregates.md)
+  - [ ] _follow-on:_ error codes that still differ from PG (unrelated to `*`): a window function
+    without `OVER` (`lag()`, `ntile()`, `first_value()`) is 42809 in jed and 42883 in PG; `count()`
+    is 42883 in jed and 42809 in PG; `lower('a') OVER ()` is 42883 in jed and 42809 in PG;
+    `count(*) WITHIN GROUP (ORDER BY a)` is 42883 in jed and 42809 in PG. Then pin them in the corpus.
+  - [ ] _follow-on:_ `FROM f()` (an empty argument list) fails to parse (42601), and a scalar
+    function in `FROM` (`FROM lower('a')`) is unsupported (42883); PG accepts both.
 
 ---
 

@@ -27233,6 +27233,8 @@ export class Engine {
         const srfParent = lateralEligible ? lateralParent : lateralParentScope;
         let r: ReturnType<typeof this.resolveSRF>;
         try {
+          // `name(*)` in FROM is never a table function (aggregates.md §5).
+          if (tref.star) throw this.starTableFunction(tref.name, srfParent, ctes, ptypes);
           r = this.resolveSRF(
             tref.name,
             tref.args,
@@ -28594,6 +28596,40 @@ export class Engine {
     };
   }
 
+  // starTableFunction is the error of a table function called `name(*)` (PostgreSQL's call of
+  // name() with no arguments, aggregates.md §5): a set-returning name resolved with no arguments is
+  // 42883 when that fails ("function name() does not exist") and 42809 when it resolves; any other
+  // name is the expression call's error (42809 for a scalar function of no arguments, 42803 for an
+  // aggregate).
+  private starTableFunction(
+    name: string,
+    parent: Scope | null,
+    ctes: CteBinding[],
+    ptypes: ParamTypes,
+  ): EngineError {
+    const reg = this.hostRegistry();
+    if (reservedTierOf(reg).isSetReturningName(name) || (reg?.hasSetFunction(name) ?? false)) {
+      try {
+        this.resolveSRF(name, [], [], null, null, parent, ctes, ptypes);
+      } catch (err) {
+        if (isUndefinedFunction(err)) return noZeroArgFunction(name);
+        if (err instanceof EngineError) return err;
+        throw err;
+      }
+      return starOnNonAggregate(name);
+    }
+    const argScope = new Scope([], this, parent, true, ctes);
+    argScope.hints = { unseen: [], onClause: false, lateralActive: true };
+    try {
+      const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
+      resolve(argScope, bareCall(name, true), null, forbidden, ptypes);
+    } catch (err) {
+      if (err instanceof EngineError) return err;
+      throw err;
+    }
+    return starOnNonAggregate(name);
+  }
+
   // resolveSRF resolves a FROM-clause set-returning function call (generate_series(...)) into a
   // SYNTHETIC one-column relation plus its resolved argument expressions (spec/design/functions.md
   // §10). Only generate_series exists this slice (any other name → 42883), with 2 or 3 integer
@@ -28809,9 +28845,11 @@ export class Engine {
             ptypes,
           );
         // json[b]_populate_record(set) (json-table.md §2): like json[b]_to_record(set) but the
-        // column shape is the composite type of the (typically NULL) first argument.
+        // column shape is the composite type of the (typically NULL) first argument, so a
+        // column-definition list is 42601.
         case HOOK_JSON_POPULATE:
           rejectNamed(name, argNames);
+          noColumnDefinitions(name, columnDefs);
           return this.resolveJsonPopulate(
             name,
             name.startsWith("jsonb"),
@@ -29182,9 +29220,11 @@ export class Engine {
     const ok =
       type.kind === "null" || (jsonb && type.kind === "jsonb") || (!jsonb && type.kind === "json");
     if (!ok) throw noFuncOverload(name);
+    // The relation's columns are copies: an alias list `AS x(a, b)` renames them, while the row
+    // generator still maps the document's members to the composite's own field names.
     const table: Table = {
       name: alias ?? name,
-      columns,
+      columns: columns.map((c) => ({ ...c })),
       pk: [],
       checks: [],
       indexes: [],
@@ -53902,9 +53942,8 @@ export function resolveAggregate(
     result = h.type;
     host = h.entry;
   } else if (e.star) {
-    // Only COUNT has a star overload (aggregates.md §3); SUM(*) etc. is a syntax error.
-    if (!aggregateHasStar(reservedOf(scope), name))
-      throw engineError("syntax_error", "* is only valid as the argument of COUNT");
+    // Only COUNT has a star overload (aggregates.md §5); SUM(*) is sum() with no argument, 42883.
+    if (!aggregateHasStar(reservedOf(scope), name)) throw noZeroArgFunction(name);
     plan = "countStar";
     operand = null;
     result = { kind: "int", ty: "i64" };
@@ -54862,6 +54901,45 @@ export function noFuncOverload(fn: string): EngineError {
   ).hinted(FUNCTION_NO_MATCH);
 }
 
+// noZeroArgFunction is the 42883 of `f(*)` — read as f() — where f has no zero-argument form
+// (PostgreSQL's "function f() does not exist", aggregates.md §5).
+export function noZeroArgFunction(fn: string): EngineError {
+  return engineError("undefined_function", "function " + fn + "() does not exist").hinted(
+    FUNCTION_NO_MATCH,
+  );
+}
+
+// starOnNonAggregate is the 42809 of `f(*)` where f() resolves to a function that is not an
+// aggregate.
+export function starOnNonAggregate(fn: string): EngineError {
+  return engineError(
+    "wrong_object_type",
+    `${fn}(*) specified, but ${fn} is not an aggregate function`,
+  );
+}
+
+// bareCall is the call `name()` (or `name(*)` with star), with no modifiers.
+export function bareCall(name: string, star: boolean): Expr {
+  return { kind: "funcCall", name, args: [], argNames: [], star, distinct: false, variadic: false };
+}
+
+// starNotAggregate is the error of `f(*)` where f is not an aggregate. PostgreSQL reads `*` as no
+// argument, so the call is f(): when no zero-argument form of the name resolves it is 42883
+// ("function f() does not exist"); when one does, the `*` is 42809 ("f(*) specified, but f is not
+// an aggregate function"); any other error of the zero-argument call stands (a window function
+// without OVER is 42809).
+export function starNotAggregate(scope: Scope, name: string, params: ParamTypes): EngineError {
+  try {
+    const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
+    resolve(scope, bareCall(name, false), null, forbidden, params);
+  } catch (err) {
+    if (isUndefinedFunction(err)) return noZeroArgFunction(name);
+    if (err instanceof EngineError) return err;
+    throw err;
+  }
+  return starOnNonAggregate(name);
+}
+
 // ambiguousFuncOverload is the 42725 raised when an unknown-typed argument leaves several overloads
 // of fn standing (functions.md §9.1) — the caller writes a cast to choose one.
 export function ambiguousFuncOverload(fn: string): EngineError {
@@ -54934,6 +55012,12 @@ function resolveWindowCallWith(
   params: ParamTypes,
   host: boolean,
 ): { node: RExpr; type: ResolvedType } {
+  // `f(*)` calls a window function of no arguments (PostgreSQL); on a name that is neither a window
+  // function nor an aggregate it is the scalar call's error (starNotAggregate).
+  if (e.star && !host && !isAggregateCall(e.name, hostRegistryOf(scope))) {
+    if (!reservedOf(scope).isWindowOnlyName(e.name)) throw starNotAggregate(scope, e.name, params);
+    return resolveWindowCallWith(scope, { ...e, star: false }, ag, params, host);
+  }
   const lname = e.name;
   // A host window function's call node (WindowSpec.host).
   let hostCall: RExpr | undefined;
@@ -55090,9 +55174,9 @@ function resolveWindowCallWith(
       result = h.type;
       aggHost = h.entry;
     } else if (e.star) {
-      // Only COUNT has a star overload (aggregates.md §3); SUM(*) etc. is a syntax error.
-      if (!aggregateHasStar(reservedOf(scope), lname))
-        throw engineError("syntax_error", "* is only valid as the argument of COUNT");
+      // Only COUNT has a star overload (aggregates.md §5); SUM(*) OVER () is sum() with no
+      // argument, 42883.
+      if (!aggregateHasStar(reservedOf(scope), lname)) throw noZeroArgFunction(lname);
       aggPlan = "countStar";
       result = { kind: "int", ty: "i64" };
     } else if (!isAggregateName(reservedOf(scope), lname)) {
@@ -55263,9 +55347,6 @@ function resolveWindowCallWith(
   } else if (lname === "first_value" || lname === "last_value" || lname === "nth_value") {
     // Frame-sensitive value pickers (S4, window.md §4). first/last_value take one value
     // expression (→ result type); nth_value takes the value + an integer position.
-    if (e.star) {
-      throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-    }
     const want = lname === "nth_value" ? 2 : 1;
     if (e.args.length !== want) {
       throw engineError("undefined_function", `${lname} takes ${want} argument(s)`).hinted(
@@ -56200,6 +56281,9 @@ export function resolveFuncCall(
   // A host aggregate's name is an aggregate's here too (extensibility.md §4.2.3).
   const isAgg = mode === "call" && isAggregateCall(lname, hostRegistryOf(scope));
   if (mode === "call") {
+    // `f(*)` on a function that is not an aggregate is a call of f() (PostgreSQL; aggregates.md
+    // §3): 42883 or 42809 before any modifier check, as PostgreSQL looks the name up first.
+    if (e.star && !isAgg) throw starNotAggregate(scope, lname, params);
     // DISTINCT is an aggregate-only modifier: `abs(DISTINCT x)` is 42809 (PG's wrong_object_type,
     // "DISTINCT specified, but <fn> is not an aggregate function" — aggregates.md §5). Checked
     // before the per-kind dispatch so it covers every non-aggregate path (scalar, array, …).

@@ -68,6 +68,30 @@ func (db *engine) resolveSRF(name string, args []*exprNode, argNames []*string, 
 	return tbl, sp, nil
 }
 
+// starTableFunction is the error of a table function called `name(*)` (PostgreSQL's call of name()
+// with no arguments, aggregates.md §5): a set-returning name resolved with no arguments is 42883 when
+// that fails ("function name() does not exist") and 42809 when it resolves; any other name is the
+// expression call's error (42809 for a scalar function of no arguments, 42803 for an aggregate).
+func (db *engine) starTableFunction(name string, parent *scope, ctes []*cteBinding, ptypes *paramTypes) error {
+	reg := db.hostRegistry()
+	if reg.reservedTier().isSetReturningName(name) || reg.hasSetFunction(name) {
+		_, _, err := db.resolveSRF(name, nil, nil, nil, nil, parent, ctes, ptypes)
+		if err == nil {
+			return starOnNonAggregate(name)
+		}
+		if isUndefinedFunction(err) {
+			return noZeroArgFunction(name)
+		}
+		return err
+	}
+	argScope := &scope{rels: nil, parent: parent, catalog: db, allowSubquery: true, ctes: ctes, hints: scopeHints{lateralActive: true}}
+	call := exprNode{Kind: exprFuncCall, FuncCall: &funcCallExpr{Name: name, Star: true}}
+	if _, _, err := resolve(argScope, call, nil, &aggCtx{}, ptypes); err != nil {
+		return err
+	}
+	return starOnNonAggregate(name)
+}
+
 // resolveSRFAsWritten is resolveSRF over the arguments as given.
 func (db *engine) resolveSRFAsWritten(name string, args []*exprNode, argNames []*string, alias *string, columnDefs []typeFieldDef, parent *scope, ctes []*cteBinding, ptypes *paramTypes) (*catTable, *srfPlan, error) {
 	// The args see only params/outer — never sibling FROM tables (non-LATERAL); CTE bindings are
@@ -244,7 +268,9 @@ func (db *engine) resolveJSONPopulate(name string, jsonb, set bool, args []*expr
 	if alias != nil {
 		tname = *alias
 	}
-	table := &catTable{Name: tname, Columns: columns}
+	// The relation's columns are a copy: an alias list `AS x(a, b)` renames them, while the row
+	// generator still maps the document's members to the composite's own field names.
+	table := &catTable{Name: tname, Columns: slices.Clone(columns)}
 	kind := srfJSONRecord
 	if set {
 		kind = srfJSONRecordset

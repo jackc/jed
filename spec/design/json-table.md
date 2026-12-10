@@ -88,7 +88,10 @@ type reads the text through its input function. A `jsonb` document has no source
 member is its canonical rendering and a number is `numeric` (`1e2` is `100`)
 (`spec/conformance/suites/json/json_record.test`). The `_to_*` forms take the shape from the C0 `AS (…)` list, and a missing member →
 SQL NULL. The `populate_*` forms take the shape from the composite type of the first argument —
-leaning on the existing `Type::Composite(catalog-ref)` facility rather than the col-def list —
+leaning on the existing `Type::Composite(catalog-ref)` facility rather than the col-def list, so a
+col-def list on one is `42601` (PostgreSQL's *"a column definition list is only allowed for functions
+returning \"record\""*), while a rename-only alias list `AS x(a, b)` renames the columns and the
+members still map to the composite's field names —
 and its **value is the base row**, as in PostgreSQL: a missing member keeps the base field
 (SQL NULL when the base is NULL, the usual `NULL::type` call); a NULL document returns the base
 row unchanged from `_populate_record` (one row, all NULL for a NULL base) and no rows from

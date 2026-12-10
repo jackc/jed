@@ -313,7 +313,14 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 			if lateralEligible {
 				srfParent = lateralParent
 			}
-			tbl, sp, serr := db.resolveSRF(tref.Name, tref.Args, tref.ArgNames, tref.Alias, tref.ColumnDefs, srfParent, ctes, ptypes)
+			var tbl *catTable
+			var sp *srfPlan
+			var serr error
+			if tref.Star {
+				serr = db.starTableFunction(tref.Name, srfParent, ctes, ptypes)
+			} else {
+				tbl, sp, serr = db.resolveSRF(tref.Name, tref.Args, tref.ArgNames, tref.Alias, tref.ColumnDefs, srfParent, ctes, ptypes)
+			}
 			if serr == nil && rightSide && lateralEligible && slices.ContainsFunc(sp.args, func(a *rExpr) bool { return rexprReferencesOuter(a, 0) }) {
 				// Correlated only outside this FROM (the left side refused above).
 				detached = true

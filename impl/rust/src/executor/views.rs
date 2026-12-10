@@ -352,6 +352,7 @@ impl Engine {
             alias: Some(label),
             args: None,
             arg_names: None,
+            star: false,
             subquery: Some(Box::new((**body).clone())),
             values: None,
             column_aliases: Some(column_aliases),

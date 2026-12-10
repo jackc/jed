@@ -1199,8 +1199,9 @@ derived_alias  ::= "AS"? identifier ("(" identifier ("," identifier)* ")")?
 
 /* A table_function argument may be named (function_arg, ../design/grammar.md §35); of the SRFs
  * only jsonb_path_query[_tz] declares parameter names (target, path, vars, silent), so a named
- * argument to any other is 42883. */
-table_function ::= identifier "(" function_arg ("," function_arg)* ")"
+ * argument to any other is 42883. "(*)" parses (PostgreSQL) and is the resolver's 42883 or 42809
+ * (../design/aggregates.md §5). */
+table_function ::= identifier "(" ("*" | function_arg ("," function_arg)*) ")"
 
 /* A table function's alias may carry a rename-only list or a typed column-definition list (a type
  * after the first name decides). The typed list declares a record-returning function's columns —

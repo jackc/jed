@@ -1407,6 +1407,9 @@ pub struct TableRef {
     /// value`, grammar.md §17), one per argument (`None` for a positional one); `None` when every
     /// argument is positional.
     pub arg_names: Option<Vec<Option<String>>>,
+    /// A table function called `name(*)` (`args` is then empty): PostgreSQL's call of name() with
+    /// no arguments, which is never a valid table function (42883 or 42809, aggregates.md §5).
+    pub star: bool,
     pub subquery: Option<Box<QueryExpr>>,
     pub values: Option<Vec<Vec<Expr>>>,
     pub column_aliases: Option<Vec<String>>,

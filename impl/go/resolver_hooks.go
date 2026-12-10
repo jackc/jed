@@ -520,9 +520,10 @@ func hookJSONToRecord(db *engine, name string, args []*exprNode, argNames []*str
 }
 
 // hookJSONPopulate types json[b]_populate_record(set) (json-table.md §2): like json[b]_to_record(set)
-// but the column shape is the composite type of the (typically NULL) first argument.
+// but the column shape is the composite type of the (typically NULL) first argument, so a
+// column-definition list is 42601.
 func hookJSONPopulate(db *engine, name string, args []*exprNode, argNames []*string, alias *string, columnDefs []typeFieldDef, argScope *scope, ptypes *paramTypes) (*catTable, *srfPlan, error) {
-	if err := rejectNamed(name, argNames); err != nil {
+	if err := noNamedNoColumnDefinitions(name, argNames, columnDefs); err != nil {
 		return nil, nil, err
 	}
 	return db.resolveJSONPopulate(name, strings.HasPrefix(name, "jsonb"), strings.HasSuffix(name, "set"), args, alias, argScope, ptypes)

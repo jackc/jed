@@ -1223,7 +1223,10 @@ type tableRef struct {
 	// ArgNames carries a table function's arguments in PostgreSQL named notation (name => value,
 	// grammar.md §17): nil ⇒ every argument positional; otherwise parallel to Args, a non-nil *string
 	// for a named slot and nil for a positional one.
-	ArgNames      []*string
+	ArgNames []*string
+	// Star is a table function called `name(*)`: PostgreSQL's call of name() with no arguments,
+	// which is never a valid table function (42883 or 42809, aggregates.md §5).
+	Star          bool
 	Subquery      *queryExpr
 	Values        [][]*exprNode
 	ColumnAliases []string

@@ -2132,12 +2132,10 @@ pub(crate) fn resolve_aggregate(
         host = Some(call);
         (AggPlan::Host, operand, result, Vec::new())
     } else if star {
-        // Only COUNT has a star overload (aggregates.md §3); `SUM(*)` etc. is a syntax error.
+        // Only COUNT has a star overload (aggregates.md §5); `SUM(*)` is sum() with no argument,
+        // 42883.
         if !reserved_of(scope).aggregate_has_star(name) {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
+            return Err(no_zero_arg_function(name));
         }
         (
             AggPlan::CountStar,
@@ -3801,6 +3799,16 @@ fn resolve_window_spec(
         "cume_dist" => Some(WindowPlan::CumeDist),
         _ => None,
     };
+    // `f(*)` calls a window function of no arguments (PostgreSQL); on a name that is neither a
+    // window function nor an aggregate it is the scalar call's error (star_not_aggregate).
+    let star = if star && host.is_none() && !is_aggregate_call(&lname, host_registry(scope)) {
+        if !reserved_of(scope).is_window_only_name(&lname) {
+            return Err(star_not_aggregate(scope, &lname, params));
+        }
+        false
+    } else {
+        star
+    };
     let mut wargs: Vec<RExpr> = Vec::new();
     let mut agg_collation = None;
     let mut agg_json_tys = Vec::new();
@@ -3911,11 +3919,9 @@ fn resolve_window_spec(
             agg_host = Some(call);
             (AggPlan::Host, result)
         } else if star {
+            // `SUM(*) OVER ()` is sum() with no argument, 42883.
             if !reserved_of(scope).aggregate_has_star(&lname) {
-                return Err(EngineError::new(
-                    SqlState::SyntaxError,
-                    "* is only valid as the argument of COUNT",
-                ));
+                return Err(no_zero_arg_function(&lname));
             }
             (AggPlan::CountStar, ResolvedType::Int(ScalarType::Int64))
         } else if !reserved_of(scope).is_aggregate_name(&lname) {
@@ -4025,12 +4031,6 @@ fn resolve_window_spec(
     } else if lname == "first_value" || lname == "last_value" || lname == "nth_value" {
         // Frame-sensitive value pickers (S4, window.md §4). first/last_value take one value
         // expression (→ result type); nth_value takes the value + an integer position.
-        if star {
-            return Err(EngineError::new(
-                SqlState::SyntaxError,
-                "* is only valid as the argument of COUNT",
-            ));
-        }
         let want = if lname == "nth_value" { 2 } else { 1 };
         if args.len() != want {
             return Err(EngineError::new(
@@ -4500,6 +4500,16 @@ pub(crate) fn no_func_overload(func: &str) -> EngineError {
     EngineError::new(
         SqlState::UndefinedFunction,
         format!("no {func} function for those argument types"),
+    )
+    .hinted(error_hint::FUNCTION_NO_MATCH)
+}
+
+/// The 42883 of `f(*)` — read as f() — where f has no zero-argument form (PostgreSQL's "function
+/// f() does not exist", aggregates.md §5).
+pub(crate) fn no_zero_arg_function(func: &str) -> EngineError {
+    EngineError::new(
+        SqlState::UndefinedFunction,
+        format!("function {func}() does not exist"),
     )
     .hinted(error_hint::FUNCTION_NO_MATCH)
 }

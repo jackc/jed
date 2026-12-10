@@ -1385,6 +1385,9 @@ export type TableRef = {
   // value`, grammar.md §17), one per argument (null for a positional one); undefined when every
   // argument is positional.
   argNames?: (string | null)[];
+  // A table function called `name(*)` (args is then empty): PostgreSQL's call of name() with no
+  // arguments, which is never a valid table function (42883 or 42809, aggregates.md §5).
+  star?: boolean;
   subquery?: QueryExpr;
   values?: Expr[][];
   columnAliases?: string[];

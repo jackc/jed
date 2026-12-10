@@ -1516,8 +1516,10 @@ aggregate in `WHERE` / a `JOIN ON` / a `GROUP BY` key, or nested in another aggr
 `42803`); a scalar function maps values **per row** and is legal **anywhere an expression
 is**.
 
-**The argument(s).** `COUNT(*)` is the row counter — the `*` argument is accepted **only**
-by `COUNT`; `*` to any other function is a resolve error. Otherwise a call takes a
+**The argument(s).** `COUNT(*)` is the row counter — `*` stands for *no argument*, so `f(*)` is
+`f()` and takes only an aggregate or window function of no arguments; on any other name it is
+`42883` (no zero-argument form) or `42809` (one that is not an aggregate) — [aggregates.md](aggregates.md)
+§5 "`f(*)`". Otherwise a call takes a
 **comma-separated list of general expressions**: each aggregate takes exactly **one**
 (`SUM(a + 1)`, `MIN(t.c)`, `COUNT(expr)`) — a second argument matches no aggregate overload
 and is `42883`; `abs` takes **one** (`abs(a - b)`); `round` takes **one or two**
@@ -1528,9 +1530,9 @@ leading `DISTINCT` (an argument is required, `DISTINCT )` is `42601`; it may not
 window function (`0A000`).
 
 **The `*` token.** `*` is the same token as the `SELECT *` glob and the `mul` operator,
-disambiguated by position (§4): inside a function call's argument it is the `COUNT(*)`
-row-count form, nothing else. A `*` argument to a non-`COUNT` aggregate, or `*` mixed with
-other arguments, never parses to anything meaningful and is rejected.
+disambiguated by position (§4): inside a function call's argument list it is the whole list,
+the no-argument form (`count(*)`, `row_number(*)`); the resolver decides the name
+([aggregates.md](aggregates.md) §5). `*` mixed with other arguments is `42601`.
 
 **Names are not reserved — a one-token lookahead.** Like `DISTINCT`/`AS`/the join keywords
 (§3, §11, §15), aggregate names are ordinary identifiers: a column may be named `count`,
@@ -2959,11 +2961,13 @@ catalog data ([catalog.toml](../functions/catalog.toml) `[[set_returning]]`). Th
 identical for both: a single `table_function` production keyed on a `(` after the leading
 identifier — the resolver dispatches by name.
 
-**Syntax.** `table_function ::= identifier "(" function_arg ("," function_arg)* ")"` — a `(`
+**Syntax.** `table_function ::= identifier "(" ( "*" | function_arg ("," function_arg)* ) ")"` — a `(`
 immediately after the leading identifier in `table_ref` position marks the function form (a
 **one-token lookahead**, a §8 cross-core determinism surface; a bare table name has no `(` there).
-The arguments are general expressions parsed exactly like a `function_call`'s, minus the `*` /
-`DISTINCT` forms (those are the aggregate/star spellings, not an SRF argument list). An argument may
+The arguments are general expressions parsed exactly like a `function_call`'s, minus the
+`DISTINCT` form. `name(*)` parses, as in PostgreSQL, and is never a table function: it is the call
+`name()`, `42883` when that has no form and `42809` when it resolves ([aggregates.md](aggregates.md)
+§5 "`f(*)`"). An argument may
 be named (`name => value`, §17; a positional argument after a named one is `42601`). Only
 `jsonb_path_query` / `jsonb_path_query_tz` declare parameter names (PostgreSQL's `target`, `path`,
 `vars`, `silent`, with `vars` and `silent` defaulted — [jsonpath.md](jsonpath.md) §5); a named

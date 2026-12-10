@@ -3,7 +3,7 @@
 # member of its name, coerced to the declared type; a missing member / JSON null → SQL NULL. _record →
 # one row, _recordset → one row per array element. A non-object/non-array → 22023; a col-def list is
 # required (else 42601). Output matches the postgres:18 oracle. Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.order_by, query.aggregates, query.cross_join, types.jsonb, types.json, func.coldeflist, func.json_record
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.order_by, query.aggregates, query.cross_join, types.jsonb, types.json, types.jsonpath, types.array, func.coldeflist, func.json_record, func.json_srf, func.json_each, func.jsonb_path, func.regexp_matches, func.regexp_split_to_table, func.string_to_array, func.array
 
 # jsonb_to_record: members → columns by name, coerced to the declared types.
 query ITB nosort
@@ -109,6 +109,36 @@ SELECT * FROM jsonb_to_recordset('[{"a":1}]') AS t(a, b)
 # A column-definition list is valid ONLY on a record-returning function (else 42601).
 statement error 42601
 SELECT * FROM generate_series(1, 3) AS t(x i32)
+
+statement error 42601
+SELECT * FROM generate_subscripts(ARRAY[1, 2], 1) AS t(x i32)
+
+statement error 42601
+SELECT * FROM regexp_matches('abc', 'b') AS t(m text[])
+
+statement error 42601
+SELECT * FROM regexp_split_to_table('a,b', ',') AS t(x text)
+
+statement error 42601
+SELECT * FROM string_to_table('a,b', ',') AS t(x text)
+
+statement error 42601
+SELECT * FROM jsonb_each('{"a": 1}') AS t(k text, v jsonb)
+
+statement error 42601
+SELECT * FROM json_each_text('{"a": 1}') AS t(k text, v text)
+
+statement error 42601
+SELECT * FROM jsonb_array_elements('[1]') AS t(v jsonb)
+
+statement error 42601
+SELECT * FROM json_array_elements_text('[1]') AS t(v text)
+
+statement error 42601
+SELECT * FROM jsonb_object_keys('{"a": 1}') AS t(k text)
+
+statement error 42601
+SELECT * FROM jsonb_path_query('{"a": 1}', '$.a') AS t(v jsonb)
 
 # Lateral over a stored jsonb column: expand each row's document into typed columns (CROSS JOIN).
 statement ok

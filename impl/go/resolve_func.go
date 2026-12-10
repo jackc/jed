@@ -3371,6 +3371,11 @@ func resolveFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 	name := fc.Name
 	// A host aggregate's name is an aggregate's here too (extensibility.md §4.2.3).
 	isAgg := isAggregateCall(name, hostRegistryOf(s))
+	// `f(*)` on a function that is not an aggregate is a call of f() (PostgreSQL; aggregates.md §5):
+	// 42883 or 42809 before any modifier check, as PostgreSQL looks the name up first.
+	if fc.Star && !isAgg {
+		return nil, resolvedType{}, starNotAggregate(s, name, params)
+	}
 	// DISTINCT is an aggregate-only modifier: `abs(DISTINCT x)` is 42809 (PG's wrong_object_type,
 	// "DISTINCT specified, but <fn> is not an aggregate function" — aggregates.md §5). Checked
 	// before the per-kind dispatch so it covers every non-aggregate path (scalar, array, …).
@@ -3410,6 +3415,29 @@ func resolveFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 		}
 	}
 	return resolveFuncCallDispatch(s, fc, isAgg, ag, params)
+}
+
+// starNotAggregate is the error of `f(*)` where f is not an aggregate. PostgreSQL reads `*` as no
+// argument, so the call is f(): when no zero-argument form of the name resolves it is 42883
+// ("function f() does not exist"); when one does, the `*` is 42809 ("f(*) specified, but f is not an
+// aggregate function"); any other error of the zero-argument call stands (a window function
+// without OVER is 42809).
+func starNotAggregate(s *scope, name string, params *paramTypes) error {
+	zero := exprNode{Kind: exprFuncCall, FuncCall: &funcCallExpr{Name: name}}
+	_, _, err := resolve(s, zero, nil, &aggCtx{}, params)
+	if err == nil {
+		return starOnNonAggregate(name)
+	}
+	if isUndefinedFunction(err) {
+		return noZeroArgFunction(name)
+	}
+	return err
+}
+
+// starOnNonAggregate is the 42809 of `f(*)` where f() resolves to a function that is not an
+// aggregate.
+func starOnNonAggregate(name string) error {
+	return newError(WrongObjectType, fmt.Sprintf("%s(*) specified, but %s is not an aggregate function", name, name))
 }
 
 // resolveFuncCallDispatch is resolveFuncCall past its aggregate-only modifier checks and the host

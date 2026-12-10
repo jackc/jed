@@ -5552,11 +5552,13 @@ class Parser {
       namePos = this.pos;
       name = this.expectIdentifier();
     }
-    // A `(` right after the name = a set-returning function call (no `*`/`DISTINCT`). An argument
-    // may be named (`name => value`, grammar.md §17); `argNames` stays undefined when every argument
-    // is positional.
+    // A `(` right after the name = a set-returning function call (no `DISTINCT`; `name(*)` parses,
+    // as PostgreSQL's does, and is the resolver's 42883 or 42809). An argument may be named
+    // (`name => value`, grammar.md §17); `argNames` stays undefined when every argument is
+    // positional.
     let args: Expr[] | null = null;
     let argNames: (string | null)[] | undefined;
+    let star = false;
     if (this.peek().kind === "lparen") {
       if (db !== undefined) {
         throw engineError("syntax_error", "a database-qualified name cannot be a function call");
@@ -5565,7 +5567,11 @@ class Parser {
       args = [];
       const names: (string | null)[] = [];
       let anyNamed = false;
-      for (;;) {
+      if (this.peek().kind === "star" && this.peekKindAt(1) === "rparen") {
+        this.advance();
+        star = true;
+      }
+      while (!star) {
         let argName: string | null = null;
         if (isIdentKind(this.peek().kind) && this.peekKindAt(1) === "fatArrow") {
           argName = this.expectIdentifier();
@@ -5645,6 +5651,7 @@ class Parser {
     const pos: TableRefPos = { name: namePos, alias: aliasPos, list: listPos, depth: this.depth };
     const tref: TableRef = { name, db, alias, args, columnAliases, columnDefs, lateral, pos, loc };
     if (argNames !== undefined) tref.argNames = argNames;
+    if (star) tref.star = true;
     return tref;
   }
 
