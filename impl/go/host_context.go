@@ -292,8 +292,8 @@ func (c *HostContext) RandomFill(buf []byte) error {
 }
 
 // NumArgs is the number of arguments the kernel receives: the function's parameter count, or for a
-// VARIADIC "any" function called with a spread, its fixed parameters plus the spread arguments. It is
-// 0 in a host aggregate's context.
+// VARIADIC "any" function called with a spread, its fixed parameters plus the spread arguments. In a
+// host aggregate's step or final it is the aggregate call's argument count (0 for name(*)).
 func (c *HostContext) NumArgs() int {
 	if c.info == nil {
 		return 0
@@ -305,18 +305,20 @@ func (c *HostContext) NumArgs() int {
 // declared type of a concrete parameter, and for a family, polymorphic or "any" parameter the type
 // the call bound (an enum's labels, a composite's fields, an array's element type, a range's
 // subtype, a host type's name and component) — PostgreSQL's get_fn_expr_argtype. It allocates
-// nothing. It panics when i is out of range, as an index expression does; a host aggregate's context
-// has no argument types.
+// nothing. In a host aggregate's step or final it describes the aggregate call's argument i (a
+// polymorphic aggregate's as the call bound it). It panics when i is out of range, as an index
+// expression does.
 func (c *HostContext) ArgType(i int) TypeInfo {
 	if c.info == nil {
-		panic("jed: HostContext.ArgType: a host aggregate's context has no argument types")
+		panic("jed: HostContext.ArgType: the context has no argument types")
 	}
 	return TypeInfo{d: c.info.args[i]}
 }
 
 // ResultType describes the call's resolved result type: the declared one, or for a generic function
 // the type its result rule decided for the call (PostgreSQL's get_call_result_type). The kernel's
-// result is checked against it. The zero TypeInfo in a host aggregate's context.
+// result is checked against it. In a host aggregate's step or final, the aggregate call's result type
+// (a polymorphic aggregate's as the call bound it).
 func (c *HostContext) ResultType() TypeInfo {
 	if c.info == nil {
 		return TypeInfo{}

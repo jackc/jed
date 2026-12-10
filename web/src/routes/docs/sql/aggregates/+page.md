@@ -1,6 +1,6 @@
 <svelte:head>
 	<title>Aggregates — jed</title>
-	<meta name="description" content="CREATE AGGREGATE defines an aggregate from a transition function, a state type, an optional final function and an initial condition, with PostgreSQL's strict-transition semantics; DROP AGGREGATE removes it." />
+	<meta name="description" content="CREATE AGGREGATE defines an aggregate from a transition function, a state type, an optional final function and an initial condition, with PostgreSQL's transition semantics, aggregates over *, and moving-aggregate functions for sliding window frames; DROP AGGREGATE removes it." />
 </svelte:head>
 
 # Aggregates
@@ -12,11 +12,15 @@ function** turns the last state into the result. The definition is stored in the
 ## CREATE AGGREGATE
 
 ```sql
-CREATE AGGREGATE name ( [argname] type [, …] ) (
+CREATE AGGREGATE name ( { * | [argname] type [, …] } ) (
   SFUNC = transition_function,
   STYPE = state_type
   [, FINALFUNC = final_function]
   [, INITCOND = 'initial_state']
+  [, COMBINEFUNC = combine_function]
+  [, MSFUNC = moving_transition_function, MINVFUNC = inverse_transition_function,
+     MSTYPE = moving_state_type [, MFINALFUNC = moving_final_function]
+     [, MINITCOND = 'moving_initial_state']]
 )
 ```
 
@@ -32,10 +36,13 @@ SELECT g, s1(x), s2(x) FROM t GROUP BY g;
 - `SFUNC` takes the state followed by the arguments and returns the state type (`42883` when there
   is no such function, `42804` when it returns another type). `FINALFUNC` takes the state; its
   result type is the aggregate's.
-- Both functions must be `STRICT` and `IMMUTABLE` (`0A000`). As in PostgreSQL, a row with a `NULL`
-  argument is skipped; without `INITCOND` the first non-null argument becomes the state, so the
-  first argument type must then be the state type (`42P13`); and a group that never gets a state
-  is `NULL`, without calling the final function.
+- Each function's own strictness applies, as in PostgreSQL. With a strict transition function a
+  row with a `NULL` argument is skipped; without `INITCOND` the first non-null argument becomes the
+  state, so the first argument type must then be the state type (`42P13`); and a group that never
+  gets a state is `NULL`, without calling a strict final function. A non-strict transition function
+  is called for every row, starting from a `NULL` state when there is no `INITCOND`. A function with
+  a prepare hook is `0A000`.
+- `name(*)` defines an aggregate over no arguments, called as `count(*)` is (`name()` is `42809`).
 - `INITCOND` is read as a string literal of the state type, so a host type's input syntax works.
   A `timestamptz` without a zone reads as UTC.
 - The argument and state types may be built-in or application (host) types, the database's own
@@ -43,16 +50,38 @@ SELECT g, s1(x), s2(x) FROM t GROUP BY g;
   `INITCOND` must satisfy the domain's constraints (`23514`).
 
 An aggregate works wherever a built-in one does: `GROUP BY`, `HAVING`, `FILTER (WHERE …)`
-and `ORDER BY` inside the call. Each row charges the transition function's cost, and the final
-function's cost is charged once per group. A function's name cannot also name an aggregate
-(`42723`). `CREATE OR REPLACE AGGREGATE`, the old `BASETYPE` syntax, `*` and `VARIADIC` arguments,
-ordered-set aggregates (`ORDER BY` in the argument list), and the moving-aggregate, combine,
+and `ORDER BY` inside the call, and `OVER` as a window aggregate. Each row charges the transition
+function's cost, and the final function's cost is charged once per group. A function's name cannot
+also name an aggregate (`42723`). `CREATE OR REPLACE AGGREGATE`, the old `BASETYPE` syntax,
+`VARIADIC` arguments, ordered-set aggregates (`ORDER BY` in the argument list), and the
 serialization, `SORTOP` and `PARALLEL` options are `0A000`.
+
+### Moving aggregates
+
+`MSFUNC`, `MINVFUNC` and `MSTYPE` give an aggregate a second implementation for window frames whose
+start moves, as in PostgreSQL: rows enter the frame through `MSFUNC` and leave it through the
+inverse `MINVFUNC`, so the frame is not folded again from scratch. `MFINALFUNC` and `MINITCOND`
+are the moving implementation's final function and initial state. A frame starting at `UNBOUNDED
+PRECEDING`, or a call with a volatile function in its arguments or `FILTER`, uses the plain
+implementation instead, as PostgreSQL does. The checks are PostgreSQL's: the moving attributes need
+`MSTYPE`, `MSTYPE` needs `MSFUNC` and `MINVFUNC`, and the forward and inverse functions must agree
+on strictness (`42P13`). An inverse that returns `NULL` makes jed fold the frame again; a moving
+transition that returns `NULL` is `22004`.
+
+```sql
+CREATE FUNCTION sub8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_sub';
+CREATE AGGREGATE msum(i64) (SFUNC = add8, STYPE = i64, MSFUNC = add8, MINVFUNC = sub8, MSTYPE = i64);
+
+SELECT msum(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t;
+```
+
+`COMBINEFUNC` names a function over `(STYPE, STYPE)` returning `STYPE` (`42883`, `42804`). It is
+checked and stored but never called: jed does not combine partial aggregate states.
 
 ## DROP AGGREGATE
 
 ```sql
-DROP AGGREGATE [IF EXISTS] name ( [argname] type [, …] ) [, …] [CASCADE | RESTRICT];
+DROP AGGREGATE [IF EXISTS] name ( { * | [argname] type [, …] } ) [, …] [CASCADE | RESTRICT];
 ```
 
 The argument list is required. A missing aggregate is `42883`, a built-in or preloaded one is the

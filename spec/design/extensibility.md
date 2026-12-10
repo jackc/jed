@@ -729,10 +729,28 @@ Not overloadable:
   operators.
 - **Keyword and structural forms**: `AND` `OR` `NOT`, `IS`, `IN`, `BETWEEN`, `LIKE`/`ILIKE`,
   `AT TIME ZONE`, `::`, `COLLATE`, subscripts, field selection.
-- **Prefix operators**: only binary operators can be registered. Every operator symbol already
-  parses as a prefix operator ([grammar.md §4](grammar.md)) and resolves to `42883`; registering a
-  prefix form (builtin-registration.md §3.4 item 2) can be added later without changing anything
-  here.
+- **Prefix forms of the infix-only symbols** (`+`, `*`, `/`, `<`, …): the grammar parses them only
+  as infix, so a prefix registration under one is `0A000`.
+
+**Prefix operators** ([builtin-registration.md §3.4 item 2](builtin-registration.md); built in the
+Go core 2026-12-09, Rust and TypeScript following). A host binds a prefix symbol to a registered
+one-argument function: Go `NewHostPrefixOperator(symbol, function, operand)`, registered with
+`RegisterOperator` (Rust and TS following). The symbol is `-` or any symbol that lexes as one
+operator token and parses in prefix position (`~`, `!!`, `@-`, …; PostgreSQL's `~inet`); the
+function takes exactly the operand type (`42883`). The facts are a binary operator's where
+PostgreSQL allows them: a commutator is `42P13` ("only binary operators can have commutators", as
+PostgreSQL's `CREATE OPERATOR` says); a negator and a selectivity class need a `boolean` result
+(`42P13`), and the negator is another prefix operator of the same operand type, linked both ways.
+A prefix `-` over a type the built-in negation accepts is `42723`, the last row of the table below.
+Resolution mirrors the binary steps: the built-in prefix operator first (only `-` has one), then
+the host prefix operators of the symbol by the host function rules, then `-` once more over a
+host-typed operand converted through its implicit cast. `EXPLAIN` renders the call `(~ #0)`, a
+built-in prefix operator's spelling. `CREATE OPERATOR` without `LEFTARG` follows the same rules
+(builtin-registration.md D12b). The `layouts` test extension registers, after its kernels, the
+functions `ord_neg(ord64) → ord64` (`22003` for the most negative value), `hex_not(hex8) → hex8`,
+`flag_is(flag) → boolean` and `flag_isnt(flag) → boolean`, then the operators `- ord64`
+(`ord_neg`), `~ hex8` (`hex_not`), `~ flag` (`flag_isnt`) and `!! flag` (`flag_is`, negator `~`,
+selectivity `match`), in that order (corpus `types/host_prefix_operator_jed.test`).
 
 **Resolution: the built-in operators go first.** With both operands resolved:
 
@@ -756,9 +774,11 @@ Not overloadable:
 |---|---|
 | A symbol that does not lex as exactly one operator token (`=>`, `<->-`, a word, a comment start, longer than 63 bytes) | `42601` |
 | A closed comparison or pattern symbol (`=` `<>` `!=` `<` `>` `<=` `>=` `~` `~*` `!~` `!~*` `~~` `~~*` `!~~` `!~~*`) | `0A000` |
-| No registered function of that name with exactly that two-argument signature | `42883` |
+| No registered function of that name with exactly that two-argument signature (one argument for a prefix operator) | `42883` |
 | A second binding of the same `(symbol, left, right)` | `42723` |
 | A built-in operator already accepts `(left, right)` for that symbol | `42723` |
+| A prefix operator under an infix-only symbol | `0A000` |
+| A prefix operator with a commutator; a negator or selectivity on a non-`boolean` result; its own negator | `42P13` |
 
 The last row rejects a registration step 1 would always shadow. It is checked by running the
 built-in resolution over the two declared types, implicit promotions included.
@@ -779,8 +799,8 @@ change.
 
 ### 4.2.3 Host aggregates ([layout-classes.md §7.5](layout-classes.md), step 6b)
 
-A host may register an **aggregate**: PostgreSQL's `CREATE AGGREGATE` with a strict transition
-function, registered in code. It is called wherever a built-in aggregate may be: a plain or grouped
+A host may register an **aggregate**: PostgreSQL's `CREATE AGGREGATE`, registered in code, strict
+unless declared otherwise. It is called wherever a built-in aggregate may be: a plain or grouped
 query, grouping sets, `HAVING`, `FILTER`, `DISTINCT`, an in-aggregate `ORDER BY`, and `OVER` (a
 window aggregate). `WITHIN GROUP` belongs to the ordered-set aggregates: on a host aggregate it is
 `42883`, as on a built-in plain aggregate (PostgreSQL reports a missing overload with the ordering
@@ -790,15 +810,23 @@ column as an extra argument).
 
 | Part | PostgreSQL | Meaning |
 |---|---|---|
-| name and argument types | `name(arg, …)` | one or more argument types, as a host function's |
-| state type | `STYPE` | any type a host function may take or return; the state is a SQL value of it |
+| name and argument types | `name(arg, …)`, `name(*)` | argument types as a host function's (fixed or polymorphic; not a family or `"any"` slot, `22023`); none declares an aggregate called `name(*)` |
+| state type | `STYPE` | any type a host function may take or return, or a polymorphic pseudo-type bound by the arguments (`42P13` when none binds it, PostgreSQL's "cannot determine transition data type"); the state is a SQL value of it |
 | initial state | `INITCOND` | a non-NULL value of the state type, or none (a NULL state) |
-| step | `SFUNC`, strict | `(state, row) → state`; a row's arguments are never NULL |
-| final | `FINALFUNC`, strict | `state → result`; without one the result is the state, and the state type must be the result type (`22023` at registration) |
-| cost | — | charged per row passed to step, as a host function's declared cost (§9) |
+| step | `SFUNC` | `(state, row) → state`; for a strict aggregate a row's arguments are never NULL |
+| final | `FINALFUNC` | `state → result`; without one the result is the state, and the state type must be the result type (`22023` at registration) |
+| strictness | `STRICT` on the functions | `WithStrict(false)` makes the step and final (and the inverse) non-strict; default strict |
+| volatility | `provolatile` of the functions | `WithVolatility(v)`, default immutable: what the step and final may read through their context (§4.2.4) |
+| moving implementation | `MSFUNC`, `MINVFUNC`, `MSTYPE`, `MFINALFUNC`, `MINITCOND` | `WithMoving(mstate, step, inverse)`, `WithMovingInitial(v)`, `WithMovingFinal(f)`: a second implementation with an inverse, for a sliding window frame (below) |
+| keeps its inputs | — | `KeepsInputs()`: the state retains every added row's arguments (array_agg's kind), charged to query memory (memory.md §6.3) |
+| cost | — | charged per row passed to step (and per inverse call), as a host function's declared cost (§9) |
 | order-dependent | — | the result depends on the order rows reach step (float `SUM`'s kind, float.md §7); recorded, so no later engine change may reorder such an aggregate's rows |
 
-**Folding** follows PostgreSQL's strict transition (`nodeAgg.c` `advance_transition_function`):
+**Folding** follows PostgreSQL's transition (`nodeAgg.c` `advance_transition_function`). A
+non-strict aggregate (`WithStrict(false)`) calls the step for every row, NULL arguments included,
+from the initial state or, without one, from a NULL state; its final is called on whatever state
+the group ends in, NULL included; and `DISTINCT` keeps one NULL argument row, as PostgreSQL's
+does. A strict aggregate:
 
 - A row with any NULL argument is skipped: no step, no charge.
 - With no initial state, the group's first passing row's first argument becomes the state,
@@ -822,6 +850,7 @@ column as an extra argument).
 | final | `Fn(&mut HostContext, &Value) -> Result<Value>` | `func(ctx *HostContext, state Value) (Value, error)` | `(ctx: HostContext, state: Value) => Value` |
 | create | `HostAggregate::new(name, args, state, result, step)`, `HostAggregate::lanes(…)` | `NewHostAggregate(…)`, `NewHostLaneAggregate(…)` | `{ name, args, state, result, step \| laneStep, … }` |
 | options | `.initial(v)`, `.final_fn(f)`, `.order_dependent()`, `.cost(c)`, `.component_id(id)` | `.WithInitial(v)`, `.WithFinal(f)`, `.OrderDependent()`, `.WithCost(c)`, `.WithComponentID(id)` | `initial`, `final`, `orderDependent`, `cost`, `componentId` |
+| extras (Go built; Rust, TS following) | (following) | `.WithStrict(bool)`, `.WithVolatility(v)`, `.KeepsInputs()`, `.WithMoving(stateType, step, inverse)`, `.WithMovingInitial(v)`, `.WithMovingFinal(f)` | (following) |
 | register | `EnvironmentBuilder::register_aggregate` | `EnvironmentBuilder.RegisterAggregate` | `registerAggregate` |
 
 A lane step folds `n ≥ 1` rows (lanes as in §4.2.1 *Lane kernels*) into the state in row order and
@@ -832,10 +861,15 @@ the same state ([layout-classes.md §7.5](layout-classes.md)). Which runs the en
 per-core and host-observable only; in step 6b every site passes one row. (A lane step returning
 NULL ends the fold as the row step's NULL does.)
 
-**Registration** errors, at `RegisterAggregate`: an unknown type name `42704`; a negative cost,
-no argument types, or a lane step over a type without a lane form `22023` (as for a host function
-and a lane kernel); the two `22023` rules above; an initial value that is NULL or not of the state
-type `22023` (no initial state is how a NULL one is declared); `42723` for a name and argument
+**Registration** errors, at `RegisterAggregate`: an unknown type name `42704`; a negative cost, an
+unknown volatility, a family or `"any"` argument, a lane step with no arguments or over a type
+without a lane form `22023` (as for a host function and a lane kernel); the two `22023` rules above
+(a strict aggregate with no initial state and no first argument of the state type, which includes
+`name(*)`); a polymorphic state or result no argument binds `42P13`; an initial value that is NULL
+or not of the state type `22023` (no initial state is how a NULL one is declared); for a moving
+implementation, a missing step or inverse, a moving state type that is not the result type without
+a moving final, the strict first-argument rule against the moving state type, or a moving initial
+value NULL or not of it `22023` (an unknown moving state type `42704`); `42723` for a name and argument
 types already a host aggregate's, or a name of another kind (§4.2 *One kind per name*): any built-in
 function's other than a plain aggregate's, or a host function's (and a later host function named as
 a host aggregate is `42723` too); an empty component identity `22023` (§4.2 *The reserved
@@ -851,16 +885,39 @@ argument types; jed restricts the host API, not SQL. A host aggregate may overlo
 (`sum(ord64)`), and the built-in wins an exact signature, as for functions.
 
 **Resolution** is a host function's (§4.2): an exact match, unknown arguments, the coercion pass,
-after the built-in aggregates are tried.
+after the built-in aggregates are tried. A polymorphic aggregate binds its slots per call as a
+polymorphic host function does (§4.2.6), and its state and result types are read from that binding.
+`name(*)` resolves only an aggregate of no arguments, and `name()` naming one is `42809`
+(PostgreSQL's "name(*) must be used to call a parameterless aggregate function"). A call records
+its input collation (§4.2.4 `Collation()`) from its arguments, as a function call does.
 
 **Execution.** A host aggregate is one more accumulator: its packed state (memory.md §6.6) is
 `[state or NULL, started]` — the bool tells a group that has taken no row yet (the next row's value
 is adopted) from one whose step returned NULL (it stays NULL) — measured as a state map's value
 is, so grouped aggregation charges and spills it as it does a built-in's. Like `min`/`max`'s
-running value, the state of a resident (non-spilling) accumulator is not charged. `DISTINCT` needs equatable argument types (`42883`, as for a built-in). As a
-window aggregate it is recomputed from the frame's start whenever the start moves, as `min`/`max`
-are (it has no inverse transition), each folded row charging `window_frame_step` as well as its
-declared cost. A statement with a host aggregate does not take the columnar aggregate lane
+running value, the state of a resident (non-spilling) accumulator is not charged, except that a
+`KeepsInputs()` aggregate charges each added row's arguments (a value's `value_bytes`, a Row of
+several its key bytes, nothing for `name(*)`) until the group is finalized, as `array_agg`'s
+retained inputs are (memory.md §6.3). `DISTINCT` needs equatable argument types (`42883`, as for a built-in). As a
+window aggregate without a moving implementation it is recomputed from the frame's start whenever
+the start moves, as `min`/`max` are, each folded row charging `window_frame_step` as well as its
+declared cost.
+
+**Moving frames** (PostgreSQL's moving-aggregate implementation, `nodeWindowAgg.c`). A window call
+of an aggregate with `WithMoving` folds with the moving implementation — its own state type, step,
+inverse, initial state and final — exactly when PostgreSQL's planner would: the frame's start is
+not `UNBOUNDED PRECEDING` (so it can advance) and no volatile function or subquery appears in the
+arguments or `FILTER`. Otherwise the plain implementation is used. The choice is observable when
+the two finals differ, as in PostgreSQL. As the frame's start advances, each leaving row is removed
+by calling the inverse with the state and its arguments (a strict inverse skips a row with a NULL
+argument, which was never added); the last counted row leaving restarts the state from the moving
+initial state instead of calling the inverse, PostgreSQL's `transValueCount`. An inverse that
+returns NULL cannot remove the row: the state is refolded from the frame's current rows. A moving
+step that returns NULL is `22004` ("moving-aggregate transition function must not return null").
+Results are a recompute's whenever the inverse is exact. **Cost** is the sliding `count`'s
+(window.md §6): one `window_frame_step` per row added or removed, the declared cost per step and
+per inverse call (the one that returned NULL included), and, for a refold, the steps of the frame's
+rows. A statement with a host aggregate does not take the columnar aggregate lane
 (packed-leaf.md §11). The declared cost is charged before each step, with a guard; final charges
 nothing more. `EXPLAIN` renders the call as a built-in aggregate's.
 
@@ -868,16 +925,29 @@ nothing more. `EXPLAIN` renders the call as a built-in aggregate's.
 host aggregate is never a persisted dependency; a view that calls one fails when used if the
 reopening environment lacks it (`42883`), as with a host function (views.md §6.2).
 
+**The `layouts` test extension's aggregate extras** (builtin-registration.md §3.4 item 3), after its
+prefix operators, in this order: the kernel `nn_sum(i64, i64) → i64` (immutable, non-strict: the
+sum with NULL as 0, `22003` past `i64`), then the aggregates `win_sum(i64) → i64` (the strict sum,
+no initial state; moving state `i64`, the step adds and the inverse subtracts, but returns NULL for
+the value 3), `count_rows(*) → i64` (initial 0, step +1; moving state `i64`, initial 0, inverse
+−1), `collect(anycompatible) → anycompatiblearray` (non-strict, `KeepsInputs`, order-dependent:
+PostgreSQL's `array_append` as a transition), `nn_count(i64) → i64` (non-strict, initial 0, step
++1), `coll_of(text) → text` (stable; the state keeps the first argument and the final returns
+`Collation()`), `coll_of_imm(text) → text` (the same, immutable) and `null_moving(i64) → i64` (the
+sum, whose moving step returns NULL for a negative value). Corpus
+`query/host_aggregate_extras_jed.test`, `resource/query_memory_host_aggregate_inputs_jed.test`.
+
 **Deferred:** `merge` (PostgreSQL's `COMBINEFUNC`) until a site combines partial states (a striped
-fold, a parallel plan); a moving-aggregate inverse (`MSFUNC`/`MINVFUNC`); non-strict transition
-functions; polymorphic argument types; multi-row runs at the aggregate-operand sites; host
-aggregates in the columnar aggregate lane; ordered-set and hypothetical-set host aggregates; a
-volatility declaration, so a step or final reads no session input through its context (§4.2.4).
+fold, a parallel plan): jed has none (memory.md §6.6.1), so the host API takes no combine function
+and SQL's `COMBINEFUNC` is checked, persisted and never called; multi-row runs at the
+aggregate-operand sites; host aggregates in the columnar aggregate lane; ordered-set and
+hypothetical-set host aggregates; family and `"any"` argument slots; a prepare hook.
 
 ### 4.2.4 The kernel context, non-strict calls and size-scaled cost ([builtin-registration.md](builtin-registration.md) §3.2 items 1–2, §3.1 item 3, D4; step 2a, built 2026-12-09)
 
 Every host kernel — a function's row, batch and lane kernels (and so a host operator's and a
-registered cast's), a host aggregate's row step, lane step and final — takes a **context** as its
+registered cast's), a host aggregate's row step, lane step, final, moving step, inverse and moving
+final — takes a **context** as its
 first parameter. The context reaches what jed's own kernels read and nothing else: the statement's
 deterministic meter, its scalar-byte allowance, cancellation, and, gated by the declared
 volatility, the session inputs. It offers no catalog access. It is one pointer per call (once per
@@ -931,7 +1001,9 @@ trusting the kernel: an `immutable` function that reads the zone fails, it never
 zone-dependent value. (Folding tries an `immutable` call over constants; the read fails, so the call
 is left unfolded and fails when it runs.) The time-zone dependency class of builtin-registration.md
 §3.3 item 9 would admit an `immutable` registration declaring it; it is unbuilt, so the gate reads
-volatility alone. A host aggregate declares no volatility and reads none of these.
+volatility alone. A host aggregate's step and final read under the aggregate's declared volatility
+(`WithVolatility`, default immutable; §4.2.3); a `CREATE AGGREGATE`'s under the most volatile of its
+functions'. An aggregate call's input collation is its arguments' derivation, as a function call's.
 
 **A failure the kernel ignores.** Every context method that fails returns an error the kernel must
 return (a lane kernel as a `LaneError`'s cause at the row). A kernel that drops it and returns a

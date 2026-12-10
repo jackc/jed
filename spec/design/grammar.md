@@ -4229,9 +4229,10 @@ ignored, as in PostgreSQL. `ALTER FUNCTION … SET SCHEMA` and every other actio
 CREATE OPERATOR symbol ( {FUNCTION | PROCEDURE} = f [, LEFTARG = type] , RIGHTARG = type
     [, COMMUTATOR = symbol] [, NEGATOR = symbol] [, RESTRICT = match | matching | opaque] )
 DROP OPERATOR [IF EXISTS] symbol ( {type | NONE} , type ) [, …] [CASCADE | RESTRICT]
-CREATE AGGREGATE name ( [argname] type [, …] ) ( SFUNC = f , STYPE = type
-    [, FINALFUNC = f] [, INITCOND = 'text'] )
-DROP AGGREGATE [IF EXISTS] name ( [argname] type [, …] ) [, …] [CASCADE | RESTRICT]
+CREATE AGGREGATE name ( { * | [argname] type [, …] } ) ( SFUNC = f , STYPE = type
+    [, FINALFUNC = f] [, INITCOND = 'text'] [, COMBINEFUNC = f]
+    [, MSFUNC = f , MINVFUNC = f , MSTYPE = type [, MFINALFUNC = f] [, MINITCOND = 'text']] )
+DROP AGGREGATE [IF EXISTS] name ( { * | [argname] type [, …] } ) [, …] [CASCADE | RESTRICT]
 CREATE CAST ( source AS target ) WITH FUNCTION f [( type )] [AS ASSIGNMENT | AS IMPLICIT]
 DROP CAST [IF EXISTS] ( source AS target ) [CASCADE | RESTRICT]
 ```
@@ -4242,13 +4243,15 @@ lexer produces (grammar.md §4's generic operators and the placed ones, `<>` inc
 in any order, their names case-insensitive; a repeated attribute takes its last value, as in
 PostgreSQL. `COMMUTATOR` and `NEGATOR` take a bare symbol (PostgreSQL's schema-qualifying
 `OPERATOR(schema.symbol)` form is `42601`: jed has one namespace). An attribute name
-PostgreSQL knows but jed does not build is `0A000` (`JOIN`, `HASHES`, `MERGES`; `COMBINEFUNC`,
-`SERIALFUNC`, `DESERIALFUNC`, `MSFUNC`, `MINVFUNC`, `MSTYPE`, `MSSPACE`, `MFINALFUNC`,
-`MFINALFUNC_EXTRA`, `MFINALFUNC_MODIFY`, `MINITCOND`, `SSPACE`, `FINALFUNC_EXTRA`,
+PostgreSQL knows but jed does not build is `0A000` (`JOIN`, `HASHES`, `MERGES`; `SERIALFUNC`,
+`DESERIALFUNC`, `MSSPACE`, `MFINALFUNC_EXTRA`, `MFINALFUNC_MODIFY`, `SSPACE`, `FINALFUNC_EXTRA`,
 `FINALFUNC_MODIFY`, `SORTOP`, `PARALLEL`, `HYPOTHETICAL`); any other is `42601`. `sfunc1`, `stype1`
-and `initcond1` are accepted as PostgreSQL accepts them. `CREATE OR REPLACE AGGREGATE`, the old
-syntax (`CREATE AGGREGATE name (BASETYPE = …)`), `*` and `VARIADIC` arguments, and `ORDER BY` in the
-argument list (an ordered-set aggregate) are `0A000`. `DROP AGGREGATE` requires its argument list
+and `initcond1` are accepted as PostgreSQL accepts them. `COMBINEFUNC` and the moving-aggregate
+attributes (`MSFUNC`, `MINVFUNC`, `MSTYPE`, `MFINALFUNC`, `MINITCOND`) and the `*` argument list
+are built (builtin-registration.md §3.4 item 3, format v78; corpus
+`ddl/create_aggregate_extras_jed.test`). `CREATE OR REPLACE AGGREGATE`, the old syntax (`CREATE
+AGGREGATE name (BASETYPE = …)`), `VARIADIC` arguments, and `ORDER BY` in the argument list (an
+ordered-set aggregate) are `0A000`. `DROP AGGREGATE` requires its argument list
 (`42601`), and `DROP OPERATOR` its operand list (`42601`, with PostgreSQL's hint to write `NONE` for a
 prefix operator's left operand). `CREATE CAST … WITHOUT FUNCTION` and `WITH INOUT` are `0A000`, as are
 `ALTER OPERATOR`, `ALTER AGGREGATE` and `CREATE OPERATOR CLASS` / `FAMILY`. No word is newly reserved:

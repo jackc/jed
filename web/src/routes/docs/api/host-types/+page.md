@@ -33,7 +33,11 @@ On the same environment builder, a host also registers:
   "any other operator" precedence, like `||`. A symbol that is not one operator token is `42601`;
   the comparisons `=` `<>` `!=` `<` `>` `<=` `>=` and the pattern operators `~` `~*` `!~` `!~*`
   `~~` `~~*` `!~~` `!~~*` are not registrable (`0A000`) — they compare bodies, or keys for a type
-  with a custom key (below).
+  with a custom key (below). In Go (Rust and TypeScript following), `NewHostPrefixOperator(symbol,
+  function, operand)` registers a **prefix** operator such as PostgreSQL's `~inet`: the symbol is
+  `-` or any operator that can stand before its operand (`~`, `!!`, `@-`; not `+` or `*`, `0A000`), it
+  may declare a negator and a selectivity class when it returns `boolean`, and it may not declare a
+  commutator (`42P13`).
 
   An operator may also declare PostgreSQL's operator facts. In Go it is built with
   `NewHostOperator(symbol, function, left, right)` and passed to `RegisterOperator`; Rust builds a

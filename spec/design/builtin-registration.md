@@ -4,7 +4,9 @@
 > the rest not built; D12 (kernels in the environment, definitions in SQL) was decided 2026-12-09
 > and adds steps D12a and D12b after 3c; D12a (the kernel registry, `CREATE` / `DROP` / `ALTER
 > FUNCTION … LANGUAGE internal`, format v76) and D12b (`CREATE` / `DROP OPERATOR`, `AGGREGATE` and
-> `CAST`, format v77) are built (2026-12-09).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> `CAST`, format v77) are built (2026-12-09); step 4's §3.4 items 2 and 3 (prefix operators;
+> aggregate extras, format v78) are built in the Go core (2026-12-09), Rust and TypeScript
+> following.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -454,10 +456,46 @@ so.
    CLAUDE.md §9), declared output columns and their naming source, `empty_on_null`, the
    column-definition-list contract, a per-row cost and a cardinality estimate. L.
 2. **Prefix operators** (unary `-`, PostgreSQL's `~inet`). With item 8 a prefix operator may be any
-   symbol. S–M.
+   symbol. S–M. *Built (step 4, Go; [extensibility.md §4.2.2](extensibility.md)):*
+   `NewHostPrefixOperator(symbol, function, operand)` registers through `RegisterOperator` under
+   `-` or any symbol that lexes as an operator and parses in prefix position (`0A000` for `+`, `*`,
+   `<` and the other infix-only symbols); the function takes exactly the operand (`42883`). The
+   facts are a binary operator's where PostgreSQL allows them: no commutator (`42P13`, PostgreSQL's
+   "only binary operators can have commutators"); a negator and a selectivity class only on a
+   `boolean` result, the negator another prefix operator over the same operand. A prefix `-` the
+   built-in negation accepts is `42723`, as a binary operator a built-in accepts is. Resolution is
+   D12b's prefix resolver: the built-in negation first, then the registry's prefix operators of
+   the symbol by the host function rules, then the implicit-cast fallback. `CREATE OPERATOR`'s
+   prefix form follows the same rules (a `RESTRICT` on a boolean prefix operator is accepted, as
+   PostgreSQL 18 does). Corpus `types/host_prefix_operator_jed.test` (capability
+   `host.prefix_operators`) and `ddl/create_operator_jed.test`.
 3. **Aggregate extras**: non-strict transition, the `count(*)` form, polymorphic arguments and
    results, collation-aware comparison, an inverse transition for sliding frames, a merge step, and
-   a declared "keeps its inputs" for query-memory charging. M.
+   a declared "keeps its inputs" for query-memory charging. M. *Built (step 4, Go, format v78;
+   [extensibility.md §4.2.3](extensibility.md)):* `WithStrict(false)` (PostgreSQL's non-strict
+   fold: the step sees `NULL` arguments and a `NULL` state, the final a `NULL` state, `DISTINCT`
+   keeps one `NULL`); an aggregate of no argument types is called `name(*)` (`name()` is `42809`,
+   PostgreSQL's); polymorphic argument, state and result types with PostgreSQL's `STYPE` rules
+   (`42P13` "cannot determine transition / result data type"), the state and result bound per
+   call; `WithVolatility` (default immutable) gates the call context's session reads, so a stable
+   aggregate reads the call's input collation (D4) and an immutable one is `38004`;
+   `KeepsInputs()` charges each added row's arguments to query memory (memory.md §6.3); and
+   `WithMoving` / `WithMovingInitial` / `WithMovingFinal`, PostgreSQL's moving-aggregate
+   implementation, used by a window frame whose start can advance (not `UNBOUNDED PRECEDING`)
+   when no volatile function or subquery is in the arguments or `FILTER`, as PostgreSQL chooses:
+   a leaving row is removed with the inverse, a `NULL` from the inverse refolds the frame, the
+   state restarts when its last counted row leaves, and a moving step returning `NULL` is `22004`.
+   Results are a recompute's; the cost is the sliding `count`'s (window.md §6): one
+   `window_frame_step` per row folded or removed, plus the declared cost per step and inverse
+   call. The merge step is not built: jed has no partial aggregation (memory.md §6.6.1), so
+   `RegisterAggregate` takes none and SQL's `COMBINEFUNC` is checked (a function over `(STYPE,
+   STYPE)` returning `STYPE`) and persisted, never called. `CREATE AGGREGATE` gains `name(*)`,
+   non-strict and stable or volatile functions (a prepare hook stays `0A000`), and `MSFUNC`,
+   `MINVFUNC`, `MSTYPE`, `MFINALFUNC`, `MINITCOND` with PostgreSQL's checks; "keeps its inputs" has
+   no SQL spelling yet (a SQL aggregate charges no inputs), and a SQL aggregate's argument types
+   stay concrete (D12a's functions have no polymorphic signature to name). Corpus
+   `query/host_aggregate_extras_jed.test` (capability `host.aggregate_extras`) and
+   `ddl/create_aggregate_extras_jed.test` (`ddl.create_aggregate_extras`).
 4. **Ordered-set and hypothetical-set aggregates** (`WITHIN GROUP`, direct arguments). L.
 5. **Window functions**: a partition, peer-group and frame accessor, the `frame_sensitive` and
    `requires_order` flags. L.
@@ -471,7 +509,7 @@ so.
    `overloadable_operators`. The lexer, grammar.ebnf's operator layer and all three parsers changed
    ([grammar.md §4](grammar.md)); registration validates a symbol by the same lexing rule
    ([extensibility.md §4.2.2](extensibility.md)). Every operator symbol also parses as a prefix
-   operator, `42883` until item 2 lets one be registered.
+   operator, which item 2 lets a host register.
 
 ### 3.5 Casts
 
@@ -1006,21 +1044,25 @@ weakens the first and third.
        earlier operator's stored definition. A partner already linked to another operator is
        `42P13`. `DROP OPERATOR` clears its partners' links, as PostgreSQL's does.
      - **`CREATE AGGREGATE`.** `SFUNC` names a function over `(STYPE, args…)` (`42883`) returning
-       `STYPE` (`42804`); `FINALFUNC` one over `(STYPE)`, whose result is the aggregate's. Both must
-       be strict and immutable with no prepare hook (`0A000`), the fold a host aggregate has
-       (extensibility.md §4.2.3); an engine kernel's function is allowed, evaluated as its built-in
-       node is. The semantics are PostgreSQL's strict transition: a `NULL` argument row is skipped;
-       without `INITCOND` the first non-null argument becomes the state, so the first argument type
-       must be `STYPE` (`42P13`, PostgreSQL's rule); a group with no state is `NULL` and the final
-       function is not called on it. `INITCOND` is read as a string literal of `STYPE` (a host
+       `STYPE` (`42804`); `FINALFUNC` one over `(STYPE)`, whose result is the aggregate's. A
+       function with a prepare hook is `0A000`; an engine kernel's function is allowed, evaluated as
+       its built-in node is. *As built in step 4 (§3.4 item 3, format v78):* each function's own
+       strictness and volatility apply (a non-strict transition sees `NULL` arguments and a `NULL`
+       state, PostgreSQL's fold), `name(*)` declares an aggregate over no arguments, the
+       moving-aggregate attributes and `COMBINEFUNC` are accepted, and the rest of this paragraph
+       describes the strict case. The semantics are PostgreSQL's strict transition: a `NULL`
+       argument row is skipped; without `INITCOND` the first non-null argument becomes the state,
+       so the first argument type must be `STYPE` (`42P13`, PostgreSQL's rule); a group with no
+       state is `NULL` and the final function is not called on it. `INITCOND` is read as a string literal of `STYPE` (a host
        type's input), at `CREATE` time and when the definition is bound; a zone-less `timestamptz`
        reads as UTC, where PostgreSQL reads it in the session's zone. **Cost**: each step charges
        the transition function's declared cost as a host aggregate's step charges its own (an
        engine kernel's node charges what it charges), and a final function's call charges its
        declared cost once per group. One kind per name (D10): a function's name is `42723`, and a
        built-in aggregate's name may take new argument types, as `RegisterAggregate`'s may. `OR
-       REPLACE`, the old `BASETYPE` syntax, `*`, `VARIADIC`, ordered-set (`ORDER BY` in the argument
-       list), the moving-aggregate, combine, serial, `SORTOP` and `PARALLEL` options are `0A000`.
+       REPLACE`, the old `BASETYPE` syntax, `VARIADIC`, ordered-set (`ORDER BY` in the argument
+       list), serial, `SORTOP` and `PARALLEL` options are `0A000` (`*`, the moving-aggregate options
+       and `COMBINEFUNC` are built in step 4, §3.4 item 3).
      - **`CREATE CAST … WITH FUNCTION f[(type)]`** in the three contexts (default explicit, `AS
        ASSIGNMENT`, `AS IMPLICIT`). The function takes the source exactly (a domain source: its
        base) and returns the target (`42P17`, also for a cast of a type to itself); a bare name with
@@ -1178,6 +1220,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    depends on no other step and landed first (**built**, all three cores): it changes which SQL
    lexes, with its corpus entries oracle-checked (`expr/operator_lexing.test`) and a host operator
    under a new symbol in the `layouts` test extension (`types/host_generic_operator_jed.test`).
+   Items 2 (prefix operators) and 3 (aggregate extras, format v78) are **built in the Go core**
+   (2026-12-09), Rust and TypeScript following; their `layouts` additions are listed in
+   extensibility.md §4.2.2 and §4.2.3.
 5. **Casts and types** (§3.5, with item 5's cast ownership; §3.6 items 1–3 and 5): the role list
    in `scalars.toml` (D6); preloaded types and casts through `RegisterType` and `RegisterCast` naming engine kernels, role
    types first; one registry seeded by `registerBuiltins`; the non-role `scalarType` members

@@ -158,8 +158,8 @@ the same call costs the same every time.
 The session inputs are **gated by volatility**: an `immutable` function that reads the time zone,
 the collation or the clock, or a non-`volatile` one that draws random bytes, fails with `38004`
 (`reading_sql_data_not_permitted`) when it reads. That keeps index keys and constant folding,
-which trust an `immutable` declaration, correct. Aggregates declare no volatility, so their steps
-may charge, reserve and check cancellation but read no session input.
+which trust an `immutable` declaration, correct. An aggregate is `immutable` unless it declares
+otherwise (Go `WithVolatility`), and its step and final read under that declaration.
 
 The context is reused from call to call and costs no allocation; do not keep it after the call
 returns. When jed computes a batch ahead of the rows it emits (below), a kernel that charges,
@@ -178,8 +178,8 @@ in Go), and a batch kernel finds it in the column; every row is sent. A lane ker
 type's zero in the lane and a NULL mask beside it (Go `Lane.Nulls`, Rust `ctx.lane_nulls(j)`,
 TypeScript the kernel's fourth parameter `nulls[j]`: absent when no row is NULL, else set at each
 NULL row). A lane kernel cannot return NULL: register a row or batch kernel for a
-function that must. A registered cast stays strict whatever its function declares, and an
-aggregate's step is always strict. jed never treats a non-strict call as NULL for a NULL argument,
+function that must. A registered cast stays strict whatever its function declares; an aggregate is
+strict unless it declares otherwise (below). jed never treats a non-strict call as NULL for a NULL argument,
 so `WHERE f(x) = 0` keeps the rows of an outer join's missing side when `f(NULL)` is `0`.
 
 ## Batch kernels
@@ -260,7 +260,7 @@ type**, a result type, and a **step** function `(state, row) → state`. Two par
 of its declared type. jed folds each group's rows into it, which is how it can store, measure and
 spill a group's state like a built-in aggregate's.
 
-The step is **strict**, with PostgreSQL's rules:
+By default the step is **strict**, with PostgreSQL's rules:
 
 - A row with a NULL argument is skipped: the step is not called and nothing is charged.
 - With no initial state, the group's first row becomes the state without a step. The first
@@ -290,6 +290,30 @@ is (`22000`, `22003`). Like built-in aggregates, a host aggregate cannot appear 
 stored dependency.
 
 <CodeTabs topic="host-aggregates" />
+
+### More aggregate options
+
+The Go core also offers PostgreSQL's other aggregate options (Rust and TypeScript are following):
+
+- **Non-strict** (`WithStrict(false)`): the step is called for every row, NULL arguments included,
+  starting from the initial state or, without one, from a NULL state; the final function sees the
+  state the group ends in, NULL included; and `DISTINCT` keeps one NULL.
+- **No arguments**: an aggregate declared with no argument types is called `name(*)`, as `count(*)`
+  is; `name()` is `42809`.
+- **Polymorphic** argument, state and result types (`anyelement`, `anycompatible`,
+  `anycompatiblearray`, …), bound per call as a polymorphic function's are. A state or result type no
+  argument binds is `42P13`.
+- **Volatility** (`WithVolatility`): a `stable` aggregate's step and final can read the call's input
+  collation, the session time zone and the transaction clock through their context.
+- **Keeps its inputs** (`KeepsInputs()`): an aggregate whose state holds every row it is given, as
+  `array_agg`'s does, is charged for them against the query memory limit.
+- **A moving implementation** (`WithMoving(stateType, step, inverse)`, with `WithMovingInitial` and
+  `WithMovingFinal`): over a window frame whose start moves (`ROWS BETWEEN 2 PRECEDING AND CURRENT
+  ROW`), jed removes each row leaving the frame with the inverse instead of folding the frame again,
+  as PostgreSQL's `MSFUNC`/`MINVFUNC` do. The results are the same; the work is less. An inverse that
+  returns NULL makes jed fold the frame again, and a moving step that returns NULL is `22004`.
+
+<CodeTabs topic="host-aggregate-extras" />
 
 <span id="engine-kernels"></span>
 

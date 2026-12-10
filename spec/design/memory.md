@@ -460,7 +460,8 @@ it is folded:
 | `mode`, `percentile_disc`, `percentile_cont` (non-NULL inputs) | `value_bytes(argument)` |
 | `rank`, `dense_rank`, `percent_rank`, `cume_dist` (hypothetical-set) | `row_bytes(WITHIN GROUP key tuple)` |
 | any aggregate with an in-aggregate `ORDER BY` ([aggregates.md](aggregates.md) §22) | `row_bytes([sort key…, argument])` per passing row (a collated `text` or `text[]` key as its sort-key `bytea`, §6.8), then — at finalize, folding in key order — the plan's own per-input charge above |
-| any `DISTINCT` aggregate's value set | `entry_bytes([argument])` per newly seen value (non-NULL, except for the JSON array aggregates and `array_agg`, which keep one NULL) |
+| any `DISTINCT` aggregate's value set | `entry_bytes([argument])` per newly seen value (non-NULL, except for the JSON array aggregates, `array_agg` and a non-strict host or SQL aggregate, which keep one NULL) |
+| a host aggregate declared `KeepsInputs()` ([extensibility.md §4.2.3](extensibility.md)) | per row the step adds: `value_bytes(argument)` for one argument, `key_bytes` of the argument Row for several, nothing for `name(*)` |
 
 A grouped accumulator's charge belongs to its group and is released with it
 (§6.2). A **window** aggregate's accumulator is released when the accumulator is

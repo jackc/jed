@@ -586,7 +586,9 @@ precedent):
   a no-`EXCLUDE` aggregate carries one accumulator across the sorted partition, charging one step
   per row **entering** the frame on the right (`fold`) plus, for the invertible `count`/`count(*)`,
   one per row **leaving** on the left (`unfold`) — so an expanding frame is O(n) (each row folded
-  once) and a moving `count` is O(n) (each row folded + un-folded once). A moving
+  once) and a moving `count` is O(n) (each row folded + un-folded once). A host or SQL aggregate
+  with a moving implementation (extensibility.md §4.2.3 *Moving frames*) slides as `count` does,
+  un-folding with its inverse, plus a refold of the frame when the inverse returns NULL. A moving
   `sum`/`avg`/`min`/`max`/float (re-fold from scratch when `lo` advances) and any frame with
   `EXCLUDE` keep the naive per-row re-fold (O(partition²) worst case). The optimization only
   **lowers** this count — and the operand's `operator_eval`, since each folded row's operand is

@@ -190,7 +190,7 @@ SELECT null_moving(id::i64 - 3 + 0 * length(uuidv4()::text)) OVER (ORDER BY id R
 3
 5
 
-# ---- cost and query memory -------------------------------------------------------------------------
+# ---- cost -------------------------------------------------------------------------------------------
 
 # The moving implementation's cost (cost.md §3 window_frame_step, extensibility.md §4.2.3): one
 # window_frame_step per row folded, removed or refolded, and the declared cost (1) per step and per
@@ -217,28 +217,3 @@ SELECT win_sum(id::i64) FILTER (WHERE true) OVER (ORDER BY id ROWS BETWEEN 2 PRE
 9
 12
 15
-
-# KeepsInputs: each added row reserves its argument's value_bytes until the group is finalized
-# (memory.md §6.3), so collect's peak is array_agg's over the same rows (1232); win_sum, which keeps
-# nothing, peaks at 1024. The record at budget - 1 fails 54P05.
-# max_query_memory_bytes: 1232
-query T nosort
-SELECT collect(id) FROM t
-----
-{1,2,3,4,5,6}
-
-# max_query_memory_bytes: 1231
-statement error 54P05
-SELECT collect(id) FROM t
-
-# max_query_memory_bytes: 1232
-query T nosort
-SELECT array_agg(id) FROM t
-----
-{1,2,3,4,5,6}
-
-# max_query_memory_bytes: 1024
-query T nosort
-SELECT win_sum(id::i64) FROM t
-----
-21

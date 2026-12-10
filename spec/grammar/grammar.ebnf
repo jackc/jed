@@ -509,9 +509,10 @@ alter_function  ::= "ALTER" "FUNCTION" func_ref "RENAME" "TO" identifier
 /* CREATE / DROP OPERATOR, AGGREGATE and CAST (../design/builtin-registration.md D12b,
  * ../design/grammar.md §63). operator_symbol is any operator token (§4's generic operators and the
  * placed ones). An attribute name PostgreSQL knows but jed does not build (JOIN, HASHES, MERGES,
- * COMBINEFUNC, MSFUNC, SORTOP, PARALLEL, …) is 0A000; any other unknown name is 42601. CREATE OR
- * REPLACE AGGREGATE, BASETYPE, * and VARIADIC arguments, ORDER BY in the argument list, WITHOUT
- * FUNCTION, WITH INOUT, ALTER OPERATOR / AGGREGATE and CREATE OPERATOR CLASS / FAMILY are 0A000. */
+ * SERIALFUNC, SORTOP, PARALLEL, …) is 0A000; any other unknown name is 42601. CREATE OR REPLACE
+ * AGGREGATE, BASETYPE, VARIADIC arguments, ORDER BY in the argument list, WITHOUT FUNCTION, WITH
+ * INOUT, ALTER OPERATOR / AGGREGATE and CREATE OPERATOR CLASS / FAMILY are 0A000. An aggregate's
+ * argument list "(*)" declares or names an aggregate over no arguments. */
 create_operator  ::= "CREATE" "OPERATOR" operator_symbol "(" def_attribute ("," def_attribute)* ")"
 def_attribute    ::= identifier ("=" def_value)?
 def_value        ::= type_name ("[" "]")? | operator_symbol
@@ -519,9 +520,9 @@ def_value        ::= type_name ("[" "]")? | operator_symbol
 operator_ref     ::= operator_symbol "(" (type_name ("[" "]")? | "NONE") "," type_name ("[" "]")? ")"
 drop_operator    ::= "DROP" "OPERATOR" ("IF" "EXISTS")? operator_ref ("," operator_ref)*
                      ("CASCADE" | "RESTRICT")?
-create_aggregate ::= "CREATE" "AGGREGATE" identifier "(" func_param_type ("," func_param_type)* ")"
+create_aggregate ::= "CREATE" "AGGREGATE" identifier "(" ("*" | func_param_type ("," func_param_type)*) ")"
                      "(" def_attribute ("," def_attribute)* ")"
-aggregate_ref    ::= identifier "(" func_param_type ("," func_param_type)* ")"
+aggregate_ref    ::= identifier "(" ("*" | func_param_type ("," func_param_type)*) ")"
 drop_aggregate   ::= "DROP" "AGGREGATE" ("IF" "EXISTS")? aggregate_ref ("," aggregate_ref)*
                      ("CASCADE" | "RESTRICT")?
 create_cast      ::= "CREATE" "CAST" "(" type_name ("[" "]")? "AS" type_name ("[" "]")? ")"
