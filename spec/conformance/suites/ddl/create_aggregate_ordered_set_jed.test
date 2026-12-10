@@ -1,0 +1,272 @@
+# Ordered-set CREATE AGGREGATE (spec/design/builtin-registration.md §3.4 item 4; grammar.md §63):
+# name([direct, …] ORDER BY aggregated, …), its transition function over (stype, aggregated…) fed the
+# group's rows in the WITHIN GROUP order, its final function over (stype, direct…) — with
+# FINALFUNC_EXTRA (stype, every argument…), the extra ones NULL — and HYPOTHETICAL, checked at CREATE.
+# Calls resolve by PostgreSQL's ordered-set rules; DROP AGGREGATE takes each spelling of the
+# signature; jed_aggregates and jed_definitions spell it as PostgreSQL does. Disk mode reopens before
+# every record (format v81). jed-only: the functions are jed's kernels; the blocks marked
+# "oracle-checkable" give PostgreSQL 18's rows for the same definitions with add8 and neg8 as LANGUAGE
+# internal STRICT 'int8pl' and 'int8um' over int8, nn_sum as LANGUAGE sql 'select coalesce($1, 0) +
+# coalesce($2, 0)' and sum_mark3 as LANGUAGE sql 'select $1 + $2 + coalesce($3, 1000)' (checked by
+# hand against the jed_oracle cluster, 2026-12-09: each block's rows and each error's SQLSTATE match).
+# requires: ddl.create_aggregate, ddl.create_aggregate_extras, ddl.create_aggregate_ordered_set, ddl.create_function, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.group_by, query.aggregates, query.aggregate_filter, query.ordered_set_aggregate, query.window, host.typed_kernels, types.i32, types.i64, types.text
+# load-extension: layouts
+
+statement ok
+CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement ok
+CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'
+
+statement ok
+CREATE FUNCTION nn_sum(i64, i64) RETURNS i64 LANGUAGE internal AS 'jed.example/layouts.nn_sum'
+
+statement ok
+CREATE FUNCTION sum_mark3(i64, i64, i64) RETURNS i64 LANGUAGE internal AS 'jed.example/layouts.sum_mark3'
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, g i32, x i64)
+
+statement ok
+INSERT INTO t VALUES (1, 1, 3), (2, 1, 1), (3, 1, NULL), (4, 2, 5), (5, 2, 4), (6, 3, NULL)
+
+# ---- direct and aggregated arguments -------------------------------------------------------------------
+
+# The transition sums the aggregated values; the final adds the direct argument to the state.
+statement ok
+CREATE AGGREGATE osa_sum(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, INITCOND = '0')
+
+# oracle-checkable.
+# types: i32, i64
+query II nosort
+SELECT g, osa_sum(100) WITHIN GROUP (ORDER BY x DESC) FROM t GROUP BY g ORDER BY g
+----
+1
+104
+2
+109
+3
+100
+
+# The direct argument once per group, over a grouped column; FILTER before the fold.
+# oracle-checkable.
+# types: i32, i64
+query II nosort
+SELECT g, osa_sum(g * 10) WITHIN GROUP (ORDER BY x) FILTER (WHERE id > 1) FROM t GROUP BY g ORDER BY g
+----
+1
+11
+2
+29
+3
+30
+
+# Over no rows the final sees the initial state; a NULL direct argument skips the strict final; a key
+# of another integer type converts to the aggregated argument's.
+# oracle-checkable.
+# types: i64, i64, i64
+query III nosort
+SELECT (SELECT osa_sum(100) WITHIN GROUP (ORDER BY x) FROM t WHERE false), (SELECT osa_sum(NULL) WITHIN GROUP (ORDER BY x) FROM t), (SELECT osa_sum(7) WITHIN GROUP (ORDER BY g) FROM t)
+----
+100
+NULL
+17
+
+# No direct argument: called name() or name(*) with WITHIN GROUP; a strict transition without an
+# initial condition adopts the first aggregated value.
+statement ok
+CREATE AGGREGATE osa_first(ORDER BY i64) (SFUNC = add8, STYPE = i64)
+
+# oracle-checkable.
+# types: i32, i64
+query II nosort
+SELECT g, osa_first() WITHIN GROUP (ORDER BY x) FROM t GROUP BY g ORDER BY g
+----
+1
+4
+2
+9
+3
+NULL
+
+# oracle-checkable.
+# types: i64
+query I nosort
+SELECT osa_first(*) WITHIN GROUP (ORDER BY x) FROM t
+----
+13
+
+# ---- FINALFUNC_EXTRA -----------------------------------------------------------------------------------
+
+# The final also takes the aggregated argument, as NULL (so sum_mark3 adds 1000).
+statement ok
+CREATE AGGREGATE osa_x(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = sum_mark3, FINALFUNC_EXTRA, INITCOND = '0')
+
+# oracle-checkable.
+# types: i32, i64
+query II nosort
+SELECT g, osa_x(1) WITHIN GROUP (ORDER BY x) FROM t GROUP BY g ORDER BY g
+----
+1
+1005
+2
+1010
+3
+1001
+
+# On a plain aggregate the final takes every argument as NULL after the state; a non-strict final sees
+# a NULL state over no rows.
+statement ok
+CREATE AGGREGATE plainx(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = nn_sum, FINALFUNC_EXTRA)
+
+# oracle-checkable.
+# types: i32, i64
+query II nosort
+SELECT g, plainx(x) FROM t GROUP BY g ORDER BY g
+----
+1
+4
+2
+9
+3
+0
+
+# oracle-checkable.
+# types: i64
+query I nosort
+SELECT plainx(x) FROM t WHERE false
+----
+0
+
+# The extra arguments are NULLs, which a strict final would never see (42P13).
+statement error 42P13
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, FINALFUNC_EXTRA)
+
+# The final is looked up over (stype, direct…).
+statement error 42883
+CREATE AGGREGATE bad(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8)
+
+# ---- HYPOTHETICAL --------------------------------------------------------------------------------------
+
+# HYPOTHETICAL declares the hypothetical row; it changes no run-time behavior.
+statement ok
+CREATE AGGREGATE hyp(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, INITCOND = '0', HYPOTHETICAL)
+
+# oracle-checkable.
+# types: i64
+query I nosort
+SELECT hyp(1000) WITHIN GROUP (ORDER BY x) FROM t
+----
+13
+
+statement error 42P13
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, HYPOTHETICAL)
+
+statement error 42P13
+CREATE AGGREGATE bad(text ORDER BY i64) (SFUNC = add8, STYPE = i64, INITCOND = '0', HYPOTHETICAL)
+
+statement error 42P13
+CREATE AGGREGATE bad(ORDER BY i64) (SFUNC = add8, STYPE = i64, HYPOTHETICAL)
+
+# ---- CREATE checks -------------------------------------------------------------------------------------
+
+# A strict transition without an initial condition needs the first argument — a direct one here — of
+# the state type (PostgreSQL's 42P13).
+statement error 42P13
+CREATE AGGREGATE bad(text ORDER BY i64) (SFUNC = add8, STYPE = i64)
+
+# The transition is looked up over (stype, aggregated…).
+statement error 42883
+CREATE AGGREGATE bad(i64 ORDER BY i64) (SFUNC = neg8, STYPE = i64)
+
+# The same identity as an existing aggregate.
+statement error 42723
+CREATE AGGREGATE osa_sum(i64, i64) (SFUNC = sum_mark3, STYPE = i64)
+
+# One kind per name (D10, jed): a plain aggregate of an ordered-set aggregate's name, or the reverse
+# (PostgreSQL lets them overload a name).
+statement error 42723
+CREATE AGGREGATE osa_sum(i64) (SFUNC = add8, STYPE = i64)
+
+statement error 42723
+CREATE AGGREGATE plainx(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64)
+
+# An ordered-set aggregate's moving implementation (PostgreSQL records one, never used) and
+# FINALFUNC_MODIFY are 0A000.
+statement error 0A000
+CREATE AGGREGATE bad(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, MSFUNC = add8, MINVFUNC = add8, MSTYPE = i64)
+
+statement error 0A000
+CREATE AGGREGATE bad(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC_MODIFY = READ_ONLY)
+
+# ---- calls ---------------------------------------------------------------------------------------------
+
+# oracle-checkable.
+statement error 42809
+SELECT osa_sum(100, x) FROM t
+
+# oracle-checkable.
+statement error 0A000
+SELECT osa_sum(100) WITHIN GROUP (ORDER BY x) OVER () FROM t
+
+# oracle-checkable.
+statement error 42809
+SELECT plainx() WITHIN GROUP (ORDER BY x) FROM t
+
+# oracle-checkable.
+statement error 42883
+SELECT plainx(x) WITHIN GROUP (ORDER BY x) FROM t
+
+# oracle-checkable.
+statement error 42883
+SELECT osa_sum() WITHIN GROUP (ORDER BY 100, x) FROM t
+
+# oracle-checkable.
+statement error 42803
+SELECT osa_sum(x) WITHIN GROUP (ORDER BY x) FROM t GROUP BY g
+
+# oracle-checkable.
+statement error 42601
+SELECT osa_sum(DISTINCT 1) WITHIN GROUP (ORDER BY x) FROM t
+
+# ---- introspection and DROP ----------------------------------------------------------------------------
+
+# types: text, text, text
+query TTT nosort
+SELECT name, arguments, definition FROM jed_aggregates ORDER BY name
+----
+hyp
+i64 ORDER BY i64
+CREATE AGGREGATE hyp(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, INITCOND = '0', HYPOTHETICAL)
+osa_first
+ORDER BY i64
+CREATE AGGREGATE osa_first(ORDER BY i64) (SFUNC = add8, STYPE = i64)
+osa_sum
+i64 ORDER BY i64
+CREATE AGGREGATE osa_sum(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, INITCOND = '0')
+osa_x
+i64 ORDER BY i64
+CREATE AGGREGATE osa_x(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = sum_mark3, FINALFUNC_EXTRA, INITCOND = '0')
+plainx
+i64
+CREATE AGGREGATE plainx(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = nn_sum, FINALFUNC_EXTRA)
+
+# DROP AGGREGATE names the signature with ORDER BY where it was declared, before the first argument,
+# or not at all (the identity is every argument).
+statement ok
+DROP AGGREGATE osa_first(ORDER BY i64)
+
+statement ok
+DROP AGGREGATE hyp(i64, i64)
+
+statement ok
+DROP AGGREGATE osa_x(ORDER BY i64, i64)
+
+statement ok
+DROP AGGREGATE osa_sum(i64 ORDER BY i64)
+
+# types: text
+query T nosort
+SELECT name FROM jed_aggregates ORDER BY name
+----
+plainx

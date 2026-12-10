@@ -118,7 +118,7 @@ SELECT pct_disc(1.5) WITHIN GROUP (ORDER BY x) FROM t
 
 # A direct argument may not use an ungrouped column, nor contain an aggregate (42803).
 statement error 42803
-SELECT pct_disc(x / 10.0) WITHIN GROUP (ORDER BY x) FROM t GROUP BY g
+SELECT pct_disc(x::f64 / 10) WITHIN GROUP (ORDER BY x) FROM t GROUP BY g
 
 statement error 42803
 SELECT pct_disc(count(*) / 10.0) WITHIN GROUP (ORDER BY x) FROM t

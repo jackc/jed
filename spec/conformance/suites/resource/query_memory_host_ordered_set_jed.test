@@ -1,0 +1,42 @@
+# A host ordered-set aggregate's query memory (extensibility.md §4.2.11, memory.md §6.3): its WITHIN
+# GROUP sort buffers each group's rows as an in-aggregate ORDER BY does — the keys and the aggregated
+# arguments of every row until the group is finalized. sorted_first, which keeps nothing, peaks at
+# that buffer (1376); array_agg(x ORDER BY x) also keeps its six inputs (1568); pct_disc, KeepsInputs,
+# also reserves each row its strict step adds, the four non-NULL ones (1504). Each budget is the exact
+# peak; the record below it at budget - 1 fails 54P05.
+# A jed-specific resource contract over the layouts extension, not oracle-checked.
+# skip: disk — blocking operators take the bounded-spill lane on file-backed databases
+# requires: host.types, host.aggregates, host.aggregate_extras, host.ordered_set_aggregates, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.aggregates, query.aggregate_order_by, func.array_agg, types.i32, types.i64, types.f64, types.text, types.array, resource.query_memory
+# load-extension: layouts
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, g i32, x i64)
+
+statement ok
+INSERT INTO t VALUES (1, 1, 3), (2, 1, 1), (3, 1, NULL), (4, 2, 5), (5, 2, 4), (6, 3, NULL)
+
+# max_query_memory_bytes: 1376
+query I nosort
+SELECT sorted_first() WITHIN GROUP (ORDER BY x) FROM t
+----
+1
+
+# max_query_memory_bytes: 1375
+statement error 54P05
+SELECT sorted_first() WITHIN GROUP (ORDER BY x) FROM t
+
+# max_query_memory_bytes: 1568
+query T nosort
+SELECT array_agg(x ORDER BY x) FROM t
+----
+{1,3,4,5,NULL,NULL}
+
+# max_query_memory_bytes: 1504
+query I nosort
+SELECT pct_disc(0.5) WITHIN GROUP (ORDER BY x) FROM t
+----
+3
+
+# max_query_memory_bytes: 1503
+statement error 54P05
+SELECT pct_disc(0.5) WITHIN GROUP (ORDER BY x) FROM t

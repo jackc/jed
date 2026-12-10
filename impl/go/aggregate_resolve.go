@@ -430,6 +430,7 @@ func resolveHostOrderedSet(s *scope, fc *funcCallExpr, ag *aggCtx, params *param
 	rargs := make([]*rExpr, 0, nd+len(fc.WithinGroup))
 	tys := make([]resolvedType, 0, nd+len(fc.WithinGroup))
 	reg := hostRegistryOf(s)
+	var grouped error // a direct argument's ungrouped column (42803), reported once the call resolves
 	for _, a := range fc.Args[:nd] {
 		// A direct argument is evaluated once per group, before the fold: an aggregate or a window
 		// function inside one is 42803 (PostgreSQL), and it resolves in the grouped context.
@@ -440,6 +441,12 @@ func resolveHostOrderedSet(s *scope, fc *funcCallExpr, ag *aggCtx, params *param
 			return nil, resolvedType{}, newError(GroupingError, "aggregate function calls cannot contain window function calls")
 		}
 		r, t, err := resolveArg(s, *a, nil, ag, params)
+		if err != nil && errState(err) == GroupingError && grouped == nil {
+			// An ungrouped column: PostgreSQL resolves the call first and reports this after
+			// (42883, 42809 and 0A000 take precedence), so type it per row for now.
+			grouped = err
+			r, t, err = resolveArg(s, *a, nil, sub, params)
+		}
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -476,6 +483,9 @@ func resolveHostOrderedSet(s *scope, fc *funcCallExpr, ag *aggCtx, params *param
 	}
 	if !ag.collecting {
 		return nil, resolvedType{}, newError(GroupingError, "aggregate functions are not allowed here")
+	}
+	if grouped != nil {
+		return nil, resolvedType{}, grouped
 	}
 	aggregated := argNodes[nd:]
 	order := &aggOrder{keys: aggregated, sorts: sorts}

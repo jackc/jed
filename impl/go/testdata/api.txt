@@ -447,6 +447,7 @@ func NewHostIntType(string, string, HostIntClass, HostIntInput, HostIntOutput) *
 func NewHostLaneAggregate(string, []string, string, string, HostAggregateLaneStep) *HostAggregate
 func NewHostLaneFunction(string, []string, string, HostLaneKernel) *HostFunction
 func NewHostOperator(string, string, string, string) *HostOperator
+func NewHostOrderedSetAggregate(string, []string, []string, string, string, HostAggregateStep) *HostAggregate
 func NewHostPrefixOperator(string, string, string) *HostOperator
 func NewHostSetFunction(string, []string, string, HostSetKernel) *HostFunction
 func NewHostTableFunction(string, []string, []HostColumn, HostSetKernel) *HostFunction
@@ -540,6 +541,7 @@ method (*EnvironmentBuilder) RegisterOperator(*HostOperator) error
 method (*EnvironmentBuilder) RegisterType(*HostType) error
 method (*EnvironmentBuilder) SetClockSource(ClockSource)
 method (*EnvironmentBuilder) SetRandomSource(RandomSource)
+method (*HostAggregate) Hypothetical() *HostAggregate
 method (*HostAggregate) KeepsInputs() *HostAggregate
 method (*HostAggregate) OrderDependent() *HostAggregate
 method (*HostAggregate) WithComponentID(string) *HostAggregate
@@ -549,6 +551,7 @@ method (*HostAggregate) WithInitial(Value) *HostAggregate
 method (*HostAggregate) WithMoving(string, HostAggregateStep, HostAggregateStep) *HostAggregate
 method (*HostAggregate) WithMovingFinal(HostAggregateFinal) *HostAggregate
 method (*HostAggregate) WithMovingInitial(Value) *HostAggregate
+method (*HostAggregate) WithOrderedSetFinal(HostOrderedSetFinal) *HostAggregate
 method (*HostAggregate) WithStrict(bool) *HostAggregate
 method (*HostAggregate) WithVolatility(Volatility) *HostAggregate
 method (*HostContext) ArgType(int) TypeInfo
@@ -795,6 +798,7 @@ type HostIntTypmodApply func(int64, int32, bool) (int64, error)
 type HostKernel func(*HostContext, []Value) (Value, error)
 type HostLaneKernel func(*HostContext, []Lane, *LaneOut) error
 type HostOperator struct
+type HostOrderedSetFinal func(*HostContext, Value, []Value) (Value, error)
 type HostPrepare func(*HostContext) (any, error)
 type HostRows interface
 type HostRowsFunc func(*HostContext) ([]Value, bool, error)
