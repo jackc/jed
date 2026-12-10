@@ -153,7 +153,8 @@ eval *logic* they dispatch to stays hand-written (§2).
   families, an aggregate row's `numeric` pseudo-family its integer, decimal and float members, a
   window row's forms its `args` shape's); each
   generated kernel row carries its `builtin` entries, its `host` offer, for a window kernel its
-  `window` and `frame_sensitive` flags and for an aggregate kernel its `aggregate` flag, from which a core attaches a catalog row's kernels. Binding a kernel name to the node that runs it stays hand-written per
+  `window` and `frame_sensitive` flags and for an aggregate kernel its `aggregate` flag and
+  ordered-set fields (`direct_args`, `hypothetical`, `variadic`), from which a core attaches a catalog row's kernels. Binding a kernel name to the node that runs it stays hand-written per
   core, with a test that the two name sets agree. The same files carry the
   **type codecs** (`[[codec]]`, `ENGINE_CODEC_ROWS` / `engineCodecRows`;
   [builtin-registration.md §3.6](builtin-registration.md) item 1): each codec's name, its type, that

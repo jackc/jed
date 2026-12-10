@@ -98,6 +98,25 @@ schema_version = 1
 #                 (builtin-registration.md §8 item 12 (a)): binding it gives the accumulator the
 #                 engine runs. Only an unoffered (host = false) kernel is one today (§7 step 6c
 #                 item 1 (c)); a registration naming one comes with item 3.
+# direct_args     OPTIONAL, only on an aggregate kernel: makes it an ORDERED-SET aggregate,
+#                 PostgreSQL's aggkind = 'o' and aggnumdirectargs: its first direct_args slots are
+#                 the direct arguments, evaluated once per group, the rest the WITHIN GROUP
+#                 (ORDER BY …) aggregated arguments (at least one), as a host ordered-set
+#                 aggregate's directArgs and aggregatedArgs (extensibility.md §4.2.11).
+# hypothetical    OPTIONAL (default false), only on an ordered-set kernel: a HYPOTHETICAL-SET
+#                 aggregate, PostgreSQL's aggkind = 'h': its direct arguments are a hypothetical row,
+#                 one per aggregated argument (a host aggregate's Hypothetical()).
+# variadic        OPTIONAL (default false), only on a hypothetical-set kernel of one direct and one
+#                 aggregated slot: each slot takes one or more arguments, as many direct as
+#                 aggregated — PostgreSQL's VARIADIC "any" hypothetical-set aggregates (rank(VARIADIC
+#                 "any" ORDER BY VARIADIC "any")).
+# An aggregate kernel of a hand-resolved aggregate (one with no [[aggregate]] row: the ordered-set
+# and hypothetical-set aggregates and json[b]_object_agg[_unique]) names its function alone in
+# builtin, { name = "mode" }: its call forms are its kernels' contracts, one kernel per PostgreSQL
+# aggregate, and a call binds the kernel of its name whose slots admit its argument types (check 28:
+# every such function has a kernel, no two of one name with the same slots). A types slot may name
+# an array of a scalar, "f64[]", as a host signature's container slot spells it (extensibility.md
+# §4.2.6); only such an aggregate kernel takes one today.
 # host            OPTIONAL (default true): false withholds the kernel from a registration — it is
 #                 not listed (EngineKernels), and a host function, a cast or a CREATE FUNCTION
 #                 naming it is 0A000 — while its rows still bind it. A row kernel is offered once
@@ -6168,6 +6187,262 @@ errors = ["0A000"]
 cost = "aggregate_accumulate"
 host = false
 builtin = [{ name = "json_agg_strict", families = ["any"] }]
+
+# --- the hand-resolved aggregates (builtin-registration.md §7 step 6c item 1 (c)) ---------------
+# The aggregates with no [[aggregate]] row, typed by their own resolvers: the ordered-set (mode,
+# percentile_disc, percentile_cont) and hypothetical-set (rank, dense_rank, percent_rank,
+# cume_dist) aggregates and json[b]_object_agg[_unique]. Each kernel is one PostgreSQL aggregate
+# (pg_proc row; percentile_disc(float8) and percentile_disc(float8[]) are two), so a builtin entry
+# names only the function, { name = "mode" }, and the call binds the kernel of the name whose
+# slots admit its argument types. An ordered-set kernel's first direct_args slots are its direct
+# arguments, evaluated once per group, and the rest the WITHIN GROUP aggregated arguments; a
+# hypothetical-set kernel's are PostgreSQL's VARIADIC "any" (variadic: as many direct arguments
+# as aggregated). A fraction slot takes every numeric type and its array (the kernel reads it as
+# f64, PostgreSQL's float8 and float8[]). The facts are PostgreSQL's, the errors the kernel's own.
+
+# any_mode: mode() WITHIN GROUP (ORDER BY value): the most frequent value, the first in sort order on a tie.
+[[kernel]]
+name = "any_mode"
+aggregate = true
+direct_args = 0
+args = [{ polymorphic = "anyelement" }]
+result = { polymorphic = "anyelement" }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "mode" }]
+
+# any_percentile_disc: percentile_disc(fraction) WITHIN GROUP (ORDER BY value): the first value whose position in the sorted group reaches the fraction; 22003 for a fraction outside [0, 1].
+[[kernel]]
+name = "any_percentile_disc"
+aggregate = true
+direct_args = 1
+args = [{ types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }, { polymorphic = "anyelement" }]
+result = { polymorphic = "anyelement" }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "percentile_disc" }]
+
+# any_percentile_disc_multi: percentile_disc(fractions) WITHIN GROUP (ORDER BY value): percentile_disc at each fraction of the array, as an array.
+[[kernel]]
+name = "any_percentile_disc_multi"
+aggregate = true
+direct_args = 1
+args = [{ types = ["i16[]", "i32[]", "i64[]", "decimal[]", "f32[]", "f64[]"] }, { polymorphic = "anyelement" }]
+result = { polymorphic = "anyarray" }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "percentile_disc" }]
+
+# numeric_percentile_cont: percentile_cont(fraction) WITHIN GROUP (ORDER BY value): the value at the fraction of the sorted group, interpolated between its neighbours in f64; 22003 for a fraction outside [0, 1].
+[[kernel]]
+name = "numeric_percentile_cont"
+aggregate = true
+direct_args = 1
+args = [{ types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }, { types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "percentile_cont" }]
+
+# numeric_percentile_cont_multi: percentile_cont(fractions) WITHIN GROUP (ORDER BY value): numeric_percentile_cont at each fraction of the array, as an array.
+[[kernel]]
+name = "numeric_percentile_cont_multi"
+aggregate = true
+direct_args = 1
+args = [{ types = ["i16[]", "i32[]", "i64[]", "decimal[]", "f32[]", "f64[]"] }, { types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }]
+result = { types = ["f64[]"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "percentile_cont" }]
+
+# interval_percentile_cont: percentile_cont(fraction) WITHIN GROUP (ORDER BY interval): the interval at the fraction of the sorted group, interpolated in the interval domain; 22003 for a fraction outside [0, 1].
+[[kernel]]
+name = "interval_percentile_cont"
+aggregate = true
+direct_args = 1
+args = [{ types = ["i16", "i32", "i64", "decimal", "f32", "f64"] }, { types = ["interval"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "percentile_cont" }]
+
+# interval_percentile_cont_multi: percentile_cont(fractions) WITHIN GROUP (ORDER BY interval): interval_percentile_cont at each fraction of the array, as an array.
+[[kernel]]
+name = "interval_percentile_cont_multi"
+aggregate = true
+direct_args = 1
+args = [{ types = ["i16[]", "i32[]", "i64[]", "decimal[]", "f32[]", "f64[]"] }, { types = ["interval"] }]
+result = { types = ["interval[]"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "percentile_cont" }]
+
+# any_hypothetical_rank: rank(args) WITHIN GROUP (ORDER BY keys): the hypothetical row's rank among the group's rows, with gaps.
+[[kernel]]
+name = "any_hypothetical_rank"
+aggregate = true
+direct_args = 1
+hypothetical = true
+variadic = true
+args = [{ polymorphic = "any" }, { polymorphic = "any" }]
+result = { types = ["i64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "rank" }]
+
+# any_hypothetical_dense_rank: dense_rank(args) WITHIN GROUP (ORDER BY keys): the hypothetical row's rank, without gaps.
+[[kernel]]
+name = "any_hypothetical_dense_rank"
+aggregate = true
+direct_args = 1
+hypothetical = true
+variadic = true
+args = [{ polymorphic = "any" }, { polymorphic = "any" }]
+result = { types = ["i64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "dense_rank" }]
+
+# any_hypothetical_percent_rank: percent_rank(args) WITHIN GROUP (ORDER BY keys): the hypothetical row's relative rank, (rank - 1) / rows.
+[[kernel]]
+name = "any_hypothetical_percent_rank"
+aggregate = true
+direct_args = 1
+hypothetical = true
+variadic = true
+args = [{ polymorphic = "any" }, { polymorphic = "any" }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "percent_rank" }]
+
+# any_hypothetical_cume_dist: cume_dist(args) WITHIN GROUP (ORDER BY keys): the hypothetical row's cumulative distribution, (rows up to it + 1) / (rows + 1).
+[[kernel]]
+name = "any_hypothetical_cume_dist"
+aggregate = true
+direct_args = 1
+hypothetical = true
+variadic = true
+args = [{ polymorphic = "any" }, { polymorphic = "any" }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "cume_dist" }]
+
+# any_json_object_agg: json_object_agg(key, value): the pairs as a json object in fold order, duplicates kept; 22004 for a NULL key.
+[[kernel]]
+name = "any_json_object_agg"
+aggregate = true
+args = [{ polymorphic = "any" }, { polymorphic = "any" }]
+result = { types = ["json"] }
+volatility = "stable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["0A000", "22004", "22023"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "json_object_agg" }]
+
+# any_jsonb_object_agg: jsonb_object_agg(key, value): the pairs as a jsonb object, the last of a duplicated key kept; 22023 for a NULL key.
+[[kernel]]
+name = "any_jsonb_object_agg"
+aggregate = true
+args = [{ polymorphic = "any" }, { polymorphic = "any" }]
+result = { types = ["jsonb"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["0A000", "22023"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "jsonb_object_agg" }]
+
+# any_json_object_agg_unique: json_object_agg_unique(key, value): json_object_agg, 22030 on a duplicated key.
+[[kernel]]
+name = "any_json_object_agg_unique"
+aggregate = true
+args = [{ polymorphic = "any" }, { polymorphic = "any" }]
+result = { types = ["json"] }
+volatility = "stable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["0A000", "22004", "22023", "22030"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "json_object_agg_unique" }]
+
+# any_jsonb_object_agg_unique: jsonb_object_agg_unique(key, value): jsonb_object_agg, 22030 on a duplicated key.
+[[kernel]]
+name = "any_jsonb_object_agg_unique"
+aggregate = true
+args = [{ polymorphic = "any" }, { polymorphic = "any" }]
+result = { types = ["jsonb"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["0A000", "22023", "22030"]
+cost = "aggregate_accumulate"
+host = false
+builtin = [{ name = "jsonb_object_agg_unique" }]
 
 # --- type codecs -----------------------------------------------------------------------------
 # A CODEC is the engine kernel that supplies a scalar type's text input and output — PostgreSQL's

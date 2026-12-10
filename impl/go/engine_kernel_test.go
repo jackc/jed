@@ -582,6 +582,71 @@ func TestAggregateRowKernels(t *testing.T) {
 	}
 }
 
+// Every hand-resolved aggregate (no [[aggregate]] row) binds the aggregate kernel of its name whose
+// slots admit the call's argument types (builtin-registration.md §7 step 6c item 1 (c)): a fraction
+// and its array form, a numeric and an interval key, a VARIADIC "any" hypothetical row.
+func TestHandAggregateKernels(t *testing.T) {
+	t.Parallel()
+	tier := builtinTier()
+	for _, name := range []string{"mode", "percentile_disc", "percentile_cont", "rank", "dense_rank", "percent_rank",
+		"cume_dist", "json_object_agg", "jsonb_object_agg", "json_object_agg_unique", "jsonb_object_agg_unique"} {
+		if len(tier.handAggregates[name]) == 0 {
+			t.Errorf("hand-resolved aggregate %s: no kernel", name)
+		}
+	}
+	if len(tier.handAggregates) != 11 {
+		t.Errorf("%d hand-resolved aggregates have kernels, want 11", len(tier.handAggregates))
+	}
+	i32, f64 := resolvedTypeOf(scalarInt32), resolvedType{kind: rtFloat64}
+	text, iv, dec := resolvedType{kind: rtText}, resolvedType{kind: rtInterval}, resolvedType{kind: rtDecimal}
+	arr := func(e resolvedType) resolvedType { return resolvedType{kind: rtArray, elem: &e} }
+	cases := []struct {
+		name string
+		args []resolvedType
+		bind resolvedType
+		plan aggPlan
+		res  resolvedType
+	}{
+		{"mode", []resolvedType{text}, text, planMode, text},
+		{"percentile_disc", []resolvedType{f64, text}, text, planPercentileDisc, text},
+		{"percentile_disc", []resolvedType{arr(dec), text}, text, planPercentileDisc, arr(text)},
+		{"percentile_disc", []resolvedType{f64, arr(text)}, arr(text), planPercentileDisc, arr(text)},
+		{"percentile_disc", []resolvedType{arr(f64), arr(text)}, arr(text), planPercentileDisc, arr(arr(text))},
+		{"percentile_cont", []resolvedType{i32, dec}, dec, planPercentileCont, f64},
+		{"percentile_cont", []resolvedType{arr(f64), i32}, i32, planPercentileCont, arr(f64)},
+		{"percentile_cont", []resolvedType{f64, iv}, iv, planPercentileContInterval, iv},
+		{"percentile_cont", []resolvedType{arr(f64), iv}, iv, planPercentileContInterval, arr(iv)},
+		{"rank", []resolvedType{i32, text, i32, text}, resolvedType{}, planHypoRank, resolvedTypeOf(scalarInt64)},
+		{"cume_dist", []resolvedType{i32, i32}, resolvedType{}, planHypoCumeDist, f64},
+		{"json_object_agg", []resolvedType{text, i32}, text, planJsonObjectAgg, resolvedType{kind: rtJson}},
+		{"jsonb_object_agg_unique", []resolvedType{text, i32}, text, planJsonbObjectAggUnique, resolvedType{kind: rtJsonb}},
+	}
+	for _, c := range cases {
+		k := tier.handAggregateKernel(c.name, c.args)
+		if k == nil {
+			t.Errorf("%s %d args: no kernel", c.name, len(c.args))
+			continue
+		}
+		plan, res := k.bind(c.bind)
+		if plan != c.plan || !resolvedTypeEqual(res, c.res) {
+			t.Errorf("%s via %s: plan %d result %s, want %d %s", c.name, k.kernel.name, plan, rtName(res), c.plan, rtName(c.res))
+		}
+	}
+	for _, c := range []struct {
+		name string
+		args []resolvedType
+	}{
+		{"percentile_cont", []resolvedType{f64, text}},
+		{"percentile_disc", []resolvedType{text, text}},
+		{"mode", []resolvedType{f64, text}},
+		{"rank", []resolvedType{i32, i32, i32}},
+	} {
+		if k := tier.handAggregateKernel(c.name, c.args); k != nil {
+			t.Errorf("%s %d args: kernel %s, want none", c.name, len(c.args), k.kernel.name)
+		}
+	}
+}
+
 func TestOperatorRowKernels(t *testing.T) {
 	t.Parallel()
 	tier := builtinTier()

@@ -45,6 +45,10 @@ type reservedTier struct {
 	aggregatesNamed   map[string][]*aggregateDesc
 	windowsNamed      map[string][]*windowDesc
 	setReturningNamed map[string][]*setReturningDesc
+	// handAggregates holds the aggregate kernels of each hand-resolved aggregate (one with no
+	// [[aggregate]] row: the ordered-set and hypothetical-set aggregates, json[b]_object_agg[_unique])
+	// by its name, in kernels.toml order (builtin-registration.md §7 step 6c item 1 (c)).
+	handAggregates map[string][]aggregateKernel
 	// names holds each registered name's per-name facts.
 	names map[string]reservedName
 	// scalarHooks and setHooks hold the resolver hook each name is registered with, for a call in an
@@ -248,13 +252,31 @@ func (t *reservedTier) attachAggregateKernel(k *engineKernelRow) {
 	}
 	ak := aggregateKernel{kernel: k, plan: plan, resultPoly: k.result.polymorphic}
 	if ak.resultPoly == "" {
-		st, ok := scalarTypeFromName(k.result.builtins[0])
+		name, array := strings.CutSuffix(k.result.builtins[0], "[]")
+		st, ok := scalarTypeFromName(name)
 		if !ok {
 			panic("BUG: aggregate kernel " + k.name + " returns unknown type " + k.result.builtins[0])
 		}
 		ak.result = resolvedTypeOf(st)
+		if array {
+			elem := ak.result
+			ak.result = resolvedType{kind: rtArray, elem: &elem}
+		}
 	}
 	for _, b := range k.builtin {
+		if !b.families && len(b.types) == 0 {
+			// A hand-resolved aggregate's kernel ({ name } alone): matched by its slots at the call.
+			hk := ak
+			hk.slots = make([]kernelArgSlot, len(k.args))
+			for i := range k.args {
+				hk.slots[i] = newKernelArgSlot(k.name, &k.args[i])
+			}
+			if t.handAggregates == nil {
+				t.handAggregates = map[string][]aggregateKernel{}
+			}
+			t.handAggregates[b.name] = append(t.handAggregates[b.name], hk)
+			continue
+		}
 		var types []scalarType
 		if !b.families {
 			types = make([]scalarType, len(b.types))
@@ -562,13 +584,30 @@ func (t *reservedTier) isHandResolved(name string) bool { return t.names[name].h
 // surface, a hand-resolved object aggregate (json[b]_object_agg[_unique]) or an ordered-set
 // aggregate (mode, percentile_cont, percentile_disc), which fold a set of rows too.
 func (t *reservedTier) isAggregateName(name string) bool {
-	if len(t.aggregatesNamed[name]) > 0 {
-		return true
-	}
-	if _, ok := objectAggClassify(name); ok {
+	if len(t.aggregatesNamed[name]) > 0 || t.isPlainHandAggregate(name) {
 		return true
 	}
 	return isOrderedSetAggregateName(name)
+}
+
+// isPlainHandAggregate reports a hand-resolved aggregate that is neither ordered-set nor
+// hypothetical-set: json[b]_object_agg[_unique], whose kernels take a (key, value) pair.
+func (t *reservedTier) isPlainHandAggregate(name string) bool {
+	ks := t.handAggregates[name]
+	return len(ks) > 0 && ks[0].kernel.directArgs < 0
+}
+
+// handAggregateKernel is the aggregate kernel of hand-resolved aggregate name whose slots admit
+// the call's argument types args (an ordered-set aggregate's direct arguments, then its aggregated
+// ones), in kernels.toml order; nil when none does.
+func (t *reservedTier) handAggregateKernel(name string, args []resolvedType) *aggregateKernel {
+	ks := t.handAggregates[name]
+	for i := range ks {
+		if ks[i].admits(args) {
+			return &ks[i]
+		}
+	}
+	return nil
 }
 
 // isWindowOnlyName reports whether name is a built-in window-only function (row_number, …), which

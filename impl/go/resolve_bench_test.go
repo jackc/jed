@@ -188,6 +188,21 @@ func BenchmarkExecStatAggregateCalls(b *testing.B) {
 		"bool_and(x > 0), array_agg(id), jsonb_agg(s) FROM t GROUP BY id % 10")
 }
 
+// planHandAggregateSQL calls the hand-resolved aggregates (ordered-set, hypothetical-set, object),
+// so planning it is dominated by their resolution (each binds its name's aggregate kernel).
+const planHandAggregateSQL = `SELECT mode() WITHIN GROUP (ORDER BY s), percentile_disc(0.5) WITHIN GROUP (ORDER BY x),
+	percentile_cont(ARRAY[0.25, 0.5]) WITHIN GROUP (ORDER BY f), percentile_cont(0.5) WITHIN GROUP (ORDER BY d),
+	rank(3) WITHIN GROUP (ORDER BY x), cume_dist(1, 'a') WITHIN GROUP (ORDER BY id, s),
+	jsonb_object_agg(s, x), json_object_agg_unique(id, s)
+FROM t WHERE id = 1`
+
+func BenchmarkPlanHandAggregateCalls(b *testing.B) { benchBuiltinQuery(b, 1, planHandAggregateSQL) }
+
+func BenchmarkExecHandAggregateCalls(b *testing.B) {
+	benchBuiltinQuery(b, 2000, "SELECT id % 10, percentile_cont(0.5) WITHIN GROUP (ORDER BY x), "+
+		"rank(100) WITHIN GROUP (ORDER BY x), jsonb_object_agg(id, x) FROM t GROUP BY id % 10")
+}
+
 // BenchmarkExecSRFCalls executes set-returning functions in FROM over 2000 generated rows, folded by
 // aggregates.
 func BenchmarkExecSRFCalls(b *testing.B) {

@@ -20,8 +20,9 @@
 > kernels, no format change) is built (2026-12-10), and item 1 (b) (the operator rows name engine
 > kernels, no format change) is built (2026-12-10); item 1 (c) for the window rows (no format
 > change; the set-returning rows are all hooked) is built (2026-12-10), and item 1 (c) for the
-> aggregate rows (one aggregate kernel per row over the engine's state, §8 item 12 (a); no format
-> change) is built in Go (2026-12-10; Rust and TypeScript following).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> aggregate rows and the hand-resolved aggregates (one aggregate kernel per row or PostgreSQL
+> aggregate over the engine's state, §8 item 12 (a); no format change) is built in Go (2026-12-10;
+> Rust and TypeScript following).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1528,7 +1529,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      ordered-set `mode`, `percentile_cont`, `percentile_disc`, the hypothetical-set `rank`,
      `dense_rank`, `percent_rank`, `cume_dist` and the object aggregates `json[b]_object_agg[_unique]`
      — whose kind the registry already answers (D10) and whose typing step 4's host aggregates state
-     (§3.4 items 3 and 4), so they move with the aggregate rows in 6c. The operator resolvers (`||`,
+     (§3.4 items 3 and 4), so they move with the aggregate rows in 6c (done in 6c item 1 (c): each
+     binds an aggregate kernel, its resolver kept for its typing). The operator resolvers (`||`,
      the JSON, range, regex and containment operators) type catalog operator rows, not names.
 
      **Inventory.** Each hook's class: **A**, the signature language of steps 3a–3c states its
@@ -1684,7 +1686,27 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         argument's, or `array_agg`'s array of it, an array argument stacking one dimension deeper);
         the hand-written choice of the plan by name and result code (`aggregatePlan`) is gone, the
         overload selection, argument typing and errors are unchanged, and execution is the engine's
-        own accumulators (D3). No corpus entry moved.
+        own accumulators (D3). The **hand-resolved aggregates**, which have no `[[aggregate]]` row
+        (the ordered-set `mode`, `percentile_disc`, `percentile_cont`, the hypothetical-set `rank`,
+        `dense_rank`, `percent_rank`, `cume_dist`, and `json[b]_object_agg[_unique]`), take the same
+        shape: 15 aggregate kernels, one per PostgreSQL aggregate (`percentile_disc(float8)` is
+        `any_percentile_disc`, `percentile_disc(float8[])` `any_percentile_disc_multi`;
+        `percentile_cont` has a numeric and an interval kernel, each with its array form), whose
+        builtin entry names the function alone (`{ name = "mode" }`), so the call forms are the
+        kernels' contracts. Three aggregate-only fields spell what PostgreSQL's `pg_aggregate` and
+        `pg_proc` say and a host aggregate already declares (extensibility.md §4.2.11):
+        `direct_args` (`aggnumdirectargs`; an ordered-set kernel's leading direct slots before its
+        `WITHIN GROUP` slots), `hypothetical` (`aggkind = 'h'`) and `variadic` (the hypothetical-set
+        aggregates' `VARIADIC "any"`: as many direct arguments as aggregated). A fraction slot
+        takes every numeric type and its array, which a `types` slot spells `"f64[]"` as a host
+        signature's container slot does (§3.1 item 2). Check 28 holds that each hand-resolved
+        aggregate has a kernel of its kind and no two of one name share a contract. Each core's
+        resolver still types the arguments by name, with every error and its order unchanged, and
+        then binds the kernel of the name whose slots admit them — a numeric or interval key picks
+        `percentile_cont`'s kernel and an array fraction its array form, and a key no kernel takes
+        is the same `42883` — in place of its name switch (`objectAggClassify` and the ordered-set
+        and hypothetical-set plan switches are gone). No resolver hook is kept for any of them. No
+        corpus entry moved.
      2. **The registry at catalog scale.** The host registry's functions, operators and aggregates
         are indexed by name and symbol (today a lookup scans every registration), and the reserved
         tier's registrations become registry entries built once per process and shared by every
@@ -1887,3 +1909,5 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     `CREATE AGGREGATE f(t) (KERNEL = 'k')`, a host reusing a built-in aggregate whole. (c)'s
     step/final split for the aggregates whose state is a SQL type stays open as a later addition
     that breaks nothing. The hand-resolved aggregates follow the same shape.
+    *Built in Go 2026-12-10 (Rust and TypeScript following):* the 53 rows' 56 kernels and the
+    hand-resolved aggregates' 15, as §7 step 6c item 1 (c) describes; `aggregatePlan` is gone.

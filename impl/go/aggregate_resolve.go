@@ -82,7 +82,7 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	)
 	// json[b]_object_agg[_unique] take TWO operands (key, value) — resolve both and encode as a Row
 	// operand for the single-operand aggregate framework (the fold splits the composite back out).
-	if objPlan, ok := objectAggClassify(name); ok {
+	if reservedOf(s).isPlainHandAggregate(name) {
 		if fc.Star || len(fc.Args) != 2 {
 			return nil, resolvedType{}, noAggOverload(name)
 		}
@@ -94,6 +94,13 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
+		// The name's aggregate kernel gives the accumulator plan and the result type
+		// (builtin-registration.md §7 step 6c item 1 (c)).
+		k := reservedOf(s).handAggregateKernel(name, []resolvedType{kt, vt})
+		if k == nil {
+			return nil, resolvedType{}, noAggOverload(name)
+		}
+		objPlan, result := k.bind(kt)
 		// DISTINCT de-duplicates the (key, value) pair, so both need an equality (json has none).
 		if fc.Distinct {
 			if err := rejectJSONDistinct(kt); err != nil {
@@ -116,10 +123,6 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		// The key/value pair travels as one Row operand; DISTINCT dedups that pair, FILTER and the
 		// in-aggregate ORDER BY apply as for any aggregate.
 		operand := &rExpr{kind: reRow, sargs: []*rExpr{rk, rv}}
-		result := resolvedType{kind: rtJsonb}
-		if objPlan == planJsonObjectAgg || objPlan == planJsonObjectAggUnique {
-			result = resolvedType{kind: rtJson}
-		}
 		slot := len(ag.groupKeys) + len(ag.specs)
 		ag.specs = append(ag.specs, aggSpec{plan: objPlan, operand: operand, distinct: fc.Distinct, filter: filter, order: order, jsonTypes: []resolvedType{kt, vt}})
 		return &rExpr{kind: reColumn, index: slot}, result, nil
@@ -701,47 +704,34 @@ func resolveOrderedSetAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *
 			return nil, resolvedType{}, err
 		}
 	}
+	// The direct argument: mode takes none (mode(x) matches no overload, 42883); percentile_disc and
+	// percentile_cont one fraction, resolved before the kernel is chosen (matching Rust's order) so
+	// an arity or type error on it is raised first.
 	var (
-		plan   aggPlan
 		frac   *rExpr
-		result resolvedType
+		direct []resolvedType
 	)
-	switch name {
-	case "mode":
-		// mode() takes no direct argument; mode(x) matches no overload (42883).
+	if name == "mode" {
 		if len(fc.Args) != 0 {
 			return nil, resolvedType{}, noAggOverload(name)
 		}
-		plan, frac, result = planMode, nil, optype
-	case "percentile_disc":
-		// An ARRAY fraction (percentile_disc(ARRAY[…])) returns an array of percentiles, one per
-		// element; a scalar fraction returns one value (aggregates.md §18).
-		f, isArray, err := resolveOsaFraction(s, name, fc.Args, ag, params)
+	} else {
+		f, ft, err := resolveOsaFraction(s, name, fc.Args, ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		plan, frac, result = planPercentileDisc, f, arrayIf(optype, isArray)
-	case "percentile_cont":
-		// percentile_cont interpolates: over a NUMERIC input it widens to f64 and returns f64; over
-		// an INTERVAL input it interpolates in the interval domain (PG interval_lerp) and returns
-		// interval. Any other WITHIN GROUP type matches no overload (42883). The fraction resolves
-		// first (matching Rust's order) so an arity/type error on it is raised before the operand
-		// check. An ARRAY fraction makes the result an array of those percentiles (aggregates.md §18).
-		f, isArray, err := resolveOsaFraction(s, name, fc.Args, ag, params)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		switch optype.kind {
-		case rtInt, rtDecimal, rtFloat32, rtFloat64:
-			plan, frac, result = planPercentileCont, f, arrayIf(resolvedType{kind: rtFloat64}, isArray)
-		case rtInterval:
-			plan, frac, result = planPercentileContInterval, f, arrayIf(resolvedType{kind: rtInterval}, isArray)
-		default:
-			return nil, resolvedType{}, noAggOverload(name)
-		}
-	default:
-		panic("isOrderedSetAggregateName gates the three names above")
+		frac, direct = f, []resolvedType{ft}
 	}
+	// The name's aggregate kernel whose slots admit the fraction and the WITHIN GROUP key gives the
+	// accumulator plan and the result type (builtin-registration.md §7 step 6c item 1 (c)):
+	// percentile_disc returns the key's type, percentile_cont f64 over a numeric key (widened) and
+	// interval over an interval (PG interval_lerp), each an array of them over an ARRAY fraction
+	// (aggregates.md §18). A key no kernel takes (percentile_cont over text) matches no overload.
+	k := reservedOf(s).handAggregateKernel(name, append(direct, optype))
+	if k == nil {
+		return nil, resolvedType{}, noAggOverload(name)
+	}
+	plan, result := k.bind(optype)
 	// FILTER (WHERE cond): resolved per input row with aggregates forbidden, exactly as for an
 	// ordinary aggregate (aggregates.md §11) — a non-boolean cond is 42804, a nested aggregate 42803.
 	var filter *rExpr
@@ -787,6 +777,8 @@ func resolveHypotheticalSetAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, par
 	keyNodes := make([]*rExpr, 0, len(fc.WithinGroup))
 	sorts := make([]keySort, 0, len(fc.WithinGroup))
 	argNodes := make([]*rExpr, 0, len(fc.Args))
+	// The argument types the kernel is matched against: the hypothetical row's, then the keys'.
+	argTypes := make([]resolvedType, len(fc.Args)+len(fc.WithinGroup))
 	for i := range fc.WithinGroup {
 		key := fc.WithinGroup[i]
 		arg := fc.Args[i]
@@ -830,6 +822,7 @@ func resolveHypotheticalSetAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, par
 		if !hypoArgCompatible(atype, ktype) {
 			return nil, resolvedType{}, noAggOverload(name)
 		}
+		argTypes[i], argTypes[len(fc.Args)+i] = atype, ktype
 		keyNodes = append(keyNodes, knode)
 		sorts = append(sorts, ks)
 		argNodes = append(argNodes, anode)
@@ -841,22 +834,13 @@ func resolveHypotheticalSetAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, par
 		return nil, resolvedType{}, err
 	}
 
-	var (
-		plan   aggPlan
-		result resolvedType
-	)
-	switch name {
-	case "rank":
-		plan, result = planHypoRank, resolvedType{kind: rtInt, intTy: scalarInt64}
-	case "dense_rank":
-		plan, result = planHypoDenseRank, resolvedType{kind: rtInt, intTy: scalarInt64}
-	case "percent_rank":
-		plan, result = planHypoPercentRank, resolvedType{kind: rtFloat64}
-	case "cume_dist":
-		plan, result = planHypoCumeDist, resolvedType{kind: rtFloat64}
-	default:
-		panic("isHypotheticalSetName gates the four names above")
+	// The name's aggregate kernel (PostgreSQL's VARIADIC "any" hypothetical-set aggregate) gives the
+	// accumulator plan and the result type (builtin-registration.md §7 step 6c item 1 (c)).
+	k := reservedOf(s).handAggregateKernel(name, argTypes)
+	if k == nil {
+		return nil, resolvedType{}, noAggOverload(name)
 	}
+	plan, result := k.bind(resolvedType{})
 	slot := len(ag.groupKeys) + len(ag.specs)
 	ag.specs = append(ag.specs, aggSpec{plan: plan, operand: nil, distinct: false, filter: filter, hypo: &hypoParams{args: argNodes, keys: keyNodes, sorts: sorts}})
 	return &rExpr{kind: reColumn, index: slot}, result, nil
@@ -893,48 +877,41 @@ func hypoArgCompatible(arg, key resolvedType) bool {
 // column binds its synthetic key slot and a non-grouped column is 42803 — PG's "direct arguments …
 // must use only grouped columns"; a constant folds the usual way). An aggregate inside the fraction
 // is 42803 (PG forbids nesting). Resolved with a float hint so a bare numeric literal folds to f64.
-// The returned node is stored and evaluated per group at finalize. Returns (node, isArray) — a
+// The returned node is stored and evaluated per group at finalize. Returns (node, type) — a
 // NUMERIC array fraction (percentile_cont(ARRAY[…])) computes one percentile per element and returns
-// an array (§18). A non-numeric fraction or a wrong argument count matches no overload (42883); a
-// NULL fraction yields a NULL result at finalize.
-func resolveOsaFraction(s *scope, name string, args []*exprNode, ag *aggCtx, params *paramTypes) (*rExpr, bool, error) {
+// an array (§18); an untyped NULL fraction is typed f64, the scalar form. A non-numeric fraction or a
+// wrong argument count matches no overload (42883); a NULL fraction yields a NULL result at finalize.
+func resolveOsaFraction(s *scope, name string, args []*exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	if len(args) != 1 {
-		return nil, false, noAggOverload(name) // wrong argument count
+		return nil, resolvedType{}, noAggOverload(name) // wrong argument count
 	}
 	// The fraction is evaluated before the fold (it is a direct argument, not an aggregate operand),
 	// so a nested aggregate is illegal — 42803, matching PG.
 	if exprHasAggregate(*args[0], hostRegistryOf(s)) {
-		return nil, false, newError(GroupingError, "aggregate function calls cannot be nested")
+		return nil, resolvedType{}, newError(GroupingError, "aggregate function calls cannot be nested")
 	}
 	fl := scalarFloat64
 	rarg, rtype, err := resolve(s, *args[0], &fl, ag, params)
 	if err != nil {
-		return nil, false, err
+		return nil, resolvedType{}, err
 	}
 	switch rtype.kind {
-	case rtNull, rtFloat32, rtFloat64, rtInt, rtDecimal:
-		return rarg, false, nil
+	case rtNull:
+		return rarg, resolvedType{kind: rtFloat64}, nil
+	case rtFloat32, rtFloat64, rtInt, rtDecimal:
+		return rarg, rtype, nil
 	case rtArray:
 		// A NUMERIC array fraction returns an array of percentiles, one per element (§18); a
 		// non-numeric element matches no overload.
 		switch rtype.elem.kind {
 		case rtFloat32, rtFloat64, rtInt, rtDecimal:
-			return rarg, true, nil
+			return rarg, rtype, nil
 		default:
-			return nil, false, noAggOverload(name)
+			return nil, resolvedType{}, noAggOverload(name)
 		}
 	default:
-		return nil, false, noAggOverload(name) // a non-numeric fraction matches no overload
+		return nil, resolvedType{}, noAggOverload(name) // a non-numeric fraction matches no overload
 	}
-}
-
-// arrayIf returns Array(t) when isArray, else t — the result type of an ordered-set aggregate whose
-// direct argument is an array vs. a scalar fraction (aggregates.md §18).
-func arrayIf(t resolvedType, isArray bool) resolvedType {
-	if isArray {
-		return resolvedType{kind: rtArray, elem: &t}
-	}
-	return t
 }
 
 // resolveGrouping resolves GROUPING(c1, …, ck) (spec/design/aggregates.md §12) — the grouping-sets

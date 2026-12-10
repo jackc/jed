@@ -117,8 +117,12 @@
 #      kernel's (window = true; its facts the row's errors and frame_sensitive, immutable, cost
 #      window_result), and every [[aggregate]] row each of its argument type tuples by exactly one
 #      aggregate kernel's (aggregate = true, builtin-registration.md §8 item 12 (a); its facts the
-#      row's errors, non-strict, cost aggregate_accumulate). The [[set_returning]] rows are all
-#      hooked (27).
+#      row's errors, non-strict, cost aggregate_accumulate). Every hand-resolved aggregate
+#      (HAND_RESOLVED_AGGREGATES: the ordered-set and hypothetical-set ones, which are
+#      HOOKLESS_AGGREGATES, and json[b]_object_agg[_unique]) has at least one aggregate kernel
+#      naming it alone ({ name }), of its kind (direct_args for an ordered-set one, hypothetical for
+#      a hypothetical-set one), no two of one name with the same contract. The [[set_returning]]
+#      rows are all hooked (27).
 #
 # Exit 0 = catalog is internally coherent and cross-references resolve; nonzero =
 # the offending problem.
@@ -987,7 +991,19 @@ end
 
 # (22) the engine-kernel catalog (kernels.toml).
 KERNEL_FIELDS = %w[name args result volatility strict traps preserves_equality errors cost builtin].freeze
-KERNEL_OPTIONAL = %w[result_byte_cost keeps_inputs builtin_cast host window frame_sensitive aggregate].freeze
+KERNEL_OPTIONAL = %w[result_byte_cost keeps_inputs builtin_cast host window frame_sensitive aggregate direct_args hypothetical variadic].freeze
+# The aggregate-only fields: an ordered-set kernel's direct-argument count, and the hypothetical-set
+# and VARIADIC "any" flags (PostgreSQL's aggkind, aggnumdirectargs, provariadic).
+AGGREGATE_ONLY_FIELDS = %w[direct_args hypothetical variadic].freeze
+# The aggregates with no [[aggregate]] row (builtin-registration.md §7 step 6c item 1 (c)), typed by
+# their own resolvers, and the kind of each: an ordered-set or hypothetical-set aggregate (the
+# hand_resolved_functions names HOOKLESS_AGGREGATES lists) or a plain one (the object aggregates).
+HAND_RESOLVED_AGGREGATES = {
+  "mode" => :ordered_set, "percentile_cont" => :ordered_set, "percentile_disc" => :ordered_set,
+  "rank" => :hypothetical, "dense_rank" => :hypothetical, "percent_rank" => :hypothetical,
+  "cume_dist" => :hypothetical, "json_object_agg" => :plain, "jsonb_object_agg" => :plain,
+  "json_object_agg_unique" => :plain, "jsonb_object_agg_unique" => :plain,
+}.freeze
 
 # The value range an integer layout class holds: a two's-complement integer of its body width.
 def class_range(cls)
@@ -1028,7 +1044,8 @@ def check_kernel_slot(id, what, slot, scalar_ids, class_by_id)
   if slot.key?("classes")
     list.each { |c| fail!("kernel #{id}: #{what} names unknown layout class #{c.inspect}") unless class_by_id.key?(c) }
   else
-    list.each { |t| fail!("kernel #{id}: #{what} names unknown type #{t.inspect}") unless scalar_ids.include?(t) }
+    # A type, or an array of one ("f64[]", a host signature's container slot spelling).
+    list.each { |t| fail!("kernel #{id}: #{what} names unknown type #{t.inspect}") unless scalar_ids.include?(t.delete_suffix("[]")) }
   end
 end
 
@@ -1081,6 +1098,7 @@ def check_kernels(operators, windows, aggregates, scalars, error_codes)
     fail!("kernel #{id}: a kernel is a window or an aggregate kernel, not both") if k.fetch("window", false) && k.fetch("aggregate", false)
     if k.fetch("aggregate", false)
       fail!("kernel #{id}: an aggregate kernel is not offered to a registration yet (host = false)") unless k["host"] == false
+      check_aggregate_shape(k)
       fail!("kernel #{id}: an aggregate kernel takes no builtin_cast") if k.key?("builtin_cast")
       fail!("kernel #{id}: only a window kernel declares frame_sensitive") if k.key?("frame_sensitive")
       k["builtin"].each { |b| check_aggregate_builtin(k, b, aggregates, scalar_by_id, class_by_id) }
@@ -1094,6 +1112,7 @@ def check_kernels(operators, windows, aggregates, scalars, error_codes)
       next
     end
     fail!("kernel #{id}: only a window kernel declares frame_sensitive") if k.key?("frame_sensitive")
+    AGGREGATE_ONLY_FIELDS.each { |f| fail!("kernel #{id}: only an aggregate kernel declares #{f}") if k.key?(f) }
     k["builtin"].each { |b| check_kernel_builtin(k, b, operators, scalar_by_id, class_by_id) }
     Array(k["builtin_cast"]).each { |c| check_kernel_cast(k, c, casts, scalar_by_id, class_by_id) }
   end
@@ -1308,6 +1327,11 @@ end
 # declares every aggregate; cost aggregate_accumulate).
 def check_aggregate_builtin(k, b, aggregates, scalar_by_id, class_by_id)
   id = k["name"]
+  return check_hand_aggregate_builtin(k, b) if b.is_a?(Hash) && b.keys == ["name"]
+  if k.key?("direct_args")
+    fail!("kernel #{id}: builtin #{b.inspect}: an ordered-set kernel implements a hand-resolved aggregate ({ name } alone)")
+  end
+
   row, sig = aggregate_builtin_row(k, b, aggregates, scalar_by_id)
   derived = %w[same_as_input array_of_input].include?(row["result"])
   aggregate_tuples(b, scalar_by_id).each do |args|
@@ -1329,6 +1353,41 @@ def check_aggregate_builtin(k, b, aggregates, scalar_by_id, class_by_id)
   end
 end
 
+# An aggregate kernel's ordered-set fields: direct_args (PostgreSQL's aggnumdirectargs) a count
+# leaving at least one aggregated slot; hypothetical only on an ordered-set kernel; variadic only on
+# a hypothetical-set kernel of one direct and one aggregated slot.
+def check_aggregate_shape(k)
+  id = k["name"]
+  if k.key?("direct_args")
+    n = k["direct_args"]
+    fail!("kernel #{id}: direct_args must leave at least one aggregated argument") unless n.is_a?(Integer) && n >= 0 && n < k["args"].length
+  end
+  %w[hypothetical variadic].each do |f|
+    fail!("kernel #{id}: #{f} must be a boolean") if k.key?(f) && ![true, false].include?(k[f])
+  end
+  fail!("kernel #{id}: only an ordered-set kernel (direct_args) is hypothetical") if k.fetch("hypothetical", false) && !k.key?("direct_args")
+  return unless k.fetch("variadic", false)
+
+  ok = k.fetch("hypothetical", false) && k["direct_args"] == 1 && k["args"].length == 2
+  fail!("kernel #{id}: variadic needs a hypothetical-set kernel of one direct and one aggregated slot") unless ok
+end
+
+# A `builtin` entry naming a hand-resolved aggregate (an aggregate with no [[aggregate]] row,
+# HAND_RESOLVED_AGGREGATES): its kind is the kernel's — an ordered-set aggregate's kernel has
+# direct_args and is not hypothetical, a hypothetical-set one's is hypothetical, a plain one's has
+# neither — and its facts are PostgreSQL's (non-strict, cost aggregate_accumulate).
+def check_hand_aggregate_builtin(k, b)
+  id = k["name"]
+  name = b["name"]
+  kind = HAND_RESOLVED_AGGREGATES[name] or fail!("kernel #{id}: builtin #{name}: no [[aggregate]] row or hand-resolved aggregate of that name")
+  have = if k.fetch("hypothetical", false) then :hypothetical
+         elsif k.key?("direct_args") then :ordered_set
+         else :plain
+         end
+  fail!("kernel #{id}: builtin #{name}: a #{kind} aggregate's kernel, not a #{have} one") unless have == kind
+  fail!("kernel #{id}: builtin #{name}: an aggregate kernel is non-strict with cost aggregate_accumulate") unless !k["strict"] && k["cost"] == "aggregate_accumulate"
+end
+
 # (28) the row kernels (builtin-registration.md §7 step 6c item 1 (a)–(c)): every catalog operator
 # row, and every scalar function row no resolver hook types, has each of its argument type tuples
 # (builtin_tuples: the promoted ones for a promoting row, the families themselves for a polymorphic
@@ -1340,8 +1399,16 @@ end
 def check_row_kernels(operators, windows, aggregates, scalars, kernels, hooks, ranges)
   scalar_by_id = scalars.to_h { |t| [t["id"], t] }
   agg_covered = Hash.new { |h, key| h[key] = [] }
+  hand_forms = Hash.new { |h, key| h[key] = [] }
   kernels.select { |k| k.fetch("aggregate", false) }.each do |k|
     k["builtin"].each do |b|
+      if b.keys == ["name"]
+        # A hand-resolved aggregate's forms are its kernels' contracts: no two alike.
+        form = [k["direct_args"], k["args"]]
+        fail!("kernels.toml: hand-resolved aggregate #{b['name']} has two kernels of one contract: #{k['name']}") if hand_forms[b["name"]].include?(form)
+        hand_forms[b["name"]] << form
+        next
+      end
       row, = aggregate_builtin_row(k, b, aggregates, scalar_by_id)
       aggregate_tuples(b, scalar_by_id).each { |args| agg_covered[[row.object_id, args]] << k["name"] }
     end
@@ -1394,7 +1461,13 @@ def check_row_kernels(operators, windows, aggregates, scalars, kernels, hooks, r
       fail!("catalog.toml: #{what} #{sig} has more than one kernel at (#{args.join(', ')}): #{ks.join(', ')}") if ks.length > 1
     end
   end
-  rows.length + windows.length + aggregates.length
+  HAND_RESOLVED_AGGREGATES.each_key do |n|
+    fail!("kernels.toml: hand-resolved aggregate #{n} has no aggregate kernel") if hand_forms[n].empty?
+    fail!("verify.rb: hand-resolved aggregate #{n} has an [[aggregate]] row") if aggregates.any? { |a| a["name"] == n }
+  end
+  ordered = HAND_RESOLVED_AGGREGATES.reject { |_, kind| kind == :plain }.keys.to_set
+  fail!("verify.rb: the ordered-set and hypothetical-set HAND_RESOLVED_AGGREGATES are not HOOKLESS_AGGREGATES") unless ordered == HOOKLESS_AGGREGATES
+  rows.length + windows.length + aggregates.length + HAND_RESOLVED_AGGREGATES.length
 end
 
 main

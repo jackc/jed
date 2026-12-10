@@ -3,6 +3,7 @@ package jed
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -571,6 +572,22 @@ var aggregateKernelPlans = map[string]aggPlan{
 	"any_json_agg":           planJsonAgg,
 	"any_jsonb_agg_strict":   planJsonbAggStrict,
 	"any_json_agg_strict":    planJsonAggStrict,
+	// The hand-resolved aggregates (no [[aggregate]] row).
+	"any_mode":                       planMode,
+	"any_percentile_disc":            planPercentileDisc,
+	"any_percentile_disc_multi":      planPercentileDisc,
+	"numeric_percentile_cont":        planPercentileCont,
+	"numeric_percentile_cont_multi":  planPercentileCont,
+	"interval_percentile_cont":       planPercentileContInterval,
+	"interval_percentile_cont_multi": planPercentileContInterval,
+	"any_hypothetical_rank":          planHypoRank,
+	"any_hypothetical_dense_rank":    planHypoDenseRank,
+	"any_hypothetical_percent_rank":  planHypoPercentRank,
+	"any_hypothetical_cume_dist":     planHypoCumeDist,
+	"any_json_object_agg":            planJsonObjectAgg,
+	"any_jsonb_object_agg":           planJsonbObjectAgg,
+	"any_json_object_agg_unique":     planJsonObjectAggUnique,
+	"any_jsonb_object_agg_unique":    planJsonbObjectAggUnique,
 }
 
 // aggregateKernel is the aggregate kernel implementing an [[aggregate]] row, whole or at the exact
@@ -583,6 +600,98 @@ type aggregateKernel struct {
 	plan       aggPlan
 	result     resolvedType
 	resultPoly string
+	// slots are a hand-resolved aggregate's kernel's argument slots, which a call is matched
+	// against (admits); nil on a row's kernel.
+	slots []kernelArgSlot
+}
+
+// kernelArgSlot is an aggregate kernel's argument slot as a hand-resolved aggregate's call is
+// matched against it: a pseudo-type (poly), or the built-in types it lists, each an array of the
+// type when array.
+type kernelArgSlot struct {
+	poly  string
+	types []scalarType
+	array bool
+}
+
+// newKernelArgSlot is kernel's argument slot s (kernels.toml: a pseudo-type, or types each a scalar
+// id or, all of them, an array of one, "f64[]").
+func newKernelArgSlot(kernel string, s *engineKernelSlot) kernelArgSlot {
+	slot := kernelArgSlot{poly: s.polymorphic}
+	for _, b := range s.builtins {
+		name, array := strings.CutSuffix(b, "[]")
+		st, ok := scalarTypeFromName(name)
+		if !ok {
+			panic("BUG: kernels.toml " + kernel + " names unknown type " + b)
+		}
+		slot.types, slot.array = append(slot.types, st), array
+	}
+	return slot
+}
+
+// admits reports whether an argument of type t meets the slot: any type an "any" or anyelement slot,
+// an array an anyarray slot, and otherwise one of the listed types (or an array of one).
+func (s *kernelArgSlot) admits(t resolvedType) bool {
+	switch s.poly {
+	case "any", "anyelement":
+		return true
+	case "anyarray":
+		return t.kind == rtArray
+	}
+	if s.array {
+		if t.kind != rtArray || t.elem == nil {
+			return false
+		}
+		t = *t.elem
+	} else if t.kind == rtArray {
+		return false
+	}
+	var st scalarType
+	switch t.kind {
+	case rtInt:
+		st = t.intTy
+	case rtDecimal:
+		st = scalarDecimal
+	case rtFloat32:
+		st = scalarFloat32
+	case rtFloat64:
+		st = scalarFloat64
+	case rtInterval:
+		st = scalarInterval
+	default:
+		return false
+	}
+	return slices.Contains(s.types, st)
+}
+
+// admits reports whether a hand-resolved aggregate's kernel takes a call of argument types args
+// (an ordered-set aggregate's direct arguments, then its aggregated ones): one per slot, or, for a
+// VARIADIC "any" hypothetical-set kernel, as many direct arguments as aggregated, at least one each.
+func (ak *aggregateKernel) admits(args []resolvedType) bool {
+	if ak.kernel.variadic {
+		if len(args) == 0 || len(args)%2 != 0 {
+			return false
+		}
+		for i, t := range args {
+			slot := &ak.slots[0]
+			if i >= len(args)/2 {
+				slot = &ak.slots[1]
+			}
+			if !slot.admits(t) {
+				return false
+			}
+		}
+		return true
+	}
+	if len(args) != len(ak.slots) {
+		return false
+	}
+	for i, t := range args {
+		if !ak.slots[i].admits(t) {
+			return false
+		}
+	}
+	return true
 }
 
 // bind is the accumulator plan and result type of a call of the kernel whose (first) argument has
@@ -595,7 +704,7 @@ func (ak *aggregateKernel) bind(t resolvedType) (aggPlan, resolvedType) {
 	case "":
 		return ak.plan, ak.result
 	case "anyarray":
-		if t.kind == rtArray {
+		if ak.plan == planArrayAgg && t.kind == rtArray {
 			return planArrayAggArray, t
 		}
 		elem := t

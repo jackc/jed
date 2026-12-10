@@ -1756,24 +1756,6 @@ func isHypotheticalSetName(name string) bool {
 	return false
 }
 
-// objectAggClassify classifies a json[b]_object_agg[_unique] name → (plan, ok). These 2-argument
-// aggregates are hand-resolved (the single-operand aggregate catalog can't express a key/value
-// pair), like jsonb_set among the scalar functions (json-sql-functions.md §4).
-func objectAggClassify(name string) (aggPlan, bool) {
-	switch name {
-	case "jsonb_object_agg":
-		return planJsonbObjectAgg, true
-	case "json_object_agg":
-		return planJsonObjectAgg, true
-	case "jsonb_object_agg_unique":
-		return planJsonbObjectAggUnique, true
-	case "json_object_agg_unique":
-		return planJsonObjectAggUnique, true
-	default:
-		return 0, false
-	}
-}
-
 // subscriptSpecExprs returns the sub-expressions of one AST subscript spec (an index, or a slice's
 // present bounds) — for the Expr tree walkers (spec/design/array.md §6).
 func subscriptSpecExprs(s subscriptSpec) []*exprNode {

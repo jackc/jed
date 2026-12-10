@@ -91,8 +91,13 @@ def kernels
       window: k.fetch("window", false),
       frame_sensitive: k.fetch("frame_sensitive", false),
       aggregate: k.fetch("aggregate", false),
+      # An ordered-set aggregate kernel's direct-argument count (-1: not ordered-set), and the
+      # hypothetical-set and VARIADIC "any" flags.
+      direct_args: k.fetch("direct_args", -1),
+      hypothetical: k.fetch("hypothetical", false),
+      variadic: k.fetch("variadic", false),
       # The catalog rows the kernel implements: { name, args } (exact types) or { name, families }
-      # (a whole row by its argument families); exactly one of args / families is non-nil.
+      # (a whole row by its argument families), or { name } alone (a hand-resolved aggregate).
       builtin: k.fetch("builtin").map { |b| { name: b.fetch("name"), args: b["args"], families: b["families"] } },
     }
   end
@@ -150,7 +155,7 @@ TXT
 
 def comment(prefix) = HEADER.lines.map { |l| "#{prefix} #{l}".rstrip + "\n" }.join
 
-def str_list(list) = list.map { |s| "\"#{s}\"" }.join(", ")
+def str_list(list) = Array(list).map { |s| "\"#{s}\"" }.join(", ")
 
 def go_slot(s)
   classes = s[:classes].map { |c| "layout#{pascal(c)}" }.join(", ")
@@ -198,7 +203,9 @@ def go_file
       "\t\tkeepsInputs:       #{k[:keeps_inputs]},",
       "\t\thost:              #{k[:host]},",
       *(k[:window] ? ["\t\twindow:            true,", "\t\tframeSensitive:    #{k[:frame_sensitive]},"] : []),
-      *(k[:aggregate] ? ["\t\taggregate:         true,"] : []),
+      *(k[:aggregate] ? ["\t\taggregate:         true,", "\t\tdirectArgs:        #{k[:direct_args]},"] : []),
+      *(k[:hypothetical] ? ["\t\thypothetical:      true,"] : []),
+      *(k[:variadic] ? ["\t\tvariadic:          true,"] : []),
       "\t\tbuiltin:           []engineKernelBuiltin{#{k[:builtin].map { |b| go_builtin(b) }.join(', ')}},",
       "\t},",
     ].join("\n")
@@ -249,6 +256,12 @@ def go_file
     	// aggregate: an aggregate kernel (kernels.toml aggregate), the whole aggregate over a state
     	// the engine keeps; binding it gives the accumulator.
     	aggregate bool
+    	// directArgs: an ordered-set aggregate kernel's direct-argument count (its first slots), -1
+    	// for any other aggregate kernel; hypothetical a hypothetical-set one; variadic its direct and
+    	// aggregated slots each repeated, as many direct arguments as aggregated (VARIADIC "any").
+    	directArgs   int
+    	hypothetical bool
+    	variadic     bool
     	// builtin is the catalog rows the kernel implements, in kernels.toml order.
     	builtin []engineKernelBuiltin
     }
@@ -395,6 +408,9 @@ def rust_file
       "        window: #{k[:window]},",
       "        frame_sensitive: #{k[:frame_sensitive]},",
       "        aggregate: #{k[:aggregate]},",
+      "        direct_args: #{k[:direct_args]},",
+      "        hypothetical: #{k[:hypothetical]},",
+      "        variadic: #{k[:variadic]},",
       rust_builtin(k[:builtin]),
       "    },",
     ]
@@ -450,6 +466,15 @@ def rust_file
         /// engine keeps; binding it gives the accumulator.
         #[allow(dead_code)] // read once the core binds the aggregate rows by kernel (6c item 1 (c))
         pub aggregate: bool,
+        /// An ordered-set aggregate kernel's direct-argument count (its first slots; -1 for any
+        /// other kernel), a hypothetical-set one, and its direct and aggregated slots each repeated
+        /// (VARIADIC "any").
+        #[allow(dead_code)] // read once the core binds the hand-resolved aggregates by kernel
+        pub direct_args: i32,
+        #[allow(dead_code)] // read once the core binds the hand-resolved aggregates by kernel
+        pub hypothetical: bool,
+        #[allow(dead_code)] // read once the core binds the hand-resolved aggregates by kernel
+        pub variadic: bool,
         /// The catalog rows the kernel implements, in kernels.toml order.
         pub builtin: &'static [EngineKernelBuiltin],
     }
@@ -581,7 +606,9 @@ def ts_file
       "    keepsInputs: #{k[:keeps_inputs]},",
       "    host: #{k[:host]},",
       *(k[:window] ? ["    window: true,", "    frameSensitive: #{k[:frame_sensitive]},"] : []),
-      *(k[:aggregate] ? ["    aggregate: true,"] : []),
+      *(k[:aggregate] ? ["    aggregate: true,", "    directArgs: #{k[:direct_args]},"] : []),
+      *(k[:hypothetical] ? ["    hypothetical: true,"] : []),
+      *(k[:variadic] ? ["    variadic: true,"] : []),
       ts_builtin(k[:builtin]),
       "  },",
     ]
@@ -632,6 +659,11 @@ def ts_file
       // An aggregate kernel (kernels.toml aggregate), the whole aggregate over a state the engine
       // keeps; absent on any other kernel.
       readonly aggregate?: boolean;
+      // An aggregate kernel's direct-argument count (-1 unless ordered-set), whether it is
+      // hypothetical-set and whether its direct and aggregated slots repeat (VARIADIC "any").
+      readonly directArgs?: number;
+      readonly hypothetical?: boolean;
+      readonly variadic?: boolean;
       // The catalog rows the kernel implements, in kernels.toml order.
       readonly builtin: readonly EngineKernelBuiltin[];
     }
