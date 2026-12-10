@@ -1704,6 +1704,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
       recommended: every such call would pay the callback path per row, which D3 keeps built-ins
       off.
 
+    *Resolved 2026-12-10: (b)* — the class A hooks retire in 6c, each name moving once with its
+    kernel; an ordering choice with no observable consequence.
+
     Recommended: (b), since (a)'s binders and its parity work are what 6c does with kernels, and the
     class B hooks need §3.3 item 9 or the set-function capabilities first in either case. The
     maintainer decides; 6b stops here.
