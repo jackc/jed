@@ -96,8 +96,10 @@ that lets `int8` → `i64` — types.md §2, CLAUDE.md §1/§4). The `float(p)` 
 (arithmetic or comparison), the pair is computed or compared at the higher rank: **`f32 → f64`,
 which is lossless** (every binary32 is an exact binary64), so it is also an **implicit cast** —
 the float analogue of `i16 → i64`, and matching PG (`real` meets `double` as `double`). `f64 →
-f32` is lossy and **explicit**. Crossing *out of* the float family (int/decimal ↔ float)
-stays **explicit** either way (§6) — within-family widening is the *only* implicit float edge.
+f32` is lossy, so it is never implicit; it is PostgreSQL's **assignment** cast (§6), applied when
+an `f64` value is stored into an `f32` column, as the integer narrowings are (types.md §5).
+Crossing *out of* the float family (int/decimal ↔ float) stays **explicit** either way (§6) —
+within-family widening is the *only* implicit float edge.
 The widening is scalar-only: an `f32[]` never compares with an `f64[]` (`42883`, array.md §5 —
 PostgreSQL has no `real[] = double precision[]` operator either).
 
@@ -229,7 +231,8 @@ existing literal machinery — types.md §6, grammar.md §36):
 Every exact numeric input (text, integer, or decimal; literals and explicit casts alike) rounds
 once to its destination width. An `f32` conversion must not first round to binary64: a decimal
 just above a binary32 midpoint can round to that midpoint at binary64 and then incorrectly tie
-down at binary32. Explicit `f64 → f32` casts still round the already-represented binary64 value.
+down at binary32. An `f64 → f32` cast (explicit, or the assignment cast of §6) still rounds the
+already-represented binary64 value.
 
 ## 5. Arithmetic — the correctly-rounded kernel
 
@@ -271,14 +274,14 @@ out of it (stricter than PG, justified by the strict type system — CLAUDE.md �
   documented divergence, oracle-ledgered.) Only *literals* enter the float island (§4) — a
   *value* never silently becomes a float.
 
-Casts (all **explicit** `CAST` — [../types/casts.toml](../types/casts.toml)), because every
-one is lossy or representation-changing:
+Casts (**explicit** `CAST` but for `f64 → f32`, an assignment cast —
+[../types/casts.toml](../types/casts.toml)), because every one is lossy or representation-changing:
 
 | from → to | mode | rule |
 |---|---|---|
 | `int{16,32,64} → f64` | explicit | nearest binary64, round-ties-to-even (exact ≤ 2^53; larger i64 may round). Never traps. |
 | `decimal → f64` | explicit | nearest binary64 to the exact decimal value, round-ties-to-even. A huge decimal → ±Inf? **traps `22003`** rather than yielding Inf, matching the finite-overflow rule §3; a non-zero decimal that rounds to `0` at the width (`1e-400::numeric::float8`, `1e-46::numeric::float4`) **traps `22003`** underflow (§3), as PG's `numeric → float8/float4`. The same rules bind a numeric literal adapting to a float context (§4). |
-| `f64 → f32` | explicit | nearest binary32, round-ties-to-even. A finite f64 beyond the binary32 range **traps `22003`**; a non-zero f64 that rounds to `0` at binary32 (`7e-46::float8::float4`) **traps `22003`** underflow (PG's `float84`); NaN/±Inf narrow unchanged. |
+| `f64 → f32` | **assignment** | nearest binary32, round-ties-to-even. A finite f64 beyond the binary32 range **traps `22003`**; a non-zero f64 that rounds to `0` at binary32 (`7e-46::float8::float4`) **traps `22003`** underflow (PG's `float84`); NaN/±Inf narrow unchanged. PostgreSQL's assignment cast (`float84` is `a` in `pg_cast`): it also applies when an `f64` value is stored into an `f32` column — `INSERT … VALUES` / `… SELECT`, `UPDATE … SET`, `ON CONFLICT DO UPDATE`, `MERGE`, a column `DEFAULT`, a stored or virtual generated column, a domain over `f32`, a composite field — with the same traps, so `UPDATE t SET r = r * 0.5` on an `f32` column (an `f64` product, §4) stores the rounded value (builtin-registration.md §8 item 16; `suites/mutation/update_scalar_assignment.test`). Comparisons and arithmetic never narrow (§2). |
 | `f64 → int{16,32,64}` | explicit | round **half away from zero** to an integer (jed's one rounding mode — decimal.md §3), then range-check (`22003`). NaN/±Inf → `22003`. **Documented divergence from PG**, which rounds half-to-even (`rint`); jed keeps one engine-wide mode. |
 | `f64 → decimal` | explicit | the exact decimal of the binary64 value, then the target typmod's scale coercion (decimal.md §3). NaN/±Inf → `22003` (decimal is finite). |
 | `text ⇄ f64` | explicit | the `float '…'` literal coercion (§4) is the text→float *literal* path; a **runtime** `CAST(text_col AS f64)` parses per row (the runtime-text-cast slice), and `CAST(float_expr AS text)` renders PostgreSQL's `float8out` / `float4out` text (§9, types.md §5), the same in every core, so it can be compared, stored, and keyed. A finite numeric text beyond the width's range is `22003`, and so is one naming a non-zero value that rounds to `0` at the width (`'1e-400'::float8`, `'1e-46'::float4` — PG's `float8in`/`float4in` underflow; a spelled zero like `'0e-400'` is `0`). |

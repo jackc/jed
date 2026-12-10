@@ -10344,7 +10344,7 @@ pub const CAST_ROWS: &[CastRowDesc] = &[
     CastRowDesc { from: "f64", to: "i64", context: "explicit" },
     CastRowDesc { from: "f64", to: "decimal", context: "explicit" },
     CastRowDesc { from: "f32", to: "f64", context: "implicit" },
-    CastRowDesc { from: "f64", to: "f32", context: "explicit" },
+    CastRowDesc { from: "f64", to: "f32", context: "assignment" },
     CastRowDesc { from: "i16", to: "f32", context: "explicit" },
     CastRowDesc { from: "i32", to: "f32", context: "explicit" },
     CastRowDesc { from: "i64", to: "f32", context: "explicit" },

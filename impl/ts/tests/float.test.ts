@@ -261,18 +261,9 @@ test("float→decimal is the EXACT decimal expansion (matches Go exactDecimalFro
 
 // --- strict island: no implicit int/decimal ⊕ float (42804) -----------------
 
-test("f64 value into a f32 column needs an explicit cast (42804)", () => {
-  const db = dbWith([
-    "CREATE TABLE src (id int PRIMARY KEY, a f64)",
-    "INSERT INTO src VALUES (1, 1.5)",
-    "CREATE TABLE dst (id int PRIMARY KEY, x f32)",
-  ]);
-  // f64 → f32 is lossy/explicit; INSERT ... SELECT of a f64 column into f32 is 42804.
-  assert.equal(
-    errCode(() => void db.execute("INSERT INTO dst SELECT id, a FROM src")),
-    "42804",
-  );
-  // f32 → f64 widening IS allowed (lossless).
+test("f32 value widens into a f64 column", () => {
+  // f32 → f64 widening is allowed (lossless). (f64 → f32 is the assignment cast:
+  // mutation/update_scalar_assignment.test.)
   const db2 = dbWith([
     "CREATE TABLE src2 (id int PRIMARY KEY, b f32)",
     "INSERT INTO src2 VALUES (1, 1.5)",

@@ -316,9 +316,12 @@ overflow_error = "22003"
 # --- within the float family: f32 <-> f64 (the tower) -------------------------
 # f32 -> f64 is LOSSLESS (every binary32 is an exact binary64), so it is IMPLICIT — the
 # float analogue of i16 -> i64, and what makes f64 a mixed-width float pair's common type (compare.toml
-# `max-rank`; the per-pair operator computes there with no cast node). f64 -> f32 is lossy (round-ties-to-even to binary32) and EXPLICIT; a finite
-# value beyond the binary32 range traps 22003 (the §3 finite-overflow rule — not ±Inf). NaN/±Inf
-# convert across widths unchanged.
+# `max-rank`; the per-pair operator computes there with no cast node). f64 -> f32 is lossy
+# (round-ties-to-even to binary32), so it is never implicit; it is PostgreSQL's ASSIGNMENT cast
+# (float84), applied when a f64 value is stored into a f32 column (builtin-registration.md §8 item
+# 16). A finite value beyond the binary32 range traps 22003 (the §3 finite-overflow rule — not
+# ±Inf), as does a non-zero value that rounds to 0 (underflow). NaN/±Inf convert across widths
+# unchanged.
 [[cast]]
 from = "f32"
 to = "f64"
@@ -330,7 +333,7 @@ preserves_equality = true
 [[cast]]
 from = "f64"
 to = "f32"
-mode = "explicit"
+mode = "assignment"
 on_overflow = "trap"
 overflow_error = "22003"
 

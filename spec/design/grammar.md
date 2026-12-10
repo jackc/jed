@@ -2037,8 +2037,9 @@ store coercion** ([constraints.md](constraints.md) §2) and must agree with it: 
 projection is assignable to an integer column of **any** width — a narrowing (`i64` into `i32`,
 say) is an assignment cast that traps `22003` per row when the value does not fit, as in
 PostgreSQL ([types.md](types.md) §5) — **or** to a decimal column (int→decimal widens); a
-decimal only to a decimal column (decimal→int is explicit-`CAST` only); `f32` to an `f32` or
-`f64` column and `f64` only to `f64` (an integer or decimal never assigns to a float column); a
+decimal only to a decimal column (decimal→int is explicit-`CAST` only); a float to either float column (`f32 → f64` widens, `f64 → f32` is PostgreSQL's assignment
+cast, nearest binary32 and `22003` out of range, [float.md](float.md) §6), while an integer or
+decimal never assigns to a float column; a
 text projection only to a text column; `jsonb` to `jsonb` or
 `json` (the `jsonb → json` assignment cast, [json.md](json.md) §6.1); every other scalar only to
 its own type; and a **NULL-typed** projection to **any** column (a `NOT NULL` target then traps

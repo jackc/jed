@@ -188,7 +188,8 @@ func resolvedOfColumn(ty scalarType) resolvedType {
 // or via stringLiteralAdaptsTo for an INSERT ... SELECT projection), boolean→boolean, uuid→uuid, bytea→bytea, JSON identities plus the assignment-only jsonb→json
 // rendering cast, a timestamp only to a timestamp column and a
 // timestamptz only to a timestamptz column (the two never cross — they do not even compare,
-// timestamp.md), and a NULL-typed projection to any column (a NOT NULL target then traps 23502
+// timestamp.md), a float to either float column (f32 → f64 widens; f64 → f32 is the assignment
+// cast), and a NULL-typed projection to any column (a NOT NULL target then traps 23502
 // per row). A non-assignable pair is a 42804.
 func assignableTo(t resolvedType, colTy scalarType) bool {
 	switch t.kind {
@@ -224,8 +225,9 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 		// f32 assigns to a f32 OR a f64 column (the implicit, lossless widen — §2).
 		return colTy.IsFloat32() || colTy.IsFloat64()
 	case rtFloat64:
-		// f64 assigns only to a f64 column (f64→f32 is explicit-CAST only).
-		return colTy.IsFloat64()
+		// f64 assigns to a f64 column, or to a f32 column through PostgreSQL's assignment cast
+		// (nearest binary32, 22003 out of range — float.md §6).
+		return colTy.IsFloat()
 	case rtJsonPath:
 		// A jsonpath assigns only to a jsonpath column (jsonpath.md §1, format v75).
 		return colTy.IsJsonPath()

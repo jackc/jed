@@ -393,10 +393,12 @@ every environment.
 
 Cast modes are `implicit` / `assignment` / `explicit`. `assignment` (applied when a value is
 stored into a column, but not in comparisons or operators) is the mode of the three integer
-narrowings above, and of `jsonb → json` ([json.md](json.md) §6.1). The storage gate is the
+narrowings above, of `f64 → f32` (nearest binary32, `22003` out of range — PostgreSQL's
+`float84`, [float.md](float.md) §6, [builtin-registration.md](builtin-registration.md) §8 item
+16), and of `jsonb → json` ([json.md](json.md) §6.1). The storage gate is the
 family-level assignability check ([grammar.md](grammar.md) §24) plus the per-value store
 coercion ([constraints.md](constraints.md) §2). Every other lossy numeric cast — `decimal → int`,
-int/decimal → float, `f64 → f32`, float → int — stays explicit-only on storage, because it can
+int/decimal → float, float → int — stays explicit-only on storage, because it can
 round rather than store the exact value or trap ([decimal.md](decimal.md) §6,
 [float.md](float.md) §6).
 

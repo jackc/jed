@@ -194,12 +194,16 @@ func TestFloat32ImplicitWidenStoresIntoFloat64Column(t *testing.T) {
 	if !assignableTo(resolvedType{kind: rtFloat32}, scalarFloat64) {
 		t.Errorf("f32 should be assignable to a f64 column")
 	}
-	// f64 → f32 column is NOT implicitly assignable (explicit CAST only).
-	if assignableTo(resolvedType{kind: rtFloat64}, scalarFloat32) {
-		t.Errorf("f64 should NOT be implicitly assignable to a f32 column")
+	// f64 → f32 column is PostgreSQL's assignment cast: nearest binary32, 22003 out of range.
+	if !assignableTo(resolvedType{kind: rtFloat64}, scalarFloat32) {
+		t.Errorf("f64 should be assignable to a f32 column")
 	}
-	if _, err := storeValue(Float64Value(1.5), scalarFloat32, typmod{}, false, "x", &inputZone{zone: zoneRef{Fixed: true}}); err == nil {
-		t.Errorf("storing a f64 value into a f32 column should be a 42804")
+	got, err = storeValue(Float64Value(0.1), scalarFloat32, typmod{}, false, "x", &inputZone{zone: zoneRef{Fixed: true}})
+	if err != nil || got.kind != ValFloat32 || got.f32() != float32(0.1) {
+		t.Errorf("f64 0.1 narrowed = %v (kind %v), err %v", got.String(), got.kind, err)
+	}
+	if _, err := storeValue(Float64Value(1e300), scalarFloat32, typmod{}, false, "x", &inputZone{zone: zoneRef{Fixed: true}}); err == nil {
+		t.Errorf("storing 1e300 into a f32 column should be a 22003")
 	}
 }
 

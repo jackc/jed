@@ -321,6 +321,15 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 		if colTy.IsFloat64() {
 			return v, nil
 		}
+		if colTy.IsFloat32() {
+			// f64 → f32 column is PostgreSQL's assignment cast: nearest binary32, 22003 beyond the
+			// binary32 range or on underflow (float.md §6).
+			r, err := float64ToFloat32(v.f64())
+			if err != nil {
+				return Value{}, err
+			}
+			return Float32Value(r), nil
+		}
 		return Value{}, typeError("cannot store a f64 value in " + colTy.CanonicalName() + " column " + colName)
 	case ValJSON:
 		// A json value stores into a json column verbatim. json → jsonb remains explicit-only.

@@ -94,7 +94,6 @@ import {
   isBpchar,
   isTimestamp,
   isTimestamptz,
-  promoteFloat,
   scalarTypeFromName,
 } from "./types.ts";
 import { Decimal, MAX_PRECISION } from "./decimal.ts";
@@ -1461,7 +1460,8 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
     case "decimal":
       return isDecimal(colTy);
     case "float":
-      return isFloat(colTy) && promoteFloat(t.ty, colTy) === colTy;
+      // f32 → f64 widens (implicit); f64 → f32 is PostgreSQL's assignment cast (float.md §6).
+      return isFloat(colTy);
     case "bool":
       return isBool(colTy);
     case "text":

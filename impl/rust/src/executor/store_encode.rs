@@ -276,11 +276,14 @@ pub(crate) fn store_value(
                 )))
             }
         }
-        // A f64 stores into a f64 column verbatim. f64 → f32 is an EXPLICIT cast
-        // (lossy), so it never reaches store_value as an implicit assignment — any other target 42804.
+        // A f64 stores into a f64 column verbatim, or into a f32 column through PostgreSQL's
+        // assignment cast (nearest binary32; 22003 beyond the range or on underflow — float.md §6).
+        // Any other target 42804.
         Value::Float64(f) => {
             if col_ty.is_float64() {
                 Ok(Value::Float64(f))
+            } else if col_ty.is_float32() {
+                crate::executor::arith::cast_from_float(f, col_ty, None)
             } else {
                 Err(type_error(format!(
                     "cannot store a f64 value in {} column {col_name}",

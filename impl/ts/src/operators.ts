@@ -10034,7 +10034,7 @@ export const CAST_ROWS: readonly CastRowDesc[] = [
   { from: "f64", to: "i64", context: "explicit" },
   { from: "f64", to: "decimal", context: "explicit" },
   { from: "f32", to: "f64", context: "implicit" },
-  { from: "f64", to: "f32", context: "explicit" },
+  { from: "f64", to: "f32", context: "assignment" },
   { from: "i16", to: "f32", context: "explicit" },
   { from: "i32", to: "f32", context: "explicit" },
   { from: "i64", to: "f32", context: "explicit" },

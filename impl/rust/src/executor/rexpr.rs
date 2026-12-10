@@ -219,10 +219,10 @@ impl ResolvedType {
             ResolvedType::Interval => col_ty.is_interval(),
             ResolvedType::Date => col_ty.is_date(),
             ResolvedType::Time => col_ty.is_time(),
-            // A float assigns to a float column of equal-or-wider width: f32 → f32/f64
-            // (the implicit widening cast), f64 → f64 only (f64 → f32 is explicit).
-            // store_value enforces the same rule per row (spec/types/casts.toml).
-            ResolvedType::Float(st) => col_ty.is_float() && st.rank() <= col_ty.rank(),
+            // A float assigns to either float column: f32 → f64 is the implicit widening cast and
+            // f64 → f32 PostgreSQL's assignment cast (nearest binary32, 22003 out of range —
+            // float.md §6). store_value converts per row (spec/types/casts.toml).
+            ResolvedType::Float(_) => col_ty.is_float(),
         }
     }
 }

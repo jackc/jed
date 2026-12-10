@@ -401,6 +401,11 @@ A number literal next to a float is an `f64`, as in PostgreSQL, so `f32_col = 0.
 while `f32_col = 2.5` (exactly representable at `f32`) matches. A comparison of an `f32` column with
 an `f64` value can still use an index on that column.
 
+Storing an `f64` into an `f32` column rounds it to the nearest `f32`, as PostgreSQL's assignment cast
+from `double precision` to `real` does, so `UPDATE t SET f32_col = f32_col * 0.5` works (the product
+is an `f64`). A value too large for `f32`, or a non-zero value too small for it, is an error
+(`22003`) rather than infinity or zero.
+
 `round(float, places)` rounds half away from zero, with negative `places` rounding to the left
 of the decimal point. A large finite value stays finite when its rounded result fits, and a
 rounding unit larger than any finite float produces zero:

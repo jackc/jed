@@ -2123,3 +2123,23 @@ cost unless it says so. Benchmarks per layout-classes' bar.
 
     *Decided 2026-12-10: (c).* Each registers `(f64, f64)`; results stay PostgreSQL's, and any
     moved `EXPLAIN` or cost line is updated and oracle-checked.
+16. **`f64 → f32` under assignment** (found after item 14). Item 14 made `f32col * 0.5` an `f64`
+    (`float48mul`), so `UPDATE t SET f = f * 0.5` on an `f32` column became `42804`: jed kept
+    `f64 → f32` explicit-only (a ledgered divergence), where PostgreSQL's `float84` is an
+    assignment cast. Options:
+    - (a) **Take PostgreSQL's assignment cast**: `f64 → f32` becomes `mode = "assignment"` in
+      casts.toml (nearest binary32, the `22003` overflow and underflow traps unchanged); only
+      storage contexts change, comparisons and arithmetic never narrow.
+    - (b) **Keep it explicit-only**, and write `(f * 0.5)::f32`.
+
+    *Decided 2026-12-10: (a).*
+    *Built 2026-12-10 (all cores).* `f64 → f32` is an assignment cast (float.md §2, §6; types.md
+    §5; grammar.md §24): an `f64` value stored into an `f32` column — `INSERT … VALUES` / `…
+    SELECT`, `UPDATE`, `ON CONFLICT DO UPDATE`, `MERGE`, a `DEFAULT`, a generated column, a domain
+    over `f32`, a composite field — rounds to the nearest binary32, `22003` beyond the range or
+    on underflow, through the same store coercion as the integer narrowings (no cast node, no
+    charge). An `f64[]` into an `f32[]` column stays `42804`, as an `i64[]` into an `i32[]` column
+    does. The ledger entry for `UPDATE scalar_assignment SET r = d` is closed;
+    `mutation/update_scalar_assignment.test` gains the moved and new records, oracle-checked. Not
+    covered, and left as PostgreSQL divergences: `int → f32`/`f64` and `decimal → f32`/`f64`
+    are implicit casts in PostgreSQL and stay explicit in jed (float.md §6).

@@ -10343,7 +10343,7 @@ var castRows = []castRowDesc{
 	{From: "f64", To: "i64", Context: CastExplicit},
 	{From: "f64", To: "decimal", Context: CastExplicit},
 	{From: "f32", To: "f64", Context: CastImplicit},
-	{From: "f64", To: "f32", Context: CastExplicit},
+	{From: "f64", To: "f32", Context: CastAssignment},
 	{From: "i16", To: "f32", Context: CastExplicit},
 	{From: "i32", To: "f32", Context: CastExplicit},
 	{From: "i64", To: "f32", Context: CastExplicit},

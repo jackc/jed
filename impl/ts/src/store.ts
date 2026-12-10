@@ -56,7 +56,7 @@ import {
 } from "./types.ts";
 import { Decimal } from "./decimal.ts";
 import { float32FromText } from "./float_input.ts";
-import { decimalCmpWork, makeFloat } from "./eval.ts";
+import { decimalCmpWork, makeFloat, makeFloatCast } from "./eval.ts";
 import { parseFloatLiteral } from "./kernels.ts";
 import {
   arraySubscriptErr,
@@ -144,9 +144,10 @@ export function storeValue(
       if (colTy === "f64") return float64Value(v.value);
       throw typeError("cannot store a f32 value in " + canonicalName(colTy) + " column " + colName);
     case "f64":
-      // f64 into f64 stores as-is. f64 → f32 is LOSSY (explicit cast required, not a
-      // silent store) so it is rejected here (the resolver's assignableTo already gates it 42804).
+      // f64 into f64 stores as-is; into f32 it takes PostgreSQL's assignment cast (nearest
+      // binary32; 22003 beyond the range or on underflow — float.md §6).
       if (colTy === "f64") return v;
+      if (colTy === "f32") return makeFloatCast("f32", v.value);
       throw typeError("cannot store a f64 value in " + canonicalName(colTy) + " column " + colName);
     // A bpchar value (spec/design/bpchar.md §3/§6): into a bpchar column it takes the char(n)
     // assignment rule; into a text / varchar column it is stripped (the implicit bpchar → text cast),
